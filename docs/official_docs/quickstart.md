@@ -18,33 +18,6 @@ cd quickstart_agent
 This creates a complete Rust project with an OpenAI agent, in-memory sessions,
 the ADK HTTP runtime and its streaming endpoints.
 
-### Before 3.0.0 is published
-
-Until 3.0.0 is on crates.io, `cargo install cargo-adk` installs 2.3.0, and a 3.0 scaffold's
-`adk-rust = "3.0.0"` does not resolve. Install `cargo-adk` from a clone of the repository and
-point the project at the clone:
-
-```bash
-git clone https://github.com/zavora-ai/adk-rust
-cargo install --locked --path adk-rust/cargo-adk
-cargo adk new quickstart_agent --template api --provider openai
-cd quickstart_agent
-```
-
-> **Note:** `cargo install --path` reads the clone's `.cargo/config.toml`, which links with
-> `clang` and the `wild` linker on Linux. On Linux, install both, or delete the clone's
-> `[target.*]` sections for Linux before `cargo install`.
-
-Then add to the end of `quickstart_agent/Cargo.toml`:
-
-```toml
-[patch.crates-io]
-adk-rust = { path = "../adk-rust/adk-rust" }
-```
-
-A template that adds another `adk-*` crate, such as `adk-tool` for `tools`, needs a
-`[patch.crates-io]` line for that crate too. Remove the section once 3.0.0 is published.
-
 ### Other Templates
 
 ```bash

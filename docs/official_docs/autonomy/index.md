@@ -53,8 +53,7 @@ from the notes in `notes/` and publishes it. Replace the notes, the instruction 
 
 `adk-rust --version` prints the CLI's version, and `cargo adk templates` lists `autonomous`
 when the installed `cargo adk` has the template; reinstall both when either is older than
-3.0.0. A CLI that rejects `--version` is older than 3.0.0; before 3.0.0 is published, install
-both from a clone ([Before 3.0.0 is published](../quickstart.md#before-300-is-published)).
+3.0.0. A CLI that rejects `--version` is older than 3.0.0.
 
 ## 1. Scaffold the agent
 

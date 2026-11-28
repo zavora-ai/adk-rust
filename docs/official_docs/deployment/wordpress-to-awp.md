@@ -14,9 +14,6 @@ them.
 cargo install adk-cli --features website
 ```
 
-Until 3.0.0 is published to crates.io, install from a checkout of the repository:
-`cargo install --path adk-cli --features website` and `cargo install --path adk-website`.
-
 | Step | Command | Result |
 |------|---------|--------|
 | 1. Create the project | `adk-website new`, or a `site.toml` | The project the old site moves into |

@@ -29,9 +29,9 @@ By the end of 2026, an AI Agent built with ADK-Rust will have:
 
 ---
 
-## 3.0.0 — Release Candidate
+## 3.0.0 — Current
 
-What the 3.0.0 release candidate ships; [What's new in 3.0](docs/official_docs/whats-new-3.0.md) has
+What 3.0.0 ships; [What's new in 3.0](docs/official_docs/whats-new-3.0.md) has
 the guide for each row.
 
 | Capability | Crates | Tier | Status |

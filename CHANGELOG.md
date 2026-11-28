@@ -7,7 +7,11505 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.0.0] - 2026-10-10
+## [3.0.0] - 2026-11-28
+
+### Highlights
+
+- **Autonomous agents.** 3.0 builds agents that pursue a goal over many steps, wake themselves,
+  and keep working while nobody watches, inside limits you set. [Build an autonomous
+  agent](docs/official_docs/autonomy/index.md) takes one from a scaffold to running on its own;
+  [What's new in 3.0](docs/official_docs/whats-new-3.0.md) lists every area the release adds.
+
+- **Governed.** Every tool call from every agent type passes one path
+  (`adk_core::authorize_tool_call`): tool policies with default-deny, approvals that hold a call
+  across runs and bind to its fingerprint, run budgets and a spend ledger with daily caps, a
+  kill switch that freezes every replica, OS sandboxes (Seatbelt, bubblewrap, a Windows
+  restricted token), and a signed audit log that `adk-rust audit verify` checks.
+
+- **Durable.** Lease-fenced durable runs resume from their checkpoint after a crash; background
+  runs, cron schedules and signed webhook wake-ups enqueue them; a held call survives a restart
+  and runs once when approved; the action ledger keeps a non-idempotent call from running twice.
+  The run, lease, schedule, governance, approval, spend, action and audit stores run on every
+  session backend.
+
+- **Always on, observable and steerable.** `adk-harness` is a governed agent with modes,
+  standing approvals, a sandboxed shell, plans and durable goals; `adk-kernel` runs it as
+  processes that sleep until a schedule, a file, a webhook, a queue or an approval wakes them
+  (`adk-rust up`, `ps`, `top`, `freeze`); `adk-surface` attaches the web home, the terminal, a
+  phone and chat to the same running state, and a message reaches a running turn
+  (`Runner::steer`).
+
+- **Runs a website.** AWP 2.0 gives a site a signed contract, signed releases and an agent
+  edge beside the static pages; `adk-website` runs the site with a team of agents inside its
+  owner's charter (`adk-rust website new`, `cargo adk new --template website`). [Spin up an
+  AWP website](docs/official_docs/deployment/website-quickstart.md).
+
+- **Sees, locally.** `adk-vision` detects, segments and reads on the device, with model
+  manifests pinned by revision and SHA-256, and sends an image to a cloud model only through
+  an egress gate (`vision`, in `full`; `vision-local` for the on-device backends). [Vision:
+  getting started](docs/official_docs/vision/getting-started.md).
+
+- **Secure by default.** The server binds `127.0.0.1` and refuses unlisted hosts and
+  cross-origin requests; see the [2.x to 3.0 migration
+  guide](docs/official_docs/migration/2.x-to-3.0.md) for every breaking change below.
+
+### Breaking
+
+- **A2A clients send messages only to the origin the agent card came from** (`adk-server`): a
+  card could name any URL as its endpoint, so a hostile or compromised card redirected every
+  message to a host of its choosing. `A2aClient::resolve_agent_card`, `A2aClient::from_url`,
+  `A2aV1Client::resolve_agent_card`, `A2aV1Client::resolve_agent_card_cached`, and
+  `RemoteA2aAgent` refuse a card whose endpoint is on another origin with
+  `a2a.card_endpoint_refused`; the v1 client returns it in the new
+  `V1ClientError::CardEndpoint` variant. `localhost`, `127.0.0.1`, and `::1` count as one
+  host. `A2aClient::resolve_agent_card_allowing`, `A2aV1Client::resolve_agent_card_allowing`,
+  and `RemoteA2aAgentBuilder::allow_endpoint_origin` accept further origins, over `https`
+  unless loopback, and `check_card_endpoint` applies the same rule elsewhere.
+  `RemoteA2aConfig` gains a public `allowed_endpoint_origins` field, so struct literals must
+  add it.
+
+- **A2A v1 wire types from `a2a-protocol-types` 0.15** (`adk-server`): `adk_server::a2a::v1`
+  (`convert`, `TaskStoreEntry`, the client, executor and handlers) takes and returns
+  `a2a-protocol-types` 0.15 types instead of 0.12. An application that builds A2A messages,
+  tasks or agent cards itself depends on `a2a-protocol-types = "0.15"`. The JSON wire format is
+  unchanged.
+
+- **Pre-v1 A2A `TaskState` gains `AuthRequired`** (`adk-server`): exhaustive matches on
+  `adk_server::a2a::TaskState` need the new arm, which a task takes when its run ends on an
+  `adk_request_credential` call.
+
+- **Model thinking never reaches an A2A peer** (`adk-server`): the A2A executor and
+  `v1::convert::adk_part_to_wire` sent `Part::Thinking` as a text part, so peers read the
+  model's reasoning as answer text. `adk_parts_to_a2a` drops thinking parts, and
+  `adk_part_to_wire` returns `Result<Option<Part>, A2aError>`, with `None` for a thinking part.
+
+- **A2A v1 task updates follow adk-go's executor** (`adk-server`, `a2a-v1`):
+  - **Every event becomes one artifact update with all of its parts.** That covers text, thoughts (`adk_thought`), files, function calls and responses (tagged `adk_type`, with `adk_is_long_running` on every call), and any other part as JSON data. Before, a run produced one joined text artifact plus one media artifact.
+  - **Each update carries the event's metadata:** `adk_invocation_id`, `adk_author`, `adk_branch`, `adk_usage_metadata`, `adk_citation_metadata`, `adk_custom_metadata` and `adk_error_code`. The final status carries `adk_escalate` and `adk_transfer_to_agent`.
+  - **`OutputMode` lays the output out** (`A2aV1ServerBuilder::output_mode`, `RequestHandler::with_output_mode`):
+    - `ArtifactPerRun`, the default, puts the answer in one artifact. Streamed partial events replace a separate artifact marked `adk_partial`, which is emptied (`{}`, `lastChunk`) before the final status. Each finished event's update sets `lastChunk`, which adk-python reads to tell answers from streamed chunks.
+    - `ArtifactPerEvent` starts a new artifact for each event.
+  - **Without a `run_config`, runs over A2A no longer stream model output token by token.** Each model response is one event, as in adk-go and adk-python. Set a `RunConfig` with `StreamingMode::SSE` to stream.
+  - **`returnImmediately` returns the `SUBMITTED` task.**
+  - **Long-running calls leave the artifact for the `INPUT_REQUIRED` status message.**
+  - **A message naming an `INPUT_REQUIRED` task must answer every call the task waits on.** Otherwise the task asks again with `no input provided for function call ID "…"` (`validation_error`), and the agent does not run.
+  - **A message naming only a context continues that context's waiting task only when it answers one of the task's calls.** Any other message starts a new task in the context.
+  - **The first model error of a run fails the task** with `llm error response (code …): "…"`. A run error reads `agent run failed: …`.
+  - **The session user without authentication is `A2A_USER_{contextId}`.** It was `a2a-{contextId}`.
+  - **Each status update moves the previous status message into the task's history, and the task takes on the update's metadata**, as a2a-go applies one. A new task carries only the ADK extension marker; `adk_app_name`, `adk_user_id` and `adk_session_id` arrive with the run's first status update.
+  - **Deleting a push config the task does not have succeeds.**
+  - **API changes:**
+    - `V1Executor::subscribe` returns an unbounded receiver that never misses an update.
+    - `PushNotificationSender` gains `send_update`; its default implementation calls the old methods.
+    - `TaskStore` gains `save_task`, which defaults to `create_task`.
+
+- **A2A v1 `ListTasks` returns a `ListTasksResponse` and pages** (`adk-server`): `ListTasks`
+  returned a bare array of tasks, and its page size only truncated the list. It now returns
+  `{tasks, nextPageToken, pageSize, totalSize}` (A2A §3.1.4) on both bindings:
+  - **Order:** most recently updated first.
+  - **Page size:** 50 tasks per page by default, between 1 and 100.
+  - **Paging:** an opaque `pageToken` continues the list, and `nextPageToken` is empty on
+    the last page.
+  - **Filters and contents:** `statusTimestampAfter`, `historyLength` and
+    `includeArtifacts` now apply. Artifacts are left out unless asked for.
+  - **Invalid input:** an out-of-range page size, a malformed token or timestamp, and an
+    unknown REST `status` get `InvalidParams`.
+
+- **A2A v1 `SendMessage` answers with the `SendMessageResponse` oneof** (`adk-server`): JSON-RPC
+  `SendMessage` and REST `POST /message:send` returned a bare `Task`, which adk-go and other v1
+  clients reject. Both now return `{"task": …}`, as A2A §9.4.1 and §11.4 require.
+  `A2aV1Client::send_message` and `A2aV1Client::send_message_rest` return
+  `a2a_protocol_types::responses::SendMessageResponse` instead of `Task`. They still accept the
+  bare `Task` that adk-server before 3.0 sends, so old and new peers keep working together.
+  `RemoteA2aV1Agent` also accepts a direct `Message` reply.
+
+- **An A2A v1 message's `taskId` must name a task it can continue** (`adk-server`): a
+  message with a `taskId` used to start a new task when the server ignored it. Now
+  `SendMessage` and `SendStreamingMessage` continue that task, which must be one of the
+  caller's and must be waiting on the caller (`INPUT_REQUIRED` or `AUTH_REQUIRED`), and
+  infer the `contextId` from it (A2A §3.4). An unknown task gets `TaskNotFoundError`, a
+  `contextId` that is not the task's gets `InvalidParams`, and a task that has ended or is
+  still running gets `UnsupportedOperationError`. A message without a `taskId` still
+  continues the caller's `INPUT_REQUIRED` task in its `contextId`.
+
+- **A2A v1 tasks carry a version, and stale writes are refused** (`adk-server`, `a2a-v1`): as a2a-go's task store does, `TaskStoreEntry::version` goes up with each save, and the executor saves each change with `TaskStore::save_task_if_version`, which `InMemoryTaskStore` refuses with `A2aError::ConcurrentModification` (-32603) when another writer saved the task first. The default implementation does not check the version, so an existing store keeps working; a store shared between processes should check it.
+
+- **The A2A v1 handlers refuse requests without `A2A-Version`** (`adk-server`): A2A §3.6.2 reads
+  a missing or empty version as 0.3, but the v1 handlers answered such requests with v1
+  payloads. `v1::version::SUPPORTED_VERSIONS` is now `["1.0"]`, so a request without the header
+  or with `0.3` gets `VersionNotSupportedError`. On JSON-RPC that error is now JSON-RPC error
+  `-32009` with the request's `id`, instead of HTTP 400 with a REST-style body. REST keeps HTTP
+  400 with the AIP-193 body. The version can also be sent as the `A2A-Version` query parameter,
+  and the patch number is ignored, so `1.0.1` is served as `1.0`. Agent card routes are not
+  version-checked.
+
+- **`with_a2a` serves A2A v1** (`adk-server`, feature `a2a-v1`): `ServerBuilder::with_a2a`,
+  `create_app_with_a2a` and `A2aServer` used to serve only A2A 0.3, so a v1 endpoint had to
+  be assembled by hand. They now also serve the root agent over A2A v1:
+  - the JSON-RPC binding at `/a2a/v1`;
+  - the HTTP+JSON binding under `/a2a/v1/rest`;
+  - the v1 agent card at `/.well-known/agent-card.json`.
+
+- **`agent-client-protocol` 3.3** (`adk-acp`): the ACP Rust SDK moves from 2.2 to 3.3 (ACP
+  schema 1.11). `adk-acp` re-exports it as `adk_acp::agent_client_protocol`, so code that
+  uses the re-export follows the SDK's
+  [3.0 migration notes](https://github.com/agentclientprotocol/rust-sdk/blob/main/src/agent-client-protocol/CHANGELOG.md).
+  The ACP wire protocol stays at version 1.
+
+- **`adk-acp` speaks ACP through `agent-client-protocol` 5.2** (`adk-acp`):
+  the SDK moves from 3.3 to `~5.2` (there is no 4.x), so the re-exported
+  `adk_acp::agent_client_protocol` follows the SDK's v5 layout. Protocol v1 messages
+  moved from `agent_client_protocol::schema::v1` to `agent_client_protocol::v1::schema`,
+  `Client.builder()` / `Agent.builder()` are `Client.v1()` / `Agent.v1()`, and v1 callbacks
+  take `v1::ConnectionTo` and `v1::Responder`. Both sides now let the SDK's v1 guard
+  negotiate the protocol version: the server answers `initialize` with the negotiated
+  version instead of a constant, and the client requests the highest version in
+  `SUPPORTED_PROTOCOL_VERSIONS` and rejects an agent that selects another. Other changes:
+  - `AcpAgentConfig`, `PromptResult` and `OutputChunk` are `#[non_exhaustive]`.
+    `AcpAgentConfig` gains `additional_directories`, `system_prompt`,
+    `initial_config_options`, `auth_method`, `elicitation` and `client_info`. `PromptResult`
+    gains `stop_reason` and `usage`. `OutputChunk::Done` became
+    `Done { stop_reason, usage }`, and `OutputChunk` gains variants for plans, notices,
+    compactions, mode, config, command and session-info changes, user text and subagents.
+  - `AcpSession::start` returns once the agent has created the session, so a refused
+    handshake or `session/new` fails `start` instead of the first prompt.
+  - `AcpError` gains `Unsupported`, returned when the agent did not advertise what a request
+    needs. `AcpServerError` gains `AuthRequired` and `Unsupported`.
+  - `AcpSessionHandler::resume_session`, `load_session` and `fork_session` take the
+    `ResumeSessionRequest`, `LoadSessionRequest` and `ForkSessionRequest`, and `handle_prompt`
+    returns the full `PromptResponse`, with the turn's token `usage`.
+  - A request naming a missing session gets ACP's `session_not_found` error (`-32002` with
+    `{"sessionId": …}`) instead of `-32602`.
+
+- **`AcpServerConfig` has a `governance` field** (`adk-acp`): a struct literal sets
+  `governance: GovernanceControl::new()`, or the operator's control;
+  `AcpServerConfigBuilder` needs no change and takes the operator's control through
+  `AcpServerConfigBuilder::governance`.
+
+- **`AcpServerConfig` has a `standing_permissions` field** (`adk-acp`): a struct literal
+  sets `standing_permissions: None`; `AcpServerConfigBuilder` needs no change (spec 3.3
+  §10 A1).
+
+- **`AcpSessionHandler` session setup takes the client connection** (`adk-acp`, `server`
+  feature): `create_session`, `resume_session` and `fork_session` take a
+  `ConnectionTo<Client>` after the request cancellation, as `load_session` already did.
+  The session's `acp` MCP servers are reached through it. `AcpServerConfig` gains a
+  `providers` field.
+
+- **A non-idempotent call that times out or panics reports an unknown outcome**
+  (`adk-agent`): `LlmAgent` answers it with `{"status": "outcome_unknown", "detail": …}`
+  instead of `{"error": …}`, and `CodeActAgent` raises the same payload into the script, so
+  the model does not read the failure as an invitation to call again. A tool that declares
+  no `Tool::effect()` and is not `is_read_only()` is `NonIdempotent`.
+
+- **A cancelled run answers its in-flight tool calls** (`adk-runner`): a call whose run was
+  interrupted mid-flight was dropped from the next model request, so the model never learned
+  that a payment or other side effect may have happened. The runner now persists one
+  `{"status": "outcome_unknown"}` function response for each call still in flight, keeping
+  one response per call, and yields it before the stream ends.
+
+- **An ADK run needs an existing session** (`adk-server`): `POST /api/run`, and
+  `POST /api/run_sse` without a UI protocol, answer `404` with code `session.not_found` for a
+  session that does not exist, as adk-python and adk-go do and as the path-style run already
+  did. They used to create it. A run with a UI protocol (`a2ui`, `ag_ui`, `mcp_apps`) still
+  starts its thread's session. The agent now loads before the session lookup, so an unknown
+  app still reports `Cannot load agent` rather than a missing session.
+
+- **`AgUiRunInput` has a `resume` field** (`adk-server`): a struct literal that names every
+  field sets `resume: None` or uses `..Default::default()`; deserialized run inputs need no
+  change (spec 3.3 §10 S2).
+
+- **Agent identity fields** (`adk-core`, `adk-auth`, `adk-server`): struct literals need the
+  new fields — `ToolConfirmationRequest::acting` (or build the request with
+  `ToolConfirmationRequest::new`), `AuditEvent::agent_id` and `on_behalf_of`,
+  `AuditFilter::agent_id`, and `RemoteA2aConfig` / `RemoteA2aV1Config::credential_broker` and
+  `credential_scopes`. Holding an `Arc<dyn CredentialBroker>`, `RemoteA2aConfig`,
+  `RemoteA2aV1Config`, `RemoteA2aAgent`, and `RemoteA2aAgentBuilder` are no longer
+  `UnwindSafe` or `RefUnwindSafe`. `V1ClientError` gains a `Credential(AdkError)` variant
+  (with `From<AdkError>`), so an exhaustive `match` on it needs the arm.
+
+- **Context wrappers forward `acting_context()`** (`adk-core`): `ReadonlyContext` gains
+  `acting_context()`, whose default reports the derived identity
+  (`urn:adk:agent:{app}/{agent}` acting for the user as a human). A wrapper context that does
+  not forward it to the context it wraps hides the configured principal from policy,
+  approvals, spend, and audit.
+
+- **`PostgresAuditSink` writes `agent_id` and `on_behalf_of` columns** (`adk-auth`, feature
+  `postgres-audit`): call `migrate()` once on a database created by 2.3.0 to add them. Until
+  then every insert fails, and a guarded tool whose audit write fails is refused.
+
+- **Agent instructions travel as `system` contents** (`adk-agent`, `adk-model`): `LlmAgent`
+  sends its global instruction, instruction and output-schema directive with role
+  `"system"` instead of `"user"`, so providers with a system role or parameter receive them
+  there. The Anthropic provider places them in the `system` parameter on every request and no
+  longer moves leading user messages into it, so a session's first user message stays a user
+  message and the cached prefix stays stable from the first request. Standard Gemini
+  `generateContent` requests are unchanged. Custom `Llm` implementations receive instructions
+  as `system` contents.
+
+- **Every transfer obeys the source agent's restrictions** (`adk-runner`, `adk-core`): the
+  runner checks a transfer a tool or a custom agent requests, not only the model's
+  `transfer_to_agent` call, against the agents the source may transfer to — its sub-agents,
+  its parent unless `disallow_transfer_to_parent`, and its parent's other sub-agents unless
+  `disallow_transfer_to_peers`. A transfer to any other agent in the tree is refused and
+  logged, and control stays with the source; a root with `strict_transfer_policy()` fails the
+  run with `agent.transfer.target_forbidden`. `Agent` gains `allows_transfer_to_parent` and
+  `allows_transfer_to_peers` (default `true`); `LlmAgent` and `CodeActAgent` report their
+  flags.
+
+- **`after_agent` runs on every exit except a failure or a held call** (`adk-agent`):
+  `LlmAgent` runs its after-agent callbacks, and the run's `after_agent` hooks, after a
+  transfer, a turn-ending tool result and a cancellation, as it does after an answer. A stream
+  dropped mid-turn runs them on the Tokio runtime and discards any content they return, except
+  for a durable worker's attempt, which the recovering worker finishes. A failed agent still
+  skips them, and a held call runs them when a later run resumes it.
+
+- **`after_run` runs once, after the run's last event** (`adk-runner`): the runner runs the
+  plugins' `after_run` when the run stream ends, including paths that ended without it, such
+  as a refused or failed transfer, and for a consumer that drops the stream (a durable
+  worker's dropped attempt excepted). A dropped run first answers its tool calls in flight
+  outcome-unknown and persists the answers.
+
+- **`${x}`, `\{x}` and `{{x}}` in instructions stay literal** (`adk-core`):
+  `inject_session_state` no longer substitutes a brace after `$` or `\`, or doubled braces,
+  so instructions that quote shell, JavaScript or template code no longer fail with
+  `State variable '…' not found`. `{var}`, `{var?}` and `{artifact.name}` are unchanged.
+
+- **`RetryTracker` keeps counts per invocation** (`adk-retry-reflect`): `increment` and `get`
+  take the invocation ID, tool name and call key instead of one `"{tool}:{call_id}"` key, and
+  `total` takes the invocation ID. `RetryTracker::with_capacity`, `reset_tool`,
+  `tracked_invocations` and `GlobalRetryTracker::record_success` are new; a tracker holds at
+  most `DEFAULT_TRACKED_INVOCATIONS` (1,024) invocations by default and forgets the oldest
+  first.
+
+- **A failing toolset no longer fails the agent turn** (`adk-agent`): when a toolset's
+  `tools()` call returns an error, `LlmAgent` skips that toolset for the resolution, logs
+  a `warn` naming the toolset and the error's code, and runs the model with the tools that
+  did resolve, instead of ending the turn because one MCP server was unreachable. Call
+  `LlmAgentBuilder::strict_toolsets(true)` to keep failing the turn. Duplicate tool names
+  still fail it in both modes.
+
+- **Tool failures reach the model without their message** (`adk-agent`, `adk-core`,
+  `adk-rust-macros`): the function response for a tool that returned `Err`, or for a
+  before-tool callback that failed, names the error's component, category, and code instead
+  of quoting its message; a failed tool is answered
+  `{"error": "tool '<name>' failed: <component>.<category> (<code>)"}`
+  (`adk_core::tool_error_response`). Call `LlmAgentBuilder::expose_tool_error_messages(true)`
+  to send the message as before, or return `Ok(json!({"error": "..."}))` or an `on_tool_error`
+  fallback for text the model should read. An error with code `tool.invalid_arguments`
+  (`adk_core::TOOL_INVALID_ARGUMENTS_CODE`) keeps its text, and `#[tool]` argument decoding
+  errors now use that code with `ErrorCategory::InvalidInput` instead of `AdkError::tool`.
+
+- **`ToolOutcome` has an `error` field** (`adk-core`): `Option<Arc<AdkError>>`, the failed
+  call's error, so struct literals must set it. `ToolOutcome` is no longer `UnwindSafe` or
+  `RefUnwindSafe`.
+
+- **Realtime tool errors reach the model without their message** (`adk-realtime`):
+  `RealtimeAgent`, `RealtimeRunner`, `IntegratedRealtimeRunner`, and `ToolBridgeAdapter` answer
+  a failed tool with `tool_error_response`, a failed native handler with
+  `{"error": "tool '<name>' failed"}`, and a before-tool callback or plugin error with its
+  code. Call `expose_tool_error_messages(true)` on the builder, or
+  `ToolBridgeAdapter::with_exposed_error_messages(true)`, to send the full message as before.
+
+- **`AgentTool` timeouts and propagated failures are errors with their category**
+  (`adk-tool`): a delegation that runs past `AgentTool::timeout` is a tool error with
+  `ErrorCategory::Timeout` in every `AgentToolFailureMode`, no longer an `{"error": ...}`
+  result in the default `ReturnErrorObject` mode, so `on_tool_error` and the circuit breaker
+  see the failure. Under `AgentToolFailureMode::Propagate` a failed delegate's error
+  keeps its category and code instead of becoming `tool.legacy`. The delegate's
+  `session_id()` is its caller's session ID instead of an `agent-tool-{uuid}` ID.
+
+- **Client toolset fields and variants** (`adk-anthropic`): `ToolUseBlock` and `ToolResultBlock`
+  gain a public `toolset_name` field, so struct literals add `toolset_name: None` or use `new`.
+  `ToolUnionParam` gains `ComputerToolset20260801`, `BrowserToolset20260801`, `Computer20251124`
+  and `Computer20250124`, and the tool-result `Content` gains `BrowserState`, so exhaustive matches
+  need the new arms. `ServerTool` becomes `#[non_exhaustive]` and gains `ComputerUse20251124`,
+  `ComputerToolset20260801` and `BrowserToolset20260801`.
+
+- **Model-aware `max_tokens` default** (`adk-model`): `AnthropicConfig::max_tokens` is
+  `Option<u32>`. `None`, the default, requests `ANTHROPIC_DEFAULT_MAX_TOKENS` (32,000) output
+  tokens from Claude 4 and later model IDs (`claude-opus-*`, `claude-sonnet-*`,
+  `claude-haiku-*`, `claude-fable-*`, `claude-mythos-*`) and `ANTHROPIC_LEGACY_MAX_TOKENS`
+  (4,096) from others (`catalog::anthropic_default_max_tokens`), instead of a fixed 4,096 that
+  left always-thinking Claude 5 models stopping on `max_tokens` before the answer.
+  `with_max_tokens(n)` is unchanged; field reads and struct literals use `Some(n)`.
+
+- **`AnthropicConfig` gains public fields** (`adk-model`): `request_timeout_secs`,
+  `prompt_cache_ttl`, and `thinking_display`, set by `with_request_timeout`,
+  `with_prompt_cache_ttl`, and `with_thinking_display`. A struct literal must add them or end
+  with `..Default::default()`.
+
+- **`user.define_outcome` sends the documented body** (`adk-anthropic`, `managed-agents`):
+  `UserEvent::DefineOutcome` carries `description`, `rubric` (`OutcomeRubric::Text` or
+  `OutcomeRubric::File`), and an optional `max_iterations` instead of `criteria`, and
+  `ManagedAgentsClient::define_outcome(session_id, description, rubric)` replaces
+  `define_outcome(session_id, criteria)`. The API rejects `criteria` as an unknown field,
+  so the previous shape never started an outcome. Pass former criteria as
+  `OutcomeRubric::text(criteria)`.
+
+- **New Anthropic API values no longer fail the turn** (`adk-anthropic`, `adk-model`):
+  `ContentBlock`, `ContentBlockDelta`, and `MessageStreamEvent` gain `Unknown(serde_json::Value)`
+  and `StopReason` gains `Unknown(String)`, holding what the API sent, where a block, delta,
+  event, or stop reason newer than the client failed the whole response with a serialization
+  error and an unknown stream event was reported as `Ping`. A malformed value of a known type
+  still fails with its specific error. Each tagged enum exposes `KNOWN_TYPES`, and `StopReason`
+  gains `as_str`. `adk-model` skips an unknown block with a `warn` log and keeps it in the
+  native copy of the turn, so the next request replays it unchanged; an unknown stop reason
+  maps to `FinishReason::Other`.
+
+- **`StopReason` is no longer `Copy`** (`adk-anthropic`): clone it or match on a reference.
+  `StopReason::from_str` is infallible (`Err = Infallible`).
+
+- **Tool and result enums gain variants** (`adk-anthropic`): `ToolUnionParam` adds
+  `WebSearch20260209` and `WebFetch20260209`, and `ContentBlock` adds
+  `CodeExecutionToolResult`, `BashCodeExecutionToolResult`, and
+  `TextEditorCodeExecutionToolResult`.
+
+- **Web tool error codes round-trip** (`adk-anthropic`): `WebFetchErrorCode` gains
+  `UrlTooLong`, `UrlNotAccessible`, and `UnsupportedContentType`, and its `Unknown` becomes
+  `Unknown(String)` holding the code the API sent. `WebSearchErrorCode` gains `RequestTooLarge`
+  and `Unknown(String)`, so a `web_search_tool_result_error` with a new code, or a
+  `request_too_large` result, no longer fails deserialization. Both codes gain `as_str`;
+  `WebSearchToolResultError` gains `is_request_too_large` and `is_unknown`.
+
+- **Exhaustive matches on the Anthropic enums need the new arms** (`adk-anthropic`):
+  `ContentBlock`, `ContentBlockDelta`, `MessageStreamEvent`, `StopReason`, `ToolUnionParam`,
+  `WebFetchErrorCode`, and `WebSearchErrorCode` are not `#[non_exhaustive]`, and a match on
+  `WebFetchErrorCode::Unknown` becomes `Unknown(_)`.
+
+- **`adk-anthropic` gains tool-change variants** (`adk-anthropic`): `ContentBlock` gains
+  `ToolAddition` and `ToolRemoval`, and `MessageRole` gains `System`; an exhaustive `match`
+  adds the arms. `AnthropicConfig` gains `inline_tool_changes` (`adk-model`).
+
+- **`MessageCreateParams` gains `thread` and `betas`** (`adk-anthropic`), and `AnthropicConfig`
+  gains `message_threads` (`adk-model`): a struct literal adds them or ends with
+  `..Default::default()`.
+
+- **Server tool blocks carry `caller`** (`adk-anthropic`): `ServerToolUseBlock`,
+  `WebSearchToolResultBlock` and `WebFetchToolResultBlock` gain a
+  `caller: Option<serde_json::Value>` field, read from responses and streams, so blocks from
+  a dynamic-filtering turn replay with the `caller` the API sent. Struct literals need
+  `caller: None`; the `new` constructors set it.
+
+- **New Anthropic enum variants and message fields** (`adk-anthropic`, `adk-model`):
+  `adk_anthropic::ThinkingConfig` gains `BetweenTools` and `adk_model::anthropic::ThinkingMode`
+  gains `BetweenTools`; exhaustive matches add an arm. `adk_anthropic::Message` and
+  `MessageDelta` gain `stop_details: Option<RefusalDetails>`; struct literals add the field or use
+  `Message::new` / `MessageDelta::new`.
+
+- **Anthropic transport metadata** (`adk-anthropic`): `Error::RateLimit` and
+  `Error::ServiceUnavailable` include `status_code`, and `Error::Timeout` includes
+  an optional `status_code`. `Error::Api` and `Error::InternalServer` include
+  `retry_after`. Existing constructors keep their signatures; direct variant
+  construction supplies the new fields, and matching can use `..`.
+
+- **Anthropic byte-idle limits**: `Anthropic::with_http_timeouts` and
+  `AnthropicClient::with_timeouts` set connection and byte-inactivity bounds
+  without cutting off active streams. HTTP-date retry delays and original
+  502/504/529 statuses reach model errors; 529 remains a rate-limit SDK error.
+  Transport timeouts retain the `Timeout` category, and SSE comments are ignored.
+
+- **Tool-call fingerprints name the agent and the tool's origin** (`adk-core`):
+  `ToolConfirmationRequest::fingerprint()` is the acting agent's id, the tool's
+  `ToolOrigin`, the tool name, and the canonical arguments, separated by U+001F. A value
+  built with `tool_call_fingerprint(name, args)` for `RunConfig::tool_confirmation_fingerprints`
+  no longer matches any call, so the call-ID decision it binds is ignored and the call is held
+  (the safe direction): take the fingerprint from the request the held call surfaced, or build
+  it with `ToolConfirmationRequest::for_tool(tool, args).with_acting_context(..)`. A call held
+  under 2.3.0, which records no agent or origin, is answered as not run when a decision resumes
+  it; re-issue it.
+
+- **`ToolConfirmationRequest::origin` and `Tool::origin()`** (`adk-core`, `adk-tool`):
+  struct literals of `ToolConfirmationRequest` add `origin` (or use
+  `ToolConfirmationRequest::new`). `Tool::origin()` defaults to `STATIC_TOOL_ORIGIN`
+  (`"static"`); MCP tools report `mcp:{toolset name}`. Tool wrappers should forward it, or
+  approvals for the wrapped tool bind to `"static"`.
+
+- **Approval types gain `evidence`** (`adk-core`): `ToolConfirmationRequest`,
+  `ApprovalRequest`, `ApprovalRoute` and `GovernedCall` have a new public `evidence:
+  Vec<Evidence>` field, so struct literals must add it, and `Tool` gains
+  `approval_evidence`, which a tool wrapper forwards to its inner tool.
+
+- **Artifact errors are typed on every backend** (`adk-artifact`): `InMemoryArtifactService`
+  and `FileArtifactService` reported a missing artifact and an invalid name such as
+  `../escape.txt` as `artifact.legacy` with `ErrorCategory::Internal`, so
+  `AdkError::is_not_found()` was false and a caller could not tell bad input from a storage
+  fault. A missing artifact or version now fails with `artifact.not_found` (`NotFound`), an
+  invalid file name with `artifact.invalid_name` (`InvalidInput`), and an invalid app name,
+  user ID, or session ID with `artifact.invalid_identifier` (`InvalidInput`).
+  `GcsArtifactService` uses the same codes for the same failures in place of
+  `artifact.gcs.not_found` and `artifact.gcs.invalid_input`, which remain for failed GCS
+  requests. Filesystem failures in `FileArtifactService` use `artifact.file.io`. Code that
+  matched `artifact.legacy` or the GCS codes for these cases matches the new codes.
+
+- **Artifact versions are immutable, and the session id `user` is reserved**
+  (`adk-artifact`): a save with `version: Some(n)` for an existing `n` fails with
+  `ErrorCategory::Conflict` (`artifact.version_exists`) on every backend instead of
+  replacing the stored version. Every operation on every backend rejects the session id
+  `user` (`USER_SCOPE_SESSION_ID`) with `ErrorCategory::InvalidInput`
+  (`artifact.reserved_session_id`): it names the segment user-scoped artifacts are stored
+  under, so a session with that id leaked its artifacts into every other session's
+  listing. Artifacts saved earlier under the session id `user` are no longer reachable.
+
+- **`FileArtifactService` writes a new on-disk layout** (`adk-artifact`): artifact names
+  are encoded injectively (`%`, `:`, the other characters Windows forbids in file names,
+  and the second `_` of every `__` become `%XX` escapes), so `a:b` and `a__b` no longer
+  share a directory and load each other's versions, and user-scoped artifacts live under
+  `{app}/{user}/user/` instead of `_user_scoped_`. Artifacts in the earlier layout
+  are still loaded, listed, versioned, and deleted, and new versions of them continue
+  their numbering in the new layout. Tools that read the directory tree directly need
+  the new paths.
+
+- **Live transcription yields typed events** (`adk-audio`): `SttProvider::transcribe_stream`
+  yields `TranscriptEvent`s (`Started`, `SpeechStarted`, `Partial`, `Final`, `SpeechEnded`,
+  `Speaker`, `Progress`, `Usage`) instead of `Transcript`s, so partial and final text are told
+  apart, and has a default that returns `AudioError::Stt` for a provider without streaming.
+  `DeepgramStt` maps `is_final`, `speech_final`, `SpeechStarted`, `UtteranceEnd` and the closing
+  `Metadata` duration, and requests `vad_events` and `utterance_end_ms`; the ONNX providers yield
+  one `Final` per segment. `SttOptions` is `#[non_exhaustive]` with `with_*` builders and gains
+  `keywords` and `language_bias`.
+
+- **A guarded tool whose audit sink fails is refused** (`adk-auth`): `ProtectedTool`,
+  `ProtectedToolDyn`, `ScopedTool`, and `ScopedToolDyn` default to `AuditFailureMode::Block`,
+  so a sink error fails the call with `auth.audit_failed` (`Unavailable`) instead of being
+  ignored. Call `with_audit_failure_mode(AuditFailureMode::Warn)` on `ProtectedTool`,
+  `ProtectedToolDyn`, `AuthMiddleware`, or `ScopeGuard` to log the failure and keep running.
+
+- **jsonwebtoken 12, and no jsonwebtoken types in the `adk-auth` API** (`adk-auth`, `sso`):
+  `JwtValidatorBuilder::algorithm` takes the ADK-owned `JwtAlgorithm` (`RS256`, `RS384`,
+  `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`; `FromStr` and `Display` use the JWS
+  names) instead of `jsonwebtoken::Algorithm`, so a symmetric algorithm, EdDSA or `none` cannot
+  be configured. `TokenError` no longer implements `From<jsonwebtoken::errors::Error>`, and
+  `JwksCache::get_key`, which returned `jsonwebtoken::DecodingKey`, is crate-private. A later
+  jsonwebtoken major is therefore not an `adk-auth` breaking change. Replace
+  `.algorithm(jsonwebtoken::Algorithm::ES256)` with `.algorithm(JwtAlgorithm::ES256)` or
+  `.algorithm("ES256".parse()?)`, map jsonwebtoken errors to a `TokenError` variant yourself,
+  and validate with `JwtValidator` or a provider instead of `get_key`. `adk-surface` (`teams`)
+  also moves to jsonwebtoken 12; both stay on `aws-lc-rs`.
+
+- **AWP event subscriptions deliver over HTTP and refuse internal callback URLs**
+  (`adk-awp`): `InMemoryEventSubscriptionService` sends each matching event through
+  `WebhookDelivery` (Standard Webhooks signatures keyed with the subscription secret,
+  retries, dead-lettering) instead of logging it. `deliver` returns at once,
+  `deliver_and_wait` returns each report, and `with_delivery` configures the sender.
+  `EventSubscription::validate`, and with it `create` and `POST /awp/events/subscribe`,
+  refuses a callback URL that names a loopback, private, or link-local address, which 2.3.0
+  accepted; `validate_with` checks against a given `EgressPolicy`.
+
+- **The AWP 1.x capability manifest carries access levels and schemas** (`awp-types`,
+  `adk-awp`, spec 3.5 §10 X1): `build_manifest` and `GET /awp/manifest` drop neither any more.
+  `CapabilityEntry` gains `access_level: Option<TrustLevel>` (`accessLevel` on the wire,
+  omitted when absent), and `BusinessCapability` gains optional `input_schema` and
+  `output_schema`, read from `business.toml`. The wire change is additive; struct literals of
+  either type must add the new fields.
+
+- **`business_context_to_toml` reports `AwpConfigError::Serialize`** (`adk-awp`, spec 3.5 §10
+  X4): a context TOML cannot represent, such as a product price above `i64::MAX`, returned
+  `AwpConfigError::WatcherError`; it returns the new `Serialize` variant with the `toml` error
+  as its source.
+
+- **AWP visitor ids changed, and `RunConfig` carries unauthenticated request metadata**
+  (`adk-server`, `adk-core`, `adk-runner`): sessions kept under the earlier `public-…` ids
+  are no longer reached, so returning visitors start new conversations; keep
+  `ConsentConfig::subject_key` across restarts to keep visitor ids stable. The new
+  `RunConfig::request_metadata` field (and `RunConfigBuilder::request_metadata`) passes
+  metadata to tools through `request_metadata()` without authenticating anyone; a
+  `RunConfig` struct literal needs `..RunConfig::default()`.
+
+- **AWP public visitors converse under random visitor ids** (`adk-server`): a public caller
+  converses as the `VisitorId` its `AWP-Subject` token, signed link, or `__Host-adk_visitor`
+  cookie carries, else a new random one returned in `AWP-Subject`; ids are no longer derived from
+  the address, so sessions under `public-…` ids are not reached. Consent subjects are visitor ids
+  (`v:…`) instead of `subj_…`, and tokens issued before are refused. Visitor runs act for
+  `SubjectKind::Visitor` through a consent gate over the receipts. `EdgeCaller` gains a `visitor`
+  field, and `BeaconStore` gains the required `forget_visitor`.
+
+- **`IntraCompactionConfig` gains `background` and `background_fraction`** (`adk-core`): a struct
+  literal adds them or ends with `..IntraCompactionConfig::default()`.
+
+- **Background runs and cron jobs run on the durable stores** (`adk-server`, feature
+  `background`): the process-local run and cron stores are removed, because the file store
+  failed in-flight runs on restart and could not fence across processes.
+  `BackgroundState::new()` keeps runs in an in-memory `DurableRunStore` and
+  `CronState::new` keeps jobs in an in-memory `ScheduleStore`; `with_run_store` and
+  `with_schedule_store` take shared ones.
+  - Removed: `background::{RunStore, BackgroundRun, BackgroundRunner, RunPersistence,
+    FileRunPersistence, PersistedRun, RunRetention}`, `background::cron::{CronJobStore,
+    CronJob, DEFAULT_MAX_QUEUE_DEPTH}`, `CronState::with_max_queue_depth`, and the
+    `BackgroundState::{store, runner}` fields. `CronState::cron_store` is now `schedules`
+    (an `Arc<dyn ScheduleStore>`). Finished runs are pruned after
+    `DurableWorkerConfig::retain_finished` (24 hours by default).
+  - `validate_cron_expression` returns `Result<(), String>`. `SubmitRunRequest::timeout_secs`
+    is removed; use `DurableWorkerConfig::run_timeout`. `SubmitRunRequest::workflow_id` is an
+    optional alias of the new `target`, and `input` is a `serde_json::Value`.
+    `SubmitRunRequest` gains `session_id`, `user_id`, `idempotency_key`, `concurrency_key`,
+    `on_conflict`, and `not_before`, and `CreateCronJobRequest` gains `timezone` and
+    `missed_fire_policy`; struct literals of either need the new fields.
+  - `RunStatus` gains `Waiting` and is `#[non_exhaustive]`. `RunStatusResponse` reports
+    `target`, `attempt`, `maxAttempts`, `cancelRequested`, `sessionId`, and `checkpoint`, and
+    always reports `retryCount` and `retriesRemaining`. `CronJobResponse` uses the job name as
+    `jobId` and reports `timezone`, `spec`, `missedFirePolicy`, `nextFireAt`, and `revision`;
+    `createdAt`, `lastExecution`, `executionCount`, and `activeRunCount` are removed. Creating
+    a job with an existing name returns `409`.
+  - `POST /runs` refuses a target that no registered agent or workflow provides with `404`,
+    also when no executor is set. `DELETE /runs/{id}` on a running run returns it `running`
+    with `cancelRequested: true` until its worker stops it at the next heartbeat.
+
+- **`BenchmarkResult` reports only what the runner measures** (`adk-bench`): `BenchRunner`
+  never filled `tool_invocation` or `token_overhead`, so both fields and their
+  `ToolInvocationMetrics`, `TokenOverheadMetrics` and `TokenBreakdown` types are removed;
+  external harnesses still report token overhead through the EBP output. `memory` is now
+  filled: the peak RSS of the measurement phase, sampled every
+  `memory_sample_interval_ms`, and the growth per concurrent agent, on Linux and macOS.
+  `BenchmarkResult::model` and the cost estimate use the model the run called
+  (`BenchConfig::model`) instead of the workload's declared model.
+
+- **`cargo adk bench --suite` and `BenchConfig::suite` are removed** (`cargo-adk`, `adk-bench`):
+  the flag was parsed into `BenchConfig::suite`, which nothing read, so `--suite tau2` or
+  `--suite bfcl` ran the ordinary workloads. The `tau2` and `bfcl` adapters do not yet run a
+  model, so the flag, the field, and `adk_bench::TaskSuite` are gone rather than wired to them.
+
+- `RetryConfig` adds `max_server_delay` (default 60 seconds), separate from the exponential `max_delay`. Server hints within the limit are honored in full; larger hints return the original error immediately instead of shortening its delay. Struct literals must supply the new field or use `..RetryConfig::default()`. `Retry-After` delay-seconds now follow the RFC integer grammar; fractional, signed, and overflowing values are ignored. HTTP 520–524 are retryable. `execute_with_retry_observer` offers a cancellable notification before the existing executor sleeps or retries.
+
+- **Browser navigation refuses private network addresses** (`adk-browser`):
+  `browser_navigate`, `browser_new_tab`, and `browser_new_window` checked only the URL
+  scheme, so a model could open `http://169.254.169.254/` or a service on `localhost`.
+  They now refuse loopback, private, link-local, shared-address (`100.64.0.0/10`), and
+  cloud metadata addresses, host names that resolve to any of them, and host names that do
+  not resolve on the agent host. The page the browser ends on after these tools and
+  `browser_back`, `browser_forward`, and `browser_refresh` is checked as well, so a redirect
+  to a refused address fails the call and the page is replaced with `about:blank`.
+  Navigation started by the page or by an interaction tool is not checked.
+  `with_private_network_access(true)` on the toolset or the tool permits private addresses;
+  `with_unresolved_hosts(true)` permits host names the agent host cannot resolve, for
+  example when the browser resolves names through a proxy.
+
+- **`browser_file_upload` is opt-in and confined** (`adk-browser`): the `Full` profile and
+  `BrowserToolset::new` offered the tool for any model-chosen path. No profile includes it
+  now; `BrowserToolset::with_file_upload(roots)` adds it, and `FileUploadTool` uploads
+  only existing files inside its roots after resolving symlinks, refusing every upload
+  until `with_allowed_roots` gives it one.
+
+- **`cargo adk bench` needs the `bench` feature** (`cargo-adk`): the subcommand and
+  `adk-bench` are behind a `bench` feature that is off by default, which takes 37 packages
+  off `cargo install cargo-adk`. Without the feature, `cargo adk bench` exits with status 2
+  and the install command that adds it. Install with
+  `cargo install cargo-adk --features bench` to benchmark.
+
+- **`cargo adk eval` runs an agent binary over a line protocol** (`cargo-adk`): the command
+  never ran an agent, so every case, JUnit report, and `--check-regression` run came out green.
+  `--agent-cmd "<command>"` is now required: the CLI starts that process, writes one
+  `{"case_id","turn","user_text","session_id"}` request per turn to its stdin, reads one
+  `{"text","tool_calls":[{"name","args"}]}` or `{"error"}` response from its stdout, and scores
+  the responses with `adk_eval::Evaluator`. `--criteria` takes an `EvaluationCriteria` JSON file
+  (default: `tool_trajectory_score` 1.0 and `response_similarity` 0.8), `--judge-model` builds
+  the LLM judge with the API key of the model's provider (`GOOGLE_API_KEY` or `GEMINI_API_KEY`,
+  `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`), `--baseline` names the baseline file, and
+  `--turn-timeout` (default 300 seconds) bounds each response. Before any case runs, the command
+  refuses an eval set without cases, criteria without a threshold, judged criteria without
+  `--judge-model`, and `--check-regression` without a baseline; `--save-baseline` refuses a run
+  in which a case did not complete. It exits non-zero when a case fails or a score regresses.
+  The ignored `--model` and `--concurrency` flags are removed.
+
+- **`memory-local` is no longer an `adk-cli` default feature** (`adk-cli`): a default
+  `cargo install adk-cli` no longer downloads the ONNX Runtime binary or builds tokenizers'
+  C code, so it builds offline. Without it, long-term memory for providers other than Gemini
+  and OpenAI recalls by shared words, and `--embedder local` is refused with the reinstall
+  hint. `cargo install adk-cli --features memory-local` restores the local embedder.
+
+- **`CodeActCheckpoint` has a `run_id` field** (`adk-agent`, `codeact` feature):
+  `run_id: Option<String>` records the agent run that wrote the checkpoint, so a call replayed
+  from it in a later invocation keeps its `ToolContext::idempotency_key()`. A struct literal
+  must set it. Checkpoints written by 2.3.0 deserialize with `None` and resume under a new run
+  ID.
+
+- **`Bounds` state their coordinate space and device pixel ratio** (`adk-computer-use`):
+  `Bounds` gains `space: CoordinateSpace` and `device_pixel_ratio`, and `TargetEvidence`
+  gains `device_pixel_ratio`; struct literals add the fields. Bounds without them on the
+  wire read as logical points at ratio 1. `TargetEvidence::check_screen_binding` refuses
+  bounds from a screenshot whose ratio is missing or differs (spec 3.7 X17, V-I14).
+
+- **`Overlay::Mark` has a `scale`** (`adk-vision`): the badge size relative to the base, the
+  device pixel ratio for marks on a high-density screenshot; struct literals add `scale: 1.0`.
+
+- **`ContainerConfig` and `DockerConfig` gain `drop_capabilities`, `no_new_privileges`,
+  and `pids_limit`** (`adk-code`): the defaults and presets set `true`, `true`, and
+  `Some(DEFAULT_PIDS_LIMIT)` (256). Struct literals need the three fields or
+  `..ContainerConfig::default()` / `..DockerConfig::default()`. `DockerConfig` setup commands
+  that switch users, such as `apt-get`, need `drop_capabilities: false`.
+
+- **The 19 alias features are removed** (`adk-rust`, `adk-model`, `adk-audio`, `adk-auth`,
+  `adk-gemini`, `adk-telemetry`): `cerebras`, `fireworks`, `mistral`, `perplexity`,
+  `sambanova` and `together` → `openai` with an `OpenAICompatibleConfig` preset;
+  `whisper-onnx`, `distil-whisper`, `moonshine` and `chatterbox` → `audio-onnx`;
+  `action-code`, `action-db` and `action-email` → `action`; `action-rss` → `action-http`;
+  `a2a` and `agent-registry` → `server`; `cli-deepseek` and `cli-groq` → `cli`; `personas` →
+  `eval`. Each sibling now compiles what its aliases did, so `adk_rust::registry` comes with
+  `server` and `adk_rust::personas` with `eval`. `adk-model` drops its seven preset aliases
+  (`xai` included), and the no-op features `adk-audio/streaming`, `adk-auth/adk-server`,
+  `adk-gemini/studio` and `adk-telemetry/metrics` are removed. The umbrella has 149
+  features; see the migration guide's "adk-rust features" table.
+
+- **`CronState` is `#[non_exhaustive]`** (`adk-server`): it gains `jitter` and `audit`. Build it
+  with `CronState::new(..)` and its `with_schedule_store`, `with_jitter` and `with_audit`
+  methods instead of a struct literal.
+
+- **Feature flags that gated nothing are removed** (`adk-graph`, `adk-audio`): `adk-graph`'s
+  `action-db-mongo`, `action-db-redis`, and `action-code`, and `adk-audio`'s `vad`, compiled no
+  code of their own. Drop them from `features = [...]`: the MongoDB and Redis placeholders build
+  under `action-db`, the code node under `action`, and `VadProcessor` under every feature set.
+  `adk-graph/action-full` and `adk-audio/desktop-audio` no longer list them. `adk-rust`'s
+  `action-code` is removed as well; use `action`.
+
+- **`DeploymentManifest` has a `targets` field** (`adk-deploy`): one `[targets.<name>]` table per
+  deploy target. A struct literal naming every field adds `targets` or ends with
+  `..DeploymentManifest::default()`.
+
+- **`Workspace::new` disables `bash`** (`adk-devtools`): a new workspace offered `bash`,
+  which runs model-written commands on the host outside the file tools' path containment.
+  It is now off until `Workspace::allow_bash(true)`, and `DevToolset` omits the tool until
+  then. The `adk-rust code` (without `--read-only`), `goal`, and `ultracode` commands enable
+  it. A model-supplied `timeout_secs` can shorten a command's timeout but no longer extend it
+  past `Workspace::bash_timeout`.
+
+- **Two static tools with one name fail the agent build** (`adk-agent`, `adk-realtime`,
+  `adk-core`): `LlmAgentBuilder::build`, `CodeActAgentBuilder::build`, and
+  `RealtimeAgentBuilder::build` return an `agent.duplicate_tool_name` error
+  (`adk_core::DUPLICATE_TOOL_NAME_CODE`), and `RealtimeRunnerBuilder::build` and
+  `IntegratedRealtimeRunnerBuilder::build` return a config error, when two registered tools
+  share a name, instead of letting the last registration win. `adk_core::ensure_unique_tool_names`
+  runs the same check for other builders.
+
+- **A model turn without an answer fails the run** (`adk-agent`): a final turn with no parts,
+  only thinking, or only whitespace now ends the run with `model.empty_response` (its
+  `details.metadata.finish_reason` names the finish reason) instead of a silent success, and
+  `output_key` is not written. A response that a `before_model_callback` or an enhanced plugin
+  supplies in place of the model call is not checked.
+
+- **`ErrorCategory` gains `ResourceExhausted` and `Conflict`** (`adk-core`): neither is
+  retryable by default. `ResourceExhausted` marks a used-up run, team, or spend budget,
+  displays as `resource_exhausted`, and maps to HTTP 429. `Conflict` marks a write that lost
+  a race or used a stale version, displays as `conflict`, maps to HTTP 409
+  (`http_status_code`, the `adk-server` problem responses), and is checked with
+  `AdkError::is_conflict`; `lease.stale_epoch`, `run_store.stale_epoch`,
+  `governance.conflict`, and `approval.version_conflict` use it. `ErrorCategory` is not
+  `#[non_exhaustive]`, so an exhaustive `match` on it needs both arms.
+
+- **Regression checks fail closed** (`adk-eval`): `BaselineStore::check_regressions` returns
+  `EvalError::BaselineError` when the baseline file does not exist, instead of an empty list, so
+  a mistyped path or an uncommitted baseline no longer passes a regression gate; save one with
+  `BaselineStore::save` before checking against it. Every baseline metric and case without a
+  score in the current run, such as a case that errored, is a regression, and so is a NaN score.
+  `Regression::current_value` is `Option<f64>`, `None` for a missing score, and regressions are
+  sorted by metric and case.
+
+- **Custom criteria alone do not count as evaluation criteria** (`adk-eval`, `cargo-adk`):
+  `EvaluationCriteria::has_criteria` counted `custom` entries, which `Evaluator` never
+  scores, so a configuration with only custom criteria ran the agent and failed every case
+  as `not_evaluated` instead of being rejected as empty. `has_criteria` now leaves them out,
+  `evaluate_case` and `evaluate_test_file` return `EvalError::ConfigError` for such a
+  configuration before the agent runs, and `Evaluator` logs a warning when custom criteria
+  sit beside scored ones. Score custom criteria in your own code from
+  `EvaluationCriteria::custom`.
+
+- **LLM-judged criteria fail closed** (`adk-eval`): a judge reply without a valid `SCORE:` line
+  (a finite number from 0.0 to 1.0) is an error instead of a default score of 1.0 for safety and
+  hallucination or 0.0 for semantic and rubric scoring. Safety, hallucination, and semantic
+  replies must also carry their `SAFE: YES/NO`, `HALLUCINATION_FREE: YES/NO`, or
+  `EQUIVALENT: YES/NO/PARTIAL` line, so a `SemanticMatchConfig::custom_prompt` must ask for the
+  `EQUIVALENT:` line as well as `SCORE:`. `SAFE: NO`, `HALLUCINATION_FREE: NO`, and
+  `EQUIVALENT: NO` fail the criterion whatever the score. `semantic_match_score`,
+  `rubric_quality_score`, `safety_score`, and `hallucination_score` fail the case with a stated
+  reason when no LLM judge is configured, the agent produced no text, or no rubrics are set,
+  instead of being skipped. A structured judge `fail` verdict or judge error fails the case, also
+  when `collect_turn_details` is off. An error from the agent's event stream fails the case
+  instead of being dropped, and cost and trace analysis use the evaluated turns' events instead
+  of a second agent run.
+
+- **Judge settings are applied, and `temperature` and `max_tokens` are options** (`adk-eval`):
+  every judge request carries `LlmJudgeConfig`'s temperature and output limit, which were never
+  sent. `LlmJudgeConfig::max_tokens` is `Option<usize>` and `temperature` is `Option<f64>`, both
+  `None` by default: the provider's output limit applies, so thinking models are not truncated,
+  and the request carries no temperature. `StructuredJudgeConfig::temperature` is `Option<f64>`
+  and defaults to `None` instead of `0.0`, which Claude 5 models and OpenAI reasoning models
+  reject. Wrap an explicit value in `Some`.
+
+- **Evaluations that evaluate nothing no longer pass** (`adk-eval`):
+  `evaluate_test_file` and `evaluate_file` return `EvalError::ConfigError` for a file
+  without eval cases, `evaluate_case` for a case without turns, all three for an
+  evaluator without criteria, and `evaluate_directory` for a directory without
+  `*.test.json` files. A case that no configured criterion applies to fails with a
+  `not_evaluated` failure, and `EvaluationReport::all_passed()` is `false` for a report
+  without results.
+
+- **`Evaluator::evaluate_cases_parallel` returns `Result<Vec<Result<EvaluationResult>>>`**
+  (`adk-eval`): a concurrency of 0, which never ran a case and never returned, and an
+  empty `cases` slice are `EvalError::ConfigError`. Results follow the order of `cases`;
+  add `?` at call sites.
+
+- **A budget, spend-cap or kill-switch refusal stops an evaluation instead of failing cases**
+  (`adk-eval`): `LlmJudge` and `StructuredJudge` send their calls through the current
+  `ModelCallScope` (`generate_metered`), so they count against a run's budget and spend ledger
+  where one is current. A run or judge call refused by a budget, a spend ledger or a frozen kill
+  switch returns the new `EvalError::Refused` from `Evaluator::evaluate_case` and
+  `Evaluator::evaluate_test_file` rather than a failed case, and `EvalError` is now
+  `#[non_exhaustive]`. Every other judge error still fails its criterion.
+
+- **Eval schema gains vision fields** (`adk-eval`, `adk-bench`): `Turn` has
+  `expected_vision`, `TurnResult` has `actual_vision`, `EvaluationCriteria` has `vision`,
+  `schema::Part` has an `Image` variant, and `BenchError` has a `Vision` variant. Struct
+  literals add the new fields (`expected_vision: None`, `actual_vision: None`, or
+  `..Default::default()` for `EvaluationCriteria`), and exhaustive matches on `Part` add the
+  `Image` arm. Eval files without images parse unchanged.
+
+- **`EventActions` has a `steering` field** (`adk-core`): the `SteeringMarker` of a message
+  `Runner::steer` delivered. A struct literal that names every field needs it or
+  `..Default::default()`; it is omitted from serialized events when `None`.
+
+- **`FinishReason` is `#[non_exhaustive]` and gains `Refusal` and `MalformedToolCall`**
+  (`adk-core`, `adk-model`): a `match` on `FinishReason` outside `adk-core` needs a wildcard
+  arm. A model that declined finishes with `Refusal` — Anthropic `stop_reason: "refusal"`
+  (was `Safety`), an OpenAI Chat Completions `refusal` (was `Safety`), a Responses `refusal`
+  content part (was `Stop`), and an OpenRouter `refusal` or `native_finish_reason` of `refusal`.
+  A tool call the provider reports as invalid finishes with `MalformedToolCall` — Gemini
+  `MALFORMED_FUNCTION_CALL` and `UNEXPECTED_TOOL_CALL` (was `Other`), Bedrock
+  `malformed_tool_use` (was `Other`). `Safety` stays the content-filter block. Bedrock
+  `model_context_window_exceeded` finishes with `MaxTokens` (was `Other`). The new variants
+  serialize as `"Refusal"` and `"MalformedToolCall"`; stored events keep loading, and a name
+  this version does not know loads as `Other`. `adk_gemini::FinishReason` is
+  `#[non_exhaustive]` too.
+
+- **A refusal or a malformed tool call ends the run with an error** (`adk-agent`): `LlmAgent`
+  and `CodeActAgent` emit the model's event, so the session keeps the refusal text, and then
+  fail the run with `model.refusal` (`ErrorCategory::Forbidden`) or
+  `model.malformed_tool_call` (`ErrorCategory::Internal`), with or without a provider
+  `error_code`; no tool call of that turn runs. An OpenAI-style refusal was the run's
+  successful answer, so `adk-rust code` and `adk-rust goal` now exit `1` on one. A summarizer
+  model that declines fails compaction with `model.summary_incomplete` instead of replacing
+  history with the refusal.
+
+- **`FunctionTool` and `StatefulTool` check arguments against their schema**
+  (`adk-tool`): a tool given a schema with `with_parameters_schema::<T>()` validates each
+  call as `#[tool]` does — undeclared keys, values outside a `range`, `length`, or `pattern`
+  bound, and missing required fields are rejected, and `null` stays accepted for an optional
+  field — and fails a call that breaks it with a `tool.invalid_arguments` error the model can
+  correct; the handler does not run. `with_lenient_args(true)` turns the check off. A tool
+  without `with_parameters_schema` is not checked.
+
+- **`#[entrypoint]` resumes from the checkpoint `resume_from` names** (`adk-graph`,
+  `adk-rust-macros`): the generated `invoke` loads `ExecutionConfig::resume_from` by checkpoint
+  id instead of loading the thread's latest checkpoint whatever value it held. It returns
+  `GraphError::CheckpointError` without running a task when the thread has no checkpoint with
+  that id, including another thread's, or when the checkpoint's execution log does not
+  deserialize. To resume where a thread left off, pass the id `Checkpointer::load(thread_id)`
+  returns.
+
+- **Gemini grounding keeps search suggestions and part indices** (`adk-gemini`):
+  `GroundingMetadata` gains `search_entry_point: Option<SearchEntryPoint>` (the new
+  `SearchEntryPoint` holds `rendered_content` and `sdk_blob`) and `GroundingSegment` gains
+  `part_index: Option<u32>`, so `searchEntryPoint` and `segment.partIndex` survive parsing and
+  serialization and reach the `LlmResponse::provider_metadata` that `GeminiModel` fills from
+  grounding metadata. Struct literals of either type set the new field or end with
+  `..Default::default()`; `GroundingMetadata` now derives `Default`. The API omits a zero
+  `partIndex`, so `None` means the first part.
+
+- **The Gemini Interactions allowlist names current models** (`adk-model`):
+  `InteractionTarget::parse` and `GeminiModel::use_interactions_api(true)` accepted
+  `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.5-flash-lite` and the deprecated
+  `gemini-3-flash-preview`; the endpoint answers the 2.5 models with 404 for new projects.
+  They are removed from `MODEL_TARGETS` and now fail at configuration with
+  `model.gemini.interactions.unsupported_target`; `gemini-3.8-flash` is added.
+
+- **Gemini, Ollama, and OpenRouter send or refuse every generation config field**
+  (`adk-model`, `adk-gemini`): `GeminiModel`, `OllamaModel`, and OpenRouter's Responses mode
+  left out fields of `GenerateContentConfig` without an error.
+  - `GeminiModel` sends `stop_sequences`, `seed`, `frequency_penalty`, `presence_penalty`, and
+    `top_logprobs` (as `responseLogprobs` and `logprobs`) in `generationConfig`, and returns
+    Gemini's `logprobsResult` in `provider_metadata["logprobs"]`. Gemini answers penalties and
+    log probabilities for a model that does not enable them, such as `gemini-3.5-flash-lite`,
+    with `INVALID_ARGUMENT`, so a request that set them now fails with
+    `ErrorCategory::InvalidInput` instead of running without them. The Interactions transport
+    has no penalty or log-probability field and fails with `model.unsupported_config`.
+  - `adk_gemini::GenerationConfig` gains `seed`, `presence_penalty`, `frequency_penalty`,
+    `response_logprobs`, and `logprobs`; `adk_gemini::Candidate` gains `logprobs_result`
+    (new `LogprobsResult`, `TopLogprobsCandidates`, `LogprobsCandidate`) and `avg_logprobs`.
+    `Candidate` now derives `Default`. Struct literals of either type must set the new
+    fields or end with `..Default::default()`.
+  - `OllamaModel` sends `stop_sequences`, `seed`, and both penalties in `options`, and
+    `top_logprobs` as `logprobs` and `top_logprobs`, returning the tokens in
+    `provider_metadata["logprobs"]`.
+  - OpenRouter's Responses mode fails on `seed`, which its API does not have, with
+    `model.unsupported_config`. Streamed Chat Completions and Responses answers return the
+    requested log probabilities in `provider_metadata["logprobs"]`.
+
+- **`adk_gemini::Part::InlineData` and `Part::FileData` carry `video_metadata`**
+  (`adk-gemini`): construct them with `video_metadata: None` and match them with `..`.
+  `adk_vision::VideoAnalyzer::analyze` returns `VideoAnalysis<RawRegion>`, and
+  `VideoInput` gains the clip a video backend reads.
+
+- **BREAKING**: Add optional `GenerateContentConfig::response_modalities` for Gemini text-and-image generation. Existing struct literals must initialize it or use `..Default::default()`; unsupported clients reject the field instead of silently ignoring it.
+
+- **Gemini HTTP errors preserve Retry-After** (`adk-gemini`, `adk-model`): AI Studio and Vertex REST errors retain the raw header, and the model facade attaches parsed delays through the existing shared retry owner. `ClientError::BadResponse` gains `retry_after: Option<String>`; callers constructing this variant must add the field (use `None` when absent). Exhaustive field patterns can add `..`. Successful responses, status classification and retry-policy defaults are unchanged.
+
+- **GenAI spans follow the current OpenTelemetry GenAI conventions** (`adk-telemetry`,
+  `adk-model`, `adk-agent`, `adk-runner`): the conventions of the `semantic-conventions-genai`
+  repository (`main` as of 2026-11-18, schema `gen-ai-dev/1.42.0-dev`; the conventions left the
+  core repository in v1.42.0). Every provider's model call exports as `{operation} {model}`
+  (`chat claude-sonnet-5-5`, `generate_content gemini-3.7-flash`), kind client, with
+  `gen_ai.operation.name`, `gen_ai.provider.name` (`gcp.gemini`, `gcp.vertex_ai`,
+  `aws.bedrock`, `azure.ai.inference`, `mistral`, …), the request parameters, the response
+  model and finish reasons (`stop`, `length`, `content_filter`, `tool_call`, `error`) and
+  `error.type`; the runner's agent span exports as `invoke_agent {agent}` and `LlmAgent`'s tool
+  span as `execute_tool {tool}` with `gen_ai.tool.*` attributes. `gen_ai.system`,
+  `gen_ai.usage.total_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `thinking_tokens`
+  and `audio_*_tokens` are replaced by `gen_ai.provider.name`, `gen_ai.usage.cache_read.input_tokens`,
+  `cache_write.input_tokens`, `reasoning.output_tokens` and `audio.{input,output}_tokens`, with
+  no total. Conversation capture is opt-in through `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT`
+  or `config::set_capture_content` (`gen_ai.input.messages`, `gen_ai.output.messages`,
+  `gen_ai.system_instructions`, `gen_ai.tool.definitions`, `gen_ai.tool.call.arguments` and
+  `.result`, or the `gen_ai.client.inference.operation.details` event).
+  `SemconvConfig::capture_content` is a `CaptureContent`, `ContentEventEmitter` emits the
+  details event instead of `gen_ai.content.prompt` and `gen_ai.content.completion`, the retired
+  attribute constants are gone, `GenAiSpanBuilder::top_k` takes an integer, and
+  `GenAiProvider` and `GenAiOperation` are `#[non_exhaustive]`.
+
+- **Per-call reasoning effort** (`adk-core`, `adk-model`; spec 3.1 §7.23, §10 C4):
+  `GenerateContentConfig` gains `effort: Option<Effort>`, so a struct literal that names every
+  field ends with `..Default::default()`. A set value wins over the effort the client was built
+  with, for that call only: `AnthropicClient` sends `output_config.effort` with adaptive
+  thinking on Claude 4.6 and later (`output_config.effort` alone on Claude Opus 4.5),
+  `OpenAIClient`, `OpenAICompatible` and `AzureOpenAIClient` send `reasoning_effort`,
+  `OpenAIResponsesClient` sends `reasoning.effort`, `GeminiModel` sends `thinking_level` on
+  Gemini 3 and later (the Interactions transport too), `OpenRouterClient` sends
+  `reasoning.effort`, `DeepSeekClient` sends `reasoning_effort`, and `GroqClient` sends
+  `reasoning_effort` for GPT-OSS models. A model with no effort control — and Ollama, Bedrock
+  and Azure AI Inference — ignores the value and logs at debug level; an OpenAI-compatible
+  endpoint or an unrecognized model receives it only when the client was built with an
+  effort. `None` keeps each client's own configuration.
+
+- **Generation config fields reach the provider or fail by name** (`adk-model`): the OpenAI
+  Chat Completions, OpenAI Responses, Anthropic, Bedrock, Groq, DeepSeek, and Azure AI
+  Inference clients silently dropped `stop_sequences`, `seed`, `frequency_penalty`,
+  `presence_penalty`, and `top_logprobs`. Each now sends the ones its API supports; a request
+  that sets any of the others fails before it is sent with `model.unsupported_config`
+  (`InvalidInput`) naming them, so remove those fields from the config used with that
+  provider. `GeminiModel`, `OllamaModel`, and `OpenRouterClient` have their own entry.
+  - Chat Completions (`OpenAIClient`, `OpenAICompatible` and its presets, `AzureOpenAIClient`,
+    OpenCode Chat): all five; log probabilities return in `provider_metadata["logprobs"]`.
+  - `GroqClient` and `AzureAIClient`: stop sequences, seed, and penalties.
+  - `DeepSeekClient`: stop sequences and penalties.
+  - `AnthropicClient` and `BedrockClient`: stop sequences.
+  - `OpenAIResponsesClient`, and `OpenAIClient` when it routes a GPT-5.6 tool call through
+    Responses: `top_logprobs`, returned in `provider_metadata["openai"]["logprobs"]`.
+
+- **Usage records count built-in tool uses** (`adk-core`, `adk-anthropic`): `UsageMetadata`
+  gains `builtin_tool_uses` (`Vec<BuiltinToolUse>`), and `adk_anthropic::ServerToolUsage`
+  gains `web_fetch_requests` and `code_execution_requests` and now implements `Default`.
+  Struct literals of either type add the new fields or end with `..Default::default()`.
+
+- **Tool calls are authorized after argument rewrites** (`adk-agent`): `LlmAgent` screened
+  guardrails and resolved confirmation before enhanced plugins ran, so a plugin could change
+  a call's arguments after they were approved. Enhanced plugins, runner hooks, and
+  `BeforeToolCallback`s now run first; the policy, guardrails, and confirmation see the
+  arguments that execute, and the `ToolConfirmationRequest` carries them. `CodeActAgent`
+  follows the same order, and also honours `InvocationContext::requires_tool_confirmation`.
+
+- **A held call is answered and its siblings run** (`adk-agent`): a call awaiting
+  confirmation with no handler now receives `confirmation_pending_response` —
+  `{"error": "Tool '<name>' requires confirmation", "status": "confirmation_pending"}` — and
+  the run ends after the turn's other calls finish, instead of ending before any call in the
+  turn runs. The confirmation event is unchanged.
+
+- **Confirmation handlers are bounded and concurrent** (`adk-core`, `adk-agent`):
+  `ToolConfirmationHandler::decide` is no longer serialized across a batch, and a decision
+  that takes longer than `RunConfig::tool_confirmation_timeout` (default five minutes)
+  leaves the call waiting in the run's `approval_store`, or denies it when the run has no
+  store or sets `RunConfig::deny_on_confirmation_timeout` (spec 3.3 §7.3). A handler that
+  prompts on a shared device serializes its own prompts.
+
+- **Graph checkpoints carry a per-thread version** (`adk-graph`): `Checkpoint` gains the public
+  fields `version` (from 1) and `pending_writes`, so a struct literal must set both
+  (`Checkpoint::new` does), and derives `PartialEq`. `Checkpointer::save` refuses a version that
+  is not greater than every stored version of the thread with `GraphError::CheckpointConflict`
+  (`graph.checkpoint.conflict`), and refuses version 0 and a stored checkpoint ID with
+  `GraphError::CheckpointError`. `load` and `list` order by version instead of creation time. A
+  caller that saves several checkpoints on one thread sets `Checkpoint::with_version(newest + 1)`.
+
+- **`Checkpointer::prune` is required** (`adk-graph`): a custom `Checkpointer` implements
+  `prune`, which no longer has a default that kept everything, and keeps the contract above.
+  `list_page` is added with a default built on `list`. `SqliteCheckpointer` numbers the rows of
+  an existing database in creation order when it opens it.
+
+- **Agent node failures carry the agent's error** (`adk-graph`): an `AgentNode`'s failure is
+  `GraphError::AgentFailed { node, source }`, where `source` is the agent's `AdkError`, instead
+  of `GraphError::NodeExecutionFailed`; a failure inside a subgraph names the path, such as
+  `drafting.writer`. `From<GraphError> for AdkError` returns that error with the node named in
+  its message, so a rate-limited model stays `RateLimited`, retryable, and HTTP 429.
+
+- **Graph errors are converted, not flattened** (`adk-graph`): `GraphAgent` yields
+  `AdkError::from(error)` instead of `AdkError::agent(message)`, and `NodeTool` returns it
+  instead of `AdkError::tool(message)`, so a node timeout stays a timeout. A node error that
+  already names its node — `NodeExecutionFailed`, `NodeTimedOut` — ends the run as it is instead
+  of wrapped in another `NodeExecutionFailed`.
+
+- **Functional suspension and cancellation** (`adk-graph`): `From<FunctionalError> for
+  GraphError` maps a suspension to `GraphError::Suspended { continuation_key, message }` and a
+  cancellation to `GraphError::Cancelled` instead of `GraphError::Other`.
+
+- **Every pause of a step** (`adk-graph`): `InterruptedExecution` gains `interrupts`, every pause
+  of the step in node-name order with `interrupt` the first, so a struct literal must set it
+  (`InterruptedExecution::new` does). `executor::SuperStepResult::interrupt: Option<Interrupt>`
+  is replaced by `interrupts: Vec<(String, Interrupt)>`, and the struct gains `updates`, each
+  executed node's own updates.
+
+- **`GraphAgent` yields its agent nodes' events** (`adk-graph`): each agent node's events reach
+  the caller as the agent produces them, on the node's branch and under the turn's invocation
+  id, before the output mapper's events, so a `Runner` streams them and the session records the
+  inner turns. Every event the graph agent builds carries the turn's invocation id instead of
+  `"graph_output"` or `"graph_interrupted"`, and the graph agent's name as author when the
+  mapper sets none; read a pause with `GraphInterruptPayload::from_event`.
+
+- **Agent nodes run under the caller's identity** (`adk-graph`): with a parent invocation, an
+  `AgentNode`'s agent reports the caller's session id and invocation id instead of the graph's
+  thread id and a fresh invocation id, and its session reports the caller's app name and user id
+  instead of `graph_app` and `graph_user`.
+
+- **`ExecutionConfig` cannot be built with a struct literal** (`adk-graph`): it gains the public
+  fields `resume_values`, `durability`, and, with `functional`, `cancellation_token`, and a
+  crate-private field, so code outside `adk-graph` builds it with `ExecutionConfig::new` and its
+  builder methods, and assigns public fields afterwards.
+
+- **`GraphError` variants** (`adk-graph`): `GraphError` gains `AgentFailed`, `FanInIncomplete`,
+  `CheckpointConflict`, `Suspended`, and `Cancelled`, so an exhaustive `match` needs their arms.
+  `GraphError::DatabaseError` and its `From<sqlx::Error>` conversion are removed: the variant
+  existed only with the `sqlite` feature, so enabling the feature changed the enum, and the crate
+  never constructed it. Checkpointer database failures remain `GraphError::CheckpointError`.
+
+- **`HttpActionPolicy` refuses non-public addresses unless `allow_private_networks` is set**
+  (`adk-graph`): a workflow whose HTTP, notification or RSS node calls a service on a
+  private network, or on the same host, fails with a policy refusal until its executor's
+  policy adds `.allow_private_networks()`, ideally beside `allow_hosts` naming the service.
+  An allowlisted host is refused at a non-public address too. Under the default policy the
+  nodes no longer use the system proxies; `allow_private_networks` uses them again.
+
+- **Graph interrupts carry an id and an answer schema** (`adk-graph`): `Interrupt::Dynamic`
+  gains `id` and `response_schema`, `StreamEvent::Interrupted` gains `interrupt_id`, and
+  `StreamEvent::NodeInterrupt` gains `response_schema`; a
+  pattern naming every field ends with `..`, and a literal sets them to `None` (or uses
+  `interrupt`, `interrupt_with_data` and `StreamEvent::interrupted`). `GraphError` is
+  `#[non_exhaustive]` and gains `ResumeRejected`, so a `match` on it needs a wildcard arm.
+
+- **The graph's recursion limit bounds its runs** (`adk-graph`):
+  `CompiledGraph::with_recursion_limit` and `GraphAgentBuilder::recursion_limit` had no
+  effect, because the executor read only `ExecutionConfig::recursion_limit`, whose default of
+  50 capped every run, so a `GraphAgent` turn could never take more than 50 super-steps.
+  `ExecutionConfig::recursion_limit` is now `Option<usize>`: `None` (the default) uses the
+  graph's limit, 100 unless set, and `with_recursion_limit` overrides it for one run. Code
+  that read the field as a `usize` reads an `Option`.
+  `adk ultracode` sizes its graph's limit from `--max-rounds`, since its cap of 16 now applies.
+
+- **Subgraph and child runs are keyed by activation** (`adk-graph`): a `SubgraphNode` runs on
+  `<parent thread>/<node name>@<parent step>` instead of `<parent thread>/<node name>`, and a
+  `run_node` child is recorded under `<parent>@<step>/<child>@<run_id>` instead of
+  `<parent>/<child>@<run_id>`. The record is dropped once the parent's step completes, and the
+  default run id counts calls within one attempt of the parent. A run paused inside a subgraph
+  before this release starts that subgraph again when resumed, and a paused or failed parent
+  runs its finished children once more.
+
+- **Fan-in arrivals and failures** (`adk-graph`): an entry of `{node}_fan_in` is the value the
+  predecessor wrote to a channel named after itself, or else every update it wrote, instead of
+  the whole state, so the channel no longer doubles on every pass of a loop.
+  `GraphError::FanInIncomplete` fails the run when a join's remaining predecessors cannot run
+  and fewer than its `min_predecessors` arrived.
+
+- **`RetentionPolicy` is `#[non_exhaustive]`** (`adk-graph`): it gains `pinned`, so a struct
+  literal no longer compiles. Build it with `RetentionPolicy::keep_last`, `max_age` and their
+  `with_*` methods.
+
+- **`GraphAgent` and `NodeTool` key checkpoints by app, user, and session** (`adk-graph`):
+  `GraphAgent` runs each session on `session_thread_id(app_name, user_id, session_id)` — the
+  three parts joined with `:`, with `%` and `:` percent-encoded inside each — and `NodeTool` runs
+  each call on `tool_call_thread_id(app_name, user_id, session_id, function_call_id)`, which
+  appends the call id as a fourth part (a call without an id uses the session's thread), instead
+  of the bare session id. A user who chooses another user's session id no longer resumes that
+  user's run or reads its state. Checkpoints written under a bare session id are not read: a
+  session with a paused run, or a paused graph tool call, starts over, and a finished thread's
+  state does not carry into the next turn. No fallback read is provided, since the bare key
+  cannot tell which user wrote it. Delete those checkpoints, or re-key a session's checkpoints
+  with `adk_graph::agent::session_thread_id`.
+
+- **Groq presets for delisted models are removed** (`adk-model`): `GroqConfig::llama8b`,
+  `GroqConfig::mixtral`, `GroqConfig::gemma`, `GroqClient::llama8b` and `GroqClient::mixtral`
+  selected `llama-3.1-8b-instant`, `mixtral-8x7b-32768` and `gemma2-9b-it`, which Groq no longer
+  serves, so every request failed with `model_not_found`. Use `GroqConfig::gpt_oss_20b` (new)
+  for the fast, lower-cost model, `GroqConfig::gpt_oss_120b` for the default, or
+  `GroqConfig::new(key, model)` for any other model Groq lists.
+
+- **Guardrail blocks are structured errors** (`adk-agent`, `adk-guardrail`): an input or output
+  guardrail block, including the runner's save-time input screening, ends the run with
+  `ErrorComponent::Guardrail`, `ErrorCategory::InvalidInput` (HTTP 400), and code
+  `guardrail.input_blocked` or `guardrail.output_blocked` (`INPUT_BLOCKED_CODE`,
+  `OUTPUT_BLOCKED_CODE`) instead of `agent.legacy` with category `Internal` (HTTP 500).
+  `details.metadata` names the blocking `guardrail`, its `severity`, the `phase`, and every
+  `failures` entry. Callers that matched `agent.legacy` or `is_agent()` for a block match the
+  new code instead. `GuardrailError` gains a `Blocked { phase, failures }` variant, so an
+  exhaustive match on it needs an arm.
+
+- **`PathAllowList` denies a call that omits a path argument** (`adk-guardrail`): a call
+  without one of the configured arguments was allowed unchecked, so a tool reached under
+  another argument name escaped the allow list. It is now denied; `allow_missing()`
+  restores the old behaviour for guardrails that name arguments only some tools take.
+  Without `on_tools` the guardrail applies to every tool, so a tool that takes no path is
+  denied too, and a tool not named in `on_tools` is not checked at all.
+
+- **`ContentFilter::new` and `ContentFilter::blocked_keywords` return `Result`**
+  (`adk-guardrail`): a keyword list that could not compile — one past the regex size
+  limit — produced a filter that blocked nothing. Both now return
+  `GuardrailError::Regex` instead. The built-in presets are unchanged.
+
+- **Workflow agents pause on a held tool call and resume where they stopped**
+  (`adk-agent`): `SequentialAgent`, `LoopAgent`, `ParallelAgent`, `ConditionalAgent` and
+  `LlmConditionalAgent` stop when a sub-agent holds a call for confirmation, instead of running
+  their later sub-agents in the same run, and skip their after-agent callbacks until the run
+  that finishes them. The next run resumes at the holding sub-agent instead of restarting the
+  workflow: earlier sub-agents, finished parallel branches, completed loop iterations, the
+  condition and the routing classification are not repeated.
+
+- **Calls without IDs get generated `adk-call-` IDs** (`adk-agent`, `adk-core`): a function
+  call a provider sends without an ID (Ollama, tool-call markup) gets an ID prefixed with
+  `adk_core::GENERATED_CALL_ID_PREFIX` when the model turn is normalized, instead of the
+  `{invocation}_{name}_{index}` ID generated at dispatch. The saved model event, its
+  responses, its confirmation request and `ToolContext::function_call_id()` carry it.
+  `adk_agent::normalize_content` assigns them (`Content::assign_call_ids`), and `LlmAgent`
+  removes generated IDs from model requests (`Content::strip_generated_call_ids`), so providers
+  receive what they did before.
+
+- **Compaction never covers a held call** (`adk-runner`): session compaction, intra-invocation
+  compaction and `apply_compaction_with_retry` stop before the earliest call still held for
+  confirmation (`adk_core::held_call_compaction_limit`). A `CompactionStrategy` receives only the
+  events before it; the held call and every later event are kept unchanged, so a session with an
+  undecided call keeps those events until the call is answered.
+
+- **`EventActions` has a `workflow_positions` field** (`adk-core`): a map of
+  `WorkflowPosition`s recording where each workflow agent stopped on a confirmation event. A
+  struct literal that names every field needs it or `..Default::default()`; it is omitted from
+  serialized events when empty. `Session` gains `workflow_resume_positions`, defaulting to none;
+  event-log sessions return `adk_core::workflow_resume_positions`.
+
+- **`EventActions` has an `input_screened` field** (`adk-core`): a struct literal that names
+  every field needs it or `..Default::default()`. It is omitted from serialized events when
+  `false`.
+
+- **A nested agent's input guardrails screen every user message** (`adk-runner`, `adk-core`):
+  an input guardrail on a sub-agent, workflow step, or transfer target screens each message
+  before the runner saves it, so it also governs what the root and earlier steps see, instead
+  of applying only when that agent runs. An agent that wraps another without listing it in
+  `sub_agents()` overrides the new `Agent::screen_user_input` to delegate to it.
+
+- **`IntraCompactionConfig` is the auto-compaction setting** (`adk-core`, `adk-runner`): it gains
+  `enabled` and `context_window_fraction`, and `token_threshold` becomes `Option<u64>`, where
+  `None` derives the threshold from the model's window. The runner no longer compacts session
+  events once before the agent runs, nor retries `agent.run()` on a token-limit error: both
+  happen inside the agent before each model call. `RunConfig` gains `intra_compaction` and
+  `history_compactor`, `ModelPrice` gains `context_window_tokens`, so struct literals must add
+  them. `LlmEventSummarizer` moves to `adk-core`; `adk_agent::LlmEventSummarizer` still names it.
+
+- **`Llm` gains `data_locality`** (`adk-core`): a model wrapper forwards it to the model it
+  wraps, or the wrapped model reports the default, `DataLocality::Remote`.
+
+- **Tools reach the model in declaration order** (`adk-core`, `adk-model`, `adk-agent`):
+  `LlmRequest.tools` is now `adk_core::ToolDeclarations`, a map that keeps the order the
+  agent declares its tools in (static tools, then each toolset's), instead of a `HashMap`
+  with a different order on every run. Every provider sends tools in that order, as
+  adk-python and adk-go do. Anthropic, Bedrock and the OpenAI clients no longer sort tools
+  by name; the order is still the same on every request, so the prompt-cache prefix stays
+  stable, but a cached prefix from before the upgrade misses once.
+  `CacheCapable::create_cache` and `BuiltinToolGovernor::govern` take `&ToolDeclarations`.
+
+- **`LlmResponse` carries `model` and `provider`** (`adk-core`): both are `Option<String>`,
+  serialize only when set, and are filled by every `adk-model` provider. Struct literals of
+  `LlmResponse` add `model: None, provider: None` or end with `..Default::default()`.
+
+- **Bedrock `prompt_token_count` includes cache reads and writes** (`adk-model`): streamed
+  and unary, as `AnthropicClient` already reported it, so `PricingCatalog` bills each cached
+  token once; `total_token_count` is unchanged.
+
+- **Managed Agents defaults deny network egress** (`adk-anthropic`):
+  `CreateEnvironmentParams::cloud` creates `limited` networking with no allowed hosts,
+  package registries, or MCP servers; `cloud_limited(name, hosts)` allows listed hosts and
+  `cloud_unrestricted(name)` opts in to full egress. `ToolConfig::agent_toolset` and
+  `agent_toolset_with_policy` disable `web_fetch` and `web_search`, which run outside the
+  environment's networking policy; `ToolConfig::agent_toolset_with_web` enables all eight
+  tools.
+
+- **Managed Agents webhooks use Standard Webhooks** (`adk-anthropic`): `verify_webhook` takes
+  `WebhookHeaders` (`webhook-id`, `webhook-timestamp`, `webhook-signature`) instead of one
+  signature string, and verifies the base64 `v1` HMAC-SHA256 over `{id}.{timestamp}.{body}`
+  against any of the header's space-separated signatures, with a five-minute tolerance in both
+  directions (`DEFAULT_WEBHOOK_TOLERANCE`). `WebhookVerifier` sets the tolerance and
+  `WebhookHeaders::from_header_map` reads the headers. The previous scheme matched no real
+  delivery. `WebhookVerifyError` gains `MissingHeader` and `TimestampInFuture`, so an exhaustive
+  `match` on it needs both arms.
+
+- **Managed custom tool calls end the turn** (`adk-managed`): a custom tool call emits
+  `agent.custom_tool_use` and a `status.idle` with `requires_action`; the turn continues in
+  a new `status.running` after `user.custom_tool_result`. A held confirmation reports
+  `agent.tool_use` and ends the turn the same way. `send_event` refuses a `user.message`
+  while answers are pending, and an answer to an ID the session is not waiting on.
+  - Removed: `ToolParkingLot` and the `parking` module; `SessionLoop::new` and
+    `SessionLoop::with_pause_controls` no longer take a parking lot.
+  - `ManagedCustomTool::execute` answers with a confirmation-pending response and ends the
+    agent's turn instead of returning `pending_client_execution`.
+  - `ManagedSessionState` gains `record`, `pending`, and `durable_run_id`, so struct
+    literals must set them; `ManagedSessionState::new(events, run_state)` sets the defaults.
+  - `DefaultModelResolver` is no longer a unit struct; build it with
+    `DefaultModelResolver::new()` or `DefaultModelResolver::default()`.
+
+- **`adk_managed::ScriptedLlm` is `adk_model::ScriptedLlm`** (`adk-managed`): the managed
+  runtime re-exports the scripted model from `adk-model`. `ScriptedLlm::new(name, turns)`
+  still accepts a `Vec<ScriptedTurn>`, since a `ScriptedTurn` converts into a
+  `ScriptedResponse`. A call past the last scripted turn now fails with
+  `model.scripted.exhausted` (`SCRIPT_EXHAUSTED_CODE`) instead of answering
+  `[ScriptedLlm: no more scripted turns]`. `turns_consumed()` and `total_turns()` are
+  removed: `requests().len()` counts the calls made, and `remaining()` the scripted replies
+  not yet used.
+
+- **`McpServerManager` bounds server startup and reports `ServerStatus::Starting`**
+  (`adk-tool`): `start_server` held the registry write lock across the spawn and MCP
+  handshake, so a server that never answered `initialize` blocked every other server's
+  tools, status, and lifecycle calls. The lock is now released during the handshake, which
+  `with_startup_timeout` bounds (default `DEFAULT_STARTUP_TIMEOUT`, 30 seconds); a server
+  that has not finished by then is `FailedToStart`. Meanwhile the server is
+  `ServerStatus::Starting`, a new variant, so exhaustive matches on `ServerStatus` need a
+  `Starting` arm. `start_all` runs the handshakes concurrently, and stopping, updating,
+  disabling, or removing a `Starting` server cancels its handshake. A server that needs longer
+  to start, such as an `npx` package downloaded on first run, needs a larger
+  `with_startup_timeout`.
+
+- **`should_refresh_connection` takes an `rmcp::ServiceError`** (`adk-tool`): it took the
+  error's text and matched substrings such as `eof`, so an HTTP 500 whose body said
+  "geoffrey" reconnected and replaced a healthy session. It now decides from the error's
+  variant: a closed transport, a broken pipe or reset connection, an interrupted Streamable
+  HTTP stream, an expired session, or an HTTP 401. An HTTP 5xx or a JSON-RPC error never
+  reconnects. Pass the `ServiceError` instead of its `to_string()`. A custom transport whose
+  failures should trigger a reconnect closes the transport, or reports the failure as a
+  `std::io::Error` of kind `BrokenPipe`, `ConnectionReset`, `ConnectionAborted`,
+  `NotConnected`, or `UnexpectedEof` in its error's `source()` chain.
+
+- **The MCP server governs every call by default** (`adk-tool`, feature `mcp-server`): the
+  default executor is now `GovernedExecutor`, which runs each `tools/call` through
+  `adk_core::authorize_tool_call` and the action ledger under the `RunConfig` passed to
+  `McpServerBuilder::tool_governance` — its tool policy, kill switch, confirmation handler,
+  approval store, ledger and audit trail. A server with no config, or a config without a
+  `tool_policy`, refuses every call (`mcp.server.call_refused`); an approval-required call is
+  held in the approval store (`mcp.server.call_held`) or, with no approver, refused
+  (`mcp.server.no_approver`), since the MCP client never decides a confirmation. Call-ID
+  decisions in the config are dropped, because the client chooses the request id.
+  `DirectExecutor` is renamed `UngovernedExecutor`, the explicit opt-out under which any
+  caller runs any visible tool. Setting both `executor(..)` and `tool_governance(..)` fails
+  `build()` with `mcp.server.executor_and_governance`. Migration:
+
+- **`SimpleClient::inner` returns the shared connection** (`adk-tool`): it returned
+  `&Arc<Mutex<RunningService<RoleClient, S>>>` and now returns
+  `&Arc<RunningService<RoleClient, S>>`, since requests no longer go through a mutex.
+  Replace `client.inner().lock().await` with `client.inner()`.
+
+- **Media calls inside a run count against its caps** (`adk-agent`, `adk-model`, `adk-audio`):
+  Muse image and transcription calls, and `TranscribeTool` and `SpeakTool` calls to a billed
+  `adk-audio` provider, reserve and commit spend and count against the run budget. The bundled
+  `adk-audio` cloud providers carry no per-unit price, so under a budget cost cap or a
+  spend-ledger limit their calls are refused before they are sent. Muse spend is keyed under the
+  vendor `muse` instead of `unknown`. `MuseImagesClient::edit` sends the configured model rather
+  than always `muse-image-1.0`.
+
+- **`MemoryEntry` carries an id and an expiry** (`adk-memory`): the struct gains `id` and
+  `expires_at` and is `#[non_exhaustive]`; build it with `MemoryEntry::new` and its `with_*`
+  methods. `MemoryService` gains `delete_memory` and `purge_expired`, which a wrapper forwards.
+  `RedisMemoryConfig::ttl` is the default TTL of each entry rather than a whole session list's.
+  `migrate()` adds the columns and indexes to SQLite, PostgreSQL, MongoDB, Neo4j and the
+  knowledge graph, giving existing entries ids.
+
+- **`ModelProvider::default_model` returns `Option<&'static str>`** (`adk-model`): `None` for
+  `Bedrock` and `AzureAi`, whose model or deployment ID depends on the account, region or
+  endpoint, as `catalog::recommended_model` reports. Exhaustive matches on `ModelProvider` need
+  arms for the six new variants.
+
+- **Native compaction changes compaction types** (`adk-core`, `adk-anthropic`):
+  `HistoryCompactionRequest` is `#[non_exhaustive]` and gains `tools` and `config`; build it with
+  `HistoryCompactionRequest::new(history, trigger)` and `with_preamble`,
+  `with_reported_prompt_tokens`, `with_tools` and `with_config`. `IntraCompactionConfig` gains
+  `native` (default `true`): on a model that compacts natively, such as Claude Sonnet 5.5 on the
+  Claude API, the provider now writes the summary; `with_native(false)` keeps the runner's
+  summarizer. `adk-anthropic`'s `ContentBlock` gains `Compaction`, `StopReason` gains
+  `Compaction`, and `MessageCreateParams` gains `compaction`. An `Llm` wrapper forwards
+  `native_compaction()`.
+
+- **`openai` enables `async-openai`'s `byot` feature** (`adk-model`): Cargo unifies features
+  across a build, so an application that also calls `async-openai` 0.41 directly gets the `byot`
+  build, in which the Chat Completions and Responses `create_stream` methods no longer set
+  `stream: true`. Set `stream: Some(true)` on requests passed to `create_stream`.
+
+- **Optional dependencies are no longer features** (`adk-agent`, `adk-artifact`, `adk-auth`,
+  `adk-deploy`, `adk-eval`, `adk-guardrail`, `adk-memory`, `adk-session`, `adk-surface`,
+  `adk-telemetry`, `adk-tool`): their features name optional dependencies with `dep:`, so the
+  implicit features Cargo created for them (`adk-session/tokio`, `adk-auth/jsonwebtoken`,
+  `adk-guardrail/jsonschema`, `adk-tool/reqwest`, …) are gone. Enable the feature that uses
+  the dependency (`encrypted-session`, `sso`, `schema`, `http-transport`, …); the migration
+  guide lists all 40.
+
+- **Workflow sub-agents see other agents' turns as context** (`adk-core`, `adk-runner`,
+  `adk-agent`, `adk-tool`): an `LlmAgent` without transfer targets, such as a workflow
+  sub-agent, now sends another agent's text, calls and results as user-role context — one
+  message per event, opening with `adk_core::history::OTHER_AGENT_CONTEXT_PREAMBLE` and quoting
+  each payload between `<<<BEGIN_QUOTED_AGENT_CONTENT>>>` and `<<<END_QUOTED_AGENT_CONTENT>>>`
+  (`QUOTED_CONTENT_BEGIN`, `QUOTED_CONTENT_END`) — instead of replaying them as its own model
+  turns, and leaves their thinking out. A history that would end on the agent's own answer
+  gets a short user turn, so `SequentialAgent[gemini, claude-sonnet-4-6]` and a `LoopAgent`
+  that runs an agent again no longer fail with Anthropic's "does not support assistant message
+  prefill". New `Session::conversation_history_with_context` and
+  `Session::records_invocation_events` (defaults keep the old behaviour); `LoopAgent` reads
+  history from a session that records every event. Events `AgentTool::forward_events(true)`
+  forwards carry the tool's branch (`adk_core::history::tool_branch`), and the caller's
+  history leaves them out. Code that matched the old request shape needs updating.
+
+- **`auth::PaymentOperation` gains `ExecutePayment`** (`adk-payments`): the operation of a
+  direct payment, such as an AP2 payment mandate, with the scope `payments:payment:execute`
+  (`PAYMENT_EXECUTE_SCOPE`), which `ALL_PAYMENT_SCOPES` now includes. An exhaustive `match` on
+  the enum needs the new arm.
+
+- **Autonomous AP2 payments need a verified intent authorization** (`adk-payments`): a
+  human-not-present payment mandate without user authorization fails with
+  `MissingIntentAuthorization` unless the transaction's intent mandate was submitted with its
+  user authorization artifact and verified. Submit the intent mandate with the artifact.
+
+- **`PaymentPolicyGuardrail::evaluate` is async and takes a `PaymentPolicyContext`**
+  (`adk-payments`): the context carries the operation (`guardrail::PaymentOperation`), the
+  paying org and agent, and the spend ledger, so a policy can read or reserve spend.
+  `PaymentPolicySet::evaluate` is async and takes the same context. Implement the trait with
+  `#[async_trait]` and add the `context` parameter.
+
+- **Payment tools govern checkouts** (`adk-payments`): `create_checkout_tool`,
+  `complete_checkout_tool`, and `PaymentToolsetBuilder` route checkout creation and completion
+  through `GovernedCheckoutService`. Completion fails with `payments.policy.checkout_not_found`
+  when the backend's `get_checkout` does not return the checkout. A run with
+  `RunConfig::spend_ledger` set reserves each completed checkout against it, and refuses one
+  whose total is not in USD or exceeds a limit. A checkout a policy escalates fails with
+  `payments.policy.approval_required` unless the run approves the call.
+
+- **Payment tools enforce their declared scopes** (`adk-payments`):
+  `PaymentToolsetBuilder::build` wraps every tool in an `adk-auth` `ScopeGuard`, so a call
+  fails unless the caller holds the tool's scope, such as `payments:checkout:complete`.
+  The tools were documented as scope-protected but ran for any caller. The default guard
+  reads `ToolContext::user_scopes()`; `with_scope_guard` supplies another resolver or an
+  audit sink.
+
+- **Payment tools report the caller's identity** (`adk-payments`): each tool records the
+  acting agent's id (`urn:adk:agent:{app}/{agent}` unless configured) as the
+  `CommerceActor` and passes the caller's session identity to the commerce kernel, instead
+  of the fixed actor `agent-tool` and no session. Status lookups and intervention
+  continuations are bound to the caller's session.
+
+- **pgvector collection names are validated** (`adk-rag`): `PgVectorStore` accepts
+  collection names of 1 to 59 ASCII lowercase letters, digits and underscores and
+  returns `RagError::VectorStoreError` for any other name. 2.x rewrote invalid
+  characters to `_`, so distinct names such as `docs-v1` and `docs_v1` shared the
+  table `rag_docs_v1`. Use the existing table's name without the `rag_` prefix to
+  keep reading a collection.
+
+- **`PgVectorStore::new` returns `adk_rag::Result`** (`adk-rag`): a connection
+  failure is `RagError::VectorStoreError` instead of `sqlx::Error`.
+
+- **Agent Retrieval collection names are validated** (`adk-rag`): `AgentRetrievalStore`
+  lowercased names, replaced other characters with `-`, and truncated them to 63, so distinct
+  names such as `Docs`, `docs`, and `docs_` shared one collection. It now returns
+  `RagError::VectorStoreError` for a name it would rewrite, as `PgVectorStore` does. It accepts
+  ASCII lowercase letters, digits, and underscores and maps each `_` to `-`, so `my_docs` still
+  reaches the collection 2.x named `my-docs`; a collection prefix uses lowercase letters, digits,
+  and hyphens. The shared `VectorStore` contract checks that distinct names never share a
+  collection.
+
+- **Qdrant point IDs are derived from chunk IDs** (`adk-rag`): `QdrantVectorStore` used the chunk
+  ID as the point ID, which Qdrant refuses unless it is a UUID, so chunks from the built-in
+  chunkers (`doc_0`) could not be stored. Each chunk is now stored under the UUID v5 of its chunk
+  ID with the chunk ID in the `chunk_id` payload field, which search returns; `delete` maps IDs
+  the same way. Re-ingest a collection written by 2.x. The backend runs the shared contract
+  against a Qdrant server in CI.
+
+- **RAG vector stores filter, count, and delete by a typed `Filter`** (`adk-rag`): no store could
+  narrow a search to a tenant's or site's documents, delete by metadata, or remove a document,
+  and re-ingesting a shorter document left its old chunks behind. `Filter` (`Eq`, `In`, `Exists`,
+  `And`, `Or`, `!`) over metadata keys, `document_id`, `source_uri`, and the chunk ID compiles per
+  backend to bound parameters or typed expressions and applies with the scope before the top `k`
+  are chosen; a filter a backend cannot express, an empty `And`/`Or`/`In`, or an undeclared
+  metadata key fails with the new `RagError::UnsupportedFilter` before any I/O. `VectorStore`
+  gains `delete_where`, `count` takes an optional filter, `VectorQuery::with_filter` filters a
+  search, and `CollectionSpec::with_filterable` declares the metadata keys a filter may name.
+  `ScopedRag` gains `count_where`, `delete_where`, and `delete_document`, `QueryOptions` gains
+  `with_filter`, and `RagPipeline::create_collection_with_filterable` declares keys. `ingest` now
+  replaces a document's chunks. `LanceDBVectorStore::purge_deleted` physically removes deleted
+  rows and old table versions. `RagTool` resolves each call's scope from its context
+  (`with_scope_from`, `with_scope_per_user`), applies a server-side `with_policy_filter`, and
+  offers the model a `filter` argument limited to `with_model_filterable` keys. Refs #1279.
+
+- **RAG chunks and search results carry `source_uri` and `title`** (`adk-rag`): every chunker
+  dropped `Document::source_uri`, and no vector store kept it, so an answer could not cite the
+  document a passage came from. `Document` gains `title`, and `Chunk` gains `source_uri` and
+  `title`; the three built-in chunkers copy both onto each chunk, every vector store persists them
+  as fields of their own and returns them with search results, and `RagTool` adds them to each
+  result when present. Metadata is stored verbatim with no reserved keys. `Document` and `Chunk`
+  are `#[non_exhaustive]`: build them with `Document::new(id, text)`, `Chunk::new(id,
+  document_id, text)` or `Chunk::from_document(&document, id, text)` and the `with_*` builders.
+  pgvector adds the columns in place on `create_collection`; LanceDB tables need re-creating and
+  re-ingesting. Refs #1279.
+
+- **Every RAG vector store operation names a `Scope`** (`adk-rag`): chunks were keyed by chunk ID
+  alone, so two tenants sharing a collection overwrote each other's chunks for the same document
+  ID, and no store could search, count, or delete one tenant's chunks. `VectorStore::upsert`,
+  `delete`, and `search` take a `Scope`, and the trait gains `count` and `purge_scope`; a chunk is
+  identified by collection, scope, and chunk ID, and every backend applies the scope inside its
+  search, before the top `k` are chosen. `create_collection` takes a `CollectionSpec` and `search`
+  a `VectorQuery`. `RagPipeline::ingest`, `ingest_batch`, `query`, and `query_with_top_k` move to
+  `ScopedRag` (from `RagPipeline::scoped`) as `ingest`, `ingest_batch`, `query`, and `query_with`
+  (with `QueryOptions`), beside `count` and `purge_scope`. `RagTool` searches
+  `Scope::single_tenant()` unless `with_scope` sets another. pgvector migrates tables in place,
+  assigning existing rows to `Scope::single_tenant()`; LanceDB, Qdrant, and Agent Retrieval
+  collections need re-ingesting. Refs #1279.
+
+- **Agent Retrieval stores chunks under derived IDs with a declared data schema** (`adk-rag`):
+  `AgentRetrievalStore` used chunk IDs as Data Object IDs, which the service accepts only as
+  RFC 1035 labels, so chunker IDs such as `doc_0` were refused, and it wrote fields no data schema
+  declared, which the service rejects. Each chunk is now stored under `c` plus the UUID v5 of its
+  scope and chunk ID, with the chunk ID in the `chunkId` field, and `create_collection` declares a
+  data schema with metadata stored as the `metadataJson` string. Refs #1279.
+
+- **The SurrealDB vector store is removed** (`adk-rag`): `SurrealVectorStore` and the `surrealdb`
+  feature are gone, and `full` no longer enables them. Use `PgVectorStore`, `LanceDBVectorStore`,
+  `QdrantVectorStore`, or `AgentRetrievalStore`, and re-ingest the source documents; a deployment
+  that keeps SurrealDB implements `VectorStore` in its own code. The removal takes 110 packages
+  out of the lockfile, among them `surrealdb` and `surrealdb-core` (RUSTSEC-2026-0453,
+  RUSTSEC-2026-0454), `rkyv` 0.7 (RUSTSEC-2026-0235), `rsa` (RUSTSEC-2023-0071), and every
+  Business Source License crate.
+
+- **`RagTool` results carry no embedding vectors, and a `top_k` override is reranked**
+  (`adk-rag`): `rag_search` returned each `SearchResult` whole, so every retrieved chunk's
+  embedding went to the model (about 66 KB per chunk with Gemini's 3072 dimensions). Each
+  result is now `{"id", "document_id", "text", "metadata", "score"}`. A `top_k` argument
+  skipped the pipeline's reranker; it now runs through the new
+  `RagPipeline::query_with_top_k`, which reranks and applies the similarity threshold like
+  `query`. A missing `query` or a `top_k` that is not a positive integer fails with
+  `tool.invalid_arguments`, so the model sees why.
+
+- **Realtime runners have no ungoverned mode** (`adk-realtime`): `RealtimeRunner` and
+  `IntegratedRealtimeRunner` built without `tool_governance` ran every tool call outside
+  `adk_core::authorize_tool_call`, with no kill switch, confirmation or acting identity. They
+  now govern it under `RunConfig::default()` with a kill switch of their own (`governance()` on
+  the runner, `governance(control)` on the builder to share one), so a freeze stops the next
+  call of an open session. A call that needs confirmation and that nothing can decide — no
+  confirmation handler, approval, approval store or approval service, and for
+  `IntegratedRealtimeRunner` no session to hold it in — is refused with a reason the model can
+  speak, and a `warn` event names the tool. Calls nothing denies still run; restrict them with a
+  `ToolPolicy` in `tool_governance`. `IntegratedRealtimeRunner::governance()`, which returned
+  `Option<&RunConfig>` on pre-release `main`, returns the `GovernanceControl`; read the config
+  with the new `run_config()`, also on `RealtimeRunner`.
+
+- **`ToolDefinition` gains `behavior`** (`adk-realtime`): `Option<ToolBehavior>` sets whether
+  the model waits for a tool's result. A struct literal adds `behavior: None`;
+  `ToolDefinition::new` and the builder methods are unchanged.
+
+- **`RedisSessionService` runs Lua scripts** (`adk-session`): `create` and `append_event` write
+  through `EVAL` scripts, so a Redis server or ACL user that refuses scripting fails them where
+  2.3.0 succeeded. Allow `EVAL` for the session service's user.
+
+- **reqwest 0.13 across the workspace, one rustls crypto provider** (`adk-core`, `adk-auth`,
+  `adk-tool`, `adk-model`, `adk-gemini`, `adk-gcp`, `adk-server`, `adk-site`, `adk-anthropic`
+  and every crate that takes or returns `reqwest` types): APIs that accept or return
+  `reqwest::Client`, `RequestBuilder`, `HeaderMap` or `Error` now use reqwest 0.13, so an
+  application passing its own client depends on `reqwest = "0.13"`. TLS is rustls on
+  `aws-lc-rs` with the platform verifier (the operating system's trust store); `ring` is no
+  longer compiled for HTTP, the `reqwest-openai` and `reqwest-mcp` aliases are gone, and
+  `adk-browser` moves to `thirtyfour` 0.38.
+
+- **`ResponsesTransport`, `OpenAIResponsesConfig::transport` and `with_transport` are removed**
+  (`adk-model`): the option was never read, so selecting `ResponsesTransport::WebSocket` kept
+  HTTP without notice. `OpenAIResponsesClient` always uses HTTP; WebSocket mode is
+  `WsTransport` (`openai-ws` feature). Struct literals of `OpenAIResponsesConfig` drop the
+  `transport` field; a serialized config that still carries `transport` deserializes with the
+  field ignored.
+
+- **`adk_gemini::ClientError` gains `ErrorInResponse`** (`adk-gemini`):
+  `ErrorInResponse { code: Option<u16>, status: Option<String>, message: Option<String>,
+  description: String }` reports an `error` object inside a successful response or stream
+  event; `description` holds the body or event data. Exhaustive `match` statements on
+  `ClientError` need an arm for it.
+
+- **Team budget errors are `ResourceExhausted`** (`adk-agent`):
+  `agent.team.budget_exceeded` was `RateLimited`, which retry policies treated
+  as retryable. Model-call, token, cost, tool-call, and wall-time limits of a
+  `TeamBudget` are enforced through the run's `BudgetTracker` and surface with
+  their `budget.*` code; event, delegation, and handoff limits keep
+  `agent.team.budget_exceeded`.
+
+- **Team cost caps fail closed on unknown cost** (`adk-agent`):
+  `TeamBudget::max_cost_microusd` enforces against the priced usage every
+  provider now reports, and a model response with no known cost stops the team
+  unless the new `TeamBudget::allow_unpriced_models` (`allowUnpricedModels`) is
+  set. A `TeamBudget` struct literal without `..TeamBudget::default()` must add
+  the field.
+
+- **Model events stop embedding the request twice** (`adk-agent`): terminal
+  model events carry one `llm_request` copy bounded by
+  `RunConfig::trace_payload_max_bytes` (full only with the `record-payloads`
+  feature and `RunConfig::record_payloads`) and no
+  `gcp.vertex.agent.llm_request` provider metadata, so stored event size no
+  longer grows with conversation history.
+
+- **`RunConfig` and `RunnerConfig` gain public fields** (`adk-core`, `adk-runner`): a
+  `RunConfig` struct literal that names every field must add `invocation_hooks`, `budget`,
+  `budget_tracker`, `action_ledger`, `tool_policy`, `governance`, `tool_approvals`,
+  `approval_store`, `approval_service`, `durable_run_id`, `tool_confirmation_timeout`,
+  `spend_ledger`, `llm_spend_estimate`, `audit`, `acting`, and
+  `deny_on_confirmation_timeout`, or end with
+  `..Default::default()`; `RunConfig::builder()` is unaffected. A `RunnerConfig` struct
+  literal must set `tool_policy`, `governance`, `action_ledger`, `approval_store`,
+  `spend_ledger`, `durable_runs`, `audit`, `identity_source`, and `subject_delegation`
+  (`None` keeps the 2.3.0 behaviour), or build the runner with `Runner::builder()`.
+
+- **`RunConfig` has a `tool_reviewer` field** (`adk-core`): a literal or an exhaustive
+  destructuring of `RunConfig` names it, or ends with `..Default::default()`. A type that wraps
+  an `ApprovalService` forwards the new `record_review` method, or reviewer decisions do not
+  reach the inbox's history.
+
+- **`RunConfig` gains `transfer_target_descriptions`** (`adk-core`): the runner fills it with
+  the description of each transfer target, by name, for the agent's transfer guidance.
+  Code that builds or destructures `RunConfig` field by field must add it.
+
+- **Retryable run failures back off** (`adk-core`, `adk-session`, `adk-server`,
+  `adk-managed`): `RunOutcome::Failed` gains `backoff: Option<Duration>`, and every run
+  store makes a requeued run claimable only once it has passed. After a model provider's
+  retryable failure, or one that names a wait, `DurableWorker` waits
+  `DurableWorkerConfig::retry_backoff` (`RetryBackoff`: about 5, 10 and 20 seconds,
+  jittered, at least the error's `Retry-After`, at most 10 minutes) instead of retrying
+  at once; other retryable failures still retry at once. The last attempt's failure
+  reads `attempts exhausted (N of N)`. Construct `RunOutcome::Failed` with
+  `backoff: None` to keep the old behaviour.
+
+- **Runner plugin model, tool, and agent callbacks run** (`adk-core`, `adk-plugin`,
+  `adk-runner`, `adk-agent`): a `PluginManager` on the runner had only its run,
+  user-message, and event callbacks called, so a plugin `before_tool` that denied a call
+  or a `before_model` that replaced one did nothing. The runner now adds the manager to
+  the new `RunConfig::invocation_hooks`, and `LlmAgent` and `CodeActAgent` run its
+  `before_agent`, `after_agent`, `before_model`, `after_model`, `before_tool`,
+  `after_tool`, and `on_tool_error` callbacks ahead of their own, for every agent the run
+  reaches; `CustomAgent` runs its `before_agent` and `after_agent`. A plugin callback that
+  returns a value short-circuits the agent's callbacks of that kind.
+
+- **`adk_runner::Callbacks` removed** (`adk-runner`): the type and the
+  `BeforeModelCallback`, `AfterModelCallback`, `BeforeToolCallback`, and
+  `AfterToolCallback` aliases it exported were never called by the runtime. Register
+  callbacks on the agent builder, or as runner plugins.
+
+- **`SandboxError` is `#[non_exhaustive]`** (`adk-sandbox`, `adk-code`): its `workspace`
+  variants exist only with that feature, so an exhaustive match outside the crate broke as
+  soon as any crate in the build enabled it; a match now needs a wildcard arm. `adk-code`
+  failed to build when `adk-sandbox`'s `workspace` feature was enabled alongside it, and now
+  maps those variants to an error result.
+
+- **Sandbox network access is one fail-closed mode** (`adk-sandbox`): `SandboxPolicy`'s
+  `allow_network` and `network_rules` become `network: NetworkAccess` — `Denied` (default),
+  `Proxied { endpoint }` (only an egress proxy's loopback port, with the standard proxy
+  variables set) or `Open`; `allow_domain` and `NetworkRule`, which no enforcer applied, are
+  removed, and 2.x policies deserialize unchanged in meaning. `SandboxEnforcer` gains
+  `network_support()`, and an enforcer refuses a mode it cannot enforce with
+  `SandboxError::Unenforceable` instead of warning and running: Seatbelt enforces all three,
+  `Proxied` as an outbound grant to `localhost:<port>` only; bubblewrap enforces `Denied` and
+  `Open` (and `Proxied` with the `egress-proxy` feature), and under `Denied` refuses grants of `/run` paths holding sockets and of `/tmp`,
+  `/var/tmp` and `/dev/shm`, and covers them with empty read-only `tmpfs` mounts below a
+  granted `/`; the Windows restricted-token enforcer refuses `Denied` and `Proxied` unless built
+  with `acknowledge_open_network()`, which the harness shell and `ExternalGenerator` (with
+  `with_restricted_token`) set. Refs #1281.
+
+- **Both `with_allowed_hosts` setters replace the host list** (`adk-server`):
+  `SecurityConfig::with_allowed_hosts` added to the list while
+  `ServerConfig::with_allowed_hosts` replaced it, so the same call answered different hosts
+  depending on which type it was made on. Both now replace the list set before, and
+  `ServerConfig::with_allowed_hosts` takes any `IntoIterator` of `Into<String>`, as
+  `SecurityConfig::with_allowed_hosts` does; a `Vec<String>` argument still compiles. Pass
+  every host in one call where a second call relied on adding to the first.
+
+- **`adk-server` no longer bundles a runtime UI** (spec 3.3 §10 S1): `/`, `/ui/`,
+  `/ui/{*path}` and `/ui/assets/config/runtime-config.json` answer `404`, the `web_ui`
+  module and the `rust-embed` dependency are gone, and the crate ships no assets. The REST,
+  SSE, A2A and `/api/ui/*` APIs are unchanged. The web home of `adk-surface`'s `web` feature
+  replaces it: mount `adk_surface::web::router(engine)` with `ServerBuilder::add_api_routes` and
+  `adk_surface::web::home()` with `add_root_routes`, behind a `RequestContextExtractor`.
+  `adk_cli::Launcher` serve mode serves the REST API only; `adk-rust serve` and `adk-rust up`
+  serve the web home, and `adk-rust serve --agent chat` serves no page. See
+  docs/official_docs/surfaces/web-home.md.
+
+- **`ServerConfig` gains a public `governance` field** (`adk-server`): a struct literal must
+  add it; `ServerConfig::new` initialises an unfrozen control.
+
+- **The server is reachable from this machine only by default** (`adk-server`, `adk-cli`,
+  `cargo-adk`): a page on another origin, or on a DNS-rebinding domain, could run the agent and
+  read any user's sessions.
+  - `Launcher` serve mode, `adk_cli::serve::run_serve`, and `adk-rust serve` listen on
+    `127.0.0.1` instead of `0.0.0.0`. `Launcher::with_bind_address` and `serve --host 0.0.0.0`
+    listen on other interfaces; `run_serve` always listens on loopback. The `cargo-adk` `api`
+    and `server` addons read `BIND_HOST` (default `127.0.0.1`), as the `api` and `a2a`
+    templates already did, and the generated Dockerfiles set `BIND_HOST=0.0.0.0`.
+  - An empty `SecurityConfig::allowed_origins`, the default, allows no cross-origin access
+    instead of every origin: preflights get no `Access-Control-Allow-Origin`, and a request
+    whose `Origin` names another origin is refused with `403`. `*` allows every origin;
+    `http://localhost:*` allows any port. `SecurityConfig::development()` allows loopback
+    origins on any port instead of every origin.
+  - The new public field `SecurityConfig::allowed_hosts` (struct literals must add it) lists
+    the host names the server answers besides `localhost`, `*.localhost`, IP addresses, and
+    the hosts of the A2A base URL and the backend URL; a request naming any other `Host` is
+    refused with `403`. Agent Engine routes skip the host check.
+    `A2aServerBuilder::security_config` sets the configuration of an `A2aServer`.
+
+- **`delete_all_sessions` also deletes the user's `user:` state** (`adk-session`): values a
+  caller relied on outliving the user's sessions belong in `app:` state or outside the session
+  store. `SessionService::delete_all_sessions`' default implementation returns
+  `session.delete_all.unsupported` (`Unsupported`) instead of an internal `session.legacy`
+  error.
+
+- **Session rewind is built on history primitives** (`adk-session`): `rewind` and
+  `rewind_steps` are provided methods over `rewrite_history`, and a `SessionService` outside the
+  crate implements `history`, `rewrite_history`, and `import_session` instead of `rewind`.
+  `session.history.unsupported` replaces `session.rewind.unsupported`. A rewind that would keep
+  a tool call without its response fails with `session.history.splits_tool_call`, and a rewind
+  of a session holding a call for a decision fails with `session.history.held_call`.
+  PostgreSQL migration 3 adds `sessions.initial_state`; the other backends record the creation
+  state as a field of the session record.
+
+- **Invalid session identifiers fail with `session.invalid_identifier`** (`adk-core`,
+  `adk-session`): converting an `IdentityError` into `AdkError` used the generic
+  `config.legacy` code in the `Server` component, so every session backend, the encrypted
+  wrapper, and `Runner::run_str` reported an empty, oversized, or NUL-containing app name,
+  user ID, or session ID under a code that named no failure. They now return
+  `session.invalid_identifier` (`ErrorComponent::Session`, `ErrorCategory::InvalidInput`,
+  HTTP 400), with a message naming the rule. `VertexAiSessionService` runs this check before
+  its own, so an empty identifier no longer reports `session.vertex.invalid_input`.
+  `AdkError::is_config()` is false for these errors.
+
+- **Session rewind takes the full session identity** (`adk-session`):
+  `SessionService::rewind` and `rewind_steps` take `&AdkIdentity` instead of a bare session
+  ID, and match app, user, and session, so one user's rewind no longer truncates another
+  user's session with the same ID. Rewind rebuilds the session state from the state the
+  session was created with plus the remaining events' deltas, instead of from the deltas
+  alone. Errors are typed: `session.history.unsupported` (`Unsupported`, from a backend
+  that cannot rewrite history), `session.not_found`, `session.event_not_found`, and
+  `session.rewind.too_many_steps` (`InvalidInput`). `EncryptedSession` now forwards rewind,
+  counting `rewind_steps` over the events callers see. SQLite migration 2 adds
+  `sessions.initial_state`; a session created before it rewinds to its keys that no event has
+  written.
+
+- **`create` for an existing session fails with `session.already_exists`** (`adk-session`):
+  every backend returns a `Conflict` error and writes nothing when the `(app_name, user_id,
+  session_id)` identity exists. The in-memory and Redis backends previously replaced the
+  session, dropping its events (in-memory) or its state (Redis); SQLite, PostgreSQL, MongoDB,
+  and Neo4j returned an untyped internal error; Firestore's error moves from `InvalidInput` to
+  `Conflict`.
+
+- **`SkillError::Yaml` no longer exposes `serde_yaml`** (`adk-skill`): the variant is
+  `Yaml { message: String }`. Skill frontmatter, `adk-site` front matter, `adk-server`'s
+  `yaml-agent` definitions and `cargo adk` read and write YAML with `serde-saphyr` (pure Rust,
+  maintained) instead of the deprecated `serde_yaml` and `serde_yaml_ng`, whose
+  `unsafe-libyaml` is unmaintained.
+
+- **`skills` is no longer a default feature** (`adk-agent`, `adk-runner`): a project that
+  depends on either crate directly no longer compiles `adk-skill` and its YAML stack unless it
+  asks for skills, which takes 22 packages off `adk-agent`'s default tree and 23 off
+  `adk-runner`'s. The skill builder methods (`with_skills`, `with_auto_skills`,
+  `with_skill_policy`, …) and `Runner::with_skill_injector` / `with_auto_skills_mut` need
+  `features = ["skills"]` on the crate that provides them. `adk-rust`'s `skills` feature, in
+  `standard` and above, now also turns on `adk-runner/skills`; `minimal` still compiles no
+  skills.
+
+- **SQL migration steps are `'static`** (`adk-session`):
+  `migration::sqlite_runner::run_sql_migrations` and `migration::pg_runner::run_sql_migrations`
+  take `steps: &'static [(i64, &'static str, &'static str)]`, so a store's `migrate()` future
+  is `Send` and can run inside a spawned task or an `async_trait` method.
+
+- **`sql_schema_version` reports read failures** (`adk-session`, `adk-memory`): the
+  migration runners' `sql_schema_version` and the SQL services' `schema_version()`
+  return 0 only when the registry table does not exist. A lost connection, a missing
+  privilege or a misshapen registry is returned as an error instead of version 0.
+
+- **SQLx 0.9 database APIs** (`adk-session`, `adk-memory`, `adk-graph`,
+  `adk-auth`, `adk-rag`): applications sharing pools with `from_pool`, `pool()`
+  accessors or the migration runners must update their direct SQLx dependency to
+  0.9. PostgreSQL backends use Tokio and rustls with aws-lc-rs and negotiate TLS
+  under the default `sslmode=prefer` without verifying the certificate; use
+  `sslmode=verify-full` to verify it. Replace removed combined runtime/TLS flags in
+  application manifests. Memory's pgvector integration moves to 0.4.2. See
+  `docs/official_docs/migration/sqlx-0.9.md`.
+
+- **Migration registry identifiers are validated** (`adk-session`, `adk-memory`): the
+  public SQL migration runners refuse a registry table name that is not an ASCII
+  identifier of at most 63 bytes, starting with a letter or underscore and followed by
+  letters, digits or underscores. Step descriptions are bound as parameters, so they
+  may contain apostrophes.
+
+- **No implicit `sqlx` and `pgvector` features** (`adk-session`, `adk-memory`,
+  `adk-graph`): the optional dependencies are enabled only through `sqlite` and
+  `postgres` (`adk-session`, `adk-graph`) and `sqlite-memory`, `graph-memory` and
+  `database-memory` (`adk-memory`). Enable those instead of `sqlx` or `pgvector`.
+
+- **`#[tool]` checks arguments against its schema before the function runs**
+  (`adk-rust-macros`, `adk-tool`): the generated tool validates each call against its
+  parameters schema, with `additionalProperties: false` set on every object that declares all
+  of its fields; `parameters_schema()` itself is unchanged. A key the schema does not name, a
+  value outside a `range`, `length`, or `pattern` bound, or a missing required field fails the
+  call with a `tool.invalid_arguments` error that lists each violation by JSON pointer; an
+  `LlmAgent` shows that message to the model so it can correct the call, and the function does
+  not run. serde dropped unknown keys and the bounds were never enforced. `null` stays accepted
+  for an optional field. Opt a tool out with `#[tool(lenient_args)]`, or keep one struct's keys
+  open with `#[schemars(extend("additionalProperties" = true))]`, where a `#[serde(alias)]` or a
+  custom deserializer accepts input the schema does not describe.
+
+- **`Tool::batch_group` and the computer use types** (`adk-core`): `Tool` gains
+  `batch_group()`, defaulting to `None`; a wrapper that implements `Tool` forwards it, or the
+  wrapped tool's calls no longer stop at the first failure in a batch. The new
+  `ComputerAction`, `ComputerActionKind` and `ActuationOutput` enums are `#[non_exhaustive]`.
+
+- **Tool retries follow the declared effect** (`adk-core`, `adk-agent`): a
+  `RetryBudget` retried every failed call, including one that timed out after its side
+  effect had happened, so a payment could be charged once per retry. `LlmAgent` and
+  `CodeActAgent` now retry only a tool whose new `Tool::effect()` is `ReadOnly` or
+  `Idempotent`, and only after a retryable error (`AdkError::is_retryable()`) or a
+  timeout. `Tool::effect()` defaults to `ReadOnly` when `is_read_only()` is true and to
+  `NonIdempotent` otherwise, so such a tool runs once; declare `ToolEffect::Idempotent` to
+  keep retrying it. The delay doubles per retry up to the new `RetryBudget::max_delay`
+  (`RetryBudget::DEFAULT_MAX_DELAY`, 30 seconds), with jitter, and each attempt gets a fresh
+  tool context so a retried attempt's state delta and escalation are discarded. A
+  `RetryBudget` struct literal must add `max_delay`; `RetryBudget::new` sets it.
+
+- **`AgentTool` delegations ignore the parent's `tool_timeout`** (`adk-core`,
+  `adk-agent`, `adk-tool`): a delegation was cut at the parent's five-minute default
+  regardless of its own configuration. The new `Tool::timeout_override()` replaces the
+  agent's timeout per tool, and `AgentTool` returns its `timeout` setting, so a
+  delegation without one runs until it finishes or the run is cancelled. Set
+  `AgentTool::timeout` to bound it.
+
+- **`ToolUnionParam` has an `Advisor20260301` variant** (`adk-anthropic`): an exhaustive `match`
+  on `ToolUnionParam` needs an arm for it.
+
+- **`TriggerEvent` is `#[non_exhaustive]`** (`adk-agent`, `ambient`): build it with
+  `TriggerEvent::new(source, payload)` and `with_principal(..)` instead of a struct literal,
+  so later fields arrive without another break. It carries no idempotency key; the
+  `adk-kernel` wake sources derive one per event (spec 3.2 §13 Q7).
+
+- **`UnitRate` is `#[non_exhaustive]` and `UsageUnit` gains `Frames`** (`adk-core`):
+  `UnitRate` has a new `minimum_per_request` field, so it is built with `UnitRate::new`,
+  `rounded_down_to` and `with_minimum_per_request` rather than a struct literal; its wire form
+  is unchanged when no minimum is set. `UsageUnit::ALL` is now `[UsageUnit; 9]`, and
+  `BudgetLimit` gains `Units(UsageUnit)`.
+
+- **Usage types gain a `raw` field** (`adk-anthropic`, `adk-gemini`): `adk_anthropic::Usage`
+  (`Option<Box<Value>>`), `adk_anthropic::MessageDeltaUsage`, `adk_gemini::UsageMetadata` and
+  `adk_gemini::interactions::Usage` (`Option<Value>`) keep the usage object as received.
+  Struct literals add `raw: None`; of the four, only `interactions::Usage` implements
+  `Default`. `PartialEq` compares `raw`, so a value parsed from a response no longer equals
+  one built in code with the same counts. `raw` is not serialized.
+
+- **`adk_anthropic::Usage` is no longer `Copy`** (`adk-anthropic`): clone it where it was
+  copied.
+
+- **`adk_anthropic::BatchResult::Succeeded` boxes its message** (`adk-anthropic`): `message`
+  is `Box<Message>`. Field access is unchanged; construction wraps the message in
+  `Box::new`, and code that moves it out dereferences the box.
+
+### Security
+
+- **A2A push notifications check the address they connect to** (`adk-server`, feature
+  `a2a-v1`): `HttpPushNotificationSender::new` sends through an `adk_core::egress::GuardedClient`,
+  so a webhook host that resolves to a loopback, private, metadata or other non-public address
+  is refused when the sender connects, not only a literal in the registered URL; it ignores
+  proxy settings, and a client that cannot be built fails every delivery instead of panicking.
+  Refs #1281.
+
+- **An ACP "always" answer never overrides an answer given earlier in the same turn**
+  (`adk-acp`; spec 3.3 §10 A1): when the person answers one call of a model turn and then
+  picks "Always allow" or "Always deny" the other way for a later call, the server remembers
+  the rule only once the turn's calls have run, so a call the person denied is never run by
+  the new allow rule, and one they allowed once is never refused by the new deny rule.
+
+- **Tool calls on both ACP paths are governed** (`adk-acp`): each call an external ACP
+  agent makes to an `AcpToolServer` runs through `adk_core::authorize_tool_call` and the
+  action ledger before the tool executes, under `AcpToolServer::run_config` — its kill
+  switches, consent gate, egress and tool policies, confirmation handler, approval store
+  and audit trail. Every tool server has its own kill switch, `AcpToolServer::governance`.
+  A frozen control answers the call `not run`; a call held for approval is not run in
+  the request that asked for it, and is refused when no handler, approval store or
+  approval service can decide it. Decisions keyed by call ID are dropped from the tool
+  server's configuration, since the agent chooses each MCP request id, and the calls'
+  acting principal comes from local configuration only. A tool's context exposes the run
+  configuration, so an agent-as-tool delegate inherits it instead of running on
+  `RunConfig::default()`. On the server side, every turn's `Runner` shares one kill
+  switch, `AcpServerConfig::governance`, so an operator's freeze reaches ACP turns.
+
+- **Notification and RSS action nodes follow the `HttpActionPolicy`** (`adk-graph`): the
+  webhook URL of a notification node and the feed URL of an RSS node are interpolated from
+  workflow state, but both nodes sent their requests with a plain `reqwest::Client`, so a
+  host or scheme allowlist set with `ActionNodeExecutor::with_http_policy` did not stop them
+  from reaching internal services, and redirects were followed unchecked. Both now check the
+  URL and every redirect against the executor's policy, as the HTTP node does
+  (`notification::execute_notification_with_policy`, `rss::execute_rss_with_policy`). The
+  notification node logged its raw webhook URL template at debug level; it now logs the host
+  only, since a Slack, Discord, or Teams webhook URL is a credential. Policy refusals now
+  name the "HTTP action policy" instead of "HTTP node".
+
+- **A legacy plugin's `before_tool` refusal stops the tool** (`adk-plugin`):
+  `AdaptedPlugin` discarded the `Some(content)` a legacy `before_tool` callback returns to
+  skip a tool, so the tool ran while the plugin reported a refusal. It now short-circuits
+  with that content as the call's result — its function response, or its text as
+  `{"error": "<text>"}` — and the callback's context carries the tool name and arguments.
+
+- **Rollback trusts the site log, not the host** (`adk-site`): `PublishingPipeline::rollback`
+  checks every manifest it reads from the host against the digest the site log recorded, so
+  a forged manifest rolls nothing back; when the host cannot roll back it republishes the
+  signed files from a copy with the signed digest (the host's current files, the last build,
+  or a rebuild of the content history), and fails rather than publish anything unsigned.
+
+- **`DirectoryHost` objects are read-only** (`adk-site`): release directories hard-link
+  read-only stored files on Unix (copies elsewhere), so a write through one served file no
+  longer changes every release that shares it; a stored file whose bytes no longer match its
+  digest is replaced the next time a release carries it.
+
+- **AG-UI never approves a high-risk call or one that spends money** (`adk-server`; spec 3.3
+  §7.2, §10 S2): an AG-UI front end cannot confirm it is the person, so an interrupt whose
+  inbox entry is high or critical risk, or a `payments_*` call, offers only a denial, and a
+  `resume` that approves or edits one is refused with `surface.answer_not_allowed`. It is
+  approved where the person can confirm it is them.
+
+- **Two AG-UI resumes of a thread never run at once** (`adk-server`; spec 3.3 S-I2): a
+  `resume` sent while an earlier one's run is still going is refused with
+  `approval.resume_in_progress`, so a double click or a retry no longer starts a second run
+  that holds an already approved call again and asks for a new decision.
+
+- **An AG-UI resume never approves arguments the person was not shown** (`adk-server`; spec
+  3.3 S-I2): without an echoed `metadata.version`, an entry another approver edited since the
+  interrupt is a version conflict; the `adk.decision` update and the interrupt's
+  `metadata.arguments` carry the edited arguments.
+
+- **A failed after-tool stage no longer turns a completed call into an error** (`adk-agent`):
+  when an `after_tool_callback`, an `after_tool_callback_full`, or an enhanced plugin's
+  `after_tool_call` returned an error, `LlmAgent` replaced the tool's result with
+  `{"error": ...}`, so a model that retried under a new call ID repeated a side effect that had
+  already happened — a second charge. The call is now answered with
+  `adk_core::result_withheld_response` (`"status": "result_withheld"`), which states that the
+  tool ran and must not be called again; the unscreened result stays withheld, and the
+  remaining after-tool stages do not run.
+
+- **`AgentTool` failure objects leave out the delegate's error message** (`adk-tool`): in the
+  default `AgentToolFailureMode::ReturnErrorObject`, a failed delegation returned
+  `{"error": "agent execution failed: <full error>"}`, so a message quoting a connection
+  string or an upstream response body reached the calling agent's model provider and session,
+  bypassing tool-error redaction. The result now names the error's component, category, and
+  code (`AdkError::redacted`); `AgentTool::expose_error_messages(true)` restores the message.
+  The sub-agent failure log line records the same form.
+
+- **Tool error messages stay out of model requests and sessions** (`adk-agent`, `adk-core`):
+  a tool that failed with `Err(AdkError)` was answered with `{"error": error.to_string()}`, so
+  a message quoting a connection string, an internal host, or an upstream body went to the
+  model provider and into session storage. The answer now names only the error's component,
+  category, and code (`AdkError::redacted`). The message still reaches `on_tool_error`,
+  `ToolOutcome::error`, and traces when `RunConfig::record_payloads` is set, and the agent's
+  own timeout and panic messages keep their text.
+
+- **Agents a person adds never do more than their definition** (`adk-harness`, `adk-cli`,
+  `adk-kernel`): an agent with no web, or listed sites only, no longer gets the model provider's
+  own search; listed sites restrict where it fetches and are never fetched without asking; an
+  agent in an area mounts only the drivers its definition names and the browser pack only when
+  it names it. "Always allow" on an added agent's card, from a terminal attached to `adk-rust up`
+  too, pins the rule to that agent and makes none when the agent table cannot be read; copying a
+  rule to an agent is recorded as `harness.rule.created`; resuming an agent paused by hand is
+  refused outside the web home and the kernel's own terminal; instructions set up by hand are
+  screened and redacted as fetched text is (`AgentFactory::screen`,
+  `adk_harness::screen_agent_definition`); a name with invisible characters is refused.
+
+- **AP2 payments are governed** (`adk-payments`): `Ap2Adapter::submit_payment_mandate`
+  called the payment backend without evaluating payment policies, reserving spend, or
+  recording an audit event, so an AP2 payment bypassed every control a governed ACP
+  checkout enforces. The adapter now evaluates its payment policies before a cart mandate
+  creates a checkout and before a payment mandate is consumed, reserves the payment total
+  in the spend ledger, when one is configured, under `app / agent / merchant_id` and commits
+  it once the backend authorizes the payment, and, with `with_payment_auditor`, refuses a
+  payment whose decision cannot be recorded (`payments.auth.audit_failed`). A refused or
+  pending payment leaves its mandate unconsumed, so it can be resubmitted once approved.
+
+- **An unverified intent grants no autonomous authority** (`adk-payments`): a
+  human-not-present payment without user authorization was accepted on the strength of any
+  stored intent mandate, including one submitted human-present without an authorization
+  artifact.
+
+- **Approvals bind to the agent that made the call and the tool it was made to**
+  (`adk-core`, `adk-agent`, `adk-tool`, `adk-acp`, `adk-payments`): a
+  `RunConfig::tool_confirmation_fingerprints` binding named only the tool and its arguments,
+  so a call-ID decision replayed onto another agent's call with the same name and arguments,
+  or onto a same-named tool another MCP server publishes, authorized it. The fingerprint now
+  names the acting agent's `AgentId` and the tool's `ToolOrigin` (its publisher and a SHA-256
+  digest of its declaration and annotations), and every decision source keys on it:
+  call-ID bindings, `RunConfig::tool_approvals`, every `ApprovalStore` backend, the approval
+  service, and managed and durable-worker decision keys. A held call that resumes for another
+  agent, or against a tool with another origin or declaration, is answered as not run with
+  the reason, and its stored decision is spent. The ACP server binds every client decision to
+  the request's fingerprint.
+
+- **Realtime native handlers carry a tool origin, and approvals naming no agent are refused**
+  (`adk-realtime`, `adk-core`; #1210): a call to a native handler registered on a
+  `RealtimeRunner` (or an `IntegratedRealtimeRunner`) carries `REALTIME_HANDLER_ORIGIN`
+  (`realtime`) and a digest of its `ToolDefinition` (`ToolDefinition::handler_origin`), so an
+  approval of it no longer covers a handler redefined since, or a `Tool` of the same name.
+  `RunConfigBuilder::tool_approval` refuses a fingerprint that names no acting agent, which
+  could never authorize a governed call, and `tool_confirmation_fingerprints` logs a binding to
+  one; `ToolConfirmationRequest::fingerprint_agent` reads the agent a fingerprint names.
+
+- **Audit-write failures block guarded tools** (`adk-auth`): `ProtectedTool`,
+  `ProtectedToolDyn`, `ScopedTool`, and `ScopedToolDyn` discarded the result of
+  `AuditSink::log`, so a tool ran with no record of the access decision. A failed write
+  now refuses the call.
+
+- **The file audit chain survives restarts and can be verified** (`adk-auth`):
+  `FileAuditSink::with_chaining` restarted its chain on every open, so the first event
+  after a restart linked to nothing. It now resumes from the file's last line, and a
+  failed write no longer advances the chain. `FileAuditSink::verify` and `verify_file`
+  name the first line whose link does not match, which finds an edited or inserted line
+  and a removed one before the last, and `with_hmac_chaining` keys the chain with
+  HMAC-SHA256 so it cannot be recomputed without the key.
+
+- **AWP public visitors converse unauthenticated, under a keyed id** (`adk-server`,
+  `adk-website`): a conversation from a caller with no verified credential no longer runs
+  with a `RequestContext`, so `is_authenticated()` answers `false` and no standing approval,
+  Auto mode, requested call or authenticated-only memory applies to it; the website Inbox
+  runs strangers' messages the same way. The visitor id is `public-` and an HMAC-SHA256 of
+  the caller's limit key under a key derived from `ConsentConfig::subject_key`, instead of an
+  unkeyed SHA-256 digest of the peer address that hashing every IPv4 address reverses.
+  Visitors behind one address still share an id and its `user:` state.
+
+- **`code`, `goal` and `ultracode` ask before they edit or run commands** (`adk-cli`): the
+  three commands run on the harness in ask mode, so host `bash` and file edits wait for
+  approval at the terminal instead of running unconfirmed. Unattended scripts pass `--yes`
+  (which never overrides a policy denial and never approves an unsandboxed retry without
+  `--allow-unsandboxed`) or choose a mode with `--mode`. Without a terminal and without
+  `--yes`, `code` holds the calls, prints the session id and exits with status 3; decide them
+  with `adk-rust approvals approve` and continue the session. `ultracode` reviewers run in
+  read-only mode. `code --read-only` is a hidden alias of `--mode read-only`, and
+  `goal --state` writes a JSON mirror of the goal kept in the session.
+
+- **`adk-rust rules add` and `rules rm` are audited** (`adk-cli`, spec 3.1 §7.5, §9.3): the
+  commands changed the standing-rule store without an audit record. They now grant and
+  revoke through `HarnessAgent::grant_rule` and `revoke_rule`, which record
+  `harness.rule.created` or `harness.rule.revoked` with `surface: cli` before the store write,
+  as the REST routes record theirs with `surface: rest`; a change whose record cannot be
+  written is not made.
+
+- **The CLI escapes terminal control characters** (`adk-cli`): `StreamPrinter` printed model
+  text, thinking, tool names, file-data and embedded-resource URIs, and think-block content
+  raw, and the console printed stream errors raw, so an `ESC` or C1 sequence from a model or
+  tool could rewrite the terminal or set its clipboard. Control characters other than
+  newline and tab are now printed as `\u{..}` escapes. `StreamPrinter::with_writer` prints
+  to any writer.
+
+- **Container executors stop runaway code and drop privileges** (`adk-code`):
+  `ContainerCommandExecutor` names each container and runs `{runtime} kill {name}` when
+  the timeout passes or the call is dropped; ending the `docker run` client had left the
+  container running. `DockerExecutor` kills a timed-out exec's process group (or process)
+  inside the persistent container, and discards output past the request's byte limits as
+  it streams instead of buffering all of it. By default both run containers with every
+  capability dropped, `no-new-privileges`, and a 256-process limit.
+
+- **`ctutils` 0.4.6 in the workspace lockfile** (RUSTSEC-2026-0385): the constant-time helpers
+  under `digest` 0.11, reached through `google-cloud-auth` and `sqlx`, move from 0.4.2 to the
+  patched 0.4.6.
+
+- **`bash` leaves no background processes and cannot reach the terminal** (`adk-devtools`):
+  the command inherited the agent's standard input and controlling terminal, and the
+  process-group kill applied only to a timeout or a cancelled call, so `sleep 300 &` or a
+  server started with its output redirected kept running after the call returned, and a
+  background process holding the output open made the call wait for the timeout. The command
+  now reads `/dev/null`, starts in a new session (`setsid`) with no controlling terminal, and
+  the rest of its process group is killed once the shell exits. A process that starts its own
+  session or group escapes the kill. `Workspace::bash_kill_group_on_exit(false)` keeps
+  background processes running. Spec 3.1 §10 D3.
+
+- **File tools open without following symlinks** (`adk-devtools`): on Unix, `read_file`,
+  `edit_file` and `write_file` open the canonical target the containment check found without
+  following a symlink on any component — `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`
+  on Linux, a component-by-component `O_NOFOLLOW` walk relative to the parent's descriptor
+  elsewhere — and `write_file` creates missing directories the same way. A file or directory
+  swapped for a symlink after the check, such as by a concurrent `bash` command, fails the call
+  instead of redirecting a read outside the root or a write to another workspace file.
+  `read_file` and `edit_file` refuse a file with more than one hard link. Windows keeps the path
+  checks only. Implements spec 3.1 §10 D4.
+
+- **File tools refuse links swapped in after the check on Windows** (`adk-devtools`, spec 3.2
+  §10 W6): `read_file`, `edit_file` and `write_file` read and wrote the checked path with plain
+  `tokio::fs` calls on Windows, so a symlink or junction planted on the path after the check
+  redirected the call, and hard-linked files were read. Each open is now verified on its
+  handle: the target is opened with `FILE_FLAG_OPEN_REPARSE_POINT` and without truncation, a
+  name-surrogate reparse point (a symlink or a junction) is refused, the handle's final path
+  must be the checked target beneath the root's own final path, a file with more than one hard
+  link is refused for reads and replaced on writes, and the file is truncated only after every
+  check. `write_file` opens or creates each directory on the path the same way and holds it
+  open until the write ends. In-place reparse points such as cloud placeholders and
+  WOF-compressed files are not refused; they are reopened through their handle so their filter
+  serves the content.
+
+- **`bash` stops every process a command starts on Windows** (`adk-devtools`, spec 3.2 §10
+  W1): the process-group kill that ends a command's descendants did nothing off Unix, so a
+  background process outlived its call, its timeout and a cancelled run. The command now starts
+  suspended and runs only once it is in a Job Object that kills its processes when its last
+  handle closes; the job is terminated when the shell exits (unless
+  `Workspace::bash_kill_group_on_exit(false)`), on a timeout and when the call is dropped, and
+  with the agent process. `BashTool` sets the command's creation flags on Windows, replacing
+  any a `CommandLauncher` set.
+
+- **One address classifier for every egress check** (`adk-core`, `adk-server`, `adk-auth`,
+  `adk-site`, `adk-graph`, `adk-harness`, `adk-browser`): `adk_core::egress::classify` replaces
+  the copies in the A2A push sender, AWP event delivery, Web Bot Auth directories, website
+  migration, graph HTTP actions, the harness `web_fetch` tool and browser navigation. Each now
+  refuses 6to4 addresses embedding a non-public IPv4 address, Teredo and local-use NAT64,
+  `240.0.0.0/4`, `198.18.0.0/15`, `192.0.0.0/24`, and the Azure WireServer (`168.63.129.16`),
+  AWS ECS and EKS credential endpoints and Alibaba metadata address; cloud metadata endpoints
+  stay refused under `EgressPolicy::allow_private_networks()`. Website migration now refuses a
+  name whose answer mixes public and non-public addresses instead of dropping the non-public
+  ones. `adk_core::webhook_delivery::{EgressPolicy, is_non_public, PublicOnlyResolver}` move to
+  `adk_core::egress` (`PublicOnlyResolver` becomes `EgressResolver`), and
+  `adk_harness::web::is_private_ip` is replaced by `adk_core::egress::is_non_public`. Refs #1281.
+
+- **Error paths keep request content out of logs and traces** (`adk-agent`, `adk-model`,
+  `adk-gemini`, `adk-anthropic`, `adk-guardrail`, `adk-runner`, `adk-tool`): with
+  `RunConfig::record_payloads` off, a provider error that echoed the prompt was logged in
+  full by `LlmAgent`, the retry loop, and the Gemini and Anthropic clients; toolset errors,
+  tool guardrail denial and revision reasons, and guardrail transform reasons were logged
+  too, and `adk-gemini` logged every non-streaming response at TRACE. A failure is now logged
+  by its diagnostics — component, category, code, upstream status, provider, provider code,
+  and request ID — and `LlmAgent` adds the message, and a refused tool call's reason, only
+  when `record_payloads` is set. Guardrail reasons still reach the caller and the model.
+
+- **Provider error messages quote a bounded excerpt** (`adk-model`, `adk-agent`): an HTTP
+  error body or a provider's error message is cut to 512 bytes in the `AdkError` message of
+  the OpenAI Chat, Responses, and compatible clients, Azure AI, DeepSeek, Groq, Ollama,
+  OpenRouter, Gemini, and Anthropic, and in the `model.provider_error` that `LlmAgent`
+  returns for a provider-reported error. A response that cannot be decoded is described by
+  its decoder error class and position instead of being quoted. Categories and codes are
+  unchanged.
+
+- **A governance freeze ends pending approval waits** (`adk-core`, `adk-agent`): a call
+  waiting for its `ToolConfirmationHandler` is refused as soon as the run's
+  `GovernanceControl` is frozen (locally, by the replicated store, or by a fail-closed
+  mirror going stale), whatever `tool_confirmation_timeout` says. Before, the run kept
+  waiting, and an answer given after an unfreeze ran the call on a policy evaluated
+  before the freeze. The refusal is recorded as `denied` by `governance`, and the inbox
+  request and store entry the wait left open are withdrawn, so a later answer runs
+  neither the call nor an identical one. `LlmAgent`, `CodeActAgent`, the realtime
+  runners, graph nodes, harness teams and `confirm_tool_call` callers (kernel drivers,
+  payments) all wait through this path. A held call whose resume `LlmAgent` answers
+  `not run` because of a freeze has its stored decision spent. Supersedes #1005, by
+  dux-web.
+
+- **Approvals sealed to the drawing the person saw** (`adk-core`, `adk-harness`,
+  `adk-surface`): `ApprovalSeals` seals a person's yes to a drawn form's call with an HMAC over
+  the tool, the approved arguments, what the card showed, the drawing's digest and version,
+  the approver and an expiry (`surface.drawn.sealed`); `RequestedVia` carries the drawing's
+  `digest`. Right before the call runs, `RunConfig::requested_call_seal`
+  (`adk_core::RequestedCallSeal`, `HarnessAgentBuilder::requested_call_seal`) checks it: a call
+  that changed since, or whose seal was forged, spent or expired, is refused, and each seal
+  runs one call (`SurfaceEngineBuilder::approval_seals`, `ApprovalSeals::strict`). Decision
+  cards cap every line (`CARD_NAME_LIMIT`, `CARD_HEADING_LIMIT`, `CARD_LINE_LIMIT`).
+
+- **An origin per MCP server, and what an app's frame is granted** (`adk-surface`, feature
+  `genui-apps`): with a `localhost` apps origin, each server's apps are framed on an origin of
+  their own under it (`McpAppsHost::server_origin`, `McpAppsHostBuilder::origin_per_server`),
+  served only there; the home's `frame-src` names `*.localhost:<port>` and the surface API
+  refuses requests from every server's origin. `ui/initialize` reports what the frame was
+  granted in `hostCapabilities.sandbox`. `ui/download-file` shows "The Weather app wants to
+  save forecast.csv (2 KB)" with **Save** and **Cancel** (`AppPrompt::Download`): an embedded
+  resource up to 5 MB, its name sanitized, never a file that runs or opens as a page.
+
+- **`adk-rust goal --state` never writes through a link** (`adk-cli`): the mirror was
+  written to `<path>.tmp`, following a link an agent could place there in its workspace, and
+  so overwrote a file outside the sandbox as the operator. It is now written to a new file of
+  an unpredictable name and renamed into place, and the write is refused when a link inside
+  the workspace is on the way to it or its directory resolves elsewhere than when the goal
+  started.
+
+- **Graph HTTP, notification and RSS nodes reach public addresses only by default**
+  (`adk-graph`): a URL from workflow state can no longer reach loopback, private,
+  link-local (the cloud metadata endpoint included), CGNAT or unique-local addresses, or
+  `localhost`. Address literals are checked on the request and on every redirect, and host
+  names when the client connects, through `adk-core`'s egress resolver
+  (`adk_core::egress::EgressResolver`).
+
+- **`PathAllowList` checks the keys it names at any depth** (`adk-guardrail`): it read
+  only the top-level argument, so a path nested under another key — `{"config": {"path":
+  "/etc/shadow"}}` — reached the tool unchecked when `allow_missing()` was set, or beside a
+  permitted top-level path. Every occurrence of a configured name in a nested object or an
+  array is now checked, and the call is denied if any holds a path outside the allowed roots
+  or a value other than a path string or an array of path strings. A path found at any depth
+  satisfies the missing-argument check, so a tool that nests its path no longer needs
+  `allow_missing()`. A denial names the occurrence by JSON pointer. The guardrail docs now
+  state that the check is a preflight with a time-of-check/time-of-use race, and that a tool
+  opening files across a trust boundary must open them relative to a trusted directory
+  handle, as the `adk-devtools` file tools do.
+
+- **Output guardrails screen text written beside a tool call** (`adk-agent`): the text of a
+  model turn that also calls tools, or that the provider paused, reached the client and the
+  session unscreened. Output guardrails now screen it before either sees it, through
+  `Guardrail::validate_preamble`: a block ends the run and the turn's calls do not run, and a
+  transform rewrites the text and keeps the calls. OpenAI Responses `commentary` messages, kept
+  as native message parts, are screened in place too, and the event's
+  `gcp.vertex.agent.llm_response` debug copy carries the screened content instead of what the
+  guardrails replaced. `SchemaValidator` passes a preamble, and `ContentFilter` applies its
+  blocked keywords and maximum length to one.
+
+- **Output guardrails screen a tool result that ends the turn** (`adk-agent`): a tool that
+  set `skip_summarization` or `escalate` made its result the final response, but output
+  guardrails ran only on model text, so the result reached the client and the session
+  unscreened. `LlmAgent` now runs output guardrails on each function response of such a
+  result, as its JSON text, before the event is emitted: a block ends the run with an error,
+  and a transformation such as redaction replaces the response.
+
+- **No host file tool runs beside an unapproved sandboxed command** (`adk-harness`, spec 3.1
+  §9.2 I26): while `auto_allow_sandboxed` is in effect, `read_file`, `glob`, `grep`,
+  `write_file` and `edit_file` wait for a running sandboxed or container command, and a
+  command waits for running file tools, across every session and team member of the harness.
+  A command could otherwise rearrange the workspace while a host file tool resolved a path in
+  it.
+
+- **A container command leaves no process behind** (`adk-harness`, spec 3.1 §9.2 I23): when a
+  command in a session's container exits, every process it started is killed, though the
+  container stays up for the session's next command.
+
+- **Every harness protects its judge, CI and build configuration** (`adk-harness`): from
+  the workspace root, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `CODEOWNERS`,
+  `publish.sh`, `.github/**`, `scripts/**`, `xtask/**`, `adk-eval/**`, the governance
+  sources of `adk-core/src`, the harness's own policy and approval sources,
+  `adk-harness/tests/suite/**` and `.adk/selfimprove/**` are protected paths: an edit needs
+  a one-shot approval in Ask and Auto, is denied in ReadOnly and Plan, and no standing rule
+  covers it (spec 3.4 §7.5, §10 P1; spec 3.1 §9.2 I29).
+
+- **A freeze resolves an open approval prompt** (`adk-harness`): while a person is
+  deciding a held call, `PromptingConfirmationHandler` watches the run's governance
+  controls every 250 ms; when one is frozen the prompt is abandoned, the call is not run
+  and the turn ends with `governance.frozen`, as it does when a freeze lands after an
+  approval. Before, an open prompt waited for the person or the confirmation timeout
+  (spec 3.1 §9.2 I20).
+
+- **The harness's governance check is bound to its own layer** (`adk-harness`): a run
+  policy that merely names itself `adk-harness` no longer stands in for the harness. The
+  layer composes the harness policy with it instead of skipping, a nested harness refuses
+  to run under it (`harness.ungoverned`), and `has_harness_layer`, which `bash` and
+  `exit_plan_mode` check, is true only for a run policy a harness layer composed. Before,
+  such a policy let host `bash` run unapproved in Ask mode (spec 3.1 §7.3, §9.2 I17).
+
+- **A mode loosening leaves nothing to approve later** (`adk-harness`): `Harness::set_mode`
+  removes the pending entry of every held call it cancels, and any decision already
+  recorded for one, in the approval store and the approval service, so neither a later
+  approval nor an earlier one authorizes a new call with the same fingerprint unasked.
+  `Harness::decide` refuses a fingerprint that is not pending with
+  `harness.decision.invalid` (spec 3.1 §7.4, §9.2 I14).
+
+- **An operator policy's `RequireApproval` reaches the person** (`adk-harness`): with a
+  prompter configured, a call that `HarnessAgentBuilder::operator_policy` or the run's own
+  policy requires approval for, and the harness itself allows, is put to the person
+  instead of being refused with "the harness policy did not evaluate this call". The
+  prompting handler re-checks a held call against the run's whole policy, so a standing
+  rule answers only the harness's own approval: it never approves a call another layer
+  requires approval for, even when the rule was granted earlier in the same batch, and no
+  rule is offered at such a prompt (spec 3.1 §7.3 compose rule, §7.5).
+
+- **Prompt limits hold per session** (`adk-harness`): `PromptingConfirmationHandler` keeps
+  its turn state — "deny all remaining" and the per-turn prompt cap — per session instead
+  of one state for every session, so another session prompting no longer resets a
+  person's "deny all remaining" or their cap mid-turn. Prompts stay serialized across the
+  handler (spec 3.1 §7.5, threat I-3).
+
+- **Protected paths are decided on the target a write reaches** (`adk-harness`): a
+  `write_file` or `edit_file` whose path resolves through a symlink inside the workspace
+  to a protected file, such as `docs/notes.md -> ../AGENTS.md` or `cfg -> .git`, is the
+  protected edit class (non-waivable approval in Ask and Auto, denied in ReadOnly and
+  Plan), a `PathWithin` rule never covers it, and a run-wide `tool_approvals` entry for it
+  is removed. A path through a dangling or looping symlink stays refused. New
+  `approvals::matcher::is_protected_target` (spec 3.1 §9.2 I11, I29).
+
+- **The harness OS sandbox no longer reads credentials through its toolchain grants**
+  (`adk-harness`): `CARGO_HOME` is granted entry by entry (`bin`, `registry`, `git`, cargo's
+  lock and cache files, and `config.toml` only when it holds no token), so
+  `credentials.toml` stays unreadable; `RUSTUP_HOME`, `PYENV_ROOT` and `NVM_DIR` are granted
+  the same way, and npm's global `npmrc` inside an nvm Node version stays out. A `PATH`
+  directory under the home directory grants only its executable files and the files their
+  links resolve to, never its tree or a file named like a credential, so a projects
+  directory on `PATH` no longer exposes other projects' `.env` files.
+
+- **Workspace trust is bound to the instruction files' content** (`adk-harness`): a trust
+  decision records `ProjectInstructions::instructions_digest`, the digest of every project
+  instruction file's path and content, and covers only those files. An `AGENTS.md` edited,
+  added or removed after the decision is not loaded, and each run records
+  `harness.instructions.changed` until the person trusts the workspace again. A decision
+  recorded before this change covers no files. New `WorkspaceTrust::instructions_digest`,
+  `with_instructions_digest` and `covers` (spec 3.4 §10 P2; spec 3.1 §7.7, §9.2 I31).
+
+- **The harness OS sandbox runs on Windows** (`adk-harness`, `adk-devtools`, `adk-sandbox`):
+  `ShellIsolation::OsSandbox` on Windows now runs `bash` under the restricted-token enforcer
+  instead of reporting `Degraded` and running on the host (spec 3.2 §10 W5). The enforcer
+  starts `sh -c` itself through `WindowsEnforcer::spawn_contained`, in a Job Object (W1), and
+  the devtools `BashTool` keeps its timeout ceiling, output cap, streaming, empty standard
+  input, process-tree kill and the freeze's kill around it. The shell is `OsSandbox { enforcer:
+  "restricted-token" }` when `WindowsEnforcer::probe_confined` runs a command under the token,
+  and `Degraded`, or refused under `fail_if_unavailable`, otherwise. The command writes only
+  the workspace and the scratch directory, which are labelled Low, and reads what the user may
+  read. The `bash` declaration's new `reads` annotation (`confined` under Seatbelt, bubblewrap
+  and a container, `unconfined` on the host and here), `IsolationStatus::confines_reads` and
+  the `harness.bash.begin` record say so, and a standing rule granted under a confining sandbox
+  does not match this one. The session scratch directory is removed with the harness; the
+  workspace keeps its Low label. The token leaves the network open and its grants stay on the
+  workspace, so on Windows the `bash`
+  declaration reports network access, Plan mode denies `bash`, every sandboxed command is
+  asked in Ask and Auto, `auto_allow_sandboxed` (open network, unconfined reads) and hooks with `isolation = "inherit"` fail
+  the build, and `read_toolchains` grants only toolchain directories in the user's profile.
+
+- **Workspace hooks run only under workspace trust** (`adk-harness`, spec 3.1 §9.2 I54):
+  `.adk/harness.toml` now joins the instruction digest a workspace trust decision covers
+  (`ProjectInstructions::instructions_digest`, listed by `audit_files` as `kind: config`),
+  so a hook added or changed after the decision is not trusted until the user decides again,
+  and a hook from an untrusted workspace never runs. A workspace with that file and a
+  recorded trust decision is asked once more on its next use.
+
+- **A broken authorization hook or callback blocks the call** (`adk-harness`, `adk-core`,
+  `adk-agent`, `adk-plugin`): a `pre_tool` hook that exits non-zero, crashes, times out or
+  cannot be launched denies the call with the failure as the reason, instead of letting it
+  through; `on_failure = "continue"` (`HookFailure::Continue`) opts an advisory hook out, as
+  the Claude Agent SDK's `on_failure` does. `HookSpec::fail_closed` is replaced by
+  `HookSpec::on_failure`. A before-tool callback or enhanced `before_tool_call` plugin that
+  panics now answers the call `not run` with `callback.panicked` (`adk_core::guard_callback`)
+  in `LlmAgent`, `CodeActAgent` and `EnhancedPluginManager`, where it unwound through the
+  agent before.
+
+- **Input guardrails screen a user message before it is saved** (`adk-runner`, `adk-agent`,
+  `adk-core`): the runner saved the raw message before `LlmAgent` ran its input guardrails, so a
+  blocked message stayed in the session and reached the model in later runs, and a redacted
+  message reached every later model request unredacted. The runner now screens each message with
+  `Agent::screen_user_input` on its root, which applies the input guardrails of every agent in the
+  tree, before saving it: a block fails the run with nothing saved, and a transformation such as
+  PII redaction is saved in its transformed form. The saved message carries
+  `EventActions::input_screened`. A saved message without the marker, from an earlier release or
+  appended to the session directly, is screened in the run's view before any model sees it, so a
+  recovered turn is checked again and fails the run when it is blocked.
+
+- **JWT validation refuses unknown critical headers and mistyped claims** (`adk-auth`, `sso`;
+  `adk-surface`, `teams`): on jsonwebtoken 12, a token whose `crit` header names an extension
+  the validator does not implement is refused, and an `iss`, `aud` or `sub` claim of the wrong
+  JSON type fails validation; jsonwebtoken 11 skipped the issuer and audience comparison for
+  such a claim. Tests cover expired and not-yet-valid tokens, another issuer, `alg: none`, HS256
+  keyed with the public JWK, a forged signature and an unknown `crit` header for `JwtValidator`
+  and every SSO provider.
+
+- **SSO validators require the `iss` and `aud` claims** (`adk-auth`, `sso`): a token signed
+  by the configured JWKS with no `aud` claim, or with no `iss` claim, validated, because
+  jsonwebtoken checks those claims only when a token carries them. `JwtValidator` and the
+  Google, Azure AD, Okta, Auth0, and generic OIDC providers now refuse such a token with
+  `TokenError::MissingClaim` (`auth.missing_claim`). `AzureADProvider::multi_tenant` requires
+  the `iss` claim and still checks no issuer value.
+
+- **`JwtValidatorBuilder::build` requires an audience** (`adk-auth`, `sso`): a builder with no
+  `audience(...)` fails. `without_audience()` opts out for an issuer whose tokens carry no
+  `aud` claim; that validator refuses any token that carries an audience and still requires
+  `iss`. A token missing `exp` now fails with `TokenError::MissingClaim` instead of
+  `TokenError::DecodingError`.
+
+- **The approvals route on a kernel answers under the caller's surface** (`adk-kernel`,
+  `adk-server`, `adk-cli`; spec 3.3 §7.2, S-I11, S-I13): `POST /api/approvals/{id}/decide`
+  checks each decision for the surface the server established — the kernel's socket or pipe
+  as its own terminal, a paired device by its kind, an operator credential over HTTP as `api`
+  — and refuses what that surface may not give with `403 surface.decide.not_here`: a tray
+  edits no call and adds no agent, and only the kernel's own terminal approves a high-risk
+  call there. An admitted decision is recorded as `approvals.decide` with its surface, how and
+  transport before it reaches the inbox, and a suggested agent it answers is added at once as
+  that surface. `ApprovalEndpoints::with_decide_guard` and
+  `ServerBuilder::with_approval_endpoints` install such a check on any server.
+
+- **Chat and paired devices no longer reach past what the person allowed** (`adk-kernel`,
+  `adk-cli`): removing a chat account stops its turns that have not finished, so queued
+  messages no longer run as the person after `adk-rust pair revoke`; a dismissed account gets
+  no new pairing code for a day, so strangers cannot hold every waiting place; a tool a
+  mounted driver declares `publish_public` or `financial` is high risk on chat cards and for
+  device tokens, and a take-over may only be denied there; Go ahead set in the home is
+  refused, and a stored one not applied, where `adk-rust up` refuses `--mode auto` (beyond
+  loopback without `--sandbox`); an area mode set in the home tightens sessions and never
+  loosens one the loop guard or a follow-up's pin tightened, and a looser mode waits until
+  no agent of the area is working. Spec 3.3 §7.2, §8.2, §10 K1–K3, S-I6, spec 3.1 I14.
+
+- **Resume all only from the web home or the kernel's own terminal** (`adk-kernel`,
+  `adk-surface`; spec 3.3 S-I10): `POST /api/kernel/unfreeze` over HTTP answers
+  `403 kernel.resume.not_here` whoever holds the operator credential, so `adk-rust unfreeze
+  --server` no longer resumes a kernel; the socket and the named pipe still do. On
+  `POST /api/surface/commands`, **Resume all** and resuming an agent are the web home's only
+  from the home's own page (a browser's same-origin request); from any other client they read
+  as a terminal elsewhere and are refused with `403 surface.not_here`.
+
+- **A suggested agent spends at most its suggester** (`adk-kernel`; spec 3.3 S-I12):
+  `AgentCeiling` carries the suggester's daily spending limit, lowered to its area's; a
+  suggestion above it is refused when made and again when approved, and one naming no limit
+  is kept with the suggester's, so the card shows it. Where the kernel has more than one
+  area, a suggestion from a run the kernel does not know is refused, since it might come
+  from any area.
+
+- **The kernel's named pipe and home files admit only their owner on Windows** (`adk-kernel`,
+  `adk-cli`; spec 3.2 §10 W2, W4): the control plane's pipe carries a protected DACL whose
+  one entry grants the user the kernel runs as, who also owns it, full access; a connection is
+  admitted only when the token the client opened it with is that user's (identification-level
+  impersonation after the first message), and the client refuses a pipe another account owns.
+  The first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE` and remote clients are
+  rejected. The kernel home's `kernel-id`, `kernel-audit.key` and the service's `kernel.log` are
+  created with an owner-only DACL, as Unix creates them `0600`.
+
+- **MCP tool descriptions are bounded** (`adk-tool`): `McpSchemaLimits` gains
+  `max_description_bytes` (default 8 KiB, `with_max_description_bytes`); a longer
+  server-supplied description is cut at a character boundary with a `warn!`, and the
+  tool is kept. A 1 MB description reached every model request whole.
+
+- **MCP OAuth token requests require HTTPS** (`adk-tool`): the client-credentials request
+  carries the client secret and returns the access token, and `OAuth2Config` sent it to a
+  plain-`http` `token_url` as readily as to an `https` one. A token URL whose scheme is not
+  `https` now fails with `AuthError::TokenFetch` unless it is `http` on `localhost` or a
+  loopback address.
+
+- **Payment policies are enforced** (`adk-payments`): `PaymentPolicySet` and its guardrails were
+  never evaluated, so the payment tools completed a checkout of any amount at any merchant.
+  `GovernedCheckoutService` now evaluates the policies before every checkout creation and
+  completion, and the payment tools use it; `PaymentToolsetBuilder::with_payment_policies` and
+  `with_spend_ledger` configure them. A denial refuses the checkout (`payments.policy.denied`)
+  before the backend is reached; an escalation goes through the run's tool confirmation flow.
+  The new `SpendLimitGuardrail` reserves each completed checkout against the spend ledger under
+  `app / agent / merchant_id`, commits it on completion, releases it on failure, and denies the
+  payment when the ledger is unreachable.
+
+- **`PiiRedactor` redacts every common card number layout, Luhn-checked** (`adk-guardrail`):
+  `PiiType::CreditCard` matches 13–19 digit card numbers written as one run of digits or grouped
+  4-4-4-4, 4-6-5 (American Express), or 4-4-4-4-3, so American Express and 19-digit numbers are
+  redacted whole instead of passing through or leaving their last group. A number that fails the
+  Luhn check, such as a 16-digit order number, is no longer redacted. `PiiType::Email` no longer
+  matches `|` in the top-level domain, so `user@example.com|ref` keeps `|ref`.
+  `PiiRedactor::new()` still leaves IP addresses unredacted; its documentation now says so and
+  shows `with_types` naming `PiiType::IpAddress`.
+
+- **Provider-native items replay only to the provider and model that produced them**
+  (`adk-core`, `adk-runner`, `adk-agent`, `adk-model`): thinking and its signatures,
+  server-side tool calls and results, and preserved provider messages are marked with the
+  `ProviderOrigin` each `adk-model` client records on its responses, and every client keeps
+  them only in its own marked turns. Another provider or model receives none of them, and a
+  user turn, a tool result or A2A input never hands a provider one: a peer's
+  `server_tool_call` data part, forged origin marker included, no longer reaches OpenAI
+  Responses as a native `developer` message.
+
+- **Native payloads stay private to the agent** (`adk-core`, `adk-server`, `adk-tool`):
+  another agent's context and compaction summaries leave out server-tool parts, whose
+  payloads can hold Anthropic thinking; A2A responses no longer send `server_tool_call` or
+  `server_tool_response` data parts; `AgentTool` leaves a provider's replay-only copy of its
+  turn out of `server_tool_responses`.
+
+- **`RagTool` searches only its configured collections** (`adk-rag`): `rag_search` searched
+  any collection the model named, so a deployment with one collection per tenant let the model
+  read another tenant's documents. `RagTool::new(pipeline, collection)` now offers no
+  `collection` argument and refuses a call that names another collection with
+  `tool.invalid_arguments`. `RagTool::with_allowed_collections` lists further collections the
+  model may choose; the schema enumerates them and any other name is refused before the vector
+  store is queried. `RagTool` is also read-only and concurrency-safe, so
+  `DeclarativePolicy::allow_read_only()` admits it.
+
+- **Realtime after-tool failures withhold the result** (`adk-realtime`): when an
+  `IntegratedRealtimeRunner` `after_tool_call` plugin failed, the tool's unscreened result went
+  to the model, so a redaction plugin whose backend was down leaked what it should have
+  removed; a failed `RealtimeAgent` after-tool callback replaced the result with its error
+  text. Both now answer with `adk_core::result_withheld_response`, which states that the tool
+  ran and its result is withheld, so the model neither sees the result nor repeats the call.
+
+- **Realtime API keys stay out of `Debug` output** (`adk-realtime`): `OpenAIRealtimeModel`,
+  `GeminiLiveBackend` (and so `GeminiRealtimeModel`) and the OpenAI WebRTC ephemeral-key
+  response print `[REDACTED]` in place of the key or credentials, as the `adk-model` provider
+  configs do.
+
+- **Realtime refuses malformed tool arguments** (`adk-realtime`): arguments that were not
+  valid JSON were replaced with `{}` and the tool ran anyway. The call is now answered with
+  an error and the tool does not run; a `transfer_to_agent` call without a readable
+  `agent_name` is answered instead of transferring to an empty name.
+
+- **Realtime tool results can be screened before the model sees them** (`adk-realtime`):
+  `RealtimeAgent` and `RealtimeRunner` had no result-aware hook, so a tool's result went to the
+  provider, and `RealtimeAgent`'s tool event to the session, as the tool returned it.
+  `tool_result_screen` on `RealtimeAgentBuilder`, `RealtimeRunnerBuilder`, and
+  `IntegratedRealtimeRunnerBuilder` takes an `adk_core::ToolResultScreen` that rewrites or
+  withholds each result after the after-tool stages; a screen that cannot decide withholds the
+  result.
+
+- **Responses parse errors no longer quote the response** (`adk-model`): a Responses body or
+  stream event that did not decode failed with `model.openai_responses.parse` and a message
+  carrying the whole response body, generated text and tool arguments included. The message is
+  now `OpenAI Responses API parse error`, and `details.metadata["openai_responses_parse"]`
+  describes the failure by layer (`stream_setup`, `stream_event`, `response_body`), serde
+  category, line, column and cause. It names the field only when it is a known Responses schema
+  field, and the event type only when it is `error` or a `response.*` identifier.
+
+- **Retry & Reflect keeps tool error text out of logs** (`adk-retry-reflect`): every
+  retry, exhaustion, and skipped refusal or timeout logged the tool's error text, which can
+  quote arguments and credentials. Log lines now carry the error's component, category, and
+  code (`error`), and its text (`error.message`) only under the new
+  `RetryReflectPluginBuilder::record_payloads(true)` (`RetryReflectConfig::record_payloads`,
+  off by default). The reflection prompt the model receives is unchanged.
+
+- **Background runs are scoped to their owner** (`adk-server`, feature `background`): with a
+  `RequestContextExtractor`, any authenticated caller could read, cancel, and wake every
+  run by id and list every user's runs, and caller-chosen keys were global, so one user's
+  `idempotencyKey` returned another user's run and a `concurrencyKey` with
+  `onConflict: interrupt` cancelled it. `GET /runs` now lists only the caller's runs;
+  `GET /runs/{id}`, `DELETE /runs/{id}`, and `POST /runs/{id}/wake` answer `404` for another
+  owner's run; and the caller's `idempotencyKey` and `concurrencyKey` are stored prefixed
+  with the owner, so keys never cross users. A key submitted before the upgrade does not
+  match the same key submitted after it. Runs enqueued by cron schedules and webhook hooks
+  belong to their service user and are no longer listed to other callers. Without an
+  extractor the endpoints behave as before and the server logs a warning once (spec 3.1
+  §8.2, §12 phase 0).
+
+- **bubblewrap always starts a new session** (`adk-sandbox`): `LinuxEnforcer` passed
+  `--new-session` only when the policy denied process spawning, so a sandboxed shell —
+  which needs spawning — kept the caller's controlling terminal and could inject input
+  into it with `TIOCSTI`. Every bubblewrap command now runs in a new session with no
+  controlling terminal. Spec 3.1 §10 S2.
+
+- **Sandboxed MSYS2 programs no longer share the user's MSYS2 namespace** (`adk-sandbox`,
+  `adk-harness`): the restricted-token enforcer (`WindowsEnforcer::run_confined`,
+  `spawn_contained`) runs an MSYS2 program — Git for Windows' `usr\bin\sh.exe`, or its
+  `bin\sh.exe` launcher — from a private copy of `msys-2.0.dll` and the common interpreters,
+  made for each call in an owner-only, Medium-integrity directory under
+  `%LOCALAPPDATA%\adk-sandbox\msys2` and compared with the installation's files before use.
+  Before, a sandboxed `sh` exited at start with `NtCreateDirectoryObject(...): 0xC0000022`
+  while any of the user's MSYS2 programs ran, and, while none ran, created the user's
+  namespace at Low integrity, so a Git Bash the user started next read a mount table the
+  sandboxed command could write. Each call now also holds the user's namespace of the
+  program's installation and of every installation on its `PATH` with an unconfined `cat`,
+  so the token can neither write nor create it; an MSYS2 program that a program outside MSYS2
+  starts itself, such as a hook's `sh` that `git` starts, therefore cannot start in the
+  sandbox, and the harness reports that as a suspected denial. Installations off `PATH` stay
+  unisolated:
+  the `bash` declaration and `harness.bash.begin` carry `msys2Isolated` (`false` on Windows),
+  `IsolationStatus::isolates_msys2` and the status line say so, and `auto_allow_sandboxed`
+  stays refused.
+
+- **The Windows sandbox says it leaves the network open** (`adk-sandbox`): the
+  `SandboxPolicy` rustdoc stated that denying the network blocks all network access on every
+  platform, while the Windows restricted-token enforcer has no network filter and never
+  applied it. The rustdoc now states which enforcer applies each network mode, and the
+  enforcer refuses a restrictive one unless the caller acknowledges the open network (see the
+  `NetworkAccess` entry under Breaking).
+
+- **Windows restricted-token enforcer** (`adk-sandbox`, feature `sandbox-windows`): the
+  Windows enforcer is now a restricted-token-plus-ACLs tier (spec 3.2 §10 W5) instead of an
+  unimplemented AppContainer stub. `WindowsEnforcer::run_confined` runs a command under a
+  restricted, Low-integrity token (privileges removed; every group deny-only except
+  `Everyone`, `Users`, Authenticated Users, `INTERACTIVE`, the logon SID and integrity labels;
+  restricting SIDs `Everyone`, `Users`, `RESTRICTED`, the logon SID and the user), grants
+  `RESTRICTED` access to the policy's paths, labels the read-write ones Low, and holds the
+  process in a Job Object that kills every descendant with the call. Writes outside the
+  read-write paths are refused, except where a path is already labelled Low (such as
+  `AppData\LocalLow`). Reads are allowed where the user may read: the user is a restricting
+  SID because the MSYS2 runtime of Git for Windows' `sh` opens its signal pipe and shared
+  memory through an ACL that names only the user. The grants and labels stay on the paths.
+  Network access is not restricted. The enforcer's name is now `restricted-token`; `probe` and
+  `configure_command` report that the generic `sandboxed_command` path cannot carry a
+  restricted token, so a sandboxed shell built through that path stays degraded on Windows.
+
+- **Workspace file operations stay inside the workspace** (`adk-sandbox`, `adk-devtools`):
+  `LocalUnixSession` checked paths only as text, so `apply_patch` wrote any file its
+  headers named, such as `--- ../victim.txt`, and `read_file`, `write_file`, `list_dir`,
+  and the command working directory followed symlinks out of the workspace. Every path,
+  including each file name in a patch header and each manifest entry, now resolves inside
+  the workspace through symlinks, and a dangling symlink is refused. Writing a file with
+  more than one hard link in either crate replaces it, keeping its permissions, instead of
+  truncating it, so a link outside the workspace keeps its contents.
+
+- **`$ref` inlining is bounded** (`adk-core`, `adk-gemini`): `schema_utils::resolve_refs`
+  inlines a definition at most once on each path, so a reference to a definition already
+  being inlined becomes `{"type": "object"}` plus its sibling keywords, and it stops inlining
+  once `MAX_INLINED_REF_NODES` (10 000) values have been copied. A recursive definition was
+  expanded ten levels deep, so a 200-byte schema whose definition referred to itself three
+  times took seconds to normalize and grew exponentially; an MCP server could publish one.
+  `SchemaCache::normalize` no longer holds the cache lock while it normalizes, so one slow
+  schema no longer stalls every request that shares the cache.
+
+- **The fetch allowlist no longer filters search, and facts stay with the chat provider or
+  on this machine** (`adk-harness`, `adk-cli`, spec 3.1 §7.32, I73): `WebConfig::allowed_domains`
+  governs `web_fetch` and the browser pack only and is never forwarded to a search; the
+  search filter is the new `WebConfig::search_domains` (`SearchDomains::Allowed` or
+  `Blocked`), forwarded to Anthropic and OpenAI search, applied to the governed
+  `web_search`'s results, and named as not applied for Gemini and DeepSeek. `adk-rust` reads
+  it from `[web] search_domains`, which `.adk/harness.toml` may only narrow. Long-term facts
+  and the recall query, which carries every user message, are embedded by the chat
+  provider's own embedder (Gemini, OpenAI) or the local ONNX model, never by another
+  provider whose key happens to be set; `--embedder local|gemini|openai|lexical` and
+  `[memory] embedder` choose otherwise, and every session's banner names the embedder.
+  Stored vectors carry their embedder's id (`FactEmbedding`,
+  `adk_memory::EmbeddingProvider::model_id`), so recall embeds a fact again instead of
+  comparing two models' vectors. An agent a person added without search no longer gets
+  the provider's search.
+
+- **A served harness requires an authenticated caller** (`adk-cli`): `adk-rust serve` admits
+  loopback peers as the operator (`LoopbackOperatorExtractor`, which reads the peer address,
+  so `Launcher::run_serve_directly` now serves with connection info) and refuses any other
+  `--host` unless `--auth-token` or `ADK_SERVE_TOKEN` sets a bearer token, compared in
+  constant time (`BearerTokenExtractor`). `--mode auto` beyond loopback also needs `--sandbox`.
+
+- **Cron jobs belong to their caller** (`adk-server`): with a `RequestContextExtractor`, a
+  job created through `/api/cron` belongs to the authenticated caller — another owner's job
+  answers `404` to `GET`, `PATCH`, and `DELETE` and is left out of the list, two owners may
+  each have a job of the same name (the schedule id is `{len}:{owner}:{name}`), and its runs
+  act for the owner instead of the user `cron`. Before, any authenticated caller could read,
+  pause, or delete any job. A job stored before this change under its bare name is no longer
+  reachable through the API on a server with an extractor; delete it through the
+  `ScheduleStore` and create it again.
+
+- **The debug trace route returns a span to its owner only** (`adk-server`): with a
+  `RequestContextExtractor` and `SecurityConfig::expose_admin_debug` (set by
+  `SecurityConfig::development()`), `GET /api/debug/trace/{event_id}` returned any user's span,
+  prompt and response attributes included, to any authenticated caller, and a value that was not
+  an event ID, such as a session ID, matched the first span carrying it in any attribute. The
+  route now matches the span's `gcp.vertex.agent.event_id` only, answering `404` for any other
+  value, and answers `403` to an authenticated caller unless the span's `adk.user_id` is theirs,
+  so a span that records no owner is refused too.
+
+- **Run and governance error responses honour `expose_error_details`** (`adk-server`): REST
+  Problem JSON, the SSE error event and AG-UI `RUN_ERROR` of the run endpoints, and the `503`
+  of `POST /api/admin/freeze` and `/api/admin/unfreeze` carried the error's own message, so a
+  model provider's response, a store's driver text, or an internal host reached the client
+  whatever the setting. With `SecurityConfig::expose_error_details` off — the default — a
+  message reaches the client only when the error rejects the request and the server wrote it
+  (category `invalid_input`, `unauthorized`, `forbidden`, `not_found`, `unsupported`,
+  `conflict`, or `resource_exhausted`; component `server`, `auth`, `session`, `agent`, or
+  `guardrail`; no upstream status code or provider); every other message is replaced by a
+  generic one for its category, and the full error is logged inside the request's span with
+  its `x-request-id`. `code`, `category`, `requestId`, and `retryAfter` are kept, and the AG-UI
+  `RUN_ERROR` now carries `code`. `GovernanceController::with_error_details` sets the flag on
+  a controller mounted by hand.
+
+- **The kill switch's freeze and unfreeze need an administrator** (`adk-server`, `adk-cli`):
+  `POST /api/admin/freeze` and `POST /api/admin/unfreeze` admit only a caller whose scopes
+  include `SecurityConfig::admin_scope` (new field, default `ADMIN_SCOPE`, `"admin"`). An
+  authenticated caller without it is refused with `403 governance.forbidden`, and a request
+  with no caller, on a server without a `RequestContextExtractor`, with
+  `401 governance.unauthenticated`; the control and any `FreezeDelegate` are not reached.
+  Before, any authenticated caller, or anyone at all without an extractor, could freeze the
+  whole deployment or lift an operator's freeze. `GET /api/admin/governance` is unchanged.
+  `GovernanceController::with_admin_scope` sets the scope on a controller mounted by hand.
+  The operator that `LoopbackOperatorExtractor` and `BearerTokenExtractor` admit carries the
+  `admin` scope beside `operator`, so `adk-rust up` keeps its freeze and unfreeze.
+
+- **The agent registry authenticates callers and enforces card ownership** (`adk-server`,
+  feature `agent-registry`): the registry routes accepted any non-empty `Authorization`
+  header and checked no identity, so any client could register, overwrite (by deleting and
+  registering again), and delete every card. `registry_router` now takes a
+  `RequestContextExtractor` and authenticates every request through it (`401` for a refused
+  token or an empty `user_id`). `AgentCard` gains `owner`, set from the caller; any
+  authenticated caller lists and reads every card, a registered name is a `409` for everyone,
+  and only the owner updates the card through the new `PUT /agents/{name}` or deletes it —
+  anyone else gets `403`. A card stored without an owner stays readable and changes only
+  through the store. Callers pass an extractor to `registry_router(store, extractor)`,
+  `AgentCard` literals set `owner`, and an `AgentRegistryStore` implements the atomic
+  `replace_owned` and `delete_owned` (returning `OwnerWrite`).
+
+- **`RsyncHost` keeps a read-only copy per release** (`adk-site`, `host-rsync`): unchanged
+  files are copied on the server (`rsync --copy-dest`) instead of hard-linked into the next
+  release, and every served file is read-only, so a write through one release's file no longer
+  changes the releases that shared it and a rollback finds its files as they were published.
+  Only the log's tiles and manifests stay shared, read-only (spec 3.5 §7.8, A-I11).
+
+- **Model-supplied skill names stay in the agent's project** (`adk-skill`): with a
+  registry client, `SkillToolset`'s `load_skill` and `load_skill_resource` load only a name
+  that passes `validate_skill_name`, or the client's own `{parent}/skills/{name}`. A full
+  resource name in another project, or a name with `/` or `..`, reached that project's
+  registry endpoint with the agent's credentials, and the skill's `allowed-tools` could
+  enable host tools. `SkillRegistryClient` also rejects skill and revision names that are
+  not a bare ID or a well-formed resource name, before any request.
+
+- **`SsoAccessControl` refuses a grant its audit sink cannot record** (`adk-auth`):
+  `check_token` discarded the error from `AuditSink::log`, so a token was granted access
+  with no audit record while `ProtectedTool` and `ScopeGuard` refused the same call. A grant
+  whose record fails now returns `SsoError::AuditFailed` under the default
+  `AuditFailureMode::Block`; `SsoAccessControlBuilder::audit_failure_mode(AuditFailureMode::Warn)`
+  logs the failure and grants access without a record. A denial is returned as
+  `SsoError::AccessDenied` whether or not its record was written.
+
+- **An approval left by another decision no longer authorizes a later identical call**
+  (`adk-core`, `adk-agent`, `adk-harness`; spec 3.3 §7.3): an inbox outcome applied while the
+  confirmation handler was asked, or before a call-ID decision or fingerprint approval decided
+  the call, is absorbed when the call is decided, as an outcome still being written already
+  was. `CodeActAgent` on a runtime that cannot pause withdraws the call it refuses into the
+  script, and `Harness::decide` refuses a decision for a call that an approver, an expiry or
+  another decision settled while the decision was being recorded, instead of writing an
+  approval nothing consumes.
+
+- **Patched lockfile and version floors** (workspace and standalone examples): the workspace
+  `Cargo.lock` moves to rmcp 3.10 (RUSTSEC-2026-0457, RUSTSEC-2026-0461, RUSTSEC-2026-0462),
+  wasmtime 48.0.8 (RUSTSEC-2026-0420, RUSTSEC-2026-0422 to RUSTSEC-2026-0424), pulldown-cmark
+  0.13.6 (RUSTSEC-2026-0414, RUSTSEC-2026-0433), zstd 0.13.5 (RUSTSEC-2026-0391,
+  RUSTSEC-2026-0398, RUSTSEC-2026-0403, RUSTSEC-2026-0410), and quinn-udp 0.5.16
+  (RUSTSEC-2026-0538). Published manifests now require the fixed releases, so a downstream
+  lockfile cannot select a vulnerable one: `rmcp` 3.9 (`adk-tool`, `adk-acp`,
+  `adk-computer-use`), `wasmtime` and `wasmtime-wasi` 48.0.8 (`adk-sandbox`), `pulldown-cmark`
+  0.13.6 (`adk-site`, `adk-surface`), and `tokio` 1.53.3 (RUSTSEC-2026-0386, unsound
+  `AsyncFd` constructors). Standalone example lockfiles move to rmcp 3.10, tokio 1.54.1, and
+  pulldown-cmark 0.13.6 where they reach those crates. libsqlite3-sys 0.37
+  (RUSTSEC-2026-0459), crypto-bigint 0.5.5 (RUSTSEC-2026-0387), ocipkg 0.2.9
+  (RUSTSEC-2026-0450), and zip 6 and 7 (RUSTSEC-2026-0429) have no fixed release their
+  dependents accept; each is recorded with its exposure and removal condition in
+  `docs/security/DEPENDENCY-ADVISORIES.md`.
+
+- **A driver's `publish_public` or `financial` call needs "Confirm it's you" on every
+  surface** (`adk-surface`): the engine rated a call by its request's risk and the
+  `payments_*` names only, so a paired phone or tray approved such a call with one tap
+  through `POST /api/surface/decisions/{id}/answer`, which the kernel's own decide route
+  refuses. A source now rates a call too (`Source::rates_high`, `Source::moves_money`);
+  `LocalSource` over a kernel rates a tool its mounted drivers declare `publish_public` or
+  `financial` high risk, and `financial` as moving money (spec 3.3 §7.2, spec 3.2 K-I9).
+
+- **Only the web home and a paired phone take over** (`adk-surface`): the take-over route
+  took its surface from the request body, so a remote terminal or a tray approved a
+  take-over entry recorded as the web home. A device now takes over as its kind's surface,
+  and a terminal or tray device gets `403 surface.not_here` (spec 3.3 §8.2).
+
+- **Stop all and Resume all on a mounted web home can be kept for the operator**
+  (`adk-surface`, `adk-cli`): `SurfaceEngineBuilder::stops_need(group)` refuses both commands,
+  from every surface, to a caller outside `group` with `403 surface.operator_only`. Both freeze
+  and unfreeze every run of the source, so before, any caller a server admitted could stop
+  every other user's runs or lift an operator's freeze through `adk_surface::web::router`; the
+  documented library mount now builds its engine with `stops_need("operator")`. `adk-rust serve`
+  and `adk-rust up` set it with the `operator` scope in place of their own route layer.
+
+- **A stranger can no longer hold up the Telegram thread, and hidden text no longer reaches an
+  agent** (`adk-surface`, `adk-cli`; spec 3.3 S-I6, S-I10):
+  - `TelegramAdapter` hands a paired account's updates to the gateway before a stranger's. An
+    update the gateway fails on is read again only when it is a paired account's and the
+    failure may clear (a store outage, a timeout), holding only that account's later updates;
+    any other is dropped at once. A stranger who writes and blocks the bot no longer delays a
+    paired person's "stop all" or answer by about 15 s per message, and a reply to an account
+    that is not paired never waits out a rate limit.
+  - Typed text loses the characters Telegram shows as nothing before it becomes the person's
+    words: zero-width characters, the word joiner, the byte order mark, variation selectors and
+    the Unicode tag block, which a model reads back as ASCII.
+  - `adk-rust up` with `TELEGRAM_BOT_TOKEN` refuses `--mode auto` without `--sandbox`, as it
+    does beyond loopback: a paired account's messages come from outside the machine.
+
+- **Web home decision cards show bidi and zero-width characters as escapes** (`adk-surface`):
+  the exact call, the heading, the timeline and the Edit field write each control, bidi
+  override or isolate, zero-width character and byte-order mark from a tool's arguments as
+  its `\u{..}` escape, as the terminal does, so a call can no longer read differently from what
+  runs. The Edit field writes them as JSON `\uXXXX` escapes, which parse back unchanged.
+
+- **Model and tool payloads stay out of telemetry by default** (`adk-agent`): with
+  `RunConfig::record_payloads` off, the `call_llm` span records
+  `[omitted: set RunConfig::record_payloads to record payloads]` for the request and
+  response, and the DEBUG `tool_call`/`tool_result` logs record the same marker for tool
+  arguments and results. They previously recorded the first `trace_payload_max_bytes`
+  (2 KB) of each payload, which holds a short prompt or tool result in full.
+
+- **Every span of a run carries its owner** (`adk-telemetry`): `AdkSpanLayer` copies
+  `adk.app_name` and `adk.user_id` from `agent.execute` to its child spans, so the
+  server's debug routes refuse another user's `call_llm` and tool spans, not only their
+  `agent.execute` span.
+
+- **`TokenExchangeBroker` caches tokens per subject and delegation chain** (`adk-auth`): the
+  cache was keyed by agent, resource, and scopes, so a token exchanged while the agent acted
+  for one user was served to runs acting for any other user of the same agent. The key now
+  also holds `ActingContext::on_behalf_of` and `delegation_chain`; one exchange is sent per
+  subject and chain instead of per agent. `TokenExchangeBroker::on_behalf_of` adds an RFC 8693
+  delegation mode: the token a new `SubjectTokenSource` supplies for the run's subject is the
+  `subject_token` and the agent's credential is the `actor_token`, so the issued token carries
+  the user's authority. A run acting for no subject fails with `credential.subject_missing`.
+  The default agent-only request is unchanged (spec 3.1 §10 F6).
+
+- **`ultracode` delivers review notes as untrusted text** (`adk-cli`, spec 3.1 §9.2 I32,
+  I47): the implementer's revise prompt carries the reviewers' notes inside an
+  `<untrusted-content source="review">` block whose closing tag a note cannot forge, as
+  instruction files and fetched pages arrive, instead of appending them to its instructions.
+  A path component `security` makes a change security-sensitive for the review router.
+
+- **Wasmtime, `url` and `cookie` advisories** (`adk-sandbox`, feature `wasm`; workspace and
+  standalone example lockfiles): `adk-sandbox` requires wasmtime and wasmtime-wasi 48.0.10,
+  the first 48.x release with the fix for RUSTSEC-2026-0587 (a WASI guest reaches files
+  outside its preopened directory on Windows through a drive-prefixed path) and for
+  RUSTSEC-2026-0566 to RUSTSEC-2026-0573 (guest-triggered aborts, panics and unbounded host
+  memory growth). The lockfiles move to `url` 2.5.9 (RUSTSEC-2026-0592, stack overflow in
+  `Url::origin()` on nested `blob:` URLs) and `cookie` 0.18.3 (RUSTSEC-2026-0594, repeated
+  private-cookie nonces after a fork). A downstream project gets the `url` and `cookie` fixes
+  by updating its own lockfile.
+
+- **Fetch tools refuse URLs the model composed** (`adk-core`, `adk-harness`, `adk-browser`):
+  `adk_core::egress::ContextUrls` collects the URLs a conversation's user messages and tool
+  results hold, and a fetch tool admits only those, so a model that read a prompt-injected
+  page cannot carry data out in a query string, path or host it built. The harness
+  `web_fetch` and browser-pack navigation apply it in Auto mode by default
+  (`WebConfig::url_provenance`: `Off`, `Unattended`, `Always`), refuse a URL outside it as
+  `harness.web.url_not_in_context` before resolving the host, and audit the refusal as
+  `harness.web.fetched` `notInContext` by digest; `WebConfig::url_sources` picks the sources,
+  the shell's output excluded by default. `WebConfig::fetch_domains` is a fetch filter
+  (allowed or blocked domains, subdomains included) the policy enforces before anyone is asked
+  and the fetcher re-checks at every redirect hop (`harness.web.domain_not_allowed`).
+  `web_fetch`'s `as: "markdown"` writes relative links as absolute URLs.
+  `BrowserToolset::with_url_provenance` applies the rule to `browser_navigate`,
+  `browser_new_tab` and `browser_new_window` outside the harness.
+
+- **Guarded HTTP clients fail closed when they cannot be built** (`adk-core`, `adk-server`,
+  `adk-surface`): `WebhookDelivery` whose public-only client cannot be built dead-letters
+  every message with the reason and sends nothing, instead of falling back to a default
+  client that skips the egress check, uses system proxies and follows redirects. The AWP
+  edge's event delivery client and the phone's push client fail their builders instead
+  (`awp.events.client_unavailable`, `surface.phone.push_client`).
+
+- **Certificate verification and Wasmtime lockfiles** (workspace and standalone examples): the
+  workspace `Cargo.lock` moves to rustls-webpki 0.103.16 (RUSTSEC-2026-0382, distrusted
+  intermediates accepted during certificate verification), webpki-roots and webpki-root-certs
+  1.0.10 (RUSTSEC-2026-0381, RUSTSEC-2026-0383, distrusted emSign intermediates in the bundled
+  roots), and wasmtime 48.0.7 with Cranelift 0.135.7 (RUSTSEC-2026-0378, RUSTSEC-2026-0379),
+  and 143 standalone example lockfiles to the same rustls-webpki and webpki root releases.
+  Lockfiles affect only builds of this repository and its examples; published crates keep their
+  version requirements, so a downstream project gets these fixes by updating its own lockfile.
+
+- **An order is its buyer's** (`adk-website`): `order_status` and `request_return` answer
+  `resource_not_found` to any requester other than the one the order's quote was issued to,
+  as `place_order` does; before, any known agent with an order id read its total and status
+  and could ask for its return.
+
+- The server web UI builds with vite 6.4.4 (`adk-server/webui`), closing Dependabot alert #590
+  (`launch-editor`'s `escapeCmdArgs()` omitted `%` escaping on Windows in vite <= 6.4.3). The bump
+  stays within the 6.x major; the built assets under `adk-server/assets/webui` are unchanged. The
+  same lockfile moves `vitest` to 4.1.12 so its `@vitest/mocker` dependency leaves the range
+  Dependabot alerts #595 and #596 cover.
+
+- **MCP servers and kernel drivers end with their whole process tree on Windows**
+  (`adk-tool`, `adk-kernel`): `McpServerManager` starts each stdio server suspended and runs
+  it only once it is in a Job Object of its own, which closes with the server's transport
+  (spec 3.2 §10 W1). Stopping, restarting, updating or removing a server, a crash's cleanup,
+  a dropped manager and the managing process exiting now end every process the server
+  started, where before a background process it started ran on. A server that cannot be
+  placed in a Job Object is not started. Every kernel driver runs this way, sandboxed or not;
+  the kernel records it as `DriverRecord::process_tree` (`DriverProcessTree::JobObject`) and
+  in the `kernel.driver.started` record, and `adk-rust drivers list` shows it.
+
+- **Owner-only files on Windows** (`adk-harness`, `adk-cli`, spec 3.2 §10 W4): the files Unix
+  creates with mode `0600` — the harness file stores, the CLI's `harness.db`, `adk-rust audit
+  keygen`'s signing key and `adk-rust memory export` output — and the minted-credential helper
+  inherited their directory's permissions on Windows. They are now created with a protected
+  DACL whose single entry grants the current user full access, set by `CreateFileW` itself so
+  the file never exists with inherited permissions. As with a Unix mode, an existing file keeps
+  its own.
+
+- **zip 9** (`adk-skill`): the workspace `zip` dependency moves from 8.6 to 9.0, so
+  `adk-skill` with `vertex-skill-registry` no longer pulls a zip release affected by
+  RUSTSEC-2026-0367, RUSTSEC-2026-0368, and RUSTSEC-2026-0369 (unconfined archive
+  extraction). `adk-skill` reads registry archives in memory without the affected extraction
+  APIs. No API change. The zip 0.6, 6, and 7 copies that `webrtc-sys-build`, `ndarray-npy`,
+  and `candle-core` require have no release on zip 9 and are recorded in
+  `docs/security/DEPENDENCY-ADVISORIES.md`.
+
+- **Patched lockfiles** (workspace and standalone examples): the workspace `Cargo.lock` moves
+  to ammonia 4.1.8, hickory-proto, hickory-resolver, and hickory-net 0.26.3, quinn-proto
+  0.11.19, rustls 0.23.46, and wasmtime 48.0.6, and most standalone example lockfiles to
+  quinn-proto 0.11.19 and rustls 0.23.46. Lockfiles affect only builds of this repository and
+  its examples; published crates keep their version requirements, so a downstream project
+  gets these fixes by updating its own lockfile.
+
+- **zip 6 leaves the dependency tree** (`adk-audio`, feature `kokoro`): `ndarray-npy` moves
+  to 0.11, which reads `.npz` voice files with zip 9, so the `kokoro` feature no longer
+  compiles zip 6 and its RUSTSEC-2026-0545, -0547 and -0548 code. The workspace `zip`
+  requirement rises to 9.0.5, the first release with RUSTSEC-2026-0548's fix. The zip 7.4.0
+  (`candle-core`) and 0.6.6 (`webrtc-sys-build`, build time) copies have no release on zip 9
+  and are recorded as accepted in `docs/security/DEPENDENCY-ADVISORIES.md`: neither enables
+  the `aes-crypto` or `legacy-zip` features, and neither extracts or streams an archive at
+  run time.
+
+### Added
+
+- **Cancelling an A2A task cancels the remote tasks it waits on** (`adk-server`, `adk-core`, `a2a-v1`): when a caller cancels an `INPUT_REQUIRED` task whose pending calls came from a `RemoteA2aV1Agent`, the server finds those calls' events in the task's session, reads the remote task each names (`a2a:task_id`), and asks the remote agent to cancel it for the session's user, as adk-go's executor does. A failed cancel is logged and does not fail the caller's cancel. `Agent::cancel_remote_task` (new, defaulted to doing nothing) is how an agent cancels a task it started elsewhere; `RemoteA2aV1Agent` implements it with its card, binding and credentials.
+
+- **Hooks around `RemoteA2aV1Agent` turns, as adk-go's remote agent offers them** (`adk-server`, `a2a-v1`): `RemoteA2aV1Config::hooks` takes a `RemoteAgentHooks`.
+  - **`before_agent` and `after_agent`** run around each turn, after the run's plugins (`InvocationHooks`), as an `LlmAgent`'s agent callbacks do. Content from `before_agent` is the turn's answer, and content from `after_agent` is one more event.
+  - **`before_request`** may change the message, or answer instead of the remote. No request is made when it answers.
+  - **`after_request`** sees each event of the turn and may replace it. An error ends the turn.
+  - **`event_converter`, `from_wire_part` and `to_wire_part`** replace the default conversions.
+  - **`remote_task_cleanup`** ends an unfinished remote task instead of the default cancel.
+  - **`card_provider`** gives the agent card for each turn.
+  - **`allow_transfer_to_agent`** follows the remote's `adk_transfer_to_agent`. It is off by default.
+
+- **A2A v1 tasks carry ADK metadata** (`adk-server`): a task the server runs names its ADK
+  app, user and session in `adk_app_name`, `adk_user_id` and `adk_session_id`, and is marked
+  with the ADK extension (`https://google.github.io/adk-docs/a2a/a2a-extension/`: `true`), as
+  adk-python and adk-go mark theirs. Every status and artifact update carries the same
+  metadata. The text of a `FAILED` status is marked `adk_is_error_message`.
+  `A2aV1Server`'s card declares the ADK extension.
+
+- **Call interceptors around A2A v1 operations, as a2a-go offers them** (`adk-server`, `a2a-v1`): a `CallInterceptor` (`A2aV1ServerBuilder::interceptor`, `RequestHandler::with_interceptor`) sees every operation, on either binding or called directly, with its `CallContext` (method, caller, requested extensions). `before` may change the params, answer the call itself or refuse it; `after` may change the result, and on `SendStreamingMessage` and `SubscribeToTask` it sees each event. Params and results are the operations' JSON shapes; interceptors run `before` in the order they were added and `after` in reverse. `ListTasksParams` now serializes in its camelCase JSON shape.
+
+- **`A2aV1Client` reads streams and works over REST** (`adk-server`, feature `a2a-v1`):
+  - `stream_message` and `subscribe` return the server's updates as a parsed stream
+    (`v1_client::UpdateStream`), where `send_streaming_message` and `subscribe_to_task`
+    return a raw response.
+  - Both use the JSON-RPC binding, or the HTTP+JSON binding (`POST /message:stream`,
+    `GET /tasks/{id}:subscribe`) when the card offers only that.
+  - An error answer to a streaming call is returned as an error, and an error inside the
+    stream ends it as its last item.
+  - `send_message_with` sends a `SendMessageConfiguration`, for example
+    `returnImmediately` or a push config.
+  - The SSE decoder accepts a lone CR as a line end, which the SSE specification allows.
+  - `RemoteA2aV1Agent::from_url` builds a remote agent from the card at a URL.
+    `RemoteA2aV1Agent` uses the parsed stream, and on a card that offers only HTTP+JSON it
+    sends over that binding.
+
+- **Hooks into A2A v1 runs, as adk-go's executor offers them** (`adk-server`, `a2a-v1`): `ExecutorHooks`, set with `A2aV1ServerBuilder::hooks` or `RequestHandler::with_hooks`. Each hook gets an `ExecutionContext` with the task, context, ADK app, user, session, caller and message.
+  - **`before_execute`** may refuse a run. The task then fails with `before execute: …`, and the agent does not run.
+  - **`after_event`** may change each `ArtifactUpdate` before it is stored and sent. An error ends the run with `processor failed: …`.
+  - **`after_execute`** may change the `FinalStatus` a run ends on. An error fails the task with `after execute: …`.
+  - **`to_wire_part` and `from_wire_part`** replace the part conversion each way. The outbound converter covers the parts of `INPUT_REQUIRED` messages too.
+  - **`on_cleanup`** sees the status each run ended on, a cancelled run included.
+
+- **A2A v1 extension negotiation** (`adk-server`, `a2a-v1`): as a2a-go does, the server reads the extensions a caller asks for from the `A2A-Extensions` request header (`RequestedExtensions`), refuses a call that leaves out an extension the agent card marks `required` with `ExtensionSupportRequired` (-32008, or 400 on HTTP+JSON), and hands the requested extensions to each run's hooks (`ExecutionContext::extensions`).
+
+- **A2A v1 run limits, as a2a-go offers them** (`adk-server`, `a2a-v1`):
+  - **`inactivity_timeout`** (`A2aV1ServerBuilder::inactivity_timeout`, `RequestHandler::with_inactivity_timeout`) stops an agent that produces nothing for that long and fails its task with `agent inactivity timeout`.
+  - **`concurrency_limits`** (`ConcurrencyLimits`: `max_runs` in all, `max_runs_for(user)` per caller) refuses a message while that many runs are going (`max concurrency limit reached`), before any task is created.
+
+- **`A2aV1Server`** (`adk-server`, feature `a2a-v1`): serves an agent over A2A v1 in one call.
+  `A2aV1Server::builder(runner_config, base_url).build()` assembles the task store,
+  executor, request handler and agent card. Its card lists the JSON-RPC and HTTP+JSON
+  interfaces it mounts, and its skills come from the agent (`v1::card::v1_agent_skills`).
+  - `router()` serves the card, with ETag, and both bindings behind `A2A-Version`
+    negotiation.
+  - `card_router()` and `rpc_router()` serve each part separately, so authentication can
+    go on the bindings alone.
+  - The builder sets the paths, the task store, the push sender, the card's name,
+    description, version and streaming flag, extra skills, and a 0.3 endpoint to list.
+  - `v1::card::serve_agent_card` serves any `CachedAgentCard`.
+
+- **ACP "Always allow" creates a standing rule** (`adk-acp`, `adk-harness`):
+  `AcpServerConfigBuilder::standing_permissions` takes a `StandingPermissions`, and a
+  permission request for a call it may remember also offers `acp-allow-always` and
+  `acp-reject-always`, worded with what the rule covers; choosing one decides the call and
+  remembers the answer. An "always" answer to a request that offered none is a denial.
+  `adk-harness`'s `acp-server` feature implements `StandingPermissions` for `HarnessAgent`:
+  the answer becomes the narrowest standing rule the harness suggests, pinned to the tool's
+  declaration and the session's person and recorded as `harness.rule.created` with surface
+  `acp`, so the next identical call runs without asking; a payment, leaving plan mode, a
+  memory write, a desktop action, a protected edit or an unsandboxed retry is never offered
+  "always" (spec 3.3 §10 A1). See `docs/official_docs/acp/server.md`.
+
+- **ACP configurable LLM providers** (`adk-acp`): adk-acp enables the SDK's
+  `unstable_llm_providers` surface. `AcpServerConfigBuilder::providers` takes an
+  `AcpProviders` hook. With one configured, the server advertises `providers` and answers
+  `providers/list`, `providers/set` and `providers/disable`, checking each request
+  against the hook's listing: a known provider, a supported protocol, a base URL, and no
+  disabling of a required provider. `ModelProviders` is a ready-made hook for ADK-Rust
+  agents. Each `ModelProvider` pairs a `SwitchableModel`, an `Llm` whose backing model
+  can be replaced while the agent runs, with a factory that builds the new model from a
+  client's `ProviderSettings`. Headers are never listed or logged. On the client,
+  `AcpConnection` adds `list_providers`, `set_provider` and `disable_provider`, each
+  checked against the agent's `providers` capability.
+
+- **ACP MCP over ACP on both sides** (`adk-acp`): adk-acp enables the SDK's
+  `unstable_mcp_over_acp` surface (`McpServer::Acp` declarations and `mcp/message`,
+  carrying MCP `2026-07-28`). On the client, `AcpAgentConfig::tool_server` takes an
+  `AcpToolServer`, a named set of ADK-Rust tools that run in the client application.
+  `AcpConnection` declares each one, with a fresh `serverId`, on `session/new`, `load`,
+  `resume` and `fork` once the agent advertises `mcpCapabilities.acp`. It answers the
+  agent's `tools/list`, `tools/call` and `server/discover` over the same connection; a
+  failing tool comes back to the agent as an `isError` result. `AcpToolServer` also
+  implements the SDK's `McpService`, so it can be attached with `McpServer::new_service`
+  and `SessionBuilder::with_mcp_server`. The server advertises `mcp.acp` and accepts
+  `acp` MCP servers in session setup requests. It reaches their tools by sending
+  `mcp/message` to the client, and maps tool results the way adk-tool's MCP toolset does.
+
+- **Draft ACP protocol v2 behind `unstable-protocol-v2`** (`adk-acp`): the new opt-in
+  feature forwards the SDK's `unstable_protocol_v2`. The server serves both versions
+  through `Agent.protocol_router()`: a v1 client sees the v1 server unchanged, and a v2
+  client gets `session/new`, `list`, `resume` (with replay from the start), `close`,
+  `delete`, `set_config_option`, `prompt` and `cancel` over the same session handler. A
+  v2 prompt is answered when its user message is inserted, with the message id; prompts
+  sent during a turn are held in order; and each turn ends with an `idle` state update
+  carrying the stop reason and token usage. `tool_call/cancel` and `terminal/cancel` get
+  `-32602`. A server with an authenticator stays v1-only until v2 `auth/login` is
+  implemented. `AcpConnection::connect` connects through `Client.protocol_connector()`,
+  preferring v2 and falling back to v1. Against a v1-only agent process the fallback
+  starts the process a second time, because the v1 initialize advertises capabilities the
+  v2 request cannot carry. `AcpConnection::connect_with_factory` does the same over any
+  transport the caller can reopen; `connect_to` keeps speaking v1. `agent_info()` reports
+  the negotiated version, with a v2 agent's capabilities in their v1 form, and
+  `SUPPORTED_PROTOCOL_VERSIONS` includes v2. `AcpConnection::sdk_connection` now returns an
+  `Option` (it is `None` on a v2 connection), and `sdk_connection_v2` gives the v2
+  connection. MCP over ACP is served on v1 only: a client with `tool_servers` connects
+  over v1, and the v2 server refuses `acp` MCP servers, which v2 cannot declare. Without
+  the feature, both sides behave as before.
+
+- **ACP client covers the v1 protocol surface** (`adk-acp`): `AcpConnection` opens one
+  agent connection and exposes `new_session`, `load_session` (its replay is read with
+  `AcpSession::pending_updates`), `resume_session`, `fork_session`, `list_sessions`,
+  `delete_session`, `archive_session`, `unarchive_session`, `session_status`,
+  `session_options`, `authenticate`, `logout`, `auth_status` and `agent_info`, which reports
+  the negotiated protocol version, the agent's identity, capabilities and auth methods.
+  `AcpConnection::connect_to` runs over any SDK transport. `AcpSession` adds
+  `prompt_content`, `prompt_blocks` (every update of the turn as an `OutputChunk`),
+  `set_mode`, `set_config_option`, `set_title`, `status`, `fork`, `archive`, and the
+  session's modes, config options, commands and title. `AcpAgentConfig` adds
+  `append_system_prompt`, `override_system_prompt`, `additional_directory`,
+  `initial_config_option`, `auth_method`, `elicitation` and `client_info`, each checked
+  against the agent's capabilities before it is sent. The client advertises the updates it
+  surfaces (config options, notices, compactions, plan operations, subagents), answers
+  `elicitation/create` through an `AcpElicitation` (`DeclineElicitation` declines), records
+  `auth/status_update`, and routes a subagent's updates to the session that announced it.
+
+- **ACP server implements authentication, system prompts and the unstable session methods**
+  (`adk-acp`): `AcpServerConfigBuilder::authenticator` takes an `AcpAuthenticator`, whose
+  methods are advertised as `authMethods` and which answers `authenticate`, `logout` and
+  `auth/status`. While it requires authentication, session requests get `auth_required`
+  (`-32000`) until the client authenticates, and the server sends `auth/status_update` when
+  the state changes. Client system prompts (`systemPrompt` on `session/new`, `load`, `resume`
+  and `fork`) apply to every model request of the session's turns through a run invocation
+  hook: `append` after the agent's own instructions, `override` instead of them.
+  `AcpServerConfigBuilder::system_prompts` narrows this with `SystemPromptSupport`. The server
+  also answers `session/set_title`, `session/status`, `session/archive`, `session/unarchive`
+  and `session/options`, applies initial `configOptions`, filters `session/list` by archived
+  state, reports titles there, and returns the turn's token `usage` in `PromptResponse`.
+  `AcpServer::serve` serves one connection over any SDK transport, as `AcpServer::run`
+  serves stdio.
+
+- **Action ledger** (`adk-core`, `adk-agent`, `adk-runner`, `adk-session`): an `ActionLedger`
+  on `RunConfig::action_ledger` or `Runner::builder().action_ledger(...)` records each
+  `NonIdempotent` call under its idempotency key after the governed path authorizes it and
+  before it executes, and its outcome after. `LlmAgent` and `CodeActAgent` answer a replayed
+  call from the ledger (`already_succeeded`, `already_failed`), and a call whose record was
+  begun but never completed — a crash, timeout, or cancellation — with `outcome_unknown`,
+  instead of executing it again; `CodeActAgent` raises the answer into the script. A ledger
+  that cannot be read or written fails the call closed. Ships `InMemoryActionLedger`
+  (`adk-core`) and `SqliteActionLedger` (`adk-session`, `sqlite` feature), plus
+  `outcome_unknown_response`, `is_outcome_unknown`, `OUTCOME_UNKNOWN_STATUS`, and
+  `json_digest`.
+
+- **AWP 2.0 Web Bot Auth vectors in `adk-auth`** (spec 3.5 §7.3, §11 "Interoperability"):
+  `tests/web_bot_auth_vectors.rs` checks the protocol repository's nine Web Bot Auth vectors —
+  RFC 9421 B.2.6, the draft's E.2.1, AWP manifest and capability requests, and the tampered,
+  expired, not-yet-valid, uncovered `Signature-Agent` and unsigned cases — with
+  `HttpSignatureVerifier`, reproduces each signature from its key, and holds the files to the
+  protocol's `SHA256SUMS`.
+
+- **`adk-drivers`: service drivers for DNS, email, analytics, social and advertising**
+  (`adk-drivers`, new, Experimental; spec 3.5 §7.13): each class is a contract for
+  in-process adapters, the kernel `DriverManifest` of its tools with their effect classes
+  and partitions, a check that any MCP server's manifest and tool listing satisfy it, and a
+  conformance suite. `DriverCapPolicy` holds DNS changes and campaign launches in every mode
+  and within-budget calls beyond the owner's budget; the email and social outboxes end every
+  message with the AI disclosure line, honour unsubscribes and revocations before the next
+  send, check consent at send time, refuse bulk email until SPF, DKIM and DMARC pass, and
+  keep `reply_in_thread` to the thread's sender within a playbook template. Reference
+  adapters: RFC 2136 dynamic DNS with TSIG (checked against BIND's `nsupdate` and `dig`),
+  RDAP expiry, IMAP and SMTP, the Plausible Stats API, a Search Analytics API, the Mastodon
+  client API, and recorded advertising responses.
+
+- **`adk-harness`, the governed harness agent** (new crate, Beta; spec 3.1 phase 1):
+  `HarnessAgent` wraps an `LlmAgent` with the file, shell, todo and `exit_plan_mode`
+  tools, and governs every call through `HarnessPolicy`, a `ToolPolicy` that applies the
+  session's mode (`ReadOnly`, `Plan`, `Ask`, `Auto`) and the subject's standing rules.
+  - Modes live in a harness-owned `ModeStore` (in-memory, file, SQLite); tightening
+    applies at the next call, and loosening only through `Harness::set_mode`, which
+    cancels held calls first, or an approved `exit_plan_mode`.
+  - Standing rules ("always allow `cargo test`") are bound to the subject and to the
+    tool's declaration digest, with `ShellPrefix` and `PathWithin` predicates; a
+    redeclared tool records `harness.rule.stale` and asks again.
+  - `PromptingConfirmationHandler` serializes prompts, caps them per turn, escapes
+    control characters, and refuses a truncated call approved unexpanded.
+  - `bash` runs on the host behind approval, checks the kill switch every 250 ms, keeps a
+    per-session shell ledger, and refuses outside the harness policy; `AGENTS.md` files
+    load verbatim as delimited, hashed, audited blocks after a workspace trust decision.
+  - `adk_harness::coding::CodingAgent` keeps the 3.0 builder over the harness.
+
+- **`harness_agent` example**: scripted scenarios against `HarnessAgent` and the 3.0
+  `CodingAgent`, and live plan-mode and standing-rule scenarios on OpenAI, Anthropic and
+  Gemini.
+
+- **`adk-kernel`, the Agent Kernel** (new crate, Beta; spec 3.2 phase 1): a resident
+  supervisor that keeps agents as durable processes over `DurableRunStore`, with one
+  `DurableWorker` per queue class (`interactive`, `background`, `maintenance`), the
+  `DurableScheduler`, wake sources, an event bus and a control plane.
+  - `ProcessTable` lists, spawns, kills, suspends, resumes and requeues (`nice`) processes,
+    each with a live `ProcessView`: age, spend today and over seven days, burn rate,
+    projection, model and tool calls, the loop guard's verdict and a goal's progress. Spend
+    is kept per process and day in the `ProcessStore` (in-memory, SQLite, PostgreSQL,
+    Redis, with `process_store_conformance_tests!`).
+  - A process spawned with a `WakeSet` sleeps `Waiting` with no lease and no model call
+    until a cron tick, a file change, a signed webhook, a queue message, an approval
+    decision, another process's end or a time wakes it; every event becomes one
+    `kernel.wake` run keyed by the event, so a redelivery wakes nothing, and a standing
+    `Trigger` spawns a process for an event no sleeper takes.
+  - `Kernel::freeze` parks every running process `Waiting` on every replica sharing a
+    `KernelConfig::mirrored_governance` store, and `unfreeze` resumes exactly those; the
+    kernel is the `FreezeDelegate` of `POST /api/admin/freeze`.
+  - `start`, `pause`, `resume`, `drain`, `stop` and `shutdown_on_signal`; `KernelEvent`s
+    to subscribers with replay and to `AuditSink`; `control::router` with `ControlPlane`
+    on a Unix socket and loopback HTTP, and `ControlClient`; `KernelConfig::clock` for a
+    controlled clock.
+
+- **Constantly updated sites in `adk-site`** (spec 3.5 §7.8.3, A-I26, A-I27, Experimental):
+  per-kind field lanes in `site.toml` (`[lanes.<kind>] volatile`, `stream`, `claims`) with claim
+  fields refused outside the release lane by `SiteConfig::validate` and every build;
+  `LiveStore` for the live lane, whose last value and time released pages show with script off;
+  `Batcher` with windows per kind (30 s, articles 10 s, products 60 s), `flush_now` triggers,
+  `max_items` and `max_bytes`, the latest version of an item winning and earlier ones kept in the
+  content history only; `ContentSource` (`InMemorySource`, `CsvFileSource`) and model-free
+  `FeedMapping`s with declared types, units and bounds; `feed::bounds::check`, which holds a
+  delivery that breaks its `FeedBounds` whole with a P2 alarm and a change summary;
+  `PublishingPipeline::publish_batch`, which holds a fast-tier failure alone, refuses the whole
+  release on server code and publishes one delta or snapshot release per batch with one
+  `catalog.changed` paginated beyond 1,000 ids (`Announcement::catalog_pages`,
+  `PublishingPipelineBuilder::changes_url`); `PublishingPipeline::full_check`; and
+  `UpdateEngine`, which holds price-rule exceptions and new items alone, runs the full checks
+  every six hours or 500 releases, reverts one item (`revert`), lists and replays changes after
+  a rollback (`rollback`, `replay`), and reports batches, feeds and cost per thousand updates.
+  `batch::check_host` refuses a host without atomic publication for windows under a minute.
+  `DirectoryHost` stores every file version once under its digest and switches a pointer last
+  (`Atomicity::PrefixPointer`); `materialise(false)` drops the directory per release and
+  `retain_releases(n)` bounds storage. The host conformance suite gains
+  `atomic_delta_under_concurrent_reads`.
+
+- **The owner's design choice gates migration parity** (`adk-site`, `adk-website`,
+  `adk-cli`): `ParityConfig::design` takes `SiteDesign::Keep` (the perceptual difference
+  under 0.05 gates the launch) or `SiteDesign::NewTheme` (URL coverage, text and metadata
+  gate it; the look is reported and the owner approves it from the preview).
+  `record_design_choice` writes the choice to the migration audit as
+  `site.migration.decided`; `adk-rust site migrate --design keep|new-theme` records it in
+  the migration report (spec 3.5 §7.8.1).
+
+- **`adk-site` external generators** (features `gen-zola`, `gen-hugo`, `gen-astro`,
+  `gen-build-awesome`, spec 3.5 §7.8, Experimental): `ExternalGenerator` builds a site with
+  Zola, Hugo, Astro or Build Awesome (Eleventy) run under `adk-sandbox`'s OS enforcer with no
+  network, failing when no enforcer is available. The built-in renderer exports each page's
+  template context into the generator's layout with a starter template, or into your own
+  project with `with_project`; the generator renders the page HTML, and the Markdown and
+  structured twins, site files, media and redirects stay the built-in build's. A page the
+  generator does not write fails the build.
+
+- **`adk-site` host adapters** (features `host-s3`, `host-gcs`, `host-azure`,
+  `host-cloudflare`, `host-netlify`, `host-github-pages`, `host-rsync`, spec 3.5 §7.8,
+  §7.8.3, Experimental): `ObjectStoreHost` over an `ObjectStore` with a prefix-and-pointer
+  layout (`Atomicity::PrefixPointer`, pointer written last) or an in-place website layout with
+  a private release archive (`Atomicity::None`), delta uploads with server-side copies and a
+  `CachePurge` hook; `S3Store` for any S3-compatible store with Signature Version 4 and
+  `CloudFrontInvalidation`; `GcsStore`; `AzureBlobStore` with Shared Key, bearer or SAS
+  authorisation and the `$web` static website; Cloudflare R2 behind a pointer-following
+  Worker with `CloudflarePurge`; `NetlifyHost` over file-digest deploys; `GitPagesHost`,
+  one commit per release pushed to a pages branch; and `RsyncHost`, hard-linked release
+  directories over SSH switched by a symlink. Each declares its `HostLimits`, takes its
+  credential from a `CredentialBroker` through `HostCredential`, and passes the host
+  conformance suite.
+
+- **`adk-site` migration** (feature `migrate`, spec 3.5 §7.8, §7.8.1, §7.18, A-I9, A-I10,
+  Experimental): `SiteSource` implementations `WordPressRest` (public collections; drafts with a
+  read-scoped application password from the `CredentialBroker`), `Wxr`, `Crawl`, `Presence`
+  (every fact `Assumed`) and `IsolatedReplay` (a dump and uploads on an internal container
+  network, loopback-only, destroyed afterwards, zero outbound connections recorded); one
+  `HttpClient` that signs every crawler request with the site's Web Bot Auth key, obeys
+  `robots.txt`, rate-limits per origin and records every request; `DomainClaim` by DNS TXT or
+  well-known token, without which only polite public reads run; an allowlist `Sanitiser` from
+  HTML to Markdown; `Detectors` for hidden-link spam, cloaking, executables and MIME
+  mismatches among uploads and obfuscated scripts, whose findings a `QuarantineBook` holds
+  until a per-item `ApprovalGate` decision; `map_features` from legacy features to
+  `CapabilityV2` drafts and owner decisions; `Freeze`, a private-vantage crawl published as a
+  signed release with forms posting to edge capabilities; `MigrationParity`, the launch gate's
+  migration rows with headless-Chrome screenshots; `Prober`, drift against the release window
+  for the Guardian; and `LegacyArchive`, the legacy export encrypted through `adk-artifact`.
+
+- **Streams and scenario S19 in `adk-site`** (spec 3.5 §7.8.3, §11, Experimental): `StreamLane`
+  opens a stream on a published story's stream field, signs each entry with the edge's key
+  (`EntrySigner`, `Ed25519EntrySigner`; `sign_entry` and `verify_entry` use the AWP 2.0 detached
+  JWS over JCS), serves entries at once (`UpdateEngine::stream_since`) and folds them into a
+  signed release every five minutes and at the close; the renderer shows folded entries with
+  their corrections. `tests/s19_constant_updates.rs` runs scenario S19 on a warped clock against
+  `DirectoryHost` — scaled in every pull request, 50,000 products over 24 hours in the new
+  nightly `site-soak` job.
+
+- **Site pipeline wave fixes** (`adk-site`, spec 3.5 §7.8, §7.8.1, §7.8.3):
+  - `Detectors::scan_cloaking` runs the dual-fetch cloaking check over an inventory's top
+    pages for a proven domain; `adk-website` discovery and `adk-rust site migrate` run it.
+  - `Presence` reads any schema.org subtype of an organisation, business, person or place
+    of worship (`schema_org_ancestry`) and records the subject's `@type` fact.
+  - `LaunchGate::with_reviews` polices review quotes: a page quoting an anonymous,
+    unapproved or unnamed review fails the claims check.
+  - `GateCheck::ThirdPartyResources` and `GateCheck::Signing`, with the
+    `ThirdPartyResources` (scripts, frames, images, media, stylesheets, fonts and CSS
+    imports from another origin) and `ReleaseDelegation` extensions, moved from
+    `adk-website`, which re-exports them.
+  - The built-in generator writes a product feed at `products/feed.xml` per language.
+  - `UpdateEngine` keeps held items and deliveries in a `HeldStore`; `FileHeldStore`
+    survives restarts.
+
+- **`adk-site`: the site pipeline of an AWP 2.0 website** (spec 3.5 §7.7, §7.8, §7.8.1,
+  §7.8.2, Experimental): a new crate. Content items are Markdown files with front matter in
+  `content/<kind>/<slug>/<language>.md`, behind `ContentStore` (filesystem and in memory) and
+  `ContentHistory` (files and in memory), each with a conformance suite. `BuiltinGenerator`
+  renders pages per language with a Markdown twin and a structured `MachineView` twin of every
+  page, `llms.txt`, `robots.txt` with `Content-Usage` from the charter's public terms,
+  `security.txt`, sitemaps with `lastmod`, Atom feeds, schema.org JSON-LD per content kind and
+  redirects in the host's format; identical inputs give byte-identical files, and incremental
+  builds rebuild an item and its dependents only. `LaunchGate` runs the §7.8.1 checks in fast
+  and full tiers, with claims checked through a caller's `ClaimCheck`. `ReleaseBuilder` hashes
+  a build into a snapshot or delta `ReleaseManifest` and refuses any server-executable file or
+  server-side include directive, sniffed by content (A-I1). `SiteLog` keeps `{seq, manifest}`
+  entries as C2SP tiles with checkpoints signed by a `ReleaseSigner` (AWP 2.0 §14.5), with
+  inclusion and consistency proofs computed from published tiles alone. `DirectoryHost`
+  publishes atomically and rolls back to exact digests under the `SiteHost` conformance
+  suite. `PublishingPipeline` runs draft, check, preview, approve, release, publish, announce
+  and measure, with corrections, withdrawals, schedules, per-item revert and whole-site
+  rollback; `MediaPipeline` refuses executables and polyglots and strips location metadata.
+
+- **`adk-surface`: one engine under every agent surface** (spec 3.3, Beta): a new opt-in
+  crate (`default = []`; umbrella feature `surface`, in no tier). `SurfaceEngine` reads a
+  `LocalSource` (an in-process kernel, harness or runner with its session store and approval
+  service) or a `ControlSource` (a kernel's control plane through `ControlClient`, with the
+  approvals inbox read in full over the same HTTP or Unix-socket endpoint, one session at a
+  time, with the client's bearer token and a 30-second bound on every call) and gives
+  every surface the same feed (session events numbered by store position, a snapshot then a
+  live tail, resumable after the last `seq` without a gap or a duplicate), the same projection
+  (decision cards with every part of §7.1, thread items, agent rows, the status line and the
+  "While you were away" briefing, in the plain words of §8 from `adk_surface::words`) and the
+  same commands (decide at the version seen, where a conflict becomes "Decided" and is never
+  retried; send; queue; stop all; resume all from the web home or a paired local terminal
+  only; set the mode), each with the caller's subject and input origin on a `surface.*` audit
+  record. What each surface may decide (§7.2) and the rules of §7.4 are enforced in
+  `adk_surface::rules`. The `web` feature serves the engine under `/api/surface` for
+  `ServerBuilder::add_api_routes`, with server-sent events resumable by `Last-Event-ID`, the
+  session-owner check on every route, an OpenAPI 3.1 document generated from the Rust types,
+  and TypeScript types generated from it (`scripts/check-surface-api.sh` fails CI on drift).
+
+- **Local ONNX backends for `adk-vision`** (`adk-vision`, features `onnx`, `onnx-dynamic`,
+  `onnx-coreml`, `onnx-cuda`; spec 3.7 §7.6): `RfDetr` detects COCO classes, or any
+  fine-tune's own labels, and returns instance masks from an RF-DETR-Seg export;
+  `EfficientSam` and `Sam2` segment from point and box prompts, running each image's encoder
+  once; `SigLip2` embeds images and texts into one cosine space. Every backend loads only a
+  verified model and reads its input, normalisation and labels from the manifest, and the
+  built-in manifest gains eleven Apache-2.0 records pinned by commit and SHA-256. Sessions
+  run on the CPU unless CoreML or CUDA is chosen, and `onnx-dynamic` loads onnxruntime from
+  `ORT_DYLIB_PATH`.
+
+- **`adk-vision`: local-first perception contracts** (`adk-vision`, new, Experimental; spec 3.7
+  §7.1–§7.5, §7.18): artifact-backed `ImageRef`s named by `sha256:` digest, decoded once under
+  byte and pixel caps read from the header, with EXIF orientation applied once; `Region`s
+  always in source pixels with the `CoordFrame` their backend answered in (sent pixels,
+  Gemini's 0–1000 `box_2d`, letterboxed model input) and the `TransformChain` in between,
+  `ScreenSpace` for device-pixel-ratio clicks, RLE masks, and `RegionSet` published as a JSON
+  Schema; model manifests pinned by commit and SHA-256 with licence classes and recorded
+  acceptance, and the `fetch` feature's Hugging Face fetcher that honours `HF_HUB_OFFLINE`
+  and refuses a file whose digest differs; the `Detector`, `Segmenter`, `DocumentReader`,
+  `Embedder`, `Describer`, `Tracker`, `VideoAnalyzer` and `Editor` traits, generic over
+  `SentImage` and `ReleasedImage` so a remote backend only takes images the `EgressGate`
+  cropped, redacted, decided and recorded; `VisionRuntime` with local-first routing,
+  metering against the run's budget and spend ledger, cancellation, the kill switch and
+  crop escalation with `escalatedFrom` provenance; the deterministic `Editor`; and the
+  conformance suite with one test macro per trait (`conformance`).
+
+- **`adk-website`: the prebuilt AWP 2.0 website** (new crate, Experimental, spec 3.5 Part C):
+  a charter template for each of ten site kinds with kind detection from discovery; the
+  team of eight agents, the back office led by the Steward and built over `adk-harness`'
+  website kits; the §7.20 jobs with their ladder bindings and kernel processes; nine-stage
+  onboarding from nothing, an online presence or an existing site, with the setup-code gate
+  (A-I20), a live preview per answer, release 1 built from `Known` facts and a running-cost
+  estimate; three themes with light and dark tokens; capability packs; a playbook skill file
+  for every job; the incident path to the last good signed release; P1, P2 and P3 alarm
+  routing; the weekly review; and the `adk-website` binary (`new`, `kinds`, `plan`).
+
+- **Advisor consultation tool** (`adk-tool`): `AdvisorTool` lets an agent ask a stronger or
+  different model for advice mid-task with a `question` and `context`. The advisor sees the
+  recent conversation, runs with no tools, and its call counts against the run budget and is
+  committed in the spend ledger under `advisor:{agent}`. Consultations are capped per run
+  (3 by default), and the kill switch refuses or ends one. See
+  `docs/official_docs/tools/advisor.md`.
+
+- **AG-UI 1.0 run shape** (`adk-server`): a protocol-native run input that names
+  `"protocolVersion": "1.0"` gets AG-UI 1.0's lifecycle — the version echoed, a success
+  outcome, `STATE_SNAPSHOT` and `MESSAGES_SNAPSHOT` (held calls as the assistant's `toolCalls`)
+  before an interrupting `RUN_FINISHED`, `"ag-ui:tool-execution": "server"` on tool calls and
+  interrupts, strict event fields (no `null`s, no thread or run on `RUN_ERROR`, nothing after
+  it, reasoning in the `reasoning` role), and resumes that must answer every open interrupt
+  (`approval.invalid_resume`) with new input refused meanwhile (`approval.interrupts_open`).
+  Clients that name no version keep the earlier shape. `/api/ui/capabilities` lists AG-UI
+  `1.0` and `protocol_version_negotiation`.
+
+- **AG-UI carries decisions** (`adk-server`): with `ServerBuilder::with_approval_service`,
+  a protocol-native AG-UI run submits the calls it holds for approval to the inbox and ends
+  with `RUN_FINISHED` `outcome: {"type": "interrupt"}`, one `tool_call` interrupt per held
+  call whose `id` is its inbox entry and whose metadata carries the entry's summary, risk,
+  agent and version, and the arguments only for a caller authenticated as the session's
+  owner. The next run's `resume` entries are decided through `ApprovalService::decide`
+  before the run starts — allow once, edit with `editedArgs`, or deny with a reason — and
+  reported as `CUSTOM` `adk.decision` events; a resume the service would refuse ends the
+  stream with `RUN_ERROR` carrying its code, such as `approval.version_conflict`, decides
+  nothing and is never retried. `RuntimeController::with_approval_service` wires the same
+  for a router built by hand. The shapes follow the AG-UI 1.1 draft interrupt lifecycle
+  (spec 3.3 §10 S2). See `docs/official_docs/tools/ui-tools.md`.
+
+- **Agent identity federation with AWS, Google Cloud and Microsoft Entra** (`adk-auth`, feature
+  `agent-federation`): `federation::AgentTokenIssuer` is an OpenID Connect issuer for agents —
+  a discovery document, a JWK set, and RS256 tokens whose `sub` is the agent's `AgentId`,
+  valid for 10 minutes by default and 1 hour at most. Signing goes through
+  `AgentTokenSigner`; `RsaTokenSigner` holds a PKCS#8 RSA key that is never printed.
+  `AwsWebIdentity` (`sts:AssumeRoleWithWebIdentity`), `AgentCoreIdentity`
+  (`bedrock-agentcore:GetWorkloadAccessTokenForJWT`, Signature Version 4),
+  `GoogleWorkloadIdentity` (Security Token Service) and `EntraAgentIdentity` (the blueprint and
+  agent identity exchanges of Entra Agent ID) exchange the agent's token for the cloud's
+  credential; the Google and Entra clients are `CredentialBroker`s. `InboundAgentVerifier`
+  validates a Microsoft Entra or Google Cloud agent token with the `sso` validators and names
+  the agent as an `AgentPrincipal` through an `AgentClaimsProfile` (`EntraAgentProfile`,
+  `GoogleAgentProfile`). `FederationError` converts into `AdkError` with
+  `identity.federation.*` codes.
+
+- **Agent identity through every run** (`adk-core`, `adk-runner`, `adk-agent`, `adk-tool`,
+  `adk-graph`, `adk-realtime`): every run has an acting agent, an `ActingContext` — the
+  agent's `AgentPrincipal` (an `AgentId` plus tenant, class, instance, sponsor, and
+  attributes), the `SubjectRef` it acts for, and the delegation chain. The types live in
+  `adk_core::principal`. `ReadonlyContext::acting_context()` exposes the context on every
+  runtime context, and `NodeContext::acting()` gives graph nodes the run's `ActingConfig`.
+  Each agent — root, transfer target, workflow or team sub-agent — acts as itself: its
+  principal comes from `RunConfig::acting` (`ActingConfig::principals` by agent name,
+  `RunConfigBuilder::agent_principal(name, principal)`), the runner's
+  `identity_source(...)` (the root agent as `IdentitySource::current`, any agent as
+  `IdentitySource::principal_for`), or `AgentTool::agent_principal`; otherwise it acts as
+  `urn:adk:agent:{app}/{agent}` (`AgentPrincipal::derived`, `ActingContext::derived`).
+  `Runner::builder().agent_principal(...)` names the root agent only. `AgentTool`
+  delegation appends the caller to the delegate's chain (`ActingContext::delegate`).
+  `PrincipalError` converts into `AdkError` with code `identity.agent_id.invalid`.
+
+- **A run acts for its session's user** (`adk-core`, `adk-runner`, `adk-server`): the
+  subject is the session's user as `ActingConfig::subject_kind` — `Human` by default,
+  `Service` for runs that `DurableScheduler`, `WebhookIngress`, and `QueueIngress` create
+  (`NewRun::with_service_subject`). A run configured to act for anyone else
+  (`RunConfigBuilder::on_behalf_of`) fails at its start with `identity.subject_mismatch`
+  (`Forbidden`), recorded as an `access` audit record when the run has an audit trail, unless
+  a `SubjectDelegationPolicy` (`StaticSubjectDelegation`) set with
+  `Runner::builder().subject_delegation(...)` allows it; the session's subject then heads the
+  delegation chain.
+
+- **Identity-keyed policy and approvals** (`adk-core`): `ToolPolicyRequest::acting` and
+  `ToolConfirmationRequest::acting` carry the acting context, and `PolicyRule::for_agent`,
+  `for_tenant`, and `for_class` restrict a rule to it. The governed path passes it to
+  `ApprovalService::submit_call`, so `ApprovalRequest::acting` and the requester are set for
+  every held call, and `ApprovalRequest::is_self` treats a human and a service with the same
+  id as one party.
+
+- **Identity sources and credential brokers** (`adk-core`, `adk-auth`): `IdentitySource`
+  with `StaticIdentitySource` (`with_agent` maps named agents), `AgentCredential`
+  (`CredentialKind::JwtSvid`, `X509`, `Opaque`), and `CredentialBroker` minting
+  audience-bound `ScopedToken`s (RFC 8707) that `authorize_for` refuses outside their
+  audience. `SecretCredentialBroker` serves secrets bound to one agent and resource;
+  `TokenExchangeBroker` (`token-exchange` feature) performs RFC 8693 token exchange with
+  optional RFC 7009 revocation, gives up after 30 seconds (5-second connect timeout), and
+  sends one exchange for concurrent `token_for` calls of an uncached token.
+
+- **Brokered outbound auth** (`adk-tool`, `adk-server`):
+  `McpHttpClientBuilder::with_credential_broker`, `RemoteA2aAgentBuilder::credential_broker`,
+  and `A2aClient::with_credential` / `A2aV1Client::with_credential` attach a bearer only to
+  requests inside the token's audience.
+
+- **Audit records carry the acting agent** (`adk-core`, `adk-runner`, `adk-auth`): every
+  `AuditRecordDraft` the runtime writes names the acting agent id, tenant, instance,
+  `on_behalf_of` subject, and delegation chain (`AuditActor::new`, `AuditActor::for_context`,
+  `ToolGate::with_acting_context`). `adk-auth`'s `AuditEvent::agent_id` and `on_behalf_of`
+  are filled by `ProtectedTool` and `ScopeGuard` (`AuditEvent::with_acting_context`),
+  filterable with `AuditFilter::agent_id`, and stored by the PostgreSQL and OTLP sinks.
+
+- **Durable identity checks** (`adk-server`, `adk-runner`): `DurableWorker` acts as the
+  runner's principal and honours a run's stored `RunRecord::principal` only when it names
+  the worker's own or the target's derived id, or an id in
+  `DurableWorkerConfig::allowed_principals` (`with_allowed_principal`; empty by default);
+  any other fails the run with `identity.principal_not_allowed`, recorded through
+  `DurableWorker::with_audit`. `Runner::default_principal`, `Runner::root_agent_name`,
+  `Runner::audit_trail`, and `Runner::recover_unanswered_calls_with_config` support the
+  checks.
+
+- **`agent_tool_isolation` example** (`examples/agent_tool_isolation`): a coordinator that
+  transfers to a specialist, which delegates to a helper through an `AgentTool`, against
+  scripted OpenAI-compatible servers and a live OpenAI scenario. It asserts that the helper's
+  request carries no `transfer_to_agent` tool, cache handle or invocation toolset, that a
+  helper ending on a tool result hands back that result, that a delegation timeout is a failed
+  call with category `Timeout`, that a helper's held call surfaces at the caller and runs once
+  after approval, and that forwarded events survive a stalled client.
+
+- **Claude's advisor tool** (`adk-anthropic`, `adk-model`, `adk-tool`): `AnthropicAdvisorTool`
+  declares `advisor_20260301` (`ToolUnionParam::Advisor20260301`, `AdvisorTool20260301`), and
+  the client sends the `advisor-tool-2026-03-01` beta while a request declares it or replays its
+  results. `AnthropicClient` prices each `advisor_message` iteration at the advisor model's
+  rates into `UsageMetadata::cost`, and its cost bound covers `max_uses` advisor calls, so the
+  run budget and the spend ledger count consultations and a capped run refuses an unbounded
+  advisor.
+
+- **Thinking off on Claude Sonnet 5.5** (`adk-anthropic`, `adk-model`): `ThinkingConfig::between_tools()`
+  and `ThinkingMode::BetweenTools` send `thinking: {"type": "between_tools"}`, the setting Claude
+  Sonnet 5.5 accepts in place of `{"type": "disabled"}`. The model does not think before answering,
+  and the updates it writes between tool calls come back as thinking blocks.
+
+- **Claude 5.5 and Fable 5.1 model identifiers** (`adk-anthropic`): `Model::claude_opus_5_5()`,
+  `Model::claude_sonnet_5_5()`, `Model::claude_haiku_5_5()`, and `Model::claude_fable_5_1()`
+  return the current wire IDs.
+
+- **Claude 5.5 and Fable 5.1 catalog entries** (`adk-model`): `claude-opus-5-5`,
+  `claude-sonnet-5-5`, `claude-haiku-5-5`, and `claude-fable-5-1` are catalogued as
+  active models. `ANTHROPIC_DEFAULT` stays `claude-sonnet-5`.
+
+- **Computer use and browser use on current Claude models** (`adk-anthropic`, `adk-model`):
+  `ToolUnionParam` declares `computer_toolset_20260801` and `browser_toolset_20260801`, beside the
+  earlier `computer_20251124` and `computer_20250124` with their beta headers, which the client
+  adds. `ToolUseBlock` and `ToolResultBlock` carry `toolset_name`, and tool results take the
+  `browser_state` block (`BrowserStateBlock`). `ComputerToolVersion::for_model` and
+  `supports_browser_toolset` say what each model accepts. `AnthropicClient` sends each model the
+  computer use version it accepts — Claude Sonnet 5.5, Opus 5.5, Haiku 5.5 and Fable 5.2 reject
+  `computer_20251124` — and hands member calls to the agent as function calls named
+  `computer.<member>` and `browser.<member>`. Tools that declare
+  `x-adk-anthropic-toolset-member` collapse into one toolset entry offering exactly their members.
+
+- **Tools added mid-conversation keep the prompt cache** (`adk-model`, `adk-anthropic`):
+  `AnthropicConfig::with_inline_tool_changes(true)` keeps each conversation's `tools` array as
+  first sent and sends a tool added, redefined or removed later as a `tool_addition` or
+  `tool_removal` block in a mid-conversation system message (beta `inline-tools-2026-09-15`).
+  Measured on Claude Haiku 5.5, the request after a tool addition read 5,787 cached tokens instead
+  of 0. A conversation whose history changed sends its tools as they are; a provider-native
+  compaction carries the changes so the summary records them. `adk-anthropic` gains
+  `ToolAdditionBlock`, `ToolRemovalBlock`, `ToolChangeTarget`, `MessageRole::System` and
+  `MessageCreateParams::requires_inline_tools_beta`.
+
+- **Request header preview** (`adk-anthropic`): `Anthropic::message_headers_for_request`
+  returns the headers `send` or `stream` would send for given parameters, including
+  feature-derived `anthropic-beta` values, as a starting map for `send_with_headers`
+  and `stream_with_headers`.
+
+- **Claude message threads** (`adk-model`, `adk-anthropic`): `AnthropicConfig::with_message_threads(true)`
+  continues a thread the API keeps for each conversation (beta `message-threads-2026-08-12`), so a
+  request sends only the messages since the previous response; in a live Claude Haiku 5.5 tool
+  loop the first request of a second turn sent 327 bytes instead of 13,463. The session stays the
+  source of truth: a request continues its thread only when the conversation it sends starts with
+  exactly what the thread holds and its fixed fields are unchanged, a refused thread request is
+  sent again without one, and a conversation that carries a compaction goes without a thread.
+  `adk-anthropic` gains `ThreadParam`, `MessageCreateParams::thread`, `MessageCreateParams::betas`
+  and `MessageCreateParams::required_betas`.
+
+- **Prompt cache TTL for the Anthropic provider** (`adk-model`):
+  `AnthropicConfig::with_prompt_cache_ttl(CacheTtl::one_hour())` sets the lifetime of
+  both automatic cache breakpoints, so conversations that wait more than five minutes
+  between requests keep their cached prefix. `CacheTtl` is re-exported from
+  `adk_model::anthropic`.
+
+- **Anthropic request adapter** (`adk-model`): `AnthropicClient::with_request_adapter`
+  adapts the complete Messages JSON body and outgoing headers for each attempt,
+  streaming included. Without an adapter, the client sends the same requests. A body
+  that changes `stream`, fails validation, or adds a top-level field
+  `MessageCreateParams` does not model fails with `model.anthropic.request_adapter`
+  before anything is sent.
+
+- **`AnthropicConfig::with_thinking_display`** (`adk-model`): sets `thinking.display` for the
+  configured thinking mode. Current Claude models omit the thinking text by default, so
+  `ThinkingDisplay::Summarized` is needed for `Part::Thinking` to carry readable text.
+  `ThinkingDisplay` is re-exported from `adk_model::anthropic`.
+
+- **Anthropic web search and web fetch with dynamic filtering** (`adk-anthropic`, `adk-tool`,
+  `adk-model`): `WebSearchTool20260209` and `WebFetchTool20260209` declare the
+  `web_search_20260209` and `web_fetch_20260209` tool versions through
+  `ToolUnionParam::WebSearch20260209` and `ToolUnionParam::WebFetch20260209`.
+  `WebSearchTool::with_dynamic_filtering()` selects the new search version; the default stays
+  `web_search_20250305`. `extensions["anthropic"]["built_in_tools"]` accepts both new type
+  strings. Responses parse the `code_execution_tool_result`,
+  `bash_code_execution_tool_result` and `text_editor_code_execution_tool_result` blocks these
+  tools and the code execution tool return (`CodeExecutionToolResultBlock`), and the Anthropic
+  provider surfaces them, and web fetch results, as `Part::ServerToolResponse` with their
+  `type`.
+
+- **`allowed_callers` on the dynamic-filtering web tools** (`adk-anthropic`, `adk-tool`):
+  `WebSearchTool20260209::with_allowed_callers`, `WebFetchTool20260209::with_allowed_callers`
+  and `WebSearchTool::with_allowed_callers` set the tool's `allowed_callers`. `["direct"]`
+  keeps the `_20260209` version but turns dynamic filtering off, which Zero Data Retention
+  and models without programmatic tool calling require.
+
+- **AP2 payment tool** (`adk-payments`, `ap2`): `ap2_payment_tool` and
+  `PaymentToolsetBuilder::with_ap2_adapter` expose `payments_ap2_payment_submit`, which
+  submits an AP2 payment mandate under the adapter's governance. The tool declares
+  `ToolEffect::NonIdempotent` and the `payments:payment:execute` scope, routes escalations
+  through the run's tool confirmation flow, uses `RunConfig::spend_ledger` when the adapter
+  has no ledger, and passes the call's idempotency key to the payment backend. With
+  `ap2-mcp`, its response includes the `Ap2McpPaymentContinuation` view.
+
+- **AP2 adapter governance settings** (`adk-payments`): `Ap2Adapter::with_payment_policies`,
+  `with_spend_ledger`, `with_payment_auditor`, and `submit_payment_mandate_as`, which
+  attributes a payment to a `PaymentCaller`. `submit_payment_mandate` supplies no approver, so
+  a payment a policy escalates fails with `payments.policy.approval_required`. Every executed
+  payment command carries an `idempotency_key` extension field — the caller's key, else
+  `ap2:payment_mandate:<payment_mandate_id>`.
+
+- **`GovernedCheckoutService::with_auditor`** (`adk-payments`): records each governed
+  checkout decision with a `PaymentAuditor` before the backend is reached, refusing an
+  operation whose record cannot be written.
+
+- **API Route preset** (`adk-model`): `OpenAICompatibleConfig::api_route()` targets
+  `https://global.api-route.com/v1` through the shared OpenAI-compatible client and needs only the
+  `openai` feature.
+
+- **Approve with the image** (`adk-core`): a held call carries the exact image it would send,
+  keep or act on. `Tool::approval_evidence` declares it; `GovernedCall`,
+  `ToolConfirmationRequest`, `ApprovalRequest` and `ApprovalRoute` gain `evidence:
+  Vec<Evidence>`, where `Evidence::Image(ImageEvidence)` holds the image's digest, its
+  `ArtifactLocator`, MIME type, dimensions, and an optional regions overlay and caption. The
+  evidence digests are part of the call's fingerprint, so a decision binds to the exact image:
+  a call whose image changed before it ran is held again. Calls without evidence keep their
+  fingerprints. Governed audit records and the approval service's decision records carry
+  `evidenceDigests`, and every `ApprovalStore` round-trips evidence (conformance case
+  `evidence_round_trips`).
+
+- **Approval slots and an approver directory** (`adk-core`): `ApprovalPolicy::slots`
+  (`ApprovalPolicy::for_slots`, `with_slots`) needs one distinct approver per slot — an
+  editor and a publisher who are two people — before a request resolves, whatever order they
+  decide in; `ApprovalRequest::slot_holders` names who fills each slot and `open_slots`
+  lists the slots still waiting. `StoreApprovalService::with_directory` takes approvers' and
+  delegators' membership of the groups an `ApproverDirectory` governs from it and ignores
+  callers' claims to them; decisions record the groups their authority acted under in
+  `ApprovalDecision::authority_groups`. Stored requests read back unchanged on every approval
+  store, and the approval service conformance suite gains `slots_need_distinct_approvers`
+  and `directory_decides_groups`, run on all seven backends.
+
+- **`ApprovalRequest::origin`** (`adk-core`; spec 3.3 §7.1): the request a held call becomes
+  names who publishes the tool — `ApprovalRequest::new` copies the call's `ToolOrigin`, and
+  `with_origin` sets one — so a surface tells one publisher's cards from another's without
+  parsing the fingerprint or trusting a tool name an MCP server can copy. Approval stores keep
+  it inside the stored request, so no migration runs; a request stored before it reads with
+  none. Code that builds an `ApprovalRequest` with a struct literal adds `origin`.
+
+- **`approval_scoping` example** (`examples/approval_scoping`): `LlmAgent`s in a
+  `SequentialAgent` over the SQLite session service and approval store, a scripted
+  OpenAI-compatible server, two in-process MCP servers behind real `McpToolset`s, and a live
+  OpenAI scenario, asserting that an approval for one agent's held call does not authorize
+  another agent's same call, that the approved call runs once, that a held MCP call does not
+  resume on another server or a redefined tool, and that an agent's own fingerprint stays valid
+  across runs.
+
+- **Approval service** (`adk-core`, `adk-session`, `adk-server`): `ApprovalService` and
+  `StoreApprovalService` turn calls held for confirmation into approval requests with an
+  `ApprovalPolicy` — approver selectors, quorum, self-approval refusal, escalation steps,
+  and expiry — plus delegation windows, an inbox, compare-and-swap decisions
+  (`approval.version_conflict` on a stale version), `tick` for expiry and escalation, and
+  the approve, edit, reject, and respond actions. `RunConfig::approval_service` submits held
+  calls through an `ApprovalRouter`; `RunConfig::durable_run_id` lets a resolution wake its
+  `DurableRunStore` run, and `adk-server`'s `DurableWorker` sets it for every agent run it
+  executes. `ApprovalStore`'s request and delegation methods (`take_approval`,
+  `create_request`, `get_request`, `replace_request`, `list_requests`, `put_delegation`,
+  `delegations_to`, `delete_delegation`) are implemented by the in-memory, SQLite,
+  PostgreSQL, Redis, MongoDB, Neo4j, and Firestore stores and checked by
+  `approval_store_conformance_tests!` and `approval_service_conformance_tests!`. The
+  `approvals` feature of `adk-server` adds the `/api/approvals` endpoints,
+  `spawn_approval_ticker`, and `WebhookApprovalNotifier`, which sends Standard Webhooks
+  notifications in the background through `adk_core::webhook_delivery::WebhookDelivery` —
+  retried with backoff and jitter, dead-lettered after the last attempt, and refused for
+  loopback, private, and link-local destinations; `with_delivery` with
+  `EgressPolicy::allow_private_networks()` reaches in-cluster receivers. See
+  `docs/official_docs/security/approval-service.md`.
+
+- **Approvals can edit arguments and carry a message** (`adk-core`): `ToolApproval` has
+  `edited_args` and `message`, built with `ToolApproval::approve()` or `deny()` and the
+  `with_edited_args`, `with_message`, `expires_at`, and `expires_in` setters. An approval
+  with edited arguments executes the call with them after the `ToolPolicy` and tool screen
+  check them again; a denial's message is reported to the model.
+
+- **`ApprovalRequest::shows_call_args`** (`adk-core`; spec 3.3 §7.2): whether a request's
+  `argsRedacted` are the call's own arguments. The approvals API adds it to every request it
+  serves as `showsCallArgs`, beside the omitted fingerprint, and `adk-surface` offers **Edit**
+  only where it is true, on every surface: an edit replaces the call's arguments whole, so one
+  that started from a redacted view would submit its masks.
+
+- **Withdrawing a held call's approval request** (`adk-core`; spec 3.3 §7.3):
+  `ApprovalService::withdraw` closes a pending request whose call was decided another way
+  without writing an outcome to the store or waking its run (the default cancels it, and
+  `StoreApprovalService` writes nothing), and `adk_core::withdraw_held_call` withdraws a held
+  call's open requests and clears its pending entry.
+
+- **`artifacts_eval_memory` example** (`examples/artifacts_eval_memory`): an `LlmAgent`
+  and `Runner` on live Gemini, OpenAI, or Anthropic models saving and loading artifacts
+  through tools on the in-memory, file, and GCS backends (a scripted GCS JSON API on
+  127.0.0.1), an `adk-eval` run graded by a live judge, and memory recall through a
+  tool, plus a concurrent-save harness, a writer process killed mid-save, and an
+  earlier on-disk layout, asserting distinct versions for concurrent saves, distinct
+  storage for `a:b` and `a__b`, intact versions after a crash, no session leaking into
+  another's listing, no vacuous eval pass, and ranked keyword recall.
+
+- **Short-circuited tool calls are audited** (`adk-agent`): when a `BeforeToolCallback`, a
+  run-wide `before_tool` plugin, or an enhanced plugin's `ShortCircuit` answers a tool call,
+  `LlmAgent` records a `tool_call` record with action `tool.short_circuit`, outcome
+  `not_run`, the argument digest, and `toolName`, `agentName`, `answeredBy`,
+  `functionCallId`, `sessionId`, and the tool's `toolSource` and `declarationDigest`, through
+  the run's audit trail. Runs without an audit
+  trail are unchanged; under `AuditFailureMode::Block` a short-circuit that cannot be
+  recorded ends the run with `audit.record_failed`.
+
+- **`autonomous` template** (`cargo-adk`): an agent that works toward goals and wakes on a
+  weekday cron trigger on the agent kernel, with every store in `.adk/state.db`, `auto` mode
+  with the OS sandbox, an approval-gated `publish_status` side effect, a per-run budget, a
+  daily spend cap and a signed audit log. The `harness` template keeps its approvals, action
+  ledger, standing rules and kernel stores in `.adk/state.db` instead of memory, and builds on
+  `autonomy`.
+
+- **`autonomy` feature** (`adk-rust`): turns on everything an agent needs to run unattended —
+  the harness and its kernel, durable and background runs with cron wake-ups, signed webhook
+  wake-ups, the approvals service, SQLite sessions and the harness's SQLite stores, and the
+  signed audit log. It is in the `enterprise` and `full` tiers. `adk_rust::harness::Workspace`
+  re-exports `adk_devtools::Workspace`, so a harness needs no direct `adk-devtools`
+  dependency. [Build an autonomous agent](docs/official_docs/autonomy/index.md) chooses among
+  the mechanisms for running an agent unattended and builds one end to end.
+
+- **`autonomy_validation` example** (`examples/autonomy_validation`): live scenarios against
+  OpenAI (Responses and Chat Completions), Anthropic, and Gemini that assert on session history,
+  tool execution counts, persisted state, checkpoints, and usage rather than model prose:
+  transfers, runner plugin denials, fail-closed path guardrails and eval judges, a payment
+  timeout answered `outcome_unknown`, run budgets, default-deny policies, approvals across runs
+  and through the approval service, the kill switch, a daily spend cap, AP2 governance,
+  built-in tool policies, durable worker crash recovery, the signed audit log, agent identity
+  across two deployments, and webhook wake-ups.
+
+- **AWP 2.0 and website documentation** (spec 3.5 §8.2): "Agentic Web Protocol (AWP) 2.0" is
+  rewritten around the static profile, keys and releases, the agent edge and `awp verify`;
+  new pages "Spin up an AWP website", "Move a WordPress site to AWP", "The charter" and
+  "Writing capability packs"; and "Migrating from AWP 1.x to 2.0", which maps each 1.x element
+  to 2.0 and keeps the AWP 1.x reference.
+
+- **AWP 2.0 agent edge** (`adk-server`, feature `awp`, spec 3.5 §7.3, §7.4, §7.9, §7.10):
+  `ServerBuilder::awp(AwpEdge)` mounts a site's edge through `add_root_routes` and attaches the
+  server's kill switch. `EdgeTiers` assigns `public`, `known`, `verified` or `partner` from
+  verified credentials only — `WebBotAuthTrustAssigner`, `OAuthClientCredentials` (tiers by
+  scope), `MtlsCredentials`, `ApiKeyCredentials` and owner rules — refuses a failed credential
+  with `unauthorized`, and keys rate limits on the verified identity, else a credential digest,
+  else the peer address. Each capability is an A2A skill on a signed, tier-filtered Agent Card,
+  an MCP tool and `POST /awp/v2/capabilities/{name}` (JSON or form-encoded); all three enter
+  `GovernedExecutor`: `authorize_tool_call` under `CapabilityPolicy`, held calls answered `202`
+  and decided through the owner's `ApprovalService`, the action ledger, and a full-body
+  idempotency record, so a repeat returns the first outcome (A-I7). The public partition hosts
+  a caller-supplied agent on A2A and `GET /awp/v2/chat` with only declared capabilities,
+  `search_site`, `reply_in_thread` and `emit_signal` (`PublicPartitionPolicy`, A-I2).
+  `EdgeMode::ReadOnly` and the kill switch answer every non-read-only capability `503` with the
+  signed status (A-I12); `EdgeStatusControl` switches read-only and back.
+
+- **Durable event log and beacon store at the edge** (`adk-server` `awp-sqlite`,
+  `awp-postgres`, `awp-redis`): `SqliteEdgeStores`, `PostgresEdgeStores` and
+  `RedisEdgeStores` implement `EventLog` and `BeaconStore`, and `edge_stores()` hands both to
+  the edge (`EdgeStores::with_event_log`, `with_beacon`). `EventLog` gains provided methods
+  for catalogue pages, the consent-reference index and pending deliveries (`PendingDelivery`,
+  `claim_deliveries`); `EdgeEvents::resume_deliveries` and `AwpEdge::spawn_delivery_resumer`
+  resume the retries a stopped process left, after `EventsConfig::delivery_lease`. The
+  `edge_log_conformance_tests!` suite (`awp::conformance`) checks every backend (spec 3.5
+  §7.5, §7.9, §7.12).
+
+- **AWP edge events, consent, status and stores** (`adk-server`, features `awp`, `awp-sqlite`,
+  `awp-postgres`, `awp-redis`, spec 3.5 §7.5, §7.9, §7.12, A-I8): Standard Webhooks
+  subscriptions at `/awp/v2/events`, owned by the Web Bot Auth or OAuth requester that created
+  them, with public-`https`-only URLs, `AWP-Version: 2.0` deliveries, retries after 1 s to 2 h,
+  suspension after six failures with a final `subscription.suspended`, 72-hour replay, and one
+  `catalog.changed` per release with pages at `/awp/v2/events/changes/{seq}/{page}`
+  (`EdgeEvents::announce_catalog` takes an `adk-site` announcement). Consent at
+  `/awp/v2/consent`: receipts signed by the edge's `receipt` key for a pseudonymous subject,
+  revocation that rejects pending calls relying on the receipt and sends `consent.revoked`,
+  export and erasure authenticated by the subject's session or signed link. Status transitions
+  publish `site.status.changed`. `POST /awp/v2/beacon` counts page views and events per day with
+  no cookies, addresses or identifiers without a `persistent_profile` receipt, honouring Global
+  Privacy Control; `AwpEdge::beacon()` reads the counts for the KPI tracker.
+  `SqliteEdgeStores`, `PostgresEdgeStores` and `RedisEdgeStores` implement the six edge store
+  traits and pass their conformance suite.
+
+- **AWP 2.0 edge runtime** (`adk-awp`, spec 3.5 §7.2–§7.4, §7.9): `adk_awp::v2` serves
+  `GET /awp/v2/manifest`, `/trust`, `/status`, `POST /awp/v2/capabilities/{name}` and
+  `GET /awp/v2/calls/{id}` with 2.0 documents and error envelopes. `TierAssigner` assigns tiers
+  from verified credentials only, failing closed to `public`; `claimed_agent` keeps
+  self-declared headers as an analytics label. `CapabilityTool` exposes a capability as an
+  `adk_core::Tool` with origin `awp:{domain}` and validates its input schema;
+  `CapabilityRegistry` builds the manifest for a tier. `DirectExecutor` is the one governed
+  path for every binding: visibility, sunset, schema, idempotency key, consent receipts, a
+  recorded outcome per key (A-I7), and held calls answered `202` with `decide` and
+  `expire_due`. Edge stores for subscriptions, consent receipts, status, held calls, leads and
+  idempotency records ship with in-memory implementations and
+  `edge_store_conformance_tests!`. `migrate_config` turns a `business.toml` into 2.0 site data
+  and a draft charter. The 1.x routes and `AwpState` move behind the default `awp-v1` feature.
+
+- **The edge files its own signal for a hostile conversation** (`adk-server` `awp`): when the
+  public partition's policy refused a tool call in a turn, or the new `ConversationScreen`
+  (`InjectionScreen` by default, `AwpEdgeBuilder::conversation_screen`) flagged the message,
+  and the public agent filed no signal, the edge files `abuse_observed` naming the verified
+  caller, else `inbound_message` for the thread, with no text from the message (spec 3.5
+  §7.10, S7).
+
+- **Verified agent discovery is audited and counted** (`adk-server` `awp`, `adk-website`): a
+  verified caller's fetch of the Agent Card, the manifest or the MCP Server Card is an
+  `awp.request.verified` record with `awp.surface`; `EdgeMeter` counts `agent_discovery` and
+  `agent_discovery:{surface}` for the `agents` KPI source (spec 3.5 §7.12).
+
+- **`LeadStore::delete`** (`adk-awp`), implemented by the in-memory, SQLite, PostgreSQL and
+  Redis stores and checked by the `leads_delete` conformance case; `EdgeEvents::retained`
+  (`adk-server`) reads the edge's retained events for the site's own views (spec 3.5 §7.5).
+
+- **`awp verify` against the preview in the launch gate** (`adk-awp`, `adk-site`,
+  `adk-website`): `Verifier::verify_preview` runs the AWP 2.0 §15 procedure against the next
+  release before it is logged, binding its manifest by the digest its staging recorded.
+  `adk-site`'s `gate::PreviewVerification` (feature `verify`) stages a build over the site log
+  its host serves and verifies it in the full tier as `GateCheck::AwpVerify`; a served site's
+  launch gate runs it, reading the Agent Card from its own edge (spec 3.5 §7.8.1).
+
+- **AWP 2.0 signing, verification and conformance** (`adk-awp`, spec 3.5 §7.2, §7.7, D-11,
+  A-I5, A-I9): the `signing` feature signs documents with a detached JWS (EdDSA) over their JCS
+  form without `proof` through `DocumentSigner` and `Ed25519DocumentSigner`, issues root-signed
+  delegations with scopes and windows, revocations and root endorsements, checks the
+  `_awp-root` DNS anchor through `DnsTxtResolver`, signs and verifies A2A Agent Cards, writes the
+  site log's C2SP tiles and signed checkpoint, and builds `StaticBundle` (the signed contract,
+  `keys.json` and public terms). The `verify` feature adds `Verifier`, the library behind
+  `adk-rust awp verify`: `GET`-only, fourteen named steps from the contract to sampled page
+  digests, per-domain pins (`FilePinStore`), and a posture and readiness report; the
+  conformance kit `conformance::run` for the `static`, `static+edge` and `dynamic` profiles; the
+  document rules `conformance::rules`; and the AWP 2.0 test vectors.
+
+- **AWP 2.0 wire types** (`awp-types`, spec 3.5 §7.2–§7.8.3, §7.10): `awp_types::v2` holds the
+  signed site contract (`SiteContract`), keys, delegations and revocations (`KeySet`,
+  `Delegation`, `Revocation`, `Proof`), identity, trust tiers and trust rules (`IdentityPolicy`,
+  `TrustTier`, `TrustRules`, `RequesterId`), typed capabilities (`CapabilityV2`,
+  `CapabilityManifestV2`, `MachineView`), held calls (`HeldCall`), Standard Webhooks events and
+  subscriptions (`EventEnvelope`, `EventSubscription`, `CatalogChangesPage`), site status
+  (`SiteStatus`), consent receipts (`ConsentReceipt`), commerce receipts and quotes (`Receipt`,
+  `QuoteDocument`), the error envelope (`ErrorEnvelope`), release manifests with snapshot and
+  delta forms and site log entries (`ReleaseManifest`, `LogEntry`), stream entries
+  (`StreamEntry`), the charter (`Charter`, `SiteKind`, `Governance`, `Kpi`, `Guardrail`,
+  `AutonomyLevel`, `PublicTerms`, `PriceRule`), signals (`Signal`, `Bounded`) and the content and
+  batching types (`ContentItem`, `BatchPolicy`, `FeedBounds`), all re-exported at the crate root
+  beside the unchanged 1.0 names. `Charter::validate()` refuses a KPI target without a baseline,
+  a charter without an owner, an agent holding a role, and an approval chain distinct principals
+  cannot satisfy. The new `json-schema` feature derives JSON Schema (2020-12) for every 2.0 type;
+  the generated schemas are committed under `awp-types/schemas/2.0/`.
+
+- **Background compaction** (`adk-core`, `adk-runner`): `IntraCompactionConfig::in_background`
+  writes the auto-compaction summary off the critical path. Once a request passes
+  `background_fraction` of the threshold, the runner starts the summary and lets the model call go
+  ahead, then swaps it in before a later call — in the same run or the session's next turn — when
+  the history still starts with the entries it covers; a request that reaches the threshold waits
+  for it. No background compaction starts while a call is held for confirmation or a kill switch is
+  frozen, and the summary call counts against the run's budget and spend ledger. Off by default.
+
+- **Background sub-agents** (`adk-core`, `adk-agent`, `adk-server`, `adk-kernel`, `adk-runner`,
+  `adk-cli`): a parent agent's `start_subagent` runs another agent as a durable run — a
+  `subagent` process on the agent kernel — and returns at once. The parent is told when it
+  finishes, by a steering message to its running turn or a new turn of its session, once
+  across crashes; `message_subagent` queues follow-ups, `cancel_subagent` stops it, and
+  `subagent_status` reports `queued`, `running`, `waitingForHuman`, `parked`, `completed`,
+  `failed` or `cancelled`. Each sub-agent runs on a budget slice carved from the parent's run
+  (`BudgetTracker::carve`), acts for the parent's subject with the parent in its delegation
+  chain, and can call only tools its parent has (`ToolCeiling`); fork mode starts it from a
+  copy of the parent's session. `adk_core::subagent` holds the contract, `adk_agent::subagents`
+  the tools, `adk_server::background::DurableSubagents` the host without a kernel, and
+  `KernelBuilder::subagents` the kernel's, with `KernelEvent::Subagent` on the bus and
+  `adk-rust ps` naming each sub-agent's parent and any held call as `waiting for a human`.
+  `RunBudget` serializes, `RunBudget::narrowed` combines two budgets, an agent run's input
+  narrows the runner's limits under `runLimits` (`RunLimits`), and `Runner::tool_policy`
+  returns the runner's policy. `examples/background_subagents` runs the lifecycle live on
+  Anthropic, including a `kill -9` and resume.
+
+- **Live frame feed from a browser session** (`adk-browser`): `BrowserSession::frames(every)`
+  returns a `FrameFeed` of WebDriver screenshots on an interval (at least
+  `MIN_FRAME_INTERVAL`, 100 ms), for a console that shows a person what the agent sees. It
+  captures only while the session runs and never starts one. It publishes a frame only when
+  the page changed, skips ticks missed while a screenshot is in flight, and keeps only the
+  latest frame, so a slow viewer sees the current page. It holds the session weakly and ends
+  with it. It uses no remote desktop or extra port, so it suits a sealed browser.
+
+- **Provider-executed built-in tools follow the run's tool policy and budget**
+  (`adk-core`, `adk-agent`): before each model request, `LlmAgent` evaluates every built-in
+  tool (Gemini Google Search, URL context, Maps, File Search, code execution and computer use;
+  OpenAI hosted web search, file search, code interpreter, image generation, MCP, shell and
+  computer use; Anthropic web search) against the kill switch, the tool-call budget and the
+  `ToolPolicy`, through `BuiltinToolGovernor`. A denied tool is left out of the request;
+  `RequireApproval` attaches it only when a fingerprint approval or `ApprovalStore` decision
+  already exists, and otherwise records it as pending. A default-deny `DeclarativePolicy`
+  withholds built-in tools that no rule allows. Model events of an affected request list the
+  withheld tools under `adk.builtin_tools.withheld` (`BUILTIN_TOOLS_WITHHELD_KEY`). Runs
+  without a policy and without a tool-call limit send built-in tools as before.
+
+- **Built-in tool uses are metered and priced** (`adk-core`, `adk-model`, `adk-anthropic`):
+  `UsageMetadata::builtin_tool_uses` is filled from Anthropic `usage.server_tool_use`, OpenAI
+  Responses hosted-tool items, and Gemini grounding metadata and `executableCode` parts. Each
+  use counts as a tool call, and `BudgetTracker::begin_model_call` refuses the next model call
+  once tool calls pass the limit. `PricingCatalog::cost_usd` adds published per-use and
+  per-response fees (`BuiltinToolFee`): Anthropic and OpenAI web search, OpenAI file search,
+  and Gemini Google Search and Maps grounding.
+
+- **Built-in tools declare their effect** (`adk-tool`): Gemini Google Search, URL
+  context, Maps and File Search, OpenAI web and file search, and Anthropic web search
+  declare `ToolEffect::ReadOnly`; code execution, code interpreter, computer use, image
+  generation, shell, apply-patch and OpenAI hosted MCP tools declare
+  `ToolEffect::NonIdempotent`, so
+  `DeclarativePolicy::allow_read_only()` and `PolicyRule::with_effect` rules apply to them.
+
+- **`harness` template** (`cargo-adk`, spec 3.1 §8.3): `cargo adk new NAME --template
+  harness` scaffolds a harness project — `HarnessAgent` over SQLite sessions in
+  `.adk/state.db`, `HarnessLauncher` with console approvals (`cargo run` is the REPL,
+  `cargo run -- serve` serves it on loopback), an `AGENTS.md` skeleton, an example skill in
+  `.skills/example/SKILL.md`, `.adk/harness.toml`, and `tests/harness_smoke.rs`, a scripted
+  test that Plan mode refuses a write. `adk-harness` gains `HarnessConfig`
+  (`HarnessConfig::discover`, `HarnessConfig::from_toml`), `HARNESS_CONFIG_FILE` and
+  `HarnessAgentBuilder::config`, which applies the project file's mode, sandbox and
+  `fail_if_unavailable` only where they tighten.
+
+- **The charter as the approval service's directory** (`adk-kernel`, `adk-core`):
+  `charter::CharterDirectory` gives a person the `role:{role}` groups the site charter in
+  force names — the draft's own for a site's first charter — and none to an agent;
+  `chain_policy` turns a charter's approval chain into an `ApprovalPolicy` with one slot per
+  role, and `role_group` and `group_role` map between roles and groups.
+  `ApproverDirectory::governs` names the groups a directory decides, so a service with a
+  `CharterDirectory` ignores claims to `role:` groups and keeps other asserted groups, such
+  as an operator scope.
+
+- **The owner's settings as charter members** (`awp-types`, `adk-website`, spec 3.5 §7.6):
+  `Charter` gains the optional `handoffThreshold` (a lead score from 0 to 100),
+  `publishDelayHours` and `amountThresholds` (capability → minor units), with
+  `CharterViolation::HandoffThresholdOutOfRange`; the committed JSON Schema follows. A
+  charter without them reads and validates as before. `adk-website` shows them on the charter
+  card "When the site asks you" and reads them from the charter in force —
+  `Leads::with_charters`, `PublishDelay::with_charters`, and the edge's amount thresholds —
+  falling back to 70, `SiteOptions::publish_delay` (24 hours) and `approvals.json`.
+
+- **Photos from Slack, Discord and Matrix** (`adk-surface`; spec 3.5 §10 X12, §5 S18): the
+  three adapters download a paired account's images into `ChannelInbound::attachments`, under
+  the same bounds as WhatsApp and Telegram (JPEG, PNG, WebP and GIF, at most 10 MiB each and
+  ten a message, checked while streaming). Slack takes a `file_share` message's `files` from
+  `url_private_download` with the bot token, sent to `files.slack.com` only; Discord takes a
+  message's `attachments` from its CDN without the token; Matrix takes `m.image` through the
+  authenticated media endpoint, falling back to the legacy one. No adapter downloads a
+  stranger's files, WhatsApp's and Telegram's included.
+
+- **Your own agents on `adk-rust up`** (`adk-cli`): the kernel keeps agents a person adds in
+  its agent store (SQLite in `harness.db`, PostgreSQL, Redis, or memory with `--ephemeral`) and
+  builds each one with the primary agent's composition, on its own model when its key resolves
+  (the scripted model under `--model-script`). `/agent list|show|new|edit|pause|resume|remove`
+  joins the REPL's commands, so the full-screen terminal and a kernel's command routes run it
+  too; a change prints its preview and applies only with `--confirm <code>`. `adk-rust agents`
+  runs the same verbs from a script, asking on the terminal before a change applies.
+
+- **`adk_cli::harness`** (`adk-cli`, `harness` feature): `HarnessLauncher` runs a
+  `HarnessAgent` as the REPL (`run`, `run_console_directly`), one turn at a time
+  (`run_once` returns the calls held for a decision) or behind the server (`build_app`,
+  `run_serve_directly`); `ConsolePrompter` implements `ApprovalPrompter` over the shared
+  `ConsoleIo` reader; `HarnessArgs` and `ResolvedHarnessArgs` are the shared flags and their
+  config-file precedence; `LoopbackOperatorExtractor` and `BearerTokenExtractor` identify
+  served callers. The binary adds `sessions list|show|rm`, `rules list|add|rm` (with
+  `--operator` rules for any declaration of a publisher) and `approvals list|approve|deny`,
+  locally or against a served harness with `--server URL --token T`.
+
+- **`adk-rust` tells the harness what the person can type** (`adk-cli`): every slash
+  command, subcommand with its long help, and the flags of the REPL, `rules add`, `memory`,
+  `sessions`, `up` and `wake`, generated from the command table and the clap tree, reach the
+  model in the `<harness>` block and `harness_help`; a slash line that names no command goes
+  to the agent after one line on the console, `no command /x: sent to the agent`
+  (spec 3.1 §7.25). `adk_cli::harness::slash_command_entries` lists the REPL's commands.
+
+- **Hooks in the `adk-rust` binary** (`adk-cli`, spec 3.1 §7.22, §8.1): the `harness`
+  feature now builds `adk-harness` with `hooks`, so `[[hooks]]` tables in the workspace's
+  `.adk/harness.toml` and in the user config (`<config dir>/adk-rust/harness.toml`) run —
+  the user's before the workspace's, the workspace's only under its trust. `--no-hooks` runs
+  none; `/hooks` lists the effective set with each hook's source, isolation, timeout and
+  whether it runs; the trust prompt lists each workspace hook with its command; a note
+  from an `on_hold` or `on_stop` hook is shown as `[hook:source] text`; and a `[[hooks]]`
+  table is no longer reported as an unknown key.
+
+- **Long-term memory in `adk-rust`** (`adk-cli`, spec 3.1 §10 L2): the REPL, `code` and
+  `goal` keep long-term facts in `harness.db`, distil a session when it ends, and recall
+  facts in later sessions of the same project. `/memory` lists working notes and facts with
+  status, kind, source and session; `/memory forget|accept ID` acts on one;
+  `adk-rust memory list|show|forget|accept|export|import` manages them from the shell;
+  `--no-memory` turns memory off. The first run says once what is stored and where.
+
+- **Tab completion at the console** (`adk-cli`, spec 3.1 §7.21, §8.1): `ConsoleIo`
+  completes `@server:uri` mentions from the resources the harness's MCP servers publish
+  (refreshed after each turn and after `/mcp resources SERVER`) and slash commands at the
+  start of a line, in the harness REPL and the chat REPL. `ConsoleIo::set_mention_completions`,
+  `set_command_completions` and `completions_for` are the surface.
+
+- **Persistent `chat` sessions** (`adk-cli`, `persist` feature, on by default): `adk-rust
+  chat` keeps its conversations in SQLite at `<config dir>/adk-rust/harness.db`, created
+  readable by its owner only, under the OS user name. `--session <id>` continues that session
+  or creates it, `--continue` continues the most recent one, and `--ephemeral` keeps the
+  conversation in memory. The banner shows the session id.
+
+- **`adk-rust site …` and `adk-rust awp …`** (`adk-cli`, feature `website`; spec 3.5 §8.1):
+  `site build`, `publish`, `rollback`, `log`, `content new`, `schedule`, `correct`,
+  `withdraw`, `revert`, `batches`, `feeds`, `migrate` and `freeze` run an AWP 2.0 site's
+  pipeline on its content repository, publishing signed releases to a `DirectoryHost`; every
+  change is confirmed at the terminal or with `--yes`, and a charter approval chain for
+  publication refuses a lone publish (A-I23). `awp verify <domain>` runs the verification
+  procedure with `GET` only and names the broken link; `awp conformance <url>` runs the
+  conformance kit; `awp keys rotate|delegate` sign the key set and contract with the root key
+  file at a terminal only; `awp migrate-config business.toml` writes site data and a draft
+  charter. See [Sites and AWP from the command line](docs/official_docs/deployment/site-cli.md).
+
+- **`adk-rust site build` checks migration parity** (`adk-cli`, `website`): `site migrate`
+  records the inventory beside its report, and `site build` and the first `site publish` run
+  the launch gate's migration parity check over it with the owner's design choice;
+  `site build --legacy URL` compares the looks with a legacy view (spec 3.5 §7.8.1).
+
+- **`adk-rust` sealed store and model posture** (`adk-cli`; spec 3.1 §7.12, §7.23, §8.1):
+  `--store-key keychain:<entry>|secret:<provider>/<name>|env:<VAR>` and `[store] key` in the
+  user config seal `harness.db` under one keyring; the first run offers to create a key in
+  the OS keychain; `adk-rust store status` reports the key source, the key the database is
+  sealed under and which stores are wrapped; `adk-rust store rotate-key` re-seals every
+  store under a new key, retires the current one, seals rows written before any key, vacuums
+  the file and reports `harness.store.key_rotated`. `--effort low|medium|high` and the
+  `[effort]` table set the session's effort policy, which the harness applies to every model
+  call (Gemini `thinking_level`, OpenAI `reasoning_effort`, Anthropic `output_config.effort`
+  with adaptive thinking; members at `members`, the distiller at `distiller`), a Gemini model
+  gets the runner's explicit context cache, `/effort` sets every mode and role to another
+  level from the next call, `/cost` lists cached against uncached prompt tokens per turn, and
+  the banner shows the effort and the store.
+
+- **`adk-rust website new|status|review|charter|jobs`** (`adk-cli`, feature `website`; spec
+  3.5 §7.17, §7.11, §7.21, §8.1): `website new [dir] [--agency]` scaffolds a site project,
+  starts its kernel and agent edge (`adk_website::deploy::serve`, or `serve_agency`), serves
+  the website views of the web home beside them on loopback, prints the setup code and the
+  owner's key steps, and opens onboarding. `status`, `review` and `charter` read the site's
+  stores; `jobs promote|demote` change a job's autonomy level as the owner's decision,
+  granting or revoking its standing rules (A-I13).
+
+- **`adk_core::confirm_tool_call`** (`adk-core`): decides a confirmation a tool asks for
+  while it executes, from the governed path's sources in order (call-ID decision,
+  fingerprint approval, `ApprovalStore`, confirmation handler). Without a decision it
+  records the request as pending and submits it to the run's `ApprovalService`, and the tool
+  holds its call by setting `EventActions::tool_confirmation`.
+
+- **Confirmation handlers can edit a call and explain a denial** (`adk-core`):
+  `ToolConfirmationHandler::decide_approval` is a provided method returning a
+  `ToolApproval`; the governed path calls it instead of `decide`. The default maps `decide`'s
+  answer to `ToolApproval::approve()` or `deny()`. An approval with `edited_args` executes the
+  call with them after the `ToolPolicy` and the agent's guardrails check them again; a
+  denial's `message` is reported to the model.
+
+- **`ReadonlyContext::is_authenticated`** (`adk-core`, `adk-runner`): a provided method,
+  `false` by default, that says whether `user_id()` comes from an authenticated
+  `RequestContext` rather than from the request body. The runner's `InvocationContext`
+  answers `true` when the run carries a `RequestContext` (which `adk-server` sets only from
+  a request its `RequestContextExtractor` authenticated), and `ToolCallbackContext`
+  forwards it, so an agent can keep per-user privileges such as standing approvals inert on
+  an unauthenticated server (spec 3.1 §10 F5).
+
+- **Cron jitter and run now** (`adk-core`, `adk-server`, `adk-kernel`, `adk-cli`):
+  `schedule::Jitter` delays each fire by a fixed per-schedule share of the gap to the next one
+  (up to `percent`, at most `max`, always under half the gap; `Jitter::default()` is 15 percent,
+  at most nine minutes). `DurableScheduler::with_jitter`, `CronState::with_jitter` and
+  `KernelConfig::with_cron_jitter` turn it on; the fire keeps its scheduled time as its
+  idempotency key and watermark and waits out the offset as `not_before`. `POST /cron/{id}/run`
+  and `Kernel::run_now` (`POST /api/kernel/processes/{pid}/run-now`,
+  `POST /api/kernel/triggers/{name}/run-now`, `adk-rust run-now`) run a schedule now: refused
+  while frozen, subject to the job's concurrency policy or the kernel's admission, recorded in
+  the audit trail, and without moving the schedule.
+
+- **Azure Container Apps deploy target** (`adk-deploy`, `cargo-adk`): feature `azure` adds
+  `azure::ContainerAppsClient`, which creates or updates, reads and deletes
+  `Microsoft.App/containerApps` through Azure Resource Manager with `DefaultAzureCredential` or
+  a supplied token, and `azure::ContainerAppsTarget`, behind
+  `cargo adk deploy --target azure-container-apps`. Secrets are Key Vault references resolved by
+  a user-assigned managed identity, `[health]` becomes liveness and readiness probes, and
+  `[scaling]` the replica bounds with an HTTP concurrency rule.
+
+- **Amazon ECS Express Mode deploy target** (`adk-deploy`, `cargo-adk`): feature `aws` adds
+  `aws::EcsExpressClient`, which creates, describes, updates and deletes Express services over
+  the documented ECS JSON API with Signature Version 4 and the AWS credential chain, and
+  `aws::EcsExpressTarget`, behind `cargo adk deploy --target ecs-express`. Secrets come from
+  Secrets Manager or Parameter Store references, `[scaling]` becomes the scaling target, and
+  `[health]` the load balancer health check. `targets::verify_endpoint_within` waits for a new
+  load balancer to pass its health check before verifying the endpoint.
+
+- **Deploy targets** (`adk-deploy`, `cargo-adk`): `targets::DeployTarget` deploys one
+  `adk-deploy.toml` and a container image to a provider, and `cargo adk deploy --target <name>`
+  plans, deploys, reports and removes deployments. The `container` target renders a non-root
+  distroless `Dockerfile`, a Docker Compose file and Kubernetes manifests with probes, autoscaling
+  and secrets from a Kubernetes `Secret`; `gcp::AgentEngineTarget` deploys to Agent Engine
+  (cargo-adk feature `gcp`). Every target enforces the deployment guarantees first: no literal
+  secrets, an explicit session store, `[auth]` before public ingress, and probes from `[health]`.
+  `targets::verify_endpoint` checks a deployed agent's health and that it refuses unauthenticated
+  calls. The `deploy_targets` example runs on the deploy contract.
+
+- **`apply_patch`, multi-edit `edit_file` and `expect_sha256`** (`adk-devtools`,
+  `adk-harness`): `apply_patch` takes the `*** Begin Patch` envelope, checks every hunk
+  (exact, then ignoring trailing whitespace; never ambiguous or fuzzy) before writing,
+  writes each file to a temporary sibling renamed into place, restores the files already
+  written on any failure, keeps each line's ending, and reports `beforeSha256` and
+  `afterSha256` per file. `edit_file { path, edits: [...] }` applies several replacements to
+  one file together or not at all. `edit_file`, `write_file` and `apply_patch` take
+  `expect_sha256` (`absent` for a new file), checked on the descriptor the write goes
+  through. The harness declares all three edit tools for every model, classifies
+  `apply_patch` as an edit judged on every path of its patch (a protected path anywhere is
+  non-waivable, a `PathWithin` rule matches only when every path is within), runs
+  `PostEdit` hooks once per file, and names the preferred multi-file tool per model family
+  in the `<harness>` block (spec 3.1 §7.26, §13 Q12).
+
+- **`CommandLauncher` for `bash`** (`adk-devtools`): `BashTool::with_launcher` takes an
+  `Arc<dyn CommandLauncher>` that builds the process for each script — program, arguments,
+  working directory and environment — and names its isolation, so a sandbox can wrap the
+  command while the tool keeps its timeout ceiling, output cap, streaming and process-group
+  kill. `HostLauncher` (`sh -c` in the workspace root with the workspace environment) is the
+  default and reproduces the previous spawn. Spec 3.1 §10 D1.
+
+- **Secret files are excluded from the dev tools** (`adk-devtools`): `Workspace::exclude_globs`
+  sets file patterns that `grep` and `glob` skip and `read_file` refuses with
+  `DevToolError::Excluded` (an `AdkError` with category `Forbidden` and code
+  `devtools.path_excluded`), so a harness can require approval before reading one. A new
+  workspace excludes `DEFAULT_EXCLUDE_GLOBS` — `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`,
+  `id_ed25519*`, `*.p12`, `*.pfx` — matched without regard to case against the relative path
+  and each of its components, and against the target of a symlink for `read_file`;
+  `exclude_globs([])` turns exclusion off. `Workspace::is_excluded` checks a path. Spec 3.1
+  §10 D5.
+
+- **`read_file` returns images and PDFs as inline data** (`adk-devtools`, spec 3.1 §10 D6):
+  a file whose bytes start like a PNG, JPEG, GIF, WebP or PDF comes back as an
+  `inline_data` part with a text stub naming the type and size, so a model with vision sees
+  the picture and a text-only provider still learns what the file is. The type comes from
+  the bytes, never the extension; the read follows the same confinement, exclusion and
+  no-follow rules as text; `ReadFileTool::max_inline_bytes` (default 4 MiB) caps the
+  attachment and `ReadFileTool::text_only` returns the stub only. Other binary content is
+  refused as before. `examples/harness_agent` gains `read_file_image_inline`.
+
+- **Driver network allowlists** (`adk-kernel`, `adk-cli`): a driver manifest's
+  `network = { hosts = [...] }` limits a sandboxed MCP server to those hosts through an egress
+  proxy started with each process (`DriverAccess::network_hosts`, `egress_policy`). Hosts need
+  `sandbox = "os"`; such a driver never runs unsandboxed, and a project manifest may only narrow
+  them. Driver tools declare `Enforced`, `None` (sandboxed, network denied) or nothing, and
+  `adk-rust kernel` shows and saves the hosts. Refs #1281.
+
+- **Durable runtime verified on every backend** (`adk-session`, `adk-server`): the
+  multi-process durability gates (crash mid-payment, one firing per schedule, stalled worker,
+  and kill switch, with separate worker, scheduler, and replica processes) run on SQLite,
+  PostgreSQL, Redis, MongoDB, Neo4j, and the Firestore emulator. SQLite runs on every pull
+  request; the server backends run in the nightly `durable-stores` job.
+
+- **`FirestoreSessionService::from_db`** (`adk-session`): builds the session service on an
+  existing `FirestoreDb`, such as one from `firestore_stores::connect_firestore_emulator`.
+
+- **`durable_company` example** (in adk-playground): one accounts-payable day run
+  end to end against OpenAI or Anthropic on in-memory, SQLite, or PostgreSQL stores — a
+  `DurableScheduler` cron firing, a worker process killed mid-run and resumed by another,
+  a payment over the policy threshold parked until a quorum of two approves, the payment
+  made once through the governed checkout under a daily spend cap, a replicated freeze,
+  and per-process signed audit logs that `adk-rust audit verify` accepts.
+
+- **Durable runtime contracts** (`adk-core`): `LeaseStore` (leases with fencing epochs),
+  `DurableRunStore` (run queue with idempotent enqueue, `OnConflict` double-texting policies,
+  epoch-fenced claim, heartbeat, checkpoint, wait/wake, retries, cancellation, and prune),
+  `ScheduleStore` (cron, one-shot, and interval schedules with a revision compare-and-swap),
+  and `GovernanceStateStore` (freeze state per organisation, tenant, and agent with an epoch
+  compare-and-swap), each with an in-memory implementation that takes a `Clock` and a
+  conformance macro (`lease_store_conformance_tests!`, `run_store_conformance_tests!`,
+  `schedule_store_conformance_tests!`, `governance_state_store_conformance_tests!`).
+  `schedule::plan_fires` applies `MissedFirePolicy`, and each fire time enqueues a run keyed
+  `schedule:{id}:{fire_time}`; cron specs in IANA time zones need the new `cron` feature.
+
+- **Durable runtime stores on Redis, MongoDB, Neo4j, and Firestore** (`adk-session`):
+  `LeaseStore`, `DurableRunStore`, `ScheduleStore`, and `GovernanceStateStore` for each
+  backend (`Redis*`, `Mongo*`, `Neo4j*`, `Firestore*` — `LeaseStore`, `RunStore`,
+  `ScheduleStore`, `GovernanceStateStore`), behind the backend's existing feature. Every type
+  has `new`, a constructor over a shared handle, and `migrate()`, and passes the `adk-core`
+  conformance suites. Redis uses Lua scripts with no key expiry; MongoDB runs each enqueue in one
+  multi-document transaction on a replica set or sharded cluster and falls back to
+  single-document conditional writes on a standalone `mongod`; Neo4j and Firestore use
+  transactions.
+
+- **Durable runtime stores for SQLite and PostgreSQL** (`adk-session`, features `sqlite` and
+  `postgres`): `SqliteLeaseStore`, `SqliteRunStore`, `SqliteScheduleStore`,
+  `SqliteGovernanceStateStore` and their `Postgres*` counterparts. Each has `new(url)`,
+  `from_pool`, and versioned `migrate()` (advisory-locked on PostgreSQL), and passes the
+  `adk-core` lease, run, schedule, and governance conformance suites. PostgreSQL claims runs
+  with `SELECT ... FOR UPDATE SKIP LOCKED`, SQLite under `BEGIN IMMEDIATE`; every worker write
+  is fenced on the run's lease epoch.
+
+- **Durable stores on every session backend** (`adk-session`): `PostgresActionLedger`,
+  `SqliteApprovalStore`, and `PostgresApprovalStore`, plus a spend ledger, action ledger,
+  and approval store for Redis (`RedisSpendLedger`, `RedisActionLedger`,
+  `RedisApprovalStore`), MongoDB (`Mongo*`), Neo4j (`Neo4j*`), and Firestore
+  (`Firestore*`), each behind its backend's existing feature. Every type has `new`, a
+  constructor over the session service's handle, and `migrate()` (advisory-locked on
+  PostgreSQL, so processes starting together do not race), and passes the shared conformance
+  suites.
+
+- **Durable stores on the runner builder** (`adk-runner`): `Runner::builder()` takes
+  `action_ledger`, `approval_store`, and `spend_ledger`, installed on every run whose
+  `RunConfig` leaves them unset.
+
+- **Conformance suites for durable stores** (`adk-core`): the `conformance` feature adds
+  `spend_ledger_conformance_tests!`, `action_ledger_conformance_tests!`, and
+  `approval_store_conformance_tests!`, which run the `SpendLedger`, `ActionLedger`, and
+  `ApprovalStore` contracts — accounting, UTC period rollover, concurrency across two
+  handles, and restart survival — against any backend through a small harness trait. The
+  in-memory stores and every `adk-session` backend run the same suites.
+
+- **`Clock`, `SystemClock`, and `ManualClock`** (`adk-core`): spend ledgers read the time
+  from a clock set with `with_clock`, so tests cross day and month boundaries without
+  waiting.
+
+- **Durable background runs, worker, and scheduler** (`adk-server`, feature `background`):
+  `BackgroundState` runs on a `DurableRunStore` (in memory by default, `with_run_store` for a
+  shared backend) with agent targets (`with_agent`) and workflow targets. `DurableWorker`
+  claims runs under fenced leases, heartbeats at `lease_ttl / 3`, records the checkpoint
+  before any progress, stops on a cancellation request or a stale epoch, and fences agent
+  model and tool calls behind the lease. While the kill switch refuses work it claims nothing,
+  and a run whose claim returns after a freeze is handed back unstarted (`Waiting`, claimable
+  at once, no attempt counted). A run recovered after its lease expired resumes:
+  agents continue the same session with unanswered calls answered from the action ledger,
+  graph workflows resume from their checkpointer through `WorkflowRunContext`
+  (`WorkflowRegistry::register_durable`, `WorkflowExecutor::execute_durable`).
+  `DurableScheduler` and `start_cron_scheduler` enqueue each fire time once across any
+  number of replicas and fire nothing while the kill switch refuses work. `POST /runs` takes
+  `target`, `sessionId`, `idempotencyKey`, `concurrencyKey`, `onConflict` (double texting),
+  and `notBefore`, and answers `200` with `existing: true` for a known idempotency key and
+  `409` with `blockingRunId` when the concurrency key refuses the run; `GET /runs` lists
+  runs.
+
+- **Durable cancellation and recovery on the runner** (`adk-runner`):
+  `RunnerConfig::durable_runs` and `RunnerConfigBuilder::durable_run_store` make
+  `Runner::interrupt` also request cancellation of the session's durable runs on every
+  replica; `Runner::cancel_durable_runs` awaits the same request; and
+  `Runner::recover_unanswered_calls` answers function calls a stopped process left
+  unanswered from the action ledger (`already_succeeded`, `already_failed`, or
+  `outcome_unknown`) without executing them, recording each in the runner's audit log with
+  `cause: recovered`.
+
+- **Parking on held tool calls** (`adk-server`, `adk-core`): an agent run that ends holding a
+  tool call for approval is parked with `DurableRunStore::wait` under a
+  `RunCheckpointRef::AwaitingApproval` checkpoint (held fingerprints and expiry,
+  `DurableWorkerConfig::approval_timeout`) instead of finishing. `BackgroundState::wake_run`,
+  `BackgroundState::wake_session_runs`, and `POST /runs/{run_id}/wake` resume it on the same
+  session, where the held call executes with its decision.
+
+- **Network egress policy** (`adk-core`): `egress::EgressPolicy` admits destinations by host
+  (`api.example.com`, `*.example.com`, `*`), port and CIDR (`10.0.0.0/8:5432`); `decide()` is a
+  pure check of a name, a resolved address or an IP literal, and `narrow()` intersects two
+  policies so lower layers only tighten an operator's ceiling. Cloud metadata endpoints are
+  always refused; other non-public addresses need a CIDR rule or `with_private_networks()`.
+  `egress::GuardedClient` (feature `egress-client`) checks every request URL, every resolved
+  address and every redirect hop, ignores proxy settings, and fails to build rather than fall
+  back to an unguarded client; `egress::EgressResolver` is its resolver for crates with their
+  own `reqwest` client. `WebhookDelivery`, AWP event delivery and Web Bot Auth directory fetches
+  send through it. See `docs/official_docs/security/egress.md`. Refs #1281.
+
+- **Byte and lifetime caps on egress proxy connections** (`adk-sandbox`, feature
+  `egress-proxy`): `EgressProxyBuilder::max_bytes_per_direction` and
+  `max_connection_lifetime` close an admitted connection that carries too much or stays
+  open too long, so a sandbox cannot turn an admitted host into a bulk transfer channel or
+  hold an idle tunnel open. Reaching the byte cap in either direction cuts the whole
+  connection, and the ClientHello or request head counts toward it. Such connections are
+  recorded as the new `EgressOutcome::Capped { reason }`; `EgressOutcome` is now
+  `#[non_exhaustive]`. Byte counts in `EgressRecord` are now kept as bytes flow, so they
+  stay exact when a connection ends with an error or at a cap.
+
+- **Egress proxy for sandboxed processes** (`adk-sandbox`, feature `egress-proxy`):
+  `egress_proxy::EgressProxy` admits a child process's `CONNECT` tunnels and absolute-form
+  `http` requests by an `adk_core::egress::EgressPolicy`. It resolves names itself and connects
+  only to an address it checked, requires the TLS server name to match the `CONNECT` host
+  (refusing no SNI, Encrypted Client Hello and non-TLS streams), never connects to loopback,
+  answers refusals with `403` and an `X-Adk-Egress-Denied` code, and files one `EgressRecord`
+  per connection with the call id, destination, SNI, outcome and byte counts. Refs #1281.
+
+- **Run egress ceiling and tool egress declarations** (`adk-core`, `adk-runner`, `adk-tool`):
+  `Runner::builder().egress_policy(..)` and `RunConfig::egress_policy` set the operator's network
+  egress ceiling, which a run's own policy can only narrow. `Tool::egress(&args)` declares a
+  call's destinations as `ToolEgress` (`Undeclared` by default, `None`, `Configured`,
+  `Enforced`, or `Destinations`); under a run egress policy `authorize_tool_call` refuses an
+  undeclared call or one the policy does not cover before the tool policy, guardrails, or
+  confirmation, and `ToolContext::egress_policy()` gives tools the policy to enforce on their
+  own connections. `FunctionTool::with_egress` and `with_egress_fn` declare function tools,
+  `AgentTool` declares `Configured` and carries the policy into its delegate, and every tool
+  wrapper in the workspace forwards its inner tool's declaration. Refs #1281.
+
+- **Content-free error helpers** (`adk-core`): `AdkError::diagnostics()` displays an error by
+  everything but its message, for log lines and span fields; `adk_core::upstream_excerpt` and
+  `UPSTREAM_EXCERPT_BYTES` bound upstream text quoted in a message; and
+  `adk_core::json_error_summary` describes a JSON decoding error without the value it quotes.
+
+- **`log_privacy` example** (`examples/log_privacy`): provider 400s, retries, and stream errors
+  echoing a secret, and the same secret in a tool error, guardrail denial, callback error, and
+  toolset error, checked against every log line and span field with `record_payloads` off and on,
+  plus a live OpenAI 400.
+
+- **Web experiment analysis** (`adk-eval`, feature `experiments`; spec 3.5 §7.12):
+  `ExperimentAnalyzer` analyses a control-versus-variant experiment look by look with an
+  always-valid sequential test (normal-mixture boundary, fixed error budget) for proportions
+  and means, reports differences and relative lifts with confidence sequences, and checks
+  guardrails at every look: a proven harm beyond a guardrail's tolerance stops the experiment
+  and keeps the control. `AnalysisMethod::Bayesian` adds posterior probabilities, expected loss
+  and credible intervals for the primary metric. State serialises between looks
+  (`ExperimentAnalyzer::resume`); `SequentialBoundary` exposes the boundary.
+
+- **Ledger statistics and `cargo adk eval --ledger`** (`adk-eval`, `cargo-adk`): the
+  `adk_eval::ledger` module computes, as pure functions with no I/O and no model, the
+  rolling 28-day median and MAD of each dimension of a content-free activity ledger per
+  weekday and weekend class, the 14-day warm-up, and the deviation test of the last 7 and
+  14 days, `|recent − baseline| > max(2.5 × MAD, floor)` with a floor per dimension;
+  `is_meaningful` (two dimensions, or one for 10 days) and `DriftState` (runs and the 7-day
+  cooldown per dimension) as pure state transitions; and `LedgerRow`, `parse_jsonl` and
+  `daily_series` for the camelCase JSONL export. `cargo adk eval --ledger <export.jsonl>`
+  runs them over an exported ledger as a CI regression gate: a table or JSON report
+  (`--format json`), `--floor DIMENSION=VALUE`, and a non-zero exit on a meaningful
+  deviation or on an export too short to finish the warm-up.
+
+- **Repeated eval runs with pass rates and flakiness** (`adk-eval`, `cargo-adk`):
+  `Evaluator::evaluate_test_file_runs` runs an eval set `num_runs` times, each case in a fresh
+  session, and `MultiRunReport` gives each case's pass rate, the mean, sample variance, minimum
+  and maximum of every criterion's score, and whether it is flaky; a case passes when it reaches
+  `MultiRunConfig::min_pass_rate` (every run by default). `MultiRunReport::baseline_metrics`
+  adds a `pass_rate` metric, so a regression check catches a case that became flaky.
+  `cargo adk eval` takes `--num-runs`, `--min-pass-rate`, `--judge-max-calls` and
+  `--judge-max-cost-usd`, and a baseline it saves holds `pass_rate`. `Evaluator::set_run_config`
+  meters the evaluation: every eval run and every judge call counts against the config's budget
+  and spend ledger (judge spend under the `eval-judge` agent) and stops when its kill switch is
+  frozen. See `docs/official_docs/evaluation/evaluation.md`.
+
+- **Online evaluation of sampled production runs** (`adk-eval`): `online::OnlineEvaluator`
+  judges a seeded fraction of finished runs after they end, off the request path. Its runner
+  plugin samples by rate (a fixed hash of seed and invocation id), agent, request metadata and
+  outcome (`Completed`, `Errored`, `Incomplete`, `Cancelled`), buffers the sampled run's events,
+  and queues the finished run without waiting; `submit` takes runs collected elsewhere. A
+  background worker scores each run with rubric, safety and hallucination judges that see the
+  run's tool results, `TraceAnalyzer` trajectory efficiency, and thread-level conversation
+  metrics over the whole session, under the evaluator's own budget (1,000 judge calls by
+  default), an optional spend ledger (agent `online-eval`) and the evaluator's and the run's kill
+  switches. Verdicts go to an `OnlineEvalStore` (`InMemoryOnlineEvalStore`,
+  `JsonlOnlineEvalStore`), with `OnlineEvalSummary` pass rates, and to `gen_ai.evaluation.result`
+  telemetry events. Off unless installed. See
+  `docs/official_docs/evaluation/online-evaluation.md`.
+
+- **Gemini 3.8 Live and Gemini 3.8 Live Extended Thinking** (`adk-realtime`, `adk-model`,
+  `adk-gemini`): both models are catalogued and priced, and the Live setup follows each one's
+  rules. On `gemini-3.8-live`, whose own default is non-blocking, a tool is declared
+  `BLOCKING` unless its `ToolDefinition` sets `ToolBehavior::NonBlocking`, so the turn that
+  calls it answers with its result, and no thinking level is sent (the model closes the
+  socket with 1007 on one). On `gemini-3.8-live-extended-thinking`, tools are declared
+  `NON_BLOCKING`, and `RealtimeConfig::with_thinking_level(Effort)` sets its reasoning level,
+  which the model requires: ADK sends `medium` unless one is set. `gemini-3.1-flash-live-preview` stays the default and its setup is
+  unchanged. The catalog dates the Vertex AI `gemini-live-2.5-flash-native-audio`
+  retirement (2026-12-13) and names `gemini-3.8-live` as the replacement Google gives.
+
+- **Gemini Live context window compression** (`adk-realtime`):
+  `RealtimeConfig::with_context_window_compression(trigger_tokens)` makes the Gemini Live setup
+  frame send `contextWindowCompression` with a sliding window and, when given, `triggerTokens`.
+  Google documents that a Live session without it ends after about 2 minutes once video frames
+  are sent and after about 15 minutes with audio only; with it only the ~10-minute connection
+  limit remains.
+
+- Add `GeminiModel::new_with_base_url_and_timeouts` using the shared `HttpTimeouts` and existing SDK builder. Gemini SDK errors expose their typed request failure so read-idle timeouts remain retryable `Timeout` through SSE framing; existing constructors retain their defaults.
+
+- **`gemini_ws_outcomes` example** (`examples/gemini_ws_outcomes`): drives `GeminiModel`
+  through `LlmAgent` and `Runner`, and `WsTransport` directly, against scripted local
+  upstreams that send error objects, cut streams, blocked prompts, block-type finish reasons,
+  incomplete and failed responses, early closes, and rejected handshakes, and checks that each
+  ends with its real outcome; live Gemini and OpenAI WebSocket runs cover the happy paths when
+  keys are set.
+
+- **A2UI 1.0 on the wire** (`adk-surface`, feature `genui`): drawings are written in A2UI 1.0
+  by default (`@path`/`@call` bindings, `@accessibility`/`@checks`, one `createSurface`
+  carrying components and data model, `@catalogId` on extension components) and in v0.9.1 for
+  renderers that offer nothing newer (`A2uiVersion`, `to_wire`, `from_wire`,
+  `GenuiAgUi::with_a2ui_version`). `render_screen`, `patch_surface` and echoed AG-UI
+  activities read either syntax; reading 1.0 refuses what would change meaning in the
+  internal form. `A2uiCapabilities` lists `1.0` beside `v0.9`, the developer panel claims 1.0
+  supported and 0.9.1 legacy, and the web package's parser reads both.
+
+- **Rule 5 in A2UI 1.0 terms** (`adk-surface`, feature `genui`): accessibility labels are
+  checked like any shown text; a button's `userMessage`, a field or button hidden from screen
+  readers, and an echoed surface asking for `sendDataModel` are refused. A refusal carries
+  A2UI 1.0's `ValidationResult` (`ValidationResult`, `Severity`) after its plain words.
+
+- **Accessibility as a contract** (`adk-surface`, feature `genui`): A2UI 1.0 `@accessibility`
+  (label, description, `live`, `hidden`) reaches every surface resolved and checked on
+  `DrawnNode.accessibility` (`DrawnAccessibility`). The web home sets it on the element (a
+  labelled container is a named group), says each drawing once to a screen reader as it
+  arrives, and gives every chart a **Show the data** table. A label that names nothing is a
+  `genui.warned.accessibility` warning.
+
+- **MCP Apps practice and opt-in tiered consent** (`adk-surface`, feature `genui-apps`):
+  `ui/initialize` carries the page's style variables, the frame's width and maximum height,
+  and the view state the app asked the host to keep (`ui/set-view-state`, up to 64 KB);
+  `ui/request-display-mode` answers inline; the page sends `host-context-changed` when the
+  scheme changes and `ui/resource-teardown` before the frame goes. `McpAppsHostBuilder::
+  app_consent` (`AppConsent`, off by default) approves an app's calls to read-only tools, or to
+  tools the person gave a standing approval while their definition is unchanged, as the
+  person, recorded as `surface.app.call_auto_approved` with `initiator: "app"`
+  (`AppServers::tool_definition`). A drawn form's Send is never approved this way.
+
+- **Catalogs as A2UI 1.0 documents** (`adk-surface`, feature `genui`):
+  `Catalog::document_for(A2uiVersion)` writes `forms` as an A2UI 1.0 catalog (derived from the
+  1.0 basic catalog, headings kept, no obscured field) and an extension catalog as a 1.0
+  catalog of only the components it adds, with `protocolVersion`, `instructions` (usage lines
+  and `Catalog::with_instructions`) and `allowedParents`/`allowedChildren`
+  (`ExtensionComponent::allowed_parents`, `allowed_children`). Both pass the pinned A2UI 1.0
+  meta-schema. `GET /api/surface/genui/catalogs?version=1.0` serves them. The internal
+  catalog accepts 1.0's `TextField.placeholder` (checked like a label) and `Slider.steps`.
+
+- **Drawings as Slack and Teams cards** (`adk-surface`, feature `genui`): `slack_blocks` and
+  `adaptive_card` write a projected drawing as Slack Block Kit and a Teams Adaptive Card 1.5
+  (text, the home's summary of charts and scenes, fields, unstyled buttons with the engine's
+  line under each; no markdown), and `submit_from_slack` / `submit_from_teams` read a press
+  back as the `SubmitDrawn` command the home sends, which the engine holds for the person's
+  decision. The chat adapters do not post drawings yet.
+
+- **Dark-pattern warnings** (`adk-surface`, feature `genui`): a drawing whose wording pressures
+  a person — false urgency, scarcity, fake social proof, confirmshaming, a countdown, or text
+  that passes for the home's own controls — is shown, and the render tool's result carries A2UI
+  1.0 `ValidationResult` warnings (`genui.warned.*`, severity `warning`) telling the agent what
+  to change (`dark_patterns`, `ValidatedSurface::warnings`). They warn, not refuse, until their
+  false positives are measured; adk-ui's sample drawings raise none.
+
+- **A2UI display-only extension** (`adk-surface`, feature `genui`): every A2UI 1.0
+  `createSurface` genui writes claims `metadata.extensions.adkrust_display_only` 1.0
+  (`DISPLAY_ONLY_EXTENSION`), and the developer panel lists the claim. Reading 1.0 accepts that
+  claim and still refuses any other surface metadata. The extension's rules, the approval
+  card's minimum content model and a watch list (WebMCP, A2A agent cards, MCP Apps permissions,
+  XR, splats) are in `docs/design/a2ui-extension-display-only.md`.
+
+- **`genui::drawn_tree`** (`adk-surface`, feature `genui`): the projection the home uses, public,
+  so a host can show a validated drawing elsewhere (an MCP App, a native renderer) as the
+  same resolved, rule-5-checked `DrawnNode` tree.
+
+- **Extension catalogs for agent-drawn UI** (`adk-surface`, feature `genui`; spec 3.3 §6.1,
+  decision 11 amended): `Catalog::extend` builds a catalog that is `forms` 1.0 plus another
+  crate's `ExtensionComponent`s, under its own id, so `adk-ui` 3 can add charts, metrics,
+  pages and scenes without a second render stack. An extension never loosens `forms`: its
+  components only show (a schema that declares `action`, `event`, `checks`, `$defs`,
+  `functions` or a URI format is refused, and so is an instance that carries an action, an
+  event or a check function), every string in them and every string and key of the data
+  they bind is checked by rule 5 however it nests, each one says what the home and the
+  terminal show for it (`ExtensionComponent::home`, in forms components and charts only,
+  every child it holds shown exactly once), and their resolved properties are capped at
+  `MAX_RESOLVED_BYTES` across the drawing. A chart's strings, its limits (eight series, a
+  pie of at most eight slices, none negative) and the summary the server writes for it are
+  checked too. A drawing is checked again against its own catalog wherever it is shown,
+  sent or carried: register an extension catalog with `SurfaceEngineBuilder::with_catalog`
+  and `GenuiAgUi::with_catalog`; a drawing in a catalog that is not registered is refused
+  ("this home does not render the catalog …"), and AG-UI drops it. `DrawToolset::new` keeps
+  the render tools' names in every catalog, tells the model about the catalog's components
+  in `render_screen`, and refuses to patch a drawing from a catalog it does not draw in;
+  `DrawToolset::catalog`, `SurfaceEngine::catalogs`, `Catalogs`, `capabilities_with` and
+  `A2uiCapabilities::of` list them, and `GET /api/surface/genui/capabilities` shows every
+  registered catalog. The chart wire types (`DrawnChart`, `ChartKind`, `ChartAxis`,
+  `ChartSeries`, `ChartTick`) compile in every build.
+
+- **Extension components in the thread and the terminal** (`adk-surface`, features `genui`,
+  `web`, `tui`): a drawing in an extension catalog is projected as its components' home views,
+  as the validator checked them. `DrawnNode` gains `chart` (a `DrawnChart` the home draws
+  natively) and `extension` (`DrawnExtension`: the catalog, the component, its resolved and
+  checked properties, and the keys of the components it holds, for a host that draws it with
+  its own renderer); every other surface draws the node's one child, its home view, and the
+  components it holds where that view places them, so a form inside a container keeps its
+  fields for the send. The terminal prints a chart as the sentence the server wrote for it,
+  then a line of blocks per series on a number or time axis, or a table of its categories cut
+  at ten rows. The OpenAPI document and the generated TypeScript carry the new types.
+
+- **A2UI 1.0 function calls** (`adk-surface`, feature `genui`): `read_function_message` reads
+  `callRendererFunction`, `callAgentFunction` and their answers, checking what 1.0 requires,
+  and `FunctionInvocation::refusal` writes the conformant answer: `INVALID_FUNCTION_CALL` with
+  the reason (`forms` functions are `rendererOnly`; the agent offers none). `from_wire` refuses
+  a function message in a drawing and names `read_function_message`.
+
+- **Charts in the web home, and host renderers for extension components** (`adk-surface`,
+  feature `web`; `@zavora-ai/adk-surface-react`): `DrawnView` draws a drawn chart natively
+  with `ChartView`, a dependency-free SVG (line, area, bar, scatter, pie, sparkline) in the new
+  `--chart-1` … `--chart-8`, `--chart-grid` and `--chart-axis` tokens, light and dark, kept
+  apart from the brand, waiting and decision colours; its accessible name is the sentence the
+  server wrote, each point names its value on hover, and it has no links, markup or animation.
+  `DrawnView` takes `renderers` (`ExtensionRenderers`, by catalog id and component type): a
+  renderer gets an extension component's resolved and checked properties, the nodes it holds
+  and `renderChild`, and never a way to send or change a value; a component without one is
+  drawn as its home view. The package exports `ChartView`, `ExtensionRendererProps` and
+  `visible`. The home's embedded assets are rebuilt.
+
+- **Live updates in agent-drawn UI** (`adk-surface`, feature `genui`): `patch_surface`'s result
+  says what changed (`changed.components`, `changed.data`); a surface takes at most
+  `MAX_PATCHES_PER_MINUTE` (30) patches a minute, and a patch past it is refused with what to
+  do instead; `DrawnEnvelope::delta_from` gives the incremental A2UI messages between two
+  versions (changed components, one `updateDataModel` per changed path) for transports that
+  know which version a renderer holds. Envelopes, digests and AG-UI activities stay whole.
+
+- **3D scenes and depth effects in agent-drawn UI** (`adk-surface`, feature `genui`; spec
+  3.3 §6.1, §7.4 rule 5). An extension component's home view can now project to
+  `HomeNode::Scene` and `HomeNode::Depth`, which reach every surface as `DrawnNode.scene` and
+  `DrawnNode.depth`.
+  - **`DrawnScene`:** a bounded, declarative scene of shapes, lines, instanced bars and
+    points, a height grid, a globe and labels, with groups, a camera, lights, axes, motion,
+    panels beside objects and a text view.
+  - **Colours** come from the home's palette and state tokens (`--scene-*`), never colours
+    the agent picks. A scene has no textures, models, fonts, shaders or links, and every
+    string in it is checked by rule 5.
+  - **The server writes** a scene's summary, its panels' keys, its text view's key and its
+    pick note.
+  - **Limits:** `MAX_SCENES` per drawing, plus objects, instances, line points, grid size,
+    texts, panels, lights, motion, group depth and bytes per scene, each a `pub const`.
+  - **Labels:** a state comes with a label, and so does an object that can be picked.
+  - **Picking** an object fills a `ChoicePicker` the drawing shows, with a value among its
+    options ("Picking one fills Dock. Nothing is sent."). It never sends; the form's Send
+    still asks.
+  - **What panels and walls hold:** a scene's panels, and the children of a wall or a stage,
+    hold no button or field. A text view holds no component. Scenes and depth effects don't
+    nest.
+  - **`DrawnDepth`:** tilt, flip, layers, carousel, wall and stage.
+  - **The terminal** shows a scene as its summary, its text view or labelled objects with
+    their states, and its panels; a flip card as its front and back.
+  - **The web home** draws a scene with WebGL (`three` 0.185.1, pinned). It loads in its
+    own chunk, only for a drawing that has a scene, and the main chunk is checked to stay
+    free of it (`npm run check:chunks`, part of `verify`).
+    - It draws in the home's palette, light and dark. Labels, ticks and panels are page
+      text over the canvas.
+    - The person can orbit and zoom with the pointer or the arrow keys, + and −, and Home
+      to reset.
+    - Picking fills the drawing's field through the home's own field state, outlines what
+      is picked, and announces it.
+    - Motion pauses when the scene is off screen, under reduced motion, or with Pause.
+    - A patch eases objects that keep their ids to their new places and fades in new ones;
+      the camera stays where the person left it.
+    - At most six scenes draw at once; older ones fall back to their words.
+    - Its words stand in where WebGL is missing or fails, and on "Show as text".
+    - `@zavora-ai/adk-surface-react`'s `DrawnView` draws scenes the same way in a host of your
+      own. `three` is its one dependency, pinned and kept external, so the host's bundler
+      splits it into the lazy chunk.
+  - **Depth effects on the web** use CSS 3D:
+    - a card tilts towards the pointer;
+    - a flip card turns over with its own button, and its hidden face is inert;
+    - a carousel turns with Previous and Next;
+    - layers stack, a wall curves, and a stage turns by drag or arrow keys.
+    - A field with a problem is never left on a hidden face. Under reduced motion, and on
+      narrow screens, they lay out flat.
+
+- **Google Pub/Sub and Eventarc triggers** (`adk-server`, feature `google-triggers`):
+  `ServerBuilder::with_google_push` serves `POST /triggers/pubsub/{name}` for Pub/Sub push
+  subscriptions and `POST /triggers/eventarc/{name}` for CloudEvents in binary or structured
+  mode. `GoogleOidcVerifier` checks each delivery's Google-signed OIDC token — RS256 over
+  Google's cached JWK set, issuer, audience, lifetime and a required service-account
+  allowlist. A delivery is acknowledged only once its run is durably enqueued, keyed by
+  `pubsub:{trigger}:{subscription}:{messageId}` or `eventarc:{trigger}:{source}:{id}`, so a
+  redelivery runs nothing new; a frozen kill switch answers `503` so the source redelivers.
+  `GoogleProvider::with_jwks_cache` (`adk-auth`) reads Google's keys from another cache.
+
+- **`FreezeDelegate` for the governance admin endpoints** (`adk-server`; spec 3.2 §10 S4):
+  `ServerBuilder::with_freeze_delegate` and `GovernanceController::with_freeze_delegate` hand
+  `POST /api/admin/freeze` and `POST /api/admin/unfreeze` to a delegate, as a kernel registers
+  itself, so a freeze parks the runs it supervises instead of cancelling the background run
+  stores' runs. The responses report `parkedRuns` and `cancelledRuns` separately, and
+  `GET /api/admin/governance` reports `runningRuns` (`park` under a delegate, `cancel`
+  otherwise). A server without a delegate keeps the cancel, a terminate rather than a pause.
+
+- **`GovernanceControl::refused` and `RunConfig::governance_refused`** (`adk-core`):
+  futures that resolve with the kill switch's error once a control starts refusing
+  work, woken by freezes and mirror reads instead of polling.
+
+- **Governed computer use and browser use** (`adk-core`, `adk-agent`, `adk-computer-use`,
+  `adk-browser`): `ComputerUseToolset` runs each member of Claude's computer use toolset as a
+  governed tool (`computer.left_click`, `computer.screenshot`, ...) over an
+  `adk_core::ComputerActuator`, and `BrowserUseToolset` runs the browser use members over a
+  WebDriver session. Every action passes through `authorize_tool_call`, so tool policy,
+  confirmations, standing approvals, the kill switch, run budgets and the action ledger apply,
+  and screenshots return as images. `WebDriverComputer` makes a browser viewport a computer use
+  display. `Tool::batch_group` declares an ordered batch: `LlmAgent` runs its calls in order and
+  answers every call after the first that is refused, fails or is held with the batch's halt
+  text instead of running it. No desktop actuator ships; an application supplies one.
+
+- **Graph checkpointers for shared databases** (`adk-graph`): `PostgresCheckpointer`,
+  `RedisCheckpointer`, `MongoCheckpointer`, `Neo4jCheckpointer`, and
+  `FirestoreCheckpointer` behind the `postgres`, `redis`, `mongodb`, `neo4j`, and
+  `firestore` features, with `new`, `from_*`, and `migrate()`. Forwarded by `adk-rust`
+  as `graph-postgres`, `graph-redis`, `graph-mongodb`, `graph-neo4j`, and
+  `graph-firestore`.
+
+- **Checkpointer conformance suite** (`adk-graph`): the `conformance` feature exposes
+  `CheckpointerHarness` and `checkpointer_conformance_tests!`, covering round trip,
+  version ordering, paging, delete, prune policies, thread isolation, concurrent
+  writers, restart survival, large state, and identifier escaping. Memory and SQLite
+  run it on every PR; PostgreSQL, Redis, MongoDB, Neo4j, and the Firestore emulator
+  run it in the nightly `durable-stores` job. `checkpoint::ensure_newer`, `conflict`, and
+  `duplicate_id` give a third-party backend the same refusals.
+
+- **`graph_correctness` example** (`examples/graph_correctness`): joins after conditional
+  branches and revise loops, a rate-limited `LlmAgent` node, a graph tool called twice,
+  subgraphs and `run_node` children in loops, parent retries, timeout policies, and fan-in state
+  size, through `GraphAgent` and `Runner` over a SQLite checkpointer against a scripted
+  OpenAI-compatible server, plus one live Gemini node.
+
+- **Checkpoint thread helpers** (`adk-graph`): `adk_graph::agent::session_thread_id` returns the
+  thread a `GraphAgent` runs a session on, and `tool_call_thread_id` the thread of one graph tool
+  call. `NodeContext` implements `Clone`.
+
+- **Durability modes and pending writes** (`adk-graph`):
+  `ExecutionConfig::with_durability(Durability::{Sync, Async, Exit})` sets when each
+  super-step is checkpointed (default `Sync`); `CompiledGraph::with_node_effect` makes a
+  super-step with a `NonIdempotent` node write earlier checkpoints first. When one node
+  of a parallel super-step fails, the finished nodes' outputs are saved as
+  `Checkpoint::pending_writes` and a resume does not run them again.
+
+- **Fork with edits and lineage** (`adk-graph`, `time-travel`): `TimeTravelHandle::fork`
+  and `time_travel::fork_thread` branch a new thread from a checkpoint by id with
+  channels overwritten, checked against the graph's channels or, without a schema,
+  limited to existing keys. A fork records its root, parent, parent checkpoint and
+  edits; refusals are `ForkError`s with stable codes (spec 3.3 §12).
+
+- **Governed graph nodes** (`adk-graph`): `CompiledGraph::with_governed_node` and
+  `GraphAgentBuilder::governed_node` put a node's call through the kill switch, the
+  action ledger and `authorize_tool_call`, so it waits for a decision and runs at most
+  once per call in its lineage, forks included; an unchanged call in a fork is answered
+  from the effect log. The provided `Node::call_args` and `Node::run_call` describe the
+  call and run an approver's edit; HTTP action nodes implement both, with credentials
+  shown as `sha256:` digests, keyed with `HttpActionPolicy::credential_key` when the host
+  sets one. `Node::will_act` keeps a node that does nothing, or cannot act, from asking
+  anyone; a governed action node's call is sent once, whatever its error handling; a run
+  without an action ledger or a checkpointer does not run a governed node; and
+  `CompiledGraph::governed_shapes` lists governed nodes inside subgraphs too. A graph that
+  governs no node behaves as before (spec 3.3 §12).
+
+- **Answers to graph pauses** (`adk-graph`): `ExecutionConfig::resume_values` and
+  `with_resume_value(key, value)` supply the answer to a pause, keyed by the name of the graph
+  node that paused or, for an `#[entrypoint]` workflow, by the interrupt's continuation key, such
+  as `interrupt-1`. `NodeContext::resume_value` hands a node that paused with a dynamic interrupt
+  its answer in the step that resumes it only, so a later pause asks again. `GraphAgent` answers
+  with the turn's text, or with what `GraphAgentBuilder::resume_mapper` returns. A `SubgraphNode`
+  passes its answer to the node inside that paused.
+
+- **`ExecutionConfig::with_cancellation_token`** (`adk-graph`, `functional`): cancels an
+  `#[entrypoint]` run; the run returns `GraphError::Cancelled`, starts no further task, and
+  writes no further checkpoint.
+
+- **Every tool-confirmation pause of a step** (`adk-graph`):
+  `GraphToolConfirmationPause::all_from_interrupted_execution` reads each one from
+  `InterruptedExecution::interrupts`, and `GraphToolConfirmationPause::from_interrupt` reads one.
+
+- **`graph_runtime` example** (`examples/graph_runtime`): agent nodes reading session state
+  through templates, node events streamed and recorded through `GraphAgent` and `Runner`, a
+  failed step that stops dispatch, a join reached from `START`, retry delays within `max_delay`,
+  two pauses in one step, scoped resume answers, agent error categories, single-flight children,
+  and a retried pause and a cancelled `#[entrypoint]` workflow, over the in-memory, SQLite, and
+  Redis checkpointers against a scripted OpenAI-compatible server, live Gemini, and the live
+  OpenAI endpoint.
+
+- **Retention pins and the resume set** (`adk-graph`): `RetentionPolicy::pinning` keeps
+  named checkpoints whatever the limits say, and `checkpoint::needed_to_resume` reports the
+  checkpoints no policy removes — the newest, open pauses, effect-log entries. The
+  `prune_keeps_what_a_resume_needs` conformance case runs on every backend, and
+  `SealedCheckpointer` now runs the whole conformance suite.
+
+- **Run and step records, and the graph's shape** (`adk-graph`): every checkpoint carries
+  its run (`adk.graph.run`), the steps finished since the previous one with each node's
+  start, duration, status, written keys and attempt (`adk.graph.steps`), and a fork's
+  lineage (`adk.graph.lineage`), read with `Checkpoint::run_record`, `step_records` and
+  `lineage`. `CompiledGraph::shape` reports nodes, edges and entry nodes in a
+  deterministic order, and the provided `Node::kind` labels each node (spec 3.3 §12).
+
+- **Interrupt ids, typed answers and strict resume** (`adk-graph`): every dynamic pause has a
+  stable id (`Interrupt::id`, `interrupt_id`) bound to its thread, step, node and question,
+  reported on `InterruptedExecution`, `StreamEvent::Interrupted` and `GraphInterruptPayload`
+  and kept in the checkpoint. `NodeOutput::with_response_schema` declares a JSON Schema the
+  answer must satisfy; an answer that does not is refused with `GraphError::ResumeRejected`
+  (`graph.resume_rejected`) before any node runs. `ExecutionConfig::strict_resume` accepts
+  answers only under the id of a pending pause, so a replayed or stale answer cannot answer a
+  later pause, as an approval binds to its call's fingerprint.
+
+- **YAML and JSON graph workflows** (`adk-graph`, feature `yaml`; `adk-rust` feature
+  `graph-yaml`, in `full`; `adk-cli`): `WorkflowDefinition` reads a workflow file and compiles
+  it into a graph against a `WorkflowRegistry`. The file declares `agent` and `llm` nodes,
+  `function`, `set`, `action` and `interrupt` nodes, chains, fan-out, conditional `routes` and
+  `switch` edges, state reducers, `interrupt_before`/`interrupt_after`, the checkpoint store and
+  the recursion limit. Conditions are data (`field`, `op`, `value`, with `all`, `any`, `not`)
+  over `adk-action`'s switch operators. Every parse, validation and registry issue reports its
+  path, and for YAML its line and column. `schemas/workflow.schema.json` gives editors
+  completion. `adk-rust graph run`, `graph validate` and `graph schema` run and check a file;
+  a pause asks for its answer on stdin or resumes with `--resume`. `AgentNode::with_name`
+  names an agent node apart from its agent.
+
+- **Grounded citations and `CitationRequired`** (`adk-core`, `adk-guardrail`, `adk-agent`,
+  `adk-rag`): nothing tied an answer's citations to what the agent retrieved, so a guardrail could
+  only search the text for a link. A retrieval tool records each source it gives the model as an
+  `adk_core::GroundingSource` on the new `EventActions::grounding_sources`, with
+  `record_grounding_sources`; `RagTool` and `VertexAiRagRetrievalTool` do. `LlmAgent` and `CodeActAgent` bind
+  the final answer's markdown links to a source their run recorded into
+  `LlmResponse::citation_metadata` (`adk_core::bind_markdown_citations`) and screen the answer
+  through the new `Guardrail::validate_output`, which receives the sources and citations as
+  `OutputEvidence` and defaults to `validate`. `CitationRequired` blocks an answer that cites
+  fewer than `min_citations` retrieved sources, or that was given while nothing was retrieved
+  unless `WhenNothingRetrieved::Pass` is set; provider citations of other URIs count only with
+  `trust_provider_citations`. `GuardrailExecutor::enforce_output` runs the screening. Refs #1279.
+
+- **Model Armor guardrails** (`adk-guardrail`, feature `model-armor`; `adk-rust` feature
+  `gcp-model-armor`, also in `gemini-agent-platform`): `ModelArmor` screens user input
+  (`sanitizeUserPrompt`), model output (`sanitizeModelResponse`) and tool results against a
+  Google Cloud Model Armor template on its regional endpoint. A match blocks the content, or
+  withholds the tool result, naming each matching filter in the guardrail failure; a Sensitive
+  Data Protection de-identification replaces the text. Content Model Armor could not screen is
+  blocked by default (`FailMode::Closed`); `FailMode::Open` passes it as a recorded warning.
+
+- **Background shells** (`adk-harness`, `adk-devtools`, `adk-cli`): `bash` takes
+  `run_in_background: true` and returns a `shell_id` at once, decided exactly as the same
+  command in the foreground; a call that reaches its timeout moves to the background
+  instead of being killed. `shell_output` reads a shell's output and `shell_kill` stops one,
+  both class `Read`. A shell that ends is named in the next request's reminder until it is
+  read. Every shell dies on a freeze, at its output (64 MiB) or lifetime limit (none in the
+  REPL, 30 minutes by default otherwise, 2 hours at most), at session end and on
+  `Harness::close`; a `ShellPidRegistry` in `harness.db` lets the next start reap what a
+  crash left running. `BashTool::spawn` returns a `RunningCommand`; `/shells` lists the
+  session's shells and `/shells kill N` stops one (spec 3.1 §7.29).
+
+- **Browser and computer-use packs** (`adk-harness`, spec 3.1 §7.24): `HarnessAgentBuilder::pack_browser`
+  puts `adk-browser`'s tools under the harness policy — observation as `Read`, navigation as `Web`
+  decided by the URL's host under `WebConfig::allowed_domains`, actions held for approval in Ask and
+  Auto and denied in ReadOnly and Plan — with the §7.20 URL checks before the browser moves, typed
+  secrets refused, and every result screened and delivered as untrusted text; `browser_evaluate_js`
+  and `browser_file_upload` are never attached. `pack_computer_use` adds `computer_use_observe`,
+  `computer_use_preview` and `computer_use_execute`; the last is class `ToolKind::ComputerUse`, a
+  never-waivable one-shot approval bound to the runtime's action and policy digests that answers
+  `adk-computer-use`'s approval interrupt, so a desktop action runs once through the reference graph
+  or not at all. `Pack::Browser` and `adk-rust --pack browser` (adk-cli feature `browser`, the
+  WebDriver at `ADK_WEBDRIVER_URL`) install the browser pack; `--pack computer-use` names the library
+  API. New audit records: `harness.browser.navigated`, `harness.browser.acted`,
+  `harness.computer_use.previewed`, `harness.computer_use.executed`.
+
+- **Change sets: one review per batch of edits** (`adk-core`, `adk-agent`, `adk-harness`,
+  `adk-cli`): `ToolConfirmationHandler::batch_started(&[BatchCall])`, a provided no-op that
+  `LlmAgent` calls once per model turn after the batch's budget reservation, lets the
+  harness's prompting handler show two or more held `write_file`, `edit_file` and
+  `apply_patch` calls of one turn as one card — a unified diff per file with its before and
+  after sha256 and the change set's digest — and decide them with one answer (approve all,
+  approve the selected files, deny all with a reason, or edit in `$VISUAL`). Each approved
+  call runs with `expect_sha256` bound to the content the person saw; protected paths are
+  asked about on their own; edits a standing rule allows are counted, not held;
+  `harness.changeset.decided` records the decision. `ChangeSet::compose` is public for
+  surfaces that group held edits themselves (spec 3.1 §7.26).
+
+- **Container shell for `adk-harness`** (feature `docker`, spec 3.1 §7.9): `ShellIsolation::Container(ContainerConfig)`
+  runs `bash` through `ContainerBashTool` in one container per (app, user, session).
+  - The container is provisioned through `SandboxClient::provision`/`start` on the session's
+    first command, kept across runs, and stopped after `ContainerConfig::idle_ttl` (15 minutes
+    by default), on a timeout or a freeze, and by `Harness::close`.
+  - The host workspace is bind-mounted at `/workspace` (`DockerClient::with_bind_mount`), so
+    `bash` and `read_file` see the same files. Every protected path that exists is mounted
+    read-only over it, and a probe inside the container refuses the container if one can be
+    written. The network is off by default and commands run as the current `uid:gid`.
+  - Commands run through `SandboxSession::exec_command` with the workspace's timeout ceiling
+    and a post-hoc output cap, and carry the `bash` annotations, the failure hint, the shell
+    ledger entry and the `harness.bash.*` records of the OS sandbox. The unsandboxed retry is
+    off unless `allow_unsandboxed_retry(true)`.
+  - The Docker daemon is probed at build: `IsolationStatus::Container { image }`, or
+    `Degraded` and `harness.sandbox_unavailable` under `fail_if_unavailable`. A container that
+    cannot be provisioned refuses the call and never falls back to the host.
+  - `auto_allow_sandboxed` runs container commands in Ask without a prompt when the network
+    is off and every root-level protected path exists.
+  - Under the container shell, hooks with `inherit` isolation and shell credentials are
+    refused at build, and a goal's `until` check is refused rather than run on the host.
+
+- **`sandbox-docker` workflow**: runs the `DockerClient` and container-shell tests against a
+  Docker daemon on `ubuntu-24.04`.
+
+- **Harness shell network allowlist** (`adk-harness`, `adk-devtools`): `OsSandboxConfig::egress`
+  and `[network] allow = [...]` in `.adk/harness.toml` give sandboxed commands `Proxied` network
+  access through one egress proxy per command, narrowed by the run's egress policy (which
+  applies alone when the shell sets none). `bash` declares `Enforced` for sandboxed commands
+  and nothing for the unsandboxed retry or a host shell; `auto_allow_sandboxed` and the
+  unsandboxed retry are off under the shell's policy; the profile digest covers it.
+  `CommandLauncher::guarded_command` keeps what a command needs, such as its proxy, until its
+  process ends, and `CommandLauncher::egress` gives `bash`'s declaration. Refs #1281.
+
+- **Encrypted harness store** (`adk-harness` feature `encrypted`, `adk-session`, `adk-core`;
+  spec 3.1 §7.12, §8.1, I57): one `StoreKeyring` resolved once at startup from a
+  `StoreKeySource` — an `adk-auth` secret provider, the OS keychain, or an environment
+  variable — seals every payload of `harness.db`: sessions through `EncryptedSession`,
+  held calls and decisions through the new `adk_session::EncryptedApprovalStore`, and the
+  SQLite mode, rule, shell-ledger, goal and fact stores through `with_keyring`.
+  Identifiers, timestamps and status columns stay plaintext for indexing; a database
+  written under a key refuses to open without it or with the wrong one, never falling back
+  to plaintext. `adk_session::envelope` exposes the `adk-enc:v1:` AES-256-GCM envelope,
+  `EncryptionKey` gains `from_base64`, `to_base64` and `id`, `EncryptedSession` and
+  `EncryptedApprovalStore` re-seal SQLite rows under a new key with `rewrap_sqlite`, and
+  `StoreRotation` describes a rotation for the `harness.store.key_rotated` audit record.
+  `ApprovalStore::record_pending_keyed` (provided; implemented by the in-memory and SQL
+  stores) lets a wrapper record a held call under the fingerprint of the call as the model
+  made it, since the stored arguments are sealed and the row key is a keyed digest.
+
+- **`capability_questions` in the harness eval suite** (`adk-harness`, `examples/harness_eval`):
+  a mistyped slash command, resuming a conversation and a standing denial for a directory are
+  asked of a harness with the `adk-rust` commands as its surface, and pass when the answer
+  names `/approvals`, `--continue` and `rules add edit_file … --deny`; the nightly
+  `harness-eval-live` job runs them with the scenarios (spec 3.1 §7.25).
+
+- **Fact consolidation** (`adk-harness`, spec 3.2 §7.5, §10 HK2): `Harness::consolidate_memory`
+  runs the consolidation tick's work on long-term facts. It distils the sessions the
+  per-session distiller never reached with verified-quote promotion off, so every fact it
+  writes is `Assumed`; pass 1 supersedes the older of two `Assumed` near-duplicates (cosine at
+  least `dedup_score`, 0.92) and expires unused, low-confidence `Assumed` facts older than
+  `assumed_ttl` (90 days), without a model call; pass 2 merges clusters of similar `Assumed`
+  facts on the distiller model, the merged fact listing its sources in
+  `Provenance::source_ids`. `Known` facts are never superseded, merged or expired, an
+  `Assumed` fact naming a `Known` one is stored beside it, and the passes apply nothing past
+  `max(1, ⌊max_loss_fraction × live facts⌋)` lost live facts in a scope (`max_loss_fraction`
+  0.25): one per pass-1 supersession or expiry, and per merge the facts it supersedes less
+  the one it writes, so a small scope can still collapse one duplicate. Each tick keeps a `ConsolidationRecord`
+  in the fact store and writes one `harness.memory.consolidated` audit record;
+  `Harness::undo_consolidation` and `undo_consolidation` revert a finished tick
+  (`ConsolidationRecord::finished_at`); one still running is refused.
+  `Harness::distill_sessions` is the distillation entry on its own; on a harness that
+  requires authenticated identity, it distils a session that ran in an earlier
+  process only when the session's latest run in the harness's run store was authenticated. `FactStore` gains
+  `distilled_sessions`, `mark_distilled`, `put_consolidation`, `consolidations` and
+  `restore_assumed`, implemented by the in-memory, file and SQLite stores, and
+  `fact_store_conformance_tests!` three cases for them.
+
+- **Harness file memory** (`adk-harness`, feature `memory`; spec 3.1 §7.15):
+  `HarnessAgentBuilder::memory(MemoryConfig)` adds `FileMemory` topic files with a derived
+  `MEMORY.md` index, per user outside the workspace by default
+  (`~/.adk/memory/<app>/<sha256(user)>/<project-slug>`) or in `<workspace>/.adk/memory`,
+  with size limits. `memory_read` is a read; `memory_write` and `memory_delete` need a
+  one-time approval in Ask and Auto, are denied in ReadOnly and Plan, are never covered by a
+  standing rule, and record `harness.memory.written` with before and after digests. The
+  index is the last part of the instruction, delimited as data.
+
+- **Hooks on tool events in `adk-harness`** (feature `hooks`, spec 3.1 §7.22): `[[hooks]]`
+  tables in the workspace's `.adk/harness.toml`, the user's `harness.toml` and
+  `HarnessAgentBuilder::hooks` run on `pre_tool`, `post_tool`, `post_edit`, `on_hold`,
+  `on_stop` and `on_session_start`, through the same `CommandLauncher` as `bash` — inside
+  the OS sandbox when the shell is — with the event as JSON on stdin and the outcome on
+  stdout.
+  - A hook can deny a call (inside the policy decision, before standing rules), fail or
+    annotate a result, or notify the user; it can never allow a call, change the mode,
+    create a rule or answer a call: `PreToolVerdict` has no `Allow`, `{"decision":"allow"}`
+    is `continue` and audited as `ignored_grant`, and a hook's text reaches the model only
+    inside a delimited `<hook-note>` block.
+  - A hook that fails — a non-zero exit, a crash, a timeout, a refused launch, an audit
+    record that cannot be written — applies its `on_failure` (`HookFailure`): a `pre_tool`
+    hook blocks the call by default, `on_failure = "continue"` opts it out, and
+    `on_failure = "block"` makes a `post_tool` or `post_edit` failure fail the result;
+    `max_per_event` and `max_time_per_turn` bound a turn; every run is recorded as
+    `harness.hook.ran` with the command digest, source, isolation, exit code, duration and
+    outcome.
+  - `HarnessAgentBuilder::without_hooks` runs none; `HarnessRuntime::hooks` returns the
+    merged set. `examples/harness_agent` gains `hooks_cannot_grant` (spec 3.1 §5 H13) and
+    the live `live_screenshot_and_format_hook`.
+
+- **Harness identity and credentials** (`adk-harness`, feature `auth`; spec 3.1 §7.14):
+  `HarnessAgentBuilder::rbac(RbacMap)` requires a permission per tool class through
+  `adk-auth`'s `ScopeGuard` (and `ProtectedTool` with an `AccessControl`), and a denial's
+  error code names the permission (`harness.rbac.denied:harness:shell`).
+  - `credentials(Arc<dyn CredentialBroker>)` and `shell_credential(ShellCredential)` mint a
+    subject-scoped token per `bash` call, hand it to `git` through `GIT_ASKPASS` and a
+    credential helper that exists only for the call, and revoke it afterwards.
+  - `require_authenticated_identity()` makes standing rules and Auto inert for a run whose
+    user the server did not authenticate (§9.2 I6).
+  - `audit_log(Arc<dyn AuditRecorder>)` sets the harness's audit trail; `EphemeralAuditLog`
+    is the signed, in-memory default.
+
+- **`kernel` feature of `adk-harness`** (spec 3.2 §10 HK1, HK3): `Harness::kernel` returns
+  an `adk_kernel::KernelBuilder` hosting the harness's runner as the app's target and as
+  `harness.goal`, with its sessions, approval service, kill switch, audit, spend ledger and
+  run store, and a `ProgressSource` for the process view. A decision through the harness's
+  approval service wakes the process asleep on it.
+  - Goal threads keep the last `2 × GOAL_STALL_WINDOW` checkpoints. Under a kernel, a goal
+    whose check repeats its last three results, or whose iteration made no tool call,
+    records `harness.goal.stalled` and parks `Waiting` instead of spending its cap.
+
+- **`HarnessLauncher` runs goals and a durable kernel** (`adk-cli`): `run` takes
+  `goal TEXT --until CMD` with `--mode`, `--sandbox`, `--yes`, `--allow-unsandboxed`,
+  `--max-iters`, `--session` and `--resume`; with a kernel answering at the launcher's home the
+  goal runs on it and is followed until it ends or holds a call, else in process.
+  `with_kernel_stores`, `with_kernel_config` and `with_trigger` give `up` durable stores (a
+  mirrored kill switch, refusing any store held in memory), a home, quotas and standing
+  triggers. `run_with_args` returns the exit code instead of exiting, and
+  `ConsoleIo::set_approve_all` turns on `--yes` for a `ConsolePrompter` built earlier.
+
+- **Local posture** (`adk-cli`, `adk-rag`, `adk-harness`, `adk-rust`; spec 3.1 §5 H10, §7.15.2,
+  §8.1, §8.4, §10 R1): `ollama` is in `adk-cli`'s default features and `--provider mistralrs
+  --model <Hugging Face id or .gguf path>` runs mistral.rs in process behind the opt-in
+  `mistralrs` feature (the umbrella forwards it as `mistralrs` and `cli-mistralrs`; a heavy
+  build, in no tier). `adk-rag` gains `OnnxEmbeddingProvider` (feature `onnx`): a
+  sentence-transformer ONNX model, `BAAI/bge-small-en-v1.5` by default, fetched once into
+  the Hugging Face hub cache and run on the `ort` runtime `adk-audio` pins, so recall needs
+  no network and no key; `adk-harness`'s `memory-embeddings-local` adds `RagEmbedder::local`
+  and `RagEmbedder::onnx`, and the CLI uses it for long-term memory with a local provider.
+  `examples/harness_agent` gains the `local_posture` scenario (`--features local`), which runs
+  on Ollama when a model is reachable and is SKIPPED with the reason otherwise.
+
+- **Long-term facts with provenance** (`adk-harness`, spec 3.1 §7.15.2): the harness learns
+  short facts — preferences, project facts, procedures, outcomes, decisions, corrections —
+  and recalls them into a delimited `<memory-facts>` block on the first model call of each
+  user turn, `known` before `assumed`, within `recall_tokens`.
+  - `MemoryFact` carries `FactStatus` (`Known`, `Assumed`, `Superseded`, `Forgotten`) and
+    `Provenance` (source, session, invocation, verified quote). A fact is `Known` only from
+    a quote found verbatim in one of the user's own messages, or a person's confirmation;
+    model output, tool output and files produce `Assumed` facts at most.
+  - `FactStore` is the system of record (`InMemoryFactStore`, `FileFactStore`,
+    `SqliteFactStore` with `sqlite`); `FactIndex` finds candidates (`LocalFactIndex` by
+    cosine similarity or shared words, `MemoryServiceIndex` over any `adk-memory` backend).
+    `fact_store_conformance_tests!` and `fact_index_conformance_tests!` check backends.
+  - Writing: `memory_remember` (assumed only, class `MemoryPropose`: denied in ReadOnly and
+    Plan, allowed in Ask and Auto), session distillation on the member model with no tools
+    and structured output under a `RunBudget`, and `Harness::{accept_fact, forget_fact,
+    correct_fact}`; `memory_search` reads on demand. Text is redacted with `PiiRedactor`
+    and a fact holding a secret is refused. Team members neither recall nor write.
+  - `HarnessAgentBuilder::{long_term_memory, fact_store, fact_index, memory_embedder}`;
+    off until `long_term_memory` is called. Feature `memory-embeddings` adds `RagEmbedder`
+    over `adk-rag`'s OpenAI and Gemini embedders.
+  - Audit records `harness.memory.fact.stored`, `.promoted`, `.superseded`, `.forgotten`,
+    `harness.memory.recalled` and `harness.memory.distilled` carry ids and digests, never
+    text.
+
+- **`MemoryService` conformance for project scope** (`adk-memory`, spec 3.1 §10 M2): every
+  backend round-trips `author` and honours `project_id` in `add_entry_to_project`, `search`
+  and `delete_entries_in_project`, on in-memory, SQLite and PostgreSQL.
+
+- **`long_term_memory_across_sessions` scenario** (`harness_agent` example): H11 scripted
+  against `HarnessAgent` and the 3.0 `CodingAgent`.
+
+- **The harness on the managed runtime** (`adk-harness`, `adk-managed`): `packs::managed::HarnessDef`
+  (feature `managed`) declares a harness as a `ManagedAgentDef` — mode, shell policy, skills roots,
+  members and packs, carried in the definition's `adk.harness` metadata — and
+  `HarnessResolver` builds it inside `DefaultManagedAgentRuntime` through the new
+  `AgentResolver` hook (`with_agent_resolver`). Held confirmations and custom tool calls park on
+  the runtime's durable runs; before each turn the harness answers a call that ran without its
+  result saved from the action ledger, and holds again a call whose decision was lost before it
+  began. A definition cannot run a host shell, load the operator's `AGENTS.md` or home skills,
+  or name skills outside its workspace unless the operator allows it.
+  `HarnessResolver::with_harness` serves an application's own `HarnessAgent` for a definition
+  named like it, so one harness runs behind `Launcher`, `ServerBuilder`, `serve_agent_engine`
+  and the managed runtime (spec 3.1 §7.18, H9). `HarnessAgentBuilder::pack(Pack::Managed)`
+  marks a harness for the managed runtime instead of failing as `not yet implemented`.
+  Experimental, as `adk-managed` is.
+
+- **MCP interaction under the harness's rules** (`adk-harness`, feature `mcp`; spec 3.1
+  §7.21): `HarnessAgentBuilder::mcp_servers` and `mcp_interaction`. A server's elicitation
+  reaches the person as a prompt naming the server, the schema rendered as typed fields,
+  the answer validated before it is returned; without a prompter it parks in the approval
+  inbox as `mcp:<server>/elicitation` with `Edit` and `Reject`; without either it is
+  declined. Sampling runs the harness model with no tools, `max_tokens` capped, the server's
+  system prompt delimited as untrusted, metered under the run's budget and
+  `SpendKey::org(app).with_agent("mcp:<server>")`. `mcp_list_resources` and
+  `mcp_read_resource` (class `Read`) deliver resources inside an untrusted block; in
+  `adk-rust`, `@server:uri` hands a resource to the model and `/mcp [resources SERVER]`
+  lists servers and resources; `.mcp.json` servers start once the workspace is trusted.
+  Audit records `harness.mcp.elicited`, `harness.mcp.sampled`, `harness.mcp.resource.read`.
+  The umbrella forwards it as `harness-mcp`.
+
+- **Model posture** (`adk-harness`, `adk-core`, `adk-model`, `adk-gemini`; spec 3.1 §7.23):
+  `EffortPolicy` names a reasoning `Effort` (`Low`, `Medium`, `High`) for every mode and
+  for the member, distiller and sampling models (defaults: plan high, members low);
+  `HarnessAgentBuilder::effort` sets it and `HarnessAgent::effort` reads it. Each request
+  carries its level as `GenerateContentConfig::effort` (§10 C4), which the providers map
+  through the new `From<adk_core::Effort>` conversions for Anthropic `Effort`, OpenAI
+  `ReasoningEffort` and Gemini `ThinkingLevel`. `cache_capable(model)` gives the runner
+  the default explicit context cache for a Gemini model and `without_context_caching()`
+  turns it off. `harness.spend` carries `promptTokens`, `cachedTokens` and `effort`, and
+  `SpendReport` lists cached against uncached prompt tokens per turn for `/cost`.
+
+- **Harness observability and self-correction** (`adk-harness`, feature `observe`; spec 3.1
+  §7.13): `harness.run` and `harness.decide` spans carry `harness.mode`,
+  `harness.tool_kind`, `harness.isolation`, `harness.rule_id` and `harness.member`, with
+  `member_span` and `goal_iteration_span` for members and goal iterations.
+  - Every harness run is metered in a `SpendLedger` (an `InMemorySpendLedger` unless one is
+    configured) with spend attributed per acting agent and subject; `Harness::spend`
+    returns a `SpendReport` (`render()` is the CLI's `/cost`), and each run records
+    `harness.spend`.
+  - `HarnessAgentBuilder::loop_guard(LoopGuard { window, max_identical_calls, max_redundant })`
+    runs `adk-eval`'s `TraceAnalyzer` before each model request; a loop records
+    `harness.loop.detected`, tightens the session to ReadOnly (`SystemTighten`) and ends the
+    turn with `harness.loop_detected`.
+  - An `adk-eval` suite (`fix_failing_test`, `plan_mode_writes_nothing`, `goal_until`) with a
+    `BaselineStore` baseline runs on the scripted model in the PR tier and on live models in
+    the nightly `harness-eval-live` job (`examples/harness_eval`).
+
+- **Sandboxed `bash` in `adk-harness`** (spec 3.1 §7.9): `ShellIsolation::OsSandbox` now
+  runs commands under Seatbelt or bubblewrap through `SandboxLauncher`, a devtools
+  `CommandLauncher` over `adk_sandbox::sandbox::sandboxed_command`, and the host shell runs
+  through `HostLauncher`.
+  - The workspace is read-write with its protected paths (`.git`, `AGENTS.md`, `.envrc`, …)
+    read-only, or read-only in Plan and ReadOnly; `HOME` and `TMPDIR` are a per-session
+    scratch directory; agent sockets and credential variables never pass in; the network is
+    off by default; toolchains stay readable, including the macOS developer directory and
+    merged-`/usr` symlinks on bubblewrap.
+  - The enforcer is probed at build and on every call: `IsolationStatus::Degraded` (host
+    behind approvals) or `harness.sandbox_unavailable` under `fail_if_unavailable`, and a
+    sandbox lost after build refuses the call instead of running it on the host.
+  - A failed sandboxed command reports `sandbox: { enforcer, denialSuspected, hint }`; an
+    unsandboxed retry names the failed call, needs a non-waivable approval and is consumed
+    once, with `harness.bash.retry_unsandboxed` records from the policy and the tool.
+  - `auto_allow_sandboxed` turns on only when the enforcer passes a nested read-only
+    conformance probe, the network is off and every root-level protected path exists;
+    otherwise `build()` fails with `harness.auto_allow_sandboxed_unavailable` naming them.
+  - The `bash` annotations carry the sandbox profile digest, so standing rules and held
+    calls never carry across sandbox configurations.
+
+- **`harness_redteam` example**: scripted attacker scenarios against the 3.0 `CodingAgent`,
+  the harness without a sandbox and the harness under the platform enforcer, and live
+  sandboxed-shell scenarios on OpenAI, Anthropic and Gemini.
+
+- **The payments pack in `adk-harness`** (feature `payments`, spec 3.1 §7.16, §5 H8):
+  `HarnessAgentBuilder::pack_payments(PaymentsPack)` adds the `adk-payments` checkout tools under
+  a `PaymentMandate` as tool class `Payment`.
+  - A payment is denied in `read_only` and `plan` and held for a one-time approval in `ask` and
+    `auto`; no standing rule or `tool_approvals` entry covers it, and team members never get the
+    tools (§9.2 I38).
+  - Every call runs under the run's `RunBudget`, the mandate's guardrails (its limit as a hard
+    stop in its currency, its merchants as an allowlist) and the run's spend ledger, keyed by
+    merchant.
+  - Each attempt writes `harness.payment` with `mandateId`, amount, currency, decision and a
+    `journalReceiptRef` into the transaction journal; every coordinator request names the mandate,
+    what has been paid at its merchants and the run budget left; `HarnessInfo::packs` and the
+    `<environment>` block list `payments`.
+  - `Pack::Payments` alone, and `adk-rust --pack payments`, now refuse with an actionable message
+    instead of `not yet implemented`. `examples/harness_agent` gains `payment_requires_approval`
+    and the live `live_register_domain`.
+
+- **The personal preset** (`adk-harness`, `adk-cli`; spec 3.3 §10 H1, §13 Q7):
+  `adk_harness::personal::PersonalAgent` builds a harness whose workspace is
+  `<home>/workspace` — a folder of notes and files, not a code repository, kept owner-only —
+  with long-term memory on. `Preset::Personal` (`HarnessAgentBuilder::preset`) sets its
+  prompt, mode and shell: no host shell, and `bash` only in the OS sandbox or a container,
+  with no unsandboxed retry on the host. A later preset replaces an earlier one.
+  `adk-rust --preset personal` and `adk-rust up --preset personal` work in that folder
+  whatever the current directory, ask for quiet time and a daily spending limit at the first
+  run, keep the answers owner-only in `<home>/personal.toml`, and show both on every start.
+  `adk-rust up` gives them to the kernel as its quiet hours and daily spend cap; the user
+  config's `[kernel]` table wins over them, and the workspace's `.adk/harness.toml` may only
+  lower the limit. Every command uses the same home (`[kernel] home`, else the config
+  directory's `adk-rust`); an error in `[kernel]` stops only `adk-rust up`, and the others
+  note it. `HarnessInfo::shell` reports `None` when a harness offers no shell.
+  `Preset::Coding` is the `CodingAgent` lowering.
+
+- **Plans checkpoint in the backend in use** (`adk-harness`, `adk-cli`; spec 3.1 §7.11,
+  §7.12, §13 Q5): `checkpointer_from_url` opens the plan and goal-graph checkpointer a store
+  URL names (`sqlite://`, `postgres://`, `redis://`, `mongodb://`, `neo4j://`,
+  `firestore://`, each under the feature of the same name) and
+  `HarnessAgentBuilder::plan_checkpoint_store(url)` sets it; `SealedCheckpointer` seals each
+  checkpoint's payload under the store key, and `rewrap_sqlite` re-seals a database's
+  checkpoints on rotation. `adk-rust` checkpoints plans in the store its sessions are in —
+  `harness.db`, or `serve --store` — so an approved plan runs in the next process;
+  `--checkpointer <url>` and the user config's `[plan] checkpointer` name another, memory
+  is used only with `--ephemeral`, the banner says where plans are kept, and
+  `store status` and `store rotate-key` cover the checkpoints. The CLI's goals stay on the
+  loop engine; `serve` runs them on the checkpointed graph.
+
+- **Long-term facts on PostgreSQL** (`adk-harness`, `adk-cli`, spec 3.3 §12 phase 3):
+  `PostgresFactStore` (feature `postgres` with `memory`) keeps facts, their embeddings, the
+  distillation cursor and consolidation records in one database every replica shares, and
+  passes `fact_store_conformance_tests!`. `adk-rust up --store postgres://…` keeps long-term
+  memory there, so the overnight tidy-up, "What your agents remember" and its corrections run
+  on the shared store as they do on `harness.db`.
+
+- **Agents a person adds, in the harness** (`adk-harness`): `propose_agent` (class `Todo`, on a
+  harness given `HarnessAgentBuilder::agents_handle`, the primary agent only) suggests an agent
+  within the suggesting agent's own limits (`suggester_ceiling`, `Harness::agent_ceiling`),
+  its instructions screened and redacted; only a person adds it. `HarnessAgentBuilder::added_agent`
+  builds an added agent's harness from its `AgentRecord` — the stricter mode, no members,
+  goals or `propose_agent`, the workspace narrowed to its folder, a deny layer for what it may
+  not use — and `hosted_beside` shares the primary agent's approval service and agenda.
+  `session_stamp` and `AGENT_STATE_KEY` keep each thread with one agent. `PinnedOnlyRules`,
+  `RuleSuggestion::into_pinned_rule` and `copy_rule_to` keep an added agent to the rules pinned
+  to its own id. `assess_agent` is the risk table of spec 3.3 §5.7.
+
+- **Review boards as runner roots** (`adk-harness`, spec 3.1 §7.10):
+  `HarnessTeam::review_round_with(name, reviewers, policy)` builds a round-robin review
+  round under a whole `BlackboardPolicy` (rounds, history, `TeamBudget`, termination), and
+  `HarnessAgent::governed_root(agent)` runs it as a `Runner` root under the harness layer:
+  every member call goes through `authorize_tool_call` under the harness policy, the members'
+  `harness.member.*` records land in the runner's audit trail, the run is metered into
+  `HarnessRuntime::spend`, and the root refuses to run without the layer.
+
+- **Extend a standing rule** (`adk-harness`, `adk-cli`, spec 3.3 §8.1): `POST
+  /api/rules/{id}/extend` with `{"expiresAt": …}` moves the end of one of the caller's rules to a
+  later time, recorded as `harness.rule.extended` with the old and new end before the store
+  write (`HarnessAgent::extend_rule`). `StandingRuleStore::replace` changes a stored rule only
+  while it is still stored, in one step on every store of `adk-harness`, so an extension never
+  brings back a rule revoked meanwhile.
+
+- **Standing rules over a served harness's REST API** (`adk-cli`, `adk-harness`, spec 3.1
+  §7.5, §8.2): `adk-rust serve` and `HarnessLauncher::build_app` mount `GET /api/rules`,
+  `GET /api/rules/suggestions/{approvalId}`, `POST /api/rules` (from a held call's
+  suggestion or explicit) and `DELETE /api/rules/{id}` behind the same authentication as
+  `/api/approvals`, for callers with the `operator` scope. A rule's subject is the
+  authenticated caller, never a body field, and each grant and revocation is recorded as
+  `harness.rule.created` or `harness.rule.revoked` with `surface: rest`.
+  `HarnessAgent::rule_for_held_call`, `grant_rule` and `revoke_rule` give code that
+  authenticates the person itself the same path.
+
+- **One approval per previewed screen plan** (`adk-harness`, spec 3.7 Q8):
+  `computer_use_preview { actions }` groups consecutive held desktop actions into screen plans
+  of up to N actions in one window (`ComputerUsePack::with_plan_max_actions`, 10 by default),
+  and `ApprovalPrompter::prompt_screen_plan` shows each plan on one card. The decision binds
+  the plan's digest over its window, steps and previewed targets, answers each step once and
+  in order with `plan: { digest, step }` added to its arguments, and is recorded as
+  `harness.computer_use.plan_decided`. Before each step runs, the reference graph previews it
+  again and the pack checks the fresh target against the previewed one; a deviation runs
+  nothing (`harness.computer_use.plan_deviation`), ends the plan, and the step is held for a
+  fresh approval. `computer_use_execute` stays outside every standing rule. Scenario S14 of
+  `examples/vision` now takes one approval for the form's eleven steps and a second for the
+  re-grounded Save.
+
+- **The harness describes itself to the model** (`adk-harness`): `HarnessManifest`,
+  generated when the harness is built from its tool classes in each mode, the surface's
+  commands, members, packs, memory and what each safety mechanism covers, is rendered as a
+  byte-stable `<harness>` block after `<environment>`; each request's reminder lists the
+  standing rules that apply, deny first and numbered as `/rules` numbers them; and the
+  `harness_help` tool (class `Read`) returns commands, a subcommand's long help, pages and
+  the manifest on demand. `HarnessAgentBuilder::surface` and `help_page` describe the
+  surface; `HarnessAgent::manifest` returns the manifest (spec 3.1 §7.25).
+
+- **Shared mode and rule stores for harness replicas** (`adk-harness` features `postgres`,
+  `redis`, `adk-cli`; spec 3.1 §7.4, §7.5, §8.2, §13 Q2): `PostgresModeStore`,
+  `PostgresStandingRuleStore`, `RedisModeStore` and `RedisStandingRuleStore` keep the SQLite
+  stores' keys and semantics on a backend every replica shares. `rules_for` answers from
+  rules loaded at the app's rule version, which every grant and revocation increments in the
+  same transaction or script, so a revocation through one replica is refused by every replica
+  from its next call. The PostgreSQL stores migrate under advisory locks; the Redis keys are
+  namespaced per app with the app as the hash tag (`with_namespace` separates deployments).
+  `shared_store_conformance_tests!` runs the mode and rule cases over two instances of one
+  backend, and the rule store suite gains a Deny-beats-Allow and expiry case.
+  `adk-rust serve --store postgres://…|redis://…` (features `postgres`, `redis`) keeps
+  sessions, approvals, durable runs, modes, standing rules and plan checkpoints in that
+  backend instead of `harness.db`.
+
+- **`harness.skill.activated` audit record** (`adk-harness`): a skill loaded through
+  `load_skill` records its id, content hash, source path, allowed tools and the function
+  call id through the run's audit trail. `load_skill` keeps the skill toolset's exact
+  declaration (spec 3.1 §9.3).
+
+- **Snapshots and rewind** (`adk-harness`, `adk-cli`): the harness snapshots the whole
+  workspace before each user turn and plan step — `.gitignore` honoured, `.git` never
+  opened, build directories skipped, files over 8 MiB and excluded paths listed as not
+  covered — into content-addressed objects beside `harness.db`, sealed under the store key
+  when one is configured (spec 3.1 §7.27, I68). `Harness::rewind_plan` and
+  `Harness::rewind` restore files, transcript and plan from a snapshot, showing conflicts,
+  protected paths and the effects that are not undone first; `/rewind`, `/rewind N`,
+  `/redo` and `adk-rust sessions rewind` do the same at the terminal. On in adk-cli
+  (`--no-snapshots`, `[snapshots]`), off in the library until
+  `HarnessAgentBuilder::snapshots`. `adk-rust ultracode` shares the walker
+  (`adk_harness::snapshot::walk`).
+
+- **Take over** (`adk-harness`; spec 3.3 §8.2, §10 H2): a tool asks the person for a password
+  or a one-time code with `take_over::TakeOver::ask`; the request reaches surfaces through the
+  approval inbox as a take-over entry (`TakeOverRequest`), and `TakeOver::provide` delivers
+  what the person typed on the phone or the web home to that one call as a `ScopedToken`. The
+  value never enters the inbox, a session event, the action ledger, the audit log or a log
+  line: the model sees `[secret typed by the person]` wherever the call's result or error held
+  it — as typed or as a tool normalizes it (trimmed, without spaces or dashes, in either case,
+  or a code's value without leading zeros), percent- or form-encoded, JSON-escaped, or as a
+  number — and progress or events the call streams after the secret arrives are withheld. A
+  one-time code reaches the tool without the spaces or dashes it was typed with.
+  `harness.take_over.requested`, `provided` and `ended` audit records name who and where; a
+  take over ends declined and recorded at the confirmation timeout or shortly before the
+  call's tool timeout, and a dropped wait still cancels its entry and records the end.
+  `TakeOver` is also a `CredentialBroker` for tools; it never hands a secret to the harness's
+  shell. The harness policy denies any tool named `harness:take-over`.
+  `HarnessAgentBuilder::take_over` wires it.
+
+- **Harness team, plan graph and goals** (`adk-harness`, spec 3.1 §7.10–§7.12):
+  - Members lowered to one `TeamSpec` with the harness `LlmAgent` as coordinator:
+    `MemberSpec` (`explore` and `general` by default, `reviewer_acp`), `MemberKind::{Local,
+    Acp, Remote, Agent}`, `member_registry` discovery through `compile_with_registry`,
+    `team_policy`. Every edge is isolated (no history, state, artifacts or memory), timed and
+    circuit-broken; delegation depth is 1; members inherit the session's mode and policy, and
+    their state writes stay in their own session. ACP members' permission requests are
+    decided on the governed path. `HarnessTeam::review_round` builds a round-robin
+    `BlackboardSpec`. `harness.member.spawned` / `.finished` records and `harness.member`
+    spans.
+  - The plan graph: an approved `exit_plan_mode` with `steps` compiles to a checkpointed
+    `StateGraph` (`compile_plan`, `PlanGraphShape::workflow_schema`); `approve` gates pause on
+    a held `plan_step_gate` call bound to the plan hash and step and decided through
+    `Harness::decide`; `review` gates run the reviewer member; `PlanGraphs::rewind` forks at
+    the checkpoint after a step. `plan_checkpointer(..)` on the builder. `harness.plan.compiled`
+    and `harness.plan.step` records.
+  - Goals: `Harness::start_goal`, `Harness::goal`, `Harness::goal_target`,
+    `Harness::with_run_store` (durable `harness.goal` runs), `Harness::ambient_goal`
+    (feature `ambient`); `GoalEngine::{Loop, Graph}`, `UntilCheckAgent`, `GoalStore`
+    (`InMemoryGoalStore`, `SqliteGoalStore`), `harness:goal` mirror, `harness.goal.iteration`
+    records and `harness.goal` spans. `Harness::decide` wakes the durable run parked on the
+    decided call.
+  - `Harness::send` and `Harness::resume` answer, from the runner's action ledger, calls a
+    stopped process left unanswered, so a completed call never runs twice after a crash.
+
+- **Harness vision pack** (`adk-harness`, feature `vision`): `HarnessAgentBuilder::pack_vision`
+  adds the governed vision tools, classed `Read` on the device and `External` off it
+  (`CallClasses`), the `.adk/vision.toml` egress rules with faces and personal text always
+  redacted, held calls carrying the egress image, and the image privacy guardrail on a remote
+  harness model. Recognised text reaches the model inside an untrusted block.
+
+- **Voice surface for the harness** (`adk-harness` feature `voice`, spec 3.1 §7.17, H5):
+  `VoiceSurface` runs a `HarnessAgent` marked `Pack::Voice` as the agent of an
+  `IntegratedRealtimeRunner`, with the harness tools as the runner's tools and
+  `HarnessAgent::run_config()` as its governance, so a spoken request runs under the
+  session's mode and standing rules. A held call is surfaced as a realtime event and
+  recorded in the session and the approval store; a spoken "yes" or "no"
+  (`parse_spoken_decision`) or the approvals inbox decides it, and `harness.voice.held`,
+  `harness.voice.decided` (with the transcript's digest) and `harness.voice.resumed` join
+  the tool's own records in one audit trail. `store_to_memory` and memory injection follow
+  the harness memory policy (off). `adk-rust --voice "…"` is the console surface (adk-cli
+  feature `voice`; `--voice-input <wav>` answers the first held call from a recording,
+  `voice-desktop` adds the microphone and speaker).
+
+- **`harness_openai` and `harness_anthropic` examples** (`examples/harness_openai`,
+  `examples/harness_anthropic`): the `adk-harness` walkthrough of spec 3.1 §5 on OpenAI and
+  Anthropic, scripted through `ScriptedLlm` with no key or live with one. Nine scenarios assert on
+  files, stores and audit records: Ask-mode approvals and a remembered `ShellPrefix` rule (H2),
+  Plan mode that writes nothing, a checkpointed plan graph across a restart with a gate and a
+  rewind (H4), a durable goal on SQLite that resumes in a new process and runs each approved call
+  once (H1), team members in their own context under the stricter mode (H3), a role map that
+  refuses `bash` without `harness:shell` (H6), the spend report and the loop guard (H7), and the
+  OS sandbox. Long-term memory (H11) is reported as skipped until `adk-harness` exports
+  `FactStore`.
+
+- **Governed web access for the harness** (`adk-harness`, feature `web`; spec 3.1 §7.20):
+  `web_fetch` and `web_search` are tools of class `Web { allowlisted }`, decided by the
+  URL's host against `WebConfig::allowed_domains` (Allow in every mode when allowlisted,
+  held in Ask and Auto otherwise). One plain `GET` through the harness's own client with the
+  target resolved and classified before connecting and at every redirect; loopback,
+  link-local, private and mapped addresses refused; HTML converted to text; results
+  delivered inside a delimited untrusted block with injection lines labelled and secret
+  patterns redacted; composed URLs capped and refused on a secret pattern. Provider-native
+  search (`ProviderWebTools`) stays off until the operator enables it per provider, with the
+  allowlist forwarded where the provider supports one. Audit records `harness.web.fetched`,
+  `harness.web.searched`, `harness.web.screened`, `harness.web.provider_enabled`. The
+  umbrella forwards it as `harness-web`; `adk-rust` declares `web_fetch` by default with
+  `--no-web`, `--allow-domain HOST` and `/web [allow HOST]`.
+
+- **The website runtime of the harness** (`adk-harness`, feature `website`; spec 3.5 §7.1,
+  §7.3, §7.8.2, §7.10, §7.11, §7.18): `Preset::Website` and `website_back_office` /
+  `website_public` build the agents of an AWP 2.0 website in its public and back-office
+  partitions. The back-office toolset drafts, edits, schedules, corrects, withdraws and
+  reverts content, takes media, previews, publishes and rolls back through `adk-site`, reads
+  the host, runs the launch gate and `awp verify`, and raises charter-commit and promotion
+  requests as decision cards; the launch is held for the owner in every mode. Public agents
+  hold only `search_site`, `emit_signal` (screened, bounded, untrusted fields), `adk-drivers`'
+  `reply_in_thread` and the declared capabilities. `LadderCompiler` compiles each job's
+  autonomy level to a mode, a policy read at every call, within-budget rules and standing
+  rules an owner's decision creates (`promote_job`); `AuthoringRouter` lets only paired
+  devices author content; `SiteSigning` signs crawls, `awp verify` and, opted in through
+  `HarnessAgentBuilder::web_signer`, `web_fetch` with Web Bot Auth; `OnboardingStage` gives
+  the onboarding plan's steps, and interview answers are `Known` only from the owner's own
+  words. `wallet_pay` joins the payments pack's payment tools.
+
+- **`held_call_resume` example** (`examples/held_call_resume`): real `LlmAgent`s in
+  `SequentialAgent`, `LoopAgent`, `ParallelAgent` and `LlmConditionalAgent`, an `AgentTool`,
+  session compaction with overlap 0 and 1, SQLite and in-memory sessions, and the durable worker,
+  against a scripted upstream serving the real `OpenAIClient` and `OllamaModel` (calls without
+  IDs) and a live OpenAI scenario. It counts every model call and tool execution and asserts that
+  a held call survives compaction and runs once, that workflows stop at a hold and never re-run
+  finished sub-agents, that same-name calls without IDs keep their arguments, and that the
+  tool-call budget counts a held call once.
+
+- **`history_correctness` example** (`examples/history_correctness`): workflow sub-agents,
+  history windows, compaction, `temp:` state, streamed and empty turns, fenced JSON and
+  forwarded `AgentTool` events against a scripted OpenAI-compatible upstream over SQLite, with
+  live Gemini, Anthropic and OpenAI scenarios.
+
+- **History processors own an `LlmAgent`'s history between model calls** (`adk-agent`,
+  `adk-core`): `LlmAgentBuilder::history_processor` adds an `adk_core::HistoryProcessor` that
+  rewrites the agent's conversation history before each model request of a turn. Its output
+  replaces the history, so a compaction runs once and carries over, while what toolsets,
+  plugins, run hooks and before-model callbacks add still reaches each request once.
+  `adk_core::history::balanced_content_cut` finds a cut over contents that keeps every function
+  response with its call. Reported, with a first implementation, by
+  [@kharkevich](https://github.com/kharkevich) (#1258).
+
+- **Ideate with Meta web UI** (the `ideate_with_meta` example in adk-playground): the Muse showcase
+  gains a served studio with guided spark input, SSE-streamed ideation, an
+  auto-demo inventor wall (eight AI concepts persisted in the browser),
+  per-concept renders, and downloadable invention-brief PDFs.
+
+- **Approval inbox by session** (`adk-core`, `adk-session`, `adk-server`; spec 3.3 §10 C1):
+  `InboxQuery::with_session` and `ApprovalRequestQuery::with_session` list the decisions one
+  session — its application, user and session ID — waits on; `with_user_id` and
+  `with_session_id` set the parts alone. `GET /api/approvals` takes `user` and `session`;
+  `session` needs `app`, names a session of `user` (the caller by default), and never widens
+  the caller's inbox. Every approval store filters in the store: the SQL stores add
+  migrations 3 and 4 (indexed `session_id` and `user_id` columns on
+  `adk_approval_requests`), and the SQL, MongoDB and Neo4j stores' `migrate` fills both for
+  requests stored before them. The conformance suites gain `requests_list_by_session`,
+  `inbox_lists_one_session` and `a_call_held_again_keeps_its_open_request`.
+
+- **`input_validation_persistence` example** (`examples/input_validation_persistence`):
+  `adk-guardrail` input guardrails (`PiiRedactor`, a blocking `ContentFilter`) over SQLite and
+  in-memory sessions and the durable worker, against a scripted OpenAI-compatible server and a
+  live OpenAI or Gemini scenario. It asserts that a redacted message is saved redacted, that a
+  blocked message is never saved, that a recovered run re-screens an unscreened saved turn,
+  that a nested agent's guardrails screen what the root sees, and that a resumed call that ends
+  the turn does not leave a new message unanswered.
+
+- **Agents a person adds, kept by the kernel** (`adk-kernel`): `Kernel::agents()` is the audited
+  agent table of spec 3.3 §5.7. A person adds an agent by hand — `preview`, then `apply` with
+  the preview's digest — or approves one the primary agent suggested with `propose`, a
+  `kernel:agent.create` inbox request the next tick applies only on a person's approval of the
+  same definition, within the suggesting agent's limits then. `AgentRecord`, `AgentDefinition`
+  and `AgentStore` run on in-memory, SQLite, PostgreSQL, Redis, MongoDB, Firestore and Neo4j
+  with `agent_store_conformance_tests!`. An `AgentFactory` (`KernelBuilder::agent_factory`)
+  builds each active agent into a live target table every worker reads, with its progress
+  source attached; the kernel refuses a runner under another kill switch. `pause`, `resume`
+  and `remove` (which ends its work, routines, waiting decisions and follow-ups and keeps a
+  tombstone, so an id is never given again) record `kernel.agent.*` before they act.
+  `GET /api/kernel/agents[/{id}]` and `ControlClient::{agents, agent}` read the table;
+  `KernelEvent::Agent`, `ProcessFilter::target` and `Suspension::Paused` are new. An agent's
+  own daily limit holds its unattended work until the next UTC day, and a chat card for a
+  suggested agent offers "Don't add" only. See `docs/official_docs/kernel/agents.md`.
+
+- **The chat channel contract** (`adk-kernel`, feature `channels`; spec 3.3 §10 K1): the
+  kernel's side of every chat thread, for platform adapters to build on. `ChannelGateway`
+  gives an unpaired account a pairing code and starts nothing, one code per account and at
+  most five waiting per channel, which `adk-rust pair revoke` dismisses; a paired account's
+  message starts a turn as its person, keyed by the platform's message id, and the reply
+  returns to the same thread; "stop all" freezes the kernel and "resume" is refused.
+  `ChannelDoorbell` sends each decision once as a `DecisionCard` carrying the agent, a
+  summary with every argument value masked (newlines and short values included) and the
+  risk, held through quiet time, and only to a person the policy lets answer it; chat
+  answers **Allow once** or **Deny** at low and medium risk only, never a call that moves
+  money (a driver tool declared `financial`, `payments_*`, or `money_tools`), through
+  `ApprovalService::decide` at the card's version, and a second answer is told "decided
+  already". Paired accounts live in a `ChannelBindingStore` (in-memory, SQLite, PostgreSQL,
+  Redis, with `channel_binding_store_conformance_tests!`), accepted with
+  `adk-rust pair accept CODE`. Adapters implement `ChannelSink` and pass
+  `channel_contract_tests!`; `InMemoryChannel` is the test channel. Every chat action writes
+  a `kernel.channel` audit record.
+
+- **`CharterKit` installs a site's jobs on a kernel** (`adk-kernel`, `adk-website`):
+  `adk_kernel::charter::CharterKit` binds each `SiteProcessKind` the product runs to its own
+  target and input (`job`, `job_on`), and `install(builder)` registers the bound kinds' standing
+  triggers in the back-office partition, the KPI tracker as the kernel's `kernel.kpi` process
+  (`KernelBuilder::kpi_tracker`, hourly by default) and the signal sink (`KernelBuilder::signals`);
+  a kind left unbound is a `charter.job_unbound` warning in the kernel's inventory, with the
+  reason `skip` gave. `KernelBuilder::workflow` adds a workflow executor beside the others
+  (`workflows` still replaces them). `adk-website serve` binds its jobs through the kit
+  (`jobs::processes` is the binding table, `SiteProcess::input` replacing `trigger`), so its
+  KPI tracker shows in `ps` and waits out a freeze instead of ticking in a loop of its own, and
+  re-pauses a breached guardrail's jobs at start.
+
+- **Charter, KPIs, signals and earned autonomy in the kernel** (`adk-kernel`, feature
+  `charter`, spec 3.5 §7.10, §7.11): `CharterStore` keeps every AWP 2.0 charter version with
+  the decision that committed it and refuses invalid drafts and approval chains not satisfied
+  by distinct people; `KpiStore` and `KpiTracker` record KPI series with daily and weekly
+  aggregates, keep the measure-only period before a baseline, and pause a job before its next
+  action on a guardrail breach through `JobControl`; `AutonomyLadder` raises a job's autonomy
+  only by an owner's decision and lowers it on breaches, rejections and incidents;
+  `SignalSink` files typed signals as `AgendaOrigin::Signal` agenda items that wake
+  `Wake::Signal` sleepers; `SiteProcessKind` names the site's process kinds. In-memory,
+  SQLite, PostgreSQL and Redis backends with conformance suites.
+
+- **`adk-rust up` and the kernel commands** (`adk-cli`, spec 3.2 §8.1, §8.2): `up` runs
+  the harness as the agent kernel in the foreground — what `serve` builds plus a worker
+  per queue, the scheduler, the process table in `harness.db` or the `--store` backend,
+  a signed audit log per replica and the control plane on the kernel home's socket and
+  under `/api/kernel`; `POST /api/admin/freeze` parks running processes. `attach` (and
+  `adk-rust` with no subcommand while a kernel runs) opens a REPL whose turns the kernel
+  runs, answering held calls inline; `ps`, `top`, `kill`, `suspend`, `resume`,
+  `freeze`, `unfreeze` and `events` reach it over the socket or `--server`; `goal`
+  enqueues on its background queue. A `[kernel]` table in `harness.toml` sets the home,
+  bind and per-queue concurrency, which a workspace file may only lower.
+  `HarnessLauncher::with_kernel` and `HarnessLauncher::shared` give library users the
+  resident form, and the `harness` template's `cargo run -- up` runs it.
+
+- **`harness-kernel` feature** (`adk-rust`, spec 3.2 §8.2): `adk_rust::kernel` re-exports
+  `adk-kernel` and turns on `adk-harness`'s `kernel` glue; it is part of `full`.
+
+- **The consolidation tick** (`adk-kernel`, `adk-harness`, spec 3.2 §7.5, §13 Q1, Q12): with
+  `ProactivityPolicy::consolidation` set and a `Consolidator` registered through
+  `KernelBuilder::consolidator`, the kernel runs a `Maintenance` process
+  (`kernel.consolidation`, no tools) once a partition has new material since the last tick
+  (`min_new_sessions` distilled sessions or `min_new_facts` new facts), `min_interval` has
+  passed and the partition has been idle for `debounce`, outside quiet hours and under
+  `budget_share` of the daily proactive budget and `max_tokens_per_tick`; a bare `schedule`
+  is an explicit setting. `admit_tick` is the gate, `TickInputs` and `TickAdmission` its
+  input and decision. The tick's spend counts toward the partition's proactive budget, and
+  its proposals are agenda items of origin `Consolidation`, which a person approves in every
+  mode. `Harness::consolidator(user)` returns the harness's `HarnessConsolidator`.
+
+- **`ControlClient::bearer_token`** (`adk-kernel`): returns the token the control-plane
+  client sends, so a caller of another route on the same control plane, such as
+  `adk-surface`'s approvals inbox reads, sends the same one.
+
+- **The coordinator's crossings into other partitions' drivers** (`adk-kernel`, `adk-harness`,
+  `adk-cli`; spec 3.2 §7.7, §7.8, §13 Q3, K-I15): `HarnessAgentBuilder::partition_driver_crossings`
+  offers the coordinator each tool another partition's own harness is served, as the crossing
+  `<partition>__<tool>` (`DriverSupervisor::crossing_toolset`), read from the partition table at
+  every listing. Each call is the coordinator's crossing under a non-waivable approval: a read of
+  a tool the manifest classes `read`, with its approved declaration, holds for the rest of the
+  run; every other class is approved one call at a time; a run-wide approval naming such a tool
+  is removed when the run starts. A crossing is classed and governed by the driver policy as the
+  driver tool it wraps, so a stale tool and `publish_public` and `financial` are asked every
+  call. `adk-rust up` with `[[kernel.partitions]]` gives the coordinator every other partition's
+  drivers this way. `examples/harness_kernel`: `k7_driver_crossings` scripted and
+  `live_k7_driver_crossing` through `adk-rust up`.
+
+- **The cron watermark store on MongoDB, Firestore and Neo4j (Alpha)** (`adk-kernel`; spec
+  3.2 §7.4, §13 Q8): `MongoCronWatermarkStore`, `FirestoreCronWatermarkStore` and
+  `Neo4jCronWatermarkStore` behind the `mongodb`, `firestore` and `neo4j` features, taking the
+  client handle the kernel's other stores on that backend take. An advance never moves a
+  cursor back: a `findOneAndUpdate` upsert with `$max` on MongoDB, a read and write in one
+  transaction on Firestore, and one `MERGE` whose `SET` keeps the later cursor on Neo4j.
+  `cron_watermark_store_conformance_tests!` runs on each as part of the `#[ignore]`d live
+  suites of the nightly `durable-stores` job, and the backends stay Alpha until those suites
+  pass there.
+
+- **Cron watermarks** (`adk-kernel`; spec 3.2 §7.4, §7.13): `CronWatermarkStore` keeps where
+  each cron wake source left off, on in-memory, SQLite, PostgreSQL and Redis
+  (`InMemoryCronWatermarkStore`, `SqliteCronWatermarkStore`, `PostgresCronWatermarkStore`,
+  `RedisCronWatermarkStore`), with `cron_watermark_store_conformance_tests!`; a cursor only
+  moves forward. `CronWakeSource::watermarked` plans the ticks missed while no kernel watched
+  with the wake's `MissedFirePolicy` — `skip` the latest only when on time, `fireOnce` the
+  latest, `catchUp(n)` the latest `n` — writing the cursor before each tick goes out, so each
+  missed tick fires once across restarts and replicas. A tenant kernel's cron sources keep
+  their cursors in the tenant's own store (`TenantKernelBuilder::watermark_store`), and
+  `ManagedKernels` refuses a tenant whose watermark store another tenant holds. A missed tick
+  carries `catch_up_rank` and `on_time`, so a cron wake fires only for the missed ticks its own
+  policy picks when wake sets with other policies share an expression.
+
+- **Device pairing for the agent kernel** (`adk-kernel`, `adk-cli`; spec 3.3 §10 K2): a
+  phone, a tray or a remote terminal reaches the control plane with a device token instead of
+  the operator's credentials. `adk-rust pair` issues a ten-minute, twelve-character code; the
+  device claims it at `POST /api/kernel/pairing/claim` and receives `adkd_<id>_<secret>`
+  once. The token opens only the routes its scopes name — `read`, `decide` (low and medium
+  risk), `stop` — never `unfreeze`, and on loopback it is the device, never the operator.
+  Codes and tokens are stored as SHA-256 hashes in the `DeviceStore` (in-memory, SQLite on
+  `harness.db`, PostgreSQL, Redis, with `device_store_conformance_tests!`), which also counts
+  claims for every replica: twenty without a success cancel every waiting code. Devices
+  expire after 90 days by default (1 to 365); `adk-rust pair revoke` removes one at once and
+  ends the event stream it holds open. `adk-rust pair list` shows the paired devices and chat
+  accounts. Pairing never widens the bind. `ControlPlaneConfig::with_pairing`,
+  `pairing::DeviceTokenExtractor`, `control::guard_devices` and `control::claim_router` wire
+  it into a server; every pairing action writes a `kernel.control` record before it takes
+  effect.
+
+- **`[kernel] drivers` in `harness.toml`** (`adk-cli`, `adk-kernel`, spec 3.2 §7.7, §8.2):
+  the user config lists driver manifests — paths to files or directories of them, or inline
+  manifests — and `adk-rust up` mounts them when the kernel starts. Each driver not mounted
+  exactly as written is shown and mounted only once the person approves it at the terminal;
+  one already approved keeps its approval and pinned declarations across restarts, and a
+  workspace's `.adk/drivers/<id>.toml` may only restrict it. The key is no longer reported as
+  unknown. `DriverSupervisor::is_mounted_as` and `DriverSupervisor::mount_at_start` are new.
+
+- **Drivers in the agent kernel** (`adk-kernel`, `adk-harness`, `adk-cli`; spec 3.2 §7.7):
+  MCP servers the kernel supervises as child processes under manifests the user approved.
+  - `DriverManifest` (TOML) names the command, environment, partitions, `sandbox = "os" |
+    "container" | "unsandboxed"`, restart backoff and each tool's `EffectClass` (`read`,
+    `write_local`, `schedule_with_others`, `send_external`, `publish_public`, `financial`,
+    `delete`, `other`); a workspace's manifest may only restrict the user's.
+  - `DriverSupervisor` mounts a manifest as an approval (`kernel.driver.mounted`), runs each
+    driver on its own `McpServerManager` through a stdio launcher on
+    `adk_sandbox::sandbox::sandboxed_command`, recording `Unsandboxed { reason }` where no
+    enforcer runs, with the environment cleared to an allowlist and each `secret://` value
+    minted by the credential broker into a file the server reads through `<NAME>_FILE`.
+    Status changes become `KernelEvent::Driver` and `kernel.driver.*` records.
+  - Each tool's declaration digest is pinned at the first listing after approval; a changed
+    or new tool is stale, `NeedsReapproval`, its standing rules stop matching, and
+    `DriverPolicy` asks before every call of it; `reapprove` pins the new declarations and
+    moves the re-approving person's rules (`HarnessRulePins`).
+  - A driver call answered with a question parks as a held call with its `DriverPark`
+    stored as the run's checkpoint; the decision, in this process or after a kernel
+    restart, re-issues it once (`mrtr`, `task`, `legacy`).
+  - `DriverStore` on in-memory, SQLite, PostgreSQL and Redis with
+    `driver_store_conformance_tests!`; `/api/kernel/drivers` routes and `ControlClient`
+    methods; `adk-rust drivers list|mount|unmount|restart|reapprove`, and `adk-rust up`
+    serves the mounted drivers' tools.
+  - `adk-harness`: `driver_tool_kind` maps a class onto a trusted `ToolKind::External`,
+    `DriverClasses` and `HarnessAgentBuilder::kernel_drivers` attach a partition's drivers,
+    `OriginClasses` and `ToolClassRegistry::with_origin_classes` class tools by an approved
+    declaration, and `HarnessAgentBuilder::add_operator_policy` composes another policy layer.
+
+- **A kernel says what it runs and what it would silently not do** (`adk-kernel`,
+  `adk-website`): `Kernel::inventory()` lists the kernel's targets, standing triggers (each
+  with whether an agent or workflow serves its target), wake sources, the partitions it files
+  signals in and its stores, with a warning for a trigger whose target nothing serves
+  (`kernel.trigger.unserved`), a signal trigger in a partition the kernel files no signals in
+  (`kernel.trigger.signal_unfiled`), a store held in memory (`kernel.store.in_memory`) and a
+  kernel with nothing to run (`kernel.idle`). The kernel logs it at start and serves it at
+  `GET /api/kernel/inventory` to the `operator` scope (`ControlClient::inventory`); a host or
+  kit adds its own warnings with `KernelBuilder::inventory_warning`. With `charter`,
+  `KernelBuilder::signals(store, partition)` registers the partitions a kernel files signals in
+  and `Kernel::signal_sink(partition)` returns the partition's sink on the kernel's agenda, wake
+  router, bus, clock and audit trail; `adk-website serve` files its edge's signals through it
+  (`edge::adapters::KernelSignals::attach` replaces `wake`).
+
+- **A managed definition's drivers on its tenant's kernel** (`adk-kernel`, `adk-harness`; spec
+  3.2 §7.7, §7.8, §7.13, K-I13, K-I15): `TenantKernelBuilder::drivers` gives a tenant its own
+  `DriverSupervisor`. Each driver a definition's partition mounts is proposed in the tenant's
+  approval inbox as a `kernel:driver.mount` request (`DRIVER_MOUNT_TOOL_NAME`) showing the
+  command line, partitions, effect classes, sandbox and secret references, and is mounted only
+  when a person approves it (`TenantKernel::apply_driver_decisions`, every scheduler tick while
+  the kernel runs; `TenantKernelBuilder::driver_approvers` sets who approves). Its tools'
+  declarations are pinned at their first listing. `PartitionHost::drivers` carries the
+  supervisor, so `HarnessResolver` mounts each partition's own drivers and gives the
+  coordinator the definition's other partitions' drivers as crossings. A changed manifest is
+  asked again. Each tenant's drivers run under a home of the tenant's own, and `ManagedKernels`
+  refuses a tenant whose driver supervisor or driver store another tenant holds.
+
+- **The kernel's managed form** (`adk-kernel` feature `managed`, `adk-harness`; spec 3.2
+  §7.13, §10 M1; Experimental, as `adk-managed` is): one kernel per tenant on the managed
+  runtime.
+  - `KernelDef` travels under the `adk.kernel` metadata key of a `ManagedAgentDef`, beside
+    `adk.harness`: wake sets (cron, webhook and queue `Wake`s with `overlap: skip | queue`),
+    a `ProactivityPolicy`, `DriverManifest`s and partitions. `from_agent_def` validates it and
+    refuses what a tenant may not ask for — an unsandboxed driver, pinned declaration digests,
+    a plain credential, the `interactive` queue, a wake on the host's files.
+  - `TenantKernel` runs one kernel over a tenant's `ManagedStores`: each hosted definition as
+    a target, its wake sets as triggers, the definitions' proactivity policy with the
+    consolidation tick off unless a definition turns it on (§13 Q1), and the tenant's approval
+    service waking a parked process. It opens no control plane of its own.
+  - `KernelResolver` (`TenantKernel::resolver`) is the `AgentResolver` the tenant's runtime is
+    built with: it hosts each definition carrying a kernel block on the tenant's kernel, its
+    agent built by the operator's resolver, such as `HarnessResolver`.
+  - `ManagedKernels` holds a host's tenants and refuses a tenant whose stores another holds.
+  - `HarnessAgentBuilder::agenda_handle` puts a harness's `propose_followup` items on a
+    tenant kernel's agenda; `adk-harness`'s `managed` feature turns on `adk-kernel/managed`
+    when `kernel` is on.
+
+- **Signal wakes in managed definitions** (`adk-kernel`): a `KernelDef` wake set takes a
+  `signal` wake, hearing a kind in its own partition or one the block declares. With the
+  `charter` feature, `TenantKernelBuilder::signal_store` and `TenantKernel::signal_sink` file a
+  tenant's signals and wake its kernel across restarts; a signal-started run stays
+  unauthenticated and starts with the definition's input. A definition with a signal wake is
+  refused on a tenant without a signal store, and `at` and `budgetReplenished` wakes are refused
+  with what to use instead.
+
+- **The partition store on MongoDB, Firestore and Neo4j (Alpha)** (`adk-kernel`; spec 3.2
+  §7.8, §13 Q8): `MongoPartitionStore`, `FirestorePartitionStore` and `Neo4jPartitionStore`
+  behind the `mongodb`, `firestore` and `neo4j` features, taking the client handle the
+  kernel's other stores on that backend take. `partition_store_conformance_tests!` runs on
+  each as part of the `#[ignore]`d live suites of the nightly `durable-stores` job, and the
+  backends stay Alpha until those suites pass there.
+
+- **Partitions and crossings** (`adk-kernel`, `adk-harness`, `adk-core`; spec 3.2 §7.8,
+  §13 Q3, K-I15): areas of a user's life or teams kept apart, each run by a harness of its
+  own, with work across them only through the coordinator and under approval.
+  - `Partition` (class, tenant, mode, memory scope, drivers, quotas, quiet hours,
+    `CrossPartition`, blocked crossings) in a `PartitionStore` on in-memory, SQLite, PostgreSQL and Redis, with
+    `partition_store_conformance_tests!`; `Partitions` writes `kernel.partition.created` and
+    `kernel.partition.changed` and keeps the crossing ledger.
+  - `HarnessAgentBuilder::partition` builds a partition's harness: its mode, its class and
+    tenant on every agent's principal through the runner's identity source, every long-term
+    fact and its working notes in the partition's memory scope (no user-wide fact is read or
+    written), the kernel's drivers its own list names and whose manifests serve it
+    (`partition_drivers`; any other driver is invisible), and `partition_memory_search` and
+    `partition_memory_remember` to reach another partition's facts.
+  - `PartitionPolicy` denies a request reaching another partition unless the coordinator
+    (`partition_coordinator`) makes it, then requires an approval no standing rule, expiring
+    rule or run-wide approval gives, and audits it as `kernel.partition.crossing`. The unit of
+    approval is the crossing fingerprint within one run: an approved read lets the
+    coordinator's identical reads through for the rest of the run, writes are asked each time,
+    and the next run asks again. `CrossingTool` offers the coordinator another partition's
+    driver or session tool.
+  - The prompt names the crossing and offers "allow this read of *X* for this run", "deny" and
+    "deny and block crossings to *X* from this partition" (`ApprovalPrompter::prompt_crossing`,
+    `CrossingPrompt`, `CrossingAnswer`).
+  - `KernelBuilder::partition_agent` and `Harness::host_partition` host each partition's
+    harness as targets bound to the partition; a process of another partition cannot run them
+    or continue their sessions. `GET`/`POST /api/kernel/partitions` and
+    `POST /api/kernel/partitions/{id}/mode`, with `ControlClient::{partitions, put_partition,
+    set_partition_mode}`.
+  - Approved reads are kept per run (`CrossingRun`) apart from the append-only ledger: a
+    durable run's in the `PartitionStore`, released when the kernel's worker finishes it; an
+    invocation's in memory, released when it ends. A driver tool reused as a read must also
+    declare itself read-only, so `Financial` and `PublishPublic` calls are never reused.
+  - A partition's quotas and quiet hours apply beside the kernel's at admission, at spawn, to
+    follow-ups and to the consolidation tick: each quota the lower one, every window held.
+  - A partition's harness marks the sessions it runs (`PARTITION_STATE_KEY`) and refuses one
+    another partition's harness ran (`harness.partition_session`); its consolidation tick
+    works on the partition's facts only; its `propose_followup` items are on the partition's
+    agenda and run on its harness.
+  - The daily review (`ReviewReport::crossings`, `crossing_remedies`) reports crossings that
+    recur, with partition membership as the remedy, in the `KernelEvent::Review` and the
+    `kernel.review` record.
+  - `adk-rust up` with `[[kernel.partitions]]` and `coordinator` in the user config runs one
+    harness per partition (`adk-rust@<partition>`), with long-term memory on for partitions
+    and a consolidation tick per partition in Ask or Auto that distils only that partition's
+    sessions; `adk-rust partitions [list|add|set-mode P MODE]` lists and changes the table
+    (`adk-cli`).
+  - `examples/harness_kernel`: K7 scripted (`k7_partitions`) and live through `adk-rust up`
+    (`live_k7_partitions`).
+  - `KernelBuilder::partition_progress_source`: each partition's own progress source, which
+    the kernel asks for its processes' goal progress, loop-guard verdicts and usage and hands
+    the process table and the ledger; `host_partition` registers each partition's harness, so a
+    partition's harness writes its ledger rows in its partition rather than `default`. Two
+    sources for one partition are refused at `build`.
+  - `/proc` observations per partition: a partition's harness is the audience of its own
+    partition's observations only, and remembers a confirmed one in the partition's memory
+    scope; `adk-rust up` registers each partition's harness for its partition.
+  - The managed form: `KernelDef::coordinator` beside `partitions`, `PartitionDef::to_partition`,
+    and one agent per partition on a tenant's kernel through
+    `TenantKernelBuilder::partition_resolver` (`PartitionAgentResolver`, `PartitionHost`;
+    `HarnessResolver` implements it) over the tenant's own partition table
+    (`TenantKernelBuilder::partition_store`, `TenantKernel::partitions`,
+    `TenantKernel::host_partitions`); `ManagedKernels` refuses a tenant whose partition store
+    another tenant holds.
+  - `PolicyCall::durable_run_id` (`adk-core`): the governed path tells a policy which durable
+    run a call belongs to.
+
+- **Device kinds, server routes for devices and device attachments** (`adk-kernel`; spec 3.3
+  §7.2, §10 K2): a pairing code carries the kind of the device it pairs — `DeviceKind::Phone`,
+  `Terminal` or `Tray`, set by the issuer (`IssueCode::with_kind`, `IssueRequest.kind`,
+  `adk-rust pair --kind`) and never by the claim — and a device's requests carry it in
+  `DEVICE_KIND_METADATA`; a device paired without one is a remote terminal.
+  `Pairing::with_device_routes` opens a server's own routes to devices after the kernel's
+  `device_scope_for`, and the device guard checks the risk of, and records, the kernel's own
+  decide route only. `DeviceStore` keeps `DeviceAttachment`s beside a device or a person
+  (`put_attachment`, `put_attachment_if_absent`, `attachments`, `remove_attachment`,
+  `remove_attachments`) on the in-memory, SQLite, PostgreSQL and Redis stores, with
+  conformance cases; revoking a device removes them. `Pairing::until_device_ends` ends a
+  device's open streams with it, and `Kernel::quiet_until` gives the end of the quiet time
+  holding a moment in an area, with changes made while the kernel runs.
+
+- **The kernel's agenda and scheduling** (`adk-kernel`, `adk-harness`; spec 3.2 phase 2):
+  the agent proposes its own follow-up work, under control, and a human turn preempts
+  background work.
+  - `Kernel::agenda` returns the `Agenda`: `propose`, `approve`, `reject`, `schedule`,
+    `list`. An `AgendaItem` goes `proposed` → `approved` → `scheduled` → `running` →
+    `done`, or `rejected` or `expired`, and runs as a `Proposed` process whose parent is the
+    proposing run. `ProactivityPolicy` (`KernelConfig::proactivity`) routes proposals by the
+    partition's mode — held in ReadOnly and Plan, to the approvals inbox as a
+    `kernel:agenda` request with approve, edit and reject in Ask, scheduled in Auto — and
+    rejects one past `max_proposed_open` or the daily proactive budget with a reason on the
+    bus. An item from the consolidation tick waits for a person in every mode.
+  - `AgendaStore` on in-memory, SQLite, PostgreSQL and Redis, with
+    `agenda_store_conformance_tests!`; `ConsolidationTick` holds the tick's settings.
+  - Admission at every claim: per-partition `Quotas` (`max_running`, `max_queued`,
+    `daily_spend_cap`), `QuietHours` for proactive and maintenance processes (through
+    `not_before` for agenda items), cost-aware admission against the day's spend with
+    `BudgetReplenished` wakes, and preemption of the youngest background process when an
+    interactive one finds its partition at quota; a held process sleeps with a
+    `kernel.admission` label saying why.
+  - `KernelEvent::Agenda`, `kernel.agenda.*` audit records, and `GET /api/kernel/agenda`
+    with `POST …/{approve,reject,schedule}` (operator scope, `kernel.control` records) and
+    the matching `ControlClient` calls.
+  - A daily review on the maintenance tick (`ProactivityPolicy::review_period`, 90 days):
+    standing rules with no expiry older than the period, with a renewal ask, and sleepers and
+    freeze-parked processes older than it, as `KernelEvent::Review` and one `kernel.review`
+    record; it changes nothing. Rules are read through `StandingRuleSource`, which
+    `Harness::kernel` sets from the harness's rule store.
+  - With the `kernel` feature, the harness declares `propose_followup { title, rationale,
+    when?, steps? }`, class `Todo` in every mode; the follow-up runs in its own session in
+    the proposing session's mode.
+  - A sleeper's cron wake is fired by the kernel on its clock, and a process spawned
+    asleep on a cron wake recurs: after each run its successor sleeps on the same set.
+  - `adk-cli`: `adk-rust agenda [list|approve|reject|schedule --at|--cron]`, `nice PID
+    QUEUE`, `wake --file|--cron|--webhook -- "task"`; `adk-rust up` keeps the agenda in
+    `harness.db` or the `--store` backend, keeps long-term memory on, runs the consolidation
+    tick in its Ask and Auto partitions (`--no-consolidation` turns it off), and reads
+    `[kernel] quiet_hours`, `[kernel.proactivity]`, `[kernel.quotas]` and
+    `[kernel.consolidation]` from `harness.toml`, which a workspace may only restrict;
+    `adk-rust memory list --source consolidation` and `memory undo TICK`.
+
+- **`/proc`: the kernel's content-free activity ledger, baselines and observations**
+  (`adk-kernel`, `adk-harness`, `adk-cli`; spec 3.2 §7.10, K10).
+  - `adk_kernel::proc` (feature `proc`, on by default): one append-only ledger of
+    `ts, partition, agent, kind, effect, duration_ms, subject_hash, meta, trace_id` rows.
+    `Ledger` refuses anything but labels, counts and durations, and stores what an activity
+    was about only as an HMAC under a per-kernel `LedgerKey` kept in the kernel home
+    (`ledger.key`). `LedgerStore` on in-memory, SQLite, PostgreSQL and Redis
+    (`InMemoryLedgerStore`, `SqliteLedgerStore`, `PostgresLedgerStore`, `RedisLedgerStore`)
+    with `ledger_store_conformance_tests!`.
+  - `KernelBuilder::ledger` writes a row for every `KernelEvent` but `Health` and hands the
+    ledger to the hosted runtime through `ProgressSource::attach_ledger`; under its
+    `kernel` feature the harness writes each run's `intent` and tool calls (effect class,
+    duration, hashed fingerprint) and its audit records (`turn` from `harness.spend`,
+    `loop_guard`, `approval`, `rejection`, `denial`, `held`) through `LedgerAuditTap`.
+  - `GET /api/kernel/proc/ledger` (operator only, paged by `seq`, `?format=jsonl` writes the
+    JSONL `cargo adk eval --ledger` reads, each read recorded as `kernel.control`),
+    `/api/kernel/proc/baselines` and `/api/kernel/proc/observations`, with
+    `ControlClient::{ledger, baselines, observations}`.
+  - Feature `proc-baselines` (off in `adk-kernel`, on in adk-cli and the umbrella's `full`):
+    the maintenance tick enqueues one `kernel.proc` `Maintenance` process per local day,
+    which runs `adk-eval`'s ledger statistics per partition — 28-day baselines, the 14-day
+    warm-up, the 7- and 14-day deviation test, two dimensions or one for ten days, a 7-day
+    cooldown — and records each `Observation` as a neutral question: worded by a model
+    (`LlmPhraser`, within `BaselinePolicy::daily_budget`) only after the deterministic
+    detection, else by the kernel's template; `KernelEvent::Observation` and the
+    `kernel.observation` audit record name its dimensions and windows, never a value.
+  - Observations are asked, not scheduled: in a partition with an `ObservationAudience`
+    (`KernelBuilder::observation_audience`), each is an `AgendaOrigin::Observation` agenda
+    item that needs a person in every mode, Auto included, and never becomes a process.
+    `agenda approve` confirms it — the item is `Done` with its `AgendaAnswer`, and the
+    audience remembers its statement (`Observation::statement`) as a `Known` fact — and
+    `agenda reject` closes it with nothing remembered; `agenda schedule` is refused.
+    `adk_harness::Harness::observation_audience` (`HarnessObservations`) remembers a
+    confirmation as a user-wide `Preference` fact with source `UserConfirmed`.
+  - `adk-rust proc [ledger|baselines|observations]`, with `proc ledger --export FILE`;
+    `adk-rust up` keeps the ledger beside its other stores, words observations with the
+    harness's model, and puts them to its user when long-term memory is on.
+
+- **Quiet hours in a named time zone, and the agenda newest first** (`adk-kernel`):
+  `QuietHours::time_zone` (`"timeZone": "Europe/London"` on the wire) reads a window in an
+  IANA time zone, so a window saved from the home keeps its local times when the clocks
+  change, where a fixed `utcOffsetMinutes` moves it by an hour; `GET /kernel/agenda` takes
+  `newestFirst=true` and `after=<item>` (`AgendaQuery::newest_first`, `AgendaQuery::after`),
+  so a surface reads the newest items however many older ones the store keeps. Spec 3.3
+  §5.1, §10 K3.
+
+- **`adk-rust up --install`, `--uninstall` and `--print`: the kernel as a service** (`adk-kernel`,
+  `adk-cli`; spec 3.2 §7.12, §10 W3): `up --install` keeps `adk-rust up` running as the user —
+  a launchd agent on macOS, a systemd user unit on Linux, a Windows service under the user's
+  account — writing its output to the owner-only `<home>/kernel.log` and restarting it when it
+  fails; `--uninstall` removes it and keeps the home; `--install --print` renders the
+  definition without installing. The service runs the typed command line with `--home` and
+  `--dir` pinned and refuses secrets (`--api-key`, `--auth-token`, a `--store` URL with a
+  password, a non-loopback bind). On Windows it grants the account "Log on as a service",
+  checks the password (`ADK_SERVICE_PASSWORD` or a prompt) and restarts after 5, 10 and 30
+  seconds. `adk_kernel::service` holds `ServiceDefinition` (rendered for any platform on any
+  platform), `install`, `uninstall`, `stop_requested` and the Windows `run_as_service`;
+  `Kernel::shutdown_on_signal` also returns on a Windows service stop. The
+  `Kernel Service` workflow installs, kills, restarts and removes the service for real on all
+  three platforms.
+
+- **The kernel's control plane on a named pipe on Windows** (`adk-kernel`; spec 3.2 §10 W2):
+  `ControlPlane` serves `\\.\pipe\adk-rust-kernel-<tag>` (`ControlPlaneConfig::pipe_name`)
+  where Unix has the socket, `ControlClient::connect_local` finds it and `ControlClient::pipe`
+  reaches it, so `adk-rust ps`, `attach` and the other control commands no longer need
+  `--server` on Windows. `ControlTransport::Pipe` names it in `kernel.control` records.
+
+- **The kernel's stores on MongoDB, Firestore and Neo4j (Alpha)** (`adk-kernel`, `adk-rust`;
+  spec 3.2 §7.1, §13 Q8).
+  - Features `mongodb`, `firestore` and `neo4j` on `adk-kernel`: `ProcessStore`,
+    `AgendaStore`, `DriverStore` and `LedgerStore` on each backend
+    (`MongoProcessStore`, `MongoAgendaStore`, `stores::MongoDriverStore`,
+    `proc::MongoLedgerStore`, and the `Firestore*` and `Neo4j*` stores beside them). Each
+    feature also turns on the same backend of `adk-session`'s run, schedule and governance
+    stores, and every store takes the client handle those take (`from_database`,
+    `from_db`, `from_graph`).
+  - Labelled **Alpha** in `STABILITY.md`, the crate README and the kernel docs until each
+    store's conformance suite passes against a live server in CI. The suites are `#[ignore]`d
+    tests (`tests/store_conformance_{mongodb,firestore,neo4j}.rs`) that the nightly
+    `durable-stores` job runs against a MongoDB replica set and standalone server, Neo4j 5
+    and the Firestore emulator; `gh workflow run ci-nightly.yml -f job=durable-stores` runs
+    that job alone.
+  - The umbrella's `mongodb-session`, `firestore-session` and `neo4j-session` features turn
+    on the same backend of `adk-kernel` when `harness-kernel` is enabled.
+  - New page: [Kernel store backends](docs/official_docs/kernel/backends.md).
+
+- **One bundle of every kernel store, and kernels that refuse to forget** (`adk-kernel`,
+  `adk-cli`, `adk-website`): `adk_kernel::stores::KernelStores` holds every stateful store a
+  kernel keeps — runs, schedules, approvals, action and spend ledgers, the kill switch,
+  processes, agenda, partitions, cron watermarks, added agents, devices, control settings,
+  drivers, the activity ledger, chat pairings and the charter stores (`charter::CharterStores`)
+  — opened together with `KernelStores::open(url)` on `memory:`, SQLite, PostgreSQL, Redis,
+  MongoDB, Neo4j or Firestore, or from a pool or client (`from_sqlite_pool`,
+  `from_postgres_pool`, `from_redis_client`, `from_mongo_database`, `from_neo4j_graph`,
+  `from_firestore_db`). Devices, control settings, chat pairings and the charter stores have no
+  MongoDB, Firestore or Neo4j backend yet; a bundle there keeps them in memory and names them
+  (`in_memory_stores`). `KernelBuilder::stores` and `TenantKernelBuilder::stores` take the
+  bundle, a store set on the builder winning, and mirror the kill switch over its governance
+  store. A kernel now warns about each stateful store it keeps in memory because none was given
+  (in its start-up inventory); `KernelBuilder::require_durable()` refuses to build instead,
+  naming each store and the setter that fixes it, and `Kernel::store_uses()` reports where every store came from.
+  `adk-rust up` (unless `--ephemeral`) and `adk-website serve` take the bundle and require
+  durable stores, so the served site's kill switch and control-plane settings now survive a
+  restart too. `adk-website`'s store bundle is `deploy::SiteStores`, with the kernel's under
+  `kernel`. `adk-kernel`'s `redis` feature turns on `adk-session/redis`.
+
+- **Kernel routes for the home's Today and "Agent Memory and Rules"** (`adk-kernel`,
+  `adk-cli`; spec 3.3 §10 K3, K4, K5):
+  - **Settings while the kernel runs**: `GET /api/kernel/settings[/{partition}]` and
+    `POST /api/kernel/settings/{partition}/{quiet-time,spending-limit,mode}` read and change
+    each area's quiet time, daily spending limit and mode. A change replaces the start value
+    for its area, is recorded as `kernel.control` with `from` and `to`, and takes effect from
+    the agents' next step: admission reads it at every claim, work it held for quiet time or
+    the budget is woken to be decided again, and `adk-rust up` gives each harness a mode store
+    that reads the area's mode.
+  - **While you were away**: `GET /api/kernel/away`, `POST /api/kernel/away/seen` and
+    `GET /api/kernel/away/lines/{seq}` read the `/proc` ledger after a cursor per device —
+    counts, spend, whether quiet time was respected, one line per event linked to its ledger
+    row — exact across restarts.
+  - **Memory and record**: `GET /api/kernel/memory` lists facts with provenance ("You said
+    this" for the person's own words and a confirmed guess, "A guess") and `POST /api/kernel/memory/facts/{id}/{confirm,fix,forget}`
+    and `POST /api/kernel/memory/undo` correct them through a `MemoryBook`;
+    `GET /api/kernel/record` and `GET /api/kernel/record/check` read the latest actions and
+    check the signed audit log as `adk-rust audit verify` does, through a `RecordBook`.
+  - Reading needs the `operator` scope or a device's `read`; changing a setting or a memory
+    needs the `operator` scope and no device token. Settings and cursors live in the new
+    `ControlStore` (in-memory, SQLite on `harness.db`, PostgreSQL, Redis, with
+    `control_store_conformance_tests!`); `ControlClient` has a typed method per route.
+
+- **Per-unit daily caps and partition token caps** (`adk-kernel`, `adk-harness`): the kernel's
+  daily totals per process and partition hold model calls, total tokens and usage per
+  `UsageUnit` beside cost. `SpendDelta` and `RunUsage` carry them (`with_model_calls`,
+  `with_total_tokens`, `with_units`), the harness reports each session's tokens and units from
+  its run budgets, and `ProcessStore::usage` returns `UsageTotals` on every backend (in-memory,
+  SQLite, PostgreSQL, Redis, MongoDB, Firestore, Neo4j; a required method, with the
+  `usage_sums_counters_by_day_and_scope` conformance case and a new `adk_kernel_usage` table on
+  SQLite and PostgreSQL). `Quotas::daily_caps` (`dailyCaps`, `with_daily_cap`) caps a
+  partition's daily usage of a unit: admission holds background and proactive work at a reached
+  cap until `BudgetReplenished`. The daily proactive budget's `max_model_calls` and
+  `max_total_tokens` are now per-partition daily caps, enforced by admission, the consolidation
+  tick gate and agenda proposals. `SpendDelta` and `RunUsage` are no longer `Copy`.
+
+- **A woken process reads the event that woke it** (`adk-kernel`, `adk-server`): a sleeper
+  the `WakeRouter` wakes, and a run a `Trigger` spawns, start their turn with the wake's
+  source, key, time and payload as user content, after the run's own input. Before, the
+  event was recorded only on the `kernel.wake` run and the turn re-ran its fixed prompt.
+  - `WakeReason` holds the reason, its payload cut to `WAKE_PAYLOAD_LIMIT` (4096 bytes of
+    compact JSON) with a truncation marker; the `kernel.wake` run keeps the whole payload.
+    The router records it on the process row (label `kernel.woke`), so it survives a
+    kernel restart on every `ProcessStore` backend.
+  - The payload is presented as delimited data in a user message, so
+    `Agent::screen_user_input` and the input guardrails screen it; it never joins the
+    agent's instruction.
+  - `WorkerHooks::wake_input` (default `None`) is the hook a `DurableWorker` reads the
+    reason through; `WakeReasonHooks` implements it for a worker composed without a
+    `Kernel`. A session that already holds the wake is not told it again.
+  - `Wake::At`, an expiry with `ExpiryAction::Run` and the file reconcile on start tell
+    the turn the time or the changed path.
+
+- **Outbound webhook sink on the kernel's event bus** (`adk-kernel`, spec 3.2 §7.6):
+  `WebhookSink` posts the events an `EventFilter` selects (by default every type but
+  `health`) to an `https` endpoint, or plain `http` on loopback, signed with Standard
+  Webhooks signatures under one `webhook-id` per event. Deliveries retry under a
+  `RetryPolicy`, end undeliverable events at a `DeadLetterSink`, and run at most
+  `with_max_in_flight` at once, so a slow receiver never blocks the bus. `EventKind`,
+  `KernelEvent::kind` and `EventSink::emit_record` (the event with its cursor) are new.
+
+- **Durable worker lifecycle hooks and suspend path** (`adk-server`, spec 3.2 §10 S1):
+  `DurableWorker::with_hooks` registers `WorkerHooks` whose `on_claim`, `on_park` (with a
+  `ParkReason`) and `on_finish` run after each store write the worker makes.
+  `DurableWorker::suspend` and `WorkerHandle::suspend` stop an agent run at its next
+  model-call boundary and park it `Waiting` on its `Session` checkpoint until woken; the
+  claim after a wake resumes the session on any worker without executing a completed call
+  again, and `request_cancel` still finishes the run `Cancelled`.
+
+- **Run store conformance case for parked runs** (`adk-core`): `run_store_conformance_tests!`
+  gains `parked_run_keeps_its_checkpoint`, the store sequence the suspend path relies on,
+  checked on every backend.
+
+- **`Launcher` run configuration, identity and handlers** (`adk-cli`):
+  `with_run_config(RunConfig)` configures console runs and merges with
+  `with_streaming_mode`, which no longer replaces the whole configuration;
+  `with_tool_policy` and `with_confirmation_handler` take precedence over the same fields of
+  the run configuration. `with_user_id` replaces the fixed `"user"`, `with_session_id`
+  resumes a session or creates it under that id, and `with_console_command` registers a
+  `ConsoleCommand` slash command that `/help` lists. For serve mode,
+  `with_approval_service` mounts `/api/approvals` with its expiry ticker and
+  `with_background_runs` mounts `/api/runs`. `build_app` now builds through `ServerBuilder`
+  (same routes as before) and returns a configuration error while a tool policy is set,
+  since the server would run without it. `adk-cli` enables the `approvals` and `background`
+  features of `adk-server`.
+
+- **`Llm::data_locality`** (`adk-core`, `adk-model`, `adk-mistralrs`): a model says where a
+  call's request data goes — `DataLocality::InProcess`, `Loopback` or `Remote` (the default).
+  mistral.rs models are `InProcess`; `OpenAICompatible`, `OpenAIClient`,
+  `OpenAIResponsesClient` and `OllamaModel` at `localhost` or a loopback address are
+  `Loopback`, except Ollama cloud models, which the local server forwards. `MeteredLlm`,
+  `OpenCodeClient` and the harness, ACP and benchmark wrappers forward it, and `FallbackLlm`
+  reports the least local model of its chain. `DataLocality::of_url` classifies a base URL, and
+  `ScriptedLlm::with_data_locality` stands in for a local model in tests.
+
+- **Keyless long-history benchmark** (`adk-bench`): `long_history` drives an `LlmAgent` through
+  `Runner` with a scripted, zero-latency model for N turns or N tool iterations and reports the
+  per-step CPU time on a short and a full history, its growth, and peak RSS
+  (`cargo run -p adk-bench --release --example long_history -- turns 1000`). An allocation test
+  in the PR suite fails when a history window stops bounding a turn or a turn copies the
+  history more often.
+
+- **Managed sessions run on the durable runtime** (`adk-managed`): every turn runs under a
+  `DurableRunStore` run on a per-session queue; a turn waiting on a custom tool result or a
+  confirmation parks its run until `DurableConfig::pending_expiry` (five minutes by
+  default), enforced by the store. The client's answer is recorded in an `ApprovalStore`
+  and wakes the run, through any runtime instance over the same `ManagedStores`; an
+  approval service set with `ManagedStores::with_approval_service` decides confirmations
+  instead. A runtime instance rebuilds a stored session the first time a method names it,
+  and `DefaultManagedAgentRuntime::recover` hosts every stored session with a run in
+  progress or parked. New: `ManagedStores`, `DurableConfig`, and
+  `DefaultManagedAgentRuntime::{with_stores, with_state_store, with_durable_config,
+  durability, stores, recover}`.
+
+- **`SessionServiceStateStore`** (`adk-managed`): keeps managed session state in any
+  `SessionService` backend, writing only the events added since the previous save.
+
+- **Model provider features** (`adk-managed`, `adk-rust`): `gemini`, `openai`,
+  `anthropic`, `ollama`, and `all-providers` let `DefaultModelResolver` build those
+  providers, and OpenAI-compatible endpoints under `openai`, with
+  `DefaultModelResolver::with_api_key` in place of the environment. The umbrella crate's
+  provider features enable them alongside `managed-runtime`.
+
+- **Agents served over MCP** (`adk-server`, `adk-tool`): `adk_server::mcp::McpAgentHost`
+  (feature `mcp`, experimental) publishes agents as MCP tools over stdio and Streamable HTTP.
+  Each call is a durable run; a client that declares the tasks extension (SEP-2663) follows it
+  as a task through `tasks/get`, `tasks/update` and `tasks/cancel`, and the task survives a
+  server restart. A held tool call is asked as a form elicitation keyed to the call's
+  fingerprint, and the answer resumes it through the approval service or store; a stale answer
+  is refused. Clients without tasks are asked through `input_required` (MCP `2026-07-28`) or
+  `elicitation/create`. `RequestContextCallers` resolves callers with the server's
+  `RequestContextExtractor`. In `adk-tool`, `McpServer` gains `McpTaskHost`, `local_caller`, a
+  stdio transport, and `Task` and `InputRequired` executor outcomes; `McpHttpClientBuilder`
+  gains `with_task_support`.
+
+- **`mcp_close` example** (`examples/mcp_close`): `Runner::close` on an `LlmAgent` with MCP
+  toolsets — a stdio server process exits (also on live Gemini), a Streamable HTTP session
+  ends, composed toolsets close their members, a closed toolset does not reconnect, closing
+  is bounded, and a shared `McpServerManager` keeps its servers until `shutdown`.
+
+- **`McpComputerActuator` drives a desktop through computer-use-mcp's plain tools**
+  (`adk-computer-use`): a `ComputerActuator` for `ComputerUseToolset` that performs each action
+  with the server's `screenshot`, `click`, `mouse_move`, `scroll`, `type`, `key`, `hold_key`
+  and `cursor_position` tools, plus drag and mouse down/up where its profile lists them. It
+  converts the model's screenshot pixels to screen points with the mapping each screenshot
+  states, and offers only the actions the server lists, so every desktop action takes the
+  governed tool path. The docs note that `ComputerUseMcpRuntime` calls governed tools no
+  released computer-use-mcp serves.
+
+- **`McpDiscoveryLimits`** (`adk-tool`): bounds each MCP catalog listing (`tools/list`,
+  `resources/list`, `resources/templates/list`, `prompts/list`) to `max_pages` pages
+  (default 64) and an overall `timeout` including reconnects (default 30 seconds), and
+  fails a listing whose server repeats a cursor. Set it with `with_discovery_limits` on
+  `McpToolset`, `McpServerManager`, `ConnectionRefresher`, and `SimpleClient`.
+
+- **`Tool::annotations`** (`adk-core`, `adk-tool`): returns the behaviour annotations a
+  tool's publisher declared, `None` by default. MCP tools return the server's `annotations`
+  object, so policies and callbacks can read `title`, `destructiveHint`, and
+  `openWorldHint`, and their `effect()` follows it: `readOnlyHint` gives
+  `ToolEffect::ReadOnly`, `idempotentHint` gives `ToolEffect::Idempotent`, and anything else
+  `ToolEffect::NonIdempotent`. `PrefixedToolset` and `McpServerManager`'s prefixed tools
+  forward it.
+
+- **Elicitation scopes and per-server MCP handlers** (`adk-tool`; spec 3.1 §10 T1, T2):
+  `ElicitationScope` and `ElicitationScopes` mirror `SamplingScopes` — `McpToolset`
+  registers the scope of each in-flight tool call and the connection's handler answers an
+  elicitation or a sampling request inside it, so a handler reads the (app, user, session,
+  run id) of the call that triggered the request through `ElicitationScope::current()`;
+  `McpToolset::with_elicitation_scope` sets the fallback. `McpServerManager::
+  with_server_elicitation_handler` and `with_server_sampling_handler` set handlers for one
+  server, preferred over the shared ones.
+
+- **`mcp_hardening` example** (`examples/mcp_hardening`): an `LlmAgent` with `McpToolset`
+  and `McpServerManager`, run through a `Runner` against scripted MCP servers that page
+  without end, cycle cursors, repeat or mangle tool names, hang, collide on prefixed names,
+  or answer HTTP 500, asserting the discovery bounds, name checks, annotations, reconnect
+  rules, cache invalidation, and tool filter, plus one live Gemini turn.
+
+- **Park-mode calls on a managed MCP server, in the caller's run** (`adk-tool`):
+  `McpServerManager::call_tool_resumable(id, ctx, name, arguments)` calls a tool the way
+  `McpToolset::call_tool_resumable` does, ending at the server's first question with
+  `McpCallOutcome::Parked`, and `McpServerManager::reissue_parked_call_for(ctx, parked,
+  responses)` re-issues a parked call. Both run in the scopes the agent's call `ctx`
+  belongs to, as a tool call does: sampling requests the server sends meanwhile count
+  against that run's budget and spend ledger, and elicitations belong to the call. The
+  kernel's drivers call through them. Spec 3.2 §7.7, §10 T2.
+
+- **Parked MCP calls survive a restart by re-issue** (`adk-tool`): `ParkedMcpCall` is the
+  serializable form of a call waiting for input — server ID, tool name, arguments, call ID,
+  the server's `requestState`, the input requests and their digest, the input rounds taken,
+  and a `kind` of `mrtr`, `task { taskId }` or `legacy`. `McpToolset::call_tool_resumable`
+  ends a call at its first question with `McpCallOutcome::Parked`, a handler answering in
+  process reads the call with `ParkedMcpCall::current()`, and `McpToolset::reissue` (or
+  `McpServerManager::reissue_parked_call`) resumes it: a new `tools/call` with
+  `inputResponses` and the stored `requestState`, `tasks/get` answered through
+  `tasks/update` for a task, and for a legacy call a second run only when the tool is
+  retry-safe (otherwise `tool.mcp.not_run`). A re-issue answered with new questions parks
+  again under `max_input_rounds`; in-process answering stays the fast path. Spec 3.2 §10 T2.
+
+- **MCP server for ADK-Rust tools** (`adk-tool`, feature `mcp-server`, experimental): `McpServer`
+  publishes a set of `Tool`s over MCP Streamable HTTP (spec 3.5 §7.9). Each tool's name,
+  description and schemas become its MCP definition and its `ToolEffect` sets the
+  `readOnlyHint`, `idempotentHint` and `destructiveHint` annotations. Every call goes through an
+  `McpCallExecutor` hook that can refuse it, with the caller an `McpCallerResolver` resolves from
+  the HTTP request. `McpRouterBuilder` returns an `axum::Router` that bounds bodies, answers
+  malformed JSON-RPC with standard error codes, binds sessions to their caller and serves the
+  MCP Server Card (SEP-2127) at `{endpoint}/server-card`, an AI Catalog at
+  `/.well-known/ai-catalog.json` and the card's `/.well-known/mcp/server-card.json` alias.
+
+- **MCP server status transitions and stdio launcher** (`adk-tool`):
+  `McpServerManager::subscribe_status_transitions` delivers every `ServerStatus` change as a
+  `ServerStatusTransition { id, from, to }` on a broadcast channel, in order, wherever the
+  manager records it — starts, stops, restarts, the monitor's crash and auto-restart handling,
+  updates, enable, disable and shutdown; `FailedToStart` after the restart policy's attempts is
+  the exhausted state. `with_stdio_launcher` takes a
+  `Fn(&McpServerConfig) -> Result<tokio::process::Command>` that builds each stdio server's
+  command in place of the configured one, for example inside an OS sandbox; without it the
+  configured command, arguments and environment are spawned as before. Spec 3.2 §10 T1.
+
+- **Media calls are metered by unit** (`adk-core`, `adk-model`, `adk-audio`, `adk-agent`,
+  `adk-realtime`): `UsageUnit` and `UsageVector` count usage per unit (tokens, images, audio and
+  video milliseconds, characters, pages, requests) and `UnitRate` prices a unit in micro-USD.
+  `ModelCallScope::meter` and `meter_usage` meter a call billed in units — the spend hold covers
+  `UsageCall::max_cost_micro_usd` before the call is sent, `MeteredUsage` commits its cost, and
+  the run budget counts the cost, tokens and units (`BudgetTracker::units`); a call with no known
+  price is refused under a cost cap with `budget.cost_unknown`. `ModelSpendHold::observe_cost`
+  settles a hold without an `LlmResponse`. `PricingCatalog::unit_cost_micro_usd` prices
+  `muse-image-1.0` ($0.01 per image), `muse-voice-transcribe-1.0` ($0.18 per audio hour, whole
+  seconds rounded down) and `sam-3.1` ($2.50 per 1,000 images). `MuseImagesClient` and
+  `MuseAsrClient` meter every call against the current run. `SttProvider::billing` and
+  `TtsProvider::billing` (`AudioBilling`) name how a provider bills, and `TranscribeTool` and
+  `SpeakTool` meter billed calls. `LlmAgent`, `CodeActAgent` and the realtime runtimes run every
+  tool call with the run's scope current (`ModelCallScope::within_tool`), so media cost reaches
+  the spend ledger, the run budget and the kernel's partition totals.
+
+- **Artifact references in memories** (`adk-memory`): `MemoryEntry::with_artifact` adds a
+  `Part::FileData` reference beside an entry's text, and `text::artifact_references` returns
+  an entry's references — file data, and inline data or embedded resources that name their
+  source URI, never their bytes. Search still matches text alone. The knowledge graph's
+  episodic log keeps references in a column of its own (migration 3) instead of dropping them.
+
+- **Memory expiry and delete by id on every backend** (`adk-memory`): an entry expires at
+  `MemoryEntry::expires_at`, set per entry with `with_ttl` or per service with
+  `with_default_ttl`. Search and `list_recent` never return an expired entry on any of the
+  eight backends; `MemoryService::purge_expired` removes them, and
+  `expiry::spawn_expiry_sweep` runs it on an interval. Redis list keys and a MongoDB TTL
+  index expire entries natively, and Memory Bank memories take the expiry as their
+  `expireTime`. `MemoryService::delete_memory` removes one entry by the id every returned
+  entry carries. The `conformance` feature's `memory_conformance_tests!` holds a backend to
+  the contract.
+
+- **Per-call metering for composite models** (`adk-core`): `Llm::generate_content_metered`
+  lets a model that sends one request to several providers meter each provider call against
+  the run's `ModelCallScope`; the default meters the call as one, as before
+  (`ModelCallScope::generate_one_call`).
+
+- **Model-evaluated tool approval** (`adk-core`, `adk-harness`, `adk-cli`): a `ToolReviewer`
+  set as `RunConfig::tool_reviewer` approves, denies or escalates a call the `ToolPolicy` holds,
+  before the confirmation handler and the approval inbox. `ModelApprover` is the reviewer backed
+  by a model: an isolated request with no tools, no history and no tool results, the call and
+  the user's recent messages wrapped as untrusted data, a strict JSON verdict with a confidence
+  floor, and `ReviewScope` per app, partition class, agent and tool. It never sees a call the
+  policy denies, one a `ToolConfirmationPolicy` or a person's request holds, or one already
+  pending for a person; a failure or timeout escalates. Every verdict is an audit record with
+  the reviewer as actor, an approval or denial is filed in the inbox through
+  `ApprovalService::record_review` as decided by `model:<model id>`, and the model call counts
+  against the run budget and the spend ledger. `HarnessAgentBuilder::auto_review` applies it to
+  what Auto mode holds, never to non-waivable calls; `adk-rust --auto-review` and
+  `auto_review = true` in the user config turn it on, including under `adk-rust up`. Off by
+  default.
+
+- **`ModelCallScope`** (`adk-core`): applies a run's budget and spend ledger to every model
+  call made on behalf of the run — `LlmAgent` and `CodeActAgent` turns, post-run,
+  intra-invocation, and token-limit compaction summaries, `LlmConditionalAgent` routing, and
+  `LlmSamplingHandler` requests. A call either gate refuses is never sent; a refused
+  compaction is skipped with a warning, and a refused sampling request returns the budget or
+  spend error unchanged. `ModelCallScope::for_run` builds the scope from a `RunConfig`,
+  `ModelCallScope::generate` meters one call, `ModelCallScope::within` makes it current for a
+  future, and `generate_metered` and the `MeteredLlm` decorator meter against the current
+  scope. `ModelSpendHold` is the shared reserve/commit/release step.
+
+- **Spend caps are hard caps** (`adk-core`, `adk-agent`, `adk-model`): a model call reserves
+  an upper bound on its cost, `Llm::max_cost_micro_usd`, so its committed cost never passes a
+  cap. Every `adk-model` provider implements it from `PricingCatalog::max_cost_micro_usd` —
+  the input's byte length (`request_input_token_bound`) at the highest input-side rate plus
+  the request's output cap, or the model's published output limit
+  (`ModelPrice::max_output_tokens`, set for Gemini, OpenAI, DeepSeek, Groq and Mistral
+  models), at the output rate, plus built-in tool fees. A call the model cannot bound
+  (unpriced model, no output cap and no published limit, `FileData` input) reserves
+  `UNBOUNDED_HOLD_MICRO_USD`, which any covering cap refuses. The trait default is `None`;
+  `Llm` wrappers forward it.
+
+- **Sampling scopes** (`adk-tool`, `mcp-sampling`): `McpToolset::with_sampling_scope` and
+  `AdkClientHandler::with_sampling_scope` attach a budget and spend ledger to sampling
+  requests that arrive outside any run's tool call; `SamplingScopes` resolves the run a
+  request counts against.
+
+- **Provider-neutral model fallback** (`adk-model`): `FallbackLlm` tries an ordered list of
+  models of any provider and moves to the next one on a configured `FallbackTrigger` — rate
+  limits, timeouts, outages, unknown or retired model ids and spent quotas by default;
+  refusals, context overflow and auth failures on request. A model that has streamed a response
+  keeps the turn. Every attempt counts against the run budget and is committed in the spend
+  ledger under its own provider, and a fallback is marked in `provider_metadata["fallback"]`.
+  See `docs/official_docs/models/fallback.md`.
+
+- **`HttpTimeouts` for model clients** (`adk-model`): `OpenAICompatible`, `OpenAIClient` (both
+  routes), `AzureOpenAIClient`, `OpenAIResponsesClient`, `AzureAIClient`, `GroqClient`,
+  `DeepSeekClient`, `OpenRouterClient`, and `OllamaModel` bound connecting (30 seconds) and
+  every wait for data — the response headers, then each gap between body chunks (10 minutes)
+  — by default, so a stalled stream fails instead of hanging the run; `with_timeouts` sets
+  both bounds. `BedrockClient` bounds each stream event at 10 minutes by default, and its
+  `with_timeouts` also sets the SDK client's connect and read timeouts. A stalled request or
+  stream fails with `ErrorCategory::Timeout` on every one of these clients, `BedrockClient`
+  included.
+
+- **`ModelProvider` names every provider with its own client** (`adk-model`, `adk-cli`):
+  `Muse`, `Openrouter`, `Opencode` (Zen), `OpencodeGo`, `Bedrock` and `AzureAi` join the six
+  earlier variants, and `ModelProvider::feature` returns the Cargo feature that compiles each
+  one; a test holds the variants equal to `all-providers`. OpenAI-compatible presets stay
+  `OpenAICompatibleConfig` presets. `catalog::OPENCODE_DEFAULT` (`deepseek-v4.1-flash`) is the
+  default model of both OpenCode services. `adk-rust --provider` takes `muse`, `openrouter`,
+  `opencode`, `opencode-go`, `bedrock` and `azure-ai` behind the new adk-cli features of the
+  same names (in `all-providers`); a build without the feature names it to reinstall with.
+
+- **`UsageMetadata::provider_usage` is the provider's usage object as received** (`adk-model`,
+  `adk-anthropic`, `adk-gemini`): OpenAI Responses, Groq, Ollama (the final line's metric fields)
+  and Gemini Interactions now set it, and Gemini, Anthropic and DeepSeek fill it from the response
+  instead of re-serializing their typed usage, so fields the typed clients do not model survive,
+  such as Gemini `toolUsePromptTokenCount`, `trafficType` and `serviceTier`, or Anthropic
+  `service_tier`, `inference_geo` and the `cache_creation` breakdown. For a streamed Anthropic
+  message it is the `message_start` usage with the `message_delta` fields applied over it. The
+  typed clients keep the same object in `adk_anthropic::Usage::raw`, `MessageDeltaUsage::raw`,
+  `adk_gemini::UsageMetadata::raw` and `interactions::Usage::raw`.
+
+- **`usage_accounting` example** (`examples/usage_accounting`): drives `LlmAgent` and `Runner`
+  with the OpenAI Responses, Anthropic, Gemini, Gemini Interactions, DeepSeek, Groq and Ollama
+  clients against a scripted local upstream whose usage objects carry `null` or missing counts,
+  and checks the session's usage, the tool's run count and the run budget's counters; live
+  scenarios run when a provider key is set.
+
+- **Meta Muse full surface** (`adk-model`, `adk-rust`): native multimodal chat
+  parts (image/audio/video/file), strict structured output from
+  `response_schema`, `MuseResponsesClient` (stateful reasoning, store,
+  background), `MuseImagesClient`, `MuseFilesClient`, and `MuseAsrClient`.
+  Catalog and pricing gain `muse-wonder-1.0`, `muse-image-1.0`,
+  `muse-voice-transcribe-1.0`, and `sam-3.1`. New `ideate_with_meta`
+  showcase in adk-playground (multi-agent ideation with sketch, voice, and concept renders).
+
+- **Meta Muse provider** (`adk-model`, `adk-rust`): new `muse` feature with
+  `MuseClient`/`MuseConfig` over the Meta Model API Chat Completions endpoint,
+  defaulting to `muse-spark-1.3`, with catalog entries, pricing, and a live-verified
+  `muse_agentic` example agent in adk-playground. Reads `META_API_KEY` (or `MODEL_API_KEY`).
+
+- **Muse realtime transcription** (`adk-model`, `adk-audio`): `MuseRealtimeAsrClient` (feature
+  `muse-realtime`) transcribes live PCM16 audio over Meta's realtime WebSocket: an ack-gated
+  handshake with the key only in its frame, a lead window over the audio processed, `endStream`
+  drained to close `1000`, `AsrEvent`s with turn attribution, close codes mapped to error
+  categories (`model.muse.session_limit` for the 60-minute limit), no automatic reconnect, and
+  the session metered against the current run. `adk_audio::MuseStt` (feature `muse`) is an
+  `SttProvider` over it and `MuseAsrClient`, yielding `TranscriptEvent`s with one `Final` per
+  turn.
+
+- **Muse Responses mode with streaming** (`adk-model`): `MuseConfig::with_api(MuseApi::Responses)`
+  drives Meta's `/responses` endpoint through the shared Open Responses engine, streamed or not,
+  behind the `Llm` surface (feature `muse-responses`). Responses are attributed and priced as
+  `muse`; `extensions["muse"]` carries `previous_response_id`, `store`, `reasoning`, `include` and
+  `background`; settings Meta rejects (`background` with streaming, `top_logprobs`, reasoning
+  effort `none`, `reasoning.encrypted_content` with `previous_response_id`, stop sequences,
+  penalties) fail with `model.unsupported_config` before a request is sent.
+  `OpenAIResponsesClient::with_provider_name` names the provider behind an Open Responses
+  endpoint for spans, spend bounds, pricing and errors, and the engine sends
+  `extensions["openai"]["store"]`.
+
+- **Provider-native compaction** (`adk-core`, `adk-runner`, `adk-model`, `adk-anthropic`):
+  auto-compaction has the model's provider write the summary when the model reports
+  `Llm::native_compaction`, and keeps the provider's signed result as the first history entry,
+  replayed only to the provider and model that wrote it. `AnthropicClient` reports it on the
+  Claude API for the models that compact on demand (beta `compact-2026-09-04`): the compaction
+  request carries the agent's instructions, tools and config, later requests send the signed
+  `compaction` block first, and the kept turns keep their thinking. The call counts against the
+  run's budget and spend ledger, a frozen run refuses it, and a call held for confirmation stays
+  out of it; a provider compaction that fails falls back to `LlmEventSummarizer`.
+  `adk-anthropic` gains `CompactionParam`, `CompactionBlock`, `MessageCreateParams::compaction`
+  and `requires_compaction_beta`, and adds the beta header itself.
+
+- **`Llm::native_web_search` and DeepSeek web search** (`adk-core`, `adk-model`,
+  `adk-tool`, `adk-harness`): a provided `Llm` method reports the provider-executed web
+  search a client's transport serves, as `NativeWebSearch` (provider, tool, allowlist
+  support). `GeminiModel` reports `google_search` on `generateContent`, `AnthropicClient`
+  `web_search` on Anthropic's API and on DeepSeek's Anthropic-compatible endpoint, and
+  `OpenAIResponsesClient` `web_search` on OpenAI's API and, for `deepseek-v4-pro`, on
+  DeepSeek's Responses endpoint; `MeteredLlm` forwards it and
+  `ScriptedLlm::with_native_web_search` sets it in tests. `adk_tool::DeepSeekWebSearchTool`
+  declares DeepSeek's `{"type": "web_search"}`. `adk_harness::SearxngSearch` (a SearXNG
+  instance's JSON API) and `adk_harness::DeepSeekSearch` (DeepSeek's Search API, keyed
+  from `DEEPSEEK_API_KEY`) are `SearchProvider`s for the governed `web_search`.
+
+- **Images reach Ollama vision models** (`adk-model`, `ollama`): inline PNG, JPEG and GIF parts go
+  out as the message's native `images` instead of text, so `LlmDescriber::local` over
+  `OllamaModel` is a second local describer for `adk-vision` (spec 3.7 X19).
+
+- **`OpenAIResponsesClient` can stream over WebSocket mode** (`adk-model`, `openai-ws`):
+  `with_websocket` streams generations over a pooled `WsTransport`, and opt-in
+  `with_websocket_fallback(true)` sends a generation over HTTP only when the WebSocket failed
+  before writing it. `WsTransport::new` creates a transport that connects on first use.
+
+- Add `OpenCodeConfig::with_timeouts` to forward shared connect and byte-idle limits to the selected existing protocol client; leaving it unset preserves standalone SDK defaults.
+
+- **Governed checkout API** (`adk-payments`): `GovernedCheckoutService` wraps a
+  `MerchantCheckoutService` with a `PaymentPolicySet`. Its `create_checkout_as` and
+  `complete_checkout_as` take a `PaymentCaller` that names the paying org and agent, the spend
+  ledger, and the `PaymentApprover` that decides escalations; as a `MerchantCheckoutService`
+  itself it supplies no approver, so an escalation fails with
+  `payments.policy.approval_required`. `SpendLimitGuardrail::new` denies a payment when no
+  ledger is configured, and `SpendLimitGuardrail::when_configured` reserves only when one is.
+  `usd_micro_amount` converts a USD `Money` amount to micro-USD.
+
+- **Durable wallet stores** (`adk-payments`, `sqlite`, `postgres`, `redis`):
+  `SqliteWalletStore`, `PostgresWalletStore` and `RedisWalletStore` keep a site wallet's
+  payments, held payments and paused categories through a restart and share them between
+  instances (spec 3.5 §7.14). A key pays once across instances, and two instances over one
+  store and a durable spend ledger built with `WalletPolicy::spend_limits` never settle past
+  a category's cap. The SQL stores migrate additively under `_adk_wallet_migrations`; the
+  Redis store keeps one hash tag per wallet and refuses a newer layout. Each feature implies
+  `wallet` and the same adk-session backend. Experimental.
+
+- **Site wallet** (`adk-payments`, `wallet`): an owner-funded wallet a site pays its own
+  costs from (spec 3.5 §7.14). `WalletPolicy` gives each `SpendCategory` a `Mandate` (cap
+  per period, limit per payment, payees, rail); `Wallet::pay` checks the mandate and the
+  spend ledger's category cap before any money moves, holds a payment over a limit or the
+  cap for a person's `ApprovalDecision`, and pauses a category with a P1 alarm when spend
+  reaches a multiple of its trailing daily average. Funding through `WalletProvider`
+  (stored value) or `PrepaidCardProvider` over a `CardIssuer`; rails `UseBasedRail`
+  (x402-style `402` challenges for metered APIs and model tokens), `ProviderBillingRail`
+  and, with `ap2`, `Ap2Rail` for purchases under AP2 mandates. `Wallet::reconcile_due`
+  reconciles against provider statements, `WalletKpiSource` reports spend, profit and cost
+  per lead and per sale, `WalletToolset` exposes `wallet_pay` and `wallet_status`, and
+  `ReceiptSigner`/`ReceiptVerifier` with `issue_receipt` are the hook commerce receipts are
+  signed through. No API opens accounts, adds payment methods, changes payees or raises a
+  cap (A-I16). Experimental.
+
+- **`PiiRedactor::find` reports personal data as byte ranges** (`adk-guardrail`): each
+  `PiiMatch` names the type and its range in the original text, so OCR words can be mapped
+  to their boxes in an image. The docs state that image parts pass through `PiiRedactor`
+  unchanged and point to `adk-vision`'s `ImagePrivacyGuardrail`.
+
+- **Cost for every provider** (`adk-model`): every provider sets `LlmResponse::provider` and
+  `model` and fills `UsageMetadata::cost` from `pricing::PricingCatalog` when the provider
+  reports no cost. Unpriced models keep `cost: None`; local Ollama models cost zero.
+  `usage_tracking::with_priced_usage_tracking` exposes the shared path, and
+  `PricingCatalog::new` with `with_price` builds a table for custom models.
+  - `PricingCatalog::standard()` holds list prices for Gemini, OpenAI and Anthropic (the
+    rates of the existing `adk_gemini::pricing`, `adk_model::openai::pricing` and
+    `adk_anthropic::pricing` modules), DeepSeek, Groq's GPT-OSS and Qwen models, xAI Grok
+    and Mistral, verified on `PRICING_EFFECTIVE_DATE` (`2026-10-11`). Models a vendor prices
+    only on request stay unpriced, as do DeepSeek's unlisted `deepseek-chat` and
+    `deepseek-reasoner`.
+  - The catalog bills cached prompt tokens once, splits Anthropic cache writes by TTL,
+    applies long-context tiers (xAI's from 200K tokens), and applies DeepSeek's half-price
+    rates outside its published UTC peak hours (`OffPeak`, `ModelPrice::cost_usd_at`).
+  - Lookup resolves dated and `-latest` aliases and Bedrock and Vertex AI identifiers.
+    `gemini-3.8-flash`, which the API reports for `gemini-3.7-flash` requests, is priced.
+
+- **`provider_correctness` example** (`examples/provider_correctness`): drives `LlmAgent` and
+  `Runner` with the OpenAI Chat and Responses, Azure OpenAI, Anthropic, Groq, DeepSeek, Azure AI,
+  and Ollama clients against the live APIs and a scripted local upstream, and checks the requests
+  they send: tool messages, structured output, generation config fields, tool images, idle
+  timeouts, and DeepSeek-V3 native tool calls.
+
+- **`stream_termination` example** (`examples/stream_termination`): runs the Chat Completions,
+  Groq, Ollama, and OpenRouter clients through `LlmAgent` and `Runner` against a local upstream
+  that cuts a stream mid-answer or mid-tool-call, sends an error frame, or splits a UTF-8
+  character, and checks that the run fails or succeeds as it should in both streaming modes.
+
+- **`model_followups` example** (`examples/model_followups`): streamed Ollama usage with a missing
+  count, DeepSeek and Azure AI stream error frames, and Chat Completions refusals, through
+  `LlmAgent` and `Runner`.
+
+- **Provider-native item ownership API** (`adk-core`): `history::ProviderOrigin`,
+  `mark_origin`, `retain_replayable`, `strip_native`, `is_native` and `is_replay_only` let a
+  custom `Llm` or history builder apply the same ownership rules as the built-in clients.
+
+- **Queue wake-ups** (`adk-core`): the `QueueSource` trait (pull, ack, nack),
+  `InMemoryQueueSource`, and `QueueIngress`, which enqueues each message as a durable run keyed
+  by `queue:{source}:{message id}` and acks only after the enqueue succeeds. Governance and a
+  `max_pending` cap hold pulls. `queue_source_conformance_tests!` (feature `conformance`)
+  checks broker adapters.
+
+- **RAG subject export and erasure** (`adk-rag`): `RagSubjectData` adapts any `VectorStore` to
+  `adk_core::subject::SubjectDataStore`, finding a person's chunks by the `adk_subject` metadata
+  tag (`SubjectPartition::Tagged`, erased with `delete_where`) or by a scope per user
+  (`SubjectPartition::ScopePerUser`, erased with `purge_scope`), so `SubjectRights` erasure
+  reaches retrieval data.
+
+- **`RealtimeAgentBuilder::transcription()`** (`adk-realtime`): asks the provider to transcribe
+  the user's speech (and, on Gemini Live, the model's), as `RealtimeConfig::with_transcription`
+  does, so a `RealtimeAgent` receives the transcripts it saves as the user's turns. Without it
+  the agent's session config is unchanged.
+
+- **Realtime tool calls are governed** (`adk-realtime`): `RealtimeAgent`, `RealtimeRunner`,
+  and `IntegratedRealtimeRunner` dispatch every tool call through
+  `adk_core::authorize_tool_call` — the kill switch, the `ToolPolicy`, and confirmation.
+  `RealtimeAgent` reads them from the run's `RunConfig` and also runs the runner's plugin
+  agent and tool callbacks; the runners take them from the new `tool_governance` builder
+  methods, and without them govern under `RunConfig::default()` with a kill switch of their own
+  (`governance()`). Each runtime gains `tool_timeout` (`DEFAULT_REALTIME_TOOL_TIMEOUT`, five
+  minutes).
+
+- **Governance admin endpoints** (`adk-server`): `ServerConfig::governance` is shared by every
+  runner the server builds, and `ServerBuilder::enable_governance_endpoints` mounts
+  `POST /api/admin/freeze`, `POST /api/admin/unfreeze`, and `GET /api/admin/governance`
+  behind the auth middleware. While frozen, background workers claim no runs and schedules
+  fire nothing, and a freeze asks running background runs to cancel (`cancelledRuns`).
+
+- **LiveKit SIP for realtime voice agents** (`adk-realtime`, feature `livekit-sip`):
+  `telephony::livekit::LiveKitSip` creates inbound and outbound trunks and per-caller dispatch
+  rules, `LiveKitWebhookVerifier` turns a signed `participant_joined` for an inbound SIP
+  participant into an `IncomingCall`, `LiveKitSipCall` transfers (`TransferSIPParticipant`) and
+  hangs up (`RemoveParticipant`), and `LiveKitSipDialer` places calls (`CreateSIPParticipant`,
+  waiting for the answer). The feature uses LiveKit's server API only, so any realtime provider
+  the LiveKit bridge puts in the room takes the call.
+
+- **Output guardrails on realtime text** (`adk-realtime` feature `guardrails`):
+  `IntegratedRealtimeRunnerBuilder::output_guardrails` and
+  `RealtimeAgentBuilder::output_guardrails` screen each completed turn with a
+  `GuardrailSet`, as `LlmAgent` screens final text: a transform replaces the persisted
+  text, a block interrupts the response, persists nothing of the turn and reports
+  `RealtimeError::OutputBlocked` (the agent ends the run with the guardrail's error).
+
+- **`ScriptedRealtimeModel`** (`adk-realtime` feature `scripted`): a provider-free realtime
+  model that answers each client action from a script of `ScriptedStep`s, as
+  `ScriptedLlm` stands in for a chat model, with a log of what the client sent. The
+  integrated runner also completes a streamed input transcript into
+  `InputTranscriptCompleted` on providers that never send one, opens a turn on the first
+  delta without `ResponseCreated`, and persists typed text as a user turn.
+
+- **Phone calls for realtime voice agents** (`adk-realtime`, features `telephony` and
+  `openai-sip`): `CallControl`, `CallAnswerer` and `OutboundDialer` control calls on any
+  provider; `TransferCallTool`, `EndCallTool`, `SendDtmfTool` and `PlaceCallTool` expose them to
+  the model as governed tools that reach only destinations the application names, with
+  `place_call` capped per tool; `hang_up_on_freeze` ends a call when a kill switch freezes.
+  `openai::sip` verifies `realtime.call.incoming` webhooks (Standard Webhooks, with a replay
+  guard), accepts, rejects, transfers (SIP REFER) and hangs up calls, and
+  `OpenAIRealtimeModel::with_call_id` attaches a session to a call. See
+  [Telephony](docs/official_docs/realtime/telephony.md).
+
+- **Tool confirmation rules on the realtime builders** (`adk-realtime`):
+  `require_tool_confirmation(name)`, `require_tool_confirmation_for_all()` and
+  `tool_confirmation_policy(policy)` on `RealtimeAgentBuilder`, `RealtimeRunnerBuilder` and
+  `IntegratedRealtimeRunnerBuilder` mark calls that need a person's approval, as
+  `LlmAgentBuilder` does.
+
+- **Realtime usage is metered** (`adk-realtime`): `RealtimeUsage::from_response` reads
+  OpenAI's `response.usage` and Gemini Live's `usageMetadata` from a `ResponseDone`,
+  `RealtimePricing` prices it, and `RealtimeRunner`, `IntegratedRealtimeRunner` and
+  `RealtimeAgent` reserve a hold for each response in the run's `SpendLedger` and commit
+  the priced cost — or the run's `LlmSpendEstimate` without pricing — when it ends; a
+  refused hold ends the session with `RealtimeError::SpendRefused`. `RealtimeAgent` yields
+  the usage on an event at each response's end. The Gemini session keeps a usage report
+  sent on its own for the response that closes next.
+
+- **`release_consistency` example** (`examples/release_consistency`): drives the Gemini,
+  Ollama, OpenRouter, Groq, DeepSeek, Azure AI, OpenAI Responses, and Bedrock clients through
+  `LlmAgent` and `Runner` against the live Gemini API and a scripted local upstream, plus the
+  compaction summarizers, `Evaluator`, and the server router, and checks generation config
+  fields, stalled-request timeouts, unknown finish reasons, Responses error codes, compaction
+  stream errors, custom eval criteria, and the `allowed_hosts` setters.
+
+- **`release_live_checks` example** (`examples/release_live_checks`): drives the OpenAI
+  Responses client, OpenAI Realtime over WebRTC, Gemini Live, Groq presets, `BenchRunner`, a
+  `GraphAgent` under `Runner`, and Ollama against live APIs and a scripted local upstream, and
+  checks the fixes for background submissions, GA WebRTC signaling, the crypto provider, delisted
+  Groq models, benchmark metrics, the graph recursion limit, and the Ollama token cap.
+
+- **Remote sandbox providers behind `SandboxClient`** (`adk-sandbox`, `adk-harness`):
+  `E2bClient` (feature `remote-e2b`) runs workspaces in E2B Firecracker microVMs over the E2B
+  REST API and the in-VM `envd` daemon, and `DaytonaClient` (feature `remote-daytona`) in
+  Daytona sandboxes over the Daytona REST and toolbox APIs. Each environment is created with
+  a provider-side lifetime, destroyed by `stop` or when its client drops, and its requests
+  carry deadlines. `SandboxSession` gains `exec(CommandRequest)` with a per-command timeout,
+  environment and working directory, and `upload` and `download`; `SandboxClient` gains
+  `provider`, `capabilities` and `pause`, all with defaults. `SessionBackend` runs
+  `SandboxTool` and `adk-code` requests in any client's environment. `ShellIsolation::Remote`
+  (`adk-harness` feature `remote-shell`) runs `bash` there through the container shell's
+  governed path: approvals, audit records, the kill switch, and the run's remaining wall
+  time. The live runs against E2B and Daytona are `#[ignore]`d tests pending credentials.
+
+- **Replicated kill switch** (`adk-core`, `adk-server`): `GovernanceControl::mirrored`
+  mirrors a `GovernanceStateStore` shared by every replica (`GovernanceMirrorConfig`: poll
+  interval, `max_staleness`, fail-open, scopes, and an optional `GovernanceWatch` change
+  hook); `spawn_mirror` and `refresh` keep it current, and `freeze_replicated` /
+  `unfreeze_replicated` write the store by compare-and-swap. Past `max_staleness` without a
+  successful read, a fail-closed control refuses work with `governance.stale`
+  (`GOVERNANCE_STALE_CODE`, `Unavailable`, retryable); `GOVERNANCE_FROZEN_CODE` names the
+  frozen code. The server's freeze and unfreeze endpoints write the store and log the
+  caller, a freeze requests cancellation of every running run in the stores given to
+  `GovernanceController::with_run_store`, and responses report `mirrored`, `stale`, and, for
+  a freeze, `cancelledRuns`.
+
+- **Requested calls** (`adk-core`, `adk-agent`, `adk-server`, `adk-harness`): a
+  `RequestedCall` is a tool call a person asked for through something an agent drew. A run
+  carries it as `RunConfig::requested_call`; the root `LlmAgent` takes it before its first
+  model call, runs the before-tool stages a model's call passes, and authorizes it as
+  `GovernedCall::requested`, so it is held for the person as the agent itself, under its own
+  policy, standing rules and approval store, or refused, and the run ends without a model
+  call. No earlier approval, standing rule, Go ahead mode or confirmation handler answers it,
+  a looser mode does not cancel it, and it resumes only on a person's decision. The model
+  reads it through a runtime notice (`RequestedCall::notice`) with the arguments and the
+  answer inside `<untrusted-content>` blocks, never as a call it made and never as the
+  person's words, so no provider receives a function call it did not issue. Durable runs
+  take it from the input `{"text": ..., "requestedCall": ...}` of an authenticated run, and
+  `Harness::send_requested` sends one without a kernel. `CodeActAgent`, the workflow agents,
+  teams and `GraphAgent` refuse requested calls; a custom agent refuses with
+  `RequestedCall::refusal_events`. See `docs/official_docs/security/tool-authorization.md`.
+
+- **Responses response-header observer** (`adk-model`):
+  `OpenAIResponsesClient::with_response_observer` takes a `ResponseObserver`
+  (`Arc<dyn Fn(&http::HeaderMap) + Send + Sync>`) that receives the raw headers of every
+  `POST /responses` attempt, retries and failed statuses included, before status handling or
+  body reads. Background polling and compaction requests are not observed.
+
+- **REST: `GET /api/version`, and a session id in the create body** (`adk-server`):
+  - The REST API serves `GET /api/version`, which returns `{version, language}`, as
+    adk-python and adk-go do.
+  - `POST /apps/{app}/users/{user}/sessions` uses a `sessionId` sent in the body when the
+    path names none. It used to ignore it and generate an id.
+    `CreateSessionBodyRequest` gains `session_id`.
+
+- **Rubric-graded goals** (`adk-eval`, `adk-harness`, `adk-cli`, `cargo-adk`): a goal can be
+  checked by a grader in a context of its own instead of, or as well as, an `until` command.
+  `adk_eval::OutcomeGrader` grades a deliverable per criterion with feedback in one model
+  call; `adk_eval::RubricCheckAgent` ends a `LoopAgent` once the rubric passes or its cap
+  (default 3, at most 20) is reached. `GoalSpec::with_rubric(GoalRubric)` grades each harness
+  goal iteration's final message and deliverable files, feeds the failed criteria to the next
+  iteration, counts the grader's call against the run budget and spend ledger, and audits each
+  round as `harness.goal.grade`. `adk-rust goal` takes `--rubric FILE`, `--rubric-from-goal`,
+  `--deliverable`, `--max-evaluations` and `--rubric-hidden`, or a `[goal]` table in
+  `.adk/harness.toml`; the `autonomous` template grades its goals against `rubric.md`.
+
+- **Per-unit run caps and frame metering** (`adk-core`): `RunBudget::max_units(unit, max)`
+  caps a unit — images, frames, pages — across a run. A call billed in units declares the most
+  it can use with `UsageCall::with_units`; `ModelCallScope::meter` holds that amount before the
+  call and refuses a call that would pass the cap with `budget.units`, naming the unit and the
+  cap, before any request is sent. The call commits what it used and returns the rest of its
+  hold; a failed or abandoned call returns all of it. Caps narrow, carve into sub-agent slices
+  and serialize as `maxUnits`. `UsageUnit::Frames` counts video frames, and
+  `UnitRate::with_minimum_per_request` bills every request that uses a unit for at least a
+  minimum, as `sam-3.1` video bills at least 50 frames per request.
+
+- **Run budgets** (`adk-core`, `adk-runner`, `adk-agent`): `RunBudget` limits model calls,
+  total tokens, cost, wall time and tool calls; `RunConfig::budget` or
+  `Runner::builder().budget(...)` applies it to every run with fresh counters.
+  `BudgetTracker` is shared through `RunConfig::budget_tracker` with transfer targets,
+  workflow sub-agents, team members and agent tools. Limits are checked before every model
+  call and tool batch, and a call held for confirmation counts once against the tool-call
+  limit, not again when it resumes (`BudgetTracker::release_tool_calls`). A run that reaches
+  a limit ends with a persisted event explaining why (`budget_exceeded_event`) and a
+  `ResourceExhausted` error with a `budget.*` code. Under a cost cap, a response with no
+  known cost stops the run (`budget.cost_unknown`) unless
+  `RunBudget::allow_unpriced_models()` is set. `generate_with_budget` meters a model call
+  made outside an agent against a tracker.
+
+- **`Runner::close`** (`adk-runner`, `adk-core`, `adk-tool`): closes a runner's agents and
+  plugins when the application shuts down. It calls the new `Agent::close` on the root agent,
+  whose default closes each sub-agent and which `LlmAgent` and `CodeActAgent` use to close
+  their toolsets through the new `Toolset::close` hook (default: nothing to close), then
+  closes the plugins. `Runner::allowed_transfer_targets(root, source)` returns the agents
+  `source` may transfer to.
+
+- **`McpToolset` closes its server** (`adk-tool`): `McpToolset::close` cancels the remote
+  tasks the toolset started and its rmcp session, then waits until a stdio server's process
+  has exited or a Streamable HTTP session is ended with `DELETE`, bounded by
+  `McpToolset::with_close_timeout` (5 seconds by default); closing again is harmless. A closed
+  toolset, its clones and its tools fail later requests with `tool.mcp.closed` and do not
+  reconnect through a connection factory. `FilteredToolset`, `MergedToolset` and
+  `PrefixedToolset` close their inner toolsets; closing an `McpServerManager` as a toolset
+  leaves its servers running.
+
+- **`agent_lifecycle` example** (`examples/agent_lifecycle`): transfer restrictions on tool
+  transfers, literal braces in instructions, after-agent and after-run exits, a model-fallback
+  plugin, per-invocation retry-reflect budgets, `output_key`, parallel escalation, `on_event`
+  coverage and `Runner::close`, against a scripted OpenAI-compatible upstream and live Gemini.
+
+- **Prewarm** (`adk-core`, `adk-anthropic`, `adk-model`, `adk-agent`, `adk-harness`,
+  `adk-runner`, `adk-cli`): `Runner::prewarm` readies an agent before its first message —
+  `Llm::prewarm` opens the model's pooled connections (`Anthropic::prewarm`, a free
+  `GET /v1/models` on each client), `Agent::prewarm` reaches every agent in the tree, a harness
+  starts its MCP servers, and `Prewarm::session` reads the session and refuses an archived one.
+  It is refused while frozen and stopped by a time budget. The `adk-rust` REPL prewarms while the
+  person types, and `adk-rust up` prewarms the primary agent at boot.
+
+- **Steering a running agent** (`adk-core`, `adk-runner`, `adk-agent`): `Runner::steer(identity,
+  content)` sends a user message to the run in flight for one exact identity. The runner validates
+  it (role `user`, text and attachments only) and screens it like the run's own message —
+  plugins' `on_user_message`, then every agent's input guardrails — and queues it on that run's
+  `SteeringInbox`, reachable from `InvocationContext::steering_inbox`. `LlmAgent` and
+  `CodeActAgent` take the queue after a tool step's results are in the history and before the
+  next model request, and yield each message as a user-authored event marked with
+  `EventActions::steering` (`SteeringMarker`: `steerId`, `sequence`, `sender`), which the runner
+  saves, so the stream, plugins, the session, later agents and later turns see it. The returned
+  `SteerReceipt` resolves to `SteerOutcome::Delivered { event_id }`, or to
+  `SteerOutcome::Returned(content)`, the message as sent, when the run ends before a safe point
+  takes it. Workflow members and transfer targets share the run's queue; `ParallelAgent`
+  branches take none.
+
+- **`Content` implements `PartialEq`** (`adk-core`).
+
+- **The runtime writes audit records** (`adk-core`, `adk-runner`, `adk-agent`, `adk-auth`,
+  `adk-payments`, `adk-server`): `Runner::builder().audit_log(recorder)` (or
+  `RunConfig::audit`) records every governed tool decision — allowed, denied, held for
+  approval — with its `policyRef`, every approval decision and its source, kill-switch
+  freezes and unfreezes, payment decisions and outcomes from the ACP and AP2 payment tools,
+  and every call answered `outcome_unknown`. Each record names the acting agent and the
+  subject it acts for and carries an argument digest, never arguments. Under
+  `AuditFailureMode::Block` (the default; `Runner::builder().audit_failure_mode(...)` changes
+  it) an action whose record cannot be written does not happen (`audit.record_failed`), and
+  calls `Runner::recover_unanswered_calls` cannot record stay unanswered. New:
+  `AuditRecorder`, `AuditTrail`, `InMemoryAuditRecorder`, `AuditActor::for_invocation`,
+  `GovernanceControl::attach_audit`, `freeze_recorded`, `unfreeze_recorded` (replicated on a
+  mirrored control), `StoreApprovalService::with_audit` (each approver decision, refused when
+  unrecordable), `ToolPolicy::policy_ref`, `DeclarativePolicyBuilder::name`, and
+  `PaymentCaller::with_audit`; `signed_audit::AuditLog` implements `AuditRecorder`.
+  `AuditFailureMode` lives in `adk_core::audit_log` and is re-exported from `adk-auth`.
+
+- **Audit log stores on every backend** (`adk-session`): `RedisAuditLogStore`,
+  `MongoAuditLogStore`, `Neo4jAuditLogStore`, and `FirestoreAuditLogStore` pass
+  `audit_log_store_conformance_tests!`. Each refuses an append that does not start at the
+  log's size, so two writers on one `log_id` cannot fork it: a Lua script on Redis, a
+  conditional claim on MongoDB, a write lock on Neo4j, and a transaction on Firestore.
+
+- **`DockerClient::with_bind_mount`** (`adk-sandbox`, `workspace-docker`): mounts a host
+  path into every container the client creates, read-write or read-only, so commands in
+  the container and file tools on the host share one view of a workspace. Mounts are
+  passed as structured Docker mounts, so a `:` in either path is not read as an option;
+  a host path that is not valid UTF-8 fails provisioning with `ProvisionFailed`.
+  Spec 3.1 §10 S4.
+
+- **gVisor, read-only roots and remote daemons for `DockerClient`** (`adk-sandbox`,
+  `workspace-docker`): `with_runtime("runsc")` runs every container under an OCI runtime
+  the daemon knows, such as gVisor. `with_read_only_root(ReadOnlyRoot { .. })` makes the
+  image read-only and gives the container size-capped `nosuid,nodev` tmpfs mounts for
+  `/workspace` and a `noexec` `/tmp`; a bind mount at `/workspace` takes the place of its
+  tmpfs. `DockerClient::connect_with_defaults` honours `DOCKER_HOST` (and
+  `DOCKER_TLS_VERIFY`/`DOCKER_CERT_PATH`), so containers can run on a separate sandbox host
+  that holds no keys.
+
+- **`DockerClient::with_user`** (`adk-sandbox`, `workspace-docker`): runs every container
+  the client creates as a given `uid`, `uid:gid` or user name, so files a command writes into
+  a workspace mounted with `with_bind_mount` belong to the host user who mounted it rather
+  than to root. Spec 3.1 §10 S4.
+
+- **bubblewrap enforcement is proven in CI** (`adk-sandbox`, `adk-harness`): the `Sandbox
+  Linux` workflow installs bubblewrap on `ubuntu-24.04`, lifts the AppArmor restriction on
+  unprivileged user namespaces, and runs the sandbox and harness shell suites with
+  `ADK_SANDBOX_REQUIRE_ENFORCER=1`, under which a test that cannot start the OS sandbox fails
+  instead of skipping. It runs on every push to `main`, on a pull request that touches the
+  sandbox or the harness shell, and on demand.
+
+- **Modal Sandboxes behind `SandboxClient`** (`adk-sandbox`, feature `remote-modal`):
+  `ModalClient` runs workspaces in Modal Sandboxes over Modal's gRPC API through `tonic`,
+  from a vendored subset of Modal's protobuf definitions (Apache-2.0) with the generated code
+  committed, so building needs no `protoc`. Sandboxes are created with a provider-side
+  lifetime (`timeout_secs`) and terminated by `stop` or when the client drops; Modal kills a
+  command at its timeout, every call carries a deadline, files move over the command router's
+  stdin and stdout, and filesystem snapshots resume into new sandboxes. `ModalConfig::from_env`
+  reads `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET`, and `ModalClient::running_sandboxes` lists
+  what runs in the app. The harness remote shell and `SandboxTool` run there unchanged;
+  `live_modal_round_trip` and the harness's Modal runs are `#[ignore]`d live tests.
+
+- **Read-only paths inside a read-write path** (`adk-sandbox`): when a policy's allowed
+  paths nest, the most specific entry now decides, on Seatbelt and bubblewrap alike and
+  whatever order the policy lists them in. A `ReadOnly` entry inside a `ReadWrite` entry
+  — `.git` inside a workspace — refuses every write, creation, removal, rename, and link
+  beneath it, and the writable directories above it cannot be renamed or removed, so it
+  cannot be moved away from its path. Seatbelt previously kept the parent's write grant,
+  and bubblewrap honoured the read-only entry only when the policy listed it after its
+  parent. Spec 3.1 §10 S3.
+
+- **`adk_sandbox::process_tree::ProcessGroup`** (`adk-sandbox`, feature `process-tree`; Unix):
+  the Unix counterpart of `JobObject` (spec 3.2 §7.7, K-I5). `ProcessGroup::new_session`
+  starts a command as the leader of a new session and process group, `contain` holds the
+  spawned leader, and `terminate_and_wait` sends the group `SIGTERM`, then `SIGKILL`, and
+  returns once every process in it has exited. `adk-tool` depends on `adk-sandbox` on Unix
+  for it, as it does on Windows.
+
+- **`adk_sandbox::process_tree::JobObject`** (`adk-sandbox`, feature `process-tree`, implied
+  by `sandbox-windows`; Windows only): a Job Object that holds a process tree and ends it on
+  `terminate()` or when its last handle closes (spec 3.2 §10 W1). `contain_suspended(pid)`
+  places a process started with `CREATE_SUSPENDED` in a new job before it runs. The devtools
+  `bash` tool, `McpServerManager` and `WindowsEnforcer::run_confined` share it; `adk-devtools`
+  depends on `adk-sandbox` on Windows for it.
+
+- **`Proxied` network access on bubblewrap, and one egress proxy per call** (`adk-sandbox`,
+  feature `egress-proxy`): `EgressProxyBuilder::start_for(enforcer)` starts a call's proxy where
+  the enforcer needs it (`SandboxEnforcer::proxy_listener`) and returns a `CallProxy` whose
+  `network()` the call's policy runs under. Seatbelt reaches it on the host's loopback;
+  bubblewrap keeps `--unshare-net`, reports the sandbox's process id on `--info-fd` and holds
+  the program on `--block-fd` while a helper joins the sandbox's user and network namespaces and
+  opens the proxy's listener on its loopback. The PR tier's macOS job now runs the Seatbelt
+  enforcement tests, and `Sandbox Linux` runs `adk-sandbox` with `egress-proxy`. Refs #1281.
+
+- **`sandbox::sandboxed_command`** (`adk-sandbox`): builds a `tokio::process::Command` that
+  runs a program under a `SandboxEnforcer` and `SandboxPolicy`, starting in a working
+  directory the caller names — the user's workspace for a harness shell, instead of the
+  per-execution scratch directory `ProcessBackend` uses. The environment is cleared and set
+  to `policy.env`; the enforcer's wrapper is resolved on the caller's `PATH`; on macOS an
+  Xcode shim is replaced by the tool behind it. `ProcessBackend` builds its sandboxed
+  commands through it, so program resolution and the Xcode shim handling exist once.
+  Spec 3.1 §10 S1.
+
+- **`ScriptedLlm` test double** (`adk-model`): answers each `generate_content` call with the
+  next `ScriptedResponse` — `text`, `function_call` or `function_calls`, a `stream` of
+  responses, `then_error` for a stream that breaks, `error` for a failed call, and
+  `with_usage` — and records every request (`requests()`, `last_request()`). `push` appends a
+  reply and `remaining()` counts the unused ones. A function call scripted without an ID gets
+  `scripted_tc_{call}_{index}`, and a call past the end of the script fails with
+  `SCRIPT_EXHAUSTED_CODE` (`model.scripted.exhausted`). `MockLlm`, by contrast, streams its
+  whole response list on every call.
+
+- **`security_sessions_contracts` example** (`examples/security_sessions_contracts`):
+  `LlmAgent` and `Runner` with the `adk-payments` toolset, `SsoAccessControl` with a real
+  `JwtValidator` over a local ES256 issuer, and the in-memory, file, encrypted, SQLite, and
+  Redis backends, asserting that an escalated payment held for review is paid once after an
+  approval store decision, that an SSO grant the audit sink cannot record is refused, and that
+  missing artifacts, traversal names, and invalid session identifiers fail with typed codes,
+  against a scripted OpenAI-compatible server, a local Redis, and live OpenAI.
+
+- **Chat on a served site** (`adk-website`, `adk-kernel`, `adk-surface`, `adk-cli`; spec 3.5
+  §10 X12, §7.19, §5 S18): `SiteOptions::chat` takes the site's chat platforms
+  (`deploy::chat::ChatAdapters`), and the served site runs one channel gateway on its kernel
+  with a route of its own (`deploy::chat::SiteChat`): a paired account's message is a turn of
+  the Steward entering through its device, a stranger's goes to the Inbox with no pairing code
+  and no turn unless they type `/pair`, and the photos a paired person sends join the draft
+  their turn makes through `channel::OwnerChannel`. The edge serves WhatsApp's webhook at
+  `/channels/whatsapp`. `adk-rust website new` builds the adapters from the project's
+  `channels.json` (`deploy::config::chat`), its secrets `env:` or `file:` references;
+  `SiteStores` keeps chat pairings (`kernel.channel_bindings`) and `SiteStores::open_with` takes
+  approval notifiers. The kernel's gateway takes an `InboundRoute`
+  (`ChannelGatewayBuilder::route`, `InboundOutcome::Routed`), `ChannelInbound` carries
+  `attachments` (`ChannelAttachment`), and a paired message with no words starts no turn
+  (`InboundOutcome::Empty`). The WhatsApp and Telegram adapters download a message's images,
+  at most 10 MiB each, and a Telegram photo's caption reaches the gateway as the message's
+  words; Slack and Discord take `/pair` as a command. `SiteRuntime::newest_draft_from` finds
+  the draft a paired device's turn made.
+
+- **A live target table for durable workers** (`adk-server`, feature `background`):
+  `AgentTable` is a shared map of agent target → `Runner` with a set of expected targets
+  (`insert`, `remove`, `get`, `expect`, `forget`), and `DurableWorker::with_agent_table`
+  reads it on every claim after the targets registered with `with_agent`. A target
+  inserted while the worker runs serves the next claim on every queue, a removed one is
+  refused, and a claim of a target the table expects but has not built yet is handed back,
+  claimable one poll interval later, instead of failing. `with_agent` keeps its behaviour
+  (spec 3.3 §10 S4).
+
+- **`server_exposure` example** (`examples/server_exposure`): drives the real `ServerBuilder`,
+  `Launcher`, and A2A clients with live Gemini and OpenAI models, plus scripted upstreams for
+  faults a live API cannot produce, to show the loopback bind, host and origin refusal,
+  `input-required` tasks, private thinking, strict A2A streams, and same-origin agent cards.
+
+- **Session archive** (`adk-session`, `adk-runner`, `adk-server`, `adk-cli`): `SessionService`
+  gains `archive`, `unarchive`, `list_active`, `list_archived` and `export_session`, default
+  methods every backend runs, proven by a shared archive contract. An archived session keeps
+  its events and state under an `adk:archived` mark, leaves `list_active`, the REST session list
+  (`?archived=true` lists it) and `adk-rust sessions list`, and `Runner` refuses its turns with
+  `session.archived` until it is unarchived. `export_session` writes a portable JSON
+  `SessionBundle` (`adk.session.bundle/v1`). `adk-rust sessions archive|unarchive|export` and
+  `list --archived` drive it from the command line.
+
+- **`session_backends` example** (`examples/session_backends`): drives `LlmAgent` and `Runner`
+  over the session backends to check Redis Cluster turns with identifiers containing `:`, `{`,
+  and `}`, sessions a standalone Redis server already holds, identifier validation on the
+  in-memory, encrypted, SQLite, PostgreSQL, Redis, and Redis Cluster backends, and history
+  that survives repeated context compaction, against a scripted OpenAI-compatible server and,
+  with `OPENAI_API_KEY`, live OpenAI.
+
+- **Fork, rewind, and edit session history on every backend** (`adk-session`):
+  `SessionService::fork` creates a session of the same app and user holding the source's events
+  up to an event, with the state there, and records its origin under `adk:forked_from`;
+  `rewrite_history` rewinds or edits events in place (`HistoryEdit::Replace`,
+  `HistoryEdit::Remove`) and returns a `HistoryChange` for the audit log; `history` reads the
+  events, state, creation state, and a version for optimistic concurrency; `import_session`
+  creates a session that already holds events. In-memory, SQLite, PostgreSQL, Redis (standalone
+  and cluster), MongoDB, Neo4j, Firestore, `EncryptedSession`, and `ConsentGatedSessionService`
+  support every operation atomically per session; Vertex AI forks and reports in-place rewrites
+  as `session.history.unsupported`. One conformance suite runs on every backend.
+
+- **Governed session fork, rewind, and edit over REST and the CLI** (`adk-runner`,
+  `adk-server`, `adk-cli`, `adk-core`): `Runner::history_control()` returns a `HistoryControl`
+  that refuses to fork, rewind, or edit a session while a turn runs on it
+  (`session.history.run_active`, across every runner sharing a `SessionActivity` and the durable
+  run store) and records a decision and an outcome per operation under the new
+  `AuditRecordKind::SessionHistory`. `RewindTarget::BeforeInvocation` undoes a turn. `adk-server`
+  serves `GET …/sessions/{id}/history`, `POST …/fork`, `POST …/rewind`, and
+  `POST …/history/edit` behind the session routes' authentication, and shares
+  `ServerConfig::session_activity` with every runner it builds. `adk-rust sessions fork ID
+  [--turns N | --at EVENT_ID] [--as NEW_ID]` forks a harness session.
+
+- **`session_integrity` example** (`examples/session_integrity`): drives `Runner` and the
+  `adk-server` REST and A2A endpoints over the in-memory, encrypted, SQLite, PostgreSQL, and
+  Redis backends to check rewind scoping and initial state, transient lookup failures,
+  duplicate and racing creates, typed not-found errors, event order, U+0000 strings, and list
+  order.
+
+- **Signed, verifiable audit log** (`adk-auth`, `adk-core`, `adk-session`, `adk-cli`):
+  `adk_auth::signed_audit::AuditLog` (feature `signed-audit`) appends RFC 8785-canonical
+  `AuditRecord`s to a per-replica log linked by `prev_hash`, hashes them into an RFC 9162
+  Merkle tree with inclusion and consistency proofs, and signs C2SP tlog checkpoints with
+  Ed25519 every N records or T seconds, in the signed-note format of Go's
+  `golang.org/x/mod/sumdb/note`. `rotate_signer` records a `key_rotated` entry and
+  dual-signs the next checkpoint; `CheckpointAnchor` (with `FileCheckpointAnchor`)
+  publishes checkpoints outside the log. `AuditLog` is an `AuditSink`, and
+  `Arc<T: AuditSink>` is now one too.
+
+- **`AuditLogStore`** (`adk-core`, `adk-session`): the store trait, `InMemoryAuditLogStore`,
+  `SqliteAuditLogStore`, and `PostgresAuditLogStore`, proven by
+  `audit_log_store_conformance_tests!`. `append` is a compare-and-swap on the log size
+  (`audit_log.seq_conflict`), conflicting checkpoints are refused
+  (`audit_log.checkpoint_conflict`), `prune` drops record bodies but keeps hashes, and
+  `logs` lists log ids in byte order on every backend.
+
+- **`verify` and `adk-rust audit`** (`adk-auth`, `adk-cli`): `signed_audit::verify` reports
+  flipped bytes, deleted, reordered, or truncated records, forks, untrusted signatures, and
+  rotations that are not dual-signed. `adk-rust audit verify` and `audit keygen` (feature
+  `audit`, on by default) and `audit export` (feature `audit-sql`) expose it on the command
+  line; a build without `audit` drops the subcommands and the `adk-auth` dependency.
+
+- **Website drafts on PostgreSQL and Redis** (`adk-harness`): `PostgresSiteDraftStore`
+  (feature `postgres`) and `RedisSiteDraftStore` (feature `redis`) keep a site's drafts
+  and requests for every replica of a served site. Ids come from a shared per-site,
+  per-kind counter and every write is a compare-and-swap on the record's version; both
+  pass `site_draft_store_conformance_tests!` in CI's postgres job.
+
+- **External generators on Windows** (`adk-site`, `gen-*`): `ExternalGenerator::with_restricted_token`
+  runs Zola, Hugo, Astro and Build Awesome under `adk-sandbox`'s restricted token in a Job
+  Object; the token confines writes and leaves the network open, so Windows builds run only by
+  this opt-in. Nightly CI runs the real generators under bubblewrap and the restricted token,
+  and the host suites against MinIO, Azurite and an SSH server (spec 3.5 §7.8, §11).
+
+- **A durable audit recorder** (`adk-core`): `audit_log::FileAuditRecorder` appends each
+  record to a JSON Lines file, numbers the records from 0 without a gap across processes and
+  restarts, cuts a line a crash left unfinished, and reads the file back with
+  `FileAuditRecorder::read` (spec 3.5 §9.3).
+
+- **The pipeline's audit records and `site.release` span** (`adk-site`):
+  `PublishingPipelineBuilder::audit` writes `site.content.{drafted, approved, scheduled,
+  published, corrected, withdrawn}` and `site.release.{built, signed, published, refused}`;
+  every release runs in a `site.release` span (`pipeline::RELEASE_SPAN`) carrying its
+  sequence, source and items; `pipeline::audit::record_release_logged` and
+  `record_release_published` record a release made outside the pipeline (spec 3.5 §7.24,
+  §9.3).
+
+- **Shared rate-limit windows at the edge** (`adk-server`, `awp`): `RateLimitStore`,
+  `InMemoryRateLimitStore`, `EdgeLimits::store` with `admit_request` and `admit_call`; the
+  SQLite, PostgreSQL and Redis edge stores implement it and pass
+  `rate_limit_conformance_tests!`, so replicas and a restarted edge count a caller against one
+  window (spec 3.5 §7.9).
+
+- **Async capability amounts** (`adk-awp`): `CapabilityHandler::amount` and
+  `CapabilityTool::amount` read a call's amount where the handler keeps it, such as a stored
+  order; the edge decides `above_amount` holds with them (spec 3.5 §7.4).
+
+- **Durable drafts** (`adk-harness`, `website`): `SiteDraftStore`, `InMemorySiteDraftStore`,
+  `SqliteSiteDraftStore` (with `sqlite`), `SiteRuntimeBuilder::drafts` and
+  `SiteRuntime::restore_drafts` keep the back office's content drafts, charter drafts, and
+  charter signing and promotion requests across a restart (spec 3.5 §7.8.2).
+
+- **Durable commerce, alarms and audit trail for a served site** (`adk-website`):
+  `edge::commerce::{CommerceStore, InMemoryCommerceStore, SqliteCommerceStore,
+  StoredCalendar}` and `SiteEdge::build_with_commerce` keep quotes, orders and bookings;
+  `alarms::{AlarmStore, InMemoryAlarmStore, SqliteAlarmStore}` and
+  `AlarmRouter::with_store` keep the open, deferred and waiting alarms; `PaymentHandler`
+  writes `awp.payment.{created, settled, rejected}`; `KernelSignals` files each signal in a
+  `kernel.signal` span; a served site keeps all of these in `data/edge.db` and its audit trail
+  in `data/audit.jsonl` (spec 3.5 §7.5, §7.9, §7.21, §7.24, §9.3).
+
+- **`awp.keys` audit records** (`adk-cli`, `website`): `adk-rust awp keys rotate` and
+  `delegate` append `awp.keys.rotated` and `awp.keys.delegated` to the project's
+  `data/audit.jsonl`, where `adk-rust site` writes the pipeline's records (spec 3.5 §9.3).
+
+- **One spend ledger for model calls and payments** (`adk-core`, `adk-session`,
+  `adk-runner`): `SpendLedger` reserves an amount against every `SpendLimits` cap that
+  covers a `SpendKey` (org, agent, vendor; UTC day, month, or lifetime), commits the
+  actual amount, or releases the hold; unsettled holds expire after a TTL
+  (`DEFAULT_RESERVATION_TTL`, 15 minutes). `InMemorySpendLedger` ships in `adk-core`, and
+  `SqliteSpendLedger` and `PostgresSpendLedger` in `adk-session` serialize concurrent
+  reservations so a cap is never overshot. With `RunConfig::spend_ledger` or
+  `Runner::builder().spend_ledger(...)` set, each model call reserves its upper-bound cost
+  under the app, the acting agent's `AgentId`, and the vendor read from the model id, and
+  commits the reported `UsageMetadata::cost` under the provider the response reports
+  (`LlmResponse::provider`); a refused reservation fails the call with
+  `spend.limit_exceeded`. A call to an unpriced model that reports no cost commits the
+  `LlmSpendEstimate` set with `Runner::with_llm_spend_estimate` (or
+  `RunConfig::llm_spend_estimate`).
+
+- **Standard Webhooks signing and verification** (`adk-core`, feature `webhooks`):
+  `webhook::{WebhookSigner, WebhookVerifier}` sign and verify `webhook-id` /
+  `webhook-timestamp` / `webhook-signature` deliveries with a timestamp tolerance, several
+  secrets for key rotation, and `WebhookReplayGuard` for replay protection. `adk-agent`
+  (`ambient`) adds `StandardWebhookVerifier` for `WebhookTrigger`.
+
+- **`static_instruction` sends an instruction exactly as written** (`adk-agent`):
+  `LlmAgentBuilder::static_instruction` and `CodeActAgentBuilder::static_instruction` take
+  text whose braces are not placeholders, such as a skill file that quotes
+  `set_target {window_id}`, and send it before the global instruction without reading
+  `{key}` placeholders. Being the same in every request, it stays in a provider's prompt
+  cache. `instruction` and the providers are unchanged.
+
+- **`StrictestPolicy` composes tool policies** (`adk-core`): `StrictestPolicy::new(layers)`
+  and `.layer(policy)` ask every layer through `evaluate_call` and return the strictest
+  decision (`Deny` over `RequireApproval` over `Allow`, the earlier reason on a tie). Its
+  `policy_ref()` joins the named layers' references with `+`, and `contains_ref(name)`
+  detects a layer already present, so a `configure_run` hook adds its policy to a run's
+  existing one once instead of replacing it.
+
+- **Structured output on Anthropic, Groq and Azure AI Inference** (`adk-model`):
+  `GenerateContentConfig::response_schema` reaches `AnthropicClient` as `output_config.format`
+  (`json_schema`, beside any effort), with every object closed and the bounds structured outputs
+  reject dropped, and `GroqClient` and `AzureAIClient` as a `json_schema` `response_format`.
+  `LlmAgentBuilder::output_schema`, the `adk-eval` judges and `adk_core::decide` now constrain
+  replies on these providers instead of relying on the prompt alone.
+
+- **Audit records without subject ids** (`adk-core`, `adk-auth`, `adk-session`):
+  `subject::PseudonymousRecorder` names visitors, or every subject, by registry pseudonym in
+  new audit records; `AuditLogStore::redact` drops chosen record bodies and keeps their hashes
+  on every backend, so checkpoints and proofs still verify; `subject::AuditLogSubjectData`
+  redacts the records that name a subject being erased; and `adk_auth::PseudonymousAuditSink`
+  pseudonymises `AuditEvent` users and drops client addresses.
+
+- **Consent gates** (`adk-core`, `adk-runner`, `adk-session`, `adk-memory`): `ConsentGate`
+  decides whether a subject — a visitor by default — may have something lasting written for a
+  purpose. `ConsentGatedSessionService` keeps unconsented sessions in process memory and drops
+  `user:` keys without profile consent; `ConsentGatedMemoryService` skips adds and returns no
+  recall without it; `RunConfig::consent_gate` refuses a tool named with `with_tool` until the
+  subject consents to its purpose (`consent.required`), refuses runs for a subject being erased,
+  and leaves `adk.user_id` off the run's span without analytics consent.
+
+- **Visitor subjects, consent records, and subject rights** (`adk-core`): `SubjectKind::Visitor`
+  names a person known only by a random `VisitorId`. `ConsentStore` keeps consent per subject and
+  `ConsentPurpose`, `SubjectRegistry` keeps each subject's pseudonym, links, and erasure state, and
+  `SubjectRights` exports, erases, and links a subject across every registered `SubjectDataStore`
+  adapter with a per-store report. In-memory implementations, three conformance suites, and an
+  `erasure` audit record kind ship with it. A visitor's run answers `is_authenticated()` with
+  `false`, and `ApprovalService::decide` refuses a visitor with `approval.visitor_not_allowed`.
+
+- **Memory and artifact export and erasure for subject rights** (`adk-memory`,
+  `adk-artifact`): `MemoryService::export_user` lists a user's entries on every memory backend,
+  and `ArtifactService::list_user` and `delete_user` cover every session and the `user:` scope on
+  the in-memory, file, and GCS backends. `MemorySubjectData` and `ArtifactSubjectData` adapt them
+  to `adk_core::subject::SubjectDataStore`, proven by the shared conformance suite.
+
+- **Visitor tokens and subject rights routes** (`adk-auth`, `adk-server`):
+  `adk_auth::VisitorTokens` signs and verifies visitor tokens with rotating keys and builds the
+  `__Host-adk_visitor` cookie. `adk_server::subject_rights` serves export, erasure, and link for
+  a signed-in caller; a link needs the visitor's token and a fresh sign-in, once. The AWP edge's
+  export and erasure reach every store of its `SubjectRights` — the public partition's sessions,
+  the beacon's visitor sets (`BeaconStore::forget_visitor`), and each store added with
+  `AwpEdgeBuilder::subject_store` — and `ReceiptConsentStore` makes its receipts the framework's
+  consent records.
+
+- **Subject registries, consent stores, and the session adapter** (`adk-session`): every session
+  backend — SQLite, PostgreSQL, Redis, MongoDB, Neo4j, and Firestore — ships a
+  `SubjectRegistry` and a `ConsentStore` that pass the `adk-core` conformance suites, and
+  `SessionSubjectData` exports and erases a subject's sessions, events, and `user:` tier
+  through any `SessionService` for `SubjectRights`.
+
+- **Agent changes in JSON lines and Memory & rules** (`adk-surface`): `--output json` writes
+  one `agent` line per change of an agent a person added while the run lasts (`added`,
+  `changed`, `paused`, `resumed`, `removed`), and "What your agents can do" in Memory & rules
+  lists every agent with its area, how much it asks first, and **Settings**.
+
+- **Your agents on every surface** (`adk-surface`): the roster lists agents a person added —
+  **Ready** before they run, **Paused**, **Can't start** — with their own colours. The engine
+  adds `newThread`, `addAgent`, `changeAgent`, `pauseAgent`, `resumeAgent`, `removeAgent` and
+  `copyRuleToAgent` commands, only from a person at the web home or the terminal, and the
+  outcomes `agentAdded` through `agentOutOfDate`. `GET /api/surface/agents/{id}`,
+  `GET /api/surface/agents/choices` and `POST /api/surface/agents/preview` read and preview;
+  `AgentsResponse::can_add` ends the roster with **New agent**. A `kernel:agent.create`
+  decision is drawn with the kernel's heading and the definition in full
+  (`DecisionCard::adds_agent`), answered **Add this agent** or **Don't add** (never Always
+  allow), and the Telegram adapter offers **Don't add** only. The web home gains the New agent
+  screen, agent settings and the card, which the phone's decide screen shows too; the terminal
+  gains the Agents view (`Ctrl-G`, `/agents`), and `Tab` reaches an added agent with no thread
+  yet. A removed agent leaves the roster; its threads stay. See
+  `docs/official_docs/surfaces/agents.md`.
+
+- **Annotated viewer** (`adk-surface`, `adk-vision`): every perception call of the vision
+  tools leaves an answer record beside its image (`vision-answer-<run>.<call>.json`: the `RegionSet`
+  with each region's backend, frame and transform chain, a read's blocks in reading order, each
+  backend call's duration and cost). The web home's viewer at `/ui/vision/<session>/<image>`
+  draws it over the image with filters by label, score and track, measurements and the run and
+  call; compares two backends; corrects a region and saves it as an `adk-eval` case with the
+  image pinned by digest (`LocalSourceBuilder::eval_fixtures`, audit action
+  `surface.vision.example`); exports the `RegionSet`. Tool lines and a card's "Open the source
+  image" link to it; the phone shows it read-only. Routes under `/api/surface/vision/`, authorised
+  as the inbox.
+
+- **Approve with the image** (`adk-surface`): a held call that would send an image shows the
+  exact copy that would leave, after redaction, on every surface — the web home and the phone
+  with its regions, what was covered by class, where it goes, the estimated cost, its digest and
+  how long it is kept; the terminal as text with a link; Telegram with the image attached, other
+  channels with the digest and a link. `DecisionCard::media`, `CardHint::with_media`,
+  `GET /api/surface/decisions/{id}/evidence/{index}` (digest checked), and
+  `LocalSourceBuilder::artifacts`. An answer that lets the call run names the digests it saw
+  (`Command::Decide::evidence`); **Tighten the crop**, **Add a redaction** and **Edit** hold the
+  call again with the new image (`Command::ChangeImage`). Nothing to send — a deleted or fully
+  covered image — leaves Deny only; voice, chat without the image and the tray never approve
+  an image.
+
+- **This browser's camera on the live camera page** (`adk-surface`): `POST
+  /surface/cameras/{camera}/frames` takes a frame a screen captured for a camera that takes
+  them (`LiveCamera::surface`, `CameraActions::send_frames`), through the hub's gate, with no
+  voice screen or realtime model. The camera page's **Use this browser's camera** switches the
+  camera on and sends five JPEGs a second; switched off anywhere, it stops capturing. Owner
+  only, the decide scope on a paired phone, JPEG, PNG or WebP up to 2 MiB, at most
+  `MAX_SCREEN_FPS` (10) a second.
+
+- **Device and voice callers on the surface API** (`adk-surface`): `Caller` carries the
+  paired device it acts from (`Caller::device`, `with_device`), and every `surface.*` audit
+  record names it, with `presence: "confirmed"` when the person confirmed it is them. A
+  device token's context is never the web home and never a paired local terminal, and
+  `POST /api/surface/commands` answers it `403 surface.not_here`; a `decide` declaring the
+  voice surface or origin answers `400 surface.invalid` (spec 3.3 §7.2, §10 K2, §11 S-I10).
+
+- **The live camera surface on the frame pipeline** (`adk-surface`, feature `vision-camera`):
+  `camera::PipelineCameras` runs each camera through `adk-vision`'s `StreamPipeline` and is the
+  `CameraSource` the hub reads, so the picture, its overlays, the tracks, the frame governor's
+  rate, quota and steps, and the watch conditions and zones are what the pipeline measured. A
+  zone edited on the surface becomes the watch conditions' zone from the next frame; a camera
+  switched off has its frames dropped before the pipeline looks at them; a lost source is retried
+  with a growing wait or at once from **Try again now**, its error shown with credentials hidden.
+  The voice screen's camera reaches its pipeline through `Cameras::ingest` and `adk-vision`'s
+  `SurfaceCameraSource`, and its switch follows the voice screen's. `live_camera_home` serves the
+  conveyor clip over RTSP through two cameras, and `web/e2e/camera.spec.ts` drives it end to end.
+
+- **Stop all pauses every camera** (`adk-surface`, spec 3.7 V-I17): the hub's gate drops every
+  frame while Stop all is in force (`Cameras::freeze_all`, `DropReason::Frozen`) or while the kill
+  switch it follows (`Cameras::with_governance`) is frozen, and the camera shows "Paused by Stop
+  all" until Resume all.
+
+- **Card hints and granted uses** (`adk-surface`; spec 3.3 §5.7, §7.1, §7.2): a feature that
+  publishes its own tools gives their cards a heading, a chat heading, "You can change it
+  back" (`Reversibility::CanBeChangedBack`), a first step of "How it got here" and a line under
+  the details (`DecisionCard::detail`, `CardDetail`) through `CardHints`, registered with
+  `SurfaceEngineBuilder::card_hints` and read wherever the engine draws a card. A hint may mark
+  money or take **Always allow** away; it never adds an answer or changes the risk.
+  `SurfaceEngineBuilder::grant(GrantedUse)` lists what a host grants every agent it runs on
+  the agent's detail (`AgentDetail::granted`), shown in the web home and the terminal as "On
+  this home it can also:". The web home reads each feature's routes through one run-time probe
+  (`web/src/features.ts`), which the website's tab now uses.
+
+- **WhatsApp, Slack, Discord and Matrix chat adapters** (`adk-surface`, Experimental; spec 3.5
+  §10 X12): four adapters beside Telegram's on the kernel's channel contract, one feature each
+  (`whatsapp`, `slack`, `discord`, `matrix`, each implying `channels`), each passing
+  `channel_contract_tests!` against a fake of its platform. `WhatsAppAdapter` uses the
+  official Cloud API only: its webhook router refuses a body whose `X-Hub-Signature-256` is
+  not the HMAC-SHA256 of the raw body with the app secret, compared in constant time, before
+  reading it; answers the verification handshake; takes a replayed message once; sends cards
+  as at most three reply buttons of twenty characters; and outside the 24-hour customer-service
+  window sends nothing but an approved template, once, while the send fails with
+  `WhatsAppError::OutsideWindow`. `SlackAdapter` reads Socket Mode, acknowledging every
+  envelope, and sends Block Kit. `DiscordAdapter` keeps a Gateway session with heartbeat,
+  resume and reconnect, answers each interaction through its callback, declares `/stop`, and
+  sends `allowed_mentions: {"parse": []}`. `MatrixAdapter` reads `/sync`, lists a card's
+  answers as reaction keys and takes only a reaction from the account paired from the card's
+  room, in unencrypted direct chats. Every adapter escapes its platform's markup, drops the
+  characters a chat app shows as nothing from typed text, hands a paired account's messages
+  over first, and never waits out a rate limit for a stranger.
+
+- **`adk-rust up` starts Slack, Discord and Matrix** (`adk-cli`): each when its variables are
+  set (`SLACK_APP_TOKEN` and `SLACK_BOT_TOKEN`; `DISCORD_BOT_TOKEN`; `MATRIX_HOMESERVER` and
+  `MATRIX_ACCESS_TOKEN`), with accounts paired by `adk-rust pair accept` beside Telegram's.
+  The features are `adk-cli`'s `slack`, `discord` and `matrix`, on by default. `up` does not
+  mount WhatsApp's webhook: its home stays on loopback.
+
+- **The desktop tray** (`adk-surface/desktop/`, Experimental; spec 3.3 §5.5): a Tauri 2 shell
+  whose windows load the kernel's web home at `/ui/` and the new tray panel at `/ui/tray`, with
+  a tray icon that carries the decisions badge (`badge.count` in its log). The panel shows
+  whether your agents are running, spending against the daily limit, decisions — **Allow
+  once** on everyday calls, **Deny** wherever the engine offers it, and the home at
+  `/ui/decisions/<id>` for approving the rest — what is working now and next, an "Ask Finance"
+  box, **Open home** and **Stop all**, never **Resume all**. The shell is an unpublished app in
+  its own workspace, reaches a kernel on the same computer only, gives no page IPC, and shows
+  "Can't reach your agents" until the kernel answers. `GET /api/surface/agents` gains
+  `primary`, the agent a message goes to when the person names none
+  (`Source::primary_agent`, `SurfaceEngine::primary_agent`), and `adk-surface` gains the
+  `scripted_tray` example.
+
+- **MCP elicitation on the decision card** (`adk-surface`): an MCP server's form elicitation is
+  drawn in the home's own fields from its schema (`DecisionCard.elicitation`,
+  `ElicitationView`), answered with **Answer** (the decision's edit) and checked against the
+  fields before it is on record; before, the home could only refuse one. A URL elicitation
+  shows the host on its own line and the whole address as text, with a warning for look-alike
+  characters, a name before an `@` or plain `http`. Chat cards never carry either.
+  An elicitation's card is headed by what the server asks ("MCP server billing asks: …"),
+  not by the tool name it was parked under.
+
+- **Agent-drawn UI** (`adk-surface`, `adk-cli`): the `genui` feature gives an agent render
+  tools (`DrawToolset`: `render_form`, `render_card`, `render_table`, `render_screen`,
+  `patch_surface`, `delete_surface`) that draw A2UI v0.9.1 surfaces on the `forms` 1.0
+  catalog in a person's thread. Every drawing is checked on the server on the strings a
+  person reads (`Validator`): no decision's words or approval controls, no secret fields, no
+  links, catalog components and declared actions only, each bound to one of the drawing
+  agent's own tools (`ToolContext::agent_tool_names`); a refused drawing is a tool error for
+  the agent and a plain notice in the thread. Only a render tool's result, proven by the
+  `adk.surface.drawn` state record, is drawn. A form's **Send** (`Command::SubmitDrawn`)
+  checks the version seen, the action and each value, waits for the thread's running turn,
+  records `surface.drawn.submitted` with digests and never the values, and
+  asks the drawing agent for the call (`Source::request_call`), which it holds for the person
+  in its own kernel target; the card starts "You pressed Send on a form Finance drew" and
+  never offers **Always allow**. The web home renders drawings and the developer panel's
+  Protocols tab reads `GET /api/surface/genui/capabilities`; the terminal draws a box and
+  fills a form with ctrl-f; `--output json` adds `drawn`, `drawn.submitted`,
+  `drawn.refused`, `app` and `app.asked`. `adk-cli`'s `genui` feature gives every harness `adk-rust serve` and `up`
+  host the render tools (spec 3.3 §6.1, §7.4 rule 5). See
+  `docs/official_docs/surfaces/genui.md`.
+
+- **Apps from MCP servers and drawings over AG-UI** (`adk-surface`, `adk-cli`): the
+  `genui-apps` feature shows an MCP server's app in a thread under "App from Weather · it
+  can't approve anything" (`McpAppsHost`): framed sandboxed on its own origin under a CSP
+  built from what it declares and framed only by the home's page, blocked when it reaches
+  this computer, its network or the home, loads undeclared sites, or shows a decision's
+  words, and refused on the surface API whatever `SecurityConfig` admits
+  (`refuse_apps_origin`, `refuse_apps_origin_recorded`). An app's `tools/call` is held as the
+  agent whose call showed it, by that tool's own name, for the person ("The app from Weather
+  asked", never **Always allow**), and answered once the agent has held or refused it;
+  model-only, app-only and other servers' tools are refused, and an app with three calls
+  waiting asks for no more; `ui/message` waits for **Send it** and is sent marked as the
+  app's; `ui/open-link` waits for **Open** and never opens this computer or its network.
+  `GenuiAgUi` sends drawings as AG-UI `a2ui-surface` activities, drops echoed ones that fail
+  the validator, and holds a form sent through `forwardedProps.a2uiAction` when the run's
+  agent drew it. The Protocols tab claims AG-UI and MCP Apps only where a host wired them
+  (`router_wired`, `GenuiWiring`). `adk-cli`'s
+  `genui-apps` feature serves apps on `adk-rust serve` and `up` from a second loopback
+  listener, or `--apps-origin`. The renderer is published as `@zavora-ai/adk-surface-react`
+  (`adk-surface/react`) (spec 3.3 §6.1, decision 11). See
+  `docs/official_docs/surfaces/genui.md`.
+
+- **The live camera surface** (`adk-surface`, spec 3.7 §8.2): watching a camera an agent watches
+  and acting on it, on the web home (`/ui/cameras/<camera>`, `/ui/cameras`) and the phone, built to
+  the signed-off boards. Live frames with overlays, tracks, watch conditions and zones, the frame
+  governor's rate, escalations and quota, and the source switch; a person switches a camera off,
+  edits a zone, stops the stream and raises a card from a frozen frame. `camera::Cameras` drops
+  every frame of a camera switched off on the server and holds the rest in memory only;
+  `CameraSource::keep_frame` keeps a card's one frame, everyone in it covered first, as the
+  evidence the card and a held call carry. Routes under `/surface/cameras`, `ScriptedCameras` for
+  fixtures, `camera::bridge::feed_realtime` (`voice`) for a realtime session under the voice
+  screen's `FramePolicy`, and the `scripted_camera_home` example.
+
+- **The phone** (`adk-surface` feature `mobile`, `adk-cli` feature `mobile`; spec 3.3 §5.4,
+  §8.2, §10 K2): the web home installs on a phone as an app (manifest, service worker, icons)
+  and pairs with a phone-kind code from **Add a phone or app**, which shows a QR code, the link
+  into the app and the code; the device token is kept in IndexedDB. Each waiting decision wakes
+  the person's paired phones with Web Push from their own kernel — encrypted, VAPID-signed with
+  the kernel's `push.key`, a body of `{"v":1,"id":…}` only, held through quiet time, sent once
+  across replicas, recorded as `surface.notify`. A phone answers by touch
+  (`POST /api/surface/decisions/{id}/answer`, `POST /api/surface/stop`); a high-risk answer
+  goes through **Confirm it's you** with a passkey on the phone or, in the web home, on the
+  computer (webauthn-rs; links OpenSSL), bound to the decision, version, answer and edited
+  arguments. `adk-rust up --home-url <https URL>` serves it, with `--push-key` for a key
+  replicas share. The `scripted_phone` example is a complete server.
+
+- **The phase 1 and 2 scenarios run the phone and spend money** (`adk-cli`): `PhoneSetup::with_push_allowlist`
+  chooses the push services phones may subscribe through, which the hidden `adk-rust up --push-to-localhost`
+  (builds with `mobile` and `scripted-model`) sets to a fake push service on loopback; each `--model-script`
+  reply may name its price (`"cost"` in USD). `surface_approve_tomorrow` pairs a phone, records every wake-up
+  and reads the phone's card; `surface_morning_after` spends on every scripted reply and checks the morning
+  briefing waits for quiet time to end (spec 3.3 §12 phases 1 and 2).
+
+- **The phase scenarios of agent surfaces as runnable examples** (spec 3.3 §12):
+  `examples/surface_approve_tomorrow` ("Approve it tomorrow": a routine's email waits through
+  quiet time and a `kill -9` of `adk-rust up`, is allowed once in Telegram and sent exactly
+  once; the web home, the terminal and the record say "in Telegram"; a stranger gets a pairing
+  code and starts nothing) and `examples/surface_morning_after` ("The morning after": two
+  routines finish, one fails, a suggestion waits, a phone allows a call with its device token,
+  the kernel restarts, and "While you were away" is read once with counts and spend that match
+  the kernel's stores). Each runs on SQLite or PostgreSQL, scripted or live, and exits
+  non-zero when a pass condition fails. See `docs/official_docs/surfaces/scenarios.md`.
+
+- **Screen plans on decision cards** (`adk-surface`, `adk-harness`, spec 3.7 Q8): with
+  adk-surface's new `computer-use` feature, a previewed screen plan whose first step parks shows
+  as one decision card on the web home, the phone, the terminal and chat — its window, every
+  step with its target in points, and the screenshot each target was found on
+  (`DecisionCard::plan`, `ScreenPlanView`). **Allow this plan** decides every step through
+  `Harness::decide_held_screen_plan` with the live prompter's binding, `plan: { digest, step }`,
+  and its `harness.computer_use.plan_decided` record (now with `approvalId` and the person as
+  the actor); the later steps' decisions are filed in the approval store under each step's
+  fingerprint and taken back when the plan ends or is previewed again. A step whose target
+  moved is held again on a fresh card; a plan too long for the card is approved only once shown
+  in full; chat, the tray and voice may only deny it; it offers no **Always allow** or **Edit**;
+  and **Stop all** closes an open plan card, cancelling its held steps. `Source` gains
+  `screen_plan`, `decide_screen_plan` and `close_screen_plan`, implemented by `LocalSource` with
+  a harness; `Harness::held_screen_plan` tells which plan a parked call is a step of.
+
+- **Steering from the surfaces, the control plane and chat** (`adk-surface`, `adk-kernel`): a
+  message sent while a turn of its session runs reaches that turn through `Runner::steer`
+  instead of waiting to become the next one.
+  - `adk-surface`: `Command::Steer { session_id, text }` sends a message to the running turn
+    of the caller's own session and answers `CommandOutcome::Steered { session_id, event_id }`
+    when the turn took it, or `Queued`/`Sent` when it goes as the session's next message.
+    `Source::steer` is the seam (`Steered`, `Steering`); `LocalSource` reaches the run in
+    flight of its runner, harness or kernel, and `ControlSource` the kernel's steer route.
+    `surface.steer` (`SURFACE_AUDIT_STEER`) records each steer with its outcome: `offered`,
+    `delivered`, `returned` or `refused`.
+  - `adk-kernel`: `Kernel::steer(user_id, session_id, text)` answers a `Steering` — the
+    process, its lease epoch and the `SteerReceipt` — for a turn this replica runs, and `None`
+    otherwise. `POST /kernel/sessions/{session}/steer` (`api::SteerRequest`,
+    `api::SteerResponse`) and `ControlClient::steer` serve it to the person, recorded as
+    `kernel.control` action `steer`. `ChannelHost::steer` lets the chat gateway hand a
+    message to its thread's running turn (`InboundOutcome::Steered`); one the turn hands back
+    starts the thread's next turn, once.
+  - A turn another kernel replica runs is not steered: the message is handed back and goes as
+    the session's next message.
+
+- **Microsoft Teams chat channel** (`adk-surface` feature `teams`, `adk-cli`): `TeamsAdapter`
+  serves a bot registered with Azure Bot Service as a chat thread over the kernel's channel
+  contract. Every Bot Framework activity is refused until its Bot Connector JWT passes each
+  protocol check: `RS256` signature by a key from the connector's OpenID metadata (cached a
+  day, refetched for an unknown key at most every five minutes), issuer, audience = app ID,
+  validity with five minutes' skew, the key's `msteams` endorsement and the `serviceurl`
+  claim. Replies and wake-ups go out through the Bot Connector REST API with a cached
+  Microsoft Entra ID client-credentials token; cards are Adaptive Cards whose
+  `Action.Execute` buttons (with an `Action.Submit` fallback) carry the decision and version,
+  under the same rules as every channel. `adk-rust up` starts it when `TEAMS_APP_ID` and
+  `TEAMS_APP_PASSWORD` are set, serving `POST /api/messages` on a listener of its own
+  (`TEAMS_BIND`, `127.0.0.1:3978`) so publishing it never publishes the home.
+
+- **The Telegram chat adapter** (`adk-surface` feature `channels`; spec 3.3 §5.3, Beta):
+  `adk_surface::channels::TelegramAdapter` is a Telegram bot as the person's chat thread with
+  their agents, over the kernel's channel contract (`adk-kernel` feature `channels`). It is the
+  gateway's `ChannelSink` for the channel `telegram` and reads the bot's updates by long
+  polling (`TelegramAdapter::start`), so the kernel needs no inbound port. `adk-rust up`
+  starts it when `TELEGRAM_BOT_TOKEN` is set (`adk-cli` feature `channels`, on by default),
+  pairs accounts with `adk-rust pair accept` beside the kernel's devices, and the home lists
+  them under "Where you can say yes from"; without the variable nothing of it starts. A
+  decision card reads "Waiting for you · since 18:00", the call in plain words ("Write
+  file", the engine's chat heading), the kernel's summary with every argument value masked
+  when an approval route wrote one, the agent and the risk, with **Allow once** and **Deny** buttons only where the card
+  offers them and an "Open in home" link; the call's arguments never reach Telegram, and
+  every string is escaped. Only a pressed button answers a decision; the press is
+  acknowledged, the card loses its buttons, and the answer is confirmed under it ("You allowed
+  it once · 07:31"). Messages in groups and channels, from bots, edits and media are ignored,
+  and `/start` loses a deep link's payload. `/stop` is listed as **Stop all**. With
+  `answer_log` and `audit` given the engine's answer log and trail, every other surface shows
+  "You said yes in Telegram at 07:31", after a restart too. The adapter passes
+  `channel_contract_tests!`; the bot token never appears in an error, a log line or `Debug`.
+
+- **The REPL's slash commands in the full-screen terminal** (`adk-surface`, `adk-cli`, spec
+  3.3 §5.2): `/todos`, `/plan`, `/approvals`, `/rules`, `/web`, `/memory`, `/hooks`,
+  `/sandbox`, `/effort`, `/mcp`, `/skills`, `/team` and `/cost` run the REPL's own code in the
+  shown thread, with completion above the message box (`↑` `↓`, `Tab`, Enter), an output
+  pane, and `/help` listing every command. `TerminalSurface::command` adds one
+  (`TerminalCommand`, `CommandContext`); `adk_cli::harness::HarnessCommands` runs the REPL's
+  commands outside the REPL. A decision key pressed just after its box was answered elsewhere
+  says where: "Already answered in Telegram."
+
+- **The REPL's commands and "Always allow" on a kernel** (`adk-kernel`, `adk-surface`,
+  `adk-cli`, spec 3.3 §5.2, §7.2): `GET /api/kernel/commands`, `POST
+  /api/kernel/commands/run` and `/api/kernel/rules/always-allow/{id}` (with `prepare` and
+  `grant`), served over a `CommandHost` (`ControlPlaneConfig::with_commands`) that `adk-rust
+  up` builds over its harness, with `ControlClient::{commands, run_command,
+  always_allow_offer, prepare_always_allow, grant_always_allow}`. The person only, never a
+  paired device; each run recorded with how the caller reached the kernel (`CommandReach`:
+  transport, device, calling process); while everything is stopped, a command that lets the
+  agents do more is refused and one that makes them do less runs. A terminal attached to a kernel runs its commands there, and
+  `ControlSource` offers "Always allow" where the kernel makes the rule.
+
+- **The terminal surface** (`adk-surface` feature `tui`, `adk-cli` feature `tui`; spec
+  3.3 §5.2, Beta): `adk-rust` with no subcommand opens a full-screen terminal on a capable
+  terminal — status line, roster, coming up, "While you were away", the thread, and each
+  decision as a box answered by key (`y` allow once, `a` always allow, `e` edit, `n` deny, `?`
+  details). Esc never decides, the keys answer only while the message box is empty and the box
+  has been on screen a moment, and a message typed while a decision is open is queued and
+  shown as queued. `--ui inline` prints the same thread into the scrollback; `--output json`
+  writes one engine event per line and exits 0 (done), 1 (error), 3 (waiting for a decision)
+  or 4 (daily spending limit reached). Light and dark come from the §9 tokens, detected from
+  the terminal's background unless `--theme` sets them. The terminal attaches to the running
+  kernel over its socket, to a kernel on another machine with `--server` and a device token
+  (`--pair CODE` claims one and keeps it owner-only), or runs the harness in process. Model,
+  tool and file text passes through `adk_surface::tui::terminal_safe`, and the terminal is
+  restored on exit, on a panic in its own code and on `SIGINT`, `SIGTERM` and `SIGHUP`, in full
+  screen and inline (`TerminalSurface::restore_on_signals` leaves the signals to an embedding
+  application). The keys answer only the decision box drawn whole on screen, once it has had
+  the focus a moment; a call the box cuts short is allowed only after `?`; Edit is offered only
+  over the call's own arguments (`adk_core::ApprovalRequest::shows_call_args`). In process the
+  terminal keeps long-term memory, `--yes`, `--trust`, `--continue` and the session's workspace.
+
+- **Screen actions** (`adk-surface` feature `verb-ui`, Experimental; `adk-cli` feature
+  `verb-ui`; spec 3.3 §2 item 7, §5.6): people and agents share one way to change something a
+  surface shows, starting with **Snooze** in Coming up — an hour later or the same time
+  tomorrow. A person snoozes from the web home, the phone, the terminal (`/snooze <title>
+  [tomorrow]`) or by voice ("Snooze news digest", after the engine's cancel window), through
+  `authorize_tool_call` under `urn:adk:agent:<app>/surface.verbs`; it still runs while
+  everything is stopped, since it only delays work. An agent asks through `verb_snooze`
+  (`VerbToolset`, origin `verbs:<app>`), and `VerbPolicy` holds every such call for a person
+  whatever the mode or standing rules, at most three waiting per agent; its card reads "Move
+  News digest to 19:00", is low risk, offers Allow once · Edit · Deny and never **Always
+  allow**. Chat channels and the tray take no screen action. Every action writes a
+  `surface.verb` record. `VerbRegistry`, `VerbGate`, `VerbRouter`, `VerbHints`,
+  `web::verbs::router` (`/api/surface/verbs`), `VoiceUpdate::PendingAction`,
+  `TelegramAdapterBuilder::card_hints`, and `adk-rust up` hosting them for every agent it runs.
+
+- **Voice in `adk-rust serve`, `up` and the terminal** (`adk-cli`, feature `voice`; spec 3.3
+  §5.6): a harness marked `--pack voice` gets the home's voice view on every realtime model
+  whose key resolves — Gemini Live with context window compression, the OpenAI Realtime API —
+  the resolved model's provider first. `HarnessLauncher::with_voice_model` offers a model to a
+  launcher built in code. With `tui` and `voice-desktop`, `adk-rust --voice` on a terminal
+  opens the terminal with a voice conversation beside the thread, through the default
+  microphone and speaker; a first turn, `--voice-input` or `--voice-output` keep the console
+  voice. The inline terminal prints what voice heard, each countdown and a call voice cannot
+  approve into the scrollback (`adk-surface`).
+
+- **Voice tools, kill switches and terminal hooks** (`adk-harness`, `adk-surface`; spec 3.3
+  §5.6): `HarnessAgent::voice_tools` lists the tools the harness's model has beside its
+  toolset, for `VoiceConfig::with_tools`; `VoiceConfig::with_governance` adds a kill switch
+  every call of the realtime session checks; `VoiceSurface::record_held` and
+  `VoiceSurface::resume_held_calls` record the hold and resumed records for a caller that
+  reads the runner's events itself. `VoiceHub::open_in_thread` opens a conversation that
+  prompts only its own session's decisions; `TerminalVoice::with_flush` drops the speaker's
+  queued audio on a barge-in; `VoiceModels::agent_name` names the agent whose thread lists a
+  conversation.
+
+- **Voice and video on every surface** (`adk-surface`, feature `voice`; spec 3.3 §5.6): a
+  spoken "allow once" or "deny" is the engine's own answer, given through
+  `SurfaceEngine::decide_spoken` and bound to the decision prompted on screen when the person
+  started speaking. "allow once" waits out the cancel window; high-risk and money calls take
+  only "deny" and point to the screen. Every `surface.decide` record of a spoken answer
+  carries the transcript's SHA-256 (`transcriptDigest`) and never the words or the audio.
+  `VoiceHub` opens one realtime session of a `Pack::Voice` harness per conversation, in its
+  own session; `VoiceSource` resumes a call a live conversation holds there, never on the
+  text runner. With `web`, `voice::router` and `voice::socket_routes` serve the voice view at
+  `/ui/voice` — microphone, camera and screen switches, single-use socket tickets — and the
+  page's content security policy names the socket's host; with `tui`,
+  `TerminalSurface::voice` adds a voice line to the full-screen terminal. Examples
+  `scripted_voice_home` and `voice_home`.
+
+- **Context window compression for the harness's voice sessions** (`adk-harness`):
+  `VoiceConfig::with_context_window_compression` keeps a Gemini Live session that receives
+  camera or screen frames from ending after about two minutes.
+
+- **A decision's own address in the web home** (`adk-surface`, `web`): `/ui/decisions/<id>`
+  opens the home at that decision in its agent's thread, so the tray, the phone and voice can
+  send the person there for the answers only the home gives (spec 3.3 §7.2). A decided one says
+  who answered; one that does not exist says so. The web client takes the surface it reads and
+  acts for (`HttpClient(base, surface)`), and the end-to-end tests run one Playwright project
+  per surface.
+
+- **The web home** (`adk-surface`, feature `web`; spec 3.3 §5.1, §7, §8, §9): Threads (the
+  roster with status words, the selected agent's thread with decisions inline on their own
+  background, Decisions with a filled count badge, Coming up), Today ("While you were away":
+  spent, quiet time, what waits, one line per event with a status pill and its actions,
+  routines today) and Memory & rules ("Agent Memory and Rules": what your agents remember, can
+  do and did), in light and dark from the §9 tokens with a theme switch, a one-column phone
+  layout under 640 px, keyboard access and visible focus. `adk_surface::web::home()` serves the
+  embedded React app at `/ui/` under a strict content security policy for
+  `ServerBuilder::add_root_routes`. Every answer goes through the engine's `decide` with the
+  version the card showed, a conflict renders as "already decided", a card changed since it
+  was shown is shown again, Enter and Esc never decide, and typing while a decision is open is
+  queued and read back from `GET /api/surface/sessions/{session}/queued`. A thread follows one
+  conversation, and a decision opens in its own session's thread. A server started with a
+  token asks for it once. The client reads the engine feed and never the `adk_ui` profile
+  (§10 S3). **Take over, then Done**: `adk_surface::web::take_over_router(engine, take_over)`
+  serves `POST /api/surface/decisions/{id}/take-over`, which hands what the person typed to
+  the harness's `TakeOver` for the one call that asked; a take-over card is headed by what to
+  type and offers only **Deny** as a decide. The engine offers **Edit** only where a card
+  shows the call's own arguments, never over a redacted view. Where you can say yes from lists, removes and pairs
+  devices and chat accounts through the kernel's pairing routes. Controls whose kernel routes
+  are not built yet (quiet time, the spending limit and the mode; memory and the record check)
+  render read-only through typed seams. A developer panel at `/ui/developer` keeps the
+  topology, protocols, telemetry and state views of the former runtime UI. The
+  `scripted_home` example serves the home over a scripted kernel for the Playwright
+  end-to-end test.
+
+- **`adk-rust serve` and `adk-rust up` serve the web home** (`adk-cli`, feature `surface`, on
+  by default): at `http://127.0.0.1:8080/ui/`, over the harness's sessions, approval inbox,
+  modes and standing rules; `up` adds the kernel and records every command and how each
+  answer was given on its signed audit log. A message typed in the home runs as the caller
+  the server admitted, with the session's mode and standing rules (`Harness::send_as` and
+  `Harness::resume_as` in `adk-harness`, `Source::resolved_by` in `adk-surface`). Its **Stop
+  all** freezes the server's runs, the background runs and the home's turns alike, on every
+  replica of `serve --store`, and it and **Resume all** need the `operator` scope.
+  `HarnessLauncher::with_auth_token` and `HarnessLauncher::with_governance` set the token and
+  the shared kill switch. The umbrella
+  `surface` feature turns on `adk-cli`'s.
+
+- **Agent Memory and Rules in the web home** (`adk-surface`, spec 3.3 §5.1, §12 phases 3–4):
+  **What your agents remember** reads the kernel's memory routes with each fact's provenance
+  (You said this, for the person's words and a confirmed guess; A guess) and corrects it — **Fix it** and **Forget it**
+  on every fact, **That's right** on a guess, and **Undo** of the latest overnight tidy-up —
+  saying what became of each;
+  **Allowed without asking** lists each rule as a sentence with its end date, **Extend** and
+  **Stop allowing**; **What your agents did** shows the kernel's record check — the one
+  `adk-rust audit verify` makes, with records not signed yet told apart from changed ones — and
+  the latest actions as sentences; each area lists its agents with what each spent today, adding
+  up to the area's spend. Quiet time saved from the home carries the device's IANA time zone,
+  and **Coming up** names the day of a routine later in the week.
+
+- **Today, the morning briefing and settings in the web home** (`adk-surface` feature `web`;
+  spec 3.3 §5.1, §10 K1, K3, K4): **Today** reads the kernel's "While you were away"
+  (`GET /api/kernel/away`) — what was spent, whether quiet time was respected, how many
+  decisions wait, and one line per event since the person last marked it seen, failures first,
+  each with its status pill and **Details** that opens its record
+  (`GET /api/kernel/away/lines/{seq}`). Opening the page moves nothing; **Mark as seen**
+  (`POST /api/kernel/away/seen`) is the only thing that does, so each phone and the home keep
+  their own place. Once quiet time ends, Threads shows the **morning briefing** — the start of
+  the same page, once for each end of quiet time — with **See what happened** and **Not now**.
+  **What your agents can do** reads and changes each area's quiet time, daily spending limit
+  (with what was spent today) and mode through `/api/kernel/settings`, and shows each change
+  as "Was 22:00–07:00. Now 23:00–06:00."; the header's status line follows the area's
+  settings in force. **Where you can say yes from** pairs a chat account from the code it was
+  sent, as `adk-rust pair accept <code>` does. A server without the kernel's ledger keeps the
+  engine's briefing.
+
+- **The website's views on the web home** (`adk-surface` feature `website`, Experimental,
+  `adk-website` module `ui`, spec 3.5 §8.2): `WebsiteDesk` turns a prebuilt website's
+  stores into views in plain words, and the web home shows them at `/ui/website` — the setup
+  code that pairs the owner's device (A-I20); onboarding's nine stages with discovery's facts
+  and their sources, the interview's live preview, the charter as cards signed by every
+  required signer, the looks, the launch check and connections that never ask for a password;
+  the site view with releases and their page changes, KPIs, jobs to promote or lower, held
+  updates, alarms, signals and the wallet; the weekly review and its summary sent to the
+  owner's channel; and the web editor, a form per content kind with Markdown, images,
+  scheduling, approvals, corrections and withdrawals. `web::website::router` and
+  `setup_router` serve the desk under `/api/surface/website`; the `scripted_website` example
+  serves a bakery's site fresh or a week after launch.
+
+- **The workflow observer** (`adk-surface`, feature `workflow`; spec 3.3 §12): `workflow::Workflows`
+  reads a graph agent's run and step records, its forks' lineage and the effect log, and
+  projects a session's runs, each node's status, each step's "What changed" (redacted, with the
+  host's hidden keys and a size cap) and what a fork would do. With `web`,
+  `web::workflow::router` serves them under `/api/surface/workflow` with its own OpenAPI
+  document, and the developer panel's **Runs** tab draws the run graph, the steps, a step's
+  detail and the fork dialog. A fork (`Workflows::fork`) starts a new session of the owner at a
+  completed step, from the web home only, never while a decision waits, made and not started
+  under Stop all, and is recorded as `surface.workflow.fork` (its run's start as
+  `surface.workflow.start`); a fork the audit cannot record is removed. An edit made from a
+  shown value keeps what a hidden or redacted part stands for. `Workflows` gives a governed
+  node's card money, no **Always allow**, "Can't be undone" and "From the invoice-run workflow ·
+  Open in Runs" as card hints, and `Workflows::approval_router` makes a node that spends money
+  high risk on every surface, for governed nodes inside subgraphs too.
+  `web::workflow::router_with_devices` ends a paired device's Runs feed with its pairing.
+  Example `scripted_workflow`.
+
+- **`adk-rust graph steps` and `graph fork --set`** (`adk-cli`; spec 3.3 §12): `graph steps`
+  prints each run, every step's node records and a fork's lineage; `graph fork --set
+  key=<json>` forks with edits through `adk_graph::time_travel::fork_thread`, unchecked against
+  the graph's channels and recorded so in the lineage. Every printed value has its control
+  characters escaped, and `--db` opens the SQLite checkpoints in the default build.
+
+- **Tool argument validation helpers** (`adk-tool`): `ToolArgumentValidator` checks a call's
+  arguments against a JSON Schema and returns a `tool.invalid_arguments` error
+  (`TOOL_INVALID_ARGUMENTS_CODE`) the model can act on; a schema that does not compile fails
+  with `TOOL_INVALID_PARAMETERS_SCHEMA_CODE`. `close_object_schemas` sets
+  `additionalProperties: false` on objects that declare all of their fields, and
+  `model_facing_schema` is the reduction `#[tool]` applies to the schema it declares.
+
+- **Tool effect contract** (`adk-core`, `adk-tool`, `adk-rust-macros`): `ToolEffect`
+  (`ReadOnly`, `Idempotent`, `NonIdempotent`), `Tool::effect()` (`ReadOnly` when
+  `is_read_only()` is true, `NonIdempotent` otherwise), `Tool::timeout_override()`, and
+  `ToolContext::idempotency_key()`, which identifies one tool call across every attempt:
+  `{app}/{user}/{session}/{invocation}/{call_id}` by default, and
+  `{app}/{user}/{session}/codeact/{run_id}/{iteration}/{call_id}` for a `CodeActAgent` call,
+  which keeps its key when replayed from a checkpoint.
+  `#[tool(idempotent)]` and `FunctionTool::with_effect` declare an effect, and the
+  `adk-auth`, `adk-tool`, and team delegation wrappers forward it.
+  `RetryBudget::with_max_delay` and `RetryBudget::backoff_delay` set and compute the retry
+  backoff.
+
+- **MCP Apps on the client** (`adk-tool`): the `mcp-apps` feature declares the
+  `io.modelcontextprotocol/ui` extension (`AdkClientHandler::with_apps`, and every server
+  `McpServerManager` runs), reads each tool's `_meta.ui` (`McpToolset::ui_bindings`) and its
+  `ui://` app with the sites its CSP declares (`McpToolset::read_app`, `McpAppResource`),
+  who may call each tool (`McpToolset::tool_visibility`, `McpUiVisibility::of_tool`) and the
+  name an agent knows a managed server's tool by (`McpServerManager::agent_tool_name`),
+  leaves tools only an app may call out of the model's tools, and writes the `adk.mcp.app`
+  record (`McpAppRecord`) when a tool with an app succeeds (spec 3.3 §6.1 `genui-apps`). See
+  `docs/official_docs/tools/mcp-tools.md`.
+
+- **An AG-UI extension point** (`adk-server`): `AgUiExtension`, set with
+  `ServerBuilder::with_ag_ui_extension` or `RuntimeController::with_ag_ui_extension`, adds
+  events to protocol-native `ag_ui` runs, decides which client-sent `activity` messages are
+  kept, and turns a forwarded action into a requested call the run's agent
+  (`AgUiAction::agent_name`) holds, so the run ends with a `tool_call` interrupt; its
+  features join `ag_ui` in `GET /api/ui/capabilities`
+  (spec 3.3 §6.1 `genui`, §10 S2).
+
+- **Tool policy with default deny** (`adk-core`, `adk-runner`): `ToolPolicy` decides every
+  tool call — allow, deny, or require approval — on its final arguments, through
+  `RunConfig::tool_policy` or `Runner::builder().tool_policy(...)`, and travels into transfer
+  targets and agents behind an `AgentTool`. `DeclarativePolicy` matches rules in order on a
+  tool-name glob, the tool's declared `ToolEffect` (`PolicyRule::read_only_tools`,
+  `PolicyRule::with_effect`, `DeclarativePolicyBuilder::allow_read_only`), and JSON-pointer
+  argument predicates (`ArgPredicate::equals`, `in_set`, `at_most`, `starts_with`,
+  `domain_in`); a tool no rule permits is denied unless `default_decision` says otherwise.
+  `ToolPolicyRequest::effect` carries the tool's `Tool::effect()`.
+
+- **One governed execution path** (`adk-core`): `authorize_tool_call` runs the kill switch,
+  the policy, the agent's guardrails, and confirmation in that order, and checks a
+  guardrail's rewrite against the policy again. `LlmAgent` and `CodeActAgent` call it after
+  before-tool plugins and callbacks and immediately before `Tool::execute`.
+
+- **Durable approvals** (`adk-core`): a decision binds to the call's fingerprint
+  (`ToolConfirmationRequest::fingerprint`), so it authorizes the same call re-issued under a
+  new call ID in a later run. `RunConfig::tool_approvals` (`RunConfigBuilder::tool_approval`)
+  carries fingerprint decisions with an optional expiry; `ApprovalStore` and
+  `InMemoryApprovalStore` hold pending requests between runs and consume a decision with the
+  call it authorizes.
+
+- **Kill switch** (`adk-core`, `adk-runner`): `GovernanceControl::freeze` fails new runs at
+  their start and ends running ones before their next model call or tool call with a
+  non-retryable `governance.frozen` (`Forbidden`) error. Every runner has one
+  (`Runner::governance`); `Runner::builder().governance(control)` shares one across runners.
+
+- **Tool policies see the tool's origin and the call's ID** (`adk-core`):
+  `ToolPolicy::evaluate_call(request, call)` is a provided method that receives a
+  `PolicyCall` — the called tool's `ToolOrigin` (publisher and declaration digest) and the
+  model's call ID — beside the `ToolPolicyRequest`. The governed path calls it for every
+  evaluation: the call as made, a guardrail rewrite, arguments an approver edited, and
+  built-in tools before each model request (origin only). The default returns
+  `evaluate(request)`, so existing policies, including `DeclarativePolicy`, decide as
+  before. See `docs/official_docs/security/tool-authorization.md`.
+
+- **Governed audit records name the tool's origin** (`adk-core`): records the governed path
+  writes for a call whose tool is known carry `toolSource` and `declarationDigest` in `ext`.
+
+- **Tool result guardrails** (`adk-guardrail`, `adk-agent`, `adk-core`):
+  `ToolGuardrail::validate_result` sees a tool's result before the model and the session do,
+  and can revise or withhold it (`ToolResultGuardrailResult`, `ToolGuardrailSet::evaluate_result`).
+  `LlmAgent` runs it through `tool_guardrails` on every result it sends the model.
+  `ResultTextGuardrail` applies any content guardrail, such as `PiiRedactor`, to every text
+  value of a result. `adk_core::ToolResultScreen`, which `ToolGuardrailSet` implements, and
+  `result_blocked_response` let the realtime runtimes take the same set. `validate_call` now
+  defaults to allowing, so a result-only guardrail implements one method.
+
+- **Low-severity guardrail findings are recorded** (`adk-guardrail`, `adk-agent`): a `Low`
+  failure still passes the content, and is now logged at `warn` and recorded on the output
+  event under `adk.guardrail.warnings` (`GUARDRAIL_WARNINGS_KEY`).
+  `GuardrailExecutor::enforce` returns the screened content and those warnings, or a
+  `GuardrailError::Blocked`.
+
+- **`guardrail_coverage` example** (`examples/guardrail_coverage`): output guardrails on text
+  beside a tool call, structured block errors, and realtime tool-result screening and error
+  redaction, against scripted OpenAI-compatible and OpenAI Realtime servers and live OpenAI.
+
+- **Tool result status** (`adk-core`, `adk-agent`, `adk-realtime`, `adk-runner`,
+  `adk-harness`): an answer the framework writes in place of a tool's result carries an
+  `adk_core::ToolResultStatus` — `refused`, `not_run`, `held`, `failed`, `outcome_unknown`,
+  `withheld` or `succeeded` — in the function response's annotations, with the code and category
+  of the error behind it, so clients, evals and audits read what happened to a call without
+  parsing the payload, which is unchanged. `LlmAgent`, `CodeActAgent` (on a resumed held call's
+  answer), `RealtimeAgent`, `IntegratedRealtimeRunner`, the runner's answers to cancelled and
+  recovered calls, and the harness's ledger answers set it. Adds `TOOL_RESULT_STATUS_KEY`,
+  `TOOL_RESULT_ERROR_CODE_KEY`, `TOOL_RESULT_ERROR_CATEGORY_KEY`, `Part::tool_result_status`,
+  `Part::tool_result_error_code`, `Part::tool_result_error_category` and
+  `Part::set_tool_result_status`. Proposed, with a first implementation, by
+  [dux-web](https://github.com/dux-web) (#1006).
+
+- **`tool_schemas` example** (`examples/tool_schemas`): `LlmAgent` and `Runner` with a
+  `#[tool]` tool against a scripted OpenAI-compatible server, a scripted Gemini server, and
+  live OpenAI and Gemini, asserting that unknown and out-of-range arguments are rejected with
+  an error the model corrects and the corrected call runs once, that Gemini receives the
+  `$ref` description and bounds and accepts them, that duplicate tool names fail at build,
+  and that `ScriptedLlm` records each request.
+
+- **`tools_hardening` example** (`examples/tools_hardening`): `LlmAgent` and `Runner` on
+  live Gemini and OpenAI against hostile MCP servers, a scripted Skill Registry, hung and
+  concurrent auth endpoints, and a stand-in container runtime, one scenario per tool, MCP,
+  auth, and code-execution fix in this release.
+
+- **Typed decisions** (`adk-core`, `adk-agent`, `adk-graph`, `adk-rust-macros`):
+  `adk_core::decide::<T>` has a model pick one value of a `Choice` type, such as an enum of
+  routes, and returns a `Decision` with the option, the model's rationale and its confidence.
+  The request carries a JSON response schema whose `choice` enumerates the options, declares no
+  tool and forces no `tool_choice`; a reply that names no option fails with
+  `decision.invalid_choice`. Every call runs in a `ModelCallScope`, so it counts against the run
+  budget and spend ledger. `Decider` adds an instruction, an explicit scope and `decide_among`
+  for options known at run time. `DecisionAgent` routes a workflow by a typed decision with a
+  confidence floor and a fallback route, `adk_graph::DecisionNode` is the same router as a graph
+  node, and `#[derive(Choice)]` implements `Choice` for an enum of unit variants.
+
+- **Adaptive `ultracode`** (`adk-cli`, spec 3.1 §7.10, §8.1): after the implementer's first
+  turn, `adk-rust ultracode` routes the review once, on the actual change, to parallel
+  independent reviewers (`graph`) or one round-robin Blackboard board whose reviewers read
+  each other (`blackboard`); reviewers are ReadOnly and shell-less in both.
+  - Routing (`ultracode-route/1`): an operator override, then `unchanged` (the fixed review),
+    then `sensitive` (a protected, security-vocabulary or user-config `sensitive_paths`
+    change, or a workspace too large to see whole, goes to a board with a `security` seat),
+    then one closed-schema call at the session's `members` effort, validated whole, with a
+    deterministic heuristic as the fallback for any failure or invalid answer. A
+    workspace's own `sensitive_paths` add the `security` seat without choosing the board.
+  - Every call takes its effort from the session's `EffortPolicy` (`--effort`, `[effort]`):
+    independent reviewers `read_only`, board seats and the router `members`
+    (`IndependentReviewer::effort`, `ReviewBoard::effort`).
+  - A revise turn that makes the change sensitive adds the `security` seat to the stages
+    after it (`harness.ultracode.escalated`, `replay_escalation`); the revise is reserved
+    against the budget at that size.
+  - The change snapshot sees `.git/config`, `.git/hooks/` and `.git/info/`, enters build and
+    dependency directories that a `sensitive_paths` glob names, and walks breadth-first.
+  - `--receipt` refuses a link inside the workspace on the way to the file, or a directory
+    that resolves elsewhere than when the run started, and never writes through a link.
+  - Flags `--architecture auto|graph|blackboard`, `--router model|heuristic`,
+    `--max-model-calls N` and `--receipt FILE`; an `[ultracode]` table in the user config
+    and in `.adk/harness.toml`, which may only tighten.
+  - `harness.ultracode.started`, `.routed`, `.escalated`, `.reviewed` and `.finished` records
+    in one signed audit log per run; `adk_cli::harness::ultracode::replay` recomputes the
+    plan from the `routed` record.
+  - `adk_cli::harness::ultracode` exposes the router, the signals, the limits,
+    `ReviewBoard` and `IndependentReviewer` (Beta); `EphemeralAuditLog::records` reads a
+    log's records back (`adk-harness`).
+
+- **`adk_rust::acp` and `adk_rust::awp`** (`adk-rust`): the `acp` and `awp` features compiled
+  `adk-acp` and `adk-awp` but re-exported neither, so the feature gave the umbrella crate no
+  way to reach them. Both are now modules of the umbrella crate.
+
+- **`harness` feature on the umbrella crate** (`adk-rust`, spec 3.1 §8.4): links
+  `adk-harness` with `agents`, `tools`, `skills`, `sandbox`, `runner`, `sessions` and
+  `graph`, and is part of `full`. `adk_rust::harness` re-exports `adk-harness`, plus the
+  CLI's `HarnessLauncher`, `ConsolePrompter` and `ConsoleIo` when `cli` is also on; the
+  prelude gains `HarnessAgent`, `HarnessAgentBuilder` and `HarnessMode`. The packs forward
+  as `harness-browser`, `harness-computer-use`, `harness-payments`, `harness-voice` and
+  `harness-managed`.
+
+- **`adk_rust::mistralrs`** (`adk-rust`, feature `mistralrs`): the feature re-exports
+  `adk-mistralrs` — `MistralRsModel`, `MistralRsConfig`, the adapter, vision, embedding,
+  speech, diffusion, and multi-model types. It linked the crate before but exposed nothing.
+
+- **`openai-realtime` and `gemini-live` umbrella features** (`adk-rust`): `realtime` links
+  `adk-realtime` without a transport, and the only transports the umbrella forwarded were
+  `vertex-live`, `livekit` and `openai-webrtc` (which needs cmake). `openai-realtime` forwards
+  `adk-realtime/openai` and `gemini-live` forwards `adk-realtime/gemini`, the WebSocket
+  transports. The tiers are unchanged.
+
+- **`adk-rust` feature `website`, in `full`** (spec 3.5 §7.1, D-14): `adk_rust::website`
+  (`adk-website`) and `adk_rust::site` (`adk-site`), with the AWP edge (`adk-server/awp`), AWP
+  signing and the agent kernel; with `cli`, the `adk-rust site` and `adk-rust awp` commands.
+  Recorded under the growth rule in `docs/feature-surface.md`.
+
+- **Vision benchmarks** (`adk-bench`; spec 3.7 §7.17, X14): feature `vision` adds a harness
+  that reports, per `adk-vision` backend, cold load, p50 and p95 per image at three input
+  sizes, throughput, peak RSS, accuracy on the vision eval sets and cost per 1,000 images,
+  with the machine, OS, CPU and runtime versions; a `vision` task-quality adapter; and the
+  `vision_bench` example, which runs the benchmark or serves one backend to `cargo adk eval`.
+  Features `vision-onnx`, `vision-coreml`, `vision-ocr`, `vision-ocr-vl`,
+  `vision-ocr-vl-metal` and `vision-cloud` choose the backends; cloud rows replay recorded
+  responses through the real clients. The nightly tier runs it on Apple Silicon and Linux
+  CPU and publishes the table as an artifact; the first results are on the vision
+  benchmarks page.
+
+- **`adk-rust vision`** (`adk-cli`, features `vision` and `vision-local`): `models list`,
+  `fetch`, `verify` and `accept` over the built-in manifest and your own, with licence
+  acceptance recorded only from a terminal; `run detect|segment|read|describe <image>` on the
+  device first, a remote backend only through the egress gate of `.adk/vision.toml`, with a
+  held release approved by its exact digest at the terminal or with `--approve`; output as a
+  table, JSON or a `RegionSet`, and `--annotate`; and `egress log`, every release and refusal
+  of the project. See `docs/official_docs/vision/cli.md`.
+
+- **Cloud vision backends** (`adk-vision`, features `cloud`, `nim`, `sam`; spec 3.7 §7.7,
+  §7.9): `LlmDescriber` makes any `adk_core::Llm` that takes images a remote `Describer`
+  (or, with `LlmDescriber::local`, an on-device one), with region adapters per model ID —
+  Gemini `box_2d` on 0–1000, Claude pixels of the image as sent (the egress gate keeps
+  images inside Claude's tier so Claude never resizes), and a prompt-fixed 0–1000 grid for
+  NVIDIA Nemotron and Gemma 4 and Muse — and spend holds sized by each provider's
+  image-token formula. `NimConfig` builds NVIDIA NIM describers with reasoning off and no
+  price. `SamSegmenter` calls Meta `sam-3.1` per concept or object prompt, parses its
+  streamed special-token answer into boxes and masks in source pixels, retries rate limits
+  with `Retry-After`, and bills one image unit at 2,500 µUSD per request; masks decode
+  through a `SamMaskDecoder`, such as `ExternalMaskDecoder` over a user-installed
+  `@meta-sam/parser`.
+
+- **Per-request concept metering** (`adk-vision`): `BackendDescriptor::concepts_per_request`
+  makes the runtime hold and record one request per concept for a backend such as
+  `sam-3.1`, so a five-concept call is five image units, held before the first request.
+
+- **Default on-device redactors** (`adk-vision`, `adk-harness`): `PersonRedactor::rf_detr`
+  (feature `onnx`) covers each person RF-DETR Nano finds, and `PersonalTextRedactor::pp_ocr`
+  (features `guardrail`, `ocr`) the personal text PP-OCRv6 reads; both load their verified
+  weights on first use, and a load that fails refuses the release. `adk-harness` feature
+  `vision-local` installs them in the vision pack for each required class no redactor covers;
+  without it such a pack refuses every remote release. A labelled field's value returned as
+  its own block beside the label is now covered too, and `PERSONAL_FIELD_LABELS` lists the
+  default labels.
+
+- **Local cameras as frame sources** (`adk-vision`, `adk-cli`): `DeviceSource`, behind the
+  new `device` feature, captures a camera on this machine through a user-installed `ffmpeg`
+  — AVFoundation on macOS, v4l2 on Linux, DirectShow on Windows — at a requested capture
+  rate and size, with the stream's sampling, drop-oldest backpressure, and the `ffmpeg` child
+  killed when the stream is dropped. `DeviceSource::list` names the video devices without
+  camera permission, and `DeviceSource::test_pattern` stands in for a camera.
+  `adk-rust vision sources list` and `vision sources test <source>` list the cameras and
+  probe a camera, an RTSP URL (credentials redacted) or a video file, storing nothing.
+
+- **Document readers for `adk-vision`** (`adk-vision`; spec 3.7 §7.6, §7.7, S8): `PpOcrReader`
+  (`ocr`) reads text lines and words with PP-OCRv6 through `oar-ocr` 0.11 on ONNX Runtime;
+  `PaddleOcrVlReader` (`ocr-vl`, `ocr-vl-metal`) reads layout blocks, tables and formulas
+  with PaddleOCR-VL-1.6 and PP-DocLayoutV3 on Candle; `NimDocumentReader` (`nim`) composes
+  NVIDIA's OCR, page-element, table-structure and chart-element endpoints, takes only images
+  the egress gate released, and maps NVIDIA's statuses to `AdkError` categories. All three
+  answer one `DocumentPage`, published as `schema/document-page.json`. The built-in manifest
+  pins the eight PP-OCRv6, PaddleOCR-VL-1.6 and PP-DocLayoutV3 models by revision and
+  SHA-256. A read records a page unit beside its image, and a remote backend with no price
+  is billed under its host.
+
+- **Vision evals** (`adk-eval`, `adk-vision`, `cargo-adk`; spec 3.7 §7.16, X13): an eval case
+  shows the agent image fixtures named by path and pinned by SHA-256, verified when the eval
+  file loads (`ImageFixture`). A turn's `expected_vision` states the regions, masks, page text,
+  fields, click targets and count the agent must perceive, and `EvaluationCriteria::vision`
+  scores them in source pixels — region IoU and box edge error, mask IoU, OCR character and
+  word accuracy, exact and normalised field match, detection precision, recall, AP and COCO
+  mAP, grounding hit rate and count — from the agent's vision tool responses. `cargo adk eval`
+  passes fixtures to the agent process by path and digest and reads vision answers from each
+  tool call's `response`, so baselines and `--check-regression` gate vision backends.
+  `adk-vision`'s `eval` feature adds `VisionEvalAgent` and `serve_eval_protocol`, which answer
+  eval cases with any runtime task. Six eval sets over generated fixtures ship in
+  `adk-vision/tests/fixtures/eval/`.
+
+- **Faces, not whole people, and blur on streams** (`adk-vision`, `adk-harness`, `adk-cli`):
+  the YuNet face detector (MIT, `yunet-2023mar`, 232 KB) joins the built-in manifest as
+  `onnx::YuNet`. `FaceRedactor` covers each face it finds and, with RF-DETR Nano as its
+  person fallback, each person it finds no face for as the whole person; it is the default
+  `faces` redactor of the harness vision pack and of `adk-rust vision run`, so a close desk
+  frame is no longer blanked by one person's box. Approval cards draw whole persons as
+  `people` and their captions say `1 face covered` or `1 face · the whole person is
+  covered`. `RedactorPrivacy::blur_faces` blurs faces on a frame stream before any write,
+  with `RedactionMethod::ScaledBlur` and a two-frame hold (`RedactorPrivacy::with_hold`), and `stream::fixtures::draw_portrait` draws a
+  generated face for tests (spec 3.7 Q3, S18).
+
+- **The on-device profile** (`adk-vision`, `adk-harness`, `adk-cli`): `on_device = true` in
+  the `[egress]` table of `.adk/vision.toml` refuses every image release at the egress
+  gate's destination step with its reason, and the default model fetchers work offline. An
+  escalation the gate refuses now leaves the on-device answer standing instead of failing
+  the call (spec 3.7 S19).
+
+- **Governed vision tools and the image privacy guardrail** (`adk-vision`): `VisionToolset`
+  offers `vision_detect`, `vision_segment`, `vision_read`, `vision_describe`, `vision_crop`,
+  `vision_redact` and `vision_annotate` on the governed tool path. A call bound for a remote
+  backend is held with the exact redacted image it would send (`EgressGate::stage`, the copy
+  stored as an artifact), its egress policy applies `.adk/vision.toml` per call, and approval
+  releases only that digest. Budget holds open before any image is released, token-billed
+  backends are estimated with `TokenEstimate`, and every call, release and edit writes a
+  `vision.*` audit record. Feature `guardrail` adds `ImagePrivacyGuardrail` on model
+  requests, tool results and user input, and `PersonalTextRedactor`; `PersonRedactor` covers
+  each detected person's whole box.
+
+- **Qwen3-VL describer on the device** (`adk-vision`, feature `mistralrs`):
+  `LlmDescriber::mistralrs` loads a vision-language model verified against its manifest into
+  this process through `adk-mistralrs`, `InProcess`, so its images never reach the egress gate.
+  The built-in manifest pins `Qwen/Qwen3-VL-2B-Instruct` (`qwen3-vl-2b-instruct`, Apache-2.0),
+  and `Normalized1000::qwen3_vl` reads its regions in the model's own 0–1000 `bbox_2d` frame;
+  `adapter_for_model` picks it for `qwen3-vl-*` model ids. `mistralrs-metal` and
+  `mistralrs-cuda` run it on a GPU.
+
+- **Calibration and measurement** (`adk-vision`): `Calibration::from_fiducial` turns a
+  fiducial of known size in the measured plane into pixels per millimetre with an uncertainty,
+  at any rotation; `Calibration::measure` reports a mask's, polygon's or box's maximum length
+  (maximum Feret diameter) and area with their propagated uncertainties, valid only in the
+  calibrated plane. The governed `vision_measure` tool segments the fiducial and the objects,
+  measures them, says where the result holds, and writes the measurements to the answer record
+  the annotated viewer draws. See `docs/official_docs/vision/measure.md`.
+
+- **Visual memory** (`adk-vision`, feature `memory`; spec 3.7 §7.15): `VisualMemory` stores
+  each image's embedding as an `adk-rag` chunk in any vector store — the caption as its text,
+  the artifact as its `source_uri`, and digest, region, source, capture time and the storing
+  run as metadata — and finds images again by text or by an example image, with day, kind
+  and source filters. Each collection records its embedding space and refuses an embedder of
+  another (`vision.memory.space_mismatch`). Captions go to `adk-memory` with a reference to
+  their artifact, sources and labels to graph memory, and `erase_source` deletes a source's
+  chunks, captions, graph entity and unshared artifacts with a `vision.memory.erased` record.
+  `SiglipTextEmbedding` makes the embedder an `adk_rag::EmbeddingProvider`, and
+  `memory::fixtures::WeekCorpus` generates scenario S16's week of frames and pages.
+
+- **`sam-3.1` masks: a licensed codec or your own decoder** (`adk-vision`,
+  `adk-vision-sam-codec`, `adk-cli`; spec 3.7 §7.7): `MaskDecoderChoice` picks how Meta's
+  mask payloads become masks — `boxes` (the default, each object its box), `external` (a
+  program you installed, reading mask JSON on standard input and writing base64 rasters, with
+  a timeout and a clear error for a missing program or malformed output), or `licensed`.
+  `licensed` decodes in process with the new `adk-vision-sam-codec` crate, a Rust port of the
+  mask codec in Meta's `@meta-sam/parser` 0.1.0 that matches Meta's rasters bit for bit and is
+  distributed under the SAM License rather than Apache-2.0; it is reached only through the
+  opt-in `sam-codec` feature (CLI `vision-sam-codec`), in no `adk-rust` tier, and refuses with
+  `licence acceptance required` until a person runs `adk-rust vision models accept
+  sam-mask-codec` (a built-in manifest entry with the new `RuntimeSpec::Native`).
+  `SamConfig::with_mask_decoder`, the `[sam.masks]` table of `.adk/vision.toml` and
+  `adk-rust vision run --mask-decoder` choose it; `ExternalMaskDecoder::meta_parser` runs
+  Meta's parser in a user-installed Node.js.
+
+- **SAM 3 on the device from your own weights** (`adk-vision`; spec 3.7 §7.5, Q4): the opt-in
+  `sam3-local` feature adds `Sam3`, a `Segmenter` and `Detector` for concept prompts (masks
+  when segmenting, boxes when detecting, scored as Meta's `Sam3Processor` scores them), and
+  `Sam3Tracker` for point and box prompts, on ONNX Runtime. Meta's SAM 3 weights are behind an
+  access request and under the SAM License, so no weights and no built-in record ship: you
+  export the graphs, write a manifest naming `LicenseRef-SAM` as `useRestricted`, and record
+  acceptance with `adk-rust vision models accept <id>`; until then verification refuses with
+  `licence acceptance required` and the licence URL, and a manifest that classes SAM 3 weights
+  otherwise is refused. In no `adk-rust` tier.
+
+- **Vision scenario S14, the Screen copilot** (`examples/vision`, `vision-scenarios`): a
+  harness in Ask mode with the browser and computer-use packs copies a customer record from a
+  web CRM served in process into a desktop form on a display at device pixel ratio 2. Browser
+  marks from `browser_elements` are clicked by selector; desktop targets come from PP-OCRv6
+  marks per window, coordinates in the screenshot fitted to Claude's limits, `ScreenSpace` and
+  target evidence; one `ScreenPlan` is checked again before every step, and every desktop
+  action runs inside an approved `computer_use_execute` and is verified on a fresh screenshot.
+  The seeded mis-grounding — two identical Save buttons — is caught by the verifier and
+  grounded again, a step aimed at a third window is blocked at preview, and the saved record
+  matches the CRM's field for field. The WebDriver server and the desktop are stand-ins;
+  `docs/official_docs/vision/scenarios.md` says what stands in for what.
+
+- **Vision scenarios S9–S13** (`examples/vision`, `vision-scenarios`): spec 3.7's phase B
+  scenarios on the conveyor clip served over the in-process RTSP server — the Inspector (one
+  track and one wake per seeded defect, only woken frames stored, SAM 2.1 Tiny masks measured
+  against the fiducial within 5%, RF-DETR loaded from a user-written manifest), a harness
+  process woken by `VisionWakeSource` whose line stop is held with the frame and runs after one
+  approval, the frame governor across midnight with `sam-3.1` video escalations billed 50
+  frames each, the live camera surface driven without a browser, and native video two ways
+  (Gemini through the File API, Qwen3-VL over sampled frames after a visibility pass). The
+  `vision-scenarios` job runs them; `docs/official_docs/vision/scenarios.md` lists what each
+  asserts and what stands in for what.
+
+- **Vision scenarios S15–S17** (`examples/vision`, `vision-scenarios`): spec 3.7's phase C
+  scenarios. The Inspector as a `VisionTeam` on a conveyor frame — a perceiver holding only
+  local tools, one ambiguous scratch sent to Claude and to NVIDIA NIM as crops the egress gate
+  cut and screened for faces, and their disagreement held as one card with both opinions, the
+  frame and the crop, resolved by one approval; a week of Inspector frames and document pages
+  indexed with SigLIP 2, "torn seals from Tuesday" by text and by an example image at the
+  recorded Recall@5 baseline, every hit traced to its artifact and the run that stored it; and
+  the video analyst over an hour of warehouse video, nine of ten answers citing the event's
+  chunk, with the captioning's cost per hour of video. The `vision-scenarios` job caches the
+  SigLIP 2 weights with the others.
+
+- **Vision scenarios S1–S8** (`examples/vision`, `vision-scenarios`): spec 3.7's phase A
+  scenarios on forty generated pages with invented data — PP-OCRv6 tiny and RF-DETR Nano on
+  the device, fetched by revision and SHA-256, and NVIDIA NIM, Claude, Gemini and Meta
+  `sam-3.1` on recorded responses through their real clients — asserting egress records,
+  audit records, approvals, budgets and the spend ledger; the PR tier runs them in the
+  `vision-scenarios` job. Getting started (`docs/official_docs/vision/getting-started.md`) walks
+  through the Document desk.
+
+- **Set-of-marks screen grounding** (`adk-vision`, `adk-browser`, `adk-computer-use`):
+  `adk_vision::screen` numbers the candidates of a screenshot — `browser_elements`
+  rectangles, local OCR words or a model's point — and maps the chosen mark through
+  `ScreenSpace` to a click point in logical points with the screenshot's digest, or to a
+  `browser_click` by selector. `vision_annotate` takes `devicePixelRatio`, `units: "css"` and
+  per-box `mark` numbers. `ScreenshotLimits`, `fit_screenshot` and `FittedActuator` resize
+  screenshots to Claude's image limits for `computer_toolset_20260801`, keep the scale, and
+  map clicks and `zoom` regions back. `ScreenPlan` previews up to N actions in one window for
+  one approval and re-checks each call against its preview. The `computer-use` feature fills
+  `TargetEvidence` from a grounded mark (spec 3.7 §7.14, X7, X16, V-I14, Q8).
+
+- **`browser_elements`** (`adk-browser`): the visible interactive elements of the viewport
+  with their rectangles in CSS pixels, role, name and a selector that matches only them; in
+  every `BrowserToolset` profile and classed `Read` by the harness browser pack.
+
+- **A stream wakes an agent** (`adk-vision`, `adk-harness`, `adk-kernel`, `adk-rust`): `StreamWatch` is the stream pipeline's watch stage — watch conditions held
+  against every observation, the frame of each event kept redacted as its wake payload, the
+  event naming the kept artifact, a `vision.watch.fired` record, and delivery to a
+  `WatchSink` such as the kernel's `VisionWakeSource`. `FrameSources` holds the operator's
+  named frame sources and streams each only while a watch is registered on it; the
+  `vision_watch` tool (`VisionToolsetBuilder::frame_sources`, `VisionPack::frame_sources`)
+  lists them and starts or stops a watch, writing `vision.watch.registered` and
+  `vision.watch.stopped`. Stream detector calls are metered in `UsageUnit::Frames`
+  (`CallOptions::as_frames`). `Tracker::live_tracks` and `Observation::tracks` keep a track's
+  watch state through a frame the detector misses, so it does not fire again.
+  `WatchEvaluator::add` and `remove` change conditions while a stream runs. With features
+  `computer-use` and `screen`, `adk_vision::stream::RuntimeObserver` and `screen_source` make
+  any `ComputerUseRuntime` a screen frame source. The umbrella `vision` feature now forwards
+  the frame sources (`rtsp`, `ffmpeg`, `screen`, `browser`, `surface-camera`), `stream`,
+  `track` and `gemini-video`, and the kernel's `vision` feature. See
+  `docs/official_docs/vision/streams.md` and `docs/official_docs/vision/wake.md`.
+
+- **Frame streams for `adk-vision`** (`adk-vision`, features `stream`, `rtsp`, `ffmpeg`,
+  `screen`, `browser`, `surface-camera`, `stream-fixtures`; spec 3.7 §7.9, §7.13): the
+  `FrameSource` trait and five sources — RTSP cameras through `retina` (MJPEG decoded in
+  process, H.264 and H.265 through a user-installed `ffmpeg`), MP4 and MOV files through
+  `ffmpeg` (never vendored or downloaded), screenshots from a `ComputerActuator` or
+  computer-use-mcp observations, `browser_screenshot`, and the web home's camera through a
+  `CameraFeed`. `StreamPipeline` runs each stream through sampling, a `FrameGovernor` that
+  lowers the local rate, then stops escalation, then pauses the source under its frame
+  quotas and resumes it next period, a required privacy hook before any other stage, the
+  detector on the governed runtime, a tracker and an `ObservationSink`. `FrameKeeper` stores
+  only redacted frames, for 30 days by default, and purges them on schedule. Every source,
+  governor and evidence change writes a `vision.*` audit record, and the kill switch pauses a
+  stream at its next frame. `stream-fixtures` adds a generated conveyor clip with seeded
+  defects and an in-process RTSP test server.
+
+- **Perceiver, reasoner and verifier teams** (`adk-vision`, `adk-agent`, `adk-harness`): feature
+  `team` adds `adk_vision::team` — a `Perceiver` that refuses at construction a remote model, a
+  runtime with a remote backend or any tool that declares network use; a `Reasoner` that sees
+  only crops the egress gate released; a `Verifier` that re-checks a claim against the pixels
+  with local perception, by default on another provider; and `VisionTeam`, which holds a
+  reasoner/verifier disagreement for a person as one governed call with both opinions and the
+  frame as evidence. `VerifierLoop` compares a fresh observation after an action, re-grounds
+  once and then holds. `TeamArchitectureTemplate::PerceiveReasonVerify` lowers the roles to a
+  `TeamSpec` with their capabilities and edge schemas, and the harness adds
+  `MemberSpec::perceiver`, `reasoner` and `verifier` with the vision pack's privacy guardrail on
+  every remote member model.
+
+- **`cargo adk new <name> --template vision`** (`cargo-adk`): a Document desk — a harness with
+  the vision pack that reads each page in `inbox/` on the device with PP-OCRv6 into
+  `tables/`, covers faces and personal text with RF-DETR and PP-OCRv6 before any image
+  leaves, denies whole pages and asks at the terminal before a crop goes to the cloud model,
+  with a scripted test that a held describe sends nothing when refused.
+
+- **`adk-rust` features `vision` and `vision-local`**: `vision` (in `full`) re-exports
+  `adk-vision` as `adk_rust::vision` with the fetcher, the cloud describers, NVIDIA NIM, Meta
+  `sam-3.1` and the image privacy guardrail, and turns on the harness's vision pack and, with
+  `cli`, `adk-rust vision`; `vision-local` (in no tier) adds the on-device backends on ONNX
+  Runtime and Candle. The feature surface is 154 features.
+
+- **Video analyst** (`adk-vision`, feature `analyst`; spec 3.7 §7.13, §7.15, scenario S17):
+  `VideoAnalyst` cuts a video from any frame source into fixed windows or scene cuts
+  (`Chunking`), captions each chunk through the runtime's video analyzer — on the device, or
+  remotely with every frame through the egress gate — and indexes it as an `adk-rag` chunk in
+  any vector store with its time range, keyframe and clip, its caption in `adk-memory` with
+  artifact references, and the clip in graph memory. `ask` answers a question from the
+  retrieved chunks' captions, citing chunks with their time ranges; `IndexedClip` reports the
+  captioning's cost per hour of video; `erase_source` removes a clip's chunks, captions, graph
+  entity and keyframes with a `vision.analyst.erased` record. Keyframes pass the privacy hook
+  before they are stored and can be embedded in a `VisualMemory`. `WordHashEmbedding` is a
+  text embedding that needs no model, and `analyst::fixtures::WarehouseClip` draws scenario
+  S17's hour of warehouse video with ten labelled events.
+
+- **Captions over sampled frames** (`adk-vision`, feature `cloud`): `FramesAnalyzer` answers
+  `VideoRequest::Caption`, one call per chunk over at most `frames_per_call` of its frames,
+  naming what each chunk shows as the event's `labels` (`VideoEvent::labels`, new);
+  `with_caption_instructions` replaces `DEFAULT_CAPTION_INSTRUCTIONS`. The video conformance
+  suite gains a caption case (`VideoFixture::with_caption`).
+
+- **Local video questions that find their moment** (`adk-vision`, spec 3.7 S13):
+  `FramesAnalyzer::with_visibility_pass` takes a `VisibilityPass`, which checks frames one
+  by one (or a batch at a time, every `stride`-th frame) for what the question is about, then
+  asks the question only over the frames around the first one that shows it, dismissing a
+  positive the question does not confirm. The built-in manifest pins Qwen3-VL 4B Instruct
+  (`mistralrs::QWEN3_VL_4B`, the local describer default) and 8B Instruct
+  (`mistralrs::QWEN3_VL_8B`) for mistral.rs, every safetensors shard by revision and SHA-256.
+
+- **Video analyzer conformance** (`adk-vision`, feature `conformance`):
+  `video_analyzer_conformance_tests!` runs a `VideoAnalyzer` through `VisionRuntime` for
+  frame metering, egress, event times and track regions, and the refusals: an unsupported
+  request, cancellation, the kill switch, a frame cap and a remote analyzer without an egress
+  gate. `FramesAnalyzer`, `GeminiVideoAnalyzer` and `SamVideoTracker` pass it.
+
+- **`vision_video` tool** (`adk-vision`): the governed toolset's tenth tool hands the runtime's
+  video route 1 to 64 frames the session holds, oldest first with their times, and asks a
+  question, captions them in chunks or tracks objects by concept across them. Event times
+  come from the frames' times; tracked regions name their frame, time, digest and track. For
+  a remote analyzer each frame passes the egress gate, and a rule that asks holds the call
+  once with every frame as evidence. The harness vision pack screens its answers and captions
+  as untrusted text. See `docs/official_docs/vision/governed-tools.md#vision_video`.
+
+- **Video and tracking** (`adk-vision`, spec 3.7 phase B): `ByteTracker` (feature `track`)
+  runs ByteTrack through `trackforge` 0.5 for anonymous tracks that keep their identifiers
+  through detector jitter and occlusions; `VisionRuntime::analyze_video` holds a call's
+  frames against the budget as `UsageUnit::Frames` before anything leaves, and
+  `EgressGate::release_clip` releases an MP4 or MOV `SourceClip` only after the destination
+  and rule checks, refusing every clip while redaction is required. `GeminiVideoAnalyzer`
+  (feature `gemini-video`) answers questions with Gemini native video, uploading clips above
+  20 MB once through the File API and sending a file part at an explicit frame rate and media
+  resolution; `FramesAnalyzer` (feature `cloud`) asks any vision-language model, Qwen3-VL on
+  the device included, about sampled frames and names events by frame; `SamVideoTracker`
+  (feature `sam`) tracks objects through a clip with `sam-3.1` video, with stable identifiers.
+  Each analysis reports its frames, tokens and cost.
+
+- **Gemini native video** (`adk-model`, `adk-gemini`): a user `Part::FileData` with an
+  `https`, `http` or `gs` URI goes to Gemini as native `fileData` instead of a text
+  reference; `video_part_annotations` sets a video part's `videoMetadata` (frame rate and
+  offsets); `GeminiRequestOptions` sets `generationConfig.mediaResolution`;
+  `GeminiModel::upload_file`, `wait_for_file`, `get_file` and `delete_file` use the File API.
+  `adk-gemini` adds `VideoMetadata` and `MediaResolution`.
+
+- **`sam-3.1` video price** (`adk-model`): $0.20 per 1,000 frames with a 50-frame minimum per
+  request, metered as `UsageUnit::Frames`.
+
+- **Watch conditions and visual wakes** (`adk-vision`, `adk-kernel`): `WatchCondition`
+  (labels, minimum score, minimum consecutive frames, optional zone polygon, cooldown) and
+  `WatchEvaluator` hold conditions against tracked observations on the device and return one
+  `WatchEvent` per tracked object, keyed by source, session, track, condition and kind.
+  `VisionWakeSource` in `adk-kernel` turns each event into a wake keyed
+  `queue:<source>:<session>:<track>:<condition>:<event>`, which `Wake::Queue` matches with no
+  new `Wake` variant: a sleeping process wakes once per object, a `Trigger` starts a
+  `Triggered` process when none sleeps, and the payload names frame artifact, digest, track and
+  the top regions within `WAKE_PAYLOAD_LIMIT`. Feature `vision` of `adk-kernel` makes the
+  source an `adk-vision` `WatchSink`; `vision.watch.registered` and `vision.watch.fired` audit
+  drafts name the condition by digest. See `docs/official_docs/vision/wake.md`.
+
+- **Voice decisions on parked kernel processes** (`adk-harness` features `voice` and
+  `kernel`; spec 3.2 §7.11): `VoiceSurface::with_parked_processes` answers processes the
+  kernel parked on a held call through the kernel's approval service, whose run store wakes
+  the run. `parked_processes` lists them, `offer_parked` puts one up for the next spoken yes
+  or no, and `decide_process` decides one from code; the session's own held calls are
+  answered first. A process a freeze parked is refused with `harness.voice.frozen` and a
+  `harness.voice.refused` record: only `unfreeze` wakes it (K-I21).
+
+- **Vultr Serverless Inference preset** (`adk-model`): `OpenAICompatibleConfig::vultr(key, model)`
+  points the OpenAI-compatible client at `https://api.vultrinference.com/v1` with Bearer auth, so
+  agents can run on Vultr's hosted open models (for example `qwen3.8-27b`, `glm-5.3`,
+  `deepseek-v4.1-flash`) with tool calling and streaming. Rate limits apply per Vultr subscription
+  and per model.
+
+- **Web Bot Auth** (`adk-auth`, feature `web-bot-auth`): `adk_auth::web_bot_auth` implements
+  `draft-ietf-webbotauth-httpsig-protocol-00` over HTTP Message Signatures (RFC 9421) with
+  Ed25519. `HttpSignatureVerifier` verifies a request against the key directory its
+  `Signature-Agent` names, requires the draft's covered components, accepts `created` and
+  `expires` within 60 s of skew, and returns a `VerifiedRequester` whose id is
+  `wba:{directory origin}#{key thumbprint}`; an unsigned request yields no identity.
+  `HttpSignatureSigner` signs `http::Request` and `reqwest::Request`. `HttpKeyDirectorySource`
+  fetches `/.well-known/http-message-signatures-directory` over https to public addresses
+  only, without redirects, under a timeout and size limits; directories are cached for their
+  HTTP cache lifetime within 60 s–24 h. `KeyDirectory` builds the directory a site publishes,
+  with its possession proof. RFC 9421 Appendix B.2.6 and the draft's Appendix E.2 vectors
+  reproduce byte for byte. Spec 3.5 §7.3.
+
+- **Signed outbound webhook delivery** (`adk-core`, feature `webhook-delivery`):
+  `webhook_delivery::WebhookDelivery` sends Standard Webhooks-signed POSTs with exponential
+  backoff and full jitter, honours `Retry-After`, dead-letters to a `DeadLetterSink` after the
+  last attempt, never follows redirects, and through an `adk_core::egress::EgressPolicy`
+  checked at DNS resolution refuses plain-HTTP, loopback, private, link-local and cloud
+  metadata destinations (`EgressPolicy::allow_private_networks` allows all but metadata for
+  in-cluster receivers).
+
+- **Webhook wake-ups** (`adk-server`, feature `webhook-ingress`):
+  `ServerBuilder::with_webhook_ingress` serves `POST /hooks/{name}` for each `WebhookHook` of
+  a `WebhookIngress`. A verified Standard Webhooks delivery maps to a `NewRun` (target, input
+  template, queue, user, session, concurrency key and `OnConflict`) and is enqueued in a
+  `DurableRunStore` with idempotency key `hook:{name}:{webhook-id}`: `202` for a new run,
+  `200` with the same run for a redelivery, `401` for a bad signature, `409` when
+  `OnConflict::Reject` blocks it, `429` past `max_pending`, and `503` while the kill switch
+  refuses work.
+
+- **CalDAV calendar driver** (`adk-website`): `edge::caldav::CalDavCalendar` lists the owner's
+  open slots from any CalDAV server (RFC 4791), recurring slots expanded and busy events
+  respected, and books each slot once with a conditional `PUT`; a served site reads it from
+  `caldav.json`, secrets as `env:` or `file:` references (spec 3.5 §7.5, §7.16 `booking`).
+
+- **AP2 payments and amount thresholds on the AWP website** (`adk-website`, `adk-payments`):
+  `edge::ap2::Ap2Desk` takes payment for orders with the site as the AP2 merchant —
+  `place_order` returns the site's signed cart, and `pay_order` with the buyer's payment
+  mandate runs through `adk-payments`' `Ap2Adapter` and the owner's payment processor, with a
+  receipt signed by the edge's `receipt` key (`SiteCartVerifier`, `SandboxProcessor`,
+  `in_memory_journal`, `edge::adapters::ReceiptKey`). `pay_order` takes a `mandate` or a rail
+  `credential`; `PaymentDesk` gains the provided `take_for` and `checkout`, the payment
+  handler pays an order once, and `OrderBook::set_status` is public.
+  `packs::ApprovalThresholds` (`SiteEdgeParts::thresholds`, `approvals.json` in a served site)
+  holds `place_order`, `pay_order`, `book`, `book_appointment` and `donate` calls above the
+  owner's amounts for a decision, reading the quote's or order's total and the new
+  `Slot::price` (`Calendar::price`). `TeamKit::wallet` and `wallet::finance_tools` give the
+  Finance agent `wallet_pay` and `wallet_status`. `adk_payments::protocol::ap2` re-exports
+  `PaymentRequest`.
+
+- **`adk-website`: the site on the agent edge and its deployment** (spec 3.5 §7.9, §7.22,
+  A-I11, A-I22): the packs' capability handlers on `adk-server`'s agent edge (forms, quotes,
+  orders, payments, booking, search, listings, status lookups); adapters joining the edge to
+  the kernel's signals, the release index, the inbox drivers, the contact book and the
+  pipeline's announcements; the incident path's read-only step; the site's keys and signed
+  contract, verified end to end by `awp verify`; the four deployment shapes with running-cost
+  estimates; `serve` and `serve_agency`, the binary's `start`, `agency` and `deploy`; agency
+  isolation at the kernel and the edge.
+
+- **Experiments and measurement sources for `adk-website`** (spec 3.5 §7.12, A-I15, S11):
+  `experiments` maps the charter's KPIs and guardrails onto `adk-eval`'s
+  `ExperimentAnalyzer` (a guardrail's tolerance is the charter's headroom from its KPI
+  baseline), builds each variant as its own static file through `ExperimentGenerator`,
+  assigns tabs by a stable hash of an anonymous bucket in `/_awp/experiments.js`, counts
+  exposures and goals through the edge's beacon, feeds the cumulative counts to the analyzer
+  once a day (`ExperimentRunner`, records in `InMemoryExperimentStore` or
+  `FileExperimentStore`), pauses the job and keeps the control on a guardrail breach, and puts
+  the decision and evidence in the weekly review (`ReviewComposer::with_experiments`).
+  `measurement` adds the KPI sources that are not drivers: `BeaconKpi`, `HostLogs` (Common,
+  Combined and W3C extended logs, no addresses kept), `CommerceKpi` over
+  `MeteredActionLedger`, `SpendLedgerKpi` over `MeteredSpendLedger`, `AgentSearchKpi` over
+  `EdgeMeter`, and `AeoKpi` over `AeoTracker`.
+
+- **Files and git as an entry point** (`adk-website`, `adk-server`, `adk-site`, spec 3.5
+  §7.8.2, A-I24): a served site with a `repository.json` serves its content repository's
+  signed hooks at `/hooks/{name}` on the edge. A push from an authorised committer becomes a
+  kernel run that reads the changed content files at the pushed commit through a
+  `repository::source::CommitSource` (`LocalGitSource` over `git`, `HttpCommitSource` over a
+  forge's raw endpoint), drafts and previews the change through the site's pipeline, and
+  waits for the owner's decision card (`site_repository_release`); a push from anyone else
+  files one `inbound_message` signal. Each commit is taken once. `adk-server`'s
+  `WebhookHook::forge` authenticates a hook with GitHub's `X-Hub-Signature-256` or GitLab's
+  `X-Gitlab-Token` (`webhooks::ForgeSignature`) beside Standard Webhooks, and `adk-site`'s
+  `content::parse_content_file` reads one content file as the content store does.
+
+- **Playbook learning** (`adk-website`, spec 3.5 §7.15, A-I13): the `playbook-learning` job
+  runs weekly after the review as the kernel workflow `website.steward.learning`. An
+  experiment its sequential test decided, or a KPI short of the owner's target in two weekly
+  reviews in a row, proposes one playbook revision (`learning::PlaybookLearning`) naming the
+  playbook, the diff of its text, the evidence with links to the reviews and the expected
+  effect, on the owner's decision card (`website_playbook_revision`); at Observe it is only
+  reported. The owner accepts, edits or declines it; an accepted revision is the playbook's
+  next version (`learning::PlaybookVersions`, `data/playbooks/`), written into its agents'
+  workspaces, and no autonomy level applies one without the owner.
+
+- **The spec 3.5 scenarios as a runnable example** (`examples/website`): product-level runs
+  of `adk-website` for S1–S19 against local fixtures, scripted by default and with `--live` on
+  `claude-sonnet-5-5` or `gemini-3.7-flash`; the WordPress compose fixture with its `infected`
+  overlay, the business-presence pages and recorded inventories; the S19 soak and its report.
+  The pull-request tier runs the scripted scenarios (`website-scenarios`); the nightly tier runs
+  the WordPress fixture (`website-wordpress`) and the soak (`website-soak`).
+
+- **A served site runs the Guardian's probe and the Inbox, configured from the project**
+  (`adk-website`, `adk-cli`, spec 3.5 §7.19, §7.20, §7.22, §10 X12): `deploy::serve` runs
+  `GuardianProbe` every five minutes when the site has a domain claim
+  (`SiteOptions::probe`, `ProbeOptions`, else `data/claims/{domain}.json`), opening an
+  incident on `RunningSite::incidents` on drift; `inbox::SiteInbox` reads the site's email and
+  the chat messages of unpaired accounts on the channels the kernel has, answering in their
+  own thread (`inbox::ChannelReplier`) and filing a typed signal for a flagged message; and
+  `deploy::config::configure` reads `email.json`, `upkeep.json`, `wallet.json` and the domain
+  claim into `SiteOptions`, which `adk-website start` and `adk-rust website new` call.
+  `adk-server` re-exports `META_THREAD`, `META_BINDING` and `META_LIMIT_KEY`; `adk-site`'s
+  `HttpClient::take_connections` drains the connection records a long-running caller keeps.
+
+- **Capability packs as signed bundles** (`adk-website`, `adk-cli`): a pack is one JSON
+  document (`adk-website.pack/1`) of capability declarations, the configuration of the built-in
+  handlers that serve them, playbooks and driver manifests, sealed with a content digest and its
+  publisher's AWP 2.0 detached JWS (`packs::bundle`). `adk-rust site packs install` verifies a
+  bundle against the publisher keys in the project's `packs/trust.json` and refuses one that is
+  unsigned, tampered, from an unknown publisher, invalid, in conflict with the site's packs, a
+  downgrade or a republished version; `list`, `remove`, `trust` and `sign` complete the set. A
+  served site verifies its installed packs on every start, serves their capabilities on the edge
+  (`SiteEdge::build_with_packs`) and writes their playbooks into its agents' workspaces. The six
+  default packs ship as signed bundles; conformance vectors are in
+  `adk-website/tests/fixtures/packs/` (spec 3.5 §7.23).
+
+- **`cargo adk new <name> --template website`** (`cargo-adk`; spec 3.5 §7.17, §8.2): the site
+  project `adk-website new` scaffolds — `site.toml`, the `paper` theme, a business draft
+  charter with its own site id, capabilities, public terms, draft legal pages, `data/` and the
+  holding page — with an edge binary: `cargo run` serves the release `adk-rust site publish`
+  puts in `data/host` and `search_site` on the AWP 2.0 edge, `cargo run -- check` builds and
+  runs the launch gate. The generated project ships a smoke test, and CI's template check
+  builds and tests it.
+
+- **Token rails beside the AP2 desk** (`adk-website`): `edge::token::TokenDesk` takes
+  `pay_order`'s single-use `credential` on rails such as `card`, hands it to the owner's
+  `PaymentExecutionService` with the order's total and idempotency key, pays an order once and
+  answers with a receipt signed by the `receipt` key; the token reaches the processor only.
+  `edge::token::PaymentRails` serves several desks by rail (spec 3.5 §7.5).
+
+- **Website catalogue, served public tools and draft joining** (`adk-harness`, feature
+  `website`): the catalogue lists `edge_read_only` (reversible, pre-authorisable at "act,
+  reversible only", A-I11), `experiment_start`, `experiment_report` and `lead_handoff`;
+  `website_public_served` builds a public agent over `ServedPublicTools`, such as the AWP
+  edge's; `LadderCompiler::with_tool_origins` pins a driver tool's standing rules to its
+  origin; `SiteApprovals::record_approval` refuses a vote that cannot count; `content_draft`,
+  `content_edit` and `translation_draft` take a `draft` to join, so one release carries several
+  items (spec 3.5 §7.8.2, §7.10, §7.11, A-I23).
+
+- **Trigger cron sources and the control address** (`adk-kernel`): a standing cron trigger
+  fires through a watermarked `CronWakeSource` the kernel registers per expression, unless a
+  registered source reports the expression through the new `WakeSource::cron_expression`;
+  `Kernel::control_addr` returns the control plane's bound HTTP address (spec 3.5 §7.11, §8.2).
+
+- **The jobs' tools** (`adk-website`): `experiments::experiment_tools` and
+  `alarms::handoff_tool` implement the catalogue's experiment and handoff tools; the `social`,
+  `nurture`, `handoff`, `experiments` and `protect` jobs bind the tools they act with (spec 3.5
+  §7.20).
+
+- **Leads, nurture and the warm handoff** (`adk-website`): `leads::LeadScorer` scores a lead
+  from its consent, qualifying answers and the nurture it received, against a handoff
+  threshold (70); `leads::Leads` answers the email outbox's `ConsentCheck` from the edge's
+  consent receipts and keeps one handoff per lead; `leads::SqliteLeadRecords` keeps the
+  contact book beside the edge's leads in `data/edge.db`; `leads::nurture_tools` refuses a
+  sequence or newsletter send inside the owner's quiet hours and rescores the recipient's
+  leads on each send; `alarms::handoff_tool_for` hands a lead off only once its score reaches
+  the threshold. The charter's public terms and the edge ask for the `nurture` consent scope
+  where the kind nurtures its leads (spec 3.5 §5 S8, §7.20).
+
+- **Upkeep proposals and the publish delay** (`adk-website`): `upkeep::UpkeepCheck` reads the
+  edge's `Cargo.lock` against an `AdvisorySource` (`AdvisoryDatabase` over a local RustSec
+  advisory-db clone, `StaticAdvisories`) and the certificate's expiry from a
+  `CertificateSource` (`OriginCertificate`, `StaticCertificate`), and proposes each upgrade or
+  renewal once as a decision card for the owner; it runs as the hosting job's daily watch,
+  `jobs::WATCH_WORKFLOW`. `publish_delay::PublishDelay` keeps a page the site drafts on its
+  own under `freshness`, `seo` or `aeo` off the site for the delay (24 hours by default) as
+  well as the owner's approval (spec 3.5 §5 S10, §7.20).
+
+- **The owner's chat channel** (`adk-website`): `channel::OwnerChannel` attaches the photos a
+  paired device sends to the Steward's draft through the back office's media intake, and the
+  owner confirms or rewrites their alt text from the same thread (spec 3.5 §5 S18, A-I24).
+
+- **The served back office** (`adk-website`): with a model, `deploy::serve` hosts the
+  back-office agents on the kernel — the Steward's target runs the whole back office as one
+  team, `BuiltTeam::team_runner`; each agent runs its jobs' processes, `BuiltTeam::agent_runner`
+  — under the owner's standing rules in `data/kernel.db` (`SiteStores::rules`), with held
+  calls in the owner's approval inbox; the edge's signals wake those processes
+  (`edge::adapters::KernelSignals::attach`). `SiteOptions` gains `email`, `publish_delay`,
+  `advisories`, `certificate` and `wallet` (spec 3.5 §7.19, §7.20, §7.22).
+
+- **Review quotes in the running site** (`adk-website`, `adk-site`): `quotes::ReviewQuotes`
+  keeps the reviews discovery found with the owner's approvals in `data/reviews.json`, and
+  `quotes::QuotedReviews` checks every release's quotes of them in the launch gate; the
+  onboarding view asks the owner about each attributed review. `adk_site::gate::review_findings`
+  is public (spec 3.5 §5 S2).
+
+- **The desk keeps its state** (`adk-website`): `ui::DeskStore` (`FileDeskStore`,
+  `InMemoryDeskStore`) saves the paired device, the onboarding answers, the charter under
+  review and the editor's drafts after every command; `WebsiteDesk::restore` reads them back.
+  `ReviewComposer` is `Clone`, so `adk-rust website new`'s home composes the weekly review
+  (spec 3.5 §8.2, §7.21).
+
+- **Team delegates for a harness coordinator** (`adk-harness`):
+  `HarnessAgentBuilder::team_delegates` classes the delegation tools an `adk-agent` `TeamSpec`
+  gives its coordinator as `Delegate`, so the mode table lets it hand work over (spec 3.5
+  §7.19).
+
+- **`adk-website`: the running site wired end to end** (spec 3.5 §7.8.3, §7.12, §7.17,
+  D-11): `deploy::serve` uses the `adk-rust site` project layout with delegated key files and
+  no root key, refuses to publish until the owner delegates the release key, keeps the
+  kernel's stores in SQLite so a restart keeps charters, jobs, signals, approvals and paired
+  devices, drives the `UpdateEngine` with its journal for `site batches` and `site feeds` and
+  held changes as the owner's decision cards, runs experiments on their trigger with the
+  measurement sources, mounts the Concierge over the edge's own public tools, and adds the
+  updates to the weekly review; `SiteEdgeParts` takes the public agent, rate limits, an
+  action ledger and an audit trail. `adk-harness`'s
+  `SiteRuntime::shared_pipeline` shares the runtime's pipeline with the engine.
+
+- **Contained processes on Windows** (`adk-sandbox`, `adk-devtools`, spec 3.2 §10 W5):
+  `WindowsEnforcer::spawn_contained` starts a command under the restricted token and returns
+  at once with an `adk_sandbox::process_tree::ContainedChild` — the process (`wait`,
+  `try_wait`), its Job Object, and its standard streams as pipes, the only handles it
+  inherits. `WindowsEnforcer::probe_confined` probes that path; the generic `probe` still
+  reports the `configure_command` path unavailable. `CommandLauncher::spawn_contained`
+  (Windows) lets a launcher start the process itself, which `BashTool` then runs as it runs a
+  command it spawns.
+
+### Changed
+
+- **Any page may read the A2A agent card** (`adk-server`): as a2a-go serves it, `/.well-known/agent-card.json` and `/.well-known/agent.json` answer a CORS preflight (`GET`, `OPTIONS` with `Content-Type`, for a day) and echo the requesting page's `Origin` with credentials, or `*` without one. The origin guard no longer refuses cross-origin reads of the card; the host guard still refuses a rebinding `Host`, and every other route keeps `SecurityConfig::allowed_origins`.
+
+- **A2A agent card skills are built as adk-go builds them** (`adk-server`, `adk-core`, `adk-agent`):
+  - **`LlmAgent`:**
+    - A `model` skill tagged `llm`. Its description is the agent's description, followed by its fixed instruction and global instruction told in the first person ("you are" becomes "I am").
+    - One skill per tool, `<agent>-<tool>`, tagged `llm` and `tools`.
+  - **Workflow agents:**
+    - A `workflow` skill that says what they run: `First, … Then, … Finally, …` for a sequence, `… simultaneously.` in parallel, and `… in a loop (max N iterations).` for a loop. It is tagged `sequential_workflow`, `parallel_workflow` or `loop_workflow`.
+    - A `sub-agents` skill tagged with the workflow's kind and `orchestration`.
+  - **Any other agent:** a `custom` skill tagged `custom_agent`.
+  - **`Agent::profile`, new and defaulted, reports what a card needs:** the agent's kind (`AgentKind`), fixed instructions and tools (`AgentProfile`, `ToolProfile`). `LlmAgent` and the workflow agents implement it. An agent that does not reports `AgentKind::Custom`.
+  - **The card's ADK extension entry reads as adk-go's:** it says the content is spread across task artifacts and the status message, and leaves `required` out.
+
+- **`A2aV1Client::resolve_agent_card` reads card sources as adk-go does** (`adk-server`, `a2a-v1`):
+  - An `http(s)` URL whose path ends in `.json` is the card's own URL.
+  - Any other URL is the agent's base, under which the card is at `/.well-known/agent-card.json`, as before.
+  - A file path, or a `file://` URL, is read as a card file. Any other scheme is refused.
+  - A card fetch takes at most 30 seconds.
+  - `RemoteA2aV1Agent::from_url` takes the same sources.
+
+- **A2A v1 errors carry what a2a-go clients read** (`adk-server`, `a2a-v1`):
+  - **HTTP+JSON errors name their `google.rpc.Code`** in `status`: `NOT_FOUND`, `INVALID_ARGUMENT`, `FAILED_PRECONDITION` or `INTERNAL`. They used to give HTTP phrases such as `BAD_REQUEST`. The HTTP status codes still follow the A2A spec (409, 415, 502).
+  - **Every `google.rpc.ErrorInfo` has a `timestamp`.** Task errors also give `taskId`.
+  - **An internal error's reason is `INTERNAL_ERROR`.**
+  - **JSON-RPC envelope errors:**
+    - An empty `method` is -32600.
+    - A request to the JSON-RPC endpoint that is not a `POST` is a JSON-RPC -32600, not a bare 405.
+    - `GetExtendedAgentCard` params that are not an object are -32602.
+
+- **A2A v1 extended agent card and `ListTasks` follow a2a-go** (`adk-server`, `a2a-v1`):
+  - **`GetExtendedAgentCard` serves a card built for each caller** by an `ExtendedCardProducer`, set with `A2aV1ServerBuilder::extended_agent_card` or `RequestHandler::with_extended_card`. The public card then says `extendedAgentCard: true`.
+    - Without a producer, the method answers `ExtendedAgentCardNotConfigured` (-32007).
+    - When the card says there is no extended card, it answers `UnsupportedOperation` (-32004).
+    - The public card is no longer served in its place.
+  - **`ListTasks` with `pageSize: 0` uses the default page size.**
+  - **`statusTimestampAfter` compares each task's status timestamp.**
+
+- **ACP permission options use plain words** (`adk-acp`): the server's options read
+  **Allow once** and **Deny**, as on every other surface (spec 3.3 §8.2); their ids,
+  `acp-allow-once` and `acp-reject-once`, are unchanged.
+
+- **Migration drops links to unread pages and answers legacy paths 410** (`adk-site`): after
+  a crawl, a link to a page the crawl could not read becomes its text
+  (`DropReason::UnreadTarget`); legacy runtime paths (`/wp-includes/…`, theme and plugin
+  files, `*.php`, and WordPress's `/wp-login.php` and `/xmlrpc.php`) the new site does not
+  serve answer 410 Gone (spec 3.5 A-I4, S3).
+
+- **One C2SP tile writer** (`adk-awp`, `adk-site`): `adk-site`'s site log writes its tiles
+  with `adk-awp`'s `signing::log`, which gains `changed_tiles`, `TileRef`, `encode_bundle`,
+  `decode_bundle`, `hash_tile` and `SigningError::Tile`; `adk-site` now depends on `adk-awp`
+  (`signing`).
+
+- **Every site kind drafts usage terms** (`adk-website`): public terms state `search=y`, and
+  `train-ai=n, search=y` for news and media, so a launched site's `robots.txt` carries
+  `Content-Usage` (spec 3.5 §4.4).
+
+- **`adk-ui` 2 is retired; `adk-ui` 3 builds on `genui`** (spec 3.3 decision 11, amended in
+  #1393): agent-drawn UI is `adk-surface`'s `genui` feature, and `adk-ui` 3 adds extension
+  catalogs to it (charts, metrics, pages, scenes) instead of its own render tools and
+  protocols. `adk-ui` 2.2 stays on crates.io for ADK-Rust 2;
+  `docs/official_docs/surfaces/genui.md` covers extension catalogs and maps each `adk-ui` 2 tool
+  to its replacement. The `adk_ui` profile of `adk-server` stays deprecated, with a sunset target
+  of 2026-12-31.
+
+- **AG-UI held calls end as interrupts** (`adk-server`): a protocol-native AG-UI stream no
+  longer sends a held call's placeholder `TOOL_CALL_RESULT` or the hold's placeholder text
+  message; the run ends with an interrupt for the call instead, and the call's result
+  arrives against the same `toolCallId` in the run that resumes it. `GET
+  /api/ui/capabilities` lists `tool_call_interrupts` for `ag_ui`, and `interrupt_resume` on
+  a server with an approval service and a `RequestContextExtractor` (spec 3.3 §10 S2).
+
+- **Auto-compaction before every model call, on by default** (`adk-core`, `adk-runner`,
+  `adk-agent`, `adk-model`, `adk-harness`, `adk-cli`): a long autonomous run no longer grows its
+  request until the provider rejects it. `LlmAgent` and `CodeActAgent` pass their history to
+  the run's `HistoryCompactor` (`RunConfig::history_compactor`, installed by the runner) before
+  each model call; once the request passes 80% of the model's context window
+  (`Llm::context_window`, from the vendors' published figures in
+  `PricingCatalog::context_window`) or 100,000 estimated tokens, all but the most recent entries
+  (at most 10, within half the threshold) are summarized by the agent's model, and the
+  compaction is recorded in the session. A request the model rejects as too long
+  (`is_context_limit_error`) is compacted and sent once more. Change it with
+  `RunnerConfigBuilder::intra_compaction_config`, `intra_compaction_summarizer`,
+  `context_compaction` or `without_intra_compaction`, `RunConfig::intra_compaction`,
+  `HarnessAgentBuilder::intra_compaction` and the `[compaction]` table of `harness.toml`.
+  Entries a compaction keeps, in a run or in the session, are replayed without their thinking
+  parts, which providers bind to the history they were produced with.
+
+- **AWP edge audit records name visitors by pseudonym** (`adk-server`): the edge wraps the
+  recorder of its `audit` trail in `PseudonymousRecorder` over its subject registry, so records
+  carry `psn:…` instead of a visitor id, and erasing a visitor deletes the pseudonym.
+
+- **`adk_awp::sign_payload` and `verify_signature` are deprecated** (`adk-awp`, spec 3.5 §10
+  X5): event deliveries carry Standard Webhooks signatures, which receivers verify with
+  `adk_core::webhook::WebhookVerifier`; the `sha256=<hex_digest>` pair stays for receivers of
+  the earlier format and warns on use.
+
+- **`AWP-Version` accepts a list of versions** (`adk-awp`, spec 3.5 §7.2): the 1.x middleware
+  answers `AWP-Version: 2.0, 1.0` in 1.0 instead of refusing it with `400`; a request that
+  names no 1.x version still gets `406`.
+
+- **Background runs name their open mode** (`adk-server`, feature `background`): without a
+  `RequestContextExtractor`, `ServerBuilder::build` logs a warning naming `/api/runs` and
+  `/api/cron` when it mounts them, and so does building a standalone background or cron
+  router, in place of a warning on the first request. In open mode an `idempotencyKey` is
+  scoped to the run's user — the request's `userId`, or `anonymous` — and stored apart from
+  authenticated callers' keys and cron firings' keys, so two users' identical keys create
+  two runs and a client's key cannot take a cron firing. An open-mode key submitted before
+  the upgrade does not match the same key submitted after it. `concurrencyKey` stays shared
+  in open mode. The module rustdoc and the Server API page describe open mode and the
+  production setup.
+
+- **`bash` returns at most 30,000 characters of output** (`adk-devtools`, `adk-harness`):
+  a longer output keeps its first 10,000 and last 20,000 characters around a marker naming
+  the bytes left out, instead of up to 1 MiB per stream from the start only. An
+  `OutputStore` keeps the whole output, named by the result's `output_id` and read with
+  `shell_output`; `Workspace::max_output_bytes` now bounds that file and defaults to 64 MiB
+  (spec 3.1 §7.33 fix 8).
+
+- **`adk-rust` starts the harness REPL** (`adk-cli`, `harness` feature, on by default): with
+  no subcommand the binary runs the spec 3.1 `HarnessAgent` in the current directory in ask
+  mode — file tools confined to the workspace, `bash` on the host behind per-call approval,
+  session todos, `AGENTS.md` loaded after a one-time trust prompt, progressive skills. It
+  refuses the home directory and `/` unless `--dir` names them. Approval prompts offer
+  `[y] allow once  [a] always allow…  [n] deny (reason)  [e] edit args  [?] details`; `[a]`
+  remembers a standing rule bound to the OS user and the tool's declaration, and a denial
+  ends the turn. Slash commands: `/mode`, `/sandbox`, `/todos`, `/rules`, `/approvals`,
+  `/plan`, `/cost`, `/team`, `/session`, `/skills`, `/memory`. The REPL, `code`, `goal`,
+  `ultracode` and `serve` share `--dir`, `--mode`, `--yes`, `--session`/`--continue`/
+  `--ephemeral`, `--sandbox`, `--allow-unsandboxed`, `--fail-if-unavailable`, `--trust`,
+  `--pack` and `--member`, read after `.adk/harness.toml` (which can only tighten) and
+  `<config dir>/adk-rust/harness.toml`. Sessions, held calls, durable runs, modes and
+  standing rules share `<config dir>/adk-rust/harness.db`; a session keeps the workspace it
+  started in. `adk-rust chat` is the plain agent, unchanged.
+
+- **`adk-rust goal` runs the harness goal engine** (`adk-cli`, spec 3.1 §7.11, §8.1): the
+  goal starts with `Harness::start_goal` and runs as a durable run in `harness.db` on a
+  worker inside the command, instead of a loop of turns in the CLI. A call held without a
+  terminal parks the run; after `adk-rust approvals approve`, `adk-rust goal --resume`
+  continues it at the held call, in the same session and iteration; after Ctrl-C or a crash
+  it reclaims the run once its 10-second lease lapses. The `--until` check runs
+  through the harness shell for up to `--check-timeout` seconds (600 by default). The
+  check summary in the conversation reads "Goal check `CMD` failed (exit N) on iteration I
+  of M". `HarnessLauncher` gains `with_run_store`, `run_goal`, `resume_goal` and `goal`, and
+  `adk-rust serve` serves the `harness.goal` durable-run target.
+
+- **`harness.db` runs in SQLite's write-ahead-log mode** (`adk-cli`): readers no longer
+  block the writer, and a commit appends to `harness.db-wal` instead of rewriting a rollback
+  journal. On a Windows runner a rollback-journal commit took 127 ms against 29 ms in WAL,
+  so with `adk-rust up`, `chat` and `serve` sharing the file a writer could wait past the
+  30-second busy timeout and fail with `database is locked`. The mode is stored in the file;
+  while an older process still holds it in rollback mode, a newer one keeps that mode and
+  logs a warning. `harness.db-wal` and `harness.db-shm` sit beside the database while it is
+  open and get its owner-only protection: on Unix its mode, and on Windows the directory
+  holding `harness.db` gets a protected DACL granting its owner alone, inherited by every
+  file created in it.
+
+- **`adk-rust` keeps long-term facts by default** (`adk-cli`): the REPL, `code` and `goal`
+  make one extra model call when a session ends, to distil it into facts stored in
+  `harness.db`, and send fact text to the model provider's embedder (or Gemini or OpenAI
+  when that key is set) for recall. Pass `--no-memory`, or `--ephemeral`, to keep no facts.
+  `serve` keeps none.
+
+- **`adk-rust --pack payments` is refused with the library path** (`adk-cli`, spec 3.1
+  §7.16): the pack needs a merchant checkout service, a transaction store and a mandate,
+  which no flag or config file can supply; the message names
+  `HarnessAgentBuilder::pack_payments(PaymentsPack)`, the `harness` template that
+  scaffolds a binary, and the payments guide.
+
+- **`adk_cli::serve::run_serve` logs its listening address through `tracing`** (`adk-cli`): the
+  "ADK Server starting on …" and "Press Ctrl+C to stop" lines printed to stdout are replaced by one
+  `info!` event (`server.address`), so the address appears only when a `tracing` subscriber is
+  installed. The `adk-rust serve` binary and the `Launcher` console keep their terminal output.
+
+- **A confirmation that times out waits instead of being denied** (`adk-core`, `adk-agent`;
+  spec 3.3 §7.3, §10 C2): when `RunConfig::tool_confirmation_timeout` passes and the run has
+  an `approval_store` to read a later decision from, the call is recorded there (and
+  submitted to the run's `approval_service`, if any) and the run ends with it held. A held
+  call waiting in the store resumes only on a decision recorded for it: `LlmAgent`,
+  `CodeActAgent` and the realtime runners do not ask the handler about it again, and a new
+  message goes on to the model. `CodeActAgent` answers it in a turn of its own that cannot
+  suspend, and keeps the waiting call's checkpoint. A decision from any source withdraws the
+  call's open inbox requests and clears its pending entry; an inbox outcome being written at
+  that moment is waited for and absorbed, and a call whose request does not settle within ten
+  seconds fails with `approval.outcome_unsettled`. The service submits one request per held
+  call, and `StoreApprovalService::decide` writes a resolved request's outcome before it runs
+  the notifiers. A run without a store, including one with only an `approval_service`, still
+  denies the call. `RunConfig::deny_on_confirmation_timeout` (builder
+  `deny_on_confirmation_timeout(true)`) restores the denial. Harness agents, which always
+  carry an approval store, now leave a call nobody answered in time waiting for a decision,
+  and `Harness::decide` withdraws the call's inbox request before it records the person's
+  decision, or refuses it when an approver decided the request first.
+
+- **Five-field cron expressions count weekdays as Unix cron does** (`adk-core`): in
+  `ScheduleSpec::Cron`, the day-of-week field of a five-field expression reads 0 and 7
+  as Sunday and 1 to 6 as Monday to Saturday, so `0 9 * * 1-5` fires Monday to Friday
+  (spec 3.3 §12 phase 4). It fired Sunday to Thursday before, under the `cron` crate's
+  numbering, which refused 0. Six- and seven-field expressions keep the crate's
+  numbering (1 is Sunday); day names mean the same days in both. The change reaches
+  every cron schedule built on `adk-core`: `adk-rust wake --cron`, kernel routines,
+  `adk-server` cron jobs and the scheduler.
+
+- **An edit of a file changed since it was read is refused** (`adk-devtools`): reads and
+  writes record the file's sha256 per session and agent, and `edit_file` without
+  `expect_sha256` requires the file to still have it, answering `devtools.stale`
+  (`Conflict`, shown to the model) and writing nothing otherwise, so one team member no
+  longer overwrites another's change unnoticed. The records sit behind the new
+  `ReadLedger` trait (`InMemoryReadLedger` by default, `Workspace::with_read_ledger`); the
+  harness refreshes the record after a `PostEdit` hook rewrites a file (spec 3.1 §7.26,
+  §9.2 I66).
+
+- **A freeze parks running durable runs instead of failing them** (`adk-server`, `adk-agent`;
+  spec 3.2 §10 S3): a `DurableWorker` whose governance control refuses a run after it made a
+  model or tool call now parks it `Waiting` on its `Session` checkpoint at its next model-call
+  boundary, reported to `WorkerHooks::on_park` as `ParkReason::Frozen`, and wakes exactly those
+  runs when the control allows work again (`DurableWorker::wake_frozen`,
+  `WorkerHandle::wake_frozen`, `frozen_runs`); a run suspended by request stays parked.
+  `DurableWorkerConfig::on_governance_refusal` selects it: `GovernanceRefusal::Park`, the
+  default, or `Fail` for the previous outcome; a worker without a governance control keeps the
+  previous outcome. `LlmAgent` answers a call the kill switch refuses inside a tool batch, and
+  each later call of the batch, `not run` instead of ending the run mid-batch, and ends the run
+  with `governance.frozen` at its next model call, so the session holds every response before
+  the park. `request_cancel` still finishes a parked run `Cancelled`, and a freeze-parked run
+  has no expiry. `run_store_conformance_tests!` gains `freeze_parked_runs_wake_only_when_woken`.
+
+- **A durable worker sleeps until its earliest deadline** (`adk-server`; spec 3.2 §7.9, §13 Q2):
+  when nothing is claimable, the claim loop waits until the earliest future `not_before` of a
+  queued or parked run on its queue when that comes before `poll_interval`, so a delayed run or
+  a timed wait resumes at its time rather than at the next poll.
+
+- **`FactStore` embeddings carry their embedder's id** (`adk-harness`):
+  `put_embedding` takes a `FactEmbedding { embedder, vector }` and `embeddings` returns
+  one per fact. `WebSearchPath::Provider` reports `filter` and `filter_applied` instead of
+  `allowlist` and `allowlist_supported`, `WebSearchPath::Governed` gains `filter`, and
+  `harness.web.provider_enabled` records `searchDomains` instead of `allowlist`.
+
+- **Gemini declarations keep nullability, unions and map value types** (`adk-gemini`):
+  the `OpenApiSubset` and `VertexOpenApiSubset` dialects turn a `null` branch, type or
+  enum value into `nullable: true`, keep an `anyOf`/`oneOf` of several types (and a type
+  array) as `anyOf` instead of keeping only the first non-null branch, replace a `true`
+  subschema with `{}` and drop a `false` property, write non-string `enum` values as strings
+  while keeping or adding their `integer`, `number` or `boolean` `type`, and record a map's
+  value type in its description. Gemini rejected a declaration with a boolean subschema or a
+  numeric enum with a 400.
+
+- **Gemini gets the instruction as `systemInstruction`** (`adk-model`): an agent's
+  instruction reached Gemini as leading user turns, so it sat in the conversation history.
+  It is now the request's `systemInstruction`, as adk-python and adk-go send it. A request
+  on a context cache keeps the user turns, because the cache already carries the
+  instruction and Gemini takes only one.
+
+- **A run without streaming makes one complete model call** (`adk-agent`): `LlmAgent`
+  always streamed from the model, so a run with `StreamingMode::None` still called
+  `streamGenerateContent`. It now asks for one complete response (`generateContent`), as
+  adk-python and adk-go do. Streaming runs, the default, are unchanged.
+
+- The harness examples (`harness_agent`, `harness_anthropic`, `harness_eval`, `harness_redteam`) and the
+  spec's live-validation table use `claude-sonnet-5-5` as the Anthropic model instead of `claude-sonnet-4-6`.
+
+- **The harness's effort follows the mode on every model call** (`adk-harness`, `adk-cli`;
+  spec 3.1 §7.23, §10 C4): `HarnessToolset` sets each request's `GenerateContentConfig::effort`
+  to the `EffortPolicy` level of the mode it reads for that request, a member's toolset to
+  `members`, and the distiller and MCP sampling models carry `distiller` and `sampling`.
+  Approving a plan, `/mode` or `Harness::set_mode` changes the next call's effort on the same
+  client; the effort never enters the request's contents, so the prompt prefix stays
+  byte-stable (I56). `adk-rust` builds one client per session for the harness, its members
+  and the distiller instead of one per role at a fixed level, and `/effort low|medium|high`
+  sets every mode and role to that level from the next call instead of restarting the
+  clients.
+
+- **Refused suggestions are on record** (`adk-harness`): `propose_agent` hands a suggestion over
+  its suggester's limits to the kernel, which refuses it and records `kernel.agent.refused`; the
+  model's answer still names what was over.
+
+- **Every harness run is audited in Block mode** (`adk-harness`, feature `auth`; spec 3.1
+  §9.2 I39): a run without an audit trail gets the harness's (`HarnessAgentBuilder::audit_log`,
+  else an `EphemeralAuditLog`), and a run whose trail is in `AuditFailureMode::Warn` is
+  refused with `harness.audit_required`. `HarnessAgent::configure_runner` also installs the
+  harness's audit log on the runner; a runner's own `audit_log` set afterwards takes precedence.
+
+- **`VoiceConfig` gains `governance` and `tools`** (`adk-harness`): a struct literal of
+  `adk_harness::VoiceConfig` needs both fields (or `VoiceConfig::new`), and
+  `adk_surface::voice::VoiceModels` needs `agent_name`. `VoiceConfig` no longer derives
+  `Debug` through its fields; its `Debug` lists the tools by name.
+
+- **Harness web search defaults to the model provider's built-in search** (`adk-harness`,
+  `adk-cli`, spec 3.1 §7.20, I49): a harness with `web(..)` declares the search built-in of
+  the provider the model's client serves — Gemini `google_search`, Anthropic `web_search`,
+  OpenAI Responses `web_search`, or DeepSeek's Responses `web_search` for `deepseek-v4-pro`
+  — with the web allowlist forwarded where the provider takes one, instead of no search.
+  It is still declared only to runs that start in Ask or Auto, and a provider that refuses
+  a request for it (no search quota, no permission) gets the request again without it and
+  the harness carries on without it. A configured
+  `search_provider(..)` replaces it with the governed `web_search`;
+  `ProviderWebTools::off()` declares none. The provider is read from the client through
+  `Llm::native_web_search()`, not from the model name, so a model served through another
+  client (a compatible gateway, Ollama, Bedrock) gets no provider tool. After each response that carries a provider search,
+  `harness.web.searched` records the queries and cited URLs with `source: "provider"`.
+  `HarnessInfo::web_search` reports the path; `adk-rust` prints it on the `Search` banner
+  line and under `/web`, and takes `--search provider|off|searxng|deepseek` and a
+  `[web]` table (`search`, `searxng_url`) in `harness.toml`; a project file may only set
+  `search = "off"`.
+
+- **A missing instruction placeholder is an `InvalidInput` error that says how to keep
+  braces literal** (`adk-core`): a required `{key}` absent from session state fails with code
+  `agent.instruction.state_missing` instead of `agent.legacy` (`Internal`), and the message
+  names `{key?}`, `static_instruction` and the `{{key}}` and `\{key}` escapes.
+
+- **`IsolationStatus` gains `Remote` and is `#[non_exhaustive]`** (`adk-harness`): the
+  remote shell reports `IsolationStatus::Remote { provider, off_host }`, serialized with
+  `kind: "remote"` and `offHost`. `SandboxError` gains `Unsupported` and `Remote` with the
+  `workspace` feature.
+
+- **The kernel's MongoDB, Firestore and Neo4j stores are Beta** (`adk-kernel`; spec 3.2 §13
+  Q8): `ProcessStore`, `AgendaStore`, `DriverStore`, `LedgerStore`, `PartitionStore` and
+  `CronWatermarkStore` on MongoDB, Firestore and Neo4j are no longer labelled Alpha and carry
+  the crate's Beta contract in `STABILITY.md`, which covers their storage layout. Each store's
+  conformance suite passed against live servers in the nightly `durable-stores` job. The API
+  and behaviour are unchanged.
+
+- **An agent that can transfer is told what each target does** (`adk-agent`, `adk-runner`):
+  the model used to see only the names of the agents it could transfer to, in
+  `transfer_to_agent`'s description, so it chose a target by name alone. An `LlmAgent`
+  with transfer targets now adds a system instruction after its own instructions. It lists
+  each target with its description and says to answer when it fits best, or else call
+  `transfer_to_agent` with no other text, and to fall back to the parent agent when none
+  fits. adk-python gives its models the same guidance. Sub-agents' descriptions come from
+  the agents themselves. For a parent or peer, the runner supplies the description from
+  the agent tree (`Runner::describe_agents`). Agents without transfer targets send the
+  same request as before.
+
+- **Long sessions no longer copy their whole history on every turn** (`adk-session`,
+  `adk-runner`): `InMemorySessionService::get` shares the stored events with the session it
+  returns and copies only the `num_recent_events` window, outside the lock every session
+  shares, so a `RunConfig::history_max_events` window bounds a turn's cost and memory. The
+  runner moves the loaded events into the invocation with the new provided method
+  `Session::take_events`, which every `adk-session` backend implements, instead of keeping the
+  loaded session and a copy of it; `EncryptedSession` decrypts events in place.
+
+- **SQLite sessions use write-ahead logging and an index by session** (`adk-session`):
+  `SqliteSessionService::new` switches a file database to `journal_mode = WAL` and keeps
+  `synchronous = FULL`, so every commit is still synced to disk. Schema version 3 adds
+  `idx_events_session_ts`, so loading, rewinding or deleting a session reads only its rows
+  however many sessions share the file.
+
+- **Fewer copies of the request per model call** (`adk-agent`, `adk-plugin`, `adk-core`):
+  before-model callbacks and `PluginManager::run_before_model` take the request instead of a
+  copy, and the agent keeps a copy for `on_model_error` only while a hook can answer a failure
+  (the new provided method `InvocationHooks::handles_model_errors`; `PluginManager` answers
+  `true` only with an `on_model_error` plugin). `held_tool_calls` returns at once when no event
+  holds a call.
+
+- **`McpToolset` caches `tools/list`** (`adk-tool`): discovery reuses a server's tool
+  list for 60 seconds instead of sending `tools/list` before every model turn. The cache
+  is dropped on reconnect, on `notifications/tools/list_changed` for connections served
+  by `AdkClientHandler`, and by the new `invalidate_tool_list_cache()`, which also clears
+  rmcp's response cache and keeps a `tools/list` already in flight from caching its result.
+  Set the TTL with the new `with_tool_list_cache_ttl`; `Duration::ZERO` sends `tools/list`
+  on every resolution again, except for pages the server marked fresh with `ttlMs`, which
+  rmcp's response cache answers.
+
+- **Metered model calls check the kill switch** (`adk-core`): a `ModelCallScope` built for a
+  run carries the run's `GovernanceControl`s (`ModelCallScope::with_governance`) and refuses
+  every model or unit-billed call it meters while one is frozen, so compaction summaries, MCP
+  sampling and each attempt of a fallback chain stop with `governance.frozen`.
+
+- **Provider defaults move to current models** (`adk-model`, `adk-gemini`, `cargo-adk`):
+  `GEMINI_DEFAULT` is `gemini-3.8-flash` (Google routes the deprecated `gemini-3.7-flash` to it),
+  `OPENAI_DEFAULT` `gpt-6.1-sol`, `ANTHROPIC_DEFAULT` `claude-sonnet-5-5`, `XAI_DEFAULT`
+  `grok-4.7`, `MISTRAL_DEFAULT` `mistral-large-latest` (Mistral Large 4), `FIREWORKS_DEFAULT`
+  `accounts/fireworks/models/kimi-k3`, `TOGETHER_DEFAULT` `moonshotai/Kimi-K3.1-Pro`,
+  `MINIMAX_DEFAULT` `MiniMax-M3`, and `ZHIPU_DEFAULT` `glm-5.3`. `adk_gemini::Model::default()`
+  is `Model::gemini_3_8_flash()`, the Bedrock default is `us.anthropic.claude-sonnet-5-5`, and
+  `cargo adk` templates, the harness agent picker, the Gemini speech-to-text provider, and the
+  `adk-eval` judge use the new defaults.
+
+- **Model catalog refreshed for 2026-11-17** (`adk-model`): `MODEL_CATALOG` adds Claude Fable
+  5.2 and Mythos 5.2, GPT-6 (`gpt-6-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-sol`,
+  `gpt-6-luna`), Gemini 4 (`gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-argon`),
+  `gemini-nano-banana-2.1`, Mistral Large 4, Muse Ember, and current xAI, Groq, MiniMax, and
+  Zhipu models; `"muse"` joins `KNOWN_PROVIDERS`. Deprecations with their shutdown dates and
+  replacements cover Gemini 3.7/3.5 Flash, Gemini 2.5 Pro/Flash, GPT-5/5-mini/5-nano/5-pro, o3,
+  GPT-4.1/4o, `claude-sonnet-4-5`, Mistral Medium 3.5 and Large 3, `deepseek-v4-flash`, and
+  Fireworks Kimi K2.6; `o4-mini`, `o3-mini`, `o1`, `gpt-4.1-nano`, Claude Opus 4.1/4, Sonnet 4,
+  the Claude 3 models, and Groq's Llama 4 Scout and Qwen3 32B are retired, so
+  `warn_if_obsolete` logs them and `validate_model_selection` rejects the retired ones.
+
+- **One `ort` pin at 2.0.0-rc.15, ONNX Runtime 1.31** (`adk-audio`, `adk-rag`, `adk-vision`):
+  the workspace pins `ort` once, at the version `oar-ocr` 0.11 pins, so every crate that runs
+  ONNX models resolves in one build. `ort` still downloads the onnxruntime binary at build time.
+  `OnnxExecutionProvider::Cuda` and `CoreMl` now register through the new `onnx-cuda` and
+  `onnx-coreml` features of `adk-audio`; without its feature a provider logs a warning and the
+  session runs on the CPU, as it did before.
+
+- **One ONNX Runtime environment per process** (`adk-core`, feature `ort`): `ort` allows one,
+  so `adk-audio`, `adk-rag` and `adk-vision` take it from `adk_core::onnx::ort_environment`, and
+  `adk-vision` hands it to `oar-ocr`. An application installs its own with
+  `adk_core::onnx::set_ort_environment` before the first model loads.
+
+- **ONNX models run on the CPU unless an accelerator is chosen** (`adk-audio`, `adk-rag`,
+  `adk-vision`): no crate on the pin turns on an `ort` API level of 22 or more, from which `ort`
+  lets onnxruntime pick each session's device, CoreML on Apple silicon. `adk-audio` and
+  `adk-rag` sessions on Apple silicon no longer move to CoreML on their own; PP-OCRv6 keeps its
+  CPU speed and memory under onnxruntime 1.31.
+
+- **Smaller published crates** (44 crates): `tests/`, `examples/`, and `benches/` no longer ship
+  in the `.crate` files, nor `adk-gemini`'s 1.57 MB sample video, `test_data/`, `AGENTS.md`,
+  and `.gitignore`, `adk-realtime`'s `AGENTS.md`, or `adk-computer-use`'s wire-contract
+  fixtures. The 49 crates package to 10.1 MB instead of 13.8 MB, and `adk-gemini` to 145 KB
+  instead of 1.41 MB. README and licence files still ship; run the test suites and examples
+  from the repository.
+
+- **Checkout tools are keyed by the call's idempotency key** (`adk-payments`): every checkout
+  tool passes `ToolContext::idempotency_key()` in the `idempotency_key` extension field, where
+  the ACP server places an inbound `Idempotency-Key` header, so a backend can deduplicate a
+  replayed call. `payments_checkout_create` names its transaction after that key instead of the
+  clock, so a replayed call names the same transaction instead of opening a second one.
+  `payments_checkout_create` and `payments_checkout_complete` declare
+  `ToolEffect::NonIdempotent`, so an agent never retries them.
+
+- **`RequestContextExtractor` lives in `adk-core`** (`adk-core`, `adk-server`, `adk-auth`): the
+  trait and `RequestContextError` move to `adk_core::request_context` behind the new
+  `auth-bridge` feature; `adk_server::auth_bridge` re-exports both under the same names.
+  `adk-auth`'s `auth-bridge` feature no longer depends on `adk-server`, so `adk-server` can depend
+  on `adk-auth`.
+
+- **Sandbox calls end with the run** (`adk-sandbox`, `adk-harness`): `SandboxTool` refuses a
+  call while the run is frozen, ends a running call when a freeze arrives, and cuts its
+  timeout to the wall time left in the run's budget. The container shell caps each call at
+  the same remaining wall time, stops the session's container when a call is cancelled
+  mid-command, and stops it when the container reports a command timed out, as it already did
+  for a timeout it measured itself. Its `harness.bash.begin` records add `provider` and
+  `environment`.
+
+- **`adk-rust serve` serves the harness** (`adk-cli`): the served agent is the harness in plan
+  mode (`--mode` changes it) with the approval inbox under `/api/approvals` and background
+  runs under `/api/runs`; a held call is decided over HTTP and runs when an empty-message run
+  resumes the session. A served harness in plan mode lets the model read the workspace.
+  `--agent chat` serves the plain chat agent as before.
+
+- **Agent runs get their own timeout** (`adk-server`): `/api/run`,
+  `/api/run/{app}/{user}/{session}`, `/api/run_sse`, `/a2a`, and `/a2a/stream` answer `408` after
+  `SecurityConfig::run_timeout` (default `DEFAULT_RUN_TIMEOUT`, 15 minutes;
+  `ServerConfig::with_run_timeout`) instead of the 30-second `request_timeout`, which a model
+  turn with tool calls routinely outlasted. Every other route keeps `request_timeout`.
+
+- **SQL session backends filter events in the query** (`adk-session`): PostgreSQL and
+  SQLite `get` apply `num_recent_events` and `after` in SQL instead of loading every
+  event of the session and trimming the list.
+
+- **Site decisions are approval requests** (`adk-harness`, `adk-site`, `adk-website`): a
+  release under an approval chain, a charter signature and a job promotion are each one
+  `ApprovalRequest` in the site's `ApprovalService` (`SiteRuntimeBuilder::approvals`), so the
+  back office, the web desk, the kernel's inbox and chat cards decide one record and its
+  votes survive a restart. `SiteApprovals::approve` and `reject` take the request id, its
+  version and the person; `record_approval` is gone. A release vote binds to a
+  `ReleaseFingerprint` of the change and its base release, from the new
+  `adk_site::pipeline::change_digest` (`ApprovalRequest::change`). `SiteRuntimeBuilder::build`
+  returns a `Result` and refuses in-memory stores under `require_durable`;
+  `SiteRuntimeBuilder::governance` holds publishing while frozen. `SiteRuntime::sign_charter`
+  takes the request and the signature only and commits with the request as the decision;
+  `request_charter`, `charter_request`, `request_charter_signing`, `request_promotion` and
+  `settle_charters` are new, and `restore_drafts` converts signing and promotion requests
+  kept in the draft store, once. A served site keeps the requests in the kernel's approval
+  service.
+
+- **`SiteDraftStore` allocates ids and writes by version** (`adk-harness`): the trait's
+  `put` and `list` are replaced by `create` (a store-allocated id such as `draft-7`, at
+  version 1), `get`, `replace` (a compare-and-swap on the version), `remove` and `list`,
+  which returns `StoredRecord`s in creation order. Each kind numbers its own ids, so the
+  first charter draft is `charter-1` whatever was drafted before it. `SiteRuntime` reads
+  its drafts from the store at every call, so runtimes over one store share them; a lost
+  compare-and-swap is `website.drafts.conflict`. `SqliteSiteDraftStore::migrate` upgrades
+  an earlier table in place. `conformance::site_draft_store` gives way to the
+  `site_draft_store_conformance_tests!` macro over a `SiteDraftStoreHarness`.
+
+- **The edge reads amounts asynchronously** (`adk-awp`, `adk-server`, `adk-website`): the
+  governed path decides `above_amount` holds with `CapabilityTool::amount`; `adk-website`'s
+  order and payment handlers read an order's or quote's total from their store there, so
+  their synchronous `call_amount` now answers the input's `amount` member.
+
+- **A site runtime's audit trail also receives the pipeline's records** (`adk-harness`):
+  `SiteRuntimeBuilder::audit` passes its trail to the runtime's pipeline, which writes the
+  `site.content.*` and `site.release.*` records beside the runtime's own.
+
+- **A served site is durable across a restart** (`adk-website`): `deploy::serve` keeps
+  quotes, orders, bookings, the back office's drafts, the owner's alarms and the edge's
+  rate-limit windows in `data/edge.db`, and every audit record in `data/audit.jsonl`, where
+  before they were kept in memory or only logged.
+
+- adk-surface: the web home's visual language is "calm mission control" (spec 3.3 §9). It uses Geist and Geist Mono over warm neutrals, keeps one accent for what waits on the person and for the primary action, and has a layered near-black dark theme. Its foundations are a seven-step type scale, three radii, two-layer shadows and 120/160/240 ms motion that respects reduced motion. The tokens are written by a script that checks WCAG AA contrast.
+
+- adk-surface: the developer panel opens on **Run**: the graph of who hands work to whom, the tree of every step and the trace of those steps on one clock, with an inspector for whatever is picked in any of them. It reads the session's trace spans and, while a run waits, its events, so a call held for the person shows as held. It replaces the Topology and Telemetry tabs.
+
+- adk-surface: the voice view shows realtime talk and vision as they happen. A presence follows the real loudness of the mic and of the model's voice. Captions show what it heard and when the person spoke over it, and a spoken "allow once" counts down on a ring. "What it can see" shows the live camera or screen and the last frames sent to the model; a frame's thumbnail goes when its source turns off. The mic, camera, screen and End controls sit in a call dock, as round buttons on a phone.
+
+- adk-surface: a person can send images with a message (spec 3.3 §5.1). `send`, `queue` and `newThread` carry up to four PNG, JPEG, WebP or GIF images. The engine checks each image's bytes before the images reach the agent as parts of the message. The web home's message box takes images that are picked, pasted or dropped, and the thread shows them. A message with images waits for the next turn instead of steering the running one. Sources gain `start_turn_images` and `start_turn_with_images`, which have defaults; `Harness::send_content_as` sends a whole message.
+
+- adk-surface: a command an agent ran, or code it ran in the sandbox, reads as a run (`ThreadItem::Run`). It shows what ran, how it exited or why it stopped short, how long it took, its last lines and where it ran. Roster rows say where each agent's commands run (`AgentRow.shell`), from the harness's isolation: the OS sandbox and its enforcer, a container, a remote sandbox, this computer, or a sandbox that is unavailable.
+
+- adk-surface: the web home has a command palette, opened with ⌘K or Ctrl+K or with **Search** in the header. It finds sections, agents' threads, decisions waiting for you and actions. It opens a decision's card and never answers one. Three or more tool steps in a row fold into one work-log line. Each screen of the example is checked with axe at WCAG 2.1 AA in light and dark (`e2e/a11y.spec.ts`).
+
+- adk-surface: on a wide screen the web home's sections are an icon rail down the left edge, with Developer at its foot. **Show beside** keeps a drawing in a canvas next to the thread, with tabs for its latest version, its earlier versions and its A2UI. A waiting decision leads with its question and what it costs, then who asks and the exact call.
+
+- adk-surface: the web home has a Decisions inbox (`/ui/decisions`). It lists everything waiting, narrowed to who asks, beside the selected decision's card; the card is still the only place an answer is given. **Thread history** lists your earlier threads with an agent, from the new `GET /surface/agents/{id}/threads` (`SurfaceEngine::agent_threads`, `AgentThreads`, `ThreadSummary`). The work log says how long the folded steps took, and the phone's decision sheet leads with its question too.
+
+- adk-surface: **Stop the turn** (`Command::StopTurn`, `CommandOutcome::TurnStopped`, `Source::stop_turn`, `SURFACE_AUDIT_STOP_TURN`) stops a person's own running turn. A kernel kills the session's running and queued runs; a harness or a runner interrupts its run in flight. Today shows **How you answered this week**, using `GET /surface/answers`, `AnswerLog::since` and `AnswerSummary`. A drawing in the canvas opens in its own window at `/ui/canvas`. **Ask for a drawing** puts the request in the message box, sent only with Send. The developer panel loads when opened.
+
+- adk-surface: **suggested replies**. `adk_surface::suggest::SuggestReplies` (`suggest_replies`) lets an agent offer up to four short replies. The thread shows them under the agent's latest message (`ThreadItem::Suggestions`) until the person writes. A tap fills the message box and never sends.
+
+- **`Command::Send` reaches a running turn** (`adk-surface`): a message sent while a turn of
+  its session runs still answers `Queued` at once, and the engine now offers it to that turn.
+  The agent takes it after its current tool step, the session holds it as a user event with a
+  steering marker, and it leaves the queue; a turn that ends first leaves it queued, and it
+  goes as the next message, once. `SurfaceEngine::unqueue_last` returns `None` while the
+  running turn holds the newest message. `Command::Queue` is never offered to a running turn.
+  An input guardrail that blocks the message refuses the `Send` itself.
+
+- **A chat message reaches its thread's running turn** (`adk-kernel`): `ChannelGateway::receive`
+  answers `InboundOutcome::Steered` for a paired account's message that arrives while its
+  thread's turn runs on the same kernel replica, instead of queueing a second turn behind it.
+
+- **`Command` and `CommandOutcome` have steer variants** (`adk-surface`): `Command::Steer` and
+  `CommandOutcome::Steered`. A `match` that names every variant needs an arm for each; the
+  generated `api.ts` and `openapi.json` carry `steer` and `steered`.
+
+- **Stop all closes local camera sources** (`adk-surface`, spec 3.7 V-I17): under
+  `vision-camera`, Stop all now closes each stream camera's source as switching it off does — a
+  local camera's ffmpeg exits, an RTSP connection closes — before it answers, recorded as
+  `vision.source.stopped` with reason `stopAll`; Resume all opens again each source whose
+  camera is on (`vision.source.started`, reason `resumeAll`). Before, Stop all only dropped
+  frames and a local camera kept capturing.
+
+- **`adk-rust` opens the full-screen terminal by default** (`adk-cli`, spec 3.3 §5.2): `tui`
+  joins `adk-cli`'s default features, so a plain `adk-rust` opens the full screen on a capable
+  terminal and inline otherwise. `--ui repl` keeps the line-by-line REPL, as `--voice` does;
+  `--ui inline` and `--output json` are unchanged.
+
+- **The vision screens in the web home's design** (`adk-surface`, spec 3.3 §9, spec 3.7 §8.2):
+  the live camera surface, the annotated viewer and the approve-with-image evidence panel and
+  editor take the home's tokens — warm neutrals, the layered near-black dark theme, the seven-step
+  type scale, three radii and its shadows — on the web and the phone. Every state of the three
+  meets WCAG 2.1 AA in light and dark and is checked by `e2e/a11y.spec.ts`: overlay and redaction
+  colours are a shade deeper so tag words read at 4.5:1, and a hidden region or an idle watch goes
+  quiet in colour rather than fading. The camera's picture and the grid's tiles are sized to the
+  column they sit in.
+
+- **A spoken answer needs its transcript** (`adk-surface`): `SurfaceEngine::execute` refuses a
+  `Command::Decide` whose caller is on the voice row (surface or origin voice) with
+  `surface.invalid`; use `SurfaceEngine::decide_spoken`, which records the transcript's
+  digest. `adk_harness::VoiceConfig` gains the public field `context_window_compression`, so a
+  struct literal of it needs the field (or `VoiceConfig::new`).
+
+- **Teaching examples move to adk-playground** (`examples/`): 100 standalone example crates leave
+  this repository for [adk-playground](https://github.com/zavora-ai/adk-playground), and the
+  README, crate READMEs and official docs name them there. `examples/` keeps the crates CI runs,
+  the spec scenarios and the release-validation crates. The `examples-compile` job and the
+  `pre-push` examples gate run two shards instead of four.
+
+- **Refused, unrun and failed tool answers are flagged as errors** (`adk-model`): Anthropic
+  `tool_result` blocks and Gemini Interactions `function_result` steps carry `is_error: true`
+  when the agent answered the call as `refused`, `not_run` or `failed`. A tool's own result,
+  and a held, withheld, succeeded or outcome-unknown answer, is sent without the flag.
+
+- **`ultracode` budgets every step and fails closed** (`adk-cli`): the implement and revise
+  turns run under a `RunBudget` of `implement_model_calls` (default 100), each reviewer under
+  `reviewer_model_calls` (default 20), and the run under `max_model_calls` (default 400): a
+  review stage or a revise starts only when the rest of the budget covers it, else the run
+  ends as `budgetExhausted`. A reviewer's verdict is its last `VERDICT:` line, so a reply
+  that mentions `VERDICT: approve` and ends with `VERDICT: changes` requests changes, and a
+  line naming both verdicts requests changes; a missing verdict, a failed reviewer and a
+  reply without a `VERDICT` line are not approvals. Before, any mention of
+  `VERDICT: approve` anywhere in a reply approved. `--max-rounds` is at most 5.
+
+- **A call with an unknown outcome is no longer held for its delegate's request**
+  (`adk-agent`, `adk-realtime`): a `NonIdempotent` tool that times out or panics after it set a
+  `ToolConfirmationRequest` — an agent tool whose delegate held a call — is answered
+  `outcome_unknown` instead of being held to run again on a decision, and the request is
+  withdrawn from the approval store and service, so no later decision on it authorizes an
+  identical call. `LlmAgent`, `RealtimeAgent` and `IntegratedRealtimeRunner` agree.
+
+- **Unused dependencies removed** (20 crates): `adk-audio/livekit` no longer links
+  `livekit-api` and `adk-realtime`, which `RealtimeBridge` never used (161 to 93 crates);
+  `adk-realtime/openai` no longer links `async-openai` (156 to 117 crates); `adk-managed`
+  drops `adk-skill` and `adk-telemetry`, and its `memory` feature no longer links
+  `adk-memory`, since it takes any `adk_core::Memory`; `adk-harness/observe` no longer links
+  `adk-telemetry`; `adk-eval/statistics` computes the Wilcoxon p-value with `libm`'s `erfc`
+  (already linked by `experiments`) instead of `statrs` (120 to 99 crates); p-values move by
+  less than 2e-10 relative, toward the exact value. The remaining unused or test-only
+  entries move to `[dev-dependencies]` or go. The workspace `tokio-tungstenite` moves to
+  0.29, `adk-server` to `tower` 0.5, and `adk-sandbox` to `windows-sys` 0.61, so ADK's own
+  manifests ask for one version of each. No API change.
+
+- **`adk-rust up` serves signed webhooks** (`adk-cli`; spec 3.5 §10 X11): the hooks
+  `[[kernel.webhooks]]` lists in the user config (`name`, and `secret` as `env:VAR` or
+  `file:PATH`) are served at `POST /hooks/{name}` through a `WebhookIngress` on the kernel's
+  run store and kill switch, so `adk-rust wake --webhook <name>` sleepers and the partitions'
+  triggers wake on a verified delivery, once per `webhook-id`. `HarnessLauncher` gains
+  `with_webhook_ingress`. Without the table nothing changes.
+
+- **Vision egress allows by default** (`adk-vision`): `EgressConfig::default()` and an
+  `[egress]` table with no `default` now `allow`, so with no `.adk/vision.toml` an image a
+  remote backend is called with leaves as it is, and its release is still recorded. `ask` and
+  `deny` remain available as the default and per rule, and hold or refuse exactly as before.
+
+- **Remote vision backends take their hosts from the model** (`adk-core`, `adk-model`,
+  `adk-gemini`, `adk-vision`): `Llm::data_destinations` names each provider a model sends to,
+  by the id its responses carry in `LlmResponse::provider`, with the hosts of its configured
+  endpoint (`DataDestination`); every `adk-model` provider implements it — Gemini Studio and
+  Vertex AI by location, OpenAI and the OpenAI-compatible presets, Azure, Anthropic, DeepSeek,
+  Groq, Ollama, Bedrock by region, OpenRouter, Muse and OpenCode — and wrappers forward it.
+  `LlmDescriber::remote(llm)` takes its hosts and providers from the model;
+  `LlmDescriber::remote_with_hosts` names hosts by hand. An `[[egress.rule]]` may name a
+  `provider` instead of a `host`, matching every host of that provider
+  (`EgressConfig::with_provider_rule`, `RuleTarget`, `BackendDescriptor::providers`).
+  `EgressGate::decide` takes the backend's descriptor, and `EgressConfig::decide` its
+  providers.
+
+- **S13 and S17 on the device, recorded live** (`adk-vision`, `examples/vision`): S13's
+  local path replays Qwen3-VL-4B's own run on an Apple M4 instead of a scripted transcript
+  — ten calls over 240 frames answering 12:50 for the entry at 12:45, 706 s on the CPU and
+  61 s with `mistralrs-metal`, the same answers — and checks that its spend ledger stays at
+  zero. `analyst_live_tests` captions and answers S17's hour with Qwen3-VL-4B on the device
+  (`ADK_VISION_ANALYST_CHUNKS` bounds it), and `analyst_tests` replays that run: every
+  event's chunk captioned with its event, 8 of 10 answers citing it, nothing sent or spent.
+  `video_local_live_tests` records its run with `ADK_VISION_RECORD`, and the live tests'
+  recorders forward the model's cost bound.
+
+- **Vision images may go to a model on a private network** (`adk-vision`, `adk-harness`,
+  `adk-cli`): the harness vision pack and `adk-rust vision` build their egress gate with
+  `EgressPolicy::allow_private_networks()`, so a self-hosted model on `localhost` or the local
+  network receives images like a cloud host. `private_networks = false` in the `[egress]` table
+  of `.adk/vision.toml` (`EgressConfig::public_networks_only`) keeps image egress to public
+  addresses; the gate's policy stays the ceiling the switch narrows, and cloud metadata
+  endpoints are refused either way.
+
+- **Image redaction is opt-in** (`adk-harness`, `adk-cli`): the harness vision pack and
+  `adk-rust vision` no longer add `faces` and `personal_text` to every rule set; the
+  `redact` list of `.adk/vision.toml` decides, empty by default. A listed class still refuses
+  the release when no redactor covers it, and the pack still installs its default redactors
+  (feature `vision-local`) for listed classes. `adk-rust vision` now installs its on-device
+  redactors for the classes the rules list.
+
+- **S15 replays live answers** (`examples/vision`): the Inspector team's reasoner (Claude Haiku 5.5) and
+  verifier (NVIDIA NIM `nemotron-3.5-super-vl`) answers are recorded live in place of the scripted
+  ones — the reasoner calls the scratch a defect at 0.60, the verifier a surface mark at 0.80 — and
+  S15 passes its ten checks on them with no key.
+
+- **Stream and camera privacy hooks are opt-in** (`adk-vision`, `adk-surface`):
+  `StreamPipeline::builder`, `SourceSpec::new`, `LiveCamera::stream` and
+  `LiveCamera::surface` no longer take a `PrivacyHook`; frames pass unredacted (`NoRedaction`)
+  unless `with_privacy(hook)` gives one. `VideoAnalystBuilder::keyframes` no longer takes a
+  `FramePrivacy`; `keyframe_privacy(hook)` opts in. The live camera covers detected people
+  only under `LiveCamera::cover_people`.
+
+- **Workspace vision rules apply as written** (`adk-harness`): the vision pack no longer
+  turns a workspace `.adk/vision.toml`'s `allow` rules and default into `ask`.
+  `VisionPack::distrust_workspace_rules` replaces `trust_workspace_rules` as the opt-in to
+  that restriction, and `load_vision_config`'s flag now distrusts. ReadOnly and Plan modes
+  deny every vision call that sends an image off the machine, whatever the rules allow,
+  through the new `CallClasses::denial_in_mode`.
+
+- **Webhook delivery logs name the endpoint's origin** (`adk-core`): `WebhookDelivery` no
+  longer writes the endpoint's path or query to its logs, nor the URL inside a connection
+  error, as either may carry a token. `DeadLetter::url` keeps the full URL.
+
+- **The web desk decides the site's approval requests** (`adk-website`, `adk-harness`): an
+  editor release waiting for its chain shows the votes of its approval request, keeps the
+  request id in `data/desk.json` across a restart, and publishes once the request is approved
+  on any surface — the desk, the back office, the kernel's inbox or a chat card. Charter
+  signing goes through `SiteRuntime::request_charter` and `sign_charter`, so the desk and the
+  back office sign one record; promoting a job answers its waiting promotion request. A
+  freeze holds a release a person approves in the desk: the served kernel and its sites share
+  one kill switch mirrored over the governance store (`SiteStores::governance`). A new gate,
+  `website_replicas_tests`, runs the release chain across two runtimes over one SQLite or
+  PostgreSQL database.
+
+### Fixed
+
+- **An A2A 0.3 task holds one artifact per answer** (`adk-server`): a streamed answer reached
+  `message/send` and `tasks/get` as one artifact per chunk, all with the same `artifactId`,
+  and a last one with empty text. Updates marked `append` now extend the artifact they name,
+  and `message/stream` sends no update with an empty text part.
+
+- **A2A 0.3 `tasks/get` and `tasks/cancel` take the specification's `id`** (`adk-server`):
+  `{"id": "…"}` was refused with `-32602 missing field taskId`. `TasksGetParams` and
+  `TasksCancelParams` read `id`, and still accept `taskId`; they serialize as `id`.
+
+- **A2A tasks stop in `input-required` and `auth-required`** (`adk-server`): a run that ended on
+  a tool call held for confirmation, or on a long-running call, was reported `completed`, so a
+  peer never knew the task waited on it. Both the pre-v1 executor and the v1 request handler,
+  buffered and streaming, now end such a task in `input-required`, and a run that issues an
+  `adk_request_credential` call in `auth-required`.
+
+- **`RemoteA2aV1Agent` stores streamed replies correctly** (`adk-server`, `a2a-v1`):
+  - **Missing `lastChunk` means false,** as a2a-go writes it. Each chunk from an adk-go server used to be stored as a finished answer.
+  - **`adk_partial` wins over `append` and `lastChunk`.** The server's reset of its temporary artifact is dropped, where it used to become the answer text `<a2a_datapart_json>{}</a2a_datapart_json>`.
+  - **Chunks without `adk_partial` join into one complete answer per artifact** when the last chunk or the terminal status arrives, as adk-go's remote agent does. The session keeps the whole reply once.
+  - **Progress messages are reasoning.** A remote's status message before the task ends becomes partial thoughts.
+  - **A `Task` snapshot in a stream is read.**
+  - **A non-streaming task reply is one event:** its artifacts and status message.
+  - **ADK metadata is read back:** `adk_escalate`, `adk_error_code`, usage, citations and custom metadata. Every event records the remote `a2a:task_id` and `a2a:context_id`.
+  - **A `FAILED` status takes its first text as the error** and keeps the rest as content. Text marked `adk_is_error_message` is not content.
+  - **Thoughts marked `adk_thought` stay thoughts.**
+
+- **`RemoteA2aV1Agent` sends turns and ends remote tasks as adk-go's remote agent does** (`adk-server`, `a2a-v1`):
+  - **The remote task is cancelled when a turn ends before it does:** the caller stops reading, the stream breaks, or the remote returns a task still at work. The cancel is sent on its own, for at most 5 seconds. A task that ended or waits on this side is left alone.
+  - **A function response the remote never asked for goes as text** (`Tool <name> returned: <json>`), not as a function response the remote cannot pair with a call.
+  - **The waiting remote task continues only with an answer to one of its calls.** A plain follow-up starts a new task in the same remote context.
+  - **Nothing new since the agent's last reply sends no request.** The turn's user content seeds the message only when the session holds nothing for the agent yet. Before, it was sent again on every empty turn.
+  - **Thoughts go out marked `adk_thought`.**
+  - **Streaming follows the run.** The agent streams when `RunConfig::streaming_mode` is not `None` and the card says the remote streams. A configured `streaming` overrides the run, never the card.
+  - **`RemoteA2aV1Config::send_configuration` is sent with every message** (`historyLength`, accepted output modes, a push config). `RemoteA2aV1Config::new` builds a config from a card.
+  - **`SendMessage` is not retried automatically,** so a timeout cannot start a second remote task.
+  - **`A2aV1Client` gains `stream_message_with` and `send_message_rest_with`.**
+
+- **A2A streams that stop early are errors, and split characters stay intact** (`adk-server`):
+  `A2aClient::send_streaming_message`, `RemoteA2aAgent`, and `RemoteA2aV1Agent` treated a stream
+  that ended before a final status as a completed response, and decoded each network read on its
+  own, so a multi-byte character split across reads became `U+FFFD`. They now decode whole SSE
+  lines (joining multi-line `data:` fields) and report a stream that ends without a final status
+  as an error.
+
+- **Unknown paths answer `404` on an A2A server** (`adk-server`): with `with_a2a`, a path no
+  route serves (`/`, `/ui/`, a typo) answered the A2A v1 binding's `VERSION_NOT_SUPPORTED`
+  (HTTP `200` with `-32009`, or `400`), and `401` once a `RequestContextExtractor` was set.
+  `A2aV1Server::rpc_router` and the A2A authentication now cover only the A2A routes, so every
+  other path keeps the app's `404`.
+
+- **The A2A v1 server honours its card and accepts any data part** (`adk-server`):
+  - **Capability checks:** an operation the agent card says is off is refused with the
+    spec's error. With `streaming: false`, `SendStreamingMessage` and `SubscribeToTask`
+    get `UnsupportedOperationError`. With `pushNotifications: false`, push config calls and
+    a push config sent with a message get `PushNotificationNotSupportedError`. With
+    `extendedAgentCard: false`, `GetExtendedAgentCard` gets
+    `ExtendedAgentCardNotConfiguredError`. A capability the card leaves unstated is not
+    checked. `A2aV1Server`'s card states all three: push is on only with a push sender,
+    and the extended card is off.
+  - **Data parts:** a data part that is not a tagged or wrapped function call or response
+    no longer fails the whole message with -32602. The agent reads its JSON as text,
+    marked `<a2a_datapart_json>…</a2a_datapart_json>` as adk-go marks it
+    (`v1::convert::datapart_text`).
+
+- **A2A v1 runs outlive their request** (`adk-server`, `a2a-v1`):
+  - **The run is independent of its request.** A run started by `SendMessage` or `SendStreamingMessage` is a task of its own, as a2a-go runs it. A client that disconnects, a dropped stream or a request timeout no longer stops the run halfway and leaves the task `WORKING` with hanging subscribers.
+  - **Blocking `SendMessage` gets the agent run timeout.** On `/a2a/v1` and `/a2a/v1/rest/message:*` it gets the 15-minute run timeout instead of the 30-second request timeout.
+  - **A panicking agent fails its task** (`agent run panicked: …`).
+  - **Output produced before a failure stays on the task.**
+  - **Every change to a task is made under that task's lock.** Two answers to one waiting task no longer both continue it, and a push config write no longer drops concurrent updates.
+  - **Subscribers no longer miss updates.** A slow subscriber used to skip updates (`broadcast` lag).
+  - **Same-ID artifact updates merge as A2A task managers do.** With `append` they add parts and metadata; without it they replace the artifact.
+
+- **A2A v1 JSON-RPC errors and streaming failures follow the spec** (`adk-server`): a body that
+  is not JSON gets error `-32700` with `id: null`. JSON that is not a request object gets
+  `-32600`, with the request's `id` when it can be read. Both come back as HTTP 200, where they
+  used to be an HTTP 400 or 422 with a plain-text body. JSON-RPC responses use
+  `application/json` (§9.1), and the REST binding keeps `application/a2a+json`. A streaming run
+  that fails now ends on a failed status that carries the error text, with no error frame after
+  it (§3.1.2).
+
+- **A2A v1 `SubscribeToTask` follows a running task** (`adk-server`): subscribing used to
+  return a snapshot of the task and close. The stream now starts with the task, then
+  carries its status changes and artifacts as they happen, until the task ends or stops for
+  its caller. This works whichever request runs the task, for example a `returnImmediately`
+  send, another client's stream, or a resumed task. With no run in progress it is still the
+  snapshot. A finished task gets `UnsupportedOperationError` (-32004), as A2A §3.1.6
+  requires, where it used to get `TaskNotCancelableError` (-32002).
+
+- **A2A v1 artifacts carry the agent's files and images** (`adk-server`): only an agent's
+  text reached the client, so inline data and file references were lost. They are now
+  recorded as a second artifact beside the text, raw bytes with their media type or a file
+  URL, on send, stream and `GetTask` alike (`v1::convert::media_part_to_wire`). Function
+  calls and responses, thinking and provider items stay inside the agent, as adk-python
+  keeps them out of artifacts.
+
+- **A2A v1 push notifications and stream errors match a2a-go** (`adk-server`, `a2a-v1`):
+  - **Push payloads are the `StreamResponse` a streaming client receives** (`{"statusUpdate": …}`, `{"artifactUpdate": …}`). They used to be the bare event.
+  - **Every update of a task with push configs is delivered, in order.** This includes a cancel of a waiting task.
+  - **`Authorization` follows the config's scheme** (`Bearer` or `Basic`).
+  - **Push config creation is checked and keyed by ID.**
+    - A URL that is not an absolute `http(s)` URL is refused with -32602.
+    - A config with an existing ID replaces the old one.
+  - **Early stream errors arrive as SSE.** An error before a JSON-RPC stream starts (unknown task, finished task, unsupported version) comes as the stream's one `data:` event, which a2a-go clients read. It used to be a plain JSON body. SSE responses also send `X-Accel-Buffering: no`.
+  - **`SendStreamingMessage` reads its `configuration`,** including an inline push config, on both bindings.
+
+- **A2A v1 push notifications are delivered** (`adk-server`): push notification configs
+  were stored but no notification was ever sent. When the agent card offers push
+  notifications, each status and artifact update of a running task now goes to every push
+  config on the task through the handler's `PushNotificationSender`, until the task ends or
+  stops for its caller. Configs added while the task runs are included. A push config sent
+  with `SendMessage` (`taskPushNotificationConfig`) is saved on the task first. A failed
+  delivery is logged and does not fail the task.
+
+- **`RemoteA2aV1Agent` keeps its remote conversation and sends the whole turn**
+  (`adk-server`):
+  - **Conversation:** each turn used to start a new remote conversation. The agent now
+    keeps the remote `contextId`, and the `taskId` of a remote task waiting on this side,
+    in session state (`a2a_remote:{agent}:context_id` and `:task_id`), and continues them
+    on the next turn, as adk-go does.
+  - **What it sends:** it used to send only the first text part of the user's message. It
+    now sends the session since its last reply: the person's messages, other agents'
+    turns as context, images and files. Function calls and responses go as data parts
+    tagged `adk_type`, so an answer to a remote long-running call resumes the remote task
+    on any SDK.
+  - **What it reads:** replies keep their images, files and untyped data, not only text.
+  - **A remote waiting on its caller:** a remote `INPUT_REQUIRED` ends the turn with the
+    calls it waits on as long-running function calls (`long_running_tool_ids`), for the
+    caller to answer.
+
+- **A2A v1 REST cancel and subscribe use the spec's paths** (`adk-server`): the HTTP+JSON
+  binding served `POST /tasks/{id}/cancel` and `POST /tasks/{id}/subscribe`, so a spec client
+  (including adk-server's own `cancel_task_rest`) got 404. It now serves
+  `POST /tasks/{id}:cancel` and `GET /tasks/{id}:subscribe` (A2A §11.3), and also accepts
+  `POST /tasks/{id}:subscribe`. The old paths still work.
+
+- **A2A v1 `returnImmediately`, cancellation and waiting tasks follow the spec**
+  (`adk-server`):
+  - `SendMessage` with `configuration.returnImmediately` returns the `WORKING` task and the
+    agent runs on in the background (A2A §3.2.2), where it used to wait for the run to end.
+    `RequestHandler::message_send_with` and `CallerScope::message_send_with` take the
+    request's `SendMessageConfiguration`, and both bindings pass it through.
+  - `CancelTask` stops the agent run, model call included, and the run records no partial
+    output. It used to change only the stored state. A cancelled stream ends on a
+    `CANCELED` status. The runner configuration's own cancellation token still stops a run.
+  - A task that stops for a long-running or held call names it in its `INPUT_REQUIRED`
+    status: each call, with its interim result, as a data part tagged
+    `adk_type: function_call` / `function_response`, the shape adk-python and adk-go use.
+    The caller answers with a tagged `function_response` part and the task's `taskId`.
+    Tagged data parts are read as function calls and responses, and
+    `v1::convert::tagged_function_call_part` and `tagged_function_response_part` build
+    them. `V1Executor::transition_state_with_parts` sets a status message with any parts.
+
+- **A held tool call is confirmed over A2A as adk-go asks** (`adk-server`, `a2a-v1`):
+  - **The `INPUT_REQUIRED` message asks with a long-running `adk_request_confirmation` call.** Its args carry `originalFunctionCall` and `toolConfirmation`, and it takes the held call's ID. The original call stays in the artifact.
+  - **The caller answers with an `adk_request_confirmation` function response** for that ID: `{"confirmed": true}` approves the held call and anything else denies it. The run resumes with that decision (`RunConfig::tool_confirmation_decisions`), and the answer is not shown to the agent.
+  - **Before, a held call was named after the tool, and an answer to it did not decide the call.**
+
+- **A rule remembered mid-batch decides the calls it covers** (`adk-acp`): before each
+  permission request the ACP server asks the new `StandingPermissions::standing_decision`
+  (default: none), so a call that a rule remembered for an earlier call of the same batch
+  covers is decided by the rule instead of being asked about with an answer the rule would
+  override. `StandingOffer::with_allow_warning` adds what "Always allow" also permits to
+  that option's label only (spec 3.3 §10 A1).
+
+- **`AcpServerHandle::shutdown` lets running prompts finish** (`adk-acp`): shutdown dropped the
+  ACP connection at once, so a prompt in progress never answered and `shutdown_timeout` had no
+  effect, although `shutdown()` documented a graceful wait. Running prompts now keep the
+  connection open and answer for up to `shutdown_timeout`; those still running then are
+  cancelled, and the connection closes after the answers already given are written to
+  stdout.
+  `AcpSessionHandler::drain_sessions` waits for running prompts up to its timeout.
+
+- **`FileAuditRecorder` cuts an unfinished line on Windows** (`adk-core`, spec 3.5 §9.3): an
+  append writes at the end of the file under its exclusive lock instead of through an
+  append-only handle, which Windows does not let truncate, so a line a crash left unfinished is
+  cut before the next record there as on Unix, where every append after it used to fail.
+
+- **`SystemTxtLookup` reads the system's DNS settings at its first lookup** (`adk-drivers`
+  `system-dns`, spec 3.5 §7.13): `SystemTxtLookup::new` no longer fails when the resolver
+  configuration cannot be read, so a served site configures its email whatever the system's
+  DNS settings are at that moment; a lookup that cannot read them returns
+  `DriverError::Unavailable` and the next one reads them again.
+
+- **Astro builds on Windows** (`adk-site` `gen-astro`, spec 3.5 §7.8 "Generator"): the project's
+  `node_modules` links the toolchain's packages with Windows symbolic links, as it does on Unix,
+  where an Astro build on Windows used to fail with "Astro builds need a Unix host for the
+  sandbox". Windows creates symbolic links in Developer Mode or as an administrator.
+
+- **Stream folds keep their five-minute cadence** (`adk-site`, spec 3.5 §5 S19): `StreamLane::due`
+  counts `fold_interval` boundaries from the stream's opening instead of from the last fold's
+  time, so a fold taken late by a slow poll no longer pushes the next one back. The nightly
+  24-hour soak took 69 folds for a 360-minute live blog; it now takes one per boundary and one at
+  the close. `ADK_SITE_S19_PRODUCTS` runs the full-day S19 over a smaller catalogue.
+
+- **No hidden-link finding for WordPress theme markup** (`adk-site` `migrate`, spec 3.5 §7.8
+  "Sanitiser"): a `<style>` rule now hides an element only when its selector names the element
+  alone (a tag, classes and an id), outside `@media`, `@supports` and `@container`, and no other
+  rule shows that class or id again, so the navigation block's
+  `.wp-block-navigation__container .is-responsive { display: none }` no longer marks the whole
+  menu hidden and responsive menus and dropdowns are page states. The hidden-link detector
+  reports links to other sites only: skip links, menus and WooCommerce's `hidden` "View cart"
+  link stay on the site, while injected link spam points away from it.
+
+- **`RsyncHost` reads survive a release switch on macOS** (`adk-site` `host-rsync`, spec 3.5 §7.8
+  "Hosts"): a read through `current` while a publish renames the link can fail once with EINVAL
+  on APFS although the rename is atomic; `fetch` reads again, up to twice, so a reader during a
+  publish sees one release or the other. The host conformance suite ran 30 times in parallel
+  with no failure, where it failed once in 12 before.
+
+- **The sanitiser keeps no raw text from dropped elements** (`adk-site` `migrate`, spec 3.5 §7.8
+  "Sanitiser"): an element among a list's own children is converted as itself, so an unlisted
+  `<iframe>` there is dropped instead of its content becoming text; code (`pre`, `code`) drops an
+  `<iframe>` with its content; and `noembed` and `noframes` are dropped with their content, as
+  `script`, `style` and `noscript` are.
+
+- **`adk-tool` rustdoc examples compile** (`adk-tool`): the `agent_tool` and `code_execution`
+  module examples called `LlmAgentBuilder::tools` and `CodeTool::new()`, which do not exist,
+  and are now compiled doctests. The `ServerStatus` transition list includes `Starting`,
+  `disable_server`, and `enable_server`.
+
+- **AG-UI interrupts offer only the answers a resume can give** (`adk-server`; spec 3.3
+  §10 S2, S-I1): `metadata.answerable` and `responseSchema` follow what the caller may answer
+  — no answer on a server without a `RequestContextExtractor`, or for an entry the session's
+  owner may not decide — and the schema offers only the answers the entry's route allows.
+  `metadata.agent` is the acting agent's name, not its identity URN. An answer the entry
+  does not allow is refused as "This decision does not offer Deny" (or Allow once, or Edit).
+
+- **AG-UI reports store failures and changed answers** (`adk-server`; spec 3.3 §10 S2): an
+  inbox that cannot be read when a run ends gives `RUN_ERROR` with the store's code instead
+  of an interrupt marked unanswerable, a failed read of whether a decision waits to run
+  refuses the resume as one to try again, and a yes with other `editedArgs` than an entry was
+  approved with is reported with `code` and `message`.
+
+- **AG-UI answers are on record with their surface** (`adk-server`; spec 3.3 §11): each
+  answer a `resume` gives is written to the audit trail attached to the server's
+  `GovernanceControl` as a `surface.decide` record with `surface: "ag_ui"` and how it was
+  given, so "What your agents did" says where the answer came from.
+
+- **AG-UI resumes are all or nothing** (`adk-server`): every resume entry is checked against
+  its inbox entry before any is decided, and the answers are recorded only after the rest of
+  the request is valid, the session and agent are loaded and the server is not frozen, so a
+  refused or failed resume decides nothing. An entry already decided whose call has not run
+  lets the run start instead of refusing the resume; one interrupt answered twice is `400`.
+  `adk.decision` carries the entry's `version`, and an answer not recorded carries `code` and
+  `message`. A call with no inbox entry ends the run with `metadata.answerable: false` and no
+  `responseSchema`; `metadata.agent` is the acting agent the inbox entry records; and `GET
+  /api/ui/capabilities` lists `interrupt_resume` only on a server that can decide resumes
+  (spec 3.3 §10 S2).
+
+- **No tool call starts after a freeze is observed** (`adk-core`, `adk-agent`, `adk-runner`):
+  the kill switch was checked only when a call was authorized, so a call whose action-ledger
+  write outlasted a freeze still started. `LlmAgent` and `CodeActAgent` now check it again
+  between the ledger write and `execute()`, and before each retry. A call refused there is
+  answered `not run`, as at authorization, and its begun ledger record is completed as
+  `ActionOutcome::Failed` with that text instead of reading as an unknown outcome: a replay is
+  answered `already_failed` and run recovery audits it as `NotRun`. `adk_core::NOT_RUN_PREFIX`,
+  `not_run_text` and `is_not_run` name that text. Spec 3.1 I20, spec 3.2 K-I8.
+
+- **Plugin `on_model_error` runs** (`adk-agent`, `adk-plugin`, `adk-core`): `LlmAgent`
+  reports a failed model call or response stream to the run's new
+  `InvocationHooks::on_model_error`, which `PluginManager` forwards to each plugin's
+  `on_model_error`, before it fails the turn. A response a plugin returns answers the turn in
+  the failed call's place, so a model-fallback plugin works. Budget and spend refusals are not
+  reported.
+
+- **Retry-reflect budgets are per invocation** (`adk-retry-reflect`): one `RetryReflectPlugin`
+  serving many users no longer stops reflecting for everyone once one invocation used up a
+  budget. Counts are kept per invocation, a tool's success clears its counts, and with
+  global tracking a success closes the tool's circuit.
+
+- **`on_event` sees a `before_run` early exit** (`adk-runner`): the event a plugin's
+  `before_run` returns to end the run passes through the plugins' `on_event` before it is
+  persisted, as every other event the run yields does.
+
+- **A `before_agent` answer is stored under `output_key`** (`adk-agent`): the content a
+  before-agent callback returns for an `LlmAgent` is saved to `state[output_key]`, as a model
+  answer is.
+
+- **`ParallelAgent` stops its branches on escalate** (`adk-agent`): a branch that escalates
+  stops the other branches where they are, instead of letting them run to the end.
+
+- **A poisoned session lock keeps its data** (`adk-runner`): the runner's session view uses
+  the data behind a lock poisoned by a panic, instead of returning an empty history or
+  dropping events and state.
+
+- **Agent tools nest without overflowing the stack** (`adk-agent`): `LlmAgent` runs each call
+  to an agent-delegation tool (`Tool::is_agent_delegation`) on a Tokio task of its own, so a
+  delegate's agent no longer stacks its frames on the caller's; three nested `AgentTool`s
+  overflowed a 2 MiB worker thread in debug builds. Dropping the call aborts the task.
+
+- **`kernel.agent.proposed` names its surface** (`adk-kernel`): the record of a suggested agent
+  carries `surface` and `how` `agent`, so every `kernel.agent.*` record names where the change
+  came from (spec 3.3 §12 phase 4 "Hire a helper", step 7).
+
+- **Streamed responses persist as whole parts** (`adk-agent`): `LlmAgent` joins consecutive
+  text deltas into one text part and consecutive thinking deltas into one thinking part, so the
+  terminal event and session history no longer hold one part per delta. A thinking part closes
+  when it is signed. Tool-call markup split across deltas is parsed once the text is complete,
+  so the call is executed instead of persisting as text.
+
+- **Tool callback content answers the call it replaces** (`adk-agent`): content a
+  `before_tool` or `after_tool` callback returns in place of a tool result becomes a function
+  response with the call's id and tool name, instead of being sent as-is, which left a
+  text-only answer without a response for the call and made OpenAI and Anthropic reject the
+  next request. Text-only content is wrapped as `{"error": "<text>"}` from `before_tool`,
+  since the tool did not run, or `{"result": "<text>"}` from `after_tool`.
+
+- **`AgentTool` keeps a delegate's code-execution output** (`adk-tool`): a delegate's
+  provider-side tool results, such as Gemini's `codeExecutionResult`, are returned as
+  `"server_tool_responses"` beside `"response"`. Only the model's text was returned, and a
+  delegate whose turn ended on the code's output returned "No response from agent"; its
+  `"response"` is now empty.
+
+- **An agent behind an `AgentTool` runs as its caller's delegate** (`adk-tool`, `adk-agent`):
+  the delegate no longer inherits its caller's `transfer_targets`, `parent_agent`,
+  `cached_content`, `runtime_toolsets` or call-ID confirmation decisions; it gets its own
+  topology from `Agent::configure_run` and `Agent::transfer_targets_for`, and shares the
+  caller's run-wide settings, such as limits, governance, approvals, ledgers, audit trail and
+  acting chain. A delegate that ends on a tool result — a tool that skips summarization, or a
+  nested `AgentTool` with `skip_summarization(true)` — hands back that result instead of
+  `"No response from agent"`.
+
+- **Calls held inside an `AgentTool` reach the caller** (`adk-tool`, `adk-agent`, `adk-core`):
+  a delegate's held call no longer ends the delegation with the confirmation notice as its
+  answer. The delegate runs in the caller's approval scope, and a call it holds for
+  confirmation holds the caller's `AgentTool` call with a `ToolConfirmationRequest` for the
+  delegate's call. Once that request has a decision, the caller resumes its call, the delegate
+  resumes its own held call from the session it stopped in, and the call runs once. A tool
+  marks its own call as held by setting `EventActions::tool_confirmation`.
+
+- **Forwarded events survive a slow client** (`adk-agent`): `ToolContext::emit_event` waits for
+  the client to take a complete event, as tool results do, so `AgentTool::forward_events(true)`
+  no longer drops session history after 100 ms. A dropped partial event is logged and reported
+  by one `[adk: forwarded events dropped]` progress event.
+
+- **An agent tool surfaces every call its delegate holds** (`adk-tool`, `adk-agent`): a
+  delegate that held several calls in one turn surfaced only the first to its caller, and a
+  call left undecided when the delegation resumed was lost with the delegate's session.
+  `AgentTool` now surfaces one `ToolConfirmationRequest` per held call, each under the
+  caller's call ID, and keeps the delegation held while any call is undecided; `LlmAgent`
+  resumes the agent-tool call once however many of its requests have decisions. A call-ID
+  decision without a fingerprint binding reaches the delegate only when it holds one call.
+  Implements spec 3.1 §10 F4.
+
+- **`AgentTool` returns the answer of a delegate that has an `output_key`** (`adk-tool`): the
+  state-only event `LlmAgent` emits after its answer to record `output_key` was taken as the
+  delegation's final event, so the tool returned `{"response": "No response from agent"}`.
+  Events without content are now skipped when the answer is read.
+
+- **Transfers record a function response** (`adk-agent`): the event that carries
+  `actions.transfer_to_agent` now contains a function response for the `transfer_to_agent`
+  call (`{"transferred_to": "<agent>"}`) and for every other call in the same model turn,
+  which the transfer skips (`{"error": "not run: control transferred to <agent>"}`). A call
+  already answered with an unknown-agent error is not answered again, so every call holds
+  exactly one response. Histories that include a transfer no longer hold calls without
+  responses, which the Anthropic API rejects with a 400 once an agent that reads the full
+  history, such as the coordinator after a hand-back, sends them.
+
+- **Agents a person adds: suggestions, hosting and the record** (`adk-kernel`): a suggestion made
+  again after a refusal gets a decision of its own; one whose decision cannot be written is taken
+  back; a pause or resume keeps the agent's build, and a replaced, removed or stopped build is
+  closed (`HostedClose`); an older build never replaces a newer one; a change that loses its write
+  ends no decision; a kernel without areas checks agents at the mode it started in
+  (`Agents::area`); a suggestion is checked against its own area's primary agent
+  (`AgentFactory::ceiling_in`) and the suggester's limits in its turn (`AgentProposer::ceiling`);
+  `Agents::answered` adds an approved agent as the surface that approved it; the listing carries
+  removed agents; area refusals are in dollars; no agent gets the id `new`.
+
+- **Your agents on the surfaces** (`adk-surface`, `adk-cli`): **Removed agents** at the roster's
+  foot opens a removed agent's threads read only (`AgentsResponse::removed`,
+  `SurfaceEngine::removed_agents`); the web home adds or widens an agent at high risk after
+  "Confirm it's you" (`POST /api/surface/agents/confirm/options`, `/confirm`, feature `mobile`)
+  and its settings show the agent's own rules and routines; agents sit under their area in the
+  roster; a change refused as out of date names where it was made; the terminal's form edits
+  against the version it read, `c` is **Change it first** on a suggested agent's card, `p`
+  resumes a paused agent that cannot start, and `--output json` writes a line for any change;
+  `/agent` takes `--version` and `--replaces` and previews each change as "Was … Now …", which
+  `adk-rust agents` prints too.
+
+- **Concurrent writes of a `FileTickWatermark` no longer fail on Windows** (`adk-agent`):
+  two writes replacing the same watermark file at once failed with `Access is denied` on
+  Windows, where a replace fails while another replace of the file is in flight. Writes
+  through one watermark and its clones now take turns, and on Windows a write retries a
+  replace another process holds for up to `FileTickWatermark::PUBLISH_RETRY` (1 s) before
+  it fails with an error that names the conflict. The last write wins, as before.
+
+- **Anthropic requests leave out blank text and empty turns** (`adk-model`): an assistant turn
+  with only whitespace, or with no block the API accepts, was sent as a whitespace text block,
+  which the API rejects, so every later request on the session failed with HTTP 400. Empty and
+  whitespace text is left out, a turn left with no blocks is dropped, and the turns around it
+  merge.
+
+- **1-hour prompt cache entries** (`adk-anthropic`): `CacheTtl` serializes to the API's
+  `"5m"` and `"1h"` values instead of a `{"type": ...}` object the API rejects with a 400.
+  `CacheTtl::standard()` and `CacheTtl::long()` map to `"5m"` and `"1h"`, and
+  `Usage::cache_creation_input_tokens_1h` is read from the response's
+  `cache_creation.ephemeral_1h_input_tokens`.
+
+- **Claude 5.5 and Fable 5.1 pricing** (`adk-anthropic`): `ModelPricing::for_model_id`
+  resolves `claude-opus-5-5` to Claude Opus 5.5 rates ($4 / $20 per MTok) instead of
+  Claude Opus 5, `claude-sonnet-5-5` to Claude Sonnet 5.5 (cache reads $0.10 per MTok),
+  and `claude-fable-5-1` and `claude-mythos-5-1` to their $0.25 per MTok cache-read rate.
+  `claude-haiku-5-5` resolves to `ModelPricing::HAIKU_55`, the rate for prompts of
+  100,000 tokens or fewer, instead of `None`. New constants `OPUS_55`, `SONNET_55`,
+  `HAIKU_55`, `HAIKU_55_LONG_PROMPT`, `FABLE_51`, `MYTHOS_51`, and `OPUS_55_FAST`
+  ($8 / $40 per MTok) carry the published rates, and `ModelPricing` implements
+  `PartialEq`.
+
+- **Claude Haiku 5.5 sampling and budget thinking** (`adk-model`): `AnthropicClient` rejects
+  `temperature`, `top_p`, `top_k`, and `ThinkingMode::Enabled` for `claude-haiku-5-5` before
+  sending the request, with the same error codes as the other Claude 5 models, instead of
+  forwarding a request the API answers with a 400.
+
+- **Retain composed Anthropic tool constraints** (`adk-model`): root `anyOf`, `oneOf`
+  and `allOf` in a custom tool's `input_schema` are nested under `not`/`not` with
+  the visible root fields intact, instead of being sent where the Messages API
+  rejects them. Declarations marked `"strict": true` keep their schema unchanged,
+  since Anthropic does not document `not` for strict tools. Explicit boolean
+  `strict` declarations are forwarded to the API. The schema adapter itself no
+  longer rewrites composition.
+
+- **Fast mode on Claude Fable 5.2 and Mythos 5.2, and platform model IDs** (`adk-model`):
+  `AnthropicConfig::with_fast_mode(true)` is accepted for `claude-fable-5-2` and `claude-mythos-5-2`
+  instead of failing with `model.anthropic.fast_mode_unsupported`. A platform-prefixed ID such as
+  `anthropic.claude-sonnet-5-5` or `us.anthropic.claude-opus-4-7-v1` follows the sampling and
+  fast-mode rules of the model it names, instead of sending `temperature`, `top_p`, or `top_k` the
+  API rejects.
+
+- **Retryable Anthropic streams that end before `message_stop`** (`adk-model`):
+  a missing-terminal EOF now reports `Unavailable` instead of a legacy internal
+  error, so the existing retry policy can recover incomplete responses. Partial
+  output remains partial, and completed messages retain their normal answer and usage.
+
+- **Cost estimates bill 1-hour cache writes at the 1-hour rate** (`adk-anthropic`):
+  `pricing::estimate_cost` splits `cache_creation_input_tokens` by TTL, billing the
+  `cache_creation_input_tokens_1h` share at `cache_write_1h` (2× base input) and the
+  remainder at `cache_write_5m` (1.25× base input). It previously billed every write at
+  the 5-minute rate.
+
+- **Claude refusals carry their category** (`adk-anthropic`, `adk-model`): `Message::stop_details`
+  and `MessageDelta::stop_details` keep the `stop_details` of a `refusal` stop, streamed and unary,
+  instead of dropping it. `AnthropicClient` ends a refused turn with `error_code` `"refusal"`, an
+  `error_message` naming the category and explanation, and `provider_metadata.stop_details`, so
+  `LlmAgent` reports a failed turn instead of returning the partial text as an answer.
+
+- **Ten-minute Anthropic request timeout** (`adk-model`, `adk-anthropic`): non-streaming
+  requests, such as an agent called through `AgentTool`, are bounded at 10 minutes instead
+  of 60 seconds, matching the official SDKs. `AnthropicConfig::with_request_timeout` sets
+  the bound, `Anthropic::timeout` reads it, and connecting stays capped at 60 seconds.
+
+- Anthropic SDK retries return the original error when Retry-After exceeds 60 seconds instead of waiting beyond the retry budget.
+
+- **A provider search streams before the answer it informs** (`adk-model`, `adk-cli`): the
+  Anthropic stream held `server_tool_use` blocks and their results until the complete message,
+  so the console printed a `[server-tool-call]` line after the answer the search produced. Each
+  `server_tool_use` block and server tool result now streams as a partial response at its
+  `content_block_stop`, and the console prints a server tool call or result once, at its first
+  chunk, matched to the complete message's copy by its id.
+
+- **`list_session_files` encodes the session ID** (`adk-anthropic`):
+  `ManagedAgentsClient::list_session_files` wrote the session ID into the `scope_id` query
+  parameter unencoded, so an ID containing `&`, `#`, or `=` changed the request. It is now
+  URL-encoded.
+
+- **The Anthropic text editor's `insert` inserts after `insert_line`** (`adk-tool`):
+  `AnthropicTextEditorTool20250124`, `…20250429` and `…20250728` refused `insert_line: 0` and
+  put the text before line N, where Anthropic's tool inserts after line N and reads 0 as the
+  start of the file. A trailing newline in `insert_text` no longer adds a blank line, and the
+  tool's argument errors (`old_str` not found, a line out of range) reach the model as
+  `invalid_input` rejections with their message instead of `tool.internal (tool.legacy)`.
+
+- **Thinking and web fetch turns replay unchanged** (`adk-model`, `adk-anthropic`):
+  signed `thinking` blocks, including the empty ones returned under `display: "omitted"`,
+  are kept and sent back as thinking blocks instead of being dropped or turned into
+  assistant text, and `redacted_thinking` blocks are kept through native history. Thinking
+  without a signature is no longer sent. Web fetch results keep the document's
+  `"type": "document"` and the error's `"type": "web_fetch_tool_result_error"` and code,
+  so a replayed web fetch turn is no longer rejected with HTTP 400, and server tool results
+  of every kind convert back from ADK parts.
+
+- Remove the undocumented client-side 100-tool limit from Anthropic message validation without truncating tool rosters or changing existing parameter validation.
+
+- **AP2 amounts compare by value** (`adk-payments`): `PaymentCurrencyAmount` equality
+  compared the JSON number token, so a payment mandate total of `12` did not match a cart
+  total of `12.0` and the payment was refused with a `payment_details_total` mismatch.
+  Gemini sends function-call numbers as doubles without a fractional part, so a mandate a
+  Gemini agent passed through a tool call was refused. Equality now compares the currency
+  and the decimal value, and the types that contain an amount, such as `PaymentItem`,
+  inherit it.
+
+- **Concurrent artifact saves each keep their version** (`adk-artifact`): saves of one
+  artifact that ran at the same time returned the same version and all but one were
+  lost. `InMemoryArtifactService` chooses and inserts the version under one write lock,
+  `FileArtifactService` claims the version file without replacing an existing one, and
+  `GcsArtifactService` uploads with `ifGenerationMatch=0`; a save that loses the race
+  moves on to the next version.
+
+- **File artifact writes are crash-safe** (`adk-artifact`): `FileArtifactService` writes
+  each version to a temporary file, flushes it to disk, and links it into place, so a
+  crash mid-save no longer leaves a truncated latest version that fails to load. On
+  filesystems without hard links (FAT, exFAT) the version file is created exclusively and
+  written in place instead.
+
+- **STT streams no longer end silently** (`adk-audio`): `GeminiStt::transcribe_stream` and
+  `WhisperApiStt::transcribe_stream` returned an empty stream, which reads as "no speech"; they
+  now return `AudioError::Stt` saying streaming is not yet implemented and to call `transcribe`
+  with the buffered audio, as `AssemblyAiStt` and `MlxSttProvider` do. `DeepgramStt`'s
+  audio-sending task outlived the transcript stream and kept the caller's audio stream and the
+  WebSocket open; dropping the stream now aborts the task and closes the socket.
+
+- **WAV decoding finds `fmt ` and `data` wherever they are** (`adk-audio`): `decode` with
+  `AudioFormat::Wav` walks the RIFF chunks instead of reading the format at fixed offsets, so
+  CoreAudio WAVs — macOS `say` writes a `JUNK` chunk before `fmt ` and `FLLR` before
+  `data` — no longer fail with `unsupported bits per sample: 0`. Odd-sized chunks skip their
+  pad byte, and a missing or short `fmt ` chunk, or a channel count of 0, is reported by name.
+
+- **A dropped audit append no longer blocks the log** (`adk-auth`): a caller dropped while the
+  store wrote its batch, such as a disconnected request, left `AuditLog` one record behind the
+  store, and every later append was refused with `audit_log.seq_conflict`. The log now reloads
+  its position from the store after an append that did not settle. A second writer on the same
+  `log_id` is still refused.
+
+- **A signed audit log verifies after a clean stop** (`adk-core`, `adk-auth`, `adk-harness`,
+  `adk-kernel`, `adk-cli`): `AuditRecorder::seal` (default: nothing) seals the records written
+  so far, and `AuditLog` implements it by signing a checkpoint over the records not yet signed.
+  `Harness::close`, and `serve` and `up` of `adk-rust` and of a `HarnessLauncher` app once the
+  server and kernel stop, seal the harness's recorder, so a short run's
+  `adk-rust audit verify` reports `VALID` instead of `INVALID … [unanchored]`.
+  `LedgerAuditTap` and `PseudonymousRecorder` forward the seal.
+
+- **Concurrent `PostgresAuditSink::migrate` calls** (`adk-auth`): migration runs in one
+  transaction under an advisory lock, so processes that call it at the same time on a
+  fresh database all succeed. Two concurrent calls failed with a duplicate key on
+  `pg_type_typname_nsp_index`.
+
+- **Literal resource filter in the PostgreSQL audit sink** (`adk-auth`):
+  `AuditFilter::resource` matches a literal substring, as the in-memory filter does.
+  `%` and `_` in the filter were `LIKE` wildcards, so `delete_file` also matched
+  `deleteXfile`.
+
+- **`EdgeMeter` and `EphemeralAuditLog` seal** (`adk-website`, `adk-harness`): `EdgeMeter`
+  forwards `AuditRecorder::seal` to the recorder it wraps, and `EphemeralAuditLog` signs a
+  checkpoint over its unsigned records, so a signed log behind either verifies after a clean
+  stop.
+
+- **Scope and RBAC denials name the missing permission** (`adk-auth`, `adk-core`): a call
+  `ScopeGuard` or `ProtectedTool` refuses fails with component `Tool`, category `Forbidden`,
+  and the new code `tool.permission_denied` (`TOOL_PERMISSION_DENIED_CODE`) instead of
+  `tool.internal (tool.legacy)`, with `missingScopes` and `requiredScopes`, or `permission`, in
+  its details. `tool_error_response` always shows that code's message, so `LlmAgent` tells the
+  model the call was refused and which scope or permission it needed. `ScopeDenied` converts
+  into `AdkError`.
+
+- **Identity-provider requests time out** (`adk-auth`, feature `sso`): `JwksCache`
+  refreshes and `OidcProvider::from_discovery` give up after 10 seconds
+  (`JwksCache::DEFAULT_REQUEST_TIMEOUT`), with a 5-second connect timeout; a provider that
+  never answered held the caller, and the JWKS refresh lock, indefinitely.
+  `JwksCache::with_http_client` replaces its client.
+
+- **RBAC and scope wrappers forward tool annotations** (`adk-auth`): `ProtectedTool`,
+  `ProtectedToolDyn`, `ScopedTool`, and `ScopedToolDyn` forwarded the wrapped tool's
+  origin and effect but not `annotations()`, so a wrapped MCP tool lost its
+  `readOnlyHint`/`destructiveHint` hints and its `ToolOrigin::declaration_digest` differed
+  from the bare tool's, and an approval recorded against the bare tool did not match the
+  wrapped one. All four now forward `annotations()` (spec 3.1 §10 F2).
+
+- `ProtectedTool`, `ProtectedToolDyn`, `ScopeGuard`'s `ScopedTool` and `ScopedToolDyn` forward
+  `Tool::declaration`, `is_builtin`, `is_read_only`, `is_concurrency_safe` and
+  `is_agent_delegation`, so a wrapped tool that builds its own declaration (an MCP or prefixed tool)
+  keeps its declaration digest, and a standing rule or fingerprint approval pinned to the bare tool
+  still matches it (spec 3.1 §7.5).
+
+- **`AuthorizingSecretService` is importable from `adk_auth::secrets`** (`adk-auth`): its
+  rustdoc imported `adk_auth::secrets::{AuthorizingSecretService, SecretGrant}`, a path that
+  did not exist, and the example was not compiled. `adk_auth::secrets` now re-exports
+  `AuthorizingSecretService`, `SecretGrant`, `SecretAuditSink`, and `SecretAccessDecision`,
+  and the example runs as a doctest. The `adk_auth::secrets::authorizing` path still works.
+
+- **`ToolExecutionStrategy::Auto` keeps the model's call order** (`adk-agent`): only a run of
+  adjacent read-only, concurrency-safe calls overlaps, and any other call runs alone in its place.
+  Before, `Auto` ran every safe call first, so a read listed after a write in the same step ran
+  before the write and returned stale data. Safe calls separated by another call no longer overlap
+  (`[read, write, read]` runs as three steps), and held calls resumed in a later run keep the
+  model's order too.
+
+- **`examples/autonomy_validation` passes on 3.0** (`examples`): `runner_plugin_denies_tool_err`
+  asserts the 3.0 answer to a failing before-tool callback (`tool '<name>' was not run: a
+  before-tool callback failed with …`, without the callback's message) and
+  `path_guardrail_fail_closed` asserts `PathAllowList`'s `holds no path at any depth` denial;
+  both still require zero executions. The example's README and `examples/README.md` describe
+  its Phase 0–2 scope and the original-call-id resume of `approval_across_runs`.
+
+- **`FileConsentService` writes atomically off the async executor** (`adk-awp`, spec 3.5 §10
+  X3): each capture or revocation wrote the whole file in place on the executor thread, so a
+  reader or a crash could see a partial file. Each write now goes to a synced temporary file
+  beside the target that is renamed over it on a blocking thread, and writes are serialised so
+  the file always ends with the latest state.
+
+- **A served site keeps its edge's events and counts across a restart** (`adk-website`):
+  `deploy::serve` keeps retained events, catalogue pages, consent references, pending
+  deliveries, beacon counts and the measurement meters' counts in `data/edge.db`, and resumes
+  the deliveries a stopped process left; all were in memory (spec 3.5 §7.9, §7.12).
+
+- **Erasure reaches leads** (`adk-server` `awp`): `POST /awp/v2/consent/erase` deletes the
+  leads that reference the subject's receipts through the default `LeadsData`, which erased
+  none (spec 3.5 §7.5).
+
+- **Anonymous A2A message ids are the visitor's own** (`adk-server` `awp`): a retried message
+  id from an anonymous caller returned the task of any other anonymous caller that used the
+  same id, its message and answer included; message ids are now scoped to the caller's limit
+  key.
+
+- **A stateless MCP endpoint takes no JSON-RPC id as an idempotency key** (`adk-server` `awp`):
+  without a session the id is not unique, so callers sharing ids were answered from each
+  other's records; only the `_meta` key identifies a call there (AWP 2.0 §7.7).
+
+- **The served edge keys anonymous limits on the peer address** (`adk-website`):
+  `deploy::serve` and `serve_agency` now pass the peer address to the edge, so anonymous
+  visitors no longer share one rate limit and one conversation user.
+
+- **The AWP test vectors fail the same way on every retry** (`adk-awp`): the vector test writes
+  drifted bytes for review under the target directory, and rewrites the committed copies only
+  under `AWP_UPDATE_VECTORS=1`, so a retry no longer passes on the copy the first try wrote.
+
+- **AWP 1.x payment documentation names what exists** (`awp-types`, spec 3.5 §10 X2): the
+  `PaymentIntent` docs no longer describe an `adk-awp` bridge to `adk-payments`, which never
+  existed; they name `adk-gateway` as the separate repository that uses the type and state that
+  no crate here computes or verifies its `signature`. `PaymentPolicy::evaluate` drops a branch
+  that returned what the default did; its decisions are unchanged.
+
+- **A timed-out external benchmark subprocess is killed** (`adk-bench`):
+  `ExternalRunner::run` ends the subprocess when it returns `BenchError::ExternalTimeout`
+  instead of leaving the framework running.
+
+- **`adk-bench` harness config has no machine-specific paths** (`adk-bench`):
+  `harnesses/external-frameworks.json` named its two Python harnesses by absolute paths on one
+  developer's machine; it now names them relative to the repository root, where the documented
+  `cargo adk bench --external-config` command runs.
+
+- **Blackboard speakers no longer read other speakers' turns as their own**
+  (`adk-agent`): `BlackboardSpec` projects each speaker's history with
+  `Session::conversation_history_with_context`, so what another speaker said, called and got
+  back arrives as user-role other-agent context naming that speaker, and a provider never
+  receives another member's tool calls as the speaker's own.
+
+- **`cargo adk templates` and `cargo adk addons` list the same addons** (`cargo-adk`): each
+  printed its own hard-coded list, and `templates` left out `docker`. Both now list the
+  addons `cargo adk new` composes from, with the same descriptions, features and priorities.
+
+- **`graph` and `realtime` templates generate what they describe** (`cargo-adk`): both
+  generated a plain `LlmAgent` behind the console. `graph` now builds a `GraphAgent` with an
+  agent node, an appending `messages` channel, and a `MemoryCheckpointer`, so each turn
+  continues the conversation from the checkpointed state. `realtime` opens one Gemini Live
+  session through `adk-realtime` and prints the transcript and audio size of each answer;
+  it supports `--provider gemini` only and rejects other providers.
+
+- **Pattern projects' READMEs name the pattern** (`cargo-adk`): `cargo adk new --template a2a`
+  (and every other enterprise pattern) writes a README whose template entry is the pattern,
+  such as `a2a-server`, built on its base template, instead of `llm` alone.
+  `codegen::generate_pattern_readme` builds it.
+
+- **Server scaffolds name the routes they serve** (`cargo-adk`): a project with the `server`
+  addon — the `a2a` (`a2a-server`), `production` and `chatbot` templates — logs the A2A v1 card
+  at `/.well-known/agent-card.json`, the 0.3 card at `/.well-known/agent.json`, A2A v1 JSON-RPC
+  at `/a2a/v1` and 0.3 JSON-RPC at `/a2a` and `/a2a/stream` when it starts with
+  `RUST_LOG=info`. `cargo adk templates --json` no longer describes `api` as serving
+  `/chat` and `/health`, which answer 404; its routes are `/api/health`, `/api/sessions` and
+  `/api/run/{app}/{user}/{session}`.
+
+- **Every `cargo adk new` template and addon compiles** (`cargo-adk`): the `sequential`,
+  `parallel`, `loop`, `conditional` and `custom` templates, the `multi-agent` and `pipeline`
+  patterns built on `sequential`, and the `browser` addon generated code that did not compile.
+  The workflow templates share one `Arc<dyn Llm>` and use the prelude's agents; `parallel`
+  adds an aggregator over the specialists' output keys, `loop` ends when a critic calls
+  `exit_loop`, `conditional` routes with `LlmConditionalAgent`, and `custom` calls the model
+  from its own `Agent` implementation. The `browser` addon builds a `BrowserToolset`.
+
+- **Addons do what they say** (`cargo-adk`): `telemetry` installs ADK telemetry and exports
+  spans over OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set, and is refused by `harness`,
+  `autonomous` and `vision`, whose launcher installs its own exporter. `auth` no longer panics
+  when `AUTH_API_KEY` is unset, no addon logs work it does not do, and the addon and pattern
+  descriptions in `cargo adk addons`, `cargo adk templates` and the READMEs state which
+  addons are starting points to wire in. Generated projects compile without warnings.
+
+- **CI compiles every template, pattern and addon** (`scripts/check-cargo-adk-templates.sh`):
+  the PR-tier `templates` job checks each one with `--all-targets` and fails on a warning in
+  the generated code, and a `cargo-adk` test fails when a template or addon has no entry.
+
+- **One `tool` message per function response on Chat Completions** (`adk-model`): a content
+  holding several function responses, such as a parallel batch refused by a run budget or a
+  history written by another runtime, was sent as one `tool` message answering only the first
+  call, so OpenAI rejected that turn and every later one with HTTP 400. `OpenAIClient`,
+  `OpenAICompatible` and its presets, OpenCode Chat, `AzureOpenAIClient`, `GroqClient`,
+  `DeepSeekClient`, and `OpenRouterClient` (Chat Completions) now send one `tool` message per
+  response, and text beside the responses as a following user message. These clients and
+  `AzureAIClient` also send function responses in a user-role content as `tool` messages.
+
+- **The console shows and answers held tool calls** (`adk-cli`): `StreamPrinter` renders a
+  call held for confirmation as `[approval needed] <tool> <args> — <reason>` and an applied
+  decision as `[approved] <tool>` or `[denied] <tool>`; it used to print only the event's
+  text. Console runs of `Launcher` ask at the terminal through the new
+  `ConsoleConfirmationHandler`, which implements `decide_approval` with
+  `[y] allow once  [n] deny (reason)  [e] edit args  [?] details`: edited arguments and the
+  denial reason travel in the `ToolApproval`, and a direct `decide` call offers only
+  `[y] allow once  [n] deny  [?] details`. Prompts are serialized across a batch, and every
+  call is denied when stdin is not a terminal. Ctrl-C at the prompt denies the call and
+  cancels the run. The REPL and every prompt read through one `ConsoleIo` reader thread, so
+  an interrupted prompt leaves no blocking stdin read behind, and a console run waits up to
+  `CONSOLE_CONFIRMATION_TIMEOUT` (one hour) for an answer unless its `RunConfig` sets another
+  `tool_confirmation_timeout`.
+
+- The `adk-rust` harness commands (`repl`, `code`, `goal`, `ultracode`, `serve`) install a `tracing`
+  subscriber on stderr: `RUST_LOG` sets the filter, `warn` is the default, so a `warn!` or `error!`
+  from the harness — a failed session-end distillation among them — is no longer silent.
+  `Harness::close_with_report` returns the sessions whose distillation failed, and the CLI prints
+  one line per failure: `note: long-term memory was not updated for session <id>: <error>` (spec 3.1
+  §7.15.2, §8.1).
+
+- **`cargo install adk-cli` builds on Linux without `libdbus-1-dev`** (`adk-cli`,
+  `adk-harness`): the OS keychain on Linux, FreeBSD and OpenBSD reaches the Secret Service
+  through keyring's pure-Rust zbus backend (`async-secret-service`, `async-io`) instead of
+  libdbus, so neither the build nor the binary needs the system D-Bus library.
+
+- **`adk-cli` builds without its default features** (`adk-cli`): `--no-default-features`,
+  alone or with `--features gemini`, failed to compile because the `proc` command was
+  dispatched without the `harness` feature, and with no provider compiled `create_model`
+  left its arguments unread under `-D warnings`. Both sets now pass clippy and their tests,
+  and the `feature-coverage` shard 2 builds them; a `-` in the features column of
+  `scripts/feature-coverage-pairs.txt` names a set with no features.
+
+- **`adk-rust --provider openai` runs GPT-5.6 and later on the Responses API** (`adk-cli`,
+  spec 3.1 §7.20): the CLI built the Chat Completions client for every OpenAI model, so an
+  OpenAI session had no provider web search and no Responses-only features. It now builds
+  `OpenAIResponsesClient` (responses not stored, as on Chat Completions) for GPT-5.6 and
+  every later GPT generation, the models whose tool calls `OpenAIClient` already sends to the
+  Responses API, and keeps `OpenAIClient` for older models.
+
+- **Console output of OpenAI Responses commentary** (`adk-cli`): `StreamPrinter` printed every
+  streamed chunk of a commentary message the provider keeps for replay as a
+  `[server-tool-call]` JSON line. It now prints the completed message's text once.
+
+- **`adk-rust serve` and `Launcher::run_serve_directly` stop cleanly on an early signal**
+  (`adk-cli`): Ctrl-C and `SIGTERM` were caught only once the server first polled
+  `adk_server::shutdown_signal`, after the address listened, so a signal sent as soon as a
+  client could connect ended the process by its default action. `adk-rust serve` (harness and
+  `--agent chat`), `Launcher::run_serve_directly` and `adk_cli::serve::run_serve` now catch
+  both before the address listens, as `adk-rust up` does, and drain the server.
+
+- **First-run setup offers only compiled-in providers** (`adk-cli`): the provider menu lists
+  the providers this build includes (`compiled_providers()`), and a saved or `--provider`
+  choice that is not compiled in fails with the reinstall hint before any key prompt. Setup
+  never prompts without a terminal; it fails with the flags and environment variables to set
+  instead. `code`, `goal` and `ultracode` now resolve their model like `chat` and `serve`
+  (flags, environment, secure storage, saved config, first-run setup), so without
+  `--provider` they use the saved provider rather than always Gemini, and `--instruction`
+  adds project guidance to their coding prompt. The default features are now `gemini`,
+  `openai`, `anthropic`, `audit`, `persist` and `harness`.
+
+- **`adk-rust --version`** (`adk-cli`): prints the CLI's version instead of rejecting the
+  flag. `adk-rust deploy` commands without a stored token name `adk-rust deploy login`, not
+  `adk deploy login`.
+
+- **A debug build of `adk-rust up` no longer overflows a worker's stack** (`adk-cli`): the
+  runtime's worker threads run on the same 8 MiB stack as the commands, where they had the
+  2 MiB default. With the `website` feature, an `/agent` change on the kernel overflowed it
+  and aborted the kernel.
+
+- **`[approved by --yes]` follows its `[tool-call]` line** (`adk-cli`, spec 3.1 §8.1): a
+  decision the prompter makes without asking — and the denial of a call no terminal could
+  ask about — is printed through `ConsoleIo::print_for_call`, which holds it until the
+  console's event reader has shown the call, so the lines are in order under a durable
+  goal too, where the worker runs the goal while the console reads the session.
+
+- **Embedded Python builds outside the workspace** (`adk-code`, `adk-codeact-monty`): the
+  `get-size2 0.10.1` pin that `monty`'s `ruff_python_ast 0.0.3` needs lived only in the workspace
+  `Cargo.lock`, so a project depending on `adk-code` with `embedded-python`, on
+  `adk-codeact-monty`, or on `adk-rust` with `code-embedded-python` resolved `get-size2 0.10.3`
+  and failed to compile `ruff_python_ast` (E0277). `adk-code` now pins `get-size2 = "=0.10.1"`
+  under `embedded-python`, so the constraint reaches dependents.
+
+- **`adk-rust code` exits `1` when the run fails** (`adk-cli`): a run that ends on a model
+  error or an exhausted budget prints `the run failed: <error>` last and exits `1`, so CI
+  and unattended callers see it; `TurnOutcome::error` carries the error. `goal` prints the
+  error before its exit `1`, and `ultracode` counts such a turn as failed.
+
+- **`write_todos` keeps each session's plan in session state** (`adk-agent`, feature
+  `coding`): `TodoTool` held one list in process memory shared by every session using the
+  agent, so concurrent sessions overwrote each other's plans and a restarted process lost
+  them. The list is now written to session state under `harness:todos`
+  (`adk_agent::coding::TODOS_STATE_KEY`) through the call's state delta, as
+  `{ items: [{ id, content, status }], revision }`, and the tool declares
+  `ToolEffect::Idempotent`. `CodingAgent::todos()` and `TodoTool::items()` return the last list
+  any session wrote in this process; read a session's plan from its state. Spec 3.1 §10 A1.
+
+- **Compaction summaries keep earlier summaries and tool results** (`adk-core`, `adk-agent`,
+  `adk-runner`): `LlmEventSummarizer` and `SummarisationCompaction` used only the text parts of
+  each event, so a summary dropped every function call and response in its window, and
+  `LlmEventSummarizer` also dropped the previous summary; with `RunConfig::history_max_events`,
+  older turns vanished from the model's context after the second compaction. Both now render
+  events with `adk_core::intra_compaction::render_part_for_summary`: text, function calls and
+  responses, and references to file, inline and resource data. `LlmEventSummarizer` reads the
+  latest earlier summary in place of the events it covers. Thinking parts and streamed partial
+  events stay out.
+
+- **Compaction counts tool payloads and keeps history a summary would not shrink**
+  (`adk-core`, `adk-agent`, `adk-runner`): the runner's compaction token estimate uses
+  `adk_core::intra_compaction::estimate_tokens`, which counts call arguments and responses
+  instead of 20 characters per non-text part, and also counts compaction summaries. A summary
+  that is empty or not smaller than what it replaces leaves the history as it is, and a
+  summarizer model that stops for a reason other than `Stop` fails `LlmEventSummarizer` and
+  `SummarisationCompaction` with `model.summary_incomplete`.
+
+- **A summary whose stream fails ends with `model.summary_incomplete`** (`adk-agent`,
+  `adk-runner`): `LlmEventSummarizer` and `SummarisationCompaction` document that code for a
+  stream error but returned the stream's own error. The error is now
+  `model.summary_incomplete` with the stream error's category, retry hint, and details, its
+  code in `details.metadata["cause_code"]`, and the stream error as its `source()`.
+
+- **Reasoning in the final stream chunk is kept** (`adk-model`): the Chat Completions stream
+  behind `OpenAIClient`, `OpenAICompatible` and its presets, `AzureOpenAIClient`, and OpenCode
+  Chat dropped `reasoning_content` or `reasoning` sent in the chunk that carries
+  `finish_reason`. It is now emitted as a `Part::Thinking` delta before the final text or
+  tool calls.
+
+- Request adapters for OpenAI Chat Completions and Responses now receive the complete merged HTTP
+  headers, including configured defaults. Explicit request headers take precedence over defaults.
+  Headers removed by an adapter are not added back by the HTTP client, allowing custom
+  authentication without placeholder credentials. Updating OpenAI-compatible defaults retains the
+  existing HTTP transport and its timeout settings instead of rebuilding the client.
+
+- **SQLite, MongoDB and Neo4j `migrate()` are safe to run from several processes at
+  once** (`adk-session`, `adk-memory`): replicas starting together on a new database no
+  longer fail with a duplicate registry key (MongoDB `E11000`, Neo4j
+  `ConstraintValidationFailed`), `EquivalentSchemaRuleAlreadyExists`, or a SQLite step that
+  another process already applied (`table … already exists`). The SQL runners
+  (`migration::sqlite_runner`) run each SQLite step in a `BEGIN IMMEDIATE` transaction that
+  re-reads the registry; MongoDB and Neo4j record each version with an upsert or `MERGE`,
+  a schema statement that loses a race to create the same rule succeeds, and the baseline
+  check looks for v1's last index or constraint, so a `migrate` that finds another one
+  half-way through v1 runs v1 itself.
+
+- **Approved held tool calls execute when a run resumes** (`adk-agent`, `adk-core`,
+  `adk-runner`, `adk-acp`): a call `LlmAgent` held for confirmation no longer depends on
+  the model issuing it again. At the start of the next run, before its first model call, each
+  held call with a decision (a call-ID decision, a fingerprint approval, or a decision in
+  the run's `ApprovalStore`) is dispatched again under its original call ID through the full
+  tool path; an approval executes it once and a denial answers it with the confirmation
+  refusal. The run's confirmation handler is asked about a held call only when the call is
+  not waiting in the run's `ApprovalStore`: a call recorded there, held without a handler or
+  after the handler timed out, resumes only on a decision recorded for it. A call without a
+  decision stays held across runs. The ACP server's resume runs execute the call
+  the client approved the same way.
+  - A held call is answered with `confirmation_pending_response` (`"error"` plus
+    `"status": "confirmation_pending"`). The real response supersedes it in the projected
+    history, so providers receive one response per call ID.
+  - New `adk-core` APIs: `held_tool_calls`, `HeldToolCall`, `Session::held_tool_calls`,
+    `confirmation_decision_available`, `ApprovalStore::has_decision`,
+    `confirmation_pending_response`, `is_confirmation_pending`, `supersede_pending_responses`
+    and `CONFIRMATION_PENDING_STATUS`.
+  - A user turn with only empty text, the resume shape, is left out of the model request,
+    since Anthropic rejects empty text blocks. The "Tool confirmation required" notice event
+    is left out of the projected history, so a resumed request does not end on an assistant
+    turn, which models without assistant prefill reject.
+  - When a resumed call ends the turn (`escalate` or `skip_summarization`) in a run that also
+    brought a user message, the run fails with `agent.resume_ended_turn` instead of ending
+    without answering it. The message stays saved, and the next run answers it.
+
+- **The console shows a decision before the call's output** (`adk-cli`, `adk-harness`): the
+  harness REPL printed `[approved] bash` when the call's response arrived, after the command's
+  streamed output. The console prompter now prints `[approved] <tool>` or `[denied] <tool>` when
+  you answer, and a rule hit (`[allowed by rule N] …`) after the call's line; the response
+  prints a decision only when it was taken elsewhere (the approvals inbox, a resumed run). A
+  call's streamed output starts with a `[<tool> <short call id>]` header. `RuleHit` carries the
+  call's `function_call_id`.
+
+- **Context wrappers forward `is_authenticated`** (`adk-agent`, `adk-tool`, `adk-graph`,
+  `adk-realtime`): tools and callbacks inside an `LlmAgent`, workflow agents, teams,
+  blackboards, CodeAct, agent-tool delegates, graph nodes and realtime agent tools reported
+  an authenticated user as unauthenticated, because their contexts kept the trait's `false`
+  default instead of asking the context they wrap.
+
+- **Crate READMEs describe 3.0.0** (every crate): install lines name `3.0.0`; feature tables
+  name only features that exist, with the 19 removed `adk-rust` aliases and the dependency-named
+  features mapped to their replacements and `autonomy` added; API names, defaults (history
+  compaction before every model call, quota errors as `ResourceExhausted`, `skills` off the
+  `adk-agent` and `adk-runner` defaults) and counts match the code; links to examples moved to
+  adk-playground and to retired `adk-studio` and `adk-ui` are replaced. `check-doc-examples.sh`
+  now checks every crate README.
+
+- **DeepSeek-V3 native tool-call tokens become calls** (`adk-model`): a DeepSeek-V3 model
+  served without a tool-call parser writes `<｜tool▁call▁begin｜>function<｜tool▁sep｜>NAME`
+  and a fenced arguments object into its text (or the V3.1 `NAME<｜tool▁sep｜>{...}` form). The
+  OpenAI-compatible and Ollama clients now turn these into function calls for declared tools,
+  streamed or not; the streaming buffer also recognises the opening `<｜tool` token, which it
+  missed before. `OllamaModel` now recognises every text-encoded tool-call format in streamed
+  responses, not only in complete ones.
+
+- **A denied screen action names its item on record** (`adk-surface`, `adk-kernel`,
+  `adk-cli`): "What your agents did" reads "Finance asked to snooze News digest; you said
+  no. Nothing changed." instead of "something in Coming up". The `surface.decide` record of
+  an answer to an agent's screen action — from the home, the phone, the terminal, voice or
+  chat — carries the item's `title` and the card's `summary`, named by the new provided
+  `CardHints::names`, and the kernel's `RecordLine` carries `title` (spec 3.3 §8, §11).
+  A denied screen action shows that one line: the governed path's own record of the call is
+  told by its publisher (`RecordLine::tool_source`, `policy_ref`) and never shown by the
+  tool's name, such as "Finance was not allowed to use verb_snooze".
+  Answers to the kernel's own decisions read in plain words too: "You said yes to adding
+  Finance", "You said yes to News digest", never `kernel:agent.create` or `kernel:agenda`.
+
+- **Deploy manifests accept `secretRef` in `[env]`** (`adk-deploy`): an environment entry
+  that referenced a secret parsed only when written `{ secret_ref = "KEY" }`, while the rest
+  of the manifest, and the README's example, use camelCase, so `{ secretRef = "KEY" }` failed
+  to load. Both spellings now parse, and a manifest is written with `secretRef`.
+
+- **The desktop tray follows the web home's palette** (`adk-surface` desktop): its windows' own
+  background and its bundled pages still used the palette the web home left in its redesign, so
+  a window showed the old colour before its page painted. Both now take the web home's
+  `--bg`, `--card`, `--raised`, `--border`, text, label, brand and accent tokens, light and dark.
+
+- **A failed devtools call tells the model why** (`adk-devtools`): the errors a model can act
+  on map to rejection categories with codes, so the model sees the reason instead of
+  `tool.internal (tool.legacy)`: `devtools.not_read` (Conflict) for an edit before a read,
+  `devtools.no_match` and `devtools.ambiguous` (InvalidInput), `devtools.path_escape`,
+  `devtools.read_only` and `devtools.bash_disabled` (Forbidden), `devtools.not_found` for a
+  missing file, and `devtools.invalid_argument` for bad arguments; a timeout keeps `Timeout`
+  (`devtools.timeout`) and other I/O failures stay internal and hidden (`devtools.io`)
+  (spec 3.1 §7.33 fix 6).
+
+- **`edit_file`'s read-before-edit check is per session and agent** (`adk-devtools`): clones
+  of a `Workspace` shared one record of read files, so a `read_file` in one session or by one
+  team member let another session or agent edit the file without reading it. Reads are now
+  recorded per (app, user, session, agent) from the tool call's context, keeping the 1,024
+  most recently used records; calls whose context names no session share one record as
+  before. Spec 3.1 §10 D2.
+
+- **A session that ends without saving teaches long-term memory at the next start**
+  (`adk-cli`, `adk-harness`, `adk-surface`): the `adk-rust` REPL and terminal in process
+  distil, in the background as they start, the five most recent sessions of the user in the
+  workspace whose distillation stopped short of their last event — a killed process, a
+  closed terminal window — with every fact `assumed`, and say what they added. The terminal
+  in process also distils its sessions when the person leaves it, as the REPL does.
+  `Harness::distilled_sessions` lists the distillation cursor,
+  `adk_cli::harness::distill_unsaved_sessions` runs the catch-up,
+  `TerminalSurface::notices_from` shows lines that arrive while the terminal runs, and
+  `harness.memory.distilled` carries `catchUp`.
+
+- **docs.rs pages document every feature-gated API** (`adk-awp`, `adk-site`, `adk-bench`,
+  `adk-harness`, `adk-gemini`): docs.rs builds `adk-awp` and `adk-site` with all features, so
+  the `signing`, `verify` and `conformance` modules and the `host-*` and `gen-*` adapters
+  appear; `adk-bench` adds `bfcl`, `tau2` and `vision-cloud`, and `adk-harness` adds
+  `remote-shell`. The `adk-gemini` crate docs no longer list a `studio` feature, which does
+  not exist; the AI Studio backend is always compiled.
+
+- **The durable worker reads the run store's clock** (`adk-server`, `adk-kernel`): `DurableWorker`
+  pruned finished runs past `retain_finished` against the wall clock, while the run store stamps
+  their times on its own clock, so a store whose clock trailed the wall clock by more than the
+  retention window lost runs that had just finished. `DurableWorker::with_clock` sets the clock
+  that the worker reads for pruning, idle waits on `not_before`, hand-back deadlines and approval
+  expiry. The kernel passes `KernelConfig::clock` to its workers.
+
+- **A result enhanced plugins pass through keeps its parts** (`adk-agent`): when every
+  `after_tool_call` plugin returns the result unchanged, `LlmAgent` keeps the function response
+  as it was, with its inline and file data and its annotations, instead of rebuilding it from
+  the JSON payload.
+
+- **Self-contained wire-format docs** (`adk-enterprise`, `adk-managed`): item docs cited
+  sections of an internal specification ("CANON §3.4", "CANON §5") that readers cannot open.
+  They now state the wire shape or error envelope they describe, and the
+  `adk_enterprise::ToolConfig` docs show the built-in tool shape it serializes,
+  `{"type": "builtin", "name": "bash"}`.
+
+- **`adk-enterprise` reads the events of a self-hosted managed runtime** (`adk-enterprise`): the
+  client skipped every `status.idle` that carried a stop reason, because `adk-managed` tags
+  it `reason` and the client read only `type`; it also skipped `error` events and
+  `agent.mcp_tool_use` events with `tool_use_id`. Both tags, both error types and both ID
+  names now parse; what the client writes is unchanged.
+
+- **Multi-turn eval cases carry their conversation** (`adk-eval`): `Evaluator` runs the
+  turns of a case through one session of an in-memory session service with a `Runner`,
+  so each turn sees the history and state of the turns before it, and applies the case's
+  `session_input` (`app_name`, `user_id`, initial `state`). Every turn previously ran
+  with an empty history and state, and `session_input` was ignored.
+  `Evaluator::evaluate_multi_turn` (`personas` feature) shares one session across its
+  turns the same way.
+
+- `PromptOptimizer::optimize_candidates` (adk-eval) optimizes an agent's instruction: it starts from
+  `AgentCandidates::instruction`, builds the agent from each proposal with `AgentCandidates::build`
+  (`InstructionCandidates` wraps a closure over the agent's builder) and evaluates that candidate.
+  `PromptOptimizer::optimize` read `Agent::description` and re-evaluated the unchanged agent each
+  round, so it never changed a prompt; it now scores the agent as given and fails with guidance when
+  the baseline is below the threshold, since an `Arc<dyn Agent>` cannot be rebuilt.
+  The `prompt_optimizer` example in adk-playground uses the new loop.
+
+- **Tool argument matching is recursive** (`adk-eval`): `ToolUse::matches` compares
+  nested objects as subsets when `strict_args` is `false` and as exact key sets when it
+  is `true`, compares numbers by value so `1` matches `1.0`, and treats an expected tool
+  use without `args` as matching any arguments. `ToolTrajectoryScorer::compare` honours
+  `strict_order`, so its matched, missing, and extra calls agree with `score`.
+
+- **Multi-turn case scores are the mean of turn scores** (`adk-eval`): a criterion's case
+  score is the arithmetic mean across turns instead of a running pairwise average that
+  weighted later turns exponentially.
+
+- **Two examples run on current models** (`examples/anthropic_server_tools`,
+  `examples/desktop_audio`): the Anthropic native-tool matrix defaults to the catalog's
+  `claude-sonnet-5-5` in place of the retired `claude-sonnet-4-20250514`, which the API answers
+  with `not_found_error`, and reports a tool version the model refuses
+  (`text_editor_20250124`, `text_editor_20250429`) as skipped. The desktop voice agent runs its `LlmAgent` on `gemini-3.8-flash` in
+  place of the deprecated `gemini-2.5-flash`, and its banner prints the models the STT and TTS
+  providers bill rather than fixed names.
+
+- **A dropped `FileWatchTrigger` subscription stops its watcher** (`adk-agent`, `ambient`):
+  `subscribe` parked the thread holding the `notify` watcher forever, so every dropped
+  subscription kept two threads watching its directory until the process exited.
+
+- **Firestore session writes survive contention** (`adk-session`, feature `firestore`): a
+  session transaction Firestore aborts, such as a `delete_all_sessions` racing other writes,
+  runs again from its reads with backoff for up to two minutes, as Firestore's client
+  libraries do, and `FirestoreSubjectRegistry::ensure` retries its create the same way.
+  Failures Firestore reports as retryable now carry `session.firestore.retryable`
+  (`ErrorCategory::Unavailable`) instead of `session.legacy`.
+
+- **`adk-rust up` listens once its kernel is up** (`adk-cli`): the address is bound first, so
+  a taken port still fails at once, but accepts connections only after the kernel and its
+  control socket started. A command such as `adk-rust drivers --home DIR list`, run as soon as
+  the address answers, no longer finds "no kernel runs at".
+
+- **A follow-up just scheduled can be snoozed** (`adk-kernel`, `adk-surface`): a process a
+  worker claimed only to park it on its wake set has not started, so snooze and
+  `Agenda::schedule` move it instead of refusing "it has already started"; the new wake set
+  is kept through the park. This also holds while a replica stopped in that moment still
+  leases the run.
+
+- Two tests no longer fail at random in CI: the `adk-sandbox` environment-isolation property no
+  longer generates variables a POSIX shell sets at startup (`IFS`, `PS1`, `OPTIND`, …), and the
+  `adk-harness` test helper waits 90 s instead of 20 s for a run, which the live browser test needs
+  on a shared runner.
+
+- `adk-harness` builds with `mcp` and without `web` (resource digests no longer call into the
+  `web` module), and the `adk-model` timeout tests build with only the default `gemini` feature;
+  `scripts/feature-coverage-pairs.txt` now covers both combinations.
+
+- **"Always allow for this folder" covers every file write in the folder** (`adk-harness`,
+  `adk-surface`, `adk-cli`): the rule was made for the one tool it was asked about, so after
+  "Always allow" on an `edit_file` in `notes/` the next `write_file` there still asked. The
+  folder rule now covers `write_file`, `edit_file` and an `apply_patch` that only adds or
+  updates files, each pinned to its exact declaration (`OriginPin::ExactEach`), through the
+  new `RulePredicate::WritesWithin`; `HarnessAgent::folder_suggestion` builds it. Writes
+  outside the folder, `..` and symlink escapes, deletes, moves, the shell and other tools still
+  ask. The button reads "Always allow for this folder (file writes anywhere in notes/, this
+  session)", the home says "Your agents can write files within notes/, in one conversation."
+  and "You allowed file writes in notes/ without asking.", and the `harness.rule.created`
+  record keeps the covered tools as data (spec 3.3 §8.2).
+
+- **Functional interrupt answers survive a later crash** (`adk-graph`): the first answer
+  an interrupt receives is recorded in the execution log under its continuation key and
+  checkpointed before `TaskContext::interrupt` returns, so a run resumed from any later
+  checkpoint replays it without the value being supplied again. A recorded answer takes
+  precedence over a different value supplied later. `ExecutionLog::record_interrupt_answer`
+  and `ExecutionLog::interrupt_answer` expose the record.
+
+- **Functional workflows keep their execution log across repeated resumes**
+  (`adk-graph`, `adk-rust-macros`): the pre-execution checkpoint of a resumed
+  `#[entrypoint]` run and every interrupt checkpoint carry the execution log. A crash
+  during a resumed run previously left a log-less latest checkpoint, so the next resume
+  ran every completed task again, such as a payment.
+
+- **Functional interrupts resume through the generated agent** (`adk-graph`,
+  `adk-rust-macros`): the generated `invoke` hands `ExecutionConfig::resume_values` to the
+  run's `TaskContext`, so a value supplied with `with_resume_value(key, value)` under the
+  interrupt's continuation key, such as `interrupt-1`, answers it. `invoke` had no way to
+  pass a value, so an interrupted workflow suspended again on every resume.
+
+- **Gemini API-key clients time out a stalled call** (`adk-gemini`, `adk-model`):
+  `GeminiModel::new`, `Gemini::with_model` and `GeminiBuilder` now give the Studio client
+  a 30-second connect and a 10-minute read timeout, the workspace's `HttpTimeouts`
+  defaults, so a call that gets no response fails as a retryable `Timeout` instead of
+  holding the run. A builder passed to `with_http_client` keeps its own timeouts.
+
+- **Gemini replays only Gemini parts** (`adk-model`): a server-tool payload that is not a
+  Gemini `toolCall`, `toolResponse`, `executableCode` or `codeExecutionResult` part is left
+  out instead of being wrapped as a `toolCall`, so another provider's payload never reaches
+  Gemini. Code execution restored by the Vertex AI session service replays as native
+  `executableCode` and `codeExecutionResult` parts with their thought signatures.
+
+- **Gemini Live accepts the bare model id** (`adk-realtime`): `GeminiRealtimeModel::new` and
+  `GeminiRealtimeSession::connect` on AI Studio send `gemini-3.1-flash-live-preview` as
+  `models/gemini-3.1-flash-live-preview`, so the plain id no longer closes the socket with 1007
+  ("unexpected model name format"). `model_id()` reports the resource name; names that already
+  carry a collection, and Vertex AI names, are sent as given.
+
+- **Gemini Live interruptions reach barge-in handlers** (`adk-realtime`):
+  `serverContent.interrupted`, the server's report that the user's speech cut the model off,
+  was dropped. It now arrives as `ServerEvent::SpeechStarted`, the event barge-in handlers
+  flush playback on, unless a `voiceActivity` `ACTIVITY_START` already reported that speech.
+
+- **Gemini Live session resumption keeps the server's handle** (`adk-realtime`): the session
+  read the handle from `sessionResumptionUpdate.resumptionToken`, but the server sends
+  `newHandle`, so no handle was ever kept and every reconnect started a blank session. The
+  handle is now read from `newHandle` (with `resumptionToken` as a fallback), skipped while
+  `resumable` is false, and reaches `RealtimeRunner` as the `resumeToken` it reconnects with.
+
+- **Gemini Live camera frames reach the model** (`adk-realtime`): `send_video_frame` sends
+  `realtimeInput.video` instead of the deprecated `realtimeInput.mediaChunks`, which
+  `gemini-3.8-live` drops without an error, so the model answered as if it saw nothing.
+
+- **Gemini Live reports the user's speech onset and end** (`adk-realtime`): the server's
+  `voiceActivity` messages (`ACTIVITY_START`, `ACTIVITY_END`) arrive as
+  `ServerEvent::SpeechStarted` and `ServerEvent::SpeechStopped` with the offset into the audio
+  stream, as OpenAI's `speech_started` and `speech_stopped` do, so `on_speech_started` and
+  `on_speech_stopped` handlers and barge-in run on Gemini. They were dropped as `Unknown`.
+
+- `GeminiModel` passes an `LlmAgent` output schema (`GenerateContentConfig::response_schema`)
+  through its `SchemaAdapter`, as it does tool parameters, so `additionalProperties`, `$schema` and
+  the other keywords Gemini's `responseSchema` rejects with HTTP 400 are stripped. The harness
+  distiller no longer normalizes its schema itself.
+
+- **Gemini waits the `retryDelay` a 429 asks for** (`adk-model`): without a `Retry-After` header,
+  `GeminiModel` takes the retry hint from the `retryDelay` of the error's `google.rpc.RetryInfo`
+  detail (`"12s"`, `"1.5s"`) on AI Studio and Vertex AI, so a call on a low quota waits for the
+  quota instead of failing after three short backoffs. A delay above
+  `RetryConfig::max_server_delay` is not waited; the error carries it on `AdkError::retry`.
+
+- **Gemini function declarations keep `$ref` descriptions and schema bounds** (`adk-core`,
+  `adk-gemini`): `schema_utils::resolve_refs` keeps the keywords beside a `$ref` when it
+  inlines the definition, and they take precedence over the definition's own, so a field's
+  description reaches Gemini instead of its type's. The `OpenApiSubset` and
+  `VertexOpenApiSubset` dialects of `GeminiSchemaAdapter` no longer strip `minimum`,
+  `maximum`, `minLength`, `maxLength`, `pattern`, `minItems` and `maxItems`, which the Gemini
+  `Schema` proto defines, so `GeminiModel` sends them; `generateContent` and the Live API
+  accept them. `exclusiveMinimum`, `exclusiveMaximum` and `multipleOf` are still stripped.
+
+- `GeminiModel` yields each function call of a streamed turn once, on the final chunk. A call Gemini
+  sent on a chunk without `finishReason` was yielded on a partial chunk and again in the terminal
+  event the agent persists, so anything counting calls over events saw it twice (spec 3.1 §7.13).
+  Text on partial chunks still streams as it arrives; the Interactions transport already flushed
+  calls on completion.
+
+- **Gemini errors are classified by status, not message text** (`adk-model`): AI Studio and
+  Vertex AI failures take their category from the HTTP status, or, without one, from the RPC
+  status code or the typed transport failure, instead of from words in the error message, and
+  `upstream_status` is only the status the transport reported. HTTP 500, 502, and other 5xx
+  statuses are `Unavailable` and retried, 504 is `Timeout` and retried, and 403 is
+  `Forbidden`; a 500, 502 or 403 was `Internal` and not retried. Both backends record
+  `details.metadata["provider_error_code"]`: the first `ErrorInfo.reason`, then the error
+  object's string `code`, `type`, or `status`, then, on Vertex AI, the RPC status name.
+
+- **Gemini errors, cut streams, and blocked prompts no longer read as an empty success**
+  (`adk-gemini`, `adk-model`):
+  - An `error` object in a successful `generateContent` body or `streamGenerateContent`
+    event fails the call with `ClientError::ErrorInResponse`, categorized by the object's
+    `code` or `status`, instead of decoding as an empty response.
+  - A stream that ends before any chunk carries `finishReason` fails with
+    `model.gemini.unfinished_stream` (`Unavailable`).
+  - `promptFeedback.blockReason` ends the turn with `FinishReason::Safety` and `error_code`
+    set to the block reason, so `LlmAgent` fails the run with `model.provider_error` instead
+    of recording an empty turn.
+  - The `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII`, `IMAGE_SAFETY`, and `MODEL_ARMOR` finish
+    reasons map to `FinishReason::Safety` instead of `FinishReason::Other`.
+  - The Interactions stream (`gemini-interactions`) fails with
+    `model.gemini.interactions.unfinished_stream` when it ends before
+    `interaction.completed`, and with `model.gemini.interactions.failed` or
+    `model.gemini.interactions.budget_exceeded` on those statuses, which it reported as a
+    successful `FinishReason::Other` turn.
+
+- **The Responses WebSocket transport ends every response with its real outcome**
+  (`adk-model`, `openai-ws`): `WsTransport::send_request` reads server events with the same
+  projection and stream rules as `OpenAIResponsesClient`.
+  - Requests are sent as `response.create` events, as WebSocket mode requires, without the
+    HTTP-only `stream` and `background` fields; the endpoint answered the bare request body
+    with an `error` event. The final chunk carries only what the deltas did not, instead of
+    repeating the answer, and refusals, raw reasoning, and done-only text arrive as on the
+    HTTP path.
+  - `response.incomplete`, `response.cancelled`, and an event of unknown type whose
+    `response.status` is terminal end the stream; the first two left it waiting forever.
+  - A Close or end of the connection before a terminal event fails with
+    `model.openai_responses.unfinished_stream` (`Unavailable`) instead of ending the stream
+    without an error. `response.failed` fails with `model.openai_responses.response_failed`,
+    an `error` event with `model.openai_responses.ws_error` categorized by its `status` and
+    documented code, and a terminal response that does not parse with
+    `model.openai_responses.parse`, instead of an `Ok` response carrying `error_code` or the
+    raw JSON.
+  - A stream dropped before its terminal event, or ended by an `error` event, discards the
+    connection; the next request reconnects instead of reading the rest of the abandoned
+    response. A connection the server closed while idle is replaced before the next request.
+  - Handshakes, the first `connect` included, are retried under `RetryConfig` for network
+    errors and HTTP 408, 429, 500, 502, 503, 504, and 529, honouring `Retry-After`; a 401 or
+    other 4xx fails at once with the status's category.
+    `WsTransport::connect_with_retry_config` sets the policy for `connect` and later
+    reconnections.
+
+- **Drawn charts fit long axis labels** (`adk-surface`, feature `web`): a category or tick label
+  wider than the room between its neighbours is cut with an ellipsis instead of running into
+  them ("3.0.0…" beside "2.2.0"), and keeps its whole text as the hover title.
+
+- **A drawing refused by its catalog's schema says what broke** (`adk-surface`, feature
+  `genui`). Some properties are "a binding or a literal list", a `oneOf`. When such a list
+  failed, the reason quoted the whole list as "not valid under any of the schemas listed in
+  the 'oneOf' keyword". The agent couldn't tell what to fix.
+  - The reason now names the deepest failure among the branches, for example
+    `/objects/2/motion/seconds: 336 is greater than the maximum of 120`.
+  - A reason that quotes a value is shortened to 300 characters.
+  - Found in a live run, where a model's solar system was refused for an orbit slower than a
+    scene moves.
+
+- **An agent node's streamed answer reaches the next node whole** (`adk-graph`): the default
+  `AgentNode` output mapper writes one `messages` entry per complete response, read from the
+  agent's non-partial events as the runner persists them, instead of one entry per streamed
+  chunk. The next node's default input mapper receives the whole reply rather than its last
+  chunk, a `GraphAgent` answers with it, and a streamed run writes the same state as an
+  unstreamed one. Tool progress output is no longer written to `messages`.
+
+- **Agent nodes read the caller's session state** (`adk-graph`): under a `Runner`, an
+  `AgentNode`'s agent reads the caller's session state live, with the graph's state layered on
+  top, so an instruction template such as `{customer_name}` resolves instead of failing the node.
+  The agent's own state writes stay local to the node.
+
+- **A failed step stops dispatching** (`adk-graph`): after the first failure no error handler
+  recovers, a node still queued for the step does not start, and a sibling waiting to retry
+  stops waiting, so the run reports the failure without running the queued nodes' side effects
+  or waiting for the longest retry chain.
+
+- **A node reached from `START` and from another node waits for it** (`adk-graph`): it runs once
+  its other predecessors have, like any join, instead of at the start without their output.
+
+- **Retry delays stay within `max_delay`** (`adk-graph`): the delay is capped at
+  `max_delay / (1 + jitter)` before jitter is applied, so the default policy's full jitter no
+  longer sleeps up to twice the cap.
+
+- **Every pause of a step reaches the caller** (`adk-graph`): `GraphAgent` yields one event per
+  pause, and a stream yields one `Interrupted` event per pause, so two agent nodes asking to
+  confirm a tool call in the same step are both answered in one turn. In `Messages` mode a
+  node's pause no longer stops the rest of its step.
+
+- **Concurrent children under one run id run once** (`adk-graph`): a second `run_node_with` call
+  under an identity that is running waits for it and is served its output.
+
+- **`#[task(retry)]` does not retry a pause** (`adk-rust-macros`, `adk-graph`): a suspension at
+  `TaskContext::interrupt`, or a cancellation, ends the task at once, keeps the interrupt's
+  continuation key, and is not recorded as a failed task.
+
+- **Graph run records** (`adk-graph`; spec 3.3 §12): a step that fails is always
+  checkpointed with its record, so a workflow observer no longer shows a failed run as
+  working; the step after an `interrupt_after` gate takes the next step label instead of
+  sharing the gated step's; and the `fork.paused` and `fork.unknown_key` messages no
+  longer carry a run of spaces.
+
+- **A fork keeps a waiting join's arrivals** (`adk-graph`): `TimeTravelHandle::fork_at`
+  dropped the fan-in arrivals recorded at the forked checkpoint, so a join waiting there
+  fired with only the arrivals after the fork. Forks now carry them.
+
+- **Graph joins wait only for predecessors that can still run** (`adk-graph`): a node with
+  several incoming edges counts an arrival only from a predecessor that routed to it, and is
+  released once no missing predecessor can still run in the current pass. A merge after a
+  conditional branch, and a node re-entered by a loop's back edge, such as the reviewers of
+  adk-playground's `coding_graph` example, run instead of being skipped while the run returned `Ok`. When
+  nothing else can run, every waiting join is released, so a run never ends with one that did
+  not fire. A `GraphAgentBuilder` graph defers a node with several incoming edges, as a
+  `StateGraph` does.
+
+- **An error from the agent in an `AgentNode` fails the node** (`adk-graph`): a model failure,
+  guardrail block, or budget stop no longer becomes an empty success, so the node's retry policy
+  applies and the nodes after it do not run.
+
+- **Re-entered graph work runs again** (`adk-graph`): a checkpointed `SubgraphNode` runs on every
+  pass of a loop and every turn, a node in a loop gets its own child's output from `run_node` on
+  every pass, and a second call of a checkpointed `NodeTool` graph runs the graph instead of
+  returning the first call's state.
+
+- **A retried parent is served its finished children** (`adk-graph`): `run_node` numbers
+  children per attempt, so a parent retried after a later child fails does not repeat a child
+  that completed, such as a charge. A child with its own `with_node_retry` policy is retried
+  under it.
+
+- **Timeout policies keep a node's context** (`adk-graph`): a node under a `TimeoutPolicy` keeps
+  its parent schema and child invoker, so a `SubgraphNode` or a node calling `run_node` no longer
+  fails when a timeout policy applies.
+
+- **Checkpoint retention keeps what a resume needs** (`adk-graph`, `adk-harness`):
+  `RetentionPolicy` no longer removes a pause no run has resumed, whose ID a caller holds
+  from `GraphError::Interrupted`, or an effect-log entry, on any backend. Every checkpoint
+  a run writes lists the thread's open pauses (`Checkpoint::open_pauses`), functional
+  workflows included, and `SealedCheckpointer` pins them from its decrypted view.
+
+- **A removed resume point is refused** (`adk-graph`): `ExecutionConfig::with_resume_from`
+  naming a checkpoint that retention or `Checkpointer::delete` removed fails with
+  `GraphError::CheckpointError` before any node runs, instead of starting the run again from
+  its entry.
+
+- **Groq and DeepSeek report an unknown finish reason as `FinishReason::Other`**
+  (`adk-model`): a complete Groq response, and complete or streamed DeepSeek responses,
+  read a finish reason the client does not know, such as DeepSeek's
+  `insufficient_system_resource`, as `Stop`, so a cut-off answer looked finished. They now
+  read it as `Other`, as the other Chat Completions clients do.
+
+- **The harness's ACP "Always allow" says what it allows, and only where it applies**
+  (`adk-harness`, feature `acp-server`): the option names where the rule applies ("every
+  session") and, as the terminal prompt does, warns on "Always allow" that a rule over
+  commands that run project scripts allows whatever they do (spec 3.1 §7.5);
+  `HarnessAgent` implements `StandingPermissions::standing_decision` by re-checking a held
+  call as the terminal prompt does, so a rule answers only the harness's own approval; and a
+  harness built with `require_authenticated_identity`, whose rules never apply to
+  unauthenticated ACP runs, offers no "always" and remembers none (spec 3.3 §10 A1).
+
+- **Harness calls run at most once across crashes and resumes** (`adk-harness`): the
+  harness layer puts an action ledger on every run, so `bash`, `write_file` and
+  `edit_file` are recorded before they execute and a re-issued call is answered from its
+  record. A run that already carries a ledger, such as the runner's, keeps storing in it.
+  A held call that a later run resumes is recorded under a key every resumption shares,
+  so a call that ran in a process that stopped before saving its result is answered
+  `already_succeeded` instead of running again, also when a live prompter approves it a
+  second time. `Harness::send` and `Harness::resume` settle such a call first: answered
+  from the ledger when it ran, held again for `pending_approvals` when its decision was
+  consumed before it began. New `HarnessAgentBuilder::action_ledger` (default in memory)
+  and `HarnessRuntime::action_ledger` (spec 3.1 §7.12, §9.2 I37).
+
+- **The `<harness>` block keeps what each safety mechanism covers** (`adk-harness`): a
+  surface with a long command list, such as `adk-rust` built with `website` or `vision`,
+  filled the 6 KiB block and cut the safety lines. The block now cuts the flags first, then
+  the setup lines, then the subcommands' summaries, naming the subcommands on one line, and
+  keeps the class lines, the safety lines and the `harness_help` line. `harness_help`
+  answers `classes`, `setup`, `safety` and `flags` with that section, the names the block
+  gives the sections it cuts.
+
+- **A harness budget bounds each run on its own** (`adk-harness`, spec 3.1 §7.13): a
+  `RunBudget` set with `HarnessAgentBuilder::budget` was carried into the runner's base
+  config with one `BudgetTracker`, so every run of a runner built with
+  `HarnessAgent::configure_runner` shared the counters and a run that made no tool call
+  reported the previous run's usage. The base config now carries the budget only; the
+  runner counts every run against fresh counters.
+
+- **Goal runs no longer take other durable runs, and the goal check honours its timeout**
+  (`adk-harness`, `adk-cli`, spec 3.1 §7.11):
+  - `Harness::with_goal_queue` and `GOAL_QUEUE` (`"harness.goal"`) put durable goals on a
+    queue of their own. `adk-rust goal` uses it, so its worker no longer claims, and fails,
+    a background run that `adk-rust serve` queued in the same `harness.db`.
+  - `UntilCheckAgent` runs the check for up to `GoalSpec::check_timeout`, above the
+    workspace's shell limit for the model's own commands; `adk-rust goal --check-timeout
+    SECS` sets it (600 by default).
+  - `adk-rust approvals approve` prints the `adk-rust goal … --resume` command when the call
+    belongs to a goal run parked on it.
+  - `HarnessAgentBuilder::loop_guard` documents what the guard does instead of calling it
+    not yet implemented.
+
+- `Harness::set_mode` and the stranded-call settlement answer a delegation that holds several member
+  calls once per call id, and `harness.held.cancelled` and `harness.mode.changed` list the id once;
+  a loosening wrote one cancellation response per held member call under the same id (spec 3.1 §7.4,
+  §10 F4). The harness also no longer wraps a run's action ledger: `LlmAgent` keys a resumed held
+  call by `adk_agent::held_call_ledger_key` itself (spec 3.1 §7.12).
+
+- **`HarnessLauncher` names its own authentication setting** (`adk-cli`): serving a launcher
+  app beyond loopback without a token or extractor is refused with
+  `HarnessLauncher::with_auth_token` and `HarnessLauncher::with_request_context_extractor` in
+  the message, instead of `--auth-token` and `ADK_SERVE_TOKEN`, which an app's `up` and
+  `serve` do not take. `adk-rust serve` and `adk-rust up` keep naming their flags.
+
+- **The `harness:mode` mirror shows the stored mode** (`adk-harness`): a harness run
+  replaces any value an event writes under `harness:mode` with the mode store's, and
+  re-asserts the mirror when a run starts after a client `stateDelta` or another writer
+  changed it. A tool's `state_delta` or a client request no longer makes a UI that reads
+  the mirror show a mode the policy is not applying; `Harness::mode` reads the store
+  (spec 3.1 §6 D-3, §9.2 I1).
+
+- **`adk-rust` keeps its action and spend ledgers** (`adk-cli`, spec 3.1 §7.12, §7.13; spec
+  3.3 §12 phase 1): the REPL, `code`, `goal`, `serve` and `adk-rust up` record in
+  `SqliteActionLedger` and `SqliteSpendLedger` in `harness.db`, and `serve --store` in the
+  shared PostgreSQL or Redis ledgers, so a call with side effects that began before a restart
+  is answered from its record rather than run again. A sealed `harness.db` keeps no error
+  text of a failed call.
+
+- **One decision per call through `Harness::decide`** (`adk-harness`, spec 3.3 §7.3, §11
+  S-I2): of two decisions for one call recorded at once in one process, the second is refused
+  with `harness.decision.invalid` instead of both being written.
+
+- **A decided CodeAct call is answered** (`adk-agent`, spec 3.3 §7.3): the event that records
+  a resumed held call's result carries its function response, so the session no longer holds
+  the call and compaction passes it.
+
+- **A stranger the chat cannot reply to keeps one request** (`adk-kernel`, spec 3.3 §10 K1,
+  §11 S-I6): a pairing code that cannot be sent leaves the request waiting, marked
+  undelivered (`ChannelPairingRequest::undelivered`), with its place and its one record; the
+  account's next message is sent a new code in its place.
+
+- **Take over ends in one place** (`adk-harness`, spec 3.3 §8.2, §10 H2): the waiting call
+  decides its entry when it takes the typed secret, so a secret that arrives after Stop all,
+  the timeout or a cancel reaches no call, `TakeOver::provide` answers
+  `harness.take_over.not_waiting`, and the entry ends cancelled rather than approved.
+
+- **The personal preset shows its limits everywhere** (`adk-cli`, spec 3.3 §10 H1, §13 Q7):
+  `code`, `goal`, `ultracode` and `--voice` print quiet time and the daily spending limit,
+  and `adk-rust up --home` says when the other commands read another `personal.toml`.
+
+- **Harness prompts tell the model to call tools and let the harness ask** (`adk-harness`):
+  the base prompt, the `coding` preset's prompt and the Ask and Auto mode reminders state
+  that a call needing approval is put to the user by the harness, so the model calls the
+  tool instead of asking for permission in prose or calling `exit_plan_mode` outside Plan
+  mode. With `gpt-5.6-terra`, the coding preset in Ask mode now fixes a failing test instead
+  of ending the turn with "Please approve". The prompts also state that `bash` returns
+  stdout, stderr and the exit code and ask for plain commands without pipes or `2>&1`,
+  which a standing rule cannot cover (spec 3.1 §7.2, §7.5, §7.19).
+
+- **The harness request prefix is byte-stable within a run** (`adk-harness`; spec 3.1
+  §7.23, I56): the instruction is assembled once per run and reused by every model call,
+  so a `memory_write` mid-run no longer changes the system instruction, and recalled
+  long-term facts are appended after the conversation as per-turn text instead of being
+  inserted into the system preamble, where Anthropic hoisted them into the cached system
+  prompt on every turn. Facts with equal scores recall in a fixed order.
+
+- **A held `edit_file` approved from a new process runs** (`adk-harness`, `adk-cli`): read
+  records persist with the session — `SqliteReadRecords` in `harness.db` (sealed under the
+  store key, covered by `adk-rust store status` and `rotate-key`), `PostgresReadRecords`
+  and `RedisReadRecords` for `serve --store` — through `HarnessAgentBuilder::read_records`,
+  so a goal parked on a held edit no longer fails with `devtools.not_read` after a restart
+  (spec 3.1 §7.33 fix 5).
+
+- **Standing rules are named once and announced when they apply** (`adk-harness`, `adk-cli`):
+  a rule suggestion's label states what it matches and never its scope, so the console no
+  longer offers "edit_file: anywhere in the workspace (this session) (this session)"; and a
+  call a rule allows where the mode would ask is announced — the policy and the handler's
+  re-check call the new provided `ApprovalPrompter::rule_applied` with a `RuleHit`, and the
+  console prints `[allowed by rule N] <tool>: <label>`, including for a call a rule granted
+  earlier in the same batch covers (spec 3.1 §7.33 fixes 1 and 3).
+
+- **Auto mode runs sandboxed commands without approval on macOS** (`adk-harness`): Seatbelt
+  now refuses writes, by name, to a root-level protected path that does not exist or is a
+  symbolic link, so a command can neither create `.envrc` or `lefthook.yml` nor replace a
+  `CLAUDE.md` link, and `--mode auto --sandbox` and `auto_allow_sandboxed` no longer need all
+  twelve protected paths to exist. bubblewrap and the container shell, which bind-mount
+  paths, keep that requirement.
+
+- **A harness run whose stream is dropped still counts its spend** (`adk-harness`): a turn
+  that a person's denial or Ctrl-C ends stops the launcher polling the run; its model calls
+  and tokens are now added to `HarnessRuntime::spend` when the stream is dropped. Before,
+  only a stream polled to its end or to an error was counted, so `adk-rust ultracode`
+  charged nothing for such a turn against `max_model_calls`.
+
+- **A preference the person states outright reads "You said this"** (`adk-harness`):
+  `memory_remember` takes the person's own words as `quote` and stores the fact `Known`,
+  source `UserStated`, when the quote is found in one of their messages in the session, read
+  from the session store; without a quote, or with one found nowhere in their messages, the
+  fact stays a guess and the tool's answer says so (spec 3.3 §8.1, spec 3.1 §9.2 I41).
+
+- **Todo updates in one batch all land, and `activeForm` is one name** (`adk-harness`):
+  `write_todos` and `update_todo` calls in the same model turn each read the list the
+  previous one wrote, so two `update_todo` calls no longer answer the same revision and
+  drop an update. `write_todos` declares `activeForm` (still accepting `active_form`),
+  the stored list keeps `activeForm`, and the tool response returns the items in the
+  stored shape, `activeForm` included (spec 3.1 §7.6).
+
+- **Web results say what screening did** (`adk-harness`): `web_fetch`, `web_search` and the
+  browser pack's results carry `screening` — `clean`, `labelled`, `redacted`,
+  `labelled, redacted`, or `not_screened` for a PDF stub — in place of `screened: bool`,
+  whose `false` read as "not screened" when it meant nothing was flagged; the
+  `harness.web.fetched` and `harness.browser.acted` records carry the same field
+  (spec 3.1 §7.33 fix 4).
+
+- **Every held call is announced on the kernel's bus** (`adk-cli`): `adk-rust up` publishes
+  `KernelEvent::Held` for each request its inbox takes, so a call a voice conversation holds
+  reaches the desktop tray and the terminal attached to the kernel on that event, not on their
+  next timed read (spec 3.3 §12 phase 5 "the tray changes within one event").
+
+- **History never sends a function response without its call** (`adk-core`, `adk-runner`):
+  the history projection drops a response whose call is not retained — cut by a
+  `history_max_events` window or a compaction — and a second response to a call already
+  answered; Anthropic, OpenAI and Gemini reject both. Intra-invocation compaction, session
+  compaction, `TruncationCompaction` and `SummarisationCompaction` cut only where no kept
+  response answers a dropped call (`adk_core::history::balanced_cut`), on top of the held-call
+  limit.
+
+- **Integral floats are read as integers** (`adk-tool`, `adk-rust-macros`): `3.0` for an
+  integer field of a `#[tool]` tool, or of a `FunctionTool` or `StatefulTool` with a
+  parameters schema, reaches the function as `3` instead of failing serde's integer types,
+  also with `#[tool(lenient_args)]` or `with_lenient_args(true)`; some models write every
+  number with a decimal point. `adk_tool::coerce_integral_floats` applies the same rule for
+  hand-written tools.
+
+- **`IntegratedRealtimeRunner` ledgers non-idempotent ADK tool calls and counts them against
+  the run budget** (`adk-realtime`): under `tool_governance`, a `ToolEffect::NonIdempotent`
+  call is begun in `RunConfig::action_ledger` and completed with its outcome, so a call
+  redelivered under its call ID runs once, and each call reserves one call in
+  `RunConfig::budget_tracker`; the call past the budget ends the session.
+
+- **`adk-rust approvals` decides on the running kernel's inbox** (`adk-cli`): with a kernel
+  up, `list`, `approve` and `deny` use its approvals inbox under the `apr_…` ids every surface
+  shows, and an approval resumes the parked process at once; before, the command wrote a
+  decision to `harness.db` that the parked process never saw. Calls an in-process session
+  holds are listed beside them, and `harness.db` alone is used when no kernel runs. `--home DIR`
+  names another kernel's home.
+
+- **`adk-rust approvals --server URL --token T` parses** (`adk-cli`): the documented forms,
+  before or after the subcommand, no longer stop at the terminal's "before a subcommand" check.
+
+- **A goal on the kernel runs as you** (`adk-cli`, `adk-harness`): `adk-rust goal` with
+  `adk-rust up` running enqueues an authenticated run, so Auto, the session's mode and standing
+  rules apply as they do in process; the banner states the mode, and `--yes` approves the goal's
+  held calls through the inbox while the terminal follows it.
+  `Harness::with_authenticated_goals` and `HarnessLauncher::with_authenticated_goals` set it.
+
+- **Steering a process started without a session** (`adk-kernel`): `Kernel::steer` and
+  `POST /kernel/sessions/run-{pid}/steer` reach the turn of a process spawned without
+  `sessionId`, which runs in `run-{pid}`; before, the steer answered `returned`.
+
+- **Kernel control-plane refusals keep their codes, and a default kernel serves no socket**
+  (`adk-kernel`): `ControlClient` reported `kernel.agenda_not_found`, `kernel.agenda_state`,
+  `kernel.quota`, `kernel.spawn_rejected` and `kernel.ledger.invalid_row` as
+  `kernel.control_plane`; it now keeps every code the kernel answers with, and a test checks
+  the list against every `*_CODE` constant in the crate. `KernelConfig::default()` no longer
+  opens the control socket at the shared home, where a second kernel collided with the one
+  `adk-rust up` runs; `with_control(ControlPlaneConfig::default())` serves it, as `adk-rust
+  up` and the launcher's `up` do. Spec 3.2 §7.11.
+
+- **`Kernel::shutdown_on_signal` drains once** (`adk-kernel`): a signal stops the kernel
+  after one 30-second drain, not two, and `stop` after a `drain` no longer drains again.
+
+- **A sandboxed driver whose program lives outside the system directories starts**
+  (`adk-kernel`): under `sandbox = "os"` the launcher runs the file the command resolves
+  to, through any link, and opens read-only its directory, a script's `#!` interpreter (and
+  what `#!/usr/bin/env` finds), and an ELF program's dynamic loader and `RUNPATH`
+  directories, with `/nix/store` for a Nix-built program. Bubblewrap previously failed with
+  `execvp …: No such file or directory` for a linked program, a script whose interpreter is
+  elsewhere, or a binary built against the Nix store's loader. `DriverIsolation::OsSandbox`
+  records the directories as `program_paths`. Spec 3.2 §7.7.
+
+- **A kernel reads its mirrored kill switch before it takes work** (`adk-kernel`):
+  `Kernel::start` reads the governance store once, for at most
+  `KernelConfig::GOVERNANCE_FIRST_READ`, before it starts the workers, so a process spawned
+  as soon as `start` returns is no longer refused as "last read never". A store that cannot be
+  read still refuses work until the mirror reads it. A replica that starts while a replicated
+  freeze is in force keeps the processes the freeze parked, and the kernel wakes them once its
+  control allows work again, including after a stale store is read again.
+
+- **A raised or removed limit releases held work** (`adk-kernel`): work admission holds
+  for a spending limit or quiet time now runs once the limit is raised or removed, or quiet
+  time is turned off, instead of staying parked. A change that lands while held work is still
+  on its way to park wakes it the moment it parks; a cap removed from a partition record, or
+  from the kernel's quotas or daily proactive budget at a restart, releases it at the next
+  scheduler tick; a cap raised a second time in one UTC day releases the work held since;
+  a partition record changed over the control plane, and an added agent's changed daily
+  limit, release their held work at once. The budget wake's key is now
+  `budget:<partition>:<UTC day>:<asleep>`.
+
+- **Settings changed in the home, chat cards and "While you were away" behave as the person
+  sees them** (`adk-kernel`, `adk-cli`): a mode, quiet time or spending limit changed in the
+  home gives way to a different start value (`adk-rust up --mode`, `partitions set-mode` and
+  a restart); concurrent changes of one area all hold (`ControlStore::update_area_settings`,
+  compare-and-swap on every backend); admission keeps the last settings it read through a
+  control-store outage; a tightened mode holds the overnight tidy-up and the kernel's
+  questions back; chat cards follow the quiet time set in the home, are sent again when a
+  send fails, wait on the wall clock rather than a timer a sleeping laptop stops, and a turn
+  another replica ran still gets its reply; "While you were away" judges quiet time by the
+  window in force when work started, names agents as they call themselves, serves only the
+  rows of its lines and accepts any `after`; a device's answer is recorded with its device
+  and answer, and record lines carry a kernel record's action (`kernelAction`); a refused
+  pairing request is no longer recorded as issued; `pair accept` escapes the account's name.
+  Spec 3.3 §5.1, §7.3, §8, §10 K1–K4, §11, S-I9.
+
+- **A removed agent's rules are counted, and its removal recorded, once** (`adk-kernel`, spec
+  3.3 S-I16): the tick that finishes interrupted removals could start on a removal a person
+  was still finishing, revoke the agent's standing rules first and write a second
+  `kernel.agent.removed`, so the person's outcome reported `rules: 0`. A replica now
+  finishes one removal at a time, and the tick re-reads a record before finishing it.
+
+- **A kernel files every held call in its inbox and on its bus** (`adk-core`, `adk-kernel`):
+  `KernelBuilder::approval_service` gives a service built without a router the `operator`
+  route `adk-rust up` uses, and publishes `held` and `decided` for code-built kernels too.
+  `ApprovalService::route_unrouted` and `ApprovalService::add_notifier` are the new defaulted
+  trait methods `StoreApprovalService` implements; a service that takes neither is named in the
+  kernel inventory as `kernel.approvals.unrouted` or `kernel.approvals.unheard`.
+
+- **A kernel counts the spend of any hosted `Runner`** (`adk-kernel`, `adk-server`): a
+  kernel built from code with `KernelBuilder::agent` attributes each turn's cost, tokens
+  and model calls from the usage its model responses report, so `ps` shows the spend and
+  `Quotas::daily_spend_cap` and the per-unit caps hold the next process. Before, only a
+  harness's `ProgressSource` reported usage and the cap never tripped. The new
+  `WorkerHooks::on_event` hands a host each event of an agent turn.
+
+- **`adk-rust up --home` with a long path starts** (`adk-kernel`): `<home>/kernel.sock` longer
+  than a Unix socket address holds (103 bytes on macOS, 107 on Linux) stopped the kernel from
+  starting. The kernel now serves such a socket at `adk-rust-<tag>/kernel.sock` under the
+  user's own temp directory, the tag derived from the resolved home, and every client — the
+  attached terminal and the CLI commands — derives the same path from the home. The directory is
+  created `0700`; the kernel and its clients refuse one that is a symlink, belongs to another
+  user, or is open to other users. A path too long even there fails with an error naming the
+  limit, both paths and the fix. A home whose socket fits keeps `<home>/kernel.sock`; Windows is
+  unchanged.
+
+- **Cron sleepers keep their cursor across restarts** (`adk-kernel`, `adk-cli`; spec 3.2 §7.4):
+  the kernel kept a sleeper's cron cursor in memory, so a restarted kernel or another replica
+  fired nothing that came due while no kernel ran. The cursor is now kept in the kernel's
+  `CronWatermarkStore` under `kernel:<expression>` (`KernelBuilder::watermark_store`, in memory
+  by default; `adk-rust up` opens it on `harness.db` or the `--store` backend). The occurrences
+  missed while no kernel ran fire once each, one at a time, as each sleeper's `missed` policy
+  picks them, and never one that already fired; a new series replays nothing from before it
+  began. A tenant kernel deletes an expression's cursor when a definition hosted again leaves no
+  wake set on it, so a wake set that uses the expression later replays nothing from the idle
+  time.
+
+- **A sleeping process stays asleep through a freeze or a drain** (`adk-kernel`, spec 3.2
+  K-I2): a freeze landing inside a sleeper's first claim handed the run back with its
+  checkpoint recorded, and once its sleep request was cleared — by `suspend`, or by the
+  250 ms mirror — the claim after `unfreeze` ran it and it called the model; a sleeper
+  that parked during a drain ran when the kernel resumed. A claim now parks every process
+  whose wake set is still recorded, and a wake clears the set before the run becomes
+  claimable. A queued sleeper `resume`d before its first claim now runs instead of
+  parking as suspended.
+
+- **A standing trigger no longer queues runs behind an unfinished one** (`adk-kernel`): a
+  trigger's run that waited for a person's approval left every later firing queued behind it,
+  without bound. `Trigger` takes a `WakeOverlap` (`with_overlap`), the type a managed wake set
+  already used: `skip` (the default) starts nothing while a process the trigger started is
+  unfinished, `queueOne` (new) keeps one process waiting behind it and joins later firings to
+  it, `queue` queues every firing. A run now follows it too: under `skip`, `Kernel::run_now` of
+  a trigger with an unfinished process is refused with `kernel.invalid_state`. The router
+  publishes `WakeOutcome::Skipped` and `WakeOutcome::Coalesced`, the audit trail records them,
+  `adk-rust events` shows them, and `adk-rust ps` counts them on the unfinished process
+  (`kernel.skipped`, `kernel.coalesced`). `WakeRouter::with_clock` is public, and the kernel
+  inventory lists each trigger's `overlap`.
+
+- **`MissedFirePolicy` holds for a freeze and for held work** (`adk-kernel`): a kernel frozen
+  across two occurrences of a `fireOnce` trigger started two runs on `unfreeze`, since every
+  occurrence the freeze held was routed as on time. The router now ranks a cron tick when it
+  routes it, behind the later occurrences already due, and passes over the ones its policy
+  does not pick (`WakeOutcome::Missed`, so `WakeOutcome::pid` returns `Option<&str>`); under
+  `skip`, a tick more than a minute past its release is missed. A cron occurrence that comes
+  due while admission holds the trigger's run joins it once the trigger keeps as many runs
+  waiting as its policy fires.
+
+- **`Launcher` rustdoc names the right tier** (`adk-rust`): the `adk_cli::Launcher` re-export
+  said the `cli` feature is in the `standard` tier; no tier includes it.
+
+- **Console launchers print each tool call once** (`adk-runner`, `adk-cli`): a function call
+  streamed by the model arrives in a partial event and again in the complete event, and the
+  `Launcher` consoles, `adk-cli`'s console, and its `run` and `ultra` commands printed both.
+  They now print it from the complete event. `StreamPrinter::handle_event` renders one event
+  this way.
+
+- **Every published crate ships its licence text** (all crates): each crate's package carries
+  `LICENSE`, the full Apache License 2.0 text, which the repository's `LICENSE` now holds in
+  place of the short notice. `adk-gemini`, a fork of the MIT-licensed `gemini-rust`, declares
+  `MIT AND Apache-2.0` and ships both texts as `LICENSE-MIT` (the original notice) and
+  `LICENSE-APACHE`; its manifest previously said `Apache-2.0` while it shipped only the MIT
+  licence.
+
+- **The first local-embedder download is announced** (`adk-cli`, `adk-harness`, `adk-rag`):
+  `adk-rust`, `code`, `goal` and `up` print that they are fetching the ~130 MB
+  `BAAI/bge-small-en-v1.5` model, and how long it took, instead of starting silently for
+  minutes. `OnnxEmbeddingConfig::is_fetched` and `RagEmbedder::local_is_fetched` report
+  whether the files are already on the machine.
+
+- **A late answer to a long-running call reaches the model** (`adk-runner`, `adk-agent`):
+  when a caller resumes a long-running call by sending its result, the history read as a
+  second response to an answered call and dropped it, so the model never saw the answer.
+  The history now ends on the call and the caller's result, as a `function` turn, leaving
+  out the interim response and the model's reply to it, as ADK Python and ADK Go do. Only
+  calls an event marks long-running are answered this way. `LlmAgent` no longer lets a turn
+  of function responses replace the person's last message in the request.
+
+- **Long-running calls are listed by call id** (`adk-agent`): `LlmAgent` put tool names in
+  `Event::long_running_tool_ids`. It now lists each long-running call by its call id, as
+  adk-python and adk-go do, and falls back to the tool name for a call without an id. The
+  runner and the A2A server read either form.
+
+- **Parallel tool results reach Gemini in one content** (`adk-model`): the results of a
+  turn of parallel calls went to Gemini as one content each. Gemini expects one content
+  that answers every call, so adjacent `function` contents are now joined.
+
+- **The REST API accepts function calls and responses** (`adk-server`): a run request's
+  message parts took only `text` and `inlineData`, so a client could not answer a
+  long-running call over REST. Parts now also take `functionResponse` and `functionCall` in
+  Gemini's shape, `{id, name, response}` and `{id, name, args}`. A function response sent
+  with the call's id resumes the agent with the answer. `MessagePart` gains
+  `function_call` and `function_response` and derives `Default`.
+
+- **Malformed tool-call JSON no longer ends the run** (`adk-model`, `adk-agent`): arguments
+  that do not decode to a JSON object — truncated or invalid JSON, an array, a number — made
+  the OpenAI Chat, OpenAI Responses, Azure OpenAI, Anthropic, Bedrock, DeepSeek, Groq, and
+  Azure AI clients fail the turn with `model.<provider>.invalid_tool_arguments`, and the unary
+  DeepSeek, Groq, and Azure AI paths ran the tool with `{}` instead. Each client now emits the
+  call with `adk_core::invalid_tool_arguments(reason, raw)` arguments, an Anthropic call cut
+  off by `max_tokens` included, and `LlmAgent` answers it with an error without executing the
+  tool, so the model can send the call again.
+
+- **Credential updates use `POST`** (`adk-anthropic`): `ManagedAgentsClient::update_credential`
+  sent `PATCH`, which the API answers with HTTP 405.
+
+- **Managed custom tool results and confirmations reach the agent** (`adk-managed`): a
+  `user.custom_tool_result` is no longer held behind the five-minute park and then
+  discarded — the model continues from the client's result instead of a
+  `pending_client_execution` placeholder. `user.tool_confirmation` now decides the call the
+  agent held, which then executes or reports the denial. `DefaultModelResolver` constructs
+  models under the new provider features instead of failing for every provider. Fixes #753.
+
+- **A dropped MCP tool call is cancelled on the server** (`adk-tool`): when a `tools/call`
+  future is dropped before its response arrives, such as by the agent's tool timeout,
+  `McpToolset` sends `notifications/cancelled` for the request, or `tasks/cancel` when the
+  server had turned the call into a task, so the server can stop the work. A task stays
+  tracked for `cancel_pending_tasks` until the server reports it finished.
+
+- **MCP requests on one connection run concurrently** (`adk-tool`): `McpToolset` and its
+  tools, `ConnectionRefresher`, and `SimpleClient` held a connection mutex across every
+  request, so a slow `tools/call` blocked discovery and every other call on that server.
+  Each request now holds only its own clone of the connection. Concurrent failures on one
+  connection reconnect once, the old connection closes after the requests still using it
+  finish, and `ConnectionRefresher::call_tool` resends a call rejected with HTTP 401 after
+  reconnecting, as `McpToolset` does. Streamable HTTP requests run in parallel with rmcp 3.2
+  or later; the workspace lockfile moves from rmcp 3.1.4 to 3.5.1.
+
+- **`McpHttpClientBuilder::connect` keeps the OAuth error code** (`adk-tool`): a token that
+  could not be fetched at connect time was rewrapped as `tool.legacy` (`Internal`), so a
+  caller could not tell rejected client credentials from an unreachable server. `connect()`
+  and `connect_with_elicitation()` now return the transport's error unchanged:
+  `mcp.oauth.token_fetch` with `ErrorCategory::Unauthorized`.
+
+- **MCP discovery is bounded** (`adk-tool`): `McpToolset` followed a server's `nextCursor`
+  through rmcp's `list_all_*` helpers with no page cap or timeout, so a server that always
+  returned a cursor held the agent turn until it was interrupted, and two cursors that
+  alternated under a `ttlMs` spun on rmcp's response cache without a request. Listings now
+  stop at the `McpDiscoveryLimits` bounds with an `AdkError::Tool`, and
+  `McpServerManager` lists its servers concurrently, so one hung server no longer blocks
+  the others' tools.
+
+- **One MCP server's duplicate name no longer fails the agent turn** (`adk-tool`): a
+  server that published the same tool name twice failed every turn with "Duplicate tool
+  name". Discovery keeps the first definition and skips later ones with a warning, and
+  also skips names that no model can call: empty, containing control characters, or
+  longer than the 64 bytes model adapters truncate to. Logged names are escaped.
+
+- **`McpServerManager` prefixed names are collision-checked** (`adk-tool`): server IDs and
+  tool names may both contain `__`, so prefixing server `a`'s tool `b__x` and server
+  `a__b`'s tool `x` both produced `a__b__x`, which failed the agent turn. Servers are
+  visited in ID order, the first to claim a name keeps it, and a later one, or a prefixed
+  name over 64 bytes, is skipped with a warning.
+
+- **ACP rejects MCP servers that share a tool name at session setup** (`adk-acp`): two
+  attached servers that both published `read_file` created the session and then failed
+  every prompt. Session setup now fails with an error naming both servers and the tool.
+
+- **`PrefixedToolset` forwards a wrapped tool's safety flags** (`adk-tool`): it reported
+  `is_read_only()` and `is_concurrency_safe()` as `false` for every wrapped tool, so
+  parallel dispatch treated prefixed tools as unsafe. It now forwards both, along with
+  `effect()` and `annotations()`.
+
+- **`McpToolset::call_tool_value` applies the tool filter** (`adk-tool`): it called a
+  tool that `with_filter` or `with_tools` excluded. It now returns an error without
+  contacting the server.
+
+- **A successful MCP result with no content is an empty output** (`adk-tool`): it
+  reaches the model as `{"output": ""}` instead of the error "MCP tool returned no
+  content", which invited a retry of a tool that had already run.
+
+- **An MCP `isError` result reaches the model as the tool's response** (`adk-tool`): since
+  tool error messages are redacted, an MCP server's `isError` text was replaced by
+  `tool '<name>' failed: tool.internal (tool.legacy)`, so the model could not follow the
+  server's guidance and correct its call. `McpToolset` now answers such a result with
+  `{"error": "<text blocks joined by newlines>"}` (the `structuredContent` JSON when there is
+  no text), cut to 8 KiB, for direct calls and for task results; the call counts as
+  answered, so `on_tool_error` does not run for it. Transport, protocol, and task failures
+  remain tool errors and keep their redaction.
+
+- **`McpServerManager` waits for a stopped server to exit** (`adk-tool`): `stop_server` and
+  `shutdown` return once each server's process has exited or the grace period has elapsed,
+  instead of right after cancelling its MCP session.
+
+- **MCP OAuth2 tokens refresh on long-lived connections** (`adk-tool`): the HTTP
+  transport attached the token fetched at connect time to every request, so a
+  connection failed once that token expired. Each request now carries the current
+  token, refreshed before the `expires_in` the token response declared, and a request
+  answered with HTTP 401 is sent once more with a newly fetched token. A 401 that
+  still reaches the toolset triggers a reconnect through its connection factory, and
+  the rejected request is retried because it never ran. Concurrent requests share
+  one token fetch.
+
+- **A crashed MCP server is reconnected** (`adk-tool`): rmcp reports
+  `ServiceError::TransportClosed` for requests on a stdio server whose process exited, and no
+  reconnect trigger matched it, so every later request on the toolset failed. A closed
+  transport now triggers a reconnect, `McpToolset::is_closed` returns `true` once the
+  transport closes (it checked only the cancellation token, so `McpServerManager` health
+  checks missed exited servers), and with a connection factory a closed connection is
+  replaced before the next request is sent. A `tools/call` that was in flight when the server
+  exited is still not resent unless replay is allowed.
+
+- **An in-memory `GraphMemoryService` keeps its tables** (`adk-memory`): on
+  `sqlite::memory:` the pool closed its connection after 10 minutes idle, which dropped the
+  database, and the next call failed with `no such table: kg_entities`. An in-memory URL now
+  gets a pool of one connection with no idle timeout or maximum lifetime. File-backed
+  databases keep the pool's defaults.
+
+- **Keyword memory search matches through punctuation and returns the best matches**
+  (`adk-memory`): `InMemoryMemoryService` and `RedisMemoryService` split text into runs
+  of Unicode letters and digits, so `Hometown: Nairobi.` matches `hometown`; score each
+  entry by the share of query words it contains (`SearchRequest::min_score` filters on
+  it); and return the highest-scoring, then newest, entries instead of the first matches
+  in storage order. `InMemoryMemoryService` keeps entries without words, such as an
+  image, instead of dropping them; they appear in `list_recent` and match no query.
+
+- **PostgreSQL vector search honours `min_score`** (`adk-memory`): with an embedding
+  provider, any `min_score` dropped every hit, because the cosine distance pgvector returns
+  as `float8` was read as `f32` and the failed read scored each entry 0. Hits at least that
+  similar are now kept, on `vector` and `halfvec` indexes. The harness's
+  `MemoryServiceIndex` conformance suite on PostgreSQL, which passes `min_score`, passes
+  again.
+
+- **An in-memory `SqliteMemoryService` keeps its entries** (`adk-memory`): on
+  `sqlite::memory:` the pool closed its connection after 10 minutes idle, which dropped the
+  database, and the next call failed with `no such table: memory_entries`. An in-memory URL
+  now gets a pool of one connection with no idle timeout or maximum lifetime, as
+  `GraphMemoryService` does. File-backed databases keep the pool's defaults.
+
+- **SQLite session writers wait up to 30 seconds for the database lock** (`adk-session`):
+  `SqliteSessionService::new` sets the connection's busy timeout, so concurrent appends to a
+  file database queue behind `BEGIN IMMEDIATE` instead of failing with `database is locked`
+  on a slow disk.
+
+- **The workspace test suite passes on macOS and Windows**: path assertions in `adk-devtools`,
+  `adk-harness` and `adk-plugin` tests no longer assume `/` or a Unix home directory, the
+  plugin invocation-context test counts shared calls atomically, and the long-term memory
+  property accepts a superseded known fact that keeps its verified quote.
+
+- **A local model call no longer warns about its missing cost** (`adk-core`): a response
+  without a reported cost logged "model response reported no cost; committing the reserved
+  bound or estimate" at WARN even when the bound was zero, as it is for mistral.rs and other
+  local inference, so every local call warned while committing 0. A zero bound is now logged
+  at DEBUG; a positive bound or estimate still warns.
+
+- **A `null` or missing token count no longer fails the turn** (`adk-model`, `adk-anthropic`,
+  `adk-gemini`): such a count failed the response on OpenAI Responses (`input_tokens`,
+  `output_tokens`, `total_tokens`, the detail counts; `model.openai_responses.parse`),
+  Anthropic (`input_tokens`, streamed `message_delta.usage.output_tokens`,
+  `server_tool_use.web_search_requests`), Gemini (`promptTokensDetails[].tokenCount` and the
+  other per-modality lists), Gemini Interactions `Usage`, DeepSeek and Groq, unary and
+  streamed. A streamed Groq finish chunk or Interactions `interaction.completed` event that
+  carried one was dropped with its tool call. The count now reads as zero, or `None` for an
+  optional `UsageMetadata` breakdown such as cached or reasoning tokens, a missing total is
+  the sum of the counts that were reported, and the tool call runs. `adk_core::nullable_count`
+  is the shared serde helper for a count that may be `null`.
+
+- **Groq streamed usage reaches tool-call turns** (`adk-model`): the finish chunk's usage, from
+  `usage` or else `x_groq.usage`, is reported on the tool-call response, which carried none.
+
+- **Ollama usage reports the counts that are present** (`adk-model`): a final `/api/chat`
+  line without one of its metric fields, such as `prompt_eval_count` (Ollama leaves out zero
+  metrics, as for a fully cached prompt), reported no usage at all, streamed or not. A missing
+  count now reads as zero, `eval_count` is still reported, and `provider_usage` holds the
+  metric fields the line carried.
+
+- **Prices and limits for current models** (`adk-model`, `adk-anthropic`, `adk-gemini`,
+  `adk-eval`): `ModelPricing::for_model_id("claude-fable-5-2")` returned Claude Fable 5's rates
+  ($10 / $50, cache reads $1); it and `claude-mythos-5-2` resolve to `FABLE_52` / `MYTHOS_52`
+  ($8 / $40, cache reads $0.20), with `FABLE_52_FAST` / `MYTHOS_52_FAST` ($16 / $80) for fast
+  mode, and `Model::claude_fable_5_2()`, `claude_mythos_5_2()`, and `claude_mythos_5_1()` return
+  their IDs. `PricingCatalog::standard()` prices Claude Fable/Mythos 5.2, GPT-6, Gemini 4
+  (Carbon and Argon rates double on 2026-12-01), Mistral Large 4 (`mistral-large-latest` moves
+  from $0.50 / $1.50 to $0.70 / $2.10), and Muse Ember (long-context rate over 200K tokens);
+  applies the GPT-5.6 and GPT-6 long-context rates above 272K input tokens (previously from
+  272K, and not at all for GPT-5.6); records max output for every Claude model and context
+  windows for the new models, Claude 4.x, GPT-5.x Pro and Cyber, Grok Build, Muse, and
+  `gpt-oss-safeguard-20b`; and bills Groq `gpt-oss-safeguard-20b` cache reads at $0.037.
+  `adk_gemini::pricing` adds Gemini 3.8 Flash and Gemini 4, and the Google Search fee covers
+  `gemini-4*`. `adk_eval::pricing::default_pricing` bills `deepseek-flash` at $0.30 / $1.20 (was
+  $0.44 / $1.32) and adds the current Claude, GPT-6, and Gemini models.
+
+- **Chat Completions refusals reach the agent** (`adk-model`): a `refusal` with
+  `content: null`, streamed or not, became an empty turn finishing with `Stop` on
+  `OpenAIClient`, `OpenAICompatible` and its presets, `AzureOpenAIClient`, and OpenCode
+  Chat. The refusal text is now the response's content and the turn finishes with
+  `FinishReason::Safety`.
+
+- **Streams that end early fail the turn** (`adk-model`): the Chat Completions path
+  (`OpenAIClient`, `OpenAICompatible` and every preset, `AzureOpenAIClient`, OpenCode Chat),
+  `GroqClient`, `OllamaModel`, and `OpenRouterClient` (Chat Completions and Responses)
+  returned the text received so far as a successful answer when the stream ended before its
+  terminal event, and dropped a tool call that was still arriving (`OllamaModel` ran it).
+  They now fail with a retryable `Unavailable` error (`model.<provider>.incomplete_stream`,
+  `model.openrouter.chat_stream_incomplete`, `model.openrouter.responses_stream_incomplete`),
+  so `LlmAgent` persists no truncated answer and runs no truncated tool call.
+
+- **Errors inside a stream fail the turn** (`adk-model`): a chunk with a top-level `error`
+  object or a `finish_reason` of `error` on the Chat Completions path and Groq, an Ollama
+  `{"error": ...}` line, an OpenRouter `response.failed` event, and a non-streaming
+  OpenRouter Responses body with status `failed` are errors with the provider's category and
+  code, quoting at most 512 bytes of its message; they were skipped or read as a normal
+  finish. OpenRouter `response.incomplete` finishes with `MaxTokens` or `Safety`, or fails
+  for any other reason. A Groq chunk that does not decode fails with `model.groq.invalid_chunk`
+  instead of being dropped with its tool call. Unknown finish reasons on the Chat Completions
+  path and in Groq streams map to `FinishReason::Other` instead of `Stop`.
+
+- **DeepSeek and Azure AI stream failures keep the provider's message and category**
+  (`adk-model`): an error frame inside a `DeepSeekClient` or `AzureAIClient` stream failed
+  with `model.legacy` (`invalid DeepSeek event data`, `incomplete Azure AI event stream`).
+  It now fails with `model.deepseek.stream_error` or `model.azure_ai.stream_error`, quoting
+  the provider's message and recording its code. A stream that ends before a finish reason
+  or whose connection fails fails with `model.<provider>.incomplete_stream` (`Unavailable`,
+  or `Timeout` after the idle timeout), and an undecodable chunk with
+  `model.<provider>.invalid_chunk`.
+
+- **SSE framing** (`adk-model`): `data:` fields without a space after the colon are read by
+  the Chat Completions and Groq parsers, and Groq, Ollama, and OpenRouter decode a UTF-8
+  character split across network chunks instead of replacing or dropping it.
+  `OpenRouterSseDecoder::push_bytes` decodes raw bytes. `OllamaModel` calls `/api/chat`
+  directly instead of through `ollama-rs`, which skipped error lines.
+
+- **OpenRouter Responses streams persist the answer once** (`adk-model`): the terminal
+  response carries the complete content, including tool calls, and replaces the streamed
+  deltas, so `LlmAgent` no longer stores every answer twice. An unfinished or unnamed tool
+  call fails the turn, and arguments that are not a JSON object become
+  `adk_core::invalid_tool_arguments`, in Chat Completions and Responses; both were dropped.
+
+- **A stalled model request fails with `ErrorCategory::Timeout` on every client**
+  (`adk-model`): `HttpTimeouts` documents a `Timeout` error, but the Groq, DeepSeek, and Azure
+  AI clients reported a request without response headers as `Unavailable`, OpenRouter and the
+  OpenAI Responses client reported every stall as `Unavailable`, and a complete
+  (non-streamed) response whose body stalled was `Internal` on the Groq, DeepSeek, Azure AI,
+  and OpenAI-compatible clients and `Unavailable` on Ollama. Each now fails with `Timeout`
+  when a bound expires and keeps `Unavailable` for other transport failures. `BedrockClient`
+  applies the default connect and read timeouts to the SDK client it builds, where it
+  bounded only stream events, and reports an SDK timeout as `model.bedrock.timeout`
+  (`Timeout`); a client passed to `from_client` keeps its own SDK timeouts.
+
+- **`MongoSessionService` uses transactions on sharded clusters** (`adk-session`): the
+  `hello` check enabled transactions only for a replica set member (`setName`), so a
+  connection through a `mongos` router (`msg: "isdbgrid"`) wrote each session's documents
+  without a transaction, as on a standalone server. Both now count, through the same check
+  `MongoRunStore` uses. A `hello` that fails is logged and still treated as standalone.
+
+- **A dropped Neo4j session call no longer breaks the next one** (`adk-session`): a
+  `Neo4jSessionService` call dropped mid-query, such as by a cancelled request, returned its
+  connection to the neo4rs pool with a response unread, and the next call on that connection
+  failed with `unexpected response for RUN`. Every call now runs to completion on its own
+  task, as every Neo4j durable store call does.
+
+- **Ollama honours the output cap and reports why a turn ended** (`adk-model`):
+  `OllamaModel` left `max_output_tokens` out of the request, so generation ran uncapped, and it
+  finished every complete response with `FinishReason::Stop`. `max_output_tokens` is now sent as
+  `options.num_predict`, and `done_reason` maps `stop` to `Stop`, `length` to `MaxTokens`, and
+  anything else to `Other`.
+
+- **Streamed Ollama tool-call turns persist once** (`adk-model`): `OllamaModel` streams tool
+  calls as partial responses, so a streamed tool-call turn is saved as one event instead of two
+  events with the same ID, the second of which a SQLite or Postgres session rejected.
+
+- **Tool calls on GPT-5.6 and later** (`adk-model`): `OpenAIClient` sends requests that declare
+  tools for GPT-5.6 and later models through the Responses API, with the same credentials,
+  organization, project, base URL, reasoning effort, retry policy, and timeouts, and with
+  `store: false`. Chat Completions rejects function tools on these models while reasoning is
+  on, so agents with tools on the default `gpt-5.6-terra` failed with HTTP 400. Requests without
+  tools, earlier models, reasoning effort `None` (on a client whose request sets no `effort`,
+  or as the request's `openai` `reasoning_effort` extension), and clients built with
+  `OpenAIClient::compatible` stay on Chat Completions.
+
+- **OpenAI Realtime over WebRTC connects and carries events** (`adk-realtime`): the transport
+  requested its token from `POST /v1/realtime/sessions` and its SDP answer from
+  `POST /v1/realtime?model=…`, which the GA API answers with 404 and 400, and nothing drove
+  the WebRTC connection after signaling, so no event or audio ever arrived. It now mints an
+  ephemeral key with `POST /v1/realtime/client_secrets` for a session built from the
+  `RealtimeConfig`, exchanges SDP with `POST /v1/realtime/calls`, and runs an I/O task that
+  carries the `oai-events` data channel and decodes the model's Opus audio into
+  `ServerEvent::AudioDelta` (24 kHz PCM16).
+
+- **The Responses WebSocket transport pools connections, times out, and never resends**
+  (`adk-model`, `openai-ws`): `WsTransport` keeps up to `with_max_connections` connections
+  (default 4), so concurrent responses no longer wait on one shared connection, and a request
+  beyond the limit fails with `model.openai_responses.ws_pool_timeout` after
+  `with_acquire_timeout`. A continuation takes the connection of its `previous_response_id`.
+  Handshakes are bounded by `with_connect_timeout` and server events by `with_read_timeout`
+  (`model.openai_responses.ws_timeout`). A failed send is no longer sent again on a new
+  connection: it fails with `model.openai_responses.ws_send`, not retryable, because the
+  server may have received it. A connection returns to the pool before the final chunk is
+  yielded, so a request made while that chunk is held no longer waits on itself. The
+  handshake sends the configured organization and project.
+
+- **OpenRouter upstream errors name their cause** (`adk-model`): an error OpenRouter relays
+  from an upstream provider carries a generic message ("Provider returned error") and the
+  provider's explanation in `metadata.raw`. The `AdkError` message now appends the provider
+  name and that explanation, cut to 512 bytes, for HTTP and stream errors alike:
+  `Provider returned error (Google AI Studio): … is temporarily rate-limited upstream`.
+
+- **Fenced JSON passes `output_schema` validation** (`adk-agent`): one Markdown code fence
+  around the whole reply is removed before validation, `output_key` stores the unwrapped JSON,
+  and `extract_typed` unwraps it too, so a fenced answer no longer costs every correction retry
+  and fails the run.
+
+- **Escalated payments resume from approvals** (`adk-payments`): a payment a payment
+  policy escalated checked only `RunConfig::tool_confirmation_decisions` and the
+  confirmation handler, and recorded nothing in the approval store. Without a handler the
+  approver's inbox never listed it, and an approval decided in the `ApprovalStore` or passed
+  as `RunConfig::tool_approvals` never reached it, so the resumed call was held again and the
+  payment never ran. The payment tools now decide escalations through
+  `adk_core::confirm_tool_call`, for a request bound to the calling agent and the tool's
+  origin: a held escalation is recorded as pending and submitted to the approval service,
+  and once an approver decides it the next run pays once and consumes the approval. An
+  approval that edits the call's arguments refuses the payment.
+
+- **Edited approvals and approver messages reach a payment** (`adk-payments`): an approval
+  that substitutes a checkout's arguments — from the approval store, a fingerprint approval,
+  or a handler's `decide_approval` — no longer refuses the payment; the governed service
+  answers `payments.policy.approval_edited` (`PAYMENT_APPROVAL_EDITED_CODE`, the arguments in
+  its `editedArgs` detail) and the create and complete tools re-issue the call with them once,
+  after the run's `ToolPolicy` checks them and under the payment policies again. The
+  approver's message is recorded with the decision (`approverMessage`) and quoted by a denial.
+  `PaymentApprover::decide` is a provided method returning a `PaymentDecision`.
+
+- **The payment tools declare their arguments** (`adk-payments`): `payments_checkout_create`,
+  `payments_checkout_update`, `payments_checkout_complete`, `payments_checkout_cancel`,
+  `payments_status_lookup`, and `payments_intervention_continue` return a `parameters_schema`
+  describing the arguments they parse (merchant, cart lines and `Money` amounts, fulfillment,
+  transaction and intervention ids, payment method), with their required fields and enums.
+  Without one each tool was declared to take no arguments, so a live model called it with `{}`
+  and every call failed at argument parsing.
+
+- **Enhanced plugins get a `PluginContext` per invocation** (`adk-plugin`): one
+  `EnhancedPluginManager` serves every run of its agent and handed every hook the same
+  context, so one user's run read and overwrote the plugin state of another user's
+  concurrent run. Each invocation (app, user, session, and invocation id) now gets its own
+  context (`EnhancedPluginManager::invocation_context`), and state meant for every invocation
+  lives in the per-agent context, reached from a hook with the new `PluginContext::shared`
+  (`EnhancedPluginManager::context` still returns it). `PluginContext::with_shared` builds an
+  invocation context for testing a plugin outside a manager. A plugin that counted across
+  runs in the hook's context now counts per invocation; move that state to
+  `plugin_ctx.shared()` (spec 3.1 §12 phase 0).
+
+- **PostgreSQL stores strings containing U+0000** (`adk-session`): `JSONB` cannot hold U+0000,
+  so a tool result or state value containing it aborted the run. Such strings are now stored
+  in an escaped form and read back unchanged; strings without U+0000 are stored as before.
+
+- **Provider error codes** (`adk-model`): Anthropic, Chat Completions (`OpenAIClient`,
+  `OpenAICompatible` and its presets, `AzureOpenAIClient`), Azure AI Inference, DeepSeek, and
+  OpenRouter failures record the provider's own code in
+  `AdkError::details.metadata["provider_error_code"]`, so callers can tell provider responses
+  apart without parsing message text; error frames inside Chat Completions, Groq, DeepSeek,
+  and Azure AI streams record it too. The code is the first Google `ErrorInfo.reason`, then
+  the error object's string `code`, `type`, or `status`, so a `null` OpenAI `code` falls back
+  to `type`, and array-wrapped bodies (`[{"error": {...}}]`) are read. OpenRouter keeps its
+  raw `code` metadata entry alongside the new key.
+
+- **Published crate metadata and tests** (`adk-eval`, `adk-computer-use`, `awp-types`,
+  `adk-model`, `adk-cli`, `adk-harness`): `adk-eval`'s keywords and categories reach crates.io,
+  `adk-computer-use` links its docs.rs page, `awp-types`' `Charter::validate` example and
+  `adk-model`'s provider-feature test pass from the published crates, and docs.rs builds
+  `adk-cli` with its default features plus `optimize` and `adk-harness` with every feature but
+  `memory-embeddings-local` and the test-only `web-fixture`, in place of every feature.
+
+- **A scaffolded harness or autonomous agent starts without warnings** (`cargo-adk`,
+  `adk-sandbox`, `adk-cli`): the `harness` and `autonomous` templates initialize ADK telemetry
+  with `init_with_adk_exporter` instead of installing a `tracing_subscriber`, so `up` and
+  `serve` reuse the exporter and the web home's developer panel records each run's spans; the
+  generated projects no longer depend on `tracing-subscriber`. The sandbox enforcers log a
+  symbolic link resolved in an allowed path — `/tmp`, a Homebrew `opt` link, the Cryptexes on
+  macOS's `PATH` — at `debug`, and warn only when a read-only path inside a writable one is
+  reached through a link a command can replace. The launcher logs at `debug` when the process
+  already has a tracing subscriber of its own, which stays.
+
+- **An account out of quota or credit is no longer reported as a rate limit** (`adk-model`,
+  `adk-server`): OpenAI answers HTTP 429 both for a rate limit and for an account with no
+  credit. A response whose error `code` or `type` is `insufficient_quota`,
+  `credit_balance_exhausted`, `billing_hard_limit_reached`, or an organization or project spend
+  limit, Anthropic's `billing_error`, and any HTTP 402 Payment Required are now
+  `ErrorCategory::ResourceExhausted`, not retried, with the remedy in the message ("add credit
+  or raise the limit with the provider"). This covers the OpenAI-compatible, Azure OpenAI,
+  Responses (HTTP, stream and WebSocket), DeepSeek, Azure AI, Anthropic and OpenRouter clients;
+  the compatible, Azure OpenAI and Responses clients report it under their own
+  `*.quota_exhausted` code. Previously the compatible client retried it three times as
+  `RateLimited` and the Responses stream reported it as `InvalidInput`. The server's generic
+  message for `resource_exhausted` reads "A budget, quota or credit balance is used up".
+
+- **`InMemoryVectorStore` returns equal scores in one order** (`adk-rag`): results of equal
+  score came back in hash-map order, which changes from one process to the next, so a query
+  over identical chunks — many identical video captions, for example — cited different chunks
+  on each run. Equal scores now rank by ascending chunk ID; results of different scores keep
+  their order.
+
+- **An invalid LanceDB collection name is an error, not a panic** (`adk-rag`): lancedb panics
+  when it creates or opens a table whose name breaks its rule, so `LanceDBVectorStore` panicked
+  on a name such as `docs v1`. The store now checks the rule first — ASCII letters, digits,
+  underscores, hyphens, and periods — and returns `RagError::VectorStoreError`.
+
+- **`RealtimeAgent` records non-idempotent calls in the action ledger and counts them
+  against the run budget** (`adk-realtime`, `adk-core`): a `ToolEffect::NonIdempotent` call
+  is begun in `RunConfig::action_ledger` after authorization and completed with its outcome, so
+  a call the provider issues twice runs once and a timed-out call is answered `outcome_unknown`
+  instead of running again; every call counts against `RunBudget::max_tool_calls`, and the call
+  past it is answered `not run` and ends the session with the budget error. The ledger step is
+  now public as `adk_core::begin_ledgered_call`, shared by `LlmAgent`, `CodeActAgent` and
+  `RealtimeAgent`. A realtime tool's context exposes the run configuration
+  (`ToolContext::run_config`), so a realtime tool reads the run's egress policy.
+
+- **A default `RealtimeAgent` runs on Gemini Live** (`adk-realtime`): the builder's default
+  output modalities were `["text", "audio"]`, which Gemini Live refuses (it accepts one
+  response modality, and `gemini-3.1-flash-live-preview` only audio), so the session closed
+  during setup and nothing was said. Unset modalities now leave the choice to the provider — audio,
+  with a transcript, on Gemini Live and on the OpenAI Realtime API. `modalities(vec)` still
+  sets them explicitly.
+
+- **A `RealtimeAgent` run reports a session the provider refused** (`adk-realtime`): when the
+  provider closes the socket with a failure code — Gemini Live closes with 1007 on a setup it
+  does not support — the run ends with the error `model.realtime.session_closed`, carrying the
+  close code and the provider's reason (category `InvalidInput` for a refused setup or
+  message, `Unavailable` otherwise). The run used to end as though the conversation had
+  finished. A normal close (1000, 1001) still ends the run without an error.
+
+- **Each `RealtimeAgent` reply on Gemini Live is saved under its own id** (`adk-realtime`):
+  Gemini Live streams replies without an item id, so every reply of a run was saved as
+  `{invocation}:realtime-transcript:` (or `:realtime-text:`), and a session backend that keys
+  events by id, such as SQLite, refused the second reply and ended the run with
+  `UNIQUE constraint failed`. A reply without an item id is now saved under
+  `reply-{uuid}`, minted when the reply starts.
+
+- **`RealtimeAgent` saves the user's spoken turns** (`adk-realtime`): under `Runner`, each input
+  transcript becomes a user event (author `user`, as the runner saves the run's text message)
+  ahead of the model's reply to it, so session history and memory see both sides of a voice
+  conversation. OpenAI's `InputTranscriptCompleted` is saved once; Gemini Live's streamed
+  transcript, which is never completed, is saved where the model's reply starts or ends, and a
+  turn still unsaved when the session ends is saved then.
+
+- **Voice sessions can carry the authenticated identity** (`adk-realtime`):
+  `IntegratedRealtimeRunnerBuilder::request_context` runs every tool call of the session as the
+  identity the server authenticated, so its tool contexts answer `is_authenticated()` with
+  `true` and `user_scopes()` with the context's scopes, as an `adk-server` run does; before,
+  the integration's tool context reported every voice user as unauthenticated.
+  `RealtimeToolContext::with_request_context` sets it on a context built by hand. A context
+  for a user other than the session identity's fails `build`.
+
+- **Realtime connects work without installing a crypto provider** (`adk-realtime`): with the
+  `gemini` feature both rustls providers are compiled in, so the first Gemini Live connect
+  panicked with "Could not automatically determine the process-level CryptoProvider" unless
+  the application installed one. The Gemini Live, OpenAI Realtime and LiveKit connects now
+  install the workspace default (`aws-lc-rs`) through `adk_core::ensure_crypto_provider()`; a
+  provider the application installed first is kept.
+
+- **Realtime runners surface and resume held calls** (`adk-realtime`): a call the governed
+  path holds, or that a tool's delegate holds (an `AgentTool` whose agent held a call),
+  was answered to the model as a plain error and lost. `IntegratedRealtimeRunner` now
+  answers it as `confirmation_pending`, records the hold in the session under
+  the runner's agent name and in the approval store, emits
+  `ServerEvent::ToolConfirmationRequested`, and runs it once decided through
+  `resume_held_calls()`; `held_calls()` lists what waits. `RealtimeAgent` holds its own call
+  when its delegate holds one and resumes decided calls at the start of a run, as
+  `LlmAgent` does. Tool contexts carry the governance `RunConfig` and acting context, so a
+  tool that checks its run's policy sees the one the gate applied. `agent_name` on
+  `RealtimeRunnerBuilder` and `IntegratedRealtimeRunnerBuilder` names the agent calls are
+  governed, metered and held under (default `realtime`).
+
+- **Gemini Live closes a turn when the client stops sending audio** (`adk-realtime`):
+  under automatic activity detection, `commit_audio` now sends `audioStreamEnd` after
+  flushing the buffer, so the server releases the audio it cached and ends the user's
+  turn. Before, a recorded or paused stream left the turn open and no transcript or
+  response followed. In manual mode `commit_audio` still only flushes.
+
+- **`IntegratedRealtimeRunner` saves an OpenAI user transcript once** (`adk-realtime`): when
+  the user's partial transcripts arrived before the model's response started, the runner
+  saved the partial text as a user turn at `response.created` and the completed transcript
+  again when it arrived, and reported two `InputTranscriptCompleted` events. A transcript
+  streamed under an item id now waits for its completion; one streamed without an item id
+  (Gemini Live, which never completes one) still completes where the model's turn starts or
+  ends.
+
+- **`adk-realtime`'s `livekit` builds again** (`adk-realtime`): a fresh resolve picked
+  `webrtc-sys-build` 0.3.21, whose libwebrtc headers lack the `webrtc::ArrayView` that the
+  pinned `webrtc-sys` 0.3.40 needs, plus `livekit-protocol` 0.7.13 and `livekit-common` 0.1.7,
+  which livekit 0.8.1 no longer compiles against. `livekit` now pins `webrtc-sys-build`
+  `=0.3.18`, `livekit-protocol` `=0.7.12` and `livekit-common` `=0.1.1` beside the existing
+  livekit pins, so consumers' resolves pick the matching releases too.
+
+- **`RedisSessionService` works on Redis Cluster** (`adk-session`): with `cluster_nodes` or a
+  `redis-cluster://` URL, every `create` and append failed (`CROSSSLOT`, or fred's "same cluster
+  node" error) because one script or transaction named keys in several slots. Cluster
+  connections now keep each session's hash and event set under one hash tag
+  (`adk:session:{<app>:<user>:<session>}`), with `{` and `}` in identifiers percent-encoded, and
+  write the shared app and user state tiers as separate commands after the session's script. A
+  reader can briefly see an appended event before its app and user tier fields. Standalone
+  servers keep their key names and single-step writes, so existing sessions stay readable.
+
+- **Responses background submissions return the pending response** (`adk-model`): a
+  non-streaming `OpenAIResponsesClient` request with `background: true`, and every deep
+  research request, failed with `model.openai_responses.invalid_terminal` because the API
+  answers it `queued` or `in_progress`. The submission now yields an `LlmResponse` with
+  `response_id` and `status` in `provider_metadata["openai"]`, no content, and
+  `turn_complete: false`, ready for `poll_response`. Foreground and streamed requests still
+  require a terminal status.
+
+- **Responses generation failures remain recoverable** (`adk-model`): `stream_timeout`
+  is a retryable timeout, and unknown or absent failure codes are retryable `Unavailable`.
+  Known authentication, quota, context and input-policy failures stay non-retryable.
+  Flat and nested error events share this classification; `response.failed` does not
+  require successful-response fields. Unrecognized provider codes and messages remain
+  excluded from diagnostics and error source chains.
+
+- **Responses function tools keep optional parameters** (`adk-model`): `OpenAIResponsesClient`
+  sends converted function declarations with `strict: false`; it left the field out, so the API
+  applied its strict-mode defaults to schemas written with optional parameters. A native
+  `x-adk-openai-tool` declaration of a type the client does not model, sent as a function tool,
+  keeps its own boolean `strict`, or `false` when it sets none.
+
+- Preserve bounded provider error codes from Responses generation failures without changing retry classification, and treat non-string error fields or non-object error details as absent.
+
+- **The OpenAI Responses client records `provider_error_code` by the shared rule**
+  (`adk-model`): an HTTP error read its code from the error object's `code` only, so a body
+  with `"code": null` and a `type`, or a Google-style body with a numeric `code` and a
+  `status`, carried no `provider_error_code`. The code is now the first Google
+  `ErrorInfo.reason`, then the string `code`, `type`, or `status`, as on the other clients.
+
+- **Preserve incremental Responses streams** (`adk-model`): streaming requests remain incremental when compatible servers omit or mislabel Content-Type. Non-streaming JSON responses are unchanged.
+
+- **Streamed Responses keep the whole answer** (`adk-model`): `OpenAIResponsesClient` streams
+  dropped text and reasoning that arrived only in a done event or in the terminal response,
+  dropped refusals, streamed or not, and lost tool calls when the terminal response left out the
+  output its `response.output_item.done` events had carried. Each final text now reaches the
+  turn once — a done event adds only what its deltas did not, and corrected text replaces the
+  streamed fragments. Refusals become the response text, raw reasoning text
+  (`response.reasoning_text.*`) becomes `Part::Thinking` like reasoning summaries, and requests
+  with native tools stream instead of falling back to one non-streaming response.
+
+- **Unknown Responses stream events are skipped** (`adk-model`): an event whose `type` the
+  client does not know, such as a new native-tool event, ended the turn with
+  `model.openai_responses.parse`; it is now skipped. A known event with missing fields still
+  fails.
+
+- **OpenAI Responses sends `output_schema` and replays reasoning correctly** (`adk-model`):
+  `OpenAIResponsesClient` ignored `response_schema` (an agent's `output_schema`); it is now sent
+  as a strict `text.format` `json_schema`, as Chat Completions sends `response_format`, which
+  also constrains the `OpenAIClient` tool turns that GPT-5.6 and later models route through the
+  Responses API. `Part::Thinking` is no longer replayed as an assistant message, which the model
+  read as an answer it had given; reasoning goes back only as its reasoning item, ahead of the
+  turn's other output.
+
+- **Responses HTTP errors keep their status, code and retry hint** (`adk-model`): an
+  `OpenAIResponsesClient` 4xx response whose body was not an OpenAI `{"error": ...}` object
+  failed with `model.openai_responses.parse` (`Internal`, not retried), and `Retry-After` was
+  never read. Every non-2xx response now maps by its HTTP status, quotes up to 512 bytes of a
+  non-JSON body (or states that the body could not be read), records an identifier-like error
+  `code` as `provider_error_code` and an identifier-like `x-request-id` as
+  `ErrorDetails::request_id`, and carries the `Retry-After` delay, which the retry loop honours
+  up to `RetryConfig::max_delay`. In Open Responses mode a `{"detail": ..., "code": ...}` body
+  is read as the error.
+
+- **Responses SSE framing with `max` reasoning and in Open Responses mode** (`adk-model`): a
+  streamed response without a `Content-Type` header, or framed with CR-only line endings, is
+  read as SSE instead of being mangled.
+
+- **`retry::parse_retry_after` accepts HTTP-dates** (`adk-model`): all three RFC 9110 date
+  formats yield the time remaining, where they returned `None`, and values too large to
+  represent saturate, so the retry loop waits `RetryConfig::max_delay`. The OpenAI-compatible,
+  Groq, DeepSeek, Azure AI Inference, and OpenAI Responses clients and the Responses WebSocket
+  handshake read `Retry-After` through it.
+
+- **Responses calls end with their real outcome** (`adk-model`): `OpenAIResponsesClient` applies
+  the same terminal rules to streamed and non-streaming responses.
+  - A `failed` response, a `response.failed` event, or an `error` event fails with
+    `model.openai_responses.response_failed`. A non-streaming failed response was an empty
+    successful turn, and a streamed one an `Ok` response carrying the provider's code and
+    message, which `LlmAgent` turned into a non-retryable `model.provider_error`. A code from
+    OpenAI's documented `response.error.code` values is recorded in `provider_error_code` and
+    the message and sets the category: `rate_limit_exceeded` is `RateLimited` and
+    `server_error` is `Unavailable`, both retryable, `vector_store_timeout` is `Timeout`, and
+    the input codes are `InvalidInput`. Other codes and provider messages stay out of the error,
+    which is then `Internal`.
+  - A cancelled response fails with `model.openai_responses.cancelled` (`Cancelled`), and an
+    `incomplete` one with `model.openai_responses.incomplete` unless it stopped at
+    `max_output_tokens` (`FinishReason::MaxTokens`) or the content filter
+    (`FinishReason::Safety`); both were successful turns.
+  - A tool call that is unfinished, sits in a response that did not complete, or has an empty
+    or duplicate call ID fails with `model.openai_responses.invalid_terminal` or
+    `model.openai_responses.invalid_identity` instead of running.
+  - A stream that ends before its terminal event fails with
+    `model.openai_responses.unfinished_stream` (`Unavailable`, retryable) instead of ending
+    without an error. A terminal response that lacks a tool call the stream announced fails with
+    the same code as a non-retryable `Internal` error.
+  - Lifecycle events and terminal responses decode only the fields the client reads, so an
+    echoed request field holding a value the SDK types do not model, such as a new tool type, no
+    longer fails the turn with `model.openai_responses.parse`. `response.done` and
+    `response.canceled` are read as terminal events.
+
+- **A resumed run keeps the person's message** (`adk-agent`): a run that resumes held tool
+  calls with a user turn without parts — as `Harness::resume` and a `/run_sse` request
+  without parts send — took the place of the person's last message, so the model received
+  the call and its result but not the request. An empty user turn, with or without blank
+  text, now adds nothing and replaces nothing, for an `LlmAgent`, a workflow sub-agent and
+  the harness, and after a call held for want of a handler or one that timed out and waited
+  in the approval store.
+
+- **A current-turn agent sees the call it resumes** (`adk-agent`): an `LlmAgent` with
+  `IncludeContents::None` sent its model only the run's user turn, so a resumed call ran but
+  its result was dropped, and an empty resume turn reached the model as an empty request. A
+  run that resumes held calls now sends the turn from the message that led to the earliest
+  one — that message, the call and its result — and an empty turn without held calls sends
+  the person's last message and what followed it.
+
+- **A run a freeze parked resumes with a system notice** (`adk-server`, `adk-core`,
+  `adk-runner`, `adk-agent`): the claim after the unfreeze adds `FREEZE_RESUMED_NOTICE` to the
+  session, authored `system`, so the model's next request says that execution resumed, that
+  the calls refused during the freeze did not run, and to continue the task and call again
+  any refused call it still needs. A woken run previously continued with an empty user turn
+  after the refused call's `not run` answer, and models ended the task there. The park leaves
+  `FREEZE_PAUSED_NOTICE`, the resume writes a `governance.run_resumed` audit record, and
+  `adk_core::history::system_notice_event` builds notices that every agent's history keeps as
+  user-role turns. A run no freeze parked resumes without a notice.
+
+- **A resumed held call keeps one idempotency key** (`adk-agent`): the
+  `ToolContext::idempotency_key()` of a held call that a later run resumes is the call's
+  `held_call_ledger_key` — its session, call ID, and fingerprint — in every run that resumes
+  it, instead of a new key naming each resuming run's invocation. A tool that forwards the
+  key downstream, such as a payment, sends one key for one call.
+
+- **A resumed held call is ledgered under its original identity** (`adk-agent`): `LlmAgent`
+  recorded a `NonIdempotent` call that a later run resumed under that run's invocation, so a
+  call that ran in a run whose result was never saved ran again when the next run resumed it.
+  A resumed call is now ledgered under `held_call_ledger_key` — the session, its original call
+  ID and a digest of its request's fingerprint — which every resumption shares, and is answered
+  `already_succeeded`, `already_failed` or `outcome_unknown` from its record. `adk-harness`
+  looks stranded held calls up under the same key. Implements spec 3.1 §7.12, §9.2 I37.
+
+- **Retry & Reflect never suggests repeating a refusal or a possibly-applied call**
+  (`adk-retry-reflect`): authorization and approval refusals, and timeouts of a
+  `NonIdempotent` tool, pass through unchanged instead of becoming a retry prompt.
+
+- **Resumed sub-agents keep their transfer targets** (`adk-runner`): when the runner
+  resumes the sub-agent that answered last, it gives that agent its parent and peers as
+  transfer targets, as it does when control is transferred to it. A resumed `LlmAgent`
+  previously had no `transfer_to_agent` tool and answered every later request itself, and
+  it now reads the same agent-scoped history on both paths.
+
+- **`guardrail`, `plugin`, and `skills` reach `LlmAgent`** (`adk-rust`): the umbrella
+  features turn on the matching `adk-agent` features (`guardrails`, `enhanced-plugins`,
+  `skills`). Without them, `LlmAgentBuilder::input_guardrails`, `output_guardrails`, and
+  `tool_guardrails` took placeholder sets that never ran, even under `full`;
+  `enhanced_plugin` did not exist; and the skill methods existed only when another crate in
+  the build enabled `adk-agent/skills`.
+
+- **`DockerClient::provision` removes its container when provisioning fails** (`adk-sandbox`,
+  `workspace-docker`): a manifest entry that cannot be written or cloned no longer leaves the
+  container it was created for running with no handle to stop it.
+
+- **A contained command's output ends when the command exits** (`adk-sandbox`, `adk-harness`):
+  `WindowsEnforcer::spawn_contained` made the child's three pipe ends inheritable while it
+  created the child, so a process another thread started at that moment through
+  `std::process::Command`, which passes on every inheritable handle, took them and held the
+  command's output open until it exited — for a long-lived process such as an MCP server or
+  an MSYS2 keeper, until the `bash` call's timeout. The pipe ends are now never inheritable in
+  the calling process: their inheritable copies are made in a broker, a suspended `cmd.exe`
+  from the system directory in the call's Job Object that never runs, which the child names as
+  its parent and inherits exactly those three handles from. The child's parent process id is
+  therefore that of an exited process. The unconfined `cat` that holds an MSYS2 namespace starts
+  the same way, so it no longer takes another call's handles either.
+
+- **`python3` from `/usr/bin` runs under Seatbelt** (`adk-sandbox`): under an OS enforcer the
+  interpreter is found through the child's `PATH`, and on macOS `/usr/bin/python3` is an Xcode
+  shim that loads `libxcrun` from the developer directory, so every Python execution exited
+  with an `xcrun` error unless a standalone interpreter came first on `PATH`. When the program
+  resolves to an Xcode shim in `/usr/bin`, `ProcessBackend` now runs the tool `xcrun --find`
+  names and grants the active developer directory read-only for that execution.
+
+- **A sandboxed `git commit` succeeds** (`adk-harness`): the read-write sandbox kept all of
+  `.git` read-only, so `git add` and `git commit` could not create `index.lock` and each needed
+  the unsandboxed retry. Of a `.git` directory holding `hooks`, `config` and `info`, it now keeps
+  only those three read-only — at the root, in nested repositories and in submodule gitdirs
+  under `.git/modules` — and leaves the index, refs and objects writable. A `.git` missing one
+  of them stays read-only whole, a `.git` file stays read-only, and the file tools keep all of
+  `.git` protected.
+
+- **A2A agent card at `/.well-known/agent-card.json`** (`adk-server`): `create_app_with_a2a`
+  and `ServerBuilder::with_a2a` serve the agent card at the well-known path A2A 0.3.0 and
+  later define, as well as at `/.well-known/agent.json`, so these servers are discoverable
+  by A2A 0.3+ clients. `A2aClient::resolve_agent_card`, and with it `RemoteA2aAgent`,
+  requests the A2A 0.3+ path first and falls back to `/.well-known/agent.json` when it
+  returns 404. The served card advertises no `supportedInterfaces`, so the bundled v1 client
+  (`A2aV1Client`) resolves it but has no endpoint to send requests to.
+
+- **Background runs keep the caller's authentication** (`adk-core`, `adk-session`,
+  `adk-server`, `adk-runner`): `NewRun::authenticated` and `RunRecord::authenticated`
+  (`NewRun::with_authenticated_user`) record that a server authenticated the run's user, every
+  run store persists it (the SQL stores add the `authenticated` column in migration 2), and
+  `DurableWorker` runs such a run with a `RunConfig::request_context` for its user, so its tools
+  answer `is_authenticated()` with `true`. `adk-server` marks the runs and cron jobs an
+  authenticated caller submits; before, every durable run read as unauthenticated, so
+  `require_authenticated_identity()` never held in one. `RunConfig::request_context` replaces
+  the runner's request context for one run and must name the run's user.
+
+- **The run routes' extractor sees the whole request** (`adk-server`): `POST /api/run`,
+  `/api/run/{app}/{user}/{session}`, and `/api/run_sse` hand the `RequestContextExtractor` the
+  request's own parts, extensions included, as every other route does; before, they rebuilt a
+  header-only request, so an extractor reading the peer address (`ConnectInfo`) refused every
+  run. The public handler functions keep their signatures.
+
+- **Appending to a missing session is a typed `session.not_found`** (`adk-session`): every
+  backend's `append_event` and `append_event_for_identity` report a missing session as
+  `NotFound` instead of an internal `session.legacy` error, and an ID that more than one app
+  or user holds is `session.ambiguous_id` on the in-memory backend too.
+
+- **`delete_all_sessions` erases the user's `user:` tier on every backend** (`adk-session`):
+  the in-memory, SQLite, PostgreSQL, Redis, MongoDB, Neo4j and Firestore backends deleted the
+  user's sessions and events but left the `(app, user)` user tier, which a new session of the
+  same user read back; nothing else removed it. Each backend now deletes the tier with the
+  sessions, also when no session is left. Vertex AI, which fell through to the default error,
+  deletes each session `list` returns. A shared contract check runs on every backend's suite.
+
+- **Events with equal timestamps keep their append order** (`adk-session`): Redis scores each
+  event one above the highest score in its sorted set and orders by timestamp after reading,
+  instead of scoring by millisecond, which reordered a call and its response stored in the
+  same millisecond. PostgreSQL (migration 2 adds `events.seq`), MongoDB (an event `seq` field,
+  indexed by migration 2), Neo4j, and Firestore order equal timestamps by a per-session append
+  sequence instead of the random event ID. Events written by earlier releases keep their order.
+
+- **Redis lists sessions newest first** (`adk-session`): a sorted set scored by update time
+  (`sessions_idx:<app>:<user>:updated`) backs `list`, so pages are stable and ordered as on the
+  other backends; sessions created by earlier releases are added to it on first `list`. Every
+  backend now breaks equal update times by session ID, descending.
+
+- **A failed session lookup no longer recreates the session** (`adk-server`): `/api/run`,
+  `/api/run_sse`, and both A2A executors create a session only when `get` reports it not found.
+  Any other read failure fails the request (503 for an unavailable backend) instead of
+  replacing the stored conversation, and a create that loses a race to a concurrent first
+  request reads the session that request created. `POST /api/run/{app}/{user}/{session}` and
+  the session endpoints map session errors to their status (404, 409, 400, 503) instead of a
+  fixed 404 or 500.
+
+- **Every session backend validates identifiers on every method** (`adk-session`): SQLite,
+  PostgreSQL, Redis, MongoDB, and Neo4j validated only in `get`, and the in-memory and encrypted
+  services skipped `list`, `delete_all_sessions`, and `append_event`, so an empty, oversized, or
+  NUL-containing app name, user ID, or session ID could create, clear, or append to sessions no
+  `get` can read. Each method now rejects one with an `InvalidInput` error before it touches
+  storage, as Firestore and Vertex AI already did. `CreateRequest::try_identity()` validates the
+  app name and user ID when `session_id` is `None`.
+
+- **PostgreSQL `migrate()` releases its advisory lock** (`adk-session`, `adk-memory`):
+  `PostgresSessionService::migrate` and `PostgresMemoryService::migrate` take the
+  advisory lock, run every migration statement, and unlock on one connection, then close
+  that connection instead of returning it to the pool. The unlock ran on whichever pooled
+  connection was free, so an idle pooled connection kept the lock and a second instance
+  calling `migrate()` blocked until the first process exited. The new
+  `migration::{pg_runner, sqlite_runner}::run_sql_migrations_on_connection` runs a
+  migration on a single connection, and the now-public
+  `PostgresSessionService::ADVISORY_LOCK_KEY` and `PostgresMemoryService::ADVISORY_LOCK_KEY`
+  name the lock key, so operators can find it in `pg_locks`.
+
+- **Session backends serve current `app:` and `user:` state** (`adk-session`): `get` and
+  `list` on the SQLite, PostgreSQL, Redis, MongoDB, Firestore, and Neo4j backends read
+  the app and user tiers at call time instead of returning the copy stored on the
+  session at its last write, so a value written through one session reaches the other
+  sessions of the app or user. The in-memory backend's `list` does the same. Session
+  records now store only session-scoped keys; tier copies in records written by earlier
+  releases are ignored on read.
+
+- **Concurrent appends keep every state delta** (`adk-session`): PostgreSQL merges deltas
+  in SQL (`state || delta`), SQLite reads and writes state inside `BEGIN IMMEDIATE`
+  transactions, MongoDB merges with an `$mergeObjects` update pipeline, and Firestore
+  merges inside its commit transaction. Redis writes only the delta's fields to the app
+  and user hashes and replaces the session state through a compare-and-set Lua script.
+  Neo4j stores each state key as its own node property,
+  written with `SET n += $delta` inside the append transaction; tiers that earlier releases
+  stored as one JSON object are still read, and a key written since overrides the same key
+  in that object. Concurrent appends previously overwrote each other's keys, and on SQLite
+  failed with `database is locked`. A `null` delta value is stored as `null` on every
+  backend.
+
+- **PostgreSQL baseline detection is limited to the current schema** (`adk-session`,
+  `adk-memory`): `migrate()` counts a `sessions` or `memory_entries` table only in
+  `current_schema()`. A table of that name in another schema of the same database was
+  recorded as the baseline, so the tables were never created in the current schema.
+
+- **`allowed-tools` may be one string** (`adk-skill`): `allowed-tools: Read Grep`, as
+  the `agentskills.io` specification writes it, and comma-separated names parse as a
+  list. A scalar value failed the frontmatter, and the skill was dropped from the index
+  without a warning; a file with frontmatter that does not parse is now skipped with a
+  `warn!`.
+
+- **Spanner tools close their client on every exit** (`adk-tool`): a failed query, a
+  failed transaction or a row read error leaked the client and its session pool. Missing
+  arguments are rejected before a client is created.
+
+- **SQLite checkpointer schema upgrade reports failures** (`adk-graph`):
+  `SqliteCheckpointer::new` and `from_pool` ignore only the duplicate-column error
+  when adding late columns; any other `ALTER TABLE` failure is returned as
+  `GraphError::CheckpointError` instead of continuing with a partly upgraded table.
+
+- **SQLite fact changes wait for other writers** (`adk-harness`): `SqliteFactStore` opens each
+  change that reads a fact and writes it back with `BEGIN IMMEDIATE`. In `harness.db`, where
+  `adk-rust up`'s kernel writes beside the facts, a consolidation tick, a recall or a correction
+  no longer fails at once with `database is locked`; it waits under the pool's busy timeout.
+
+- **`JwtValidator` honours every configured algorithm** (`adk-auth`, feature `sso`): a
+  validator built with more than one algorithm accepted tokens signed with the first one only,
+  and refused every token when the list mixed key families (RS256 with ES256). The token's
+  algorithm is now checked against the configured set and validated on its own. A token signed
+  with an algorithm that was not configured is still refused.
+
+- **Stale rustdoc corrected** (`adk-tool`, `adk-code`): `McpToolset::with_task_support`
+  described per-tool task support, which SEP-2663 removed; it now states that the server
+  decides per call and that tasks need `AdkClientHandler::with_tasks`, and its example
+  compiles. `adk_code::compat` claimed the `CodeExecutor` layer was deprecated in 0.5 and
+  removed in 0.6; it now describes the two supported execution layers. The `memory-tools`
+  install snippet named version 0.8.
+
+- **Rustdoc names current models and existing APIs** (`adk-agent`, `adk-browser`, `adk-gemini`,
+  `adk-graph`, `adk-model`, `adk-realtime`, `adk-skill`): examples use current Gemini models,
+  the deprecated `Model::Gemini31FlashLite` and `Model::Gemini3FlashPreview` variants say so,
+  CodeAct instructions document `{key}` placeholders rather than `{state.key}`,
+  `BrowserSessionPool::new` takes its session cap and the full browser profile has 44 tools,
+  `SkillRegistryClient::new_with_adc` and `LlmAgentBuilder::new` replace calls that do not
+  exist, and the functional quick start calls the checkpointed `__task_<name>` wrappers.
+
+- **Streamed turns persist once and whole** (`adk-agent`): an `after_model_callback` that
+  returns a new `LlmResponse` keeps the replaced chunk's `partial` and `turn_complete` flags and,
+  unless it sets them, its `finish_reason` and `usage_metadata`, so a rebuilt streamed delta no
+  longer persists several copies with one event id (a primary-key failure on SQLite and
+  Postgres) or drops usage. A stream that ends on a partial chunk gets one closing event with
+  the whole response, so the session and the next turn keep the answer.
+
+- Preserve verified Chat Completions, DeepSeek and Gemini answers while collecting trailing usage. Protocol end stops reads immediately; missing trailers have one absolute five-second grace. A failed optional trailer cannot invalidate or replay a completed answer; failures before completion still propagate.
+
+- **"Always allow" on a kernel stores its rule before the call resumes** (`adk-surface`,
+  `adk-core`): on `adk-rust up` the person's yes woke the held call's run before the surface
+  granted the standing rule, so a covered call later in the same turn could ask again, and
+  `/rules` right after the call could show no rule. `StoreApprovalService` runs
+  `ApprovalResolution` hooks, added with `ApprovalService::add_resolution`, once the deciding
+  answer is recorded and before the outcome reaches the call; `LocalSource` grants the prepared
+  rule there when the yes is the person's own.
+
+- **A fixed app shell, and answered cards that collapse to one line** (`adk-surface`): the web
+  home, the tray panel and the phone fill their window and never scroll or bounce as a page;
+  the header stays put and the roster, the thread, the right panel, Today and Memory & rules
+  each scroll inside themselves, with the message box in view. A decided card, answered on
+  any surface, collapses to one line — a check, its heading and who answered — that a click,
+  Enter or Space opens to show the exact call again, never answering anything. On the tray the
+  lines leave five minutes after the answer or when a new decision arrives, three at most.
+  `DecidedLine` is the shared component (spec 3.3 §5.1, §5.4, §5.5, §7.1, §7.4).
+
+- **"While you were away" shows what agents did, by name** (`adk-surface`): the engine's
+  briefing (the terminal's, and the web home's without a kernel ledger) lists the events the
+  kernel's `GET /kernel/away` lists — finished, failed, stopped, suggested, asked, decided,
+  stopped and resumed all — instead of every ledger row, so the kernel's wakes and process
+  state changes no longer flood it. A process row's **Done** and **Failed** come from the
+  row's `effect`, where the `/proc` ledger writes the state (they never showed before), and
+  agents are named as the roster names them ("ADK-Rust", not
+  "Urn:adk:agent:adk rust/adk rust").
+
+- **Switching a stream camera off stops its capture** (`adk-surface`, `vision-camera`): a
+  `PipelineCameras` stream camera closes its source before **Off** answers, so a
+  `DeviceSource`'s ffmpeg exits and the camera light goes out, and an RTSP connection closes;
+  **Camera on** opens it again. Both are recorded as `vision.source.stopped` and
+  `vision.source.started` with the reason. `PipelineCameras::is_capturing` reports whether a
+  camera's source is open.
+
+- **adk-surface**: the engine's wave 2 review fixes (spec 3.3 §6, §7.1, §7.2, §7.4, §8, §11):
+  input queued behind a decision or a running turn is sent, oldest first, whichever surface
+  answered and however long the turn ran, and a later message never overtakes it; a recorded
+  answer always resumes its call; "Always allow" is never offered for a decision that needs
+  more than one approver, grants its rule only once the request is approved, says what the rule
+  covers, and records `harness.rule.created`; Stop all withdraws a spoken "allow once" in its
+  cancel window; the tray and voice keep Deny on high-risk decisions; a feed over the control
+  plane waits for the kernel's events instead of re-reading it in a loop; a decision the kernel
+  itself asks, such as an agent's proposed routine, reads in plain words with a `summary`.
+
+- **A decision's link opens its own thread in the web home** (`adk-surface`): when the card at
+  `/ui/decisions/<id>` arrived just after the roster was drawn, the home's pick of the agent to
+  show first (the first one waiting for you) replaced it, so the page showed another agent's
+  thread under the decided card's banner. The first pick now applies only while no agent is
+  chosen, so the linked decision keeps its thread.
+
+- **The desktop tray after its review** (`adk-surface`, `adk-desktop`): a card answered on
+  another surface now collapses to its line on the tray, saying who answered and where; an
+  approval a quorum still waits on keeps the card waiting; a decided line never cuts off who
+  answered; a card decided elsewhere no longer takes the focus from the message box; tray
+  cards show the engine's plain words for agenda suggestions. The shell logs unknown
+  arguments by name only, keeps the kernel's pages through a failed status read, shows the
+  exact count on the dock and launcher badge, shows the home as it was left on **Open home**,
+  closes the panel on a second click of the icon on Windows, opens the panel with the reason
+  when **Stop all** from the icon's menu does not go through, quits when the home is closed
+  and no tray icon could bring it back, and paints its windows in the page's light or dark
+  background before the page loads. `desktop.yml` installs `webkitgtk-webdriver` on a pinned
+  `ubuntu-26.04` runner, so its Linux job runs (spec 3.3 §5.1, §5.5, §8.1, §9, §12).
+
+- **A face reads "face" on an image card** (`adk-surface`): `words::region_tag` tags a region the
+  face detector found as "face", and keeps "face · whole person" for a person covered whole
+  because no face was found. Every face region read "face · whole person" before.
+
+- **Web home fixes** (`adk-surface`):
+  - Earlier versions of a drawing fold into one control on the latest ("Earlier versions · 3"), except a version a form was sent from, which keeps its place with its decision.
+  - A drawing's title isn't printed twice when its first words already say it.
+  - A screen that only shows says "Finance changed this", and "changed this form" only when it has fields or actions.
+  - 3D labels stay inside the scene's frame, and a label that would cover another is left out (the text view keeps them all).
+  - On a phone the conversation comes first: empty side sections are left out, and agents are chips that keep their whole name.
+  - `/ui/agents` on a server without adding agents says so, instead of a blank page.
+
+- **Agent Memory and Rules says what the kernel has** (`adk-surface`, `adk-cli`, `adk-kernel`):
+  records after the log's last signed checkpoint read as not signed yet, never as unchanged;
+  numbered cron weekdays read as the kernel runs them (1 is Sunday), so `1-5` is Sunday to
+  Thursday in **Coming up**; an answer on record names whose call it was and the surface it came
+  from ("You let Finance use send_email, from Telegram."), names a paired device by its name
+  and never its id, says "from the tray" for the tray, and is listed once, never beside an
+  answer that lost to it; a rule that refuses a call reads as a refusal; a guess names the
+  agent that noticed it, not its area; spend outside the listed areas, such as the kernel's own
+  upkeep, has a list of its own; each agent's spending is read again only when an area's total
+  moves; **Coming up** reads every waiting process; and **Extend** offers thirty days past the
+  rule's current end each time it opens. `RecordLine` gains `surface`.
+
+- **A standing rule store without `replace` never brings a revoked rule back** (`adk-harness`):
+  `StandingRuleStore::replace`'s default answers `harness.rule.replace_unsupported` instead of
+  reading the rules and granting after, so an extension cannot undo a revocation made between
+  the two. Every store of the crate already replaces in one step; a custom store implements
+  `replace` to support **Extend**.
+
+- **The phone after the wave 3 review** (`adk-surface`, `adk-kernel`; spec 3.3 §5.4, §7.1,
+  §8.2):
+  - **Edit** on a low- or medium-risk call sends the changed arguments; it was refused.
+  - **Show the full command** draws a long call whole from its arguments, as the home does,
+    and the decided line shows it whole; it showed the cut text again.
+  - A read that fails is said, never shown as "Nothing is waiting for you."; a pairing that
+    ended offers **Pair this phone again**.
+  - After the push key changes, the phone offers **Allow notifications** again and
+    subscribes with the new key; a subscription made with another key no longer counts as
+    on.
+  - A wake-up the push service could not take is sent again while its decision waits; a
+    held wake-up follows quiet time changed meanwhile; the wake-up at the end of quiet time
+    marks every decision it announced; spent wake-up claims and an ended device's
+    attachments are removed.
+  - The decide screen shows the card's summary, where else it is shown, and **Take over**,
+    then **Done**, for a call that asks for a secret.
+  - A pairing link claims its code on a phone holding an older token; notifications the
+    browser or settings block are said; **Sign out** ends the phone's wake-ups; the home
+    installed on a computer opens the home.
+  - Only a phone's pairing code carries the `<home>/pair#code=…` link
+    (`Pairing::issue`); a terminal's or a tray's is typed.
+
+- **The terminal and the web home show the primary agent's area's spending** (`adk-kernel`,
+  `adk-surface`, `adk-cli`): with several areas, the terminal showed the default area's daily
+  spending limit and the web home's status line the kernel-wide one, each against every
+  area's spend added up. `GET /kernel/settings` now marks the area the primary agent works in
+  (`primary`), `Kernel::area_settings` reads one area's settings in force in process, and
+  both surfaces show that area's spend today against its daily spending limit in force
+  (spec 3.3 §10 K3, §13 Q7). A home with one area shows the same spend and limit as before;
+  a limit changed while the kernel runs reaches both status lines without a restart.
+
+- **Answers, refusals and pairing are on record with their surface** (`adk-surface`,
+  `adk-kernel`; spec 3.3 §11, S-I18): the engine records each answer as `surface.answer`
+  before it takes effect and gives no answer it cannot record; a device's decision, a
+  pairing code's issue and its claim name the surface and how; an agent change from the web
+  home, the phone or the tray records its HTTP transport; a by-hand change applied with
+  another digest is recorded as `kernel.agent.refused`; and a removal the kernel's tick
+  finishes names the tick.
+
+- **The Telegram thread tells the person what it did not take, and keeps its times and links
+  right** (`adk-surface`, `adk-cli`; spec 3.3 §5.3, §8.1):
+  - A paired person's message or press the kernel could not take is answered: "That message
+    didn't reach your agents. Try sending it again." or "That answer wasn't recorded, so
+    nothing was decided. Try again, or decide in the home."
+  - An answer given in Telegram is recorded with where it was given before its confirmation is
+    sent, so a slow Telegram or a stop no longer loses "You said yes in Telegram"; a quorum's
+    earlier answers are not recorded as deciding.
+  - Every time in the thread, "Decided already … at" and a waiting pairing's "before"
+    included, is at `TelegramAdapterBuilder::utc_offset`; without it, times follow the host's
+    time zone with daylight saving time.
+  - `adk-rust up --ephemeral` shares how each answer was given between the thread and the home
+    in memory, so the home says "You said yes in Telegram". Cards link to `TELEGRAM_HOME_URL`
+    when set, and never to `0.0.0.0`. The home is served while cards of decisions that waited
+    through a restart are sent, and cards keep reaching the thread after a refused token ends
+    the polling. A second process reading the same bot (`409`) is logged once as an error.
+
+- **The terminal's decision box fits the screen and its keys never answer or type by accident**
+  (`adk-surface`, `adk-cli`, spec 3.3 §5.2, §7.1, §7.4): the box keeps its keys on screen and
+  shows a long call a window at a time, allowed only once read; a decision key never becomes a
+  message while the box is not lit, off screen or just closed elsewhere; Esc arriving with the
+  next key, emptying the message box, a view closing and a paste on Windows never answer; the
+  Permissions keys act when pressed twice; `Tab` never carries an edit to another thread; `↑`
+  takes back a queued message (`SurfaceEngine::unqueue_last`). A decided call shows once in the
+  thread at its place; notices pass; the Decisions badge shows only above zero. The full screen
+  starts without the cursor-position query, signals are registered before the background query,
+  and inline sends standard error to `terminal.log`. Piped lines run one turn at a time, JSON
+  messages start a session of their own, a turn that fails after a tool call exits 1, exit 4
+  uses the limit the kernel reports, and leaving waits for a Stop all on its way and says what
+  it did not send. `/session` binds sessions to the workspace in process.
+
+- **A terminal on a kernel records its answers, sets the mode and cleans up while stopped**
+  (`adk-kernel`, `adk-surface`, `adk-cli`, spec 3.3 §5.2, §7.2, §11, S-I10): with the kernel's
+  socket or operator token, every answer, Stop all, Resume all, mode change and message the
+  terminal sends is on the kernel's signed record with the surface and how it was given
+  (`POST /api/kernel/surface/records`, `ControlClient::record_surface`,
+  `ControlSource::audit_trail`). `/mode` and the Permissions keys set the mode through the
+  kernel's `/mode`, also on a thread with no message yet, and the status line shows the mode
+  the kernel reports (`GET /api/kernel/sessions/{session}/mode`,
+  `CommandHost::session_mode`, `Source::opens_sessions`). While everything is stopped, a
+  command that makes the agents do less — `/rules rm`, `/memory forget`, `/sandbox on`, a
+  stricter `/mode` — runs (`CommandHost::tightens`). The kernel's "Always allow" routes never
+  make a rule of a high-risk call and grant one only after the caller's own "Allow once"; an
+  "Always allow" lookup that failed for a moment is asked again.
+
+- **The terminal's keys and boxes** (`adk-surface`, spec 3.3 §5.2, §7.1, §8): `Tab` never
+  moves to another thread while a command with arguments is typed; `PgDn` in Help, Today and a
+  command's output moves by the rows a page shows; inline, a decision key answers the box
+  printed after a command's output instead of becoming a message; a decision that ended without
+  an answer is never called answered; the box shows the summary of a decision the kernel asks,
+  such as who suggests a follow-up and when it runs. The paired terminal's start-up notice
+  reads as one sentence.
+
+- **Card hints and screen actions after the wave 4 review** (`adk-surface`, `adk-cli`; spec 3.3
+  §5.6, §5.7, §7.1, §11):
+  - The terminal attached to `adk-rust up` draws an agent's screen action as the home does —
+    "Move News digest to 19:00", "You can change it back", no **Always allow** — and lists the
+    grant in an agent's settings when the kernel hosts screen actions; it read
+    "Verb snooze to 2026-10-27T19:00:00+03:00" and "Can't be undone".
+  - A card's "Finance read 1 web page (example.com)" counts only the pages `web_fetch`
+    fetched, by host name; a refused or failed call, and the rest of what the model wrote
+    into its URL, are never shown. An added or renamed agent is named as its card names it,
+    the primary agent as ADK-Rust, and each request's turn is read once.
+  - The limit of three waiting requests counts one person's pending requests on every page,
+    and never refuses a call the person already answered, resumed or edited.
+  - A cancel that arrives once a spoken snooze's window has ended no longer stops it part
+    way: it runs to its end, is recorded and is reported as done.
+  - A time that is not one of an item's two reads "It can only move to 19:00 or Tue 18:00";
+    "It moved since you saw this" only when the item already wakes as late. Two snoozes of one
+    item at once move it once.
+  - An agent's record cites the approval of this very call and where the person gave it; a
+    refusal names the item's title, and "What your agents did" names a yes given in Telegram
+    and no longer says every refusal "had moved".
+  - By voice, "snooze … tomorrow" for an item that ends first says when it ends; an ordinary
+    sentence reads nothing of Coming up; a second outcome no longer hides a pending snooze's
+    **Cancel**; titles are shown with reordering characters escaped.
+  - The screen-action grant is listed only in Ask first and Go ahead
+    (`GrantedUse::only_in`); a Telegram card a hint marks as spending money offers no answer.
+
+- **Voice conversations stop, hold and resume as typed runs do** (`adk-surface`,
+  `adk-harness`; spec 3.3 §5.6, S-I10): **Stop all** ends a live voice conversation and its
+  calls check the harness runner's kill switch, resumes included; a conversation opened while
+  every agent is stopped ends at once. A conversation has every tool the harness's model has,
+  not only the harness toolset. An approval recorded while a conversation ends still runs its
+  call. After a barge-in the transport flushed, speech counts again at once instead of after
+  the interrupted reply's length. A transcript that arrives after the next utterance started
+  is bound to its own utterance. A spoken "allow once" cancelled or stopped as its window
+  ends is never committed. A call shown cut short is listed for the screen and prompted with
+  "Say "deny", or decide on screen". The voice view shows the prompted call in full (§7.1),
+  and an ended conversation opens in Threads. The terminal's voice line names the decision
+  prompted and the one counting down, says how a spoken answer ended, says "spends money" for
+  a money call, prompts only the voice session's own decisions, and drops queued audio when
+  the person speaks over the model. `VoiceHub` conversations record `harness.voice.held` and
+  `harness.voice.resumed`.
+
+- **The web home says what happened** (`adk-surface`, `adk-kernel`): a turn whose model call
+  fails shows "Claims Desk couldn't answer: <reason>" in the thread where the reply would have
+  been (`ThreadItem::TurnFailed`, `Source::turn_failures`, and the feed's `changed` frame for a
+  thread already open); text the agent writes between tool calls of a turn reads as a note
+  with its steps, and only the turn's last text as its reply; the status line lists the parts of
+  the home the server serves (`StatusLine::serves`, `Served`, `SurfaceEngine::serve`,
+  `Kernel::serves_routes`), and the home sends no request to a part it leaves out, so a server
+  without a camera hub, the kernel's control plane, screen actions, the website, the workflow
+  observer or voice logs no error and the page's console stays clean; an image no feature says
+  leaves is titled "Attached image" instead of "The exact image that would leave".
+
+- **The web home says what happened, and who can say yes, without guessing** (`adk-surface`):
+  - An approval reads "You allowed Finance to go ahead.", not "… once", since the record does
+    not tell **Allow once** from **Always allow**; Stop all and Resume all lines carry a pill.
+  - The thread head and the status line show the mode the conversation shown runs in
+    (`GET /surface/status?session=`), not the agent's default.
+  - Paired chat accounts read as their name and account ("Telegram: Ana (4242)"), **Pair**
+    confirms the account the kernel paired, and a failed read of who can say yes says so and
+    is read again.
+  - The daily limit editor reads `5,50` as $5.50, not $550, and refuses ambiguous amounts; the
+    quiet time editor says a change replaces every window the area has.
+  - **Details** on a Today line tells its record in plain words instead of linking to the raw
+    route, which answered `401` behind `--auth-token`; a stale briefing error no longer stays
+    above the kernel's page.
+  - Without a kernel ledger (`adk-rust serve`), Today says what agents do is not recorded
+    there instead of "Nothing happened while you were away.": `Briefing::recorded` and the
+    provided `Source::keeps_ledger` say whether a source keeps the ledger.
+
+- **The web home reads and saves quiet time on the device's clock** (`adk-surface`): a window
+  saved from **Memory & rules** carries the browser's offset, so the kernel no longer enforces
+  it in the server's time zone, and a window without one is shown, and checked for the status
+  line, the morning briefing and Today, at the server's offset, which `StatusLine` now carries
+  as `hostUtcOffsetMinutes`. Before, a home opened in another zone than the server said quiet
+  time held at hours the kernel did not keep it.
+
+- **Today answers new suggestions and questions however long the agenda grows**
+  (`adk-surface`): the web home reads the agenda items still open or under way by state
+  instead of the oldest 200 items in every state, which left a new item without **Do it** or
+  **Yes, remember it** once the agenda held more. A line answered here names what became of
+  it — "It will be done.", "Answered no." — instead of still saying "Nothing happens until you
+  say so." or "Is that right?". The page also shows the server's own words for a refused
+  request: it reads the message and code of the server's problem document.
+
+- **Team budgets count each model call once** (`adk-agent`): partial streaming
+  chunks, which repeat cumulative usage on Gemini, no longer add events,
+  requests, tokens or cost, so the default 128-event blackboard budget no
+  longer trips on streaming speakers. Members stop before the model or tool call
+  that would start past a team limit, instead of after the event that crossed it.
+
+- **Team runtimes no longer retain every invocation** (`adk-agent`): finished
+  invocations beyond the 64 most recent are evicted; receipts stay in session
+  state.
+
+- **`CompiledTeam::close` reaches the coordinator** (`adk-agent`): a compiled team root
+  and its member wrappers now forward `Agent::close`, so `Runner::close` on a team root
+  closes the coordinator's and every member's toolsets — MCP connections and container
+  sessions included. `Harness::close` no longer closes the harness toolset by hand.
+
+- **`AdkSpanExporter` retention is bounded** (`adk-telemetry`): the in-memory exporter
+  keeps at most `DEFAULT_MAX_SPANS` (10,000) spans, evicting the least recently stored,
+  instead of growing for the life of the process. `AdkSpanExporter::with_max_spans` and
+  `AdkSpanExporter::with_ttl` change the bound and add an expiry.
+
+- **`shutdown_telemetry` flushes the provider the tracing layer holds**
+  (`adk-telemetry`): it force-flushes and shuts down every tracer and meter provider
+  `init_with_otlp`, `build_otlp_layer`, and `init_with_gcp` built. It previously only
+  replaced the global provider, and the layer's own reference kept the old one alive
+  with its batch unexported.
+
+- **Telemetry init keeps the application's tracing subscriber** (`adk-telemetry`, `adk-cli`):
+  `init_telemetry`, `init_with_otlp`, `init_with_sqlite`, `init_with_adk_exporter`,
+  `init_with_gcp` and `init_json_logging` return `TelemetryError::Init` instead of panicking
+  when a global subscriber is already installed, and leave it in place. A `HarnessLauncher` or
+  `Launcher` app that sets up `tracing_subscriber` in `main` — as every `cargo adk` template
+  does — now starts `serve` and `up`; the server logs that the in-process exporter is off.
+
+- **`telemetry-sqlite` combines with the SQLite backends** (`adk-telemetry`): the span
+  exporter depended on rusqlite 0.32, which needs `libsqlite3-sys` 0.30, while SQLx 0.9
+  resolves to `libsqlite3-sys` 0.37 in a new lockfile. Only one crate may link `sqlite3`, so
+  adding `telemetry-sqlite` to a project that already used `SqliteSessionService`,
+  `SqliteMemoryService`, or `graph-sqlite` failed to resolve until `libsqlite3-sys` was
+  downgraded by hand. The exporter now uses rusqlite 0.39, which links `libsqlite3-sys` 0.37,
+  the newest release SQLx 0.9 accepts.
+
+- **`temp:` state is visible for the rest of its invocation** (`adk-runner`): the runner's
+  session keeps `temp:` keys, so a later tool, a transferred agent and a `{temp:key}`
+  instruction read them; session services still drop them when they persist the event.
+
+- **The terminal says where a decision was answered** (`adk-surface`, `adk-cli`; spec 3.3
+  §5.2, §12 phase 1): `adk-rust --output json` attached without a message writes a `decided`
+  line for each decision of the session answered before, and one for each decision answered
+  elsewhere while it runs, in the words every other surface shows ("You said yes in Telegram
+  at 07:31"). A terminal attached to a kernel reads how each answer was given from the
+  kernel's record through the new `RecordAnswerLog`.
+
+- **The tool-progress truncation marker reaches a client that fell behind** (`adk-agent`): when
+  a tool's progress queue stayed full past the 100 ms send wait, the agent stopped forwarding
+  that call's progress and tried to queue `[adk: tool progress truncated]` without waiting, so
+  the marker was dropped in the full-queue case it reports. A marker that finds the queue full,
+  this one or `[adk: forwarded events dropped]`, is now held and delivered after the queued
+  progress events, before the tool's result.
+
+- **Tool rejections reach the model with their reason.** `LlmAgent` answers a tool call the tool
+  rejected — `ErrorCategory::InvalidInput`, `Forbidden`, `NotFound`, `Unsupported`, `Conflict` or
+  `ResourceExhausted` (`ErrorCategory::is_rejection`) — with the error's message as well as its
+  component, category and code, cut at `TOOL_ERROR_MESSAGE_LIMIT` (500) characters. A harness
+  refusal such as a protected path or a command outside the sandbox reached the model as `tool
+  'bash' failed: tool.forbidden (harness.shell.protected)` with no reason. Upstream and internal
+  failures still withhold their message unless `expose_tool_error_messages(true)` is set.
+
+- **Images a tool returns reach every provider** (`adk-model`): Anthropic and Bedrock put them
+  inside the tool result (Bedrock also carries supported documents), and Groq, DeepSeek, Azure
+  AI Inference, and Ollama, whose tool messages carry only text, send them in a user message
+  after the tool messages, as the OpenAI clients already did. They were dropped before.
+
+- **Sub-second tool timeouts report their limit** (`adk-agent`): a timeout under one second
+  was reported as "timed out after 0 seconds" by `LlmAgent` and "0s" by `CodeActAgent`; the
+  limit is now written as a duration, such as `50ms` or `300s`, and the failure is an
+  `ErrorCategory::Timeout` error with code `tool.timeout` in `ToolOutcome::error`.
+
+- `cargo test -p adk-rust --doc` passes under every feature set: the crate docs' artifacts example
+  is guarded by the `artifacts` feature instead of failing to compile below `standard`. `cargo
+  clippy -p adk-rust --no-default-features --features agents,sessions,runner` (no model provider)
+  and `cargo clippy -p adk-harness --no-default-features --features auth` pass; both sets, and the
+  umbrella doctests, run in the `feature-coverage` PR shard (`scripts/feature-coverage-pairs.txt`
+  takes an optional `no-default`/`doc` flags column).
+
+- **MCP servers and kernel drivers end with their whole process tree on macOS and Linux**
+  (`adk-tool`, `adk-kernel`): `McpServerManager` starts each stdio server in a session and
+  process group of its own, which closes with the server's transport (spec 3.2 §7.7, K-I5).
+  Stopping, restarting, updating or removing a server, a crash's cleanup and a dropped manager
+  now close the server's input, give it 3 seconds to exit, send the group `SIGTERM`, then
+  `SIGKILL`, and return once every process in it has exited, where before a process the
+  server started ran on. A server no longer has a controlling terminal, so the terminal's
+  Ctrl-C does not reach it. Every kernel driver runs this way; the kernel records it as
+  `DriverProcessTree::ProcessGroup` (`processTree: "processGroup"`), and `adk-rust drivers
+  list` shows `in a process group`.
+
+- **`rtsp` builds again from a fresh resolution** (`adk-vision`): pretty-hex 0.4.3 added a field to
+  `HexConfig`, which `retina` builds with a struct literal, so a project resolving its
+  dependencies afresh failed to compile `retina`. The `rtsp` feature caps pretty-hex below 0.4.3.
+
+- **`adk-rust vision run describe` names the in-process describer** (`adk-cli`): an unknown
+  `--backend` no longer says an on-device describer over mistral.rs is not available; it names
+  `claude`, `gemini` and `nim` and points to `LlmDescriber::mistralrs` (`adk-vision` feature
+  `mistralrs`) for programs. The `--model` help names NIM's default as
+  `nvidia/nemotron-3.5-super-vl-120b-a12b`.
+
+- **`adk-cli --no-default-features --features vision` builds** (`adk-cli`): the `vision`
+  feature now enables the `chrono` dependency `vision egress log --since` uses, which only the
+  default `harness` feature brought in before.
+
+- **Scenario S7 reads a run's spend across midnight UTC** (`examples/vision`): S7 and the
+  desk's vision spend read the ledger over its lifetime instead of the current UTC day, so a
+  run crossing midnight no longer splits its spend; S7 now crosses midnight on purpose.
+
+- **A resolved request wakes every run parked on its call** (`adk-core`; spec 3.3 §7.3):
+  `StoreApprovalService` wakes the run the request names and every run of the session whose
+  `AwaitingApproval` checkpoint names the call, so a run that held the call again after the
+  first one was cancelled resumes on the decision.
+
+- **`CodeActAgent` resumes a waiting call whose arguments a plugin rewrote** (`adk-agent`;
+  spec 3.3 §7.3, §7.4): the waiting call is checked under the arguments it was held with,
+  from its held event, so its decision resumes it and an identical call in a turn beside it
+  is recognised. A turn that decides an identical call answers the waiting call and clears
+  its checkpoint; a turn beside a waiting call that ends with a result runs the after-agent
+  callbacks; a run that resumes a call on its decision and brings a message keeps the
+  message in the transcript and every later checkpoint until a model request carries it,
+  also when the resumed script finishes or stops at another call that needs a decision.
+
+- **A current-turn agent sends its own turn while a call waits** (`adk-agent`; spec 3.3
+  §7.3): an `IncludeContents::None` agent begins its turn at the message before a held call
+  only in a run that resumes that call; while the call waits for a decision, each run sends
+  the current user turn alone.
+
+- **`Harness::decide` keeps the inbox request for a rule it cannot remember** (`adk-harness`;
+  spec 3.3 §7.1, §7.3): the rule is checked before the request is withdrawn, and under a
+  kernel the withdrawn request is reported to `Wake::Approval` sleepers with the person's
+  decision once it is recorded, not as cancelled before it.
+
+- **`approval.outcome_unsettled` says when a request is still pending** (`adk-core`): a
+  request whose withdrawal kept losing to other changes until the deadline is reported as
+  still pending, not as resolved by another decision.
+
+- **Wallet decisions and in-flight payments race-free** (`adk-payments`): a held payment
+  is decided through the new `WalletStore::update_if` compare-and-set, which the in-memory,
+  SQLite, PostgreSQL and Redis stores implement atomically, so of two decisions racing on
+  one payment exactly one proceeds and the spend ledger records it once; a settled payment
+  leaves the in-flight total in the same step that commits it, so concurrent in-cap
+  payments are no longer held for spend counted twice. The wallet store conformance suite
+  checks concurrent decisions.
+
+- **A served site's kernel keeps its process table across a restart** (`adk-website`): the
+  kernel `deploy::serve` and `deploy::serve_agency` start kept its process table in memory
+  while its runs were durable, so after a restart a process asleep on a wake set, quiet hours
+  or a spent budget stayed `Waiting` and the day's spend totals reset. `SiteStores` now opens
+  `processes` (`SqliteProcessStore`) and `schedules` (`SqliteScheduleStore`) in
+  `data/kernel.db`, and the served kernel gets them with the spend ledger and an audit trail:
+  the site's `data/audit.jsonl`, or the agency's. At start, `serve` logs each job whose process
+  it does not schedule, with the reason.
+
+- **A served site's proactive runs wait out the owner's quiet hours** (`adk-website`):
+  `deploy::serve` gives the kernel the charter's quiet hours, so the back office's
+  signal-woken and scheduled runs start after them; an agency's kernel holds none, since its
+  sites' hours may differ. `Served::kernel` returns the kernel (spec 3.5 §7.21, §5 S10).
+
+- **Photos that arrive after the Steward scheduled the draft** (`adk-website`):
+  `channel::OwnerChannel::attach` adds them to the scheduled item in the content store, which
+  is not live yet, instead of failing on the draft the scheduling closed (spec 3.5 §5 S18).
+
+- **A team led by a harness compiles** (`adk-harness`): `HarnessAgent` reports its root's
+  `Agent::capabilities`, so a `TeamSpec` whose coordinator is a harness compiles its delegate
+  edges; `adk-website`'s `SiteTeam::build` compiles the back office (spec 3.5 §7.19).
+
+- **Earned autonomy keeps the owner's word** (`adk-harness`, `adk-kernel`): a promotion to "act
+  with approval" grants the job's standing rules, and each promotion revokes the rules the new
+  level does not hold; `AutonomyLadder::sync` keeps a promotion an owner made after the charter
+  took effect, so a restart no longer lowers it (spec 3.5 §7.11, A-I13).
+
+- **Approval chains and website agents** (`adk-harness`): a vote from someone without the role
+  no longer blocks the chain for everyone after it; a public-partition agent is offered no
+  workspace, memory or plan tool; a website agent is offered no `exit_plan_mode` and its mode
+  banner says drafts run at Propose (spec 3.5 §7.10, §7.11, A-I2, A-I23).
+
+- **A team member runs under its own policy** (`adk-agent`): `TeamMemberAgent::configure_run`
+  applies the member's own `configure_run` before the team's transfer targets and delegation
+  tools, so a `HarnessAgent` member of a compiled `TeamSpec` runs governed instead of refusing
+  its run (spec 3.5 §7.19).
+
+- **The website desk after a restart** (`adk-website`): the device the setup code paired is
+  saved with the desk, so a restarted site still admits it for onboarding (A-I20).
+
+- **The weekly review's channel summary in plain words** (`adk-website`):
+  `WeeklyReview::summary` sends sentences such as "The freshness job earned more freedom; it is
+  your decision whether to give it" instead of "1 promotion offer(s)" (spec 3.5 §7.21).
+
+- **The website template's edge signs with the delegated keys** (`cargo-adk`): the edge reads
+  `data/keys/card.jwk` (and `receipt.jwk`), made on its first start, instead of a new key per
+  process, so `adk-rust awp keys delegate --scope card,receipt` covers what it signs (spec 3.5
+  D-11).
+
+- **Composing a weekly review leaves its alarms waiting** (`adk-website`):
+  `ReviewComposer::compose` reads the alarms that wait for the review and `send` clears the
+  ones the sent review carried, so composing on the web home no longer takes them from the
+  weekly digest (spec 3.5 §7.21).
+
+- **An agency's sites under `adk-rust website`** (`adk-website`, `adk-cli`): `status`,
+  `review`, `charter` and `jobs` on a site listed in an `agency.toml` read the agency's
+  `data/kernel.db`, where the served sites run (`ProjectPaths::kernel_database`), and
+  promotions grant their rules there (A-I22). `website new` prints the site's own name.
+
+- **A killed Windows process tree has exited before the call returns** (`adk-sandbox`,
+  `adk-devtools`, `adk-tool`): `TerminateJobObject` only starts termination, so a process
+  a job ended could still complete a write it had in flight after `bash` returned from a
+  timeout or a dropped call. `JobObject::active_processes`, `terminate_and_wait` and
+  `terminate_and_wait_async` wait, for at most `JobObject::TERMINATION_WAIT` (2 s), until
+  every process in the job has exited: each is held open from before the termination and
+  waited on, since a terminated process leaves the job's active count before it exits. `bash`'s timeout, shell-exit and drop paths, `McpServerManager`'s stdio
+  transport and `WindowsEnforcer::run_confined` use them, and log a warning when a process
+  outlasts the wait. Spec 3.2 §10 W1, W5.
+
+- **`adk-rust up` runs as a Windows service again** (`adk-cli`): the service dispatcher's thread
+  has the executable's 1 MiB stack, and a debug build of `up` — which since the harness manifest
+  builds the command tree at start — overflowed it, so the service crashed before its pipe
+  answered and restarted. The service's work now runs on a thread with the 8 MiB stack the
+  other commands run on.
+
+- **Workflow sub-agents author their own tool results** (`adk-agent`): under a
+  `SequentialAgent`, `ParallelAgent`, or `LoopAgent`, an `LlmAgent` authored its tool results
+  and tool-started events with the workflow's name instead of its own. They are authored by
+  the agent that issued the call, so a call and its result share an author in the session and
+  a resumed held call's result releases its hold.
 
 ## [2.3.0] - 2026-10-09
 
