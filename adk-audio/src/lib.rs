@@ -63,6 +63,9 @@ pub mod mlx;
 #[cfg(feature = "onnx")]
 pub mod onnx;
 
+#[cfg(any(feature = "onnx", feature = "mlx"))]
+pub(crate) mod pcm;
+
 #[cfg(feature = "livekit")]
 pub mod bridge;
 
