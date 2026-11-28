@@ -1,0 +1,62 @@
+name: Release Dry Run
+
+# Packages every publishable crate and compiles each one from its packaged tarball
+# (`cargo publish --workspace --dry-run`), the one check that proves what crates.io would
+# receive builds. Nothing is uploaded and no registry token is used.
+#
+# Runs on demand (`gh workflow run release-dry-run.yml --ref <branch>`) and on a pull
+# request that changes `CHANGELOG.md`, which only a release-preparation pull request does,
+# or the publish task itself. Not branch-protection-required.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'CHANGELOG.md'
+      - 'xtask/**'
+      - '.github/workflows/release-dry-run.yml'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+concurrency:
+  group: release-dry-run-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  publish-dry-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+    # Verifying 51 packaged crates needs more disk than the runner image leaves free.
+    - name: Free disk space
+      run: |
+        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+        df -h /
+
+    # No build cache: each crate is compiled from its tarball under target/package, which
+    # no other job produces or restores.
+    - name: Setup Rust
+      uses: ./.github/actions/setup-rust
+      with:
+        enable-cache: 'false'
+
+    - name: Check publish order and release statements
+      run: |
+        bash scripts/check-publish-order.sh
+        bash scripts/check-release-consistency.sh
+
+    - name: Package and verify every crate
+      run: cargo xtask publish --dry-run
+
+    - name: Report disk use
+      if: always()
+      run: df -h /
