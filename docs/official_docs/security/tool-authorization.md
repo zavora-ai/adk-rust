@@ -1599,11 +1599,27 @@ scheduling, and a durable run the switch refuses after it made a call parks at i
 model-call boundary — the refused calls of its batch answered `not run` — and resumes on
 unfreeze. See [Server](../deployment/server.md#kill-switch).
 
+`adk-acp` attaches a control on both ACP paths:
+
+| Path | Control |
+|------|---------|
+| ACP server — an editor prompts an ADK-Rust agent | Every turn's `Runner` shares `AcpServerConfig::governance`; `AcpServerConfigBuilder::governance` shares the operator's. See [ACP server](../acp/server.md#kill-switch) |
+| ACP tool server — an external ACP agent calls ADK-Rust tools over MCP over ACP | Each call runs through `authorize_tool_call` and the action ledger under `AcpToolServer::run_config`, which carries the server's own control, `AcpToolServer::governance`. A frozen control answers the call `not run`; a held call with no approver is refused. See [ACP client](../acp/client.md#govern-the-agents-calls) |
+
 Realtime tool calls go through the same governed path, configured or not — see
 [Realtime Tools](../realtime/tools.md#the-governed-path). `RealtimeRunner` and
 `IntegratedRealtimeRunner` each have a kill switch too, reachable through `governance()` on the
 runner and shared with `governance(control)` on its builder; a freeze stops the next call of a
 session that is already open, and `RealtimeRunner::run` ends with the error.
+
+Calls that `adk-tool`'s MCP server (`McpServer`) serves go through the same governed path by
+default: its `GovernedExecutor` runs each one under the `RunConfig` passed to
+`McpServerBuilder::tool_governance`, whose `governance(control)` attaches the switch. A frozen
+control refuses the call with `governance.frozen`, a server with no config or no `tool_policy`
+refuses every call, and an approval-required call with no approval store or handler is refused
+with `mcp.server.no_approver`, since the MCP client never decides a confirmation.
+`UngovernedExecutor` is the explicit opt-out — see
+[Publish an MCP server](../mcp/server.md#governed-calls).
 
 ## Realtime Sessions
 
