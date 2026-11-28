@@ -13,13 +13,18 @@
 
 #![cfg(feature = "mlx")]
 
-use adk_audio::MlxSttProvider;
+use adk_audio::{LocalModelRegistry, MlxSttConfig, MlxSttProvider};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "downloads mlx-community/whisper-large-v3-turbo (about 1.6 GB)"]
 async fn default_model_loads() {
-    assert!(
-        MlxSttProvider::default_whisper().await.is_ok(),
-        "default Whisper model should inspect checkpoint and resolve tokenizer"
-    );
+    let result = match std::env::var("ADK_AUDIO_MODEL_DIR") {
+        Ok(dir) => {
+            let registry = LocalModelRegistry::new(dir);
+            MlxSttProvider::new(MlxSttConfig::default(), &registry).await
+        }
+        Err(_) => MlxSttProvider::default_whisper().await,
+    };
+    let _stt =
+        result.expect("default Whisper model should inspect checkpoint and resolve tokenizer");
 }

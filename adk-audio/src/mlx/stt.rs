@@ -207,9 +207,10 @@ mod tests {
 
         let header =
             br#"{"encoder.conv1.weight":{"dtype":"F16","shape":[1],"data_offsets":[0,2]}}"#;
-        let mut weights = Vec::with_capacity(8 + header.len());
+        let mut weights = Vec::with_capacity(8 + header.len() + 2);
         weights.extend_from_slice(&(header.len() as u64).to_le_bytes());
         weights.extend_from_slice(header);
+        weights.extend_from_slice(&[0u8, 0u8]);
         std::fs::write(model_dir.join("weights.safetensors"), weights).unwrap();
 
         tokenizers::Tokenizer::new(tokenizers::models::bpe::BPE::default())
