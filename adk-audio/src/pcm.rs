@@ -1,10 +1,24 @@
 //! Shared PCM downmix and 16 kHz resampling utilities for ONNX and MLX STT backends.
 
 /// Target sample rate for Whisper and Moonshine STT models.
+#[cfg_attr(
+    not(any(
+        feature = "whisper-onnx",
+        feature = "distil-whisper",
+        feature = "moonshine",
+        all(feature = "mlx", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
 const TARGET_SAMPLE_RATE: u32 = 16_000;
 
 /// Downmix multi-channel PCM-16 LE bytes to mono `f32` samples scaled by `1.0 / 32768.0`,
 /// writing into `out` without reallocating when its capacity suffices.
+// Only consumed outside tests by the Apple Silicon MLX Whisper backend.
+#[cfg_attr(
+    not(all(feature = "mlx", target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 pub(crate) fn pcm16_to_f32_mono_into(data: &[u8], channels: u8, out: &mut Vec<f32>) {
     out.clear();
     if channels == 0 {
@@ -28,6 +42,16 @@ pub(crate) fn pcm16_to_f32_mono_into(data: &[u8], channels: u8, out: &mut Vec<f3
 
 /// Resample mono `f32` audio samples to 16 kHz using linear interpolation,
 /// writing into `out` without reallocating when its capacity suffices.
+// Consumed outside tests by ONNX STT (via `resample_to_16khz`) and Apple Silicon MLX Whisper.
+#[cfg_attr(
+    not(any(
+        feature = "whisper-onnx",
+        feature = "distil-whisper",
+        feature = "moonshine",
+        all(feature = "mlx", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn resample_to_16khz_into(input: &[f32], source_rate: u32, out: &mut Vec<f32>) {
     out.clear();
     if source_rate == TARGET_SAMPLE_RATE {
@@ -64,6 +88,7 @@ pub(crate) fn resample_to_16khz_into(input: &[f32], source_rate: u32, out: &mut 
 ///
 /// If `channels <= 1`, returns a clone of the input. Otherwise averages each
 /// group of `channels` samples using integer division.
+// Only consumed outside tests by the ONNX STT backends.
 #[cfg_attr(
     not(any(feature = "whisper-onnx", feature = "distil-whisper", feature = "moonshine")),
     allow(dead_code)
@@ -89,6 +114,7 @@ pub(crate) fn downmix_to_mono(samples: &[i16], channels: u8) -> Vec<i16> {
 ///
 /// If `source_rate` is already 16 000, returns a clone. Otherwise performs
 /// sample-rate conversion via linear interpolation between adjacent samples.
+// Only consumed outside tests by the ONNX STT backends.
 #[cfg_attr(
     not(any(feature = "whisper-onnx", feature = "distil-whisper", feature = "moonshine")),
     allow(dead_code)
@@ -142,6 +168,80 @@ mod tests {
         let mut out = Vec::new();
         pcm16_to_f32_mono_into(&bytes, 2, &mut out);
         assert_eq!(out, vec![0.0_f32, 32767.0_f32 / 32768.0_f32]);
+    }
+
+    #[test]
+    fn pcm16_channels_zero_clears_out() {
+        let mut out = vec![42.0_f32, -1.0];
+        pcm16_to_f32_mono_into(&[1, 2, 3, 4], 0, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn pcm16_mono_single_channel() {
+        let samples: [i16; 3] = [-32768, 0, 16384];
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut out = vec![99.0_f32];
+        pcm16_to_f32_mono_into(&bytes, 1, &mut out);
+        assert_eq!(out, vec![-1.0_f32, 0.0_f32, 0.5_f32]);
+    }
+
+    #[test]
+    fn pcm16_odd_trailing_bytes_dropped() {
+        let samples: [i16; 2] = [16384, -16384];
+        let mut mono_bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        mono_bytes.push(0x7f); // 5 bytes for ch = 1: 2 full samples + 1 trailing byte
+        let mut out = vec![9.0_f32];
+        pcm16_to_f32_mono_into(&mono_bytes, 1, &mut out);
+        assert_eq!(out, vec![0.5_f32, -0.5_f32]);
+
+        // 6 bytes for ch = 2 (frame_bytes = 4): 1 full stereo frame + 2 trailing bytes
+        let mut stereo_bytes = mono_bytes[..4].to_vec();
+        stereo_bytes.extend_from_slice(&8192_i16.to_le_bytes());
+        pcm16_to_f32_mono_into(&stereo_bytes, 2, &mut out);
+        assert_eq!(out, vec![0.0_f32]);
+
+        // Sub-frame trailing bytes only (n_frames == 0) clears pre-filled out
+        pcm16_to_f32_mono_into(&[0xff], 1, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn pcm16_empty_input_clears_prefilled_out() {
+        let mut out = vec![1.0_f32, 2.0, 3.0];
+        pcm16_to_f32_mono_into(&[], 2, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn resample_into_empty_and_zero_rate_clear_prefilled_out() {
+        let mut out = vec![1.0_f32, 2.0];
+        resample_to_16khz_into(&[], 48_000, &mut out);
+        assert!(out.is_empty());
+
+        out.extend_from_slice(&[3.0, 4.0]);
+        resample_to_16khz_into(&[], 16_000, &mut out);
+        assert!(out.is_empty());
+
+        out.extend_from_slice(&[5.0, 6.0]);
+        resample_to_16khz_into(&[0.25, 0.5, 0.75], 0, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn resample_into_16khz_passthrough() {
+        let input = [0.125_f32, -0.5, 0.875];
+        let mut out = vec![99.0_f32];
+        resample_to_16khz_into(&input, 16_000, &mut out);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn resample_into_single_sample_downsample_zero_output_len() {
+        // 1 sample at 48 kHz -> (1.0 / 3.0).round() == 0 -> output_len == 0
+        let mut out = vec![7.0_f32, 8.0];
+        resample_to_16khz_into(&[0.5_f32], 48_000, &mut out);
+        assert!(out.is_empty());
     }
 
     #[test]

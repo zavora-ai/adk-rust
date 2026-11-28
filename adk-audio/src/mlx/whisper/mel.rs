@@ -3,7 +3,8 @@
 use mlx_rs::ops::indexing::TryIndexOp;
 use mlx_rs::{Array, ops};
 
-use crate::error::{AudioError, AudioResult};
+use super::{mlx_err, stt_error};
+use crate::error::AudioResult;
 use crate::mlx::filters::{HOP_LENGTH, N_FFT, N_FREQS, hann_periodic, mel_filterbank};
 
 /// 30 s window at 16 kHz.
@@ -12,10 +13,6 @@ pub(crate) const N_SAMPLES: usize = 480_000;
 pub(crate) const N_FRAMES: usize = 3_000;
 /// Centred STFT frames over the reflect-padded window (`N_FRAMES + 1`).
 const N_STFT_FRAMES: usize = N_FRAMES + 1;
-
-fn mlx_error(context: &str, err: impl std::fmt::Display) -> AudioError {
-    AudioError::Stt { provider: "MLX".into(), message: format!("{context}: {err}") }
-}
 
 /// Device-resident Whisper front end: Hann window and transposed mel filters.
 pub(crate) struct MelFrontend {
@@ -37,12 +34,12 @@ impl MelFrontend {
     /// `n_mels` ∈ {80, 128}.
     pub fn new(n_mels: usize) -> AudioResult<Self> {
         if !matches!(n_mels, 80 | 128) {
-            return Err(mlx_error("MelFrontend::new", format!("unsupported n_mels {n_mels}")));
+            return Err(stt_error(format!("MelFrontend::new: unsupported n_mels {n_mels}")));
         }
         let window = Array::from_slice(&hann_periodic(N_FFT), &[N_FFT as i32]);
         let filters = Array::from_slice(&mel_filterbank(n_mels), &[n_mels as i32, N_FREQS as i32])
             .transpose()
-            .map_err(|e| mlx_error("transpose mel filters", e))?;
+            .map_err(mlx_err("transpose mel filters"))?;
 
         let left: Vec<i32> = (1..=PAD as i32).rev().collect();
         let last = N_SAMPLES as i32 - 1;
@@ -52,7 +49,7 @@ impl MelFrontend {
 
         // Materialise everything on the device once, not on the first call.
         mlx_rs::transforms::eval([&window, &filters, &reflect_left, &reflect_right])
-            .map_err(|e| mlx_error("upload mel front end", e))?;
+            .map_err(mlx_err("upload mel front end"))?;
         Ok(Self { window, filters, reflect_left, reflect_right })
     }
 
@@ -67,44 +64,43 @@ impl MelFrontend {
     /// one before the mel projection (so it never affects the `max - 8` clamp).
     pub fn log_mel(&self, window_pcm: &Array) -> AudioResult<Array> {
         if window_pcm.shape() != [N_SAMPLES as i32] {
-            return Err(mlx_error(
-                "log_mel",
-                format!("expected PCM shape [{N_SAMPLES}], got {:?}", window_pcm.shape()),
-            ));
+            return Err(stt_error(format!(
+                "log_mel: expected PCM shape [{N_SAMPLES}], got {:?}",
+                window_pcm.shape()
+            )));
         }
-        let err = |ctx: &'static str| move |e: mlx_rs::error::Exception| mlx_error(ctx, e);
 
-        let left = window_pcm.take(&self.reflect_left).map_err(err("reflect pad"))?;
-        let right = window_pcm.take(&self.reflect_right).map_err(err("reflect pad"))?;
+        let left = window_pcm.take(&self.reflect_left).map_err(mlx_err("reflect pad"))?;
+        let right = window_pcm.take(&self.reflect_right).map_err(mlx_err("reflect pad"))?;
         let padded =
-            ops::concatenate(&[&left, window_pcm, &right], 0).map_err(err("reflect pad"))?;
+            ops::concatenate(&[&left, window_pcm, &right], 0).map_err(mlx_err("reflect pad"))?;
 
         let frames = padded
             .as_strided(&[N_STFT_FRAMES as i32, N_FFT as i32][..], &[HOP_LENGTH as i64, 1][..], 0)
-            .map_err(err("frame"))?
+            .map_err(mlx_err("frame"))?
             .multiply(&self.window)
-            .map_err(err("window"))?;
+            .map_err(mlx_err("window"))?;
         let power = mlx_rs::fft::rfft(&frames, N_FFT as i32, -1)
             .and_then(|spec| spec.abs())
             .and_then(|mag| mag.square())
             .and_then(|pow| pow.try_index(0..N_FRAMES as i32))
-            .map_err(err("stft"))?;
+            .map_err(mlx_err("stft"))?;
 
         let log_spec = power
             .matmul(&self.filters)
             .and_then(|mel| ops::maximum(&mel, Array::from_f32(1e-10)))
             .and_then(|mel| mel.log10())
-            .map_err(err("log mel"))?;
+            .map_err(mlx_err("log mel"))?;
         let floor = log_spec
             .max(None)
             .and_then(|m| m.subtract(Array::from_f32(8.0)))
-            .map_err(err("dynamic range"))?;
+            .map_err(mlx_err("dynamic range"))?;
         let n_mels = self.filters.shape()[1];
         ops::maximum(&log_spec, &floor)
             .and_then(|x| x.add(Array::from_f32(4.0)))
             .and_then(|x| x.divide(Array::from_f32(4.0)))
             .and_then(|x| x.reshape(&[1, N_FRAMES as i32, n_mels]))
-            .map_err(err("normalise"))
+            .map_err(mlx_err("normalise"))
     }
 }
 

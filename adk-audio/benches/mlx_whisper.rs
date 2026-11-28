@@ -44,7 +44,9 @@ mod apple {
 
     struct CachedModel {
         model_dir: PathBuf,
-        registry_dir: PathBuf,
+        /// Registry root whose `<MODEL_ID>` directory contains both weights and
+        /// `tokenizer.json`, guaranteeing `MlxSttProvider::new` runs offline.
+        registry_dir: Option<PathBuf>,
         _staging: Option<TempDir>,
     }
 
@@ -82,13 +84,60 @@ mod apple {
         None
     }
 
-    fn has_offline_tokenizer(model_dir: &Path) -> bool {
-        if model_dir.join("tokenizer.json").is_file() {
-            return true;
+    fn cached_fallback_tokenizer() -> Option<PathBuf> {
+        let hub = hf_hub_cache_dir()?;
+        let snap = hf_snapshot_dir(&hub, FALLBACK_TOKENIZER_REPO)?;
+        let tok = snap.join("tokenizer.json");
+        tok.is_file().then_some(tok)
+    }
+
+    /// Stages `source_dir` entries plus an offline `tokenizer.json` into a
+    /// `LocalModelRegistry`-shaped temp directory so `MlxSttProvider::new`
+    /// resolves completely offline without calling HuggingFace's API.
+    fn stage_into_temp_registry(source_dir: &Path) -> Option<(PathBuf, TempDir)> {
+        let staging_root =
+            std::env::temp_dir().join(format!("adk-audio-mlx-bench-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&staging_root);
+        let guard = TempDir(staging_root.clone());
+        let staged_model = staging_root.join(MODEL_ID.replace('/', "--"));
+        fs::create_dir_all(&staged_model).ok()?;
+
+        for entry in fs::read_dir(source_dir).ok()?.flatten() {
+            let file_name = entry.file_name();
+            symlink(entry.path(), staged_model.join(file_name)).ok()?;
         }
-        hf_hub_cache_dir()
-            .and_then(|hub| hf_snapshot_dir(&hub, FALLBACK_TOKENIZER_REPO))
-            .is_some_and(|snap| snap.join("tokenizer.json").is_file())
+        if !staged_model.join("tokenizer.json").is_file() {
+            let tok = cached_fallback_tokenizer()?;
+            symlink(tok, staged_model.join("tokenizer.json")).ok()?;
+        }
+        if !staged_model.join("tokenizer.json").is_file() {
+            return None;
+        }
+        Some((staging_root, guard))
+    }
+
+    fn cached_from_local_registry(
+        model_dir: PathBuf,
+        registry_dir: PathBuf,
+    ) -> Option<CachedModel> {
+        if !has_weights(&model_dir) {
+            return None;
+        }
+        if model_dir.join("tokenizer.json").is_file() {
+            return Some(CachedModel {
+                model_dir,
+                registry_dir: Some(registry_dir),
+                _staging: None,
+            });
+        }
+        match stage_into_temp_registry(&model_dir) {
+            Some((staged_root, guard)) => Some(CachedModel {
+                model_dir,
+                registry_dir: Some(staged_root),
+                _staging: Some(guard),
+            }),
+            None => Some(CachedModel { model_dir, registry_dir: None, _staging: None }),
+        }
     }
 
     /// Resolves `mlx-community/whisper-tiny-fp16` purely from local caches so
@@ -97,21 +146,15 @@ mod apple {
         if let Ok(dir) = std::env::var("ADK_AUDIO_MODEL_DIR") {
             let registry = LocalModelRegistry::new(&dir);
             let model_dir = registry.model_path(MODEL_ID);
-            return has_weights(&model_dir).then(|| CachedModel {
-                model_dir,
-                registry_dir: PathBuf::from(dir),
-                _staging: None,
-            });
+            return cached_from_local_registry(model_dir, PathBuf::from(dir));
         }
 
         let default_registry = LocalModelRegistry::default();
         let default_dir = default_registry.model_path(MODEL_ID);
-        if has_weights(&default_dir) {
-            return Some(CachedModel {
-                model_dir: default_dir,
-                registry_dir: default_registry.cache_dir().clone(),
-                _staging: None,
-            });
+        if let Some(cached) =
+            cached_from_local_registry(default_dir, default_registry.cache_dir().clone())
+        {
+            return Some(cached);
         }
 
         let hub_dir = hf_hub_cache_dir()?;
@@ -120,32 +163,14 @@ mod apple {
             return None;
         }
 
-        // Stage symlinks into a LocalModelRegistry-shaped directory so
-        // `MlxSttProvider::new` resolves offline without calling HuggingFace's API.
-        let staging_root =
-            std::env::temp_dir().join(format!("adk-audio-mlx-bench-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&staging_root);
-        let staged_model = staging_root.join(MODEL_ID.replace('/', "--"));
-        fs::create_dir_all(&staged_model).ok()?;
-
-        for entry in fs::read_dir(&snap).ok()?.flatten() {
-            let file_name = entry.file_name();
-            symlink(entry.path(), staged_model.join(file_name)).ok()?;
+        match stage_into_temp_registry(&snap) {
+            Some((staged_root, guard)) => Some(CachedModel {
+                model_dir: snap,
+                registry_dir: Some(staged_root),
+                _staging: Some(guard),
+            }),
+            None => Some(CachedModel { model_dir: snap, registry_dir: None, _staging: None }),
         }
-        if !staged_model.join("tokenizer.json").exists()
-            && let Some(tok_snap) = hf_snapshot_dir(&hub_dir, FALLBACK_TOKENIZER_REPO)
-        {
-            let tok = tok_snap.join("tokenizer.json");
-            if tok.is_file() {
-                let _ = symlink(tok, staged_model.join("tokenizer.json"));
-            }
-        }
-
-        Some(CachedModel {
-            model_dir: snap,
-            registry_dir: staging_root.clone(),
-            _staging: Some(TempDir(staging_root)),
-        })
     }
 
     /// Loads `03-james-semver.wav` and tiles its PCM-16 frames to an exact 30 s clip.
@@ -236,19 +261,19 @@ mod apple {
 
         match &cached {
             Some(model) => {
-                if !has_offline_tokenizer(&model.model_dir) {
+                let Some(registry_dir) = &model.registry_dir else {
                     eprintln!(
                         "skipping mlx_whisper/transcribe_30s: cached {MODEL_ID} has no offline \
                          tokenizer.json ({FALLBACK_TOKENIZER_REPO} not in Hugging Face cache)"
                     );
                     return;
-                }
+                };
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
                     .enable_all()
                     .build()
                     .expect("tokio runtime");
-                let registry = LocalModelRegistry::new(&model.registry_dir);
+                let registry = LocalModelRegistry::new(registry_dir);
                 let config = MlxSttConfig { model_id: MODEL_ID.into(), ..Default::default() };
                 let stt = rt
                     .block_on(MlxSttProvider::new(config, &registry))

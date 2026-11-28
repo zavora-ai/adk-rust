@@ -297,7 +297,10 @@ impl Engine {
         if req.sample_rate == 0 {
             return Err(stt_error("invalid sample rate 0 Hz"));
         }
-        let frames = req.pcm.len().checked_div(2 * req.channels as usize).unwrap_or(0);
+        if req.channels == 0 {
+            return Err(stt_error("invalid channel count 0"));
+        }
+        let frames = req.pcm.len() / (2 * req.channels as usize);
         if frames == 0 {
             return Err(stt_error("empty audio input"));
         }
@@ -550,6 +553,8 @@ pub(crate) mod tests {
         assert_stt_error(result, "empty audio input");
         let result = worker.transcribe(pcm16(chirp(0.2)), 0, 1, None).await;
         assert_stt_error(result, "invalid sample rate 0 Hz");
+        let result = worker.transcribe(pcm16(chirp(0.2)), SAMPLE_RATE, 0, None).await;
+        assert_stt_error(result, "invalid channel count 0");
     }
 
     #[tokio::test]
