@@ -7,11 +7,11 @@
 //!
 //! Requires the `mlx` feature flag.
 
-#[allow(dead_code)] // used from Task 3 onward
 mod checkpoint;
 mod config;
 mod mel;
 mod stt;
+mod tokenizer;
 mod tts;
 
 pub use config::{MlxQuantization, MlxSttConfig, MlxTtsConfig};

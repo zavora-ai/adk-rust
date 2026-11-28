@@ -10,7 +10,9 @@ use crate::frame::AudioFrame;
 use crate::registry::LocalModelRegistry;
 use crate::traits::{SttOptions, SttProvider, Transcript};
 
+use super::checkpoint::{self, Checkpoint, WhisperDims};
 use super::config::MlxSttConfig;
+use super::tokenizer;
 
 /// MLX-based STT provider using Metal GPU on Apple Silicon.
 ///
@@ -21,6 +23,8 @@ pub struct MlxSttProvider {
     config: MlxSttConfig,
     #[allow(dead_code)]
     model_path: std::path::PathBuf,
+    #[allow(dead_code)] // Used when full inference is wired
+    checkpoint: Checkpoint,
     #[allow(dead_code)] // Used when full inference is wired
     tokenizer: tokenizers::Tokenizer,
 }
@@ -43,6 +47,21 @@ impl MlxSttProvider {
         Self {
             config: MlxSttConfig::default(),
             model_path: std::path::PathBuf::from("/tmp/model"),
+            checkpoint: Checkpoint {
+                dims: WhisperDims {
+                    n_mels: 80,
+                    n_audio_ctx: 1500,
+                    n_audio_state: 384,
+                    n_audio_head: 6,
+                    n_audio_layer: 4,
+                    n_vocab: 51865,
+                    n_text_ctx: 448,
+                    n_text_state: 384,
+                    n_text_head: 6,
+                    n_text_layer: 4,
+                },
+                weights: std::path::PathBuf::from("/tmp/model/weights.safetensors"),
+            },
             tokenizer: tokenizers::Tokenizer::new(tokenizers::models::bpe::BPE::default()),
         }
     }
@@ -50,22 +69,15 @@ impl MlxSttProvider {
     /// Load model from HuggingFace Hub or local cache.
     pub async fn new(config: MlxSttConfig, registry: &LocalModelRegistry) -> AudioResult<Self> {
         let model_path = registry.get_or_download(&config.model_id).await?;
-        let tokenizer = Self::load_tokenizer(&model_path)?;
-        Ok(Self { config, model_path, tokenizer })
+        let checkpoint = checkpoint::inspect(&model_path)?;
+        let tokenizer = tokenizer::resolve_tokenizer(&model_path, &checkpoint.dims).await?;
+        Ok(Self { config, model_path, checkpoint, tokenizer })
     }
 
     /// Convenience: load default Whisper large-v3-turbo with default registry.
     pub async fn default_whisper() -> AudioResult<Self> {
         let registry = LocalModelRegistry::default();
         Self::new(MlxSttConfig::default(), &registry).await
-    }
-
-    fn load_tokenizer(model_path: &std::path::Path) -> AudioResult<tokenizers::Tokenizer> {
-        let tokenizer_path = model_path.join("tokenizer.json");
-        tokenizers::Tokenizer::from_file(&tokenizer_path).map_err(|e| AudioError::Stt {
-            provider: "MLX".into(),
-            message: format!("failed to load tokenizer: {e}"),
-        })
     }
 }
 
@@ -141,11 +153,7 @@ mod tests {
 
     #[tokio::test]
     async fn transcribe_stream_returns_explicit_unimplemented_error() {
-        let provider = MlxSttProvider {
-            config: MlxSttConfig::default(),
-            model_path: std::path::PathBuf::from("/tmp/model"),
-            tokenizer: tokenizers::Tokenizer::new(tokenizers::models::bpe::BPE::default()),
-        };
+        let provider = MlxSttProvider::with_dummy();
 
         let result = provider
             .transcribe_stream(Box::pin(futures::stream::empty()), &SttOptions::default())
@@ -159,5 +167,77 @@ mod tests {
             Err(err) => panic!("unexpected audio error: {err}"),
             Ok(_) => panic!("expected explicit STT error"),
         }
+    }
+
+    struct TempCache {
+        cache_dir: std::path::PathBuf,
+    }
+
+    impl TempCache {
+        fn new(name: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let cache_dir = std::env::temp_dir()
+                .join(format!("adk-audio-mlx-stt-{}-{name}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&cache_dir);
+            std::fs::create_dir_all(&cache_dir).unwrap();
+            Self { cache_dir }
+        }
+
+        fn model_dir(&self, slug: &str) -> std::path::PathBuf {
+            let dir = self.cache_dir.join(slug);
+            std::fs::create_dir_all(&dir).unwrap();
+            let cfg = r#"{"n_mels":80,"n_audio_ctx":1500,"n_audio_state":384,"n_audio_head":6,"n_audio_layer":4,"n_vocab":51865,"n_text_ctx":448,"n_text_state":384,"n_text_head":6,"n_text_layer":4}"#;
+            std::fs::write(dir.join("config.json"), cfg).unwrap();
+            dir
+        }
+    }
+
+    impl Drop for TempCache {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.cache_dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn new_loads_local_checkpoint_and_tokenizer() {
+        let cache = TempCache::new("ok");
+        let model_dir = cache.model_dir("test-org--whisper-tiny");
+
+        let header =
+            br#"{"encoder.conv1.weight":{"dtype":"F16","shape":[1],"data_offsets":[0,2]}}"#;
+        let mut weights = Vec::with_capacity(8 + header.len());
+        weights.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        weights.extend_from_slice(header);
+        std::fs::write(model_dir.join("weights.safetensors"), weights).unwrap();
+
+        tokenizers::Tokenizer::new(tokenizers::models::bpe::BPE::default())
+            .save(model_dir.join("tokenizer.json"), false)
+            .unwrap();
+
+        let registry = LocalModelRegistry::new(&cache.cache_dir);
+        let config =
+            MlxSttConfig { model_id: "test-org/whisper-tiny".into(), ..Default::default() };
+
+        let provider = MlxSttProvider::new(config, &registry).await.expect("new should succeed");
+        assert_eq!(provider.checkpoint.dims.n_vocab, 51865);
+        assert!(provider.checkpoint.weights.ends_with("weights.safetensors"));
+    }
+
+    #[tokio::test]
+    async fn new_rejects_npz_checkpoint() {
+        let cache = TempCache::new("npz");
+        let model_dir = cache.model_dir("test-org--whisper-npz");
+        std::fs::write(model_dir.join("weights.npz"), b"PK\x03\x04").unwrap();
+
+        let registry = LocalModelRegistry::new(&cache.cache_dir);
+        let config = MlxSttConfig { model_id: "test-org/whisper-npz".into(), ..Default::default() };
+
+        let err = match MlxSttProvider::new(config, &registry).await {
+            Err(err) => err,
+            Ok(_) => panic!("npz must fail"),
+        };
+        assert!(err.to_string().contains("weights.npz"), "err: {err}");
     }
 }
