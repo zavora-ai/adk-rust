@@ -28,6 +28,7 @@ async-trait = { workspace = true }
 async-stream = { workspace = true }
 futures = { workspace = true }
 tokio = { version = "1", features = ["sync", "rt", "macros", "time"] }
+serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }

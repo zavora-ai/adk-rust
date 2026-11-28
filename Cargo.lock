@@ -207,6 +207,7 @@ dependencies = [
  "proptest",
  "qwen_tts",
  "reqwest 0.13.5",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokenizers 0.22.2",
