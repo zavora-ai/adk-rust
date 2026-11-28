@@ -43,7 +43,7 @@ fn read_config(model_dir: &Path) -> AudioResult<WhisperDims> {
     let value: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|e| mlx_error(format!("failed to parse {}: {e}", config_path.display())))?;
 
-    if value.as_object().is_some_and(|obj| obj.contains_key("quantization")) {
+    if value.as_object().is_some_and(|obj| obj.get("quantization").is_some_and(|v| !v.is_null())) {
         return Err(mlx_error(QUANTIZED_ERROR_MSG));
     }
 
@@ -94,6 +94,17 @@ fn check_safetensors_header(weights_path: &Path) -> AudioResult<()> {
         return Err(mlx_error(format!(
             "safetensors header too large ({header_len} bytes, max {MAX_SAFETENSORS_HEADER_BYTES}) \
              in {}",
+            weights_path.display()
+        )));
+    }
+
+    let file_len = file
+        .metadata()
+        .map_err(|e| mlx_error(format!("failed to stat {}: {e}", weights_path.display())))?
+        .len();
+    if header_len > file_len.saturating_sub(8) {
+        return Err(mlx_error(format!(
+            "safetensors header in {} is truncated",
             weights_path.display()
         )));
     }
@@ -330,5 +341,34 @@ mod tests {
         let err = inspect(dir.path()).expect_err("oversized header must be rejected");
         let msg = err.to_string();
         assert!(msg.contains("safetensors header too large"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn inspect_accepts_null_quantization() {
+        let dir = TempDir::new("null-quant");
+        let cfg = r#"{"n_mels":128,"n_audio_ctx":1500,"n_audio_state":1280,"n_audio_head":20,"n_audio_layer":32,"n_vocab":51866,"n_text_ctx":448,"n_text_state":1280,"n_text_head":20,"n_text_layer":4,"quantization":null}"#;
+        fs::write(dir.path().join("config.json"), cfg).unwrap();
+        write_fake_safetensors(
+            &dir.path().join("weights.safetensors"),
+            &simple_safetensors_header("encoder.conv1.weight"),
+        );
+
+        let ckpt = inspect(dir.path()).expect("null quantization should be accepted");
+        assert_eq!(ckpt.dims.n_mels, 128);
+        assert_eq!(ckpt.dims.n_vocab, 51866);
+    }
+
+    #[test]
+    fn inspect_rejects_truncated_header() {
+        let dir = TempDir::new("truncated");
+        fs::write(dir.path().join("config.json"), TURBO_CONFIG_JSON).unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&1024_u64.to_le_bytes());
+        bytes.extend_from_slice(b"{\"a\":1}");
+        fs::write(dir.path().join("weights.safetensors"), bytes).unwrap();
+
+        let err = inspect(dir.path()).expect_err("truncated header must be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("is truncated"), "unexpected error: {msg}");
     }
 }
