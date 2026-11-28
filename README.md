@@ -23,8 +23,8 @@ orchestration.
 > `adk-surface`, `adk-site`, `adk-drivers`, `adk-website`, `adk-vision`, and
 > `adk-vision-sam-codec` are new in 3.0.0.
 >
-> **Milestone:** ADK-Rust has crossed **500K total crates.io downloads** across
-> the workspace crates.
+> **Milestone:** ADK-Rust crossed **1M total crates.io downloads** across the workspace
+> crates on November 26, 2026.
 >
 > [What's new in 3.0](docs/official_docs/whats-new-3.0.md) lists every area the release adds.
 > Coming from 2.x: see the [2.x to 3.0 migration guide](docs/official_docs/migration/2.x-to-3.0.md)
