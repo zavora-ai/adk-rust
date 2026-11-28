@@ -363,6 +363,9 @@ impl TextDecoder {
         } else {
             Array::arange::<_, i32>(pos, end, None)?.reshape(&[1, t, 1])?
         };
+        // `[n_text_ctx, n_text_state]`, the 2-D view shape of each cache buffer.
+        let ctx_shape = self.positional_embedding.shape();
+        let rows2d = [ctx_shape[0], ctx_shape[1]];
         let mut x = self
             .token_embedding
             .take_axis(tokens, 0)?
@@ -373,10 +376,12 @@ impl TextDecoder {
             let q = attn.split_heads(&attn.query.forward(&h)?)?;
             cache.keys[l] = cache.keys[l].put_along_axis(&rows, attn.key.forward(&h)?, 1)?;
             cache.values[l] = cache.values[l].put_along_axis(&rows, attn.value.forward(&h)?, 1)?;
-            // `[0][0..end]` rather than `(.., 0..end, ..)`: mlx-rs's
-            // multi-axis index path heap-allocates, single-axis ones do not.
-            let k = attn.split_heads(&cache.keys[l].try_index(0)?.try_index(0..end)?)?;
-            let v = attn.split_heads(&cache.values[l].try_index(0)?.try_index(0..end)?)?;
+            // Read rows `0..end` as views: reshape `[1, N, S]` → `[N, S]`, then a
+            // single-axis slice. Not `(.., 0..end, ..)` (mlx-rs's multi-axis
+            // index path heap-allocates) and not `[0]` (a scalar index is a
+            // gather that copies the whole cache).
+            let k = attn.split_heads(&cache.keys[l].reshape(&rows2d)?.try_index(0..end)?)?;
+            let v = attn.split_heads(&cache.values[l].reshape(&rows2d)?.try_index(0..end)?)?;
             // Causal mask is bottom-right aligned, so it is also correct for
             // a multi-token step at `pos > 0`; a single token sees everything.
             x = x.add(attn.attend(&q, &k, &v, t > 1)?)?;
