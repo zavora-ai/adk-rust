@@ -1717,6 +1717,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is `Box<Message>`. Field access is unchanged; construction wraps the message in
   `Box::new`, and code that moves it out dereferences the box.
 
+- **Managed built-in tools run confined, and the `sandbox` feature is removed** (`adk-managed`):
+  `bash` and `code_execution` run under the platform's OS sandbox (Seatbelt on macOS,
+  bubblewrap on Linux) in a workspace of the session's own, and are refused with
+  `managed.builtin.sandbox_unavailable` where none runs, Windows included. `filesystem`
+  resolves every path inside that workspace and refuses one that escapes it, symbolic links
+  included; `read` and `write` return `adk-devtools`' `read_file` and `write_file` results.
+  To run the commands on the host as before, pass
+  `with_builtin_tools(BuiltinTools::unsafe_unconfined_host())`. `adk-sandbox` now always links,
+  so drop `sandbox` from the dependency's features; `with_sandbox` needs no feature.
+  `build_agent(def, model, sandbox)` becomes `build_agent(def, model, &BuiltinTools::default())`,
+  `ManagedBuiltinTool::new` takes a `BuiltinTools`, and `DefaultManagedAgentRuntime::sandbox()`
+  becomes `builtin_tools()`.
+
 ### Security
 
 - **A2A push notifications check the address they connect to** (`adk-server`, feature
@@ -2724,6 +2737,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and are recorded as accepted in `docs/security/DEPENDENCY-ADVISORIES.md`: neither enables
   the `aes-crypto` or `legacy-zip` features, and neither extracts or streams an archive at
   run time.
+
+- **Managed turns obey the operator's kill switch, tool policy and action ledger, and built-in
+  commands no longer run unconfined on the host** (`adk-managed`): every turn's `Runner` shares
+  the runtime's `GovernanceControl` — the operator's from `with_governance`, or the runtime's own
+  from `governance()` — so a freeze refuses new turns and stops a running one before its next
+  tool or model call. `with_tool_policy` and `with_action_ledger` reach every turn the same way.
+  Built-in `bash` and `code_execution` run under the OS sandbox with an allowlisted
+  environment, so a command no longer sees the runtime's provider keys or writes outside its
+  session's workspace.
 
 ### Added
 
