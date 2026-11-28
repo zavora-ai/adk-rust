@@ -5,7 +5,6 @@ const TARGET_SAMPLE_RATE: u32 = 16_000;
 
 /// Downmix multi-channel PCM-16 LE bytes to mono `f32` samples scaled by `1.0 / 32768.0`,
 /// writing into `out` without reallocating when its capacity suffices.
-#[allow(dead_code)] // used by MLX worker from Task 7
 pub(crate) fn pcm16_to_f32_mono_into(data: &[u8], channels: u8, out: &mut Vec<f32>) {
     out.clear();
     if channels == 0 {
@@ -29,7 +28,6 @@ pub(crate) fn pcm16_to_f32_mono_into(data: &[u8], channels: u8, out: &mut Vec<f3
 
 /// Resample mono `f32` audio samples to 16 kHz using linear interpolation,
 /// writing into `out` without reallocating when its capacity suffices.
-#[allow(dead_code)] // used by MLX worker from Task 7
 pub(crate) fn resample_to_16khz_into(input: &[f32], source_rate: u32, out: &mut Vec<f32>) {
     out.clear();
     if source_rate == TARGET_SAMPLE_RATE {

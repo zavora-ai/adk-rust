@@ -4,10 +4,6 @@
 //! `whisper/mlx_whisper/whisper.py`. Conv1d weights are MLX NLC layout
 //! `[out, kernel, in]`; linear weights are `[out, in]`.
 
-// The transcribe path that consumes the model lands in Task 7; until then
-// only the tests use most of it.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use mlx_rs::error::Exception;
 use mlx_rs::fast::{self, ScaledDotProductAttentionMask};
 use mlx_rs::ops::indexing::TryIndexOp;
@@ -458,6 +454,8 @@ impl Whisper {
 
     /// Random f32 model for tests and allocation probes; never for inference.
     #[doc(hidden)]
+    // Non-test caller is the Task 8 allocation bench.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn random(dims: WhisperDims, seed: u64) -> AudioResult<Self> {
         let mut init = random_init(seed);
         let mut created = Vec::new();
@@ -548,6 +546,7 @@ impl Whisper {
 /// Deterministic random weights (one PRNG key per tensor): `N(1, 0.02)` for
 /// LayerNorm scales, `N(0, 0.02)` for biases, `N(0, 1)` for embeddings and
 /// `N(0, 1/fan_in)` for linear/conv weights.
+#[cfg_attr(not(test), allow(dead_code))] // only `Whisper::random` (see there)
 pub(super) fn random_init(seed: u64) -> impl FnMut(&str, &[i32]) -> AudioResult<Array> {
     let mut counter = 0u64;
     move |name, shape| {
@@ -571,7 +570,7 @@ pub(super) fn random_init(seed: u64) -> impl FnMut(&str, &[i32]) -> AudioResult<
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
 
     use mlx_rs::Array;
@@ -642,6 +641,20 @@ pub(super) mod tests {
     }
 
     fn random_saved_with(dims: WhisperDims, seed: u64, file: &TempFile, extra: &[&str]) -> Whisper {
+        save_random_with(dims, seed, &file.0, extra)
+    }
+
+    /// Writes a random model to `path` as an MLX Whisper safetensors checkpoint.
+    pub(crate) fn save_random(dims: WhisperDims, seed: u64, path: &std::path::Path) {
+        save_random_with(dims, seed, path, &[]);
+    }
+
+    fn save_random_with(
+        dims: WhisperDims,
+        seed: u64,
+        path: &std::path::Path,
+        extra: &[&str],
+    ) -> Whisper {
         let mut init = random_init(seed);
         let mut saved: Vec<(String, Array)> = Vec::new();
         let model = Whisper::build(dims, &mut |name, shape| {
@@ -654,7 +667,7 @@ pub(super) mod tests {
         for name in extra {
             saved.push(((*name).to_owned(), Array::from_slice(&[0.0f32], &[1])));
         }
-        Array::save_safetensors(saved.iter().map(|(n, a)| (n.as_str(), a)), None, &file.0).unwrap();
+        Array::save_safetensors(saved.iter().map(|(n, a)| (n.as_str(), a)), None, path).unwrap();
         model
     }
 

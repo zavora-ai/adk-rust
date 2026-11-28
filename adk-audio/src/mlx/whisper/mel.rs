@@ -1,9 +1,5 @@
 //! Whisper log-mel spectrogram on the MLX device.
 
-// The encoder/transcribe path that consumes `MelFrontend` lands in Task 7;
-// until then only the tests use it.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use mlx_rs::ops::indexing::TryIndexOp;
 use mlx_rs::{Array, ops};
 

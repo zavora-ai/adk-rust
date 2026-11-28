@@ -3,6 +3,7 @@
 pub(crate) mod decode;
 pub(crate) mod mel;
 pub(crate) mod model;
+pub(crate) mod worker;
 
 use crate::error::AudioError;
 

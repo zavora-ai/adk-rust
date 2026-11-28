@@ -1,8 +1,5 @@
 //! KV cache and greedy decoding for the MLX Whisper decoder.
 
-// The transcribe path that drives `greedy` lands in Task 7.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use mlx_rs::ops::indexing::{TryIndexOp, argmax_axis};
 use mlx_rs::{Array, Dtype};
 
