@@ -17,10 +17,20 @@ use super::tokenizer;
 /// MLX-based STT provider using Metal GPU on Apple Silicon.
 ///
 /// Runs Whisper models locally via `mlx-rs` with unified memory on a dedicated
-/// inference thread; requests are served one at a time in arrival order.
+/// inference thread; requests are served one at a time in arrival order, and
+/// callers beyond the queue wait asynchronously for a slot.
 /// Any sample rate and channel count is accepted: audio is downmixed and
 /// resampled to 16 kHz mono. Without `SttOptions::language` the audio is
-/// transcribed as English (no language detection).
+/// transcribed as English (no language detection); English-only (`*.en`)
+/// checkpoints ignore the language option.
+///
+/// Decoding is greedy and suppresses only the special tokens (start of
+/// transcript, language, task, no-speech) and timestamps; Whisper's
+/// non-speech symbol list and blank suppression are not applied.
+///
+/// If the inference thread dies (a panic inside MLX), the provider stays
+/// unusable: every later `transcribe` returns `MLX worker stopped`. Create a
+/// new provider to recover.
 pub struct MlxSttProvider {
     config: MlxSttConfig,
     checkpoint: Checkpoint,

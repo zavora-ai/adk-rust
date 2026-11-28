@@ -2,14 +2,14 @@
 //!
 //! MLX arrays, the KV cache and the host scratch buffers live on one OS thread
 //! (`adk-audio-mlx-whisper`); async callers hand it PCM over a bounded channel
-//! and await the transcript on a oneshot.
+//! (awaiting a free slot under load) and await the transcript on a oneshot.
 
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::mpsc;
 
 use bytes::Bytes;
 use mlx_rs::Array;
 use tokenizers::Tokenizer;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc as async_mpsc, oneshot};
 
 use super::decode::{DecodeScratch, KvCache, greedy};
 use super::mel::{MelFrontend, N_SAMPLES};
@@ -22,10 +22,11 @@ use crate::traits::Transcript;
 
 /// Whisper input sample rate.
 const SAMPLE_RATE: u32 = 16_000;
-/// Requests that may wait for the worker before `transcribe` reports it busy.
+/// Requests queued for the worker; further callers wait for a free slot.
 const QUEUE_DEPTH: usize = 32;
-/// Language used when the caller gives none. Whisper's own language detection
-/// is not run; pass `SttOptions::language` for non-English audio.
+/// Language used when the caller gives none (and always, for English-only
+/// models). Whisper's own language detection is not run; pass
+/// `SttOptions::language` for non-English audio.
 const DEFAULT_LANGUAGE: &str = "en";
 /// Initial capacity of the joined transcript buffer.
 const TEXT_CAPACITY: usize = 1024;
@@ -50,7 +51,7 @@ enum Job {
 /// Handle to the MLX Whisper inference thread. Dropping it stops the thread
 /// once queued requests are done.
 pub(crate) struct WhisperWorker {
-    tx: SyncSender<Job>,
+    tx: async_mpsc::Sender<Job>,
 }
 
 /// Number of 30 s windows covering `len` 16 kHz samples.
@@ -71,7 +72,7 @@ impl WhisperWorker {
         load: impl FnOnce() -> AudioResult<(Whisper, Tokenizer)> + Send + 'static,
         max_duration_secs: u32,
     ) -> AudioResult<Self> {
-        let (tx, rx) = mpsc::sync_channel::<Job>(QUEUE_DEPTH);
+        let (tx, mut rx) = async_mpsc::channel::<Job>(QUEUE_DEPTH);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<AudioResult<()>>(1);
         std::thread::Builder::new()
             .name("adk-audio-mlx-whisper".into())
@@ -88,7 +89,7 @@ impl WhisperWorker {
                 };
                 let _ = ready_tx.send(Ok(()));
                 drop(ready_tx);
-                while let Ok(job) = rx.recv() {
+                while let Some(job) = rx.blocking_recv() {
                     match job {
                         Job::Transcribe(request) => {
                             // Skip requests whose caller has already gone away.
@@ -114,8 +115,9 @@ impl WhisperWorker {
     /// Transcribes PCM-16 LE `pcm` (`channels` interleaved, `sample_rate` Hz).
     /// `language` is a Whisper language code such as `en`; `None` means `en`.
     ///
-    /// Up to [`QUEUE_DEPTH`] requests wait for the worker; beyond that this
-    /// returns an error instead of blocking the async runtime.
+    /// Requests are served in arrival order. With [`QUEUE_DEPTH`] requests
+    /// already queued, this awaits a free slot (async backpressure; it never
+    /// blocks the runtime).
     pub async fn transcribe(
         &self,
         pcm: Bytes,
@@ -125,12 +127,7 @@ impl WhisperWorker {
     ) -> AudioResult<Transcript> {
         let (reply, rx) = oneshot::channel();
         let request = Request { pcm, sample_rate, channels, language, reply };
-        self.tx.try_send(Job::Transcribe(request)).map_err(|e| match e {
-            TrySendError::Full(_) => stt_error(format!(
-                "MLX worker is busy ({QUEUE_DEPTH} requests queued); retry later"
-            )),
-            TrySendError::Disconnected(_) => worker_stopped(),
-        })?;
+        self.tx.send(Job::Transcribe(request)).await.map_err(|_| worker_stopped())?;
         rx.await.map_err(|_| worker_stopped())?
     }
 }
@@ -159,14 +156,29 @@ impl Scratch {
     }
 }
 
+/// OpenAI's rule: multilingual Whisper vocabularies have at least 51 865
+/// tokens; English-only (`*.en`) models have 51 864.
+const fn is_multilingual(n_vocab: u32) -> bool {
+    n_vocab >= 51_865
+}
+
+/// Longest prompt: `<|startoftranscript|>`, language, task, `<|notimestamps|>`.
+const MAX_PROMPT: usize = 4;
+
+/// Language and task token ids of a multilingual vocabulary.
+struct LanguageTokens {
+    default_language: u32,
+    translate: u32,
+    transcribe: u32,
+}
+
 /// Special token ids, resolved once from the tokenizer.
 struct Specials {
     eot: u32,
     sot: u32,
-    translate: u32,
-    transcribe: u32,
     notimestamps: u32,
-    default_language: u32,
+    /// `None` for English-only models, which take no language or task token.
+    multilingual: Option<LanguageTokens>,
 }
 
 impl Specials {
@@ -179,28 +191,44 @@ impl Specials {
                 stt_error(format!("tokenizer has no {token} token; not a Whisper tokenizer"))
             })
         };
-        let s = Self {
-            sot: id("<|startoftranscript|>")?,
-            eot: id("<|endoftext|>")?,
-            translate: id("<|translate|>")?,
-            transcribe: id("<|transcribe|>")?,
-            notimestamps: id("<|notimestamps|>")?,
-            default_language: id(&format!("<|{DEFAULT_LANGUAGE}|>"))?,
+        let (sot, eot, notimestamps) =
+            (id("<|startoftranscript|>")?, id("<|endoftext|>")?, id("<|notimestamps|>")?);
+        let mut ordered = eot < sot && sot < notimestamps && notimestamps < n_vocab;
+        let multilingual = if is_multilingual(n_vocab) {
+            let m = LanguageTokens {
+                default_language: id(&format!("<|{DEFAULT_LANGUAGE}|>"))?,
+                translate: id("<|translate|>")?,
+                transcribe: id("<|transcribe|>")?,
+            };
+            ordered &= sot < m.default_language
+                && m.default_language < m.translate
+                && m.translate < m.transcribe
+                && m.transcribe < notimestamps;
+            Some(m)
+        } else {
+            None
         };
-        let ordered = s.eot < s.sot
-            && s.sot < s.default_language
-            && s.default_language < s.translate
-            && s.translate < s.transcribe
-            && s.transcribe < s.notimestamps
-            && s.notimestamps < n_vocab;
         if !ordered {
             return Err(stt_error(format!(
-                "unexpected Whisper special token ids (eot {}, sot {}, {DEFAULT_LANGUAGE} {}, \
-                 translate {}, transcribe {}, notimestamps {}, n_vocab {n_vocab})",
-                s.eot, s.sot, s.default_language, s.translate, s.transcribe, s.notimestamps
+                "unexpected Whisper special token ids (eot {eot}, sot {sot}, notimestamps \
+                 {notimestamps}, n_vocab {n_vocab})"
             )));
         }
-        Ok(s)
+        Ok(Self { eot, sot, notimestamps, multilingual })
+    }
+
+    /// Prompt tokens as a stack array plus its length: `[sot, language,
+    /// transcribe, notimestamps]` for multilingual models, `[sot,
+    /// notimestamps]` for English-only ones (`language` is then ignored).
+    fn prompt(&self, language: u32) -> ([u32; MAX_PROMPT], usize) {
+        match &self.multilingual {
+            Some(m) => ([self.sot, language, m.transcribe, self.notimestamps], 4),
+            None => ([self.sot, self.notimestamps, 0, 0], 2),
+        }
+    }
+
+    fn prompt_len(&self) -> usize {
+        if self.multilingual.is_some() { 4 } else { 2 }
     }
 }
 
@@ -221,9 +249,6 @@ struct Engine {
     scratch: Scratch,
 }
 
-/// Prompt length: `<|startoftranscript|>`, language, task, `<|notimestamps|>`.
-const PROMPT_LEN: usize = 4;
-
 impl Engine {
     fn new(model: Whisper, tokenizer: Tokenizer, max_duration_secs: u32) -> AudioResult<Self> {
         let dims = *model.dims();
@@ -232,10 +257,12 @@ impl Engine {
         let mut bias = vec![0.0f32; n_vocab];
         bias[specials.sot as usize..].fill(f32::NEG_INFINITY);
         let suppress = Array::from_slice(&bias, &[dims.n_vocab as i32]);
-        let max_new =
-            (dims.n_text_ctx as usize).checked_sub(PROMPT_LEN).filter(|&n| n > 0).ok_or_else(
-                || stt_error(format!("n_text_ctx {} leaves no room to decode", dims.n_text_ctx)),
-            )?;
+        let max_new = (dims.n_text_ctx as usize)
+            .checked_sub(specials.prompt_len())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                stt_error(format!("n_text_ctx {} leaves no room to decode", dims.n_text_ctx))
+            })?;
         Ok(Self {
             mel: MelFrontend::new(dims.n_mels as usize)?,
             cache: KvCache::new(&model)?,
@@ -249,12 +276,20 @@ impl Engine {
         })
     }
 
-    /// Id of the `<|code|>` language token; `code` must name a language.
-    fn language_id(&self, code: &str) -> AudioResult<u32> {
+    /// Language code used and its token id (`0` for English-only models,
+    /// whose prompt has no language token).
+    fn language<'a>(&self, requested: Option<&'a str>) -> AudioResult<(&'a str, u32)> {
         let s = &self.specials;
+        let Some(m) = &s.multilingual else {
+            return Ok((DEFAULT_LANGUAGE, 0));
+        };
+        let Some(code) = requested else {
+            return Ok((DEFAULT_LANGUAGE, m.default_language));
+        };
         self.tokenizer
             .token_to_id(&format!("<|{code}|>"))
-            .filter(|&id| id > s.sot && id < s.translate)
+            .filter(|&id| id > s.sot && id < m.translate)
+            .map(|id| (code, id))
             .ok_or_else(|| stt_error(format!("unknown Whisper language {code}")))
     }
 
@@ -273,12 +308,10 @@ impl Engine {
                 self.max_duration_secs
             )));
         }
-        let (code, language) = match req.language.as_deref() {
-            None => (DEFAULT_LANGUAGE, self.specials.default_language),
-            Some(code) => (code, self.language_id(code)?),
-        };
+        let (code, language) = self.language(req.language.as_deref())?;
         let sp = &self.specials;
-        let prompt: [u32; PROMPT_LEN] = [sp.sot, language, sp.transcribe, sp.notimestamps];
+        let (prompt, prompt_len) = sp.prompt(language);
+        let prompt = &prompt[..prompt_len];
 
         let scratch = &mut self.scratch;
         pcm16_to_f32_mono_into(&req.pcm, req.channels, &mut scratch.pcm);
@@ -303,7 +336,7 @@ impl Engine {
             greedy(
                 &self.model,
                 &audio,
-                &prompt,
+                prompt,
                 sp.eot,
                 &self.suppress,
                 &mut self.cache,
@@ -346,7 +379,8 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// Tiny model that still takes real 30 s mel windows (`n_audio_ctx = 1500`).
+    /// Tiny model that still takes real 30 s mel windows (`n_audio_ctx = 1500`)
+    /// and has a multilingual-sized vocabulary (51 865; see `is_multilingual`).
     pub(crate) fn test_dims() -> WhisperDims {
         WhisperDims {
             n_mels: 80,
@@ -354,7 +388,7 @@ pub(crate) mod tests {
             n_audio_state: 32,
             n_audio_head: 2,
             n_audio_layer: 1,
-            n_vocab: 64,
+            n_vocab: 51_865,
             n_text_ctx: 16,
             n_text_state: 32,
             n_text_head: 2,
@@ -362,8 +396,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// Word-level tokenizer over 64 ids: `w0`..`w55` plus Whisper's special
-    /// tokens in their real relative order at the top of the vocabulary.
+    /// Word-level tokenizer over ids 0..64: `w0`..`w55` plus Whisper's special
+    /// tokens at 56..64 in their real relative order. Higher model ids have no
+    /// token and are suppressed (they sit above `<|startoftranscript|>`).
     pub(crate) fn test_tokenizer() -> Tokenizer {
         const SPECIALS: [&str; 8] = [
             "<|endoftext|>",
@@ -557,10 +592,61 @@ pub(crate) mod tests {
         assert!(texts.windows(2).all(|w| w[0] == w[1]), "nondeterministic: {texts:?}");
     }
 
+    #[test]
+    fn prompt_matches_openai_sot_sequence() {
+        let tok = test_tokenizer();
+        let id = |t: &str| tok.token_to_id(t).unwrap();
+        let (sot, en, de, transcribe, notimestamps) = (
+            id("<|startoftranscript|>"),
+            id("<|en|>"),
+            id("<|de|>"),
+            id("<|transcribe|>"),
+            id("<|notimestamps|>"),
+        );
+
+        let multi = Specials::resolve(&tok, 51_865).unwrap();
+        let (prompt, len) = multi.prompt(de);
+        assert_eq!(&prompt[..len], [sot, de, transcribe, notimestamps]);
+        assert_eq!(multi.prompt_len(), 4);
+        assert_eq!(multi.multilingual.as_ref().unwrap().default_language, en);
+
+        let english = Specials::resolve(&tok, 51_864).unwrap();
+        let (prompt, len) = english.prompt(de);
+        assert_eq!(&prompt[..len], [sot, notimestamps]);
+        assert_eq!(english.prompt_len(), 2);
+    }
+
+    #[tokio::test]
+    async fn english_only_model_ignores_language() {
+        let dims = WhisperDims { n_vocab: 51_864, ..test_dims() };
+        let worker =
+            WhisperWorker::spawn(move || Ok((Whisper::random(dims, 11)?, test_tokenizer())), 30)
+                .unwrap();
+        let transcript =
+            worker.transcribe(pcm16(chirp(0.2)), SAMPLE_RATE, 1, Some("de".into())).await.unwrap();
+        assert_eq!(transcript.language_detected.as_deref(), Some("en"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn requests_beyond_queue_depth_wait_instead_of_failing() {
+        let worker = Arc::new(spawn_random(30));
+        let pcm = pcm16(chirp(0.2));
+        let tasks: Vec<_> = (0..2 * QUEUE_DEPTH)
+            .map(|_| {
+                let worker = Arc::clone(&worker);
+                let pcm = pcm.clone();
+                tokio::spawn(async move { worker.transcribe(pcm, SAMPLE_RATE, 1, None).await })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap().expect("queued request must complete");
+        }
+    }
+
     #[tokio::test]
     async fn worker_gone_returns_error() {
         let worker = spawn_random(30);
-        worker.tx.send(Job::Panic).unwrap();
+        worker.tx.send(Job::Panic).await.unwrap();
         for _ in 0..2 {
             let result = tokio::time::timeout(
                 Duration::from_secs(5),
