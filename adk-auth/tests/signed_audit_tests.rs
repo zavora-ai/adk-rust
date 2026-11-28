@@ -351,6 +351,101 @@ async fn a_second_writer_on_one_log_id_is_refused() {
     assert_eq!(error.code, "audit_log.seq_conflict");
 }
 
+/// A store whose first append writes the batch and then never returns.
+struct StallsAfterFirstAppend {
+    inner: InMemoryAuditLogStore,
+    stalled: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl AuditLogStore for StallsAfterFirstAppend {
+    async fn append(
+        &self,
+        batch: adk_core::audit_log::AuditAppend,
+    ) -> adk_core::Result<std::ops::Range<u64>> {
+        let range = self.inner.append(batch).await?;
+        if !self.stalled.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Ok(range)
+    }
+
+    async fn size(&self, log_id: &str) -> adk_core::Result<u64> {
+        self.inner.size(log_id).await
+    }
+
+    async fn read(
+        &self,
+        log_id: &str,
+        range: std::ops::Range<u64>,
+    ) -> adk_core::Result<Vec<adk_core::audit_log::AuditLogEntry>> {
+        self.inner.read(log_id, range).await
+    }
+
+    async fn hash_at(
+        &self,
+        log_id: &str,
+        level: u8,
+        index: u64,
+    ) -> adk_core::Result<Option<adk_core::audit_log::AuditHash>> {
+        self.inner.hash_at(log_id, level, index).await
+    }
+
+    async fn put_checkpoint(
+        &self,
+        checkpoint: adk_core::audit_log::AuditCheckpoint,
+    ) -> adk_core::Result<()> {
+        self.inner.put_checkpoint(checkpoint).await
+    }
+
+    async fn latest_checkpoint(
+        &self,
+        log_id: &str,
+    ) -> adk_core::Result<Option<adk_core::audit_log::AuditCheckpoint>> {
+        self.inner.latest_checkpoint(log_id).await
+    }
+
+    async fn checkpoints(
+        &self,
+        log_id: &str,
+    ) -> adk_core::Result<Vec<adk_core::audit_log::AuditCheckpoint>> {
+        self.inner.checkpoints(log_id).await
+    }
+
+    async fn prune(&self, log_id: &str, before_seq: u64) -> adk_core::Result<u64> {
+        self.inner.prune(log_id, before_seq).await
+    }
+
+    async fn logs(&self) -> adk_core::Result<Vec<String>> {
+        self.inner.logs().await
+    }
+}
+
+#[tokio::test]
+async fn an_append_dropped_after_the_store_wrote_it_does_not_block_the_next() {
+    let store: Arc<dyn AuditLogStore> = Arc::new(StallsAfterFirstAppend {
+        inner: InMemoryAuditLogStore::new(),
+        stalled: std::sync::atomic::AtomicBool::new(false),
+    });
+    let key = signer("audit.example.com", 1);
+    let clock = clock();
+    let log = open(store.clone(), key.clone(), &clock).await;
+
+    // The caller goes away while the store holds the write, as a disconnected request does.
+    let dropped = tokio::time::timeout(Duration::from_millis(50), log.append(draft(0))).await;
+    assert!(dropped.is_err(), "the first append stalls in the store");
+    assert_eq!(store.size(LOG_ID).await.unwrap(), 1);
+
+    let record = log.append(draft(1)).await.unwrap();
+    assert_eq!(record.seq, 1);
+    assert_eq!(log.size().await, 2);
+    log.checkpoint().await.unwrap();
+    let report =
+        AuditExport::from_store(store.as_ref(), LOG_ID).await.unwrap().verify(&[trusted(&key)]);
+    assert!(report.is_valid(), "{report}");
+    assert_eq!(report.verified_size, 2);
+}
+
 #[tokio::test]
 async fn store_backed_proofs_verify() {
     let store: Arc<dyn AuditLogStore> = Arc::new(InMemoryAuditLogStore::new());
