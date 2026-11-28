@@ -12,8 +12,10 @@ drop the last frame, |X|^2, mel filters = librosa.filters.mel(sr=16000, n_fft=40
 n_mels=N) (Slaney scale + Slaney norm), log10(clamp(min=1e-10)),
 max(x, x.max() - 8), (x + 4) / 4.
 
-Stored per n_mels in {80, 128}: frames 0..4 and 1000..1004 of the [3000, n_mels]
-log-mel matrix, plus 5 filterbank rows (each [201]).
+Stored per n_mels in {80, 128}: 4-frame blocks of the [3000, n_mels] log-mel matrix
+starting at 0 (left reflect pad), 48 (inside the tone), 98 (tone -> silence edge),
+1000 (silence floor) and 2996 (right reflect pad, last kept frames), plus 5
+filterbank rows (each [201]).
 """
 
 import json
@@ -26,7 +28,7 @@ SAMPLE_RATE = 16000
 N_FFT = 400
 HOP = 160
 N_SAMPLES = 30 * SAMPLE_RATE
-FRAME_STARTS = (0, 1000)
+FRAME_STARTS = (0, 48, 98, 1000, 2996)
 FRAMES_PER_BLOCK = 4
 DIGITS = 7
 

@@ -138,13 +138,19 @@ mod tests {
         let mut checked = 0;
         for block in case["frames"].as_array().expect("frames") {
             let start = block["start"].as_u64().expect("start") as usize;
+            // Frames 98..102 straddle the tone -> silence edge, where high mel
+            // bands hold only spectral leakage ~8 decades below the peak. The
+            // Metal rfft (n = 400) is ~10x less precise than MLX's CPU FFT there
+            // (measured max |diff|: GPU 1.1e-4 / 1.5e-4, CPU 7e-6 / 1.5e-5 for
+            // 80 / 128 mels), so this block gets a looser bound.
+            let tol = if start == 98 { 2.5e-4 } else { 1e-4 };
             for (i, frame) in block["values"].as_array().expect("values").iter().enumerate() {
                 let expected = f32_values(frame);
                 let row = (start + i) * n_mels;
                 let actual = &data[row..row + n_mels];
                 for (m, (a, e)) in actual.iter().zip(&expected).enumerate() {
                     assert!(
-                        (a - e).abs() <= 1e-4,
+                        (a - e).abs() <= tol,
                         "n_mels={n_mels} frame={} mel={m}: {a} vs {e}",
                         start + i
                     );
@@ -152,7 +158,8 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 8);
+        // Blocks at frames 0, 48, 98, 1000 and 2996, four frames each.
+        assert_eq!(checked, 20);
     }
 
     #[test]
@@ -171,20 +178,5 @@ mod tests {
         let pcm = Array::from_slice(&vec![0.0f32; N_SAMPLES], &[N_SAMPLES as i32]);
         let mel = frontend.log_mel(&pcm).expect("log_mel");
         assert_eq!(mel.shape(), &[1, N_FRAMES as i32, 80]);
-    }
-}
-#[cfg(test)]
-mod timing_probe {
-    use super::*;
-    #[test]
-    fn probe_timing() {
-        let f = MelFrontend::new(80).unwrap();
-        let pcm = Array::from_slice(&vec![0.1f32; N_SAMPLES], &[N_SAMPLES as i32]);
-        for i in 0..3 {
-            let t = std::time::Instant::now();
-            let m = f.log_mel(&pcm).unwrap();
-            m.eval().unwrap();
-            eprintln!("iter {i}: {:?}", t.elapsed());
-        }
     }
 }
