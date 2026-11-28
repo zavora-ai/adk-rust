@@ -10,7 +10,7 @@
 
 use mlx_rs::error::Exception;
 use mlx_rs::fast::{self, ScaledDotProductAttentionMask};
-use mlx_rs::ops::indexing::{TryIndexMutOp, TryIndexOp};
+use mlx_rs::ops::indexing::TryIndexOp;
 use mlx_rs::{Array, Dtype, ops};
 
 use super::decode::KvCache;
@@ -104,10 +104,11 @@ impl Attention {
         })
     }
 
-    /// `[B, L, H * D]` → `[B, H, L, D]`.
+    /// `[1, L, H * D]` or `[L, H * D]` → `[1, H, L, D]` (batch is always 1).
     fn split_heads(&self, x: &Array) -> MlxResult<Array> {
         let s = x.shape();
-        x.reshape(&[s[0], s[1], self.n_head, -1])?.transpose_axes(&[0, 2, 1, 3])
+        let len = s[s.len() - 2];
+        x.reshape(&[1, len, self.n_head, -1])?.transpose_axes(&[0, 2, 1, 3])
     }
 
     /// Attention over `[B, H, L, D]` heads, merged and projected → `[B, L, H * D]`.
@@ -128,54 +129,103 @@ impl Attention {
     }
 }
 
-struct Block {
-    attn: Attention,
-    attn_ln: LayerNorm,
-    /// Decoder only.
-    cross: Option<(Attention, LayerNorm)>,
+/// Exact (erf) GELU `x/2 * (1 + erf(x / sqrt 2))`, as `nn.gelu`.
+///
+/// Not `mlx_rs::nn::gelu`: its `compile` wrapper allocates on the Rust heap on
+/// every call. Constants are stored in the weight dtype so f16 stays f16.
+struct Gelu {
+    half: Array,
+    inv_sqrt2: Array,
+    one: Array,
+}
+
+impl Gelu {
+    fn new(dtype: Dtype) -> AudioResult<Self> {
+        let c = |v: f32| Array::from_f32(v).as_dtype(dtype).map_err(mlx_err("gelu constants"));
+        Ok(Self { half: c(0.5)?, inv_sqrt2: c(std::f32::consts::FRAC_1_SQRT_2)?, one: c(1.0)? })
+    }
+
+    fn forward(&self, x: &Array) -> MlxResult<Array> {
+        let erf = ops::erf(x.multiply(&self.inv_sqrt2)?)?;
+        x.multiply(&self.half)?.multiply(erf.add(&self.one)?)
+    }
+}
+
+/// Pre-LN feed-forward: `x + mlp2(gelu(mlp1(mlp_ln(x))))`.
+struct Mlp {
     mlp1: Linear,
     mlp2: Linear,
     mlp_ln: LayerNorm,
+    gelu: Gelu,
 }
 
-impl Block {
+impl Mlp {
+    fn build(src: &mut WeightSource<'_>, prefix: &str, n_state: i32) -> AudioResult<Self> {
+        let n_mlp = n_state * 4;
+        let mlp1 = Linear::build(src, &format!("{prefix}.mlp1"), n_state, n_mlp, true)?;
+        let gelu = Gelu::new(mlp1.weight_t.dtype())?;
+        Ok(Self {
+            mlp1,
+            mlp2: Linear::build(src, &format!("{prefix}.mlp2"), n_mlp, n_state, true)?,
+            mlp_ln: LayerNorm::build(src, &format!("{prefix}.mlp_ln"), n_state)?,
+            gelu,
+        })
+    }
+
+    fn residual(&self, x: &Array) -> MlxResult<Array> {
+        let h = self.mlp1.forward(&self.mlp_ln.forward(x)?)?;
+        x.add(self.mlp2.forward(&self.gelu.forward(&h)?)?)
+    }
+}
+
+struct EncoderBlock {
+    attn: Attention,
+    attn_ln: LayerNorm,
+    mlp: Mlp,
+}
+
+impl EncoderBlock {
     fn build(
         src: &mut WeightSource<'_>,
         prefix: &str,
         n_state: i32,
         n_head: i32,
-        cross: bool,
     ) -> AudioResult<Self> {
-        let attn = Attention::build(src, &format!("{prefix}.attn"), n_state, n_head)?;
-        let attn_ln = LayerNorm::build(src, &format!("{prefix}.attn_ln"), n_state)?;
-        let cross = if cross {
-            Some((
-                Attention::build(src, &format!("{prefix}.cross_attn"), n_state, n_head)?,
-                LayerNorm::build(src, &format!("{prefix}.cross_attn_ln"), n_state)?,
-            ))
-        } else {
-            None
-        };
-        let n_mlp = n_state * 4;
         Ok(Self {
-            attn,
-            attn_ln,
-            cross,
-            mlp1: Linear::build(src, &format!("{prefix}.mlp1"), n_state, n_mlp, true)?,
-            mlp2: Linear::build(src, &format!("{prefix}.mlp2"), n_mlp, n_state, true)?,
-            mlp_ln: LayerNorm::build(src, &format!("{prefix}.mlp_ln"), n_state)?,
+            attn: Attention::build(src, &format!("{prefix}.attn"), n_state, n_head)?,
+            attn_ln: LayerNorm::build(src, &format!("{prefix}.attn_ln"), n_state)?,
+            mlp: Mlp::build(src, prefix, n_state)?,
         })
     }
 
-    /// `x + mlp2(gelu(mlp1(mlp_ln(x))))`.
-    fn mlp(&self, x: &Array) -> MlxResult<Array> {
-        let h = self.mlp1.forward(&self.mlp_ln.forward(x)?)?;
-        x.add(self.mlp2.forward(&mlx_rs::nn::gelu(&h)?)?)
-    }
-
-    fn forward_encoder(&self, x: &Array) -> MlxResult<Array> {
+    fn forward(&self, x: &Array) -> MlxResult<Array> {
         let x = x.add(self.attn.forward_self(&self.attn_ln.forward(x)?)?)?;
-        self.mlp(&x)
+        self.mlp.residual(&x)
+    }
+}
+
+struct DecoderBlock {
+    attn: Attention,
+    attn_ln: LayerNorm,
+    cross_attn: Attention,
+    cross_attn_ln: LayerNorm,
+    mlp: Mlp,
+}
+
+impl DecoderBlock {
+    fn build(
+        src: &mut WeightSource<'_>,
+        prefix: &str,
+        n_state: i32,
+        n_head: i32,
+    ) -> AudioResult<Self> {
+        Ok(Self {
+            attn: Attention::build(src, &format!("{prefix}.attn"), n_state, n_head)?,
+            attn_ln: LayerNorm::build(src, &format!("{prefix}.attn_ln"), n_state)?,
+            cross_attn: Attention::build(src, &format!("{prefix}.cross_attn"), n_state, n_head)?,
+            cross_attn_ln: LayerNorm::build(src, &format!("{prefix}.cross_attn_ln"), n_state)?,
+            mlp: Mlp::build(src, prefix, n_state)?,
+        })
     }
 }
 
@@ -202,7 +252,8 @@ struct AudioEncoder {
     conv2_bias: Array,
     /// `[n_audio_ctx, n_audio_state]` in the weight dtype; computed, not stored.
     positional: Array,
-    blocks: Vec<Block>,
+    gelu: Gelu,
+    blocks: Vec<EncoderBlock>,
     ln_post: LayerNorm,
     /// Expected mel input `[1, 2 * n_audio_ctx, n_mels]`.
     mel_shape: [i32; 3],
@@ -221,12 +272,11 @@ impl AudioEncoder {
         let conv2_bias = src("encoder.conv2.bias", &[n_state])?;
         let blocks = (0..d.n_audio_layer)
             .map(|i| {
-                Block::build(
+                EncoderBlock::build(
                     src,
                     &format!("encoder.blocks.{i}"),
                     n_state,
                     d.n_audio_head as i32,
-                    false,
                 )
             })
             .collect::<AudioResult<Vec<_>>>()?;
@@ -235,6 +285,7 @@ impl AudioEncoder {
             Array::from_slice(&sinusoids(n_ctx as usize, n_state as usize), &[n_ctx, n_state])
                 .as_dtype(conv1_weight.dtype())
                 .map_err(mlx_err("encoder positional embedding"))?;
+        let gelu = Gelu::new(conv1_weight.dtype())?;
         Ok(Self {
             conv1_weight,
             conv1_bias,
@@ -243,6 +294,7 @@ impl AudioEncoder {
             positional,
             blocks,
             ln_post,
+            gelu,
             mel_shape: [1, 2 * n_ctx, n_mels],
         })
     }
@@ -250,11 +302,11 @@ impl AudioEncoder {
     fn forward(&self, mel: &Array) -> MlxResult<Array> {
         let x = mel.as_dtype(self.conv1_weight.dtype())?;
         let x = ops::conv1d(&x, &self.conv1_weight, 1, 1, 1, 1)?.add(&self.conv1_bias)?;
-        let x = mlx_rs::nn::gelu(&x)?;
+        let x = self.gelu.forward(&x)?;
         let x = ops::conv1d(&x, &self.conv2_weight, 2, 1, 1, 1)?.add(&self.conv2_bias)?;
-        let mut x = mlx_rs::nn::gelu(&x)?.add(&self.positional)?;
+        let mut x = self.gelu.forward(&x)?.add(&self.positional)?;
         for block in &self.blocks {
-            x = block.forward_encoder(&x)?;
+            x = block.forward(&x)?;
         }
         self.ln_post.forward(&x)
     }
@@ -267,7 +319,7 @@ struct TextDecoder {
     token_embedding_t: Array,
     /// `[n_text_ctx, n_text_state]`.
     positional_embedding: Array,
-    blocks: Vec<Block>,
+    blocks: Vec<DecoderBlock>,
     ln: LayerNorm,
 }
 
@@ -279,12 +331,11 @@ impl TextDecoder {
             src("decoder.positional_embedding", &[d.n_text_ctx as i32, n_state])?;
         let blocks = (0..d.n_text_layer)
             .map(|i| {
-                Block::build(
+                DecoderBlock::build(
                     src,
                     &format!("decoder.blocks.{i}"),
                     n_state,
                     d.n_text_head as i32,
-                    true,
                 )
             })
             .collect::<AudioResult<Vec<_>>>()?;
@@ -304,6 +355,14 @@ impl TextDecoder {
         let t = tokens.shape()[1];
         let pos = cache.len as i32;
         let end = pos + t;
+        // Cache rows `[1, T, 1]` to overwrite. `put_along_axis` instead of
+        // `try_index_mut`: mlx-rs's slice-assignment path collects the index
+        // shape into a `Vec` on every call, while this path is pure FFI.
+        let rows = if t == 1 {
+            Array::from_slice(&[pos], &[1, 1, 1])
+        } else {
+            Array::arange::<_, i32>(pos, end, None)?.reshape(&[1, t, 1])?
+        };
         let mut x = self
             .token_embedding
             .take_axis(tokens, 0)?
@@ -312,24 +371,20 @@ impl TextDecoder {
             let attn = &block.attn;
             let h = block.attn_ln.forward(&x)?;
             let q = attn.split_heads(&attn.query.forward(&h)?)?;
-            cache.keys[l].try_index_mut((.., pos..end, ..), attn.key.forward(&h)?)?;
-            cache.values[l].try_index_mut((.., pos..end, ..), attn.value.forward(&h)?)?;
-            let k = attn.split_heads(&cache.keys[l].try_index((.., 0..end, ..))?)?;
-            let v = attn.split_heads(&cache.values[l].try_index((.., 0..end, ..))?)?;
+            cache.keys[l] = cache.keys[l].put_along_axis(&rows, attn.key.forward(&h)?, 1)?;
+            cache.values[l] = cache.values[l].put_along_axis(&rows, attn.value.forward(&h)?, 1)?;
+            // `[0][0..end]` rather than `(.., 0..end, ..)`: mlx-rs's
+            // multi-axis index path heap-allocates, single-axis ones do not.
+            let k = attn.split_heads(&cache.keys[l].try_index(0)?.try_index(0..end)?)?;
+            let v = attn.split_heads(&cache.values[l].try_index(0)?.try_index(0..end)?)?;
             // Causal mask is bottom-right aligned, so it is also correct for
             // a multi-token step at `pos > 0`; a single token sees everything.
             x = x.add(attn.attend(&q, &k, &v, t > 1)?)?;
 
-            if let Some((cross, cross_ln)) = &block.cross {
-                let q = cross.split_heads(&cross.query.forward(&cross_ln.forward(&x)?)?)?;
-                x = x.add(cross.attend(
-                    &q,
-                    &cache.cross_keys[l],
-                    &cache.cross_values[l],
-                    false,
-                )?)?;
-            }
-            x = block.mlp(&x)?;
+            let cross = &block.cross_attn;
+            let q = cross.split_heads(&cross.query.forward(&block.cross_attn_ln.forward(&x)?)?)?;
+            x = x.add(cross.attend(&q, &cache.cross_keys[l], &cache.cross_values[l], false)?)?;
+            x = block.mlp.residual(&x)?;
         }
         cache.len = end as usize;
         self.ln.forward(&x)
@@ -346,6 +401,15 @@ pub(crate) struct Whisper {
 impl Whisper {
     /// Builds the model, pulling every tensor from `src` in a fixed order.
     pub(super) fn build(dims: WhisperDims, src: &mut WeightSource<'_>) -> AudioResult<Self> {
+        // Cross-attention K/V project `n_audio_state` features with
+        // `n_text_state`-sized weights (as in whisper.py); all released
+        // Whisper configs have them equal.
+        if dims.n_audio_state != dims.n_text_state {
+            return Err(stt_error(format!(
+                "unsupported Whisper config: n_audio_state {} != n_text_state {}",
+                dims.n_audio_state, dims.n_text_state
+            )));
+        }
         let encoder = AudioEncoder::build(src, &dims)?;
         let decoder = TextDecoder::build(src, &dims)?;
         Ok(Self { encoder, decoder, dims })
@@ -375,9 +439,12 @@ impl Whisper {
             loaded.push(array.clone());
             Ok(array)
         })?;
-        if let Some(name) = tensors.keys().next() {
+        if !tensors.is_empty() {
+            let mut names: Vec<&str> = tensors.keys().map(String::as_str).collect();
+            names.sort_unstable();
             return Err(stt_error(format!(
-                "unexpected tensor {name} in {path}; not an MLX Whisper checkpoint"
+                "unexpected tensors in {path}: {}; not an MLX Whisper checkpoint",
+                names.join(", ")
             )));
         }
         mlx_rs::transforms::eval(&loaded).map_err(mlx_err("upload Whisper weights"))?;
@@ -439,7 +506,7 @@ impl Whisper {
         values.clear();
         let err = mlx_err("cross-attention K/V");
         for block in &self.decoder.blocks {
-            let (cross, _) = block.cross.as_ref().expect("decoder blocks have cross-attention");
+            let cross = &block.cross_attn;
             keys.push(cross.key.forward(audio).and_then(|k| cross.split_heads(&k)).map_err(&err)?);
             values.push(
                 cross.value.forward(audio).and_then(|v| cross.split_heads(&v)).map_err(&err)?,
@@ -566,6 +633,10 @@ pub(super) mod tests {
     /// Random model whose weights are also written to `file` (plus an
     /// `alignment_heads` entry that `load` must skip).
     fn random_saved(dims: WhisperDims, seed: u64, file: &TempFile) -> Whisper {
+        random_saved_with(dims, seed, file, &[])
+    }
+
+    fn random_saved_with(dims: WhisperDims, seed: u64, file: &TempFile, extra: &[&str]) -> Whisper {
         let mut init = random_init(seed);
         let mut saved: Vec<(String, Array)> = Vec::new();
         let model = Whisper::build(dims, &mut |name, shape| {
@@ -575,6 +646,9 @@ pub(super) mod tests {
         })
         .unwrap();
         saved.push(("alignment_heads".to_owned(), Array::from_slice(&[1i32, 0], &[1, 2])));
+        for name in extra {
+            saved.push(((*name).to_owned(), Array::from_slice(&[0.0f32], &[1])));
+        }
         Array::save_safetensors(saved.iter().map(|(n, a)| (n.as_str(), a)), None, &file.0).unwrap();
         model
     }
@@ -624,5 +698,43 @@ pub(super) mod tests {
             Err(e) => panic!("unexpected error {e}"),
             Ok(_) => panic!("shape mismatch accepted"),
         }
+    }
+
+    #[test]
+    fn load_rejects_unexpected_tensors_sorted() {
+        let dims = tiny_dims();
+        let file = TempFile::new("unexpected");
+        random_saved_with(dims, 7, &file, &["zz.extra", "model.encoder.x", "aa.extra"]);
+        match Whisper::load(&Checkpoint { dims, weights: file.0.clone() }) {
+            Err(AudioError::Stt { message, .. }) => assert!(
+                message.contains(
+                    ": aa.extra, model.encoder.x, zz.extra; not an MLX Whisper checkpoint"
+                ),
+                "{message}"
+            ),
+            Err(e) => panic!("unexpected error {e}"),
+            Ok(_) => panic!("unexpected tensors accepted"),
+        }
+    }
+
+    #[test]
+    fn build_rejects_mismatched_audio_and_text_state() {
+        let dims = WhisperDims { n_text_state: 64, ..tiny_dims() };
+        match Whisper::random(dims, 0) {
+            Err(AudioError::Stt { message, .. }) => assert_eq!(
+                message,
+                "unsupported Whisper config: n_audio_state 32 != n_text_state 64"
+            ),
+            Err(e) => panic!("unexpected error {e}"),
+            Ok(_) => panic!("mismatched dims accepted"),
+        }
+    }
+
+    #[test]
+    fn gelu_matches_mlx_nn_gelu() {
+        let x = Array::from_slice(&[-6.0f32, -2.5, -1.0, -0.1, 0.0, 0.3, 1.0, 2.0, 7.5], &[9]);
+        let ours = Gelu::new(Dtype::Float32).unwrap().forward(&x).unwrap();
+        let reference = mlx_rs::nn::gelu(&x).unwrap();
+        assert!(max_abs_diff(&ours, &reference) <= 1e-6);
     }
 }
