@@ -81,6 +81,9 @@ cpal = { version = "0.15", optional = true }
 # Streaming (optional)
 tokio-tungstenite = { workspace = true, optional = true }
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+mlx-rs = { version = "0.34", optional = true }
+
 [dev-dependencies]
 proptest = "1"
 tokio = { version = "1", features = ["full", "test-util"] }
@@ -104,7 +107,7 @@ onnx = ["dep:ort", "adk-core/ort", "dep:tokenizers", "dep:hf-hub"]
 # `onnx-cuda` downloads the CUDA build of onnxruntime; `onnx-coreml` links only on Apple targets.
 onnx-cuda = ["onnx", "ort/cuda"]
 onnx-coreml = ["onnx", "ort/coreml"]
-mlx = ["dep:tokenizers", "dep:hf-hub"]
+mlx = ["dep:tokenizers", "dep:hf-hub", "dep:mlx-rs"]
 kokoro = ["onnx", "dep:espeak-rs", "dep:ndarray", "dep:ndarray-npy"]
 chatterbox = ["onnx"]
 
@@ -122,5 +125,5 @@ all-onnx = ["onnx", "kokoro", "chatterbox", "whisper-onnx", "distil-whisper", "m
 # Bridge
 livekit = ["dep:base64"]
 
-# All portable features — safe for `--all-features` and CI on any platform.
+# All features that compile on every platform. On Apple Silicon, `mlx` also builds MLX (needs cmake and Xcode's Metal toolchain).
 all = ["tts", "stt", "muse", "music", "fx", "mlx", "all-onnx", "livekit"]

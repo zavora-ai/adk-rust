@@ -17,11 +17,23 @@ use super::config::MlxSttConfig;
 /// Runs Whisper models locally via `mlx-rs` with unified memory.
 /// Supports 16kHz mono input; audio is resampled automatically if needed.
 pub struct MlxSttProvider {
+    #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
     config: MlxSttConfig,
     #[allow(dead_code)]
     model_path: std::path::PathBuf,
     #[allow(dead_code)] // Used when full inference is wired
     tokenizer: tokenizers::Tokenizer,
+}
+
+#[cold]
+#[cfg_attr(all(target_os = "macos", target_arch = "aarch64"), allow(dead_code))]
+pub(crate) fn unsupported_platform() -> AudioError {
+    AudioError::Stt {
+        provider: "MLX".into(),
+        message: "MLX inference requires Apple Silicon (aarch64-apple-darwin); use whisper-onnx \
+                  or a cloud STT provider"
+            .into(),
+    }
 }
 
 impl MlxSttProvider {
@@ -70,23 +82,31 @@ impl SttProvider for MlxSttProvider {
             });
         }
 
-        // Compute log-mel spectrogram
-        let mel = super::mel::compute_log_mel_spectrogram(&samples, self.config.sample_rate)?;
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            return Err(unsupported_platform());
+        }
 
-        // TODO: Full MLX Whisper inference pipeline requires loading encoder/decoder
-        // weights into mlx_rs arrays and running the forward pass on Metal GPU.
-        // This requires Whisper-specific architecture code.
-        // For now, return a placeholder indicating spectrogram dimensions.
-        Err(AudioError::Stt {
-            provider: "MLX".into(),
-            message: format!(
-                "MLX Whisper inference is not yet implemented — use a cloud STT provider instead. \
-                 mel spectrogram {}×{} frames. Model at: {}",
-                mel.n_frames,
-                mel.n_mels,
-                self.model_path.display()
-            ),
-        })
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            // Compute log-mel spectrogram
+            let mel = super::mel::compute_log_mel_spectrogram(&samples, self.config.sample_rate)?;
+
+            // TODO: Full MLX Whisper inference pipeline requires loading encoder/decoder
+            // weights into mlx_rs arrays and running the forward pass on Metal GPU.
+            // This requires Whisper-specific architecture code.
+            // For now, return a placeholder indicating spectrogram dimensions.
+            Err(AudioError::Stt {
+                provider: "MLX".into(),
+                message: format!(
+                    "MLX Whisper inference is not yet implemented — use a cloud STT provider \
+                     instead. mel spectrogram {}×{} frames. Model at: {}",
+                    mel.n_frames,
+                    mel.n_mels,
+                    self.model_path.display()
+                ),
+            })
+        }
     }
 
     async fn transcribe_stream(
@@ -106,6 +126,18 @@ impl SttProvider for MlxSttProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_platform_message() {
+        let msg = unsupported_platform().to_string();
+        assert!(msg.contains("requires Apple Silicon (aarch64-apple-darwin)"), "msg: {msg}");
+        assert!(msg.contains("whisper-onnx"), "msg: {msg}");
+        assert_eq!(
+            msg,
+            "STT error (MLX): MLX inference requires Apple Silicon (aarch64-apple-darwin); use \
+             whisper-onnx or a cloud STT provider"
+        );
+    }
 
     #[tokio::test]
     async fn transcribe_stream_returns_explicit_unimplemented_error() {

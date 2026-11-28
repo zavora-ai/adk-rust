@@ -1,8 +1,9 @@
 //! MLX local inference backend for Apple Silicon.
 //!
 //! Provides `MlxTtsProvider` and `MlxSttProvider` for on-device TTS and STT.
-//! Currently uses `tokenizers` + `hf-hub` for model loading and tokenization.
-//! Full Metal GPU inference via `mlx-rs` is planned for a future release.
+//! On Apple Silicon (`aarch64-apple-darwin`), `mlx-rs` is enabled for Metal GPU
+//! inference; on other platforms, `MlxSttProvider::transcribe` returns an
+//! actionable platform error.
 //!
 //! Requires the `mlx` feature flag.
 
