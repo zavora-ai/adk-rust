@@ -1621,8 +1621,11 @@ The runtime's `with_tool_policy` and `with_action_ledger` reach every turn the s
 | ACP server — an editor prompts an ADK-Rust agent | Every turn's `Runner` shares `AcpServerConfig::governance`; `AcpServerConfigBuilder::governance` shares the operator's. See [ACP server](../acp/server.md#kill-switch) |
 | ACP tool server — an external ACP agent calls ADK-Rust tools over MCP over ACP | Each call runs through `authorize_tool_call` and the action ledger under `AcpToolServer::run_config`, which carries the server's own control, `AcpToolServer::governance`. A frozen control answers the call `not run`; a held call with no approver is refused. See [ACP client](../acp/client.md#govern-the-agents-calls) |
 
-Realtime tool calls go through the same governed path — see
-[Realtime Tools](../realtime/tools.md#the-governed-path).
+Realtime tool calls go through the same governed path, configured or not — see
+[Realtime Tools](../realtime/tools.md#the-governed-path). `RealtimeRunner` and
+`IntegratedRealtimeRunner` each have a kill switch too, reachable through `governance()` on the
+runner and shared with `governance(control)` on its builder; a freeze stops the next call of a
+session that is already open, and `RealtimeRunner::run` ends with the error.
 
 Calls that `adk-tool`'s MCP server (`McpServer`) serves go through the same governed path by
 default: its `GovernedExecutor` runs each one under the `RunConfig` passed to
@@ -1632,6 +1635,19 @@ refuses every call, and an approval-required call with no approval store or hand
 with `mcp.server.no_approver`, since the MCP client never decides a confirmation.
 `UngovernedExecutor` is the explicit opt-out — see
 [Publish an MCP server](../mcp/server.md#governed-calls).
+
+## Realtime Sessions
+
+A realtime runner built without `tool_governance` governs every call under `RunConfig::default()`
+with its own kill switch: no `ToolPolicy`, so a call runs unless the switch is frozen or the call
+needs confirmation (`require_tool_confirmation` on `RealtimeAgentBuilder`,
+`RealtimeRunnerBuilder` and `IntegratedRealtimeRunnerBuilder`, or a policy's
+`RequireApproval`). A live session cannot pause for a person, so such a call is decided by the
+config's `ToolConfirmationHandler`, `tool_approvals`, or approval store — or, on an
+`IntegratedRealtimeRunner` with a session service, held in the session for `resume_held_calls`.
+With none of them the runner refuses the call, answering the model with a reason it can speak
+and logging a `warn` event that names the tool. See
+[Confirmation in a live session](../realtime/tools.md#confirmation-in-a-live-session).
 
 ## Audit Records
 
