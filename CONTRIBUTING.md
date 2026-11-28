@@ -643,6 +643,11 @@ step.
    cargo xtask publish --dry-run
    ```
 
+   The `Release Dry Run` workflow (`release-dry-run.yml`) runs the same three commands
+   on a pull request that changes `CHANGELOG.md`, and on demand with
+   `gh workflow run release-dry-run.yml --ref <branch>`. It verifies each crate from its
+   packaged tarball and uploads nothing.
+
    The publish dry-run must run from a clean checkout without ignored build
    artifacts inside crate directories. A warning about yanked `spin 0.9.x` is
    currently expected through upstream `flume/sqlx` and `heapless/postcard`
