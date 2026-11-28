@@ -14,19 +14,45 @@ use super::checkpoint::{self, Checkpoint, WhisperDims};
 use super::config::MlxSttConfig;
 use super::tokenizer;
 
-/// MLX-based STT provider using Metal GPU on Apple Silicon.
+/// MLX-based Whisper STT provider using Metal GPU on Apple Silicon.
 ///
-/// Runs Whisper models locally via `mlx-rs` with unified memory on a dedicated
-/// inference thread; requests are served one at a time in arrival order, and
-/// callers beyond the queue wait asynchronously for a slot.
-/// Any sample rate and channel count is accepted: audio is downmixed and
-/// resampled to 16 kHz mono. Without `SttOptions::language` the audio is
-/// transcribed as English (no language detection); English-only (`*.en`)
-/// checkpoints ignore the language option.
+/// On Apple Silicon (`aarch64-apple-darwin`), runs Whisper models locally via
+/// `mlx-rs` on Metal GPU with unified memory on a dedicated inference thread
+/// so the async runtime never blocks; requests are served one at a time in
+/// arrival order, and callers beyond the queue wait asynchronously for a slot.
+/// On non-Apple-Silicon targets, `--features mlx` compiles (load-only) and
+/// `transcribe` returns [`AudioError::Stt`] stating Apple Silicon is required.
+///
+/// Building `--features mlx` (or `--features all`) on Apple Silicon requires
+/// `cmake` and Xcode's Metal toolchain.
+///
+/// # Audio, language, and decoding
+///
+/// Any sample rate and channel count is accepted: audio is downmixed to mono,
+/// resampled to 16 kHz, and processed in 30-second windows up to
+/// [`MlxSttConfig::max_duration_secs`] (600 s by default). Multilingual
+/// checkpoints default to `"en"` when [`SttOptions::language`] is `None` (no
+/// language detection); English-only (`.en`, `n_vocab < 51865`) checkpoints
+/// ignore `SttOptions::language` and prompt with `[sot, notimestamps]`.
 ///
 /// Decoding is greedy and suppresses only the special tokens (start of
 /// transcript, language, task, no-speech) and timestamps; Whisper's
 /// non-speech symbol list and blank suppression are not applied.
+/// [`SttProvider::transcribe_stream`] is not implemented and returns
+/// [`AudioError::Stt`].
+///
+/// # Checkpoints and tokenizers
+///
+/// Supports unquantized safetensors checkpoints (`weights.safetensors` or
+/// `model.safetensors`), defaulting to `mlx-community/whisper-large-v3-turbo`
+/// and supporting `mlx-community/whisper-*-fp16`. `.npz`-only and quantized
+/// (`-4bit`/`-8bit`) checkpoints return [`AudioError::Stt`].
+///
+/// Uses `tokenizer.json` in the model directory when present; otherwise
+/// downloads only `tokenizer.json` from the matching `openai/whisper-*`
+/// repository based on `config.json` `n_vocab`.
+///
+/// # Recovery
 ///
 /// If the inference thread dies (a panic inside MLX), the provider stays
 /// unusable: every later `transcribe` returns `MLX worker stopped`. Create a

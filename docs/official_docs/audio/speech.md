@@ -39,7 +39,7 @@ adk-audio = { version = "3.0.0", features = ["whisper-onnx", "chatterbox"] }
 | `onnx` | ONNX Runtime and `OnnxTtsProvider`; `ort` downloads the onnxruntime binary at build time |
 | `onnx-cuda`, `onnx-coreml` | The CUDA and CoreML execution providers (each implies `onnx`) |
 | `all-onnx` | `onnx`, `kokoro`, `chatterbox`, `whisper-onnx`, `distil-whisper`, `moonshine` and `qwen3-tts` |
-| `mlx` | `MlxSttProvider` and `MlxTtsProvider` model loading; inference is not implemented |
+| `mlx` | `MlxSttProvider` Whisper STT on Apple Silicon Metal GPU (`mlx-rs`, requires `cmake` and Xcode's Metal toolchain); `MlxTtsProvider` model loading (TTS inference not yet implemented) |
 | `fx` | DSP processors: loudness normalizer, resampler, noise suppressor, compressor, silence trimmer, pitch shifter |
 | `music` | `reqwest` for your own `MusicProvider` |
 | `livekit` | `RealtimeBridge` between `adk-realtime` audio and `adk-audio` pipelines |
@@ -81,7 +81,7 @@ that cannot be fetched is `AudioError::ModelDownload { model_id, message }`.
 | `WhisperApiStt` | `stt` | `whisper-1` | `AudioError::Stt` | `OPENAI_API_KEY` |
 | `AssemblyAiStt` | `stt` | An upload and a polled transcription job | `AudioError::Stt` | `ASSEMBLYAI_API_KEY` |
 | `OnnxSttProvider` | `whisper-onnx`, `distil-whisper`, `moonshine` | Whisper base by default ([On the device](#on-the-device)) | One `Final` per 30-second segment, numbered from 0 | None |
-| `MlxSttProvider` | `mlx` | `mlx-community/whisper-large-v3-turbo` | `AudioError::Stt` | None; `transcribe` also returns `AudioError::Stt`, since MLX inference is not implemented |
+| `MlxSttProvider` | `mlx` | `mlx-community/whisper-large-v3-turbo` (unquantized safetensors, e.g. `*-fp16`) | `AudioError::Stt` | None; runs on Metal GPU on Apple Silicon (`aarch64-apple-darwin`), returns `AudioError::Stt` elsewhere |
 
 Each cloud provider has `from_env()`, which reads the variables above and returns
 `AudioError::Stt` naming the missing one. `MuseStt::transcribe_stream` and its 60-minute limit
@@ -92,7 +92,7 @@ the options it supports.
 
 | Option | Method | Read by |
 |--------|--------|---------|
-| Language (BCP-47) | `with_language` | Gemini (in its prompt), Deepgram, Whisper API, AssemblyAI, Muse, ONNX Whisper and Distil-Whisper (over the config's `language`) |
+| Language (BCP-47) | `with_language` | Gemini (in its prompt), Deepgram, Whisper API, AssemblyAI, Muse, ONNX Whisper and Distil-Whisper (over the config's `language`), MLX Whisper (multilingual models; `.en` models ignore it) |
 | Diarization | `with_diarize` | Deepgram, AssemblyAI, Muse |
 | Word timestamps | `with_word_timestamps` | Deepgram, Whisper API |
 | Smart formatting | `with_smart_format` | Deepgram |
@@ -279,7 +279,7 @@ It prints the `Partial` with `"pay"`, the `Final` with `"pay the invoice"`, and
 | `OnnxTtsProvider` + `KokoroPreprocessor` | `kokoro` | Kokoro-82M from a local model directory | The voices in Kokoro's `.npz` voices file | The finished audio in 100 ms frames | None |
 | `ChatterboxTtsProvider` | `chatterbox` | `onnx-community/chatterbox-ONNX`; `ChatterboxVariant` `Fp32` (default), `Fp16`, `Q4`, `Q4F16` | Cloned from `ChatterboxConfig::reference_wav`, or the repository's `default_voice.wav` | The finished audio in 100 ms frames | None |
 | `Qwen3TtsNativeProvider` | `qwen3-tts` | `Qwen3TtsVariant::Small` (0.6B) or `Large` (1.7B) | `vivian`, `serena`, `dylan`, `eric`, `ryan`, `aiden`, `uncle_fu`, `ono_anna`, `sohee`; 10 languages | The finished audio in 100 ms frames | None |
-| `MlxTtsProvider` | `mlx` | `mlx-community/Kokoro-82M-bf16` | — | — | None; `synthesize` returns `AudioError::Tts`, since MLX inference is not implemented |
+| `MlxTtsProvider` | `mlx` | `mlx-community/Kokoro-82M-bf16` | — | — | None; `synthesize` returns `AudioError::Tts`, since MLX TTS inference is not yet implemented |
 
 The cloud providers return 24 kHz mono PCM16. Each has `from_env()` and `new(CloudTtsConfig)`;
 `CloudTtsConfig::with_base_url` points one at another endpoint.
@@ -350,6 +350,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 The example needs the `whisper-onnx` feature.
+
+#### MLX Whisper (Apple Silicon)
+
+With the `mlx` feature (which requires `cmake` and Xcode's Metal toolchain to build on Apple
+Silicon), `MlxSttProvider` runs Whisper locally on Metal GPU via `mlx-rs` (`aarch64-apple-darwin`).
+Audio of any sample rate and channel count is downmixed to mono, resampled to 16 kHz, and
+decoded greedily in 30-second windows up to `MlxSttConfig::max_duration_secs` (600 s by default)
+on a dedicated worker thread so the async runtime never blocks.
+
+- **Checkpoints:** unquantized safetensors (`weights.safetensors` or `model.safetensors`),
+  including the default `mlx-community/whisper-large-v3-turbo` and `mlx-community/whisper-*-fp16`;
+  `.npz`-only and quantized (`-4bit`/`-8bit`) checkpoints return `AudioError::Stt`.
+- **Tokenizer:** uses `tokenizer.json` in the model directory when present, otherwise downloads
+  only `tokenizer.json` from the matching `openai/whisper-*` repository based on `config.json`
+  `n_vocab`.
+- **Language:** `.en` checkpoints (`n_vocab < 51865`) ignore `SttOptions::language`; multilingual
+  checkpoints default to `"en"` when `language` is `None`.
+- **Other platforms and streaming:** on non-Apple-Silicon targets, `--features mlx` compiles
+  (load-only) and `transcribe` returns `AudioError::Stt`. `transcribe_stream` also returns
+  `AudioError::Stt`.
 
 ### Voices
 

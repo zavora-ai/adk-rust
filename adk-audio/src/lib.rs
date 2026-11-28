@@ -15,7 +15,7 @@
 //! | `muse` | `MuseStt`: Meta Muse file and realtime transcription, over `adk-model` |
 //! | `music` | `reqwest` for `MusicProvider` implementations, with `AudioError::Network` |
 //! | `fx` | DSP processors: normalizer, resampler, noise suppressor, compressor, trimmer, pitch shifter |
-//! | `mlx` | Local model loading with tokenizers and Hugging Face Hub |
+//! | `mlx` | Whisper STT on Apple Silicon Metal GPU (`MlxSttProvider`) and MLX model loading (`MlxTtsProvider`) |
 //! | `onnx` | ONNX Runtime local inference; `kokoro`, `chatterbox`, `whisper-onnx`, `distil-whisper`, and `moonshine` add models |
 //! | `onnx-cuda`, `onnx-coreml` | The CUDA and CoreML execution providers; without its feature a provider falls back to the CPU |
 //! | `qwen3-tts` | Qwen3-TTS on Candle |
