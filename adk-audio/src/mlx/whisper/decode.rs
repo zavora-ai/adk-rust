@@ -82,6 +82,23 @@ fn next_token(model: &Whisper, hidden: &Array, suppress: &Array) -> AudioResult<
         .map_err(mlx_err("argmax"))
 }
 
+/// One cached decoder step: feeds `token` `[1, 1]` at `cache.len` and returns
+/// the next id `[1, 1]` (lazy, on device). The per-token hot path.
+pub(super) fn step(
+    model: &Whisper,
+    token: &Array,
+    suppress: &Array,
+    cache: &mut KvCache,
+) -> AudioResult<Array> {
+    let hidden = model.decode_hidden(token, cache)?;
+    next_token(model, &hidden, suppress)
+}
+
+/// Evaluates `next` `[1, 1]` and copies the id to the host.
+pub(super) fn read_id(next: &Array) -> AudioResult<u32> {
+    next.try_item_exact::<u32>().map_err(|e| stt_error(format!("read next token: {e}")))
+}
+
 /// Greedy decoding of one window into `scratch.tokens` (generated ids only).
 ///
 /// Primes `cache` with `audio`, runs the whole `prompt` in one causal step,
@@ -125,12 +142,18 @@ pub(crate) fn greedy(
     let ids = Array::from_slice(prompt, &[1, prompt.len() as i32]);
     let hidden = model.decode_hidden(&ids, cache)?;
     let p = prompt.len() as i32;
-    let last = hidden.try_index((.., p - 1..p, ..)).map_err(mlx_err("decode"))?;
+    let n_state = d.n_text_state as i32;
+    // Reshape to 2-D before the single-axis slice: mlx-rs's multi-axis tuple
+    // index `(.., p - 1..p, ..)` heap-allocates a `Vec` on the host.
+    let last = hidden
+        .reshape(&[p, n_state])
+        .and_then(|h| h.try_index(p - 1..p))
+        .and_then(|h| h.reshape(&[1, 1, n_state]))
+        .map_err(mlx_err("decode"))?;
     let mut next = next_token(model, &last, suppress)?;
 
     loop {
-        let id =
-            next.try_item_exact::<u32>().map_err(|e| stt_error(format!("read next token: {e}")))?;
+        let id = read_id(&next)?;
         if id == eot {
             break;
         }
@@ -138,8 +161,7 @@ pub(crate) fn greedy(
         if scratch.tokens.len() == max_new {
             break;
         }
-        let hidden = model.decode_hidden(&next, cache)?;
-        next = next_token(model, &hidden, suppress)?;
+        next = step(model, &next, suppress, cache)?;
     }
     Ok(())
 }

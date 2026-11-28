@@ -453,9 +453,6 @@ impl Whisper {
     }
 
     /// Random f32 model for tests and allocation probes; never for inference.
-    #[doc(hidden)]
-    // Non-test caller is the Task 8 allocation bench.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn random(dims: WhisperDims, seed: u64) -> AudioResult<Self> {
         let mut init = random_init(seed);
         let mut created = Vec::new();
@@ -546,7 +543,6 @@ impl Whisper {
 /// Deterministic random weights (one PRNG key per tensor): `N(1, 0.02)` for
 /// LayerNorm scales, `N(0, 0.02)` for biases, `N(0, 1)` for embeddings and
 /// `N(0, 1/fan_in)` for linear/conv weights.
-#[cfg_attr(not(test), allow(dead_code))] // only `Whisper::random` (see there)
 pub(super) fn random_init(seed: u64) -> impl FnMut(&str, &[i32]) -> AudioResult<Array> {
     let mut counter = 0u64;
     move |name, shape| {

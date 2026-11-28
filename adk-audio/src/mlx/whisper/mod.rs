@@ -1,5 +1,6 @@
 //! Apple-only MLX Whisper inference building blocks.
 
+pub mod bench;
 pub(crate) mod decode;
 pub(crate) mod mel;
 pub(crate) mod model;

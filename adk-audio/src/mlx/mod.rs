@@ -17,6 +17,12 @@ mod tts;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod whisper;
 
+/// Benchmark and allocation-probe hooks for `benches/` and `tests/`; not a
+/// public API and exempt from semver.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[doc(hidden)]
+pub use whisper::bench as __bench;
+
 pub use config::{MlxQuantization, MlxSttConfig, MlxTtsConfig};
 pub use mel::compute_log_mel_spectrogram;
 pub use stt::MlxSttProvider;

@@ -197,6 +197,7 @@ dependencies = [
  "bytes",
  "candle-core 0.9.2",
  "cpal",
+ "criterion 0.5.1",
  "espeak-rs",
  "futures",
  "hf-hub 0.5.0",

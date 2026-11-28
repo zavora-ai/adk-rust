@@ -8,7 +8,7 @@ authors.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/adk-audio"
 readme = "README.md"
-exclude = ["tests/"]
+exclude = ["tests/", "benches/"]
 homepage.workspace = true
 description = "Audio intelligence and pipeline orchestration for ADK-Rust agents"
 keywords = ["adk", "audio", "tts", "stt", "speech"]
@@ -86,8 +86,14 @@ tokio-tungstenite = { workspace = true, optional = true }
 mlx-rs = { version = "0.34", optional = true }
 
 [dev-dependencies]
+criterion = "0.5"
 proptest = "1"
 tokio = { version = "1", features = ["full", "test-util"] }
+
+[[bench]]
+name = "mlx_whisper"
+harness = false
+required-features = ["mlx"]
 
 [features]
 default = ["tts", "stt"]
