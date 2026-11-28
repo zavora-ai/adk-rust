@@ -156,6 +156,26 @@ struct WriterState {
     signer: Arc<dyn AuditSigner>,
     checkpointed_size: u64,
     checkpointed_at: DateTime<Utc>,
+    // Set while a store append is in flight. A caller dropped at that await leaves it set with
+    // the store possibly ahead of `frontier`, so the next append reloads the frontier.
+    append_unsettled: bool,
+}
+
+/// Reads the frontier and last leaf hash of `log_id` from what the store holds.
+async fn stored_frontier(
+    store: &dyn AuditLogStore,
+    log_id: &str,
+) -> Result<(Frontier, Option<AuditHash>)> {
+    let size = store.size(log_id).await?;
+    let mut hashes = Vec::new();
+    for (level, index) in range_nodes(0..size) {
+        hashes.push(stored_hash(store, log_id, level, index).await?);
+    }
+    let last_leaf = match size {
+        0 => None,
+        _ => Some(stored_hash(store, log_id, 0, size - 1).await?),
+    };
+    Ok((Frontier { size, hashes }, last_leaf))
 }
 
 /// A signed, Merkle-hashed, append-only audit log for one replica.
@@ -268,15 +288,7 @@ impl AuditLogBuilder {
                 "log_id and origin must be non-empty and the origin a single line".into(),
             ));
         }
-        let size = self.store.size(&self.log_id).await?;
-        let mut hashes = Vec::new();
-        for (level, index) in range_nodes(0..size) {
-            hashes.push(stored_hash(self.store.as_ref(), &self.log_id, level, index).await?);
-        }
-        let last_leaf = match size {
-            0 => None,
-            _ => Some(stored_hash(self.store.as_ref(), &self.log_id, 0, size - 1).await?),
-        };
+        let (frontier, last_leaf) = stored_frontier(self.store.as_ref(), &self.log_id).await?;
         let latest = self.store.latest_checkpoint(&self.log_id).await?;
         if let Some(checkpoint) = &latest {
             let root = subtree_root(self.store.as_ref(), &self.log_id, 0..checkpoint.size).await?;
@@ -295,11 +307,12 @@ impl AuditLogBuilder {
         let now = self.clock.now();
         Ok(AuditLog {
             state: Mutex::new(WriterState {
-                frontier: Frontier { size, hashes },
+                frontier,
                 last_leaf,
                 signer: self.signer,
                 checkpointed_size: latest.as_ref().map_or(0, |c| c.size),
                 checkpointed_at: latest.map_or(now, |c| c.created_at),
+                append_unsettled: false,
             }),
             store: self.store,
             log_id: self.log_id,
@@ -432,6 +445,12 @@ impl AuditLog {
         if drafts.is_empty() {
             return Ok(Vec::new());
         }
+        if state.append_unsettled {
+            let (frontier, last_leaf) = stored_frontier(self.store.as_ref(), &self.log_id).await?;
+            state.frontier = frontier;
+            state.last_leaf = last_leaf;
+            state.append_unsettled = false;
+        }
         let ts = self.clock.now();
         let mut frontier = state.frontier.clone();
         let mut prev = state.last_leaf;
@@ -456,7 +475,16 @@ impl AuditLog {
             prev = Some(leaf);
             records.push(record);
         }
-        self.store.append(AuditAppend { log_id: self.log_id.clone(), entries, nodes }).await?;
+        state.append_unsettled = true;
+        let appended =
+            self.store.append(AuditAppend { log_id: self.log_id.clone(), entries, nodes }).await;
+        // A sequence conflict is a second writer on this log_id, which stays refused; any other
+        // failure may have written the batch, so the flag stays set.
+        if let Err(error) = appended {
+            state.append_unsettled = error.code != "audit_log.seq_conflict";
+            return Err(error);
+        }
+        state.append_unsettled = false;
         state.frontier = frontier;
         state.last_leaf = prev;
         Ok(records)
