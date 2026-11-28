@@ -47,8 +47,13 @@ fn read_config(model_dir: &Path) -> AudioResult<WhisperDims> {
         return Err(mlx_error(QUANTIZED_ERROR_MSG));
     }
 
-    serde_json::from_value::<WhisperDims>(value)
-        .map_err(|e| mlx_error(format!("invalid Whisper config in {}: {e}", config_path.display())))
+    let dims = serde_json::from_value::<WhisperDims>(value).map_err(|e| {
+        mlx_error(format!("invalid Whisper config in {}: {e}", config_path.display()))
+    })?;
+    if !matches!(dims.n_mels, 80 | 128) {
+        return Err(mlx_error(format!("unsupported n_mels {}", dims.n_mels)));
+    }
+    Ok(dims)
 }
 
 fn select_weights(model_dir: &Path) -> AudioResult<PathBuf> {
@@ -370,5 +375,21 @@ mod tests {
         let err = inspect(dir.path()).expect_err("truncated header must be rejected");
         let msg = err.to_string();
         assert!(msg.contains("is truncated"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn inspect_rejects_odd_n_mels() {
+        let dir = TempDir::new("odd-n-mels");
+        let cfg = TURBO_CONFIG_JSON.replace(r#""n_mels":128"#, r#""n_mels":96"#);
+        fs::write(dir.path().join("config.json"), cfg).unwrap();
+        write_fake_safetensors(
+            &dir.path().join("weights.safetensors"),
+            &simple_safetensors_header("encoder.conv1.weight"),
+        );
+
+        let err = inspect(dir.path()).expect_err("n_mels=96 must be rejected");
+        assert!(matches!(err, AudioError::Stt { .. }), "unexpected error kind: {err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("unsupported n_mels 96"), "unexpected error: {msg}");
     }
 }

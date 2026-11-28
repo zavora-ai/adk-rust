@@ -9,10 +9,13 @@
 
 mod checkpoint;
 mod config;
+mod filters;
 mod mel;
 mod stt;
 mod tokenizer;
 mod tts;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod whisper;
 
 pub use config::{MlxQuantization, MlxSttConfig, MlxTtsConfig};
 pub use mel::compute_log_mel_spectrogram;
