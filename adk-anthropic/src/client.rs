@@ -106,7 +106,7 @@ const ENV_INSECURE_HTTP_OPT_IN: &str =
 /// | Non-streaming | [`with_timeout`](Self::with_timeout) covers the whole request (default 10 minutes) |
 /// | Connecting | the request timeout, capped at 60 seconds |
 /// | Streaming, until response headers | the same timeout |
-/// | Streaming body | a 30-second inactivity timeout between chunks, plus the optional total bound from [`with_stream_timeout`](Self::with_stream_timeout) |
+/// | Streaming body | a 10-minute inactivity timeout between chunks ([`with_http_timeouts`](Self::with_http_timeouts) sets another), plus the optional total bound from [`with_stream_timeout`](Self::with_stream_timeout) |
 ///
 /// The `Debug` output redacts the API key.
 #[derive(Clone)]
@@ -574,7 +574,7 @@ impl Anthropic {
     ///
     /// Streams have no total bound by default: a long generation keeps running
     /// for as long as the server keeps sending data, and a stalled stream fails
-    /// after 30 seconds without data. `None` restores that default.
+    /// after 10 minutes without data. `None` restores that default.
     ///
     /// # Example
     ///

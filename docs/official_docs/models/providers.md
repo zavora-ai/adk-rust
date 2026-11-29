@@ -538,7 +538,7 @@ async fn main() -> anyhow::Result<()> {
 |---------|---------|----------|
 | `max_tokens` | 32,000 (`ANTHROPIC_DEFAULT_MAX_TOKENS`) for Claude 4 and later model IDs (`claude-opus-*`, `claude-sonnet-*`, `claude-haiku-*`, `claude-fable-*`, `claude-mythos-*`), 4,096 for others (`adk_model::catalog::anthropic_default_max_tokens`) | `AnthropicConfig::with_max_tokens`, or `max_output_tokens` per request |
 | Request timeout | 10 minutes for a whole non-streaming request, such as an agent called through `AgentTool`, and for the response headers of a stream; connecting is capped at 60 seconds | `AnthropicConfig::with_request_timeout` |
-| Streamed body | Fails after 30 seconds without data | — |
+| Streamed body | Fails after 10 minutes without data, so a model that thinks before it answers is not cut off | `AnthropicClient::with_timeouts` |
 
 Thinking counts toward `max_tokens`, and Claude 5 models think on every turn, so a small cap
 ends turns with `max_tokens` before the answer.
