@@ -202,7 +202,9 @@ mod tests {
         };
         assert_eq!(rates("gemini-4-neon"), Some((0.003, 0.015)));
         let carbon = rates("gemini-4-carbon").expect("gemini-4-carbon is priced");
-        assert!(carbon == (0.002, 0.01) || carbon == (0.004, 0.02), "{carbon:?}");
+        let close =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-12 && (a.1 - b.1).abs() < 1e-12;
+        assert!(close(carbon, (0.002, 0.01)) || close(carbon, (0.004, 0.02)), "{carbon:?}");
         assert_eq!(rates("gemini-4-argon"), Some(carbon));
     }
 
