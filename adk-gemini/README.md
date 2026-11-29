@@ -8,6 +8,9 @@ files, the Interactions API (Beta), and Vertex AI.
 [![Documentation](https://docs.rs/adk-gemini/badge.svg)](https://docs.rs/adk-gemini)
 [![License: MIT AND Apache-2.0](https://img.shields.io/badge/License-MIT%20AND%20Apache--2.0-blue.svg)](#license)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-gemini` is the Gemini client behind `adk_model::GeminiModel` and is maintained as part of

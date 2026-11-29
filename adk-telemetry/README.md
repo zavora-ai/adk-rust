@@ -6,6 +6,9 @@ OpenTelemetry integration for Rust Agent Development Kit (ADK-Rust) agent observ
 [![Documentation](https://docs.rs/adk-telemetry/badge.svg)](https://docs.rs/adk-telemetry)
 [![License](https://img.shields.io/crates/l/adk-telemetry.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-telemetry` provides observability infrastructure for the Rust Agent Development Kit ([ADK-Rust](https://github.com/zavora-ai/adk-rust)), built on `tracing`, OpenTelemetry 0.32, and tracing-opentelemetry 0.33:

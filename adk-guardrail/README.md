@@ -6,6 +6,9 @@ Guardrails framework for ADK agents - input/output validation, content filtering
 [![Documentation](https://docs.rs/adk-guardrail/badge.svg)](https://docs.rs/adk-guardrail)
 [![License](https://img.shields.io/crates/l/adk-guardrail.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-guardrail` provides safety and validation for AI agents in the [ADK-Rust](https://github.com/zavora-ai/adk-rust) framework:

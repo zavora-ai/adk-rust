@@ -47,6 +47,11 @@
 //! sandbox, or run commands behind a containerized `adk-code` executor (see
 //! `docs/design/coding-agent.md`). The policy vocabulary is aligned with
 //! `adk-code`'s `SandboxPolicy`.
+//!
+//! ## Stability
+//!
+//! Beta — the coding-agent tool surface is still being shaped by use. See
+//! [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 #[cfg(any(unix, windows))]
 mod beneath;

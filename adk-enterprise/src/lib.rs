@@ -40,6 +40,11 @@
 //!     }
 //! }
 //! ```
+//!
+//! ## Stability
+//!
+//! Experimental — its API may change in any release, so pin an exact version. See
+//! [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 pub mod agents;
 pub mod client;

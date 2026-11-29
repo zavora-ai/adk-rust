@@ -1,5 +1,8 @@
 # adk-vision-sam-codec
 
+> **Stability:** Experimental — new in 3.0.0 (spec 3.7), and distributed under the SAM License, not
+> Apache-2.0. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 Decodes Meta `sam-3.1` mask payloads into rasters. A Rust port of the mask codec in Meta's
 [`@meta-sam/parser`](https://www.npmjs.com/package/@meta-sam/parser) 0.1.0, distributed under
 the **SAM License**, not under ADK-Rust's Apache-2.0.

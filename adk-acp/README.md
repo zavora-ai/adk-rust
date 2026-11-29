@@ -4,6 +4,9 @@
 [![docs.rs](https://docs.rs/adk-acp/badge.svg)](https://docs.rs/adk-acp)
 [![License](https://img.shields.io/crates/l/adk-acp.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
+> **Stability:** Beta — tracks the Agent Client Protocol, which is still evolving upstream. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 Agent Client Protocol support for ADK-Rust. Use an external coding agent from an
 ADK-Rust application, or expose an ADK-Rust agent to an ACP-compatible editor.
 

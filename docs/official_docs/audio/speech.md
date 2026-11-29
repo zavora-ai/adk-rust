@@ -4,6 +4,9 @@
 cloud providers and on-device models on ONNX Runtime and Candle. Every provider takes and
 returns the same `AudioFrame`: 16-bit little-endian PCM with its sample rate and channel count.
 
+> **Note:** `adk-audio` is **Beta** ([STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md)): the local ONNX TTS backends are
+> untested and the MLX backends are new, so its API may change in a minor release.
+
 | Need | Use |
 |------|-----|
 | Transcribe a recording or a live stream, or speak a reply | This page: `SttProvider`, `TtsProvider` |

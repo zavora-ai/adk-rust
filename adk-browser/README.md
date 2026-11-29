@@ -6,6 +6,9 @@ Browser automation tools for ADK-Rust agents using WebDriver (via [thirtyfour](h
 [![Documentation](https://docs.rs/adk-browser/badge.svg)](https://docs.rs/adk-browser)
 [![License](https://img.shields.io/crates/l/adk-browser.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Installation
 
 ```toml

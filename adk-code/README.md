@@ -6,6 +6,10 @@ Language-aware code execution toolchain for [ADK-Rust](https://github.com/zavora
 [![Documentation](https://docs.rs/adk-code/badge.svg)](https://docs.rs/adk-code)
 [![License](https://img.shields.io/crates/l/adk-code.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
+> **Stability:** Stable — follows semantic versioning; the `embedded-python` feature is Experimental
+> and `vertex-sandbox` is Beta. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-code` handles compilation, diagnostics, and language-specific pipelines. It delegates actual execution to `adk-sandbox` backends, cleanly separating language toolchains from isolation.

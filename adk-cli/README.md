@@ -6,6 +6,9 @@ Command-line launcher for Rust Agent Development Kit (ADK-Rust) agents.
 [![Documentation](https://docs.rs/adk-cli/badge.svg)](https://docs.rs/adk-cli)
 [![License](https://img.shields.io/crates/l/adk-cli.svg)](../LICENSE)
 
+> **Stability:** Stable — for its own commands and `Launcher`; each crate behind a command keeps its
+> own tier. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-cli` provides two things:

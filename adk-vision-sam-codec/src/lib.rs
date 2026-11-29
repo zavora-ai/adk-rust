@@ -31,6 +31,11 @@
 //! // A raster larger than the caller accepts is refused before anything is allocated.
 //! assert!(decode_mask_to_raster(&mask, 5).is_err());
 //! ```
+//!
+//! # Stability
+//!
+//! Experimental — new in 3.0.0 (spec 3.7), and distributed under the SAM License, not Apache-2.0.
+//! See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 #![warn(missing_docs)]
 

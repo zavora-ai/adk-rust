@@ -9,8 +9,8 @@ page is requested: a site is static files plus a log that proves which files are
 [![Documentation](https://docs.rs/adk-site/badge.svg)](https://docs.rs/adk-site)
 [![License](https://img.shields.io/crates/l/adk-site.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
-> **Note:** `adk-site` is **Experimental** (see `STABILITY.md`). Its API may change without
-> notice while spec 3.5 lands.
+> **Stability:** Experimental — new in 3.0.0 (spec 3.5), and its API may change while the spec
+> lands. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 ```toml
 [dependencies]

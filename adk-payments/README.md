@@ -6,6 +6,10 @@ Protocol-neutral agentic commerce and payment orchestration for ADK-Rust.
 [![Documentation](https://docs.rs/adk-payments/badge.svg)](https://docs.rs/adk-payments)
 [![License](https://img.shields.io/crates/l/adk-payments.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
+> **Stability:** Beta — AP2 is an alpha specification and ACP's extensions a draft; `wallet` and its
+> stores are Experimental. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 `adk-payments` gives you one canonical commerce kernel and durable transaction
 journal that can sit behind multiple protocol adapters. It is built for cases
 where an agent needs to create, update, authorize, complete, and follow up on

@@ -6,6 +6,9 @@ Plugin system for ADK-Rust agents.
 [![Documentation](https://docs.rs/adk-plugin/badge.svg)](https://docs.rs/adk-plugin)
 [![License](https://img.shields.io/crates/l/adk-plugin.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-plugin` extends agent behavior through callbacks at lifecycle points. It has two plugin models:

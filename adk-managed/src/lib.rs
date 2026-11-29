@@ -62,6 +62,11 @@
 //! | `full` | `memory` |
 //! | `gemini`, `openai`, `anthropic`, `ollama` | `DefaultModelResolver` builds that provider's models |
 //! | `all-providers` | Every provider feature |
+//!
+//! ## Stability
+//!
+//! Experimental — its API may change in any release, so pin an exact version. See
+//! [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 pub mod agent_builder;
 pub mod builtin;

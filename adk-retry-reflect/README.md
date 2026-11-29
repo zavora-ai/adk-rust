@@ -6,6 +6,9 @@ A Retry & Reflect plugin for ADK-Rust that intercepts tool call failures and inj
 [![Documentation](https://docs.rs/adk-retry-reflect/badge.svg)](https://docs.rs/adk-retry-reflect)
 [![License](https://img.shields.io/crates/l/adk-retry-reflect.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `RetryReflectPlugin` is an `adk_plugin::EnhancedPlugin`. In its `after_tool_call` hook it turns a failed tool result into a reflection prompt containing the error, the original arguments, and guidance text, so the agent can retry with corrected arguments on the next turn.

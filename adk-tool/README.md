@@ -6,6 +6,10 @@ Tool system for Rust Agent Development Kit (ADK-Rust) agents (FunctionTool, MCP,
 [![Documentation](https://docs.rs/adk-tool/badge.svg)](https://docs.rs/adk-tool)
 [![License](https://img.shields.io/crates/l/adk-tool.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
+> **Stability:** Stable — follows semantic versioning; the `mcp-server` and `code-embedded-python`
+> features are Experimental. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-tool` provides the tool infrastructure for the Rust Agent Development Kit ([ADK-Rust](https://github.com/zavora-ai/adk-rust)):

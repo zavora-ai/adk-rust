@@ -4,6 +4,10 @@
 [![Documentation](https://docs.rs/cargo-adk/badge.svg)](https://docs.rs/cargo-adk)
 [![License](https://img.shields.io/crates/l/cargo-adk.svg)](../LICENSE)
 
+> **Stability:** Stable — for its own commands; the `website` and `vision` templates scaffold
+> Experimental crates. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 Scaffolding, build, evaluation, and deployment CLI for [ADK-Rust](https://github.com/zavora-ai/adk-rust) — generate agent projects from composable templates, verify builds, run eval sets against an agent binary, and deploy to a deployment control plane.
 
 ## Install

@@ -73,6 +73,11 @@
 //!
 //! [`CodeActAgent`]: adk_agent::codeact::CodeActAgent
 //! [`CodeRuntime`]: adk_agent::codeact::CodeRuntime
+//!
+//! # Stability
+//!
+//! Experimental — it runs on the Monty interpreter at `0.0.21`. See
+//! [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 #![warn(missing_docs)]
 

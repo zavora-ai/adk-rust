@@ -7,6 +7,9 @@ Shared protocol types for the [Agentic Web Protocol (AWP)](https://agenticwebpro
 [![License](https://img.shields.io/crates/l/awp-types.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 [![AWP](https://img.shields.io/badge/AWP-agenticwebprotocol.com-0F8A8A)](https://agenticwebprotocol.com)
 
+> **Stability:** Beta — mirrors the AWP wire format, so it moves with the specification. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 `awp-types` provides pure protocol types with **zero `adk-*` dependencies**, making it importable by any Rust project that needs to work with AWP messages — gateways, agents, CLI tools, or third-party integrations.
 
 ## Overview

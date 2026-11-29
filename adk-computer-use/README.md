@@ -6,6 +6,9 @@ Give an ADK agent safe, governed control of a real desktop.
 [![Documentation](https://docs.rs/adk-computer-use/badge.svg)](https://docs.rs/adk-computer-use)
 [![License](https://img.shields.io/crates/l/adk-computer-use.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
+> **Stability:** Beta — tracks the `computer-use-mcp` wire contracts, which are not yet versioned.
+> See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 `ComputerUseToolset` runs each member of Claude's computer use toolset
 (`computer.left_click`, `computer.screenshot`, ...) as a governed tool call over an
 `adk_core::ComputerActuator` you supply, such as `adk_browser::WebDriverComputer`: tool

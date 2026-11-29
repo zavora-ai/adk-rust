@@ -647,6 +647,9 @@ jobs:
         # one capability at a time, and the axes it grew along were unenforced,
         # so a 144th alias for a runtime choice could land unremarked.
         bash scripts/check-feature-growth.sh
+        # Stability guard: every publishable crate has one tier in STABILITY.md, and its
+        # README's label, which crates.io shows, names the same tier.
+        bash scripts/check-stability-labels.sh
         python3 -m unittest discover -s scripts/tests
 
   # ── Scaffolds: cargo-adk generated projects compile ────────────

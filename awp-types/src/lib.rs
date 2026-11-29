@@ -46,6 +46,11 @@
 //! Wire structs use `#[serde(rename_all = "camelCase")]` for JSON serialization; enum
 //! values are lowercase or snake_case.
 //! [`BusinessContext`] uses standard snake_case for TOML configuration files.
+//!
+//! ## Stability
+//!
+//! Beta — mirrors the AWP wire format, so it moves with the specification. See
+//! [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 mod a2a;
 mod business;

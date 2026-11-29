@@ -3,7 +3,7 @@
 Managed agent runtime for ADK-Rust — a provider-neutral agent execution engine with
 checkpointing, event replay, durable runs, and a supervised session loop.
 
-> **Experimental.** Sessions survive process loss when the runtime is given durable stores:
+> **Note:** sessions survive process loss when the runtime is given durable stores:
 > a `ManagedStateStore` that reports `CrashDurable`, and durable run and approval stores. The
 > defaults are in memory and say so: `DefaultManagedAgentRuntime::durability()` reports
 > `ProcessLocal`.
@@ -11,6 +11,9 @@ checkpointing, event replay, durable runs, and a supervised session loop.
 [![Crates.io](https://img.shields.io/crates/v/adk-managed.svg)](https://crates.io/crates/adk-managed)
 [![Documentation](https://docs.rs/adk-managed/badge.svg)](https://docs.rs/adk-managed)
 [![License](https://img.shields.io/crates/l/adk-managed.svg)](../LICENSE)
+
+> **Stability:** Experimental — its API may change in any release, so pin an exact version. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 ## Overview
 

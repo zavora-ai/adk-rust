@@ -6,6 +6,8 @@ Give your AI agents a knowledge base. `adk-rag` adds Retrieval-Augmented Generat
 [![Documentation](https://docs.rs/adk-rag/badge.svg)](https://docs.rs/adk-rag)
 [![License](https://img.shields.io/crates/l/adk-rag.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 ## ADK RAG
 The `adk-rag` crate provides Retrieval-Augmented Generation capabilities for the ADK-Rust workspace. It offers a modular, trait-based architecture for document chunking, embedding generation, vector storage, similarity search, reranking, and agentic retrieval. The crate follows the ADK-Rust conventions of feature-gated backends, async-trait interfaces, and builder-pattern configuration. It integrates with existing ADK crates (`adk-gemini` for embeddings, `adk-core` for the Tool trait) and supports multiple vector store backends (in-memory, Qdrant, LanceDB, pgvector, Agent Retrieval), plus managed retrieval from Vertex AI RAG Engine corpora.

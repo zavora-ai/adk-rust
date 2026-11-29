@@ -6,6 +6,9 @@ Native Rust SDK for the ADK-Rust Enterprise Managed Agent Service.
 [![Documentation](https://docs.rs/adk-enterprise/badge.svg)](https://docs.rs/adk-enterprise)
 [![License](https://img.shields.io/crates/l/adk-enterprise.svg)](../LICENSE)
 
+> **Stability:** Experimental — its API may change in any release, so pin an exact version. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-enterprise` is the developer-facing client SDK for the ADK-Rust Enterprise Managed Agent Service. It provides a typed, ergonomic interface for creating agents, managing sessions, sending messages, and streaming real-time responses over HTTP/SSE.

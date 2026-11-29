@@ -6,6 +6,9 @@ Session management and state persistence for Rust Agent Development Kit (ADK-Rus
 [![Documentation](https://docs.rs/adk-session/badge.svg)](https://docs.rs/adk-session)
 [![License](https://img.shields.io/crates/l/adk-session.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-session` provides session and state management for the Rust Agent Development Kit ([ADK-Rust](https://github.com/zavora-ai/adk-rust)):

@@ -8,8 +8,8 @@ a team of eight agents inside the authority, budget and guardrails of its charte
 [![Documentation](https://docs.rs/adk-website/badge.svg)](https://docs.rs/adk-website)
 [![License](https://img.shields.io/crates/l/adk-website.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
-> **Note:** `adk-website` is **Experimental** (see `STABILITY.md`). Its API may change without
-> notice while spec 3.5 lands.
+> **Stability:** Experimental — new in 3.0.0 (spec 3.5), and its API may change while the spec
+> lands. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 ```toml
 [dependencies]

@@ -6,6 +6,9 @@ Graph-based workflow orchestration for Rust Agent Development Kit (ADK-Rust) age
 [![Documentation](https://docs.rs/adk-graph/badge.svg)](https://docs.rs/adk-graph)
 [![License](https://img.shields.io/crates/l/adk-graph.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-graph` builds stateful agent workflows as graphs of nodes and edges. It brings LangGraph-style capabilities to ADK-Rust: a `GraphAgent` implements the ADK `Agent` trait, so a graph runs under a `Runner`, streams through it, and sits beside `LlmAgent` and the workflow agents.

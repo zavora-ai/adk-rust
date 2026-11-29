@@ -6,6 +6,9 @@ HTTP server and A2A protocol for Rust Agent Development Kit (ADK-Rust) agents.
 [![Documentation](https://docs.rs/adk-server/badge.svg)](https://docs.rs/adk-server)
 [![License](https://img.shields.io/crates/l/adk-server.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-server` provides HTTP infrastructure for the Rust Agent Development Kit ([ADK-Rust](https://github.com/zavora-ai/adk-rust)):

@@ -8,6 +8,10 @@ approvals and resumable sessions, with every tool call on one governed path
 [![Documentation](https://docs.rs/adk-harness/badge.svg)](https://docs.rs/adk-harness)
 [![License](https://img.shields.io/crates/l/adk-harness.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
+> **Stability:** Beta — new in 3.0.0, and its team, plan-graph, goal and pack layers are still
+> taking shape in use. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## What it is
 
 The harness is the agent that runs when you type `adk-rust` in a project. It reads your code,

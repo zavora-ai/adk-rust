@@ -42,6 +42,11 @@
 //! assert_eq!(AP2_ALPHA_BASELINE, "v0.1-alpha");
 //! assert_eq!(AP2_ALPHA_BASELINE_DATE, "2026-03-22");
 //! ```
+//!
+//! # Stability
+//!
+//! Beta — AP2 is an alpha specification and ACP's extensions a draft; `wallet` and its stores are
+//! Experimental. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 /// ACP stable protocol baseline supported by this crate.
 pub const ACP_STABLE_BASELINE: &str = "2026-01-30";

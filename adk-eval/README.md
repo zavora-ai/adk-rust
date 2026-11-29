@@ -6,6 +6,9 @@ Agent evaluation framework for Rust Agent Development Kit (ADK-Rust).
 [![Documentation](https://docs.rs/adk-eval/badge.svg)](https://docs.rs/adk-eval)
 [![License](https://img.shields.io/crates/l/adk-eval.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-eval` provides tools for testing and validating agent behavior. Unlike traditional software testing, agent evaluation must account for the probabilistic nature of LLMs while still providing meaningful quality signals.

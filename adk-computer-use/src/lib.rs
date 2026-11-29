@@ -54,6 +54,11 @@
 //! control leases, target reservations, `emergency_stop`) that no released
 //! `computer-use-mcp` serves. To act on a real desktop through that server, give
 //! [`ComputerUseToolset`] an [`McpComputerActuator`].
+//!
+//! ## Stability
+//!
+//! Beta — tracks the `computer-use-mcp` wire contracts, which are not yet versioned. See
+//! [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 /// A [`adk_core::ComputerActuator`] over the plain tools of a `computer-use-mcp` server.
 pub mod actuator;

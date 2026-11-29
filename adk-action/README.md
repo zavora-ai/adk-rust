@@ -6,6 +6,9 @@ Shared action node types for ADK-Rust graph workflows.
 [![Documentation](https://docs.rs/adk-action/badge.svg)](https://docs.rs/adk-action)
 [![License](https://img.shields.io/crates/l/adk-action.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 This crate provides the type definitions, error types, and variable interpolation utilities for deterministic, non-LLM workflow operations. `adk-graph` is the runtime that executes them.
 
 ## Overview

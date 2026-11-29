@@ -40,6 +40,12 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## Stability
+//!
+//! Experimental — the `tau2` and `bfcl` adapters are placeholders, and the `vision` features build
+//! on Experimental `adk-vision`. See
+//! [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 pub mod config;
 pub mod error;

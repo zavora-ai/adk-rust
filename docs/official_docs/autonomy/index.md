@@ -6,6 +6,10 @@ watched and steered while it runs. This guide chooses among the ways ADK-Rust ru
 unattended, then builds one end to end on the `autonomous` template and the `autonomy`
 feature.
 
+> **Note:** `adk-harness` and `adk-kernel` are **Beta**
+> ([STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md)): their API may
+> change in a minor release, with a migration guide.
+
 ## Choose a mechanism
 
 Seven mechanisms run an agent without a person driving each turn. They share one governed tool

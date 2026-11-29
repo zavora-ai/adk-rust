@@ -6,6 +6,10 @@ Audio intelligence and pipeline orchestration for ADK-Rust agents.
 [![Documentation](https://docs.rs/adk-audio/badge.svg)](https://docs.rs/adk-audio)
 [![License](https://img.shields.io/crates/l/adk-audio.svg)](../LICENSE)
 
+> **Stability:** Beta — the local ONNX TTS backends are untested, `MlxTtsProvider` does not
+> synthesize yet, and MLX Whisper is new. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 `adk-audio` defines traits for text-to-speech (TTS), speech-to-text (STT), music generation,
 audio DSP, and voice activity detection (VAD), ships cloud TTS and STT providers, local ONNX,
 Candle, and tokenizer-based models, and composes them into pipelines for voice agents,
