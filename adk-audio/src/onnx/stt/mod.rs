@@ -409,30 +409,7 @@ const WHISPER_SEGMENT_SAMPLES: usize = WHISPER_SEGMENT_SECS as usize * TARGET_SA
 /// Downmixes stereo to mono and resamples to 16 kHz if needed.
 fn preprocess_to_f32_16khz(audio: &AudioFrame) -> Vec<f32> {
     let raw = audio.samples();
-    // Downmix to mono
-    let mono = if audio.channels > 1 {
-        #[cfg(any(feature = "whisper-onnx", feature = "distil-whisper"))]
-        {
-            mel::downmix_to_mono(raw, audio.channels)
-        }
-        #[cfg(not(any(feature = "whisper-onnx", feature = "distil-whisper")))]
-        {
-            // Inline downmix for moonshine-only builds
-            let ch = audio.channels as usize;
-            let n_frames = raw.len() / ch;
-            let mut out = Vec::with_capacity(n_frames);
-            for i in 0..n_frames {
-                let mut sum: i32 = 0;
-                for c in 0..ch {
-                    sum += raw[i * ch + c] as i32;
-                }
-                out.push((sum / ch as i32) as i16);
-            }
-            out
-        }
-    } else {
-        raw.to_vec()
-    };
+    let mono = crate::pcm::downmix_to_mono(raw, audio.channels);
 
     // Convert i16 → f32
     let f32_samples: Vec<f32> = mono.iter().map(|&s| s as f32 / 32768.0).collect();
@@ -441,37 +418,7 @@ fn preprocess_to_f32_16khz(audio: &AudioFrame) -> Vec<f32> {
     if audio.sample_rate == TARGET_SAMPLE_RATE {
         f32_samples
     } else {
-        #[cfg(any(feature = "whisper-onnx", feature = "distil-whisper"))]
-        {
-            mel::resample_to_16khz(&f32_samples, audio.sample_rate)
-        }
-        #[cfg(not(any(feature = "whisper-onnx", feature = "distil-whisper")))]
-        {
-            // Inline linear-interpolation resample for moonshine-only builds
-            if audio.sample_rate == 0 || f32_samples.is_empty() {
-                return Vec::new();
-            }
-            let ratio = audio.sample_rate as f64 / TARGET_SAMPLE_RATE as f64;
-            let output_len = ((f32_samples.len() as f64) / ratio).round() as usize;
-            if output_len == 0 {
-                return Vec::new();
-            }
-            let mut output = Vec::with_capacity(output_len);
-            for i in 0..output_len {
-                let src_pos = i as f64 * ratio;
-                let idx = src_pos as usize;
-                let frac = (src_pos - idx as f64) as f32;
-                let sample = if idx + 1 < f32_samples.len() {
-                    f32_samples[idx] * (1.0 - frac) + f32_samples[idx + 1] * frac
-                } else if idx < f32_samples.len() {
-                    f32_samples[idx]
-                } else {
-                    0.0
-                };
-                output.push(sample);
-            }
-            output
-        }
+        crate::pcm::resample_to_16khz(&f32_samples, audio.sample_rate)
     }
 }
 
