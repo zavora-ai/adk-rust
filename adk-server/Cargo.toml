@@ -76,7 +76,7 @@ agent-registry = []
 # Enable built-in A2A interceptors (auth, rate-limit, audit)
 a2a-interceptors = []
 # Enable OpenAI webhook handler for background task completion events
-openai-webhooks = ["dep:hmac", "dep:sha2", "dep:hex"]
+openai-webhooks = ["adk-core/webhooks"]
 # Signed inbound webhooks (`POST /hooks/{name}`) that enqueue durable runs
 webhook-ingress = ["adk-core/webhooks", "dep:hmac", "dep:sha2", "dep:hex"]
 # Enable background run endpoints and cron job management
