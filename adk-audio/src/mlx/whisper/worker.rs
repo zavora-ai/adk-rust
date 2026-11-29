@@ -145,7 +145,10 @@ struct Scratch {
 
 impl Scratch {
     fn new(dims: &WhisperDims, max_duration_secs: u32) -> Self {
-        let max_samples = max_duration_secs as usize * SAMPLE_RATE as usize;
+        // Ten minutes are reserved up front; a higher limit grows the buffers with the audio
+        // submitted, so the limit itself never sizes an allocation.
+        let reserved_secs = max_duration_secs.min(PREALLOCATED_SECS);
+        let max_samples = reserved_secs as usize * SAMPLE_RATE as usize;
         let capacity = window_count(max_samples).max(1) * N_SAMPLES;
         Self {
             pcm: Vec::with_capacity(capacity),
@@ -164,6 +167,13 @@ const fn is_multilingual(n_vocab: u32) -> bool {
 
 /// Longest prompt: `<|startoftranscript|>`, language, task, `<|notimestamps|>`.
 const MAX_PROMPT: usize = 4;
+
+/// Audio the worker's buffers hold without growing: the default `max_duration_secs`.
+const PREALLOCATED_SECS: u32 = 600;
+
+/// Root-mean-square level, about -80 dBFS, below which a window is silence and yields no
+/// text: Whisper answers digital silence and zero padding with a stock word.
+const SILENCE_RMS: f32 = 1e-4;
 
 /// Language and task token ids of a multilingual vocabulary.
 struct LanguageTokens {
@@ -333,6 +343,14 @@ impl Engine {
         scratch.text.clear();
         let mut generated = 0;
         for window in samples.chunks_exact(N_SAMPLES) {
+            // The caller dropped the request: the remaining windows are not decoded.
+            if req.reply.is_closed() {
+                return Err(stt_error("the transcription was cancelled"));
+            }
+            let energy: f32 = window.iter().map(|sample| sample * sample).sum();
+            if (energy / N_SAMPLES as f32).sqrt() < SILENCE_RMS {
+                continue;
+            }
             let pcm = Array::from_slice(window, &[N_SAMPLES as i32]);
             let mel = self.mel.log_mel(&pcm)?;
             let audio = self.model.encode(&mel)?;
@@ -475,6 +493,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_duration_limit_above_ten_minutes_reserves_ten_minutes() {
+        let reserved = (PREALLOCATED_SECS as usize * SAMPLE_RATE as usize).div_ceil(N_SAMPLES);
+        for limit in [3_600, u32::MAX] {
+            let scratch = Scratch::new(&test_dims(), limit);
+            assert_eq!(scratch.pcm.capacity(), reserved * N_SAMPLES);
+            assert_eq!(scratch.resampled.capacity(), reserved * N_SAMPLES);
+        }
+        assert_eq!(Scratch::new(&test_dims(), 30).pcm.capacity(), N_SAMPLES);
+    }
+
+    #[test]
     fn window_count_exact_30s() {
         assert_eq!(window_count(480_000), 1);
     }
@@ -555,6 +584,17 @@ pub(crate) mod tests {
         assert_stt_error(result, "invalid sample rate 0 Hz");
         let result = worker.transcribe(pcm16(chirp(0.2)), SAMPLE_RATE, 0, None).await;
         assert_stt_error(result, "invalid channel count 0");
+    }
+
+    #[tokio::test]
+    async fn a_silent_window_yields_no_text() {
+        let worker = spawn_random(60);
+        // The random model emits tokens for any window it decodes, so empty text means
+        // the window was skipped.
+        let silence = pcm16(vec![0.0; SAMPLE_RATE as usize * 2]);
+        let transcript = worker.transcribe(silence, SAMPLE_RATE, 1, None).await.unwrap();
+        assert_eq!(transcript.text, "");
+        assert_eq!(transcript.confidence, 0.0);
     }
 
     #[tokio::test]
