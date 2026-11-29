@@ -106,7 +106,11 @@ mod anthropic {
             .with_thinking_mode(ThinkingMode::Adaptive)
             .with_effort(adk_model::anthropic::Effort::XHigh);
         assert_eq!(posture(config.clone(), Some(Effort::Low)).await.1, json!({"effort": "low"}));
-        assert_eq!(posture(config, None).await.1, json!({"effort": "xhigh"}));
+        // The client's own `xhigh` also sends the automatic task budget, half of the 128,000 cap.
+        assert_eq!(
+            posture(config, None).await.1,
+            json!({"effort": "xhigh", "task_budget": {"type": "tokens", "total": 64000}})
+        );
     }
 
     #[tokio::test]
