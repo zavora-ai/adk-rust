@@ -7866,6 +7866,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (Windows) lets a launcher start the process itself, which `BashTool` then runs as it runs a
   command it spawns.
 
+- **On-device MLX Whisper STT on Apple Silicon** (`adk-audio`, feature `mlx`): `MlxSttProvider`
+  now runs Whisper speech-to-text on Metal GPU (`aarch64-apple-darwin`) via `mlx-rs`, with
+  automatic mono downmixing and 16 kHz resampling, greedy decoding in 30-second windows up to
+  `MlxSttConfig::max_duration_secs`, and a dedicated worker thread. Supports unquantized
+  safetensors checkpoints (`weights.safetensors` or `model.safetensors`, including
+  `mlx-community/whisper-large-v3-turbo` and `mlx-community/whisper-*-fp16`); `.npz` and
+  quantized checkpoints return `AudioError::Stt`, and non-Apple-Silicon targets compile
+  load-only and return `AudioError::Stt` from `transcribe`.
+
 ### Changed
 
 - **Any page may read the A2A agent card** (`adk-server`): as a2a-go serves it, `/.well-known/agent-card.json` and `/.well-known/agent.json` answer a CORS preflight (`GET`, `OPTIONS` with `Content-Type`, for a day) and echo the requesting page's `Origin` with credentials, or `*` without one. The origin guard no longer refuses cross-origin reads of the card; the host guard still refuses a rebinding `Host`, and every other route keeps `SecurityConfig::allowed_origins`.
@@ -11553,6 +11562,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and tool-started events with the workflow's name instead of its own. They are authored by
   the agent that issued the call, so a call and its result share an author in the session and
   a resumed held call's result releases its hold.
+
+- **MLX Whisper skips silent windows and bounds its buffers** (`adk-audio`, feature `mlx`):
+  a window below about -80 dBFS, such as digital silence or the zero padding after a clip,
+  yields no text; Whisper answered it with a stock word. `MlxSttConfig::max_duration_secs`
+  above 600 no longer sizes the worker's buffers, which a very large limit turned into an
+  allocation that aborted the process. A transcription whose caller went away stops at the
+  next 30-second window.
+
+- **MLX Whisper tokenizer fallback when `tokenizer.json` is absent** (`adk-audio`, feature
+  `mlx`; fixes #1548): `MlxSttProvider` now uses `tokenizer.json` in the model directory when
+  present and otherwise downloads only `tokenizer.json` from the matching `openai/whisper-*`
+  Hugging Face repository based on `config.json` `n_vocab`, unblocking the default
+  `mlx-community/whisper-large-v3-turbo` checkpoint.
 
 ## [2.3.0] - 2026-10-09
 
