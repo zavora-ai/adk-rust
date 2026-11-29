@@ -10,8 +10,7 @@ Action nodes are the building blocks of visual and programmatic workflow graphs:
   14 node types, the shared `StandardProperties`, and `{{variable}}` interpolation. It has no
   executor.
 - **`adk-graph`** (`action` feature) runs them: `ActionNodeExecutor` wraps one
-  `ActionNodeConfig` as a graph `Node`, and `WorkflowSchema` builds a whole graph from JSON —
-  the interchange format ADK Studio writes.
+  `ActionNodeConfig` as a graph `Node`, and `WorkflowSchema` builds a whole graph from JSON.
 
 ## Installation
 

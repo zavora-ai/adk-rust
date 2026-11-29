@@ -107,8 +107,7 @@ curl -N -X POST http://127.0.0.1:8080/api/run/quickstart_agent/user1/SESSION_ID 
 You now have one executable that runs the agent, manages sessions and streams
 events. For a page where you talk to your agents, decide what they ask to do and review what
 they did, run [the web home](surfaces/web-home.md): install the CLI with
-`cargo install adk-cli` (before 3.0.0 is published, `cargo install --locked --path ../adk-rust/adk-cli`
-from `quickstart_agent`), and `adk-rust serve` serves it at `http://127.0.0.1:8080/ui/`. A server you
+`cargo install adk-cli`, and `adk-rust serve` serves it at `http://127.0.0.1:8080/ui/`. A server you
 build mounts it with `adk-surface`'s `web` feature.
 
 ### Prefer a terminal-only agent?

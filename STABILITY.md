@@ -108,7 +108,7 @@ The following crates are not part of the main workspace and are not covered by t
 
 | Crate | Reason |
 |-------|--------|
-| `adk-studio` | Retired in favour of `adk-surface`'s [workflow observer](docs/official_docs/surfaces/workflow.md); [repository](https://github.com/zavora-ai/adk-studio). |
+| `adk-studio` | Separate [repository](https://github.com/zavora-ai/adk-studio). Studio 3 designs, checks and runs agents and is in development against ADK-Rust 3.0 ([ADK Studio](docs/official_docs/studio/studio.md)); 1.x stays at the `v1.0.1` tag. |
 | `adk-ui` | Separate repository. 3.x adds extension catalogs (charts, metrics, pages, scenes) to `adk-surface`'s `genui`, which keeps drawing, provenance and approvals; 2.2.x serves ADK-Rust 2 only. |
 
 ## Deprecation Policy

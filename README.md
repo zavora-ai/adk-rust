@@ -86,6 +86,8 @@ generated files and the console-only alternative.
 [dependencies]
 adk-rust = "3.0.0"                                        # Gemini, agents, runner, sessions
 # adk-rust = { version = "3.0.0", features = ["standard"] }  # + server, auth, graph, eval
+tokio = { version = "1", features = ["full"] }            # #[tokio::main] in the example below
+dotenvy = "0.15"                                          # loads .env
 ```
 
 | Tier | Includes | Use case |
@@ -133,7 +135,11 @@ Swap the provider by swapping the client. The agent, runner and tools are unchan
 | Groq | `GroqClient::new(GroqConfig::gpt_oss_120b(key))` | `groq` | `GROQ_API_KEY` |
 | Ollama | `OllamaModel::new(OllamaConfig::new(model))` | `ollama` | none |
 | Bedrock | `BedrockClient::new(BedrockConfig::new(region, model_id)).await?` | `bedrock` | AWS credential chain |
-| mistral.rs | `MistralRsModel::new(config).await?` | `adk-mistralrs` | none, local |
+| mistral.rs | `MistralRsModel::new(config).await?` | `mistralrs` | none, local |
+
+`adk_rust::prelude` re-exports every client above except `OpenAIResponsesClient` and
+`OpenAIResponsesConfig`, which come from `adk_rust::model::openai`, and `MistralRsModel`, which
+comes from `adk_rust::mistralrs` (feature `mistralrs`) or the `adk-mistralrs` crate.
 
 Or let it choose: `adk_rust::run(instructions, input)` picks a provider from the
 environment, among those you compiled in.
@@ -188,7 +194,7 @@ lives in [adk-playground](https://github.com/zavora-ai/adk-playground).
 | Coding agents — read, edit and run code in a confined workspace | [coding-agent](docs/official_docs/coding-agent/index.md) | `coding_goal` |
 | Realtime voice and video — OpenAI Realtime, Gemini Live, Vertex, LiveKit, WebRTC | [realtime](docs/official_docs/agents/realtime-agents.md) | `realtime_voice` |
 | Governed computer use — approval interrupts bound to a digest | [computer-use](docs/official_docs/computer-use/index.md) | — |
-| RAG — chunking, embeddings, vector search, 6 backends | [rag](docs/official_docs/tools/rag.md) | — |
+| RAG — chunking, embeddings, vector search on five vector stores, Vertex AI RAG Engine retrieval | [rag](docs/official_docs/tools/rag.md) | — |
 | Memory — semantic search, project isolation, a bi-temporal knowledge graph | [memory](docs/official_docs/tools/memory-tools.md) | [`examples/skill_memory_improvements`](examples/skill_memory_improvements) |
 | Servers — REST with SSE, A2A v1.0.0, durable background runs, cron, webhook wake-ups, approvals | [deployment](docs/official_docs/deployment/server.md) | `background_runs` |
 | Governance — tool policies, a replicated kill switch, run budgets, a spend ledger, an action ledger, and signed audit logs | [tool authorization](docs/official_docs/security/tool-authorization.md) | `durable_company` |
@@ -248,7 +254,7 @@ cargo run
 | `harness` | Governed harness agent: modes, approvals, a shell, `AGENTS.md` and skills, at the console or served |
 | `autonomous` | An agent that runs unattended: a rubric-graded goal and a schedule on the kernel, durable stores, an approval-gated side effect, a budget and the OS sandbox |
 | `website` | An AWP 2.0 site project and the edge binary that serves it |
-| `vision` | A Document desk: on-device readers and a cloud describer behind the egress gate |
+| `vision` | A Document desk: on-device readers and a cloud describer behind the egress gate. It turns on `vision-local`, so the first build downloads ONNX Runtime and compiles `oar-ocr-vl` on Candle |
 
 **Enterprise patterns** — pre-composed, several capabilities already wired together.
 
@@ -311,7 +317,7 @@ checks an agent definition without building. `cargo adk templates` and
 | `adk-vision` | Local-first perception (Experimental) | Regions in source pixels with their transform chains, model manifests pinned by revision and SHA-256, detection, segmentation, document, embedding, description, tracking and editing traits with conformance suites, crop escalation and the egress gate |
 | `adk-vision-sam-codec` | Meta `sam-3.1` mask codec (Experimental, SAM License) | A Rust port of the mask codec in Meta's `@meta-sam/parser`, distributed under the SAM License rather than Apache-2.0; `adk-vision` reaches it through the opt-in `sam-codec` feature after recorded licence acceptance |
 | `adk-acp` | Agent Client Protocol integration | Official stable v1 client and server, one-shot and persistent sessions, streaming, cancellation, async permissions, client files and terminals, per-session MCP, and editor-facing ADK agents |
-| `adk-rag` | RAG pipeline | Document chunking, embeddings, vector search, reranking, 6 backends |
+| `adk-rag` | RAG pipeline | Document chunking, embeddings, vector search, reranking; in-memory, Qdrant, LanceDB, pgvector and Agent Retrieval vector stores, and Vertex AI RAG Engine retrieval |
 | `adk-runner` | Agent execution runtime | Event streaming, session persistence, transfer enforcement, plugins, run budgets, spend and action ledgers, durable cancellation, `Runner::close` |
 | `adk-server` | Production API servers | REST and SSE, A2A, loopback-first security defaults, durable background runs and cron, webhook wake-ups, approvals, governance endpoints, and Gemini Enterprise Agent Engine runtime dispatch |
 | `adk-harness` | Governed harness agent (Beta) | `HarnessAgent` over `LlmAgent`: modes, standing approvals, host or OS-sandboxed `bash`, todos, `AGENTS.md`, skills, team members, plan graphs, durable goals |
@@ -341,7 +347,7 @@ checks an agent definition without building. `cargo adk templates` and
 | `cargo-adk` | Cargo subcommand | Project templates including the harness and Agent Engine BYOC, composable addons, eval runs, benchmarks, and deployment |
 | `adk-rust` | Umbrella crate | Re-exports every crate above behind tiered feature presets — the one dependency most projects need |
 
-> **Retired and extracted repos:** [adk-ui](https://github.com/zavora-ai/adk-ui) 3 builds on `adk-surface`'s `genui` feature with extension catalogs ([Agent-Drawn UI](docs/official_docs/surfaces/genui.md#extension-catalogs)); its 2.x line is retired. And [adk-studio](https://github.com/zavora-ai/adk-studio) is retired in favour of the workflow observer; [adk-playground](https://github.com/zavora-ai/adk-playground) holds more examples.
+> **Companion repos:** [adk-ui](https://github.com/zavora-ai/adk-ui) 3 builds on `adk-surface`'s `genui` feature with extension catalogs ([Agent-Drawn UI](docs/official_docs/surfaces/genui.md#extension-catalogs)); its 2.x line is retired. [adk-studio](https://github.com/zavora-ai/adk-studio) 3 designs, checks and runs agents and is in development against ADK-Rust 3.0 ([ADK Studio](docs/official_docs/studio/studio.md)); [adk-playground](https://github.com/zavora-ai/adk-playground) holds more examples.
 
 ## Performance
 
@@ -350,13 +356,15 @@ framework.
 
 | Framework | Cold Start | Agent Loop Overhead (mean) | Agent Loop Overhead (P95) | Peak RSS |
 |-----------|-----------|---------------------------|--------------------------|----------|
-| **ADK-Rust** | **109 ms** | **568 μs** | **615 μs** | ~15 MB |
-| Gemini Python SDK | 501 ms | 253 μs | 334 μs | 69.7 MB |
+| ADK-Rust | **109 ms** | 568 μs | 615 μs | **~15 MB** |
+| Gemini Python SDK | 501 ms | **253 μs** | **334 μs** | 69.7 MB |
 | LangGraph | 502 ms | 1,228 ms | 1,228 ms | 92.7 MB |
 
-Cold start is process launch to first API call. Overhead is turn time minus the LLM
-round trip, for one tool call on a fresh session. Apple M-series, macOS, June 2026. Run it
-yourself with `cargo adk bench --dry-run` to see the cost estimate first.
+Bold marks the best value in each column. Cold start is process launch to first API call.
+Overhead is turn time minus the LLM round trip, for one tool call on a fresh session. Apple
+M-series, macOS, June 2026. `cargo adk bench` is behind cargo-adk's `bench` feature: install it
+with `cargo install cargo-adk --features bench`, then run `cargo adk bench --dry-run` to see the
+cost estimate first.
 
 ### Long sessions
 
@@ -498,7 +506,7 @@ per-platform tool matrix and the CI cost tiers.
 
 | Project | What it is |
 |---------|------------|
-| [adk-studio](https://github.com/zavora-ai/adk-studio) | Visual agent builder, retired in favour of the [workflow observer](docs/official_docs/surfaces/workflow.md) (spec 3.3 §13 decision 12) |
+| [adk-studio](https://github.com/zavora-ai/adk-studio) | 3.x: designs, checks and runs agents — a project is two files that a canvas, the `adk-studio` CLI and an MCP server for coding agents edit; in development against ADK-Rust 3.0 ([ADK Studio](docs/official_docs/studio/studio.md)). 1.x is at the `v1.0.1` tag |
 | [adk-ui](https://github.com/zavora-ai/adk-ui) | 3.x: extension catalogs for `adk-surface`'s `genui` — charts, metrics, pages and scenes; 2.x is for ADK-Rust 2 only |
 | [adk-playground](https://github.com/zavora-ai/adk-playground) | Working examples, and a hosted playground |
 

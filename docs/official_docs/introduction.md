@@ -123,7 +123,7 @@ graph TB
     Services --> Foundation
 ```
 
-The workflow observer in `adk-surface` replaces the retired ADK Studio.
+[ADK Studio](studio/studio.md), in its own repository, designs, checks and runs ADK-Rust agents. The [workflow observer](surfaces/workflow.md) in `adk-surface` observes a running graph agent.
 
 ## Core Concepts
 

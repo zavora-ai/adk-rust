@@ -95,7 +95,7 @@ web home, the terminal, a phone and chat attach to the same running state.
 |--------------|-------|
 | The web home at `/ui/`: Threads, Today, Memory & rules, and a developer panel | [Web home](surfaces/web-home.md) |
 | The terminal, a phone, chat channels and voice | [Terminal](surfaces/terminal.md), [Phone](surfaces/phone.md), [Chat](surfaces/chat.md), [Voice](surfaces/voice.md) |
-| The workflow observer, which replaces ADK Studio | [Workflow observer](surfaces/workflow.md) |
+| The workflow observer: a running graph agent's runs, steps and forks | [Workflow observer](surfaces/workflow.md) |
 | Agent-drawn forms and tables (`genui`), which replace `adk-ui` 2 | [Agent-drawn UI](surfaces/genui.md) |
 | A message sent to a running turn from code (`Runner::steer`), a surface or the control plane | [Steering a running turn](surfaces/index.md#steering-a-running-turn) |
 
@@ -175,7 +175,22 @@ features of `adk-vision` itself, and the live camera surface is `adk-surface`'s 
 | Unlisted hosts and cross-origin requests are refused | `SecurityConfig::allowed_hosts`, `SecurityConfig::allowed_origins` |
 | Browser navigation refuses private network addresses | `BrowserToolset::with_private_network_access(true)` |
 | The devtools `bash` tool is off | `Workspace::allow_bash(true)` |
+| An MCP server built with `McpServer` refuses every call until a `tool_governance` config with a `tool_policy` is set | `McpServerBuilder::tool_governance(run_config)`; `UngovernedExecutor` is the explicit opt-out ([Governed calls](mcp/server.md#governed-calls)) |
 | `#[tool]` tools, and `FunctionTool` and `StatefulTool` with a schema, check their arguments; a mismatch is `tool.invalid_arguments` | `#[tool(lenient_args)]`, `with_lenient_args(true)` |
+
+## More in 3.0
+
+| Area | What you get | Where |
+|------|--------------|-------|
+| Realtime | Phone calls over OpenAI Realtime SIP (`openai-sip`) and LiveKit SIP (`livekit-sip`), with transfer, hang-up, DTMF and dialling tools on the governed path; output guardrails on the model's text and transcripts (`guardrails`); `ScriptedRealtimeModel` for tests without a provider (`scripted`) | [Telephony](realtime/telephony.md), [Realtime](realtime/index.md) |
+| Graph | Checkpointers on SQLite, PostgreSQL, Redis, MongoDB, Neo4j and Firestore that pass one conformance suite; durability modes; forking a run from an earlier step with edits | [Graph checkpointing](agents/graph-checkpointing.md) |
+| Graph | Governed nodes: a node with a consequence waits for a decision like a tool call and runs at most once per call in the thread's lineage | [Governed nodes](agents/graph-agents.md#governed-nodes) |
+| Anthropic client | Claude 5.5 and Fable models, the advisor tool, and the computer and browser toolsets | [Anthropic](models/anthropic.md) |
+| Payments | The owner-funded wallet (`wallet`, Experimental): caps checked before money moves, payments over a limit held for the owner, durable stores; AP2 payment governance | [Wallet](security/wallet.md), [Payments](security/payments.md) |
+| Deployment | `cargo adk deploy --target` for a container, Agent Engine, Amazon ECS Express Mode and Azure Container Apps | [Deploy targets](deployment/deploy-targets.md) |
+| Evaluation | Online evaluation of production runs (`adk_eval::online::OnlineEvaluator`), web experiments (`ExperimentAnalyzer`, feature `experiments`), repeated runs with pass rates (`MultiRunConfig`), and `cargo adk eval --ledger` over the kernel's activity ledger | [Online evaluation](evaluation/online-evaluation.md), [Web experiments](evaluation/experiments.md), [Repeated runs](evaluation/evaluation.md#repeated-runs-and-flakiness) |
+| Subject rights | `adk_core::subject`: visitors, consent records and consent gates, and export and erasure across stores | [Subject rights](security/subject-rights.md) |
+| Memory | Expiry with a default TTL, `delete_memory` by id, `purge_expired`, and artifact references on entries | [Expiry](memory/concepts.md#expiry), [Artifact references](memory/concepts.md#artifact-references) |
 
 ## Platform
 

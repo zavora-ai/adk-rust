@@ -367,9 +367,17 @@ on a dedicated worker thread so the async runtime never blocks.
   `n_vocab`.
 - **Language:** `.en` checkpoints (`n_vocab < 51865`) ignore `SttOptions::language`; multilingual
   checkpoints default to `"en"` when `language` is `None`.
+- **Silence:** a 30-second window whose RMS level is below about -80 dBFS is skipped and yields
+  no text, so audio that is silent throughout returns an empty transcript.
+- **Limits:** audio longer than `max_duration_secs` returns `AudioError::Stt`. The worker
+  reserves buffers for at most 600 s of audio up front; a higher limit grows them with the audio
+  submitted. A request whose caller drops it stops at the next 30-second window.
 - **Other platforms and streaming:** on non-Apple-Silicon targets, `--features mlx` compiles
   (load-only) and `transcribe` returns `AudioError::Stt`. `transcribe_stream` also returns
   `AudioError::Stt`.
+- **Build requirements on Apple Silicon (`--features mlx` and `--features all`):** `cmake` and
+  Xcode's Metal toolchain. The `mlx-sys` build fetches MLX from GitHub, so it needs network
+  access, and writes `mlx.metallib` (about 175 MB) under `~/.mlx/lib/`.
 
 ### Voices
 
