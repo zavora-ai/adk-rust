@@ -1395,7 +1395,7 @@ dependencies = [
  "http",
  "image",
  "image-compare",
- "minijinja",
+ "minijinja 3.1.0",
  "proptest",
  "pulldown-cmark",
  "quick-xml 0.41.0",
@@ -8699,9 +8699,9 @@ dependencies = [
 
 [[package]]
 name = "google-cloud-secretmanager-v1"
-version = "1.14.0"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d1ea99166ff8fd58e598dd300c9987617293f942cdfec3b84880e2c9ff74110"
+checksum = "6373a046c9b9d140f6fe90d33b58044cef05e6218947d7b87e15f4d8263a3e0e"
 dependencies = [
  "async-trait",
  "bytes",
@@ -12003,12 +12003,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "minijinja"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "509eeb2603a84eccabb4d75f6ec8ba23b46bbf441aaeb863d6b83a5887fd51e4"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "minijinja-contrib"
 version = "2.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bd3e5f077bc2379f0f7d911e7cfdd921114ed99fc884533dca502944cb355b11"
 dependencies = [
- "minijinja",
+ "minijinja 2.24.0",
  "serde",
 ]
 
@@ -12136,7 +12145,7 @@ dependencies = [
  "libc",
  "llguidance",
  "lrtable",
- "minijinja",
+ "minijinja 2.24.0",
  "minijinja-contrib",
  "mistralrs-audio",
  "mistralrs-mcp",

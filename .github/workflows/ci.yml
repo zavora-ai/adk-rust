@@ -188,7 +188,7 @@ jobs:
         packages: protobuf-compiler libasound2-dev libudev-dev
 
     - name: Install cargo-nextest
-      uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+      uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
       with:
         tool: cargo-nextest
 
@@ -242,7 +242,7 @@ jobs:
         packages: protobuf-compiler libasound2-dev libudev-dev
 
     - name: Install cargo-nextest
-      uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+      uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
       with:
         tool: cargo-nextest
 
@@ -349,7 +349,7 @@ jobs:
         enable-cache: 'false'
 
     - name: Install cargo-nextest
-      uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+      uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
       with:
         tool: cargo-nextest
 
@@ -734,7 +734,7 @@ jobs:
         cache-shared-key: cross-platform-test
 
     - name: Install cmake
-      uses: lukka/get-cmake@a89e43e22a96abafcd7a62db652a65ecd33052c9 # v4.4.4
+      uses: lukka/get-cmake@a1a8216777d3cbbf5602c73b9ddd3e98257ecdc4 # v4.5.1
 
     - name: Install protoc
       uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
