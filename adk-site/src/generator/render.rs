@@ -656,7 +656,7 @@ impl<'a> Renderer<'a> {
         let html = self
             .env
             .get_template(template)
-            .and_then(|t| t.render(minijinja::Value::from_serialize(&context)))
+            .and_then(|t| t.render(minijinja::value::Serde(&context)))
             .map_err(|e| SiteError::Template {
                 template: template.into(),
                 message: format!("{e:#}"),
