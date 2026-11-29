@@ -19,7 +19,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! adk-realtime = { version = "0.3", features = ["livekit"] }
+//! adk-realtime = { version = "3.0.0", features = ["livekit"] }
 //! ```
 //!
 //! # Example

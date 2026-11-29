@@ -7875,6 +7875,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   quantized checkpoints return `AudioError::Stt`, and non-Apple-Silicon targets compile
   load-only and return `AudioError::Stt` from `transcribe`.
 
+- **`OpenAIResponsesClient` and `OpenAIResponsesConfig` at the crate root** (`adk-model`,
+  `adk-rust`): both are re-exported from `adk_model` and from `adk_rust::prelude` beside
+  `OpenAIClient` and `OpenAIConfig`, so an agent on the Responses API needs no
+  `adk_model::openai::` path.
+
 ### Changed
 
 - **Any page may read the A2A agent card** (`adk-server`): as a2a-go serves it, `/.well-known/agent-card.json` and `/.well-known/agent.json` answer a CORS preflight (`GET`, `OPTIONS` with `Content-Type`, for a day) and echo the requesting page's `Origin` with credentials, or `*` without one. The origin guard no longer refuses cross-origin reads of the card; the host guard still refuses a rebinding `Host`, and every other route keeps `SecurityConfig::allowed_origins`.
