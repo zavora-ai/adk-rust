@@ -51,6 +51,38 @@
 //! # }
 //! ```
 //!
+//! ## Tools on an agent
+//!
+//! ```rust,no_run
+//! use std::sync::Arc;
+//!
+//! use adk_agent::LlmAgentBuilder;
+//! use adk_mistralrs::MistralRsModel;
+//! use adk_tool::FunctionTool;
+//! use schemars::JsonSchema;
+//! use serde::Serialize;
+//! use serde_json::json;
+//!
+//! #[derive(Serialize, JsonSchema)]
+//! struct City {
+//!     city: String,
+//! }
+//!
+//! # async fn build() -> Result<(), Box<dyn std::error::Error>> {
+//! let model = MistralRsModel::from_hf_gguf("Qwen/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q8_0.gguf").await?;
+//! let weather = FunctionTool::new("get_weather", "Weather for a city", |_ctx, args| async move {
+//!     Ok(json!({ "city": args["city"], "forecast": "sunny" }))
+//! })
+//! .with_parameters_schema::<City>();
+//! let agent = LlmAgentBuilder::new("assistant")
+//!     .model(Arc::new(model))
+//!     .tool(Arc::new(weather))
+//!     .build()?;
+//! # let _ = agent;
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! ## ISQ quantization
 //!
 //! ```rust,no_run
