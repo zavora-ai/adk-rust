@@ -6,7 +6,7 @@
 //! governance kill switch and audit apply to it. mistral.rs's own MCP client is not used: it
 //! runs tools inside the inference engine, where none of those controls can see the call.
 //!
-//! [`McpClientConfig::connect`] (feature `mcp`) turns this configuration into connected
+//! `McpClientConfig::connect` (feature `mcp`) turns this configuration into connected
 //! toolsets, one per enabled server: stdio processes and Streamable HTTP servers.
 //!
 //! # Example
@@ -77,7 +77,7 @@ pub enum McpServerSource {
         env: Option<HashMap<String, String>>,
     },
     /// WebSocket-based MCP server. `adk-tool` has no WebSocket transport, so
-    /// [`McpClientConfig::connect`] rejects it.
+    /// `McpClientConfig::connect` rejects it.
     #[deprecated(
         since = "3.0.0",
         note = "only mistral.rs's own MCP client spoke WebSocket; use `Http` (Streamable HTTP) \
@@ -97,14 +97,14 @@ pub enum McpServerSource {
 
 /// MCP servers whose tools a local model uses through an `LlmAgent`.
 ///
-/// [`McpClientConfig::connect`] (feature `mcp`) connects the enabled servers. Tool-call
+/// `McpClientConfig::connect` (feature `mcp`) connects the enabled servers. Tool-call
 /// timeouts and concurrency are the agent's: `LlmAgentBuilder::tool_timeout` bounds every
 /// call, and the agent runs calls in parallel only for tools that declare it safe.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpClientConfig {
     /// List of MCP servers to connect to
     pub servers: Vec<McpServerConfig>,
-    /// Not read: the toolsets from [`McpClientConfig::connect`] reach the model through the
+    /// Not read: the toolsets from `McpClientConfig::connect` reach the model through the
     /// agent they are attached to.
     #[deprecated(
         since = "3.0.0",
@@ -153,7 +153,7 @@ pub struct McpServerConfig {
     /// Names of the tools the model sees; every tool the server lists when unset
     #[serde(default)]
     pub allowed_tools: Option<Vec<String>>,
-    /// Not read by [`McpClientConfig::connect`].
+    /// Not read by `McpClientConfig::connect`.
     #[deprecated(
         since = "3.0.0",
         note = "not read; read resources with `McpToolset::list_resources` and `read_resource`"
@@ -406,7 +406,7 @@ impl McpServerConfig {
     }
 
     /// Create a new WebSocket-based MCP server configuration, which
-    /// [`McpClientConfig::connect`] rejects.
+    /// `McpClientConfig::connect` rejects.
     #[deprecated(
         since = "3.0.0",
         note = "only mistral.rs's own MCP client spoke WebSocket; use `McpServerConfig::http` \

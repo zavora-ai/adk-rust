@@ -13,7 +13,7 @@
 //! - **In-process inference**: mistral.rs runs inside the application
 //! - **Tool calling** through the ADK [`Llm`] interface: an `LlmAgent` declares its tools to
 //!   the model, and runs the calls the model makes on the governed tool path, streamed or not
-//! - **MCP tools** (feature `mcp`): [`McpClientConfig::connect`] turns MCP servers into
+//! - **MCP tools** (feature `mcp`): `McpClientConfig::connect` turns MCP servers into
 //!   `adk-tool` toolsets for the agent, so their calls are governed like any other tool
 //! - **GGUF and safetensors models**, from the Hugging Face Hub or local files
 //! - **ISQ (in-situ quantization)**: quantize safetensors weights while loading
@@ -119,7 +119,7 @@
 //!
 //! The default build runs on the CPU. `metal`, `accelerate`, `cuda`, `cudnn`, `flash-attn`,
 //! `nccl`, `mkl`, and `ring` pass through to mistral.rs; `mcp` adds
-//! [`McpClientConfig::connect`]; `reqwest` adds image loading from URLs; `bench-inference`
+//! `McpClientConfig::connect`; `reqwest` adds image loading from URLs; `bench-inference`
 //! enables the inference benchmarks, which download models.
 
 mod adapter;
