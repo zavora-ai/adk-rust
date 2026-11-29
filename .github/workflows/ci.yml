@@ -188,7 +188,7 @@ jobs:
         packages: protobuf-compiler libasound2-dev libudev-dev
 
     - name: Install cargo-nextest
-      uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+      uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
       with:
         tool: cargo-nextest
 
@@ -242,7 +242,7 @@ jobs:
         packages: protobuf-compiler libasound2-dev libudev-dev
 
     - name: Install cargo-nextest
-      uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+      uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
       with:
         tool: cargo-nextest
 
@@ -349,7 +349,7 @@ jobs:
         enable-cache: 'false'
 
     - name: Install cargo-nextest
-      uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+      uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
       with:
         tool: cargo-nextest
 
