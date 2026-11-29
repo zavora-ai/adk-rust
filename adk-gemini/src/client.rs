@@ -652,7 +652,8 @@ pub(crate) fn validate_generation_config_for_model(
 
     let model = model.to_string();
     let model = model.rsplit('/').next().unwrap_or(&model);
-    if !matches!(model, "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash") {
+    let gemini_4 = is_gemini_4(model);
+    if !gemini_4 && !matches!(model, "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash") {
         return Ok(());
     }
 
@@ -669,6 +670,14 @@ pub(crate) fn validate_generation_config_for_model(
                 "{model} does not accept candidate_count; remove it and request one candidate"
             ),
         });
+    }
+    // Gemini 4 maps a token budget to the nearest level with a warning, so only its levels
+    // are checked.
+    if gemini_4 {
+        return validate_gemini_4_thinking_level(
+            model,
+            config.thinking_config.as_ref().and_then(|thinking| thinking.thinking_level),
+        );
     }
     if config.thinking_config.as_ref().is_some_and(|thinking| thinking.thinking_budget.is_some()) {
         return Err(Error::InvalidGenerationConfig {
@@ -691,7 +700,8 @@ pub(crate) fn validate_interaction_generation_config_for_model(
     let Some(model) = model.map(|model| model.rsplit('/').next().unwrap_or(model)) else {
         return Ok(());
     };
-    if matches!(model, "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash")
+    let gemini_4 = is_gemini_4(model);
+    if (gemini_4 || matches!(model, "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash"))
         && (config.temperature.is_some() || config.top_p.is_some())
     {
         return Err(Error::InvalidGenerationConfig {
@@ -700,8 +710,44 @@ pub(crate) fn validate_interaction_generation_config_for_model(
             ),
         });
     }
+    if gemini_4 {
+        return validate_gemini_4_thinking_level(model, config.thinking_level);
+    }
 
     Ok(())
+}
+
+/// Whether `model`, a bare model id, is one of the Gemini 4 models.
+fn is_gemini_4(model: &str) -> bool {
+    matches!(model, "gemini-4-carbon" | "gemini-4-argon" | "gemini-4-neon" | "gemini-4-hydrogen")
+}
+
+/// Rejects a thinking level a Gemini 4 model refuses: `minimal` on all four, and `xhigh` on
+/// Carbon and Argon (<https://aistudio.google.com/docs/thinking#thinking-levels>).
+fn validate_gemini_4_thinking_level(
+    model: &str,
+    level: Option<crate::generation::model::ThinkingLevel>,
+) -> Result<(), Error> {
+    use crate::generation::model::ThinkingLevel;
+    match level {
+        Some(ThinkingLevel::Minimal) => Err(Error::InvalidGenerationConfig {
+            message: format!(
+                "{model} does not accept thinking level minimal; set low, medium or high"
+            ),
+        }),
+        Some(ThinkingLevel::XHigh) if matches!(model, "gemini-4-carbon" | "gemini-4-argon") => {
+            Err(Error::InvalidGenerationConfig {
+                message: format!(
+                    "{model} does not accept thinking level xhigh; set low, medium or high, or use \
+                     gemini-4-neon or gemini-4-hydrogen for xhigh"
+                ),
+            })
+        }
+        Some(
+            ThinkingLevel::Low | ThinkingLevel::Medium | ThinkingLevel::High | ThinkingLevel::XHigh,
+        )
+        | None => Ok(()),
+    }
 }
 
 impl std::fmt::Debug for GeminiClient {
@@ -1775,7 +1821,7 @@ impl Gemini {
     ///
     /// let agent = gemini.create_agent()
     ///     .id("my-coding-agent")
-    ///     .base_agent("antigravity-preview-05-2026")
+    ///     .base_agent("antigravity-preview-09-2026")
     ///     .system_instruction("You are a Rust expert.")
     ///     .build_and_save()
     ///     .await?;

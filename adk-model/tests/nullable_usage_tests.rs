@@ -332,6 +332,9 @@ mod gemini_interactions {
         assert_turn(&turn(Body::Json(body), false).await, (40, 0, 40), &usage());
     }
 
+    /// The call streams as Google documents it
+    /// (<https://aistudio.google.com/docs/streaming#streaming-with-tools>): name and id on
+    /// `step.start`, arguments in an `arguments_delta`.
     #[tokio::test]
     async fn streaming_null_counts() {
         let events = [
@@ -340,8 +343,7 @@ mod gemini_interactions {
             json!({"event_type": "step.start", "index": 0, "step": {
                 "type": "function_call", "id": "call_1", "name": "lookup", "arguments": {}}}),
             json!({"event_type": "step.delta", "index": 0, "delta": {
-                "type": "function_call", "id": "call_1", "name": "lookup",
-                "arguments_delta": "{\"city\":\"Paris\"}"}}),
+                "type": "arguments_delta", "arguments": "{\"city\":\"Paris\"}"}}),
             json!({"event_type": "step.stop", "index": 0}),
             json!({"event_type": "interaction.completed", "interaction": interaction(json!([]))}),
         ];

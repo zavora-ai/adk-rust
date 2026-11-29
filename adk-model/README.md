@@ -163,7 +163,14 @@ which needs the `gemini-vertex` feature; otherwise it uses `GOOGLE_API_KEY` or `
 A Gemini error object inside a successful response fails the call, a stream that ends without a
 `finishReason` fails with `model.gemini.unfinished_stream`, and a blocked prompt ends the turn
 with `FinishReason::Safety`, instead of reading as an empty answer. `MALFORMED_FUNCTION_CALL` and
-`UNEXPECTED_TOOL_CALL` finish with `FinishReason::MalformedToolCall`.
+`UNEXPECTED_TOOL_CALL` finish with `FinishReason::MalformedToolCall`, and `CONTINUATION` with
+`FinishReason::MaxTokens`.
+
+The Gemini 4 models (`gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`, `gemini-4-hydrogen`)
+refuse the `minimal` thinking level, explicit caching and sampling parameters, Carbon and Argon
+also refuse `xhigh` and, on a non-streaming `generateContent` call, a `max_output_tokens` above
+32,768. `GeminiModel` fails such a request before sending it, and `supports_explicit_cache()`
+tells whether the model takes a cache (see [Gemini](../docs/official_docs/models/providers.md#gemini)).
 
 Every adapter reports a model that declined — an Anthropic `refusal` stop reason, an OpenAI or
 OpenRouter `refusal` — as `FinishReason::Refusal`, with the refusal as the response's text, and a

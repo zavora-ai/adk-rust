@@ -275,7 +275,7 @@ fn reply(provider: Provider, turn: usize, stream: bool) -> Reply {
                 let (start, delta) = if call {
                     (
                         json!({"type": "function_call", "id": "call_1", "name": "get_weather", "arguments": {}}),
-                        json!({"type": "function_call", "id": "call_1", "name": "get_weather", "arguments_delta": ARGS}),
+                        json!({"type": "arguments_delta", "arguments": ARGS}),
                     )
                 } else {
                     (json!({"type": "model_output"}), json!({"type": "text", "text": ANSWER}))

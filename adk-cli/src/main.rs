@@ -624,7 +624,10 @@ async fn create_model(
             reject_unsupported_thinking_budget(provider, thinking_budget)?;
             let key = api_key.ok_or_else(|| anyhow::anyhow!("Gemini requires an API key"))?;
             let m = Arc::new(adk_model::GeminiModel::new(key, model)?);
-            Ok(BuiltModel { cache_capable: Some(m.clone()), ..plain(m) })
+            // Gemini 4 models cache implicitly and refuse an explicit cache.
+            let cache_capable: Option<Arc<dyn adk_core::CacheCapable>> =
+                if m.supports_explicit_cache() { Some(m.clone()) } else { None };
+            Ok(BuiltModel { cache_capable, ..plain(m) })
         }
         #[cfg(not(feature = "gemini"))]
         Provider::Model(ModelProvider::Gemini) => Err(setup::not_compiled(provider)),

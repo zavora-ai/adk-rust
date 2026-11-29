@@ -91,7 +91,20 @@ async fn haiku(gemini: &Gemini) -> Result<(), Box<dyn std::error::Error>> {
 Event types: `interaction.created`, `step.start`, `step.delta`, `step.stop`,
 `interaction.status_update`, `interaction.completed`, and `error`. Unknown
 future events deserialize into `InteractionSseEvent::Other` rather than failing
-the stream.
+the stream, and the closing `event: done` / `data: [DONE]` ends it.
+
+A step's content arrives on its `step.start` as well as in its `step.delta` events
+([streaming](https://aistudio.google.com/docs/streaming)):
+
+| Step | `step.start` carries | `step.delta` types (`StepDelta`) |
+|------|----------------------|----------------------------------|
+| `model_output` | Its first content blocks, when the server sends them there | `Text`, `Image`, `Audio`, `Document`, `Video` |
+| `function_call` | `name`, `id` and empty `arguments` | `ArgumentsDelta`: fragments of the arguments JSON, concatenated in order |
+| `thought` | A `signature`, when the server sends it there | `ThoughtSummary` (with `thinking_summaries`), then `ThoughtSignature` |
+
+`interaction.completed` carries no steps: the output is what the `step.start` and
+`step.delta` events delivered. Delta types without a variant deserialize into
+`StepDelta::Other`.
 
 ## Server-side multi-turn
 
@@ -201,8 +214,15 @@ async fn lifecycle(gemini: &Gemini, id: &str) -> Result<(), Box<dyn std::error::
 ## Status values
 
 `InteractionStatus` mirrors the API lifecycle: `InProgress`, `RequiresAction`,
-`Completed`, `Failed`, `Cancelled`, `Incomplete`, `BudgetExceeded`. Use
-`is_terminal()` and `requires_action()` for control flow.
+`Completed`, `Failed`, `Cancelled`, `Incomplete`, `RequiresContinuation`, `BudgetExceeded`.
+A status a later API revision adds deserializes as `Unknown`, which is neither terminal nor
+awaiting action. Use `is_terminal()` and `requires_action()` for control flow.
+
+`RequiresContinuation` means a hop reached its single-request output cap with token budget
+left ([long decode](https://aistudio.google.com/docs/long-decode)). The interaction carries a
+`continuation_token`; pass it back with `InteractionBuilder::continuation_token` and
+`previous_interaction_id` to continue. The runtime transport sends no continuation request:
+it ends the turn with `FinishReason::MaxTokens`.
 
 ## Limitations
 
@@ -375,6 +395,7 @@ A turn ends only on a terminal outcome, in streaming and non-streaming mode:
 | Outcome | Result |
 |---------|--------|
 | `completed` or `requires_action` | The final chunk, with the accumulated function calls on a tool-call turn |
+| `incomplete` or `requires_continuation` | The final chunk, with `FinishReason::MaxTokens` |
 | `failed`, on `interaction.completed` or an `interaction.status_update` | `model.gemini.interactions.failed` |
 | `budget_exceeded` | `model.gemini.interactions.budget_exceeded` |
 | An `error` event | The mapped stream error |
@@ -390,28 +411,34 @@ allowlist — instead of deferring to an opaque server rejection.
 A **model** target sets the request `model` field; an **agent** target sets the
 `agent` field.
 
-**Model targets:**
+**Model targets** — Google's
+[supported models](https://aistudio.google.com/docs/interactions-overview#supported-models-agents),
+plus the deprecated `gemini-3.7-flash` and `gemini-3.5-flash`, whose endpoints route to
+`gemini-3.8-flash` and `gemini-3.6-flash`:
 
-- `gemini-3.8-flash`
-- `gemini-3.7-flash`
-- `gemini-3.6-flash`
-- `gemini-3.5-flash`
-- `gemini-3.5-flash-lite`
-- `gemini-3.1-flash-lite`
-- `gemini-3.1-pro-preview`
-- `lyria-3-clip-preview`
-- `lyria-3-pro-preview`
+| Family | Model IDs |
+|--------|-----------|
+| Gemini 4 | `gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`, `gemini-4-hydrogen` |
+| Gemini 3 | `gemini-3.8-flash`, `gemini-3.7-flash`, `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-3.1-pro-preview`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-3-flash-preview` |
+| Gemini 2.5 | `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.5-flash-lite` |
+| Image and speech | `gemini-3-pro-image`, `gemini-3.1-flash-image`, `gemini-3.1-flash-tts-preview` |
+| Gemma | `gemma-4-31b-it`, `gemma-4-26b-a4b-it` |
+| Lyria | `lyria-3.5`, `lyria-3-clip-preview`, `lyria-3-pro-preview` |
 
 This is the transport's compatibility allowlist, not a recommendation list.
-New applications should start with `gemini-3.8-flash`. The Gemini 2.5 models, which
-the endpoint no longer serves to new projects, and the deprecated
-`gemini-3-flash-preview` are rejected.
+New applications should start with `gemini-3.8-flash`. From 2026-12-01 the Gemini API routes
+`gemini-2.5-pro` to `gemini-3.8-flash` and `gemini-2.5-flash` to `gemini-3.5-flash-lite`, and
+`gemini-3.1-flash-tts-preview` shuts down on 2026-12-18
+([deprecations](https://aistudio.google.com/docs/deprecations)).
 
 **Agent targets:**
 
-- `deep-research-pro-preview-12-2025`
 - `deep-research-preview-04-2026`
 - `deep-research-max-preview-04-2026`
+- `antigravity-preview-09-2026`
+
+`deep-research-pro-preview-12-2025` (shut down 2026-10-23) and `antigravity-preview-05-2026`
+(shut down 2026-10-05) are rejected.
 
 ```rust
 use adk_core::ErrorCategory;
