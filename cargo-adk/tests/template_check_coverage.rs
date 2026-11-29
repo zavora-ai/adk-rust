@@ -22,7 +22,10 @@ fn listed_names(command: &str) -> Vec<String> {
 fn script_entries() -> Vec<(String, Vec<String>)> {
     let script =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/check-cargo-adk-templates.sh");
-    let script = std::fs::read_to_string(&script).expect("the check script is readable");
+    // A Windows checkout may hold the script with CRLF line endings.
+    let script = std::fs::read_to_string(&script)
+        .expect("the check script is readable")
+        .replace("\r\n", "\n");
     let array = script
         .split_once("templates=(\n")
         .and_then(|(_, rest)| rest.split_once("\n)"))

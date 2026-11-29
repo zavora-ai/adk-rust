@@ -13,16 +13,18 @@ A Rust framework for building AI agents, including agents that work on their own
 you set. Model-agnostic, type-safe and async, across 51 publishable crates for agent
 orchestration.
 
-> **v3.0.0 release candidate — unpublished.** This major release carries breaking
-> API changes: tool calls run through one governed path, the server binds `127.0.0.1`
-> and refuses unlisted hosts and origins by default, and run budgets, durable runs,
-> approvals, and audit records join the runtime, with the harness, the agent kernel and
-> agent surfaces on top. The published release is 2.3.0, with all 43 crates on
-> [crates.io](https://crates.io/crates/adk-rust/2.3.0); `adk-harness`, `adk-kernel`,
-> `adk-surface`, `adk-site`, `adk-drivers`, `adk-website`, `adk-vision`, and `adk-vision-sam-codec` are new in 3.0.0.
+> **v3.0.0 Released!** This major release carries breaking API changes: tool calls run
+> through one governed path, the server binds `127.0.0.1` and refuses unlisted hosts and
+> origins by default, and run budgets, durable runs, approvals, and audit records join the
+> runtime, with the harness, the agent kernel and agent surfaces on top; see the
+> [migration guide](docs/official_docs/migration/2.x-to-3.0.md) and the
+> [CHANGELOG](CHANGELOG.md). All 51 crates are available on
+> [crates.io](https://crates.io/crates/adk-rust/3.0.0); `adk-harness`, `adk-kernel`,
+> `adk-surface`, `adk-site`, `adk-drivers`, `adk-website`, `adk-vision`, and
+> `adk-vision-sam-codec` are new in 3.0.0.
 >
-> **Milestone:** ADK-Rust has crossed **500K total crates.io downloads** across
-> the workspace crates.
+> **Milestone:** ADK-Rust crossed **1M total crates.io downloads** across the workspace
+> crates on November 26, 2026.
 >
 > [What's new in 3.0](docs/official_docs/whats-new-3.0.md) lists every area the release adds.
 > Coming from 2.x: see the [2.x to 3.0 migration guide](docs/official_docs/migration/2.x-to-3.0.md)
@@ -60,11 +62,6 @@ cp .env.example .env
 cargo run
 ```
 
-> **Note:** until 3.0.0 is on crates.io, `cargo install cargo-adk` installs 2.3.0. To scaffold a
-> 3.0 project, install from a clone (`cargo install --locked --path cargo-adk`; on Linux the clone's
-> `.cargo/config.toml` links with `clang` and `wild`) and point the generated project at the clone —
-> see [Before 3.0.0 is published](docs/official_docs/quickstart.md#before-300-is-published).
-
 The server listens on `127.0.0.1:8080` (set `BIND_HOST=0.0.0.0` to listen on every interface).
 Confirm it with:
 
@@ -73,8 +70,7 @@ curl -fsS http://127.0.0.1:8080/api/health
 ```
 
 For a page where you talk to your agents, decide what they ask to do and review what they
-did, install the CLI with `cargo install adk-cli` (before 3.0.0 is published it installs 2.3.0, so
-install from the clone as above); `adk-rust serve` serves
+did, install the CLI with `cargo install adk-cli`; `adk-rust serve` serves
 [the web home](docs/official_docs/surfaces/web-home.md) at
 [http://127.0.0.1:8080/ui/](http://127.0.0.1:8080/ui/): Threads, Today and Memory & rules, in
 light and dark.
@@ -508,7 +504,7 @@ per-platform tool matrix and the CI cost tiers.
 
 ## Project
 
-- [ROADMAP.md](ROADMAP.md) — **v3.0.0** (release candidate). Longer-term direction and
+- [ROADMAP.md](ROADMAP.md) — **v3.0.0** (current). Longer-term direction and
   why both orchestration APIs are supported
 - [CHANGELOG.md](CHANGELOG.md) — every release
 - [CONTRIBUTORS.md](CONTRIBUTORS.md) — the people who built this

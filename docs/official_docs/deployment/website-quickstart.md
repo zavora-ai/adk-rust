@@ -15,7 +15,7 @@ runs the site's team of agents (spec 3.5 §7.17, §7.22). This page starts one f
 ## 1. Start the site
 
 ```bash
-cargo install adk-cli --features website   # until 3.0.0 is on crates.io: cargo install --path adk-cli --features website
+cargo install adk-cli --features website
 adk-rust website new juniper --kind business --name "Juniper Bakery" --domain juniper.example --theme meadow
 ```
 
@@ -120,7 +120,7 @@ months, and each running agent's model runs at the prices `--price <input>/<outp
 million tokens.
 
 ```bash
-cargo install adk-website   # until 3.0.0 is on crates.io: cargo install --path adk-website
+cargo install adk-website
 adk-website deploy juniper --shape container --hosting 2000 --domain-cost 1500 --price 300/1500
 ```
 
