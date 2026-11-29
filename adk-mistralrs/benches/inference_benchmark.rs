@@ -138,45 +138,15 @@ fn error_benchmark(c: &mut Criterion) {
 
 /// Type conversion benchmarks (no model required)
 fn conversion_benchmark(c: &mut Criterion) {
-    use adk_core::{Content, Part};
-    use adk_mistralrs::convert::{
-        AudioFormat, ImageFormat, content_to_message, tools_to_mistralrs,
-    };
+    use adk_core::ToolDeclarations;
+    use adk_mistralrs::convert::{AudioFormat, ImageFormat, tools_to_mistralrs};
     use serde_json::json;
 
     let mut group = c.benchmark_group("conversion");
     group.sample_size(100);
 
-    // Simple content conversion
-    let simple_content = Content {
-        role: "user".to_string(),
-        parts: vec![Part::Text { text: "Hello, world!".to_string() }],
-    };
-
-    group.bench_function("content_to_message_simple", |b| {
-        b.iter(|| black_box(content_to_message(&simple_content)));
-    });
-
-    // Complex content with function call
-    let complex_content = Content {
-        role: "model".to_string(),
-        parts: vec![
-            Part::Text { text: "I'll help you with that.".to_string() },
-            Part::FunctionCall {
-                id: Some("call_123".to_string()),
-                name: "get_weather".to_string(),
-                args: json!({"location": "Tokyo", "units": "celsius"}),
-                thought_signature: None,
-            },
-        ],
-    };
-
-    group.bench_function("content_to_message_complex", |b| {
-        b.iter(|| black_box(content_to_message(&complex_content)));
-    });
-
     // Tool conversion
-    let mut tools = serde_json::Map::new();
+    let mut tools = ToolDeclarations::new();
     tools.insert(
         "get_weather".to_string(),
         json!({

@@ -124,9 +124,11 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
 
-    /// Property test for device config with mapping
+    /// A device map by layer name is kept by the deprecated constructor and rejected on
+    /// validation, because mistral.rs places layers by index.
     #[test]
-    fn prop_device_config_with_mapping(
+    #[allow(deprecated)]
+    fn prop_device_config_with_mapping_is_rejected(
         primary in arb_device(),
         secondary in arb_device(),
         layer_name in "[a-z_]{3,10}",
@@ -137,11 +139,7 @@ proptest! {
         let config = DeviceConfig::with_map(primary, device_map);
 
         prop_assert_eq!(config.device, primary);
-        prop_assert!(config.device_map.is_some());
-        prop_assert_eq!(
-            config.device_map.as_ref().unwrap().get(&layer_name),
-            Some(&secondary)
-        );
+        prop_assert!(config.validate().is_err());
     }
 
     /// Property test for generation config parameters

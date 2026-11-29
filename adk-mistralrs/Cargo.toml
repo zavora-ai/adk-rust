@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "mistral.rs integration for ADK-Rust: in-process local LLM inference with Gemma 4, Qwen 3.5, Voxtral, Llama 4, and more"
+description = "mistral.rs integration for ADK-Rust: in-process local LLM inference with tool calling, GGUF and safetensors models, vision, and layer splitting across GPUs"
 repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/adk-mistralrs"
@@ -45,6 +45,12 @@ base64 = "0.22"
 
 # mistral.rs - native Rust LLM inference engine
 mistralrs = "0.8"
+# Message content type of mistral.rs chat messages
+either = "1.13"
+# Layer counts for layer-range validation: config.json from the Hugging Face Hub, and GGUF
+# metadata. Both are already dependencies of mistral.rs, at these versions.
+hf-hub = { version = "0.4.3", default-features = false, features = ["tokio", "rustls-tls"] }
+candle-core = "0.10.2"
 
 # Optional HTTP client for URL image loading
 reqwest = { workspace = true, optional = true }

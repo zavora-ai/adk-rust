@@ -11,14 +11,15 @@
 //! ## Features
 //!
 //! - **In-process inference**: mistral.rs runs inside the application
-//! - **ISQ (in-situ quantization)**: quantize weights while loading
+//! - **Tool calling** through the ADK [`Llm`] interface: an `LlmAgent` declares its tools to
+//!   the model, and runs the calls the model makes on the governed tool path, streamed or not
+//! - **GGUF and safetensors models**, from the Hugging Face Hub or local files
+//! - **ISQ (in-situ quantization)**: quantize safetensors weights while loading
+//! - **Devices**: CPU, CUDA and Metal, and layer ranges split across GPUs ([`DeviceConfig`])
 //! - **PagedAttention**: memory-efficient attention for long contexts
-//! - **Devices**: CPU, CUDA, and Metal, with layer ranges split across GPUs
-//! - **Tool calling** through the ADK [`Llm`] interface
 //! - **LoRA and X-LoRA adapters** with runtime swapping
 //! - **Vision, speech, image generation, and embedding models**
 //! - **Multi-model serving** with routing by name
-//! - **MCP client** for external tools
 //!
 //! ## Quick start
 //!
@@ -29,9 +30,9 @@
 //!
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let model = MistralRsModel::from_hf("Qwen/Qwen3-4B").await?;
+//! let model = MistralRsModel::from_hf_gguf("Qwen/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q8_0.gguf").await?;
 //! let request = LlmRequest::new(
-//!     "Qwen/Qwen3-4B",
+//!     "Qwen/Qwen3-0.6B",
 //!     vec![Content::new("user").with_text("Name one planet.")],
 //! );
 //! let mut responses = model.generate_content(request, false).await?;
@@ -87,6 +88,7 @@
 //! `bench-inference` enables the inference benchmarks, which download models.
 
 mod adapter;
+mod chat;
 mod client;
 mod config;
 pub mod convert;
