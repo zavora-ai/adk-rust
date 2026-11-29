@@ -38,7 +38,9 @@ pub enum Effort {
     /// Thorough reasoning effort.
     High,
     /// Very deep reasoning, for the hardest long-running work where a gain over `High` is
-    /// measured. Opus 4.7 and later.
+    /// measured. One turn can think for more than fifteen minutes, so the client sends a
+    /// task budget at this level; see [`AnthropicConfig::with_task_budget`]. Opus 4.7 and
+    /// later.
     XHigh,
     /// Uncapped reasoning, for measuring a model's ceiling or a task where time and tokens
     /// do not matter: one turn can think for more than fifteen minutes and spend the
@@ -207,12 +209,12 @@ pub struct AnthropicConfig {
     #[serde(default)]
     pub message_threads: bool,
     /// Tokens the model paces a task against (`output_config.task_budget`, beta
-    /// `task-budgets-2026-03-13`). `None` sends half of `max_tokens` at `max` effort on a
-    /// model that accepts task budgets, and nothing otherwise; see
+    /// `task-budgets-2026-03-13`). `None` sends half of `max_tokens` at `xhigh` and `max`
+    /// effort on a model that accepts task budgets, and nothing otherwise; see
     /// [`with_task_budget`](Self::with_task_budget).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_budget: Option<u32>,
-    /// Whether `max` effort sends a task budget when [`task_budget`](Self::task_budget) is
+    /// Whether `xhigh` and `max` effort send a task budget when [`task_budget`](Self::task_budget) is
     /// `None`. On by default.
     #[serde(default = "default_prompt_caching")]
     pub automatic_task_budget: bool,
@@ -427,8 +429,8 @@ impl AnthropicConfig {
     /// output and wraps up as it runs down. The API takes at least 20,000 tokens, on Claude
     /// Opus 4.7 and later Opus models, Sonnet 5.5, Haiku 5.5, and Fable and Mythos 5.
     ///
-    /// Without this call the client sends half of `max_tokens` at `max` effort on those
-    /// models; [`without_automatic_task_budget`](Self::without_automatic_task_budget)
+    /// Without this call the client sends half of `max_tokens` at `xhigh` and `max` effort
+    /// on those models; [`without_automatic_task_budget`](Self::without_automatic_task_budget)
     /// turns that off.
     ///
     /// # Example
@@ -447,8 +449,8 @@ impl AnthropicConfig {
         self
     }
 
-    /// Stops the client sending a task budget of its own at `max` effort, for an endpoint
-    /// that rejects the `task-budgets-2026-03-13` beta.
+    /// Stops the client sending a task budget of its own at `xhigh` and `max` effort, for an
+    /// endpoint that rejects the `task-budgets-2026-03-13` beta.
     ///
     /// # Example
     ///

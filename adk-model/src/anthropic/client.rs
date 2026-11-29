@@ -660,11 +660,14 @@ impl AnthropicClient {
                 ),
             }
         }
-        // `max_tokens` is invisible to the model, and `max` effort has no ceiling of its own:
-        // without a budget it can see, a turn thinks through the whole cap and never answers.
+        // `max_tokens` is invisible to the model: at `xhigh` and `max` effort, without a budget
+        // it can see, a turn thinks through the cap and is cut off before or inside its answer.
         let task_budget = anthropic_config.task_budget.or_else(|| {
             (anthropic_config.automatic_task_budget
-                && effort == Some(super::config::Effort::Max)
+                && matches!(
+                    effort,
+                    Some(super::config::Effort::XHigh | super::config::Effort::Max)
+                )
                 && Self::takes_task_budget(model))
             .then_some(effective_max_tokens / 2)
             .filter(|tokens| *tokens >= adk_anthropic::TASK_BUDGET_MINIMUM)
@@ -1371,7 +1374,8 @@ mod tests {
         });
         assert_eq!(sent(opus().with_effort(Effort::Max), &capped), 4_096);
 
-        // `max` effort gives the model a budget it can see; a configured one replaces it.
+        // `xhigh` and `max` effort give the model a budget it can see; a configured one
+        // replaces it.
         let budget = |config: AnthropicConfig| {
             let client = AnthropicClient::new(config).unwrap();
             let params = AnthropicClient::build_message_params(
@@ -1386,7 +1390,8 @@ mod tests {
         };
         let tokens = |total| Some(adk_anthropic::TaskBudget::tokens(total));
         assert_eq!(budget(opus().with_effort(Effort::Max)), (tokens(64_000), true));
-        assert_eq!(budget(opus().with_effort(Effort::XHigh)), (None, false));
+        assert_eq!(budget(opus().with_effort(Effort::XHigh)), (tokens(64_000), true));
+        assert_eq!(budget(opus().with_effort(Effort::High)), (None, false));
         assert_eq!(
             budget(opus().with_effort(Effort::Max).without_automatic_task_budget()),
             (None, false)
