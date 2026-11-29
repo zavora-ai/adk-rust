@@ -6,6 +6,11 @@
   `max_output_tokens` still set the cap, and a budget's worst-case cost estimate follows the
   larger default. `ANTHROPIC_DEFAULT_MAX_TOKENS` is now 64,000; `ANTHROPIC_CLAUDE_4_MAX_TOKENS`,
   `ANTHROPIC_DEEP_EFFORT_MAX_TOKENS` and `anthropic_deep_effort_max_tokens` are new.
+- **`Effort::Max` sends a task budget** (`adk-model`): `max_tokens` is invisible to the model, and
+  a `max`-effort turn thought through a 128,000-token cap without answering. The client now sends
+  half of `max_tokens` as `output_config.task_budget` at `Effort::Max` on models that accept one,
+  which the same request answered within in under four minutes.
+  `AnthropicConfig::without_automatic_task_budget` turns it off.
 - **A turn that runs out of output tokens while thinking says so** (`adk-agent`, `adk-model`):
   `model.empty_response` with finish reason `MaxTokens` names the limit and the two fixes, and
   Anthropic usage reports `thinking_token_count`.

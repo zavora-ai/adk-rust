@@ -37,9 +37,14 @@ pub enum Effort {
     Medium,
     /// Thorough reasoning effort.
     High,
-    /// Very deep reasoning. Opus 4.7+ recommended.
+    /// Very deep reasoning, for the hardest long-running work where a gain over `High` is
+    /// measured. Opus 4.7 and later.
     XHigh,
-    /// Opus 4.6+ only.
+    /// Uncapped reasoning, for measuring a model's ceiling or a task where time and tokens
+    /// do not matter: one turn can think for more than fifteen minutes and spend the
+    /// model's whole 128,000-token output limit before it answers. The client sends a
+    /// task budget at this level so the model paces itself; see
+    /// [`AnthropicConfig::with_task_budget`]. Opus 4.6 and later.
     Max,
 }
 
@@ -71,10 +76,10 @@ impl From<adk_core::Effort> for Effort {
 /// ```rust
 /// use adk_model::anthropic::{AnthropicConfig, ThinkingMode, Effort};
 ///
-/// // Opus 4.7 with adaptive thinking and xhigh effort (recommended)
-/// let config = AnthropicConfig::new("sk-ant-xxx", "claude-opus-4-7")
+/// // Adaptive thinking at high effort: the level to start from on a hard task
+/// let config = AnthropicConfig::new("sk-ant-xxx", "claude-opus-5-5")
 ///     .with_thinking_mode(ThinkingMode::Adaptive)
-///     .with_effort(Effort::XHigh);
+///     .with_effort(Effort::High);
 ///
 /// // Adaptive thinking with medium effort (recommended for Sonnet 4.6)
 /// let config = AnthropicConfig::new("sk-ant-xxx", "claude-sonnet-4-6")
@@ -201,6 +206,16 @@ pub struct AnthropicConfig {
     /// response. Threads are not ZDR eligible.
     #[serde(default)]
     pub message_threads: bool,
+    /// Tokens the model paces a task against (`output_config.task_budget`, beta
+    /// `task-budgets-2026-03-13`). `None` sends half of `max_tokens` at `max` effort on a
+    /// model that accepts task budgets, and nothing otherwise; see
+    /// [`with_task_budget`](Self::with_task_budget).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_budget: Option<u32>,
+    /// Whether `max` effort sends a task budget when [`task_budget`](Self::task_budget) is
+    /// `None`. On by default.
+    #[serde(default = "default_prompt_caching")]
+    pub automatic_task_budget: bool,
 }
 
 impl std::fmt::Debug for AnthropicConfig {
@@ -227,6 +242,8 @@ impl std::fmt::Debug for AnthropicConfig {
             .field("tool_search", &self.tool_search)
             .field("inline_tool_changes", &self.inline_tool_changes)
             .field("message_threads", &self.message_threads)
+            .field("task_budget", &self.task_budget)
+            .field("automatic_task_budget", &self.automatic_task_budget)
             .finish()
     }
 }
@@ -259,6 +276,8 @@ impl Default for AnthropicConfig {
             tool_search: None,
             inline_tool_changes: false,
             message_threads: false,
+            task_budget: None,
+            automatic_task_budget: true,
         }
     }
 }
@@ -397,6 +416,51 @@ impl AnthropicConfig {
     /// Set the effort level (goes into `output_config.effort`).
     pub fn with_effort(mut self, effort: Effort) -> Self {
         self.effort = Some(effort);
+        self
+    }
+
+    /// Sets the tokens the model paces a task against (`output_config.task_budget`).
+    ///
+    /// `max_tokens` is enforced but invisible to the model, so a turn at `xhigh` or `max`
+    /// effort can spend all of it on thinking and stop before the answer. A task budget is
+    /// advisory and visible: the model sees a countdown of its thinking, tool calls and
+    /// output and wraps up as it runs down. The API takes at least 20,000 tokens, on Claude
+    /// Opus 4.7 and later Opus models, Sonnet 5.5, Haiku 5.5, and Fable and Mythos 5.
+    ///
+    /// Without this call the client sends half of `max_tokens` at `max` effort on those
+    /// models; [`without_automatic_task_budget`](Self::without_automatic_task_budget)
+    /// turns that off.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_model::anthropic::{AnthropicConfig, Effort, ThinkingMode};
+    ///
+    /// let config = AnthropicConfig::new("sk-ant-xxx", "claude-opus-5-5")
+    ///     .with_thinking_mode(ThinkingMode::Adaptive)
+    ///     .with_effort(Effort::XHigh)
+    ///     .with_task_budget(48_000);
+    /// assert_eq!(config.task_budget, Some(48_000));
+    /// ```
+    pub fn with_task_budget(mut self, tokens: u32) -> Self {
+        self.task_budget = Some(tokens);
+        self
+    }
+
+    /// Stops the client sending a task budget of its own at `max` effort, for an endpoint
+    /// that rejects the `task-budgets-2026-03-13` beta.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_model::anthropic::AnthropicConfig;
+    ///
+    /// let config = AnthropicConfig::new("sk-ant-xxx", "claude-opus-5-5")
+    ///     .without_automatic_task_budget();
+    /// assert!(!config.automatic_task_budget);
+    /// ```
+    pub fn without_automatic_task_budget(mut self) -> Self {
+        self.automatic_task_budget = false;
         self
     }
 

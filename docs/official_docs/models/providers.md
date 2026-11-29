@@ -537,11 +537,48 @@ async fn main() -> anyhow::Result<()> {
 | Setting | Default | Override |
 |---------|---------|----------|
 | `max_tokens` | 64,000 (`ANTHROPIC_DEFAULT_MAX_TOKENS`) for Claude 5, Opus 4.6 to 4.8 and Sonnet 4.6, raised to 128,000 at `xhigh` or `max` effort because thinking counts toward the cap; 32,000 for earlier Claude 4 model IDs; 4,096 for others (`adk_model::catalog::anthropic_default_max_tokens`) | `AnthropicConfig::with_max_tokens`, or `max_output_tokens` per request |
+| Task budget | None, except at `Effort::Max`, where the client sends half of `max_tokens` as `output_config.task_budget` (beta `task-budgets-2026-03-13`) on Opus 4.7 and later Opus models, Sonnet 5.5, Haiku 5.5, and Fable and Mythos 5 | `AnthropicConfig::with_task_budget`, `without_automatic_task_budget` |
 | Request timeout | 10 minutes for a whole non-streaming request, such as an agent called through `AgentTool`, and for the response headers of a stream; connecting is capped at 60 seconds | `AnthropicConfig::with_request_timeout` |
 | Streamed body | Fails after 10 minutes without data, so a model that thinks before it answers is not cut off | `AnthropicClient::with_timeouts` |
 
 Thinking counts toward `max_tokens`, and Claude 5 models think on every turn, so a small cap
 ends turns with `max_tokens` before the answer.
+
+#### Effort, the output cap and task budgets
+
+`max_tokens` bounds thinking and the answer together, and the model cannot see it. A task
+budget is the ceiling it can see: a countdown of its thinking, tool calls and output that it
+paces itself against.
+
+| Effort | Use it for | What the client sends when you set no cap or budget |
+|--------|------------|------------------------------------------------------|
+| `Low`, `Medium`, `High` | Most work; `High` is the level to start from on a hard task | `max_tokens` 64,000 |
+| `XHigh` | The hardest long-running work, where a gain over `High` is measured | `max_tokens` 128,000 |
+| `Max` | Measuring a model's ceiling, or a task where time and tokens do not matter | `max_tokens` 128,000 and a 64,000-token task budget |
+
+`Max` has no ceiling of its own. On 2026-11-29 one `Max` request to Claude Sonnet 5.5 with
+`max_tokens` 128,000 and no task budget thought for 17 minutes, spent all 128,000 tokens on
+thinking and stopped with `max_tokens` before answering; the same request with a 64,000-token
+task budget answered in under 4 minutes with 27,640 output tokens. A run that still exhausts
+its cap fails with `model.empty_response` and finish reason `MaxTokens`.
+
+> **Note:** a non-streaming request is bounded by the 10-minute request timeout, which a `Max`
+> turn can exceed. Stream at `XHigh` and `Max`.
+
+```rust
+use adk_model::anthropic::{AnthropicClient, AnthropicConfig, Effort, ThinkingMode};
+
+fn main() -> Result<(), adk_core::AdkError> {
+    let api_key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_default();
+    // A budget of your own replaces the automatic one, at any effort level.
+    let config = AnthropicConfig::new(api_key, "claude-opus-5-5")
+        .with_thinking_mode(ThinkingMode::Adaptive)
+        .with_effort(Effort::XHigh)
+        .with_task_budget(48_000);
+    let _client = AnthropicClient::new(config)?;
+    Ok(())
+}
+```
 
 ```rust
 use adk_model::anthropic::{AnthropicClient, AnthropicConfig};
