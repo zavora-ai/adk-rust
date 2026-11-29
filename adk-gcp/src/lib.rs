@@ -63,11 +63,6 @@
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! # Stability
-//!
-//! Beta — the shared credential and LRO surface is still absorbing the per-crate Google Cloud
-//! clients. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 #![warn(missing_docs)]
 

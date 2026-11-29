@@ -51,9 +51,9 @@ The table below assigns one stability tier to every public `adk-*` crate in the 
 | `adk-acp` | **Beta** | Agent Client Protocol client and server (tracks the upstream ACP spec) |
 | `adk-awp` | **Beta** | Agentic Web Protocol implementation: the AWP 2.0 routes, signing, verifier and conformance kit (spec 3.5); the AWP 1.x routes behind `awp-v1` for one release line |
 | `awp-types` | **Beta** | AWP 1.x and 2.0 protocol types and the 2.0 JSON Schemas, zero `adk-*` dependencies |
-| `adk-devtools` | **Beta** | Coding-agent dev tools scoped to a `Workspace` (new in 2.0.0) |
+| `adk-devtools` | **Stable** | Coding-agent dev tools scoped to a `Workspace` |
 | `adk-computer-use` | **Beta** | Governed orchestration for the `computer-use-mcp` server (new in 2.0.0) |
-| `adk-gcp` | **Beta** | Shared Google Cloud REST plumbing for Vertex AI backends (new in 2.1.0) |
+| `adk-gcp` | **Stable** | Shared Google Cloud REST plumbing for Vertex AI backends |
 | `adk-harness` | **Beta** | Governed harness agent: modes, standing approvals, shell, todos, instructions, skills (new in 3.0.0) |
 | `adk-kernel` | **Beta** | Agent kernel: supervisor, process model, wake sources, event bus, control plane (spec 3.2) |
 | `adk-surface` | **Beta** | Agent surfaces: the engine every surface runs on, and the web home with its HTTP API (spec 3.3) |
@@ -82,9 +82,7 @@ new in a recent release, or lacks the proof the Stable contract needs. `adk-audi
 | `adk-acp` | Agent Client Protocol is evolving upstream; capability negotiation follows the SDK | Stabilize once the ACP wire spec settles past v1 |
 | `adk-awp` | Agentic Web Protocol is a young specification; AWP 2.0's normative text is not yet published (spec 3.5 §13 Q1) | Stabilize when the AWP 2.0 text is published at a domain the project controls |
 | `awp-types` | Mirrors the AWP wire format, so it moves with the spec | Stabilize alongside `adk-awp` |
-| `adk-devtools` | New in 2.0.0; the coding-agent tool surface is still being shaped by use | Promote after 1-2 release cycles without breaking changes |
 | `adk-computer-use` | New in 2.0.0; tracks the `computer-use-mcp` wire contracts | Stabilize when the upstream contracts are versioned |
-| `adk-gcp` | New in 2.1.0; the shared ADC/LRO surface is still absorbing the per-crate GCP clients | Promote once the remaining Vertex backends consume it without API changes |
 | `adk-harness` | New in 3.0.0 (spec 3.1); the team, plan-graph, goal and pack layers are implemented and still taking shape in use | Review for Stable in 3.2.0 (spec 3.1 §12 phase 6) |
 | `adk-kernel` | New in 3.0.0 (spec 3.2); the process model, wake sources, the agenda and consolidation tick, drivers, partitions, `/proc` and service installation ship, and their API is still taking shape in use | Review for Stable once the 3.0 line ships them without breaking changes |
 | `adk-surface` | New in 3.0.0 (spec 3.3); the engine, the web home (`web`), the terminal (`tui`), chat channels (`channels`), the phone (`mobile`), voice (`voice`), the workflow observer (`workflow`) and agent-drawn UI (`genui`) ship, and their API is still taking shape in use. The desktop tray is the exception: a separate, unpublished, **Experimental** app in `adk-surface/desktop/` with its own workspace, not a feature of the crate. Its Experimental features are listed under [Feature Carve-Outs](#feature-carve-outs) | Review for Stable once the 3.0 line ships them without breaking changes; the desktop app leaves Experimental with signed installers |

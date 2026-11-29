@@ -6,9 +6,8 @@ Shared Google Cloud REST plumbing for [ADK-Rust](https://github.com/zavora-ai/ad
 [![Documentation](https://docs.rs/adk-gcp/badge.svg)](https://docs.rs/adk-gcp)
 [![License](https://img.shields.io/crates/l/adk-gcp.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
-> **Stability:** Beta — the shared credential and LRO surface is still absorbing the per-crate
-> Google Cloud clients. See
-> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 The workspace's Vertex AI REST integrations — sessions, memory, artifact storage, RAG, evaluation, code sandboxes, the example store and registries, the Agent Engine server and deployment — need the same three pieces. This crate holds the single copy.
 

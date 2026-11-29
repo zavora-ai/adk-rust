@@ -7,8 +7,8 @@ to work on a codebase, scoped to a sandboxed workspace.
 [![Documentation](https://docs.rs/adk-devtools/badge.svg)](https://docs.rs/adk-devtools)
 [![License](https://img.shields.io/crates/l/adk-devtools.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
-> **Stability:** Beta — the coding-agent tool surface is still being shaped by use. See
-> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 | Tool | Purpose |
 |------|---------|
