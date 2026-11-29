@@ -101,8 +101,10 @@ pub struct AnthropicConfig {
     pub model: String,
     /// Maximum tokens to generate. `None` uses
     /// [`anthropic_default_max_tokens`](crate::catalog::anthropic_default_max_tokens)
-    /// for the model: 32,000 for Claude 4 and later, whose thinking counts toward
-    /// this cap, and 4,096 for older or unrecognized models.
+    /// for the model: 64,000 for Claude 5, Opus 4.6 to 4.8 and Sonnet 4.6, whose thinking
+    /// counts toward this cap, 32,000 for earlier Claude 4 models, and 4,096 for older or
+    /// unrecognized ones. At `xhigh` or `max` effort the 64,000 becomes 128,000, the
+    /// models' output limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     /// Bound on a whole non-streaming request, and on the wait for the response

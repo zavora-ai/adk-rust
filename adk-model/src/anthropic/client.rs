@@ -211,6 +211,26 @@ impl AnthropicClient {
         }
     }
 
+    /// The `max_tokens` one request sends when it names no cap of its own: the configured
+    /// cap, else the model default, which `xhigh` and `max` effort raise to the model's
+    /// output limit because thinking counts toward the cap.
+    fn default_output_cap(
+        model: &str,
+        max_tokens: u32,
+        request: &LlmRequest,
+        config: &AnthropicConfig,
+    ) -> u32 {
+        let deep = matches!(
+            Self::request_posture(model, request, config).1,
+            Some(super::config::Effort::XHigh | super::config::Effort::Max)
+        );
+        if deep && config.max_tokens.is_none() {
+            crate::catalog::anthropic_deep_effort_max_tokens(model)
+        } else {
+            max_tokens
+        }
+    }
+
     /// Create a new Anthropic client.
     pub fn new(config: AnthropicConfig) -> Result<Self, AdkError> {
         crate::catalog::warn_if_obsolete("anthropic", &config.model);
@@ -559,7 +579,9 @@ impl AnthropicClient {
             .as_ref()
             .and_then(|c| c.max_output_tokens)
             .map(|t| t as u32)
-            .unwrap_or(max_tokens);
+            .unwrap_or_else(|| {
+                Self::default_output_cap(model, max_tokens, request, anthropic_config)
+            });
 
         // Merge consecutive messages with the same role.
         // This is critical for Anthropic parallel tool use — per the docs,
@@ -928,8 +950,9 @@ fn extract_retry_hint(e: &adk_anthropic::Error) -> Option<ServerRetryHint> {
 impl Llm for AnthropicClient {
     // The `max_tokens` the client sends, thinking included.
     fn max_cost_micro_usd(&self, request: &adk_core::LlmRequest) -> Option<u64> {
-        let output =
-            crate::pricing::request_output_cap(request).unwrap_or(u64::from(self.max_tokens));
+        let output = crate::pricing::request_output_cap(request).unwrap_or_else(|| {
+            u64::from(Self::default_output_cap(&self.model, self.max_tokens, request, &self.config))
+        });
         let executor = crate::pricing::PricingCatalog::standard().max_cost_micro_usd(
             Some("anthropic"),
             self.name(),
@@ -1286,9 +1309,52 @@ mod tests {
     }
 
     #[test]
+    fn deep_effort_raises_the_default_cap_to_the_output_limit() {
+        use crate::anthropic::Effort;
+        let sent = |config: AnthropicConfig, request: &LlmRequest| {
+            let client = AnthropicClient::new(config).unwrap();
+            AnthropicClient::build_message_params(
+                &client.model,
+                client.max_tokens,
+                request,
+                &client.config,
+            )
+            .unwrap()
+            .max_tokens
+        };
+        let request = LlmRequest::new(
+            "claude-opus-5-5",
+            vec![adk_core::Content::new("user").with_text("Hello")],
+        );
+        let opus = || AnthropicConfig::new("test", "claude-opus-5-5");
+
+        assert_eq!(sent(opus().with_effort(Effort::High), &request), 64_000);
+        assert_eq!(sent(opus().with_effort(Effort::XHigh), &request), 128_000);
+        assert_eq!(sent(opus().with_effort(Effort::Max), &request), 128_000);
+        // A cap the caller chose is never raised.
+        assert_eq!(sent(opus().with_effort(Effort::Max).with_max_tokens(8_192), &request), 8_192);
+        let mut capped = request.clone();
+        capped.config = Some(adk_core::GenerateContentConfig {
+            max_output_tokens: Some(4_096),
+            ..Default::default()
+        });
+        assert_eq!(sent(opus().with_effort(Effort::Max), &capped), 4_096);
+
+        // A budget's worst case follows the cap the request sends.
+        let cost = |effort| {
+            AnthropicClient::new(opus().with_effort(effort))
+                .unwrap()
+                .max_cost_micro_usd(&request)
+                .unwrap()
+        };
+        assert!(cost(Effort::Max) > cost(Effort::High));
+    }
+
+    #[test]
     fn max_tokens_defaults_to_the_model_generation() {
         let max_tokens = |config: AnthropicConfig| AnthropicClient::new(config).unwrap().max_tokens;
-        assert_eq!(max_tokens(AnthropicConfig::new("test", "claude-opus-5-5")), 32_000);
+        assert_eq!(max_tokens(AnthropicConfig::new("test", "claude-opus-5-5")), 64_000);
+        assert_eq!(max_tokens(AnthropicConfig::new("test", "claude-haiku-4-5")), 32_000);
         assert_eq!(max_tokens(AnthropicConfig::new("test", "claude-3-5-haiku-20241022")), 4_096);
         assert_eq!(
             max_tokens(AnthropicConfig::new("test", "claude-opus-5-5").with_max_tokens(1_024)),
