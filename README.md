@@ -137,9 +137,8 @@ Swap the provider by swapping the client. The agent, runner and tools are unchan
 | Bedrock | `BedrockClient::new(BedrockConfig::new(region, model_id)).await?` | `bedrock` | AWS credential chain |
 | mistral.rs | `MistralRsModel::new(config).await?` | `mistralrs` | none, local |
 
-`adk_rust::prelude` re-exports every client above except `OpenAIResponsesClient` and
-`OpenAIResponsesConfig`, which come from `adk_rust::model::openai`, and `MistralRsModel`, which
-comes from `adk_rust::mistralrs` (feature `mistralrs`) or the `adk-mistralrs` crate.
+`adk_rust::prelude` re-exports every client above except `MistralRsModel`, which comes from
+`adk_rust::mistralrs` (feature `mistralrs`) or the `adk-mistralrs` crate.
 
 Or let it choose: `adk_rust::run(instructions, input)` picks a provider from the
 environment, among those you compiled in.
