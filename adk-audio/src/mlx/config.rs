@@ -48,11 +48,15 @@ impl Default for MlxTtsConfig {
 pub struct MlxSttConfig {
     /// HuggingFace model identifier or local path.
     pub model_id: String,
-    /// Quantization level.
+    /// Requested quantization level (currently unused by [`MlxSttProvider`](crate::MlxSttProvider),
+    /// which rejects quantized checkpoints regardless of this setting).
     pub quantization: Option<MlxQuantization>,
     /// Maximum audio duration in seconds.
     pub max_duration_secs: u32,
-    /// Expected input sample rate (audio resampled if different).
+    /// Nominal Whisper input sample rate in Hz (16 000 by default).
+    ///
+    /// [`MlxSttProvider`](crate::MlxSttProvider) reads each [`AudioFrame::sample_rate`](crate::AudioFrame::sample_rate)
+    /// directly and resamples to 16 kHz rather than consulting this field.
     pub sample_rate: u32,
 }
 

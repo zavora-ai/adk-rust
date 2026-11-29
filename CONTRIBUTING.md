@@ -96,6 +96,7 @@ confirm the setup.
 - `cargo-nextest` — backs the test gate: `cargo install cargo-nextest --locked`
 - For `adk-rag --features lancedb`: `protoc` (lance's build script requires it)
 - For `openai-webrtc` feature: cmake (audiopus builds Opus from source)
+- For `adk-audio --features mlx` (and `--features all`) on Apple Silicon: cmake and Xcode (Metal toolchain)
 - For browser examples: Chrome/Chromium
 - On Linux outside the devenv shell: `clang` and the `wild` linker (see
   [Dev Environment Setup](#dev-environment-setup))

@@ -10,6 +10,7 @@
 
 use crate::error::{AudioError, AudioResult};
 use crate::frame::AudioFrame;
+use crate::pcm::{downmix_to_mono, resample_to_16khz};
 
 /// Number of mel frequency bands for Whisper.
 const N_MELS: usize = 80;
@@ -34,80 +35,6 @@ const TARGET_SAMPLE_RATE: u32 = 16_000;
 
 /// Expected output length: `N_MELS × TARGET_FRAMES`.
 const OUTPUT_LEN: usize = N_MELS * TARGET_FRAMES;
-
-/// Downmix multi-channel audio to mono by averaging channels.
-///
-/// If `channels == 1`, returns a clone of the input. If `channels == 2`,
-/// averages each pair of samples. Other channel counts are not supported
-/// by `AudioFrame` but are handled gracefully by averaging groups.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// let stereo = vec![100i16, 200, 300, 400];
-/// let mono = downmix_to_mono(&stereo, 2);
-/// assert_eq!(mono, vec![150, 350]);
-/// ```
-pub fn downmix_to_mono(samples: &[i16], channels: u8) -> Vec<i16> {
-    if channels <= 1 {
-        return samples.to_vec();
-    }
-    let ch = channels as usize;
-    let n_frames = samples.len() / ch;
-    let mut mono = Vec::with_capacity(n_frames);
-    for i in 0..n_frames {
-        let mut sum: i32 = 0;
-        for c in 0..ch {
-            sum += samples[i * ch + c] as i32;
-        }
-        mono.push((sum / ch as i32) as i16);
-    }
-    mono
-}
-
-/// Resample f32 audio samples to 16 kHz using linear interpolation.
-///
-/// If `source_rate` is already 16 000, returns a clone. Otherwise performs
-/// sample-rate conversion via linear interpolation between adjacent samples.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// let samples_48k = vec![0.0f32; 48000]; // 1 second at 48 kHz
-/// let samples_16k = resample_to_16khz(&samples_48k, 48000);
-/// assert_eq!(samples_16k.len(), 16000);
-/// ```
-pub fn resample_to_16khz(samples: &[f32], source_rate: u32) -> Vec<f32> {
-    if source_rate == TARGET_SAMPLE_RATE {
-        return samples.to_vec();
-    }
-    if samples.is_empty() || source_rate == 0 {
-        return Vec::new();
-    }
-
-    let ratio = source_rate as f64 / TARGET_SAMPLE_RATE as f64;
-    let output_len = ((samples.len() as f64) / ratio).round() as usize;
-    if output_len == 0 {
-        return Vec::new();
-    }
-
-    let mut output = Vec::with_capacity(output_len);
-    for i in 0..output_len {
-        let src_pos = i as f64 * ratio;
-        let idx = src_pos as usize;
-        let frac = (src_pos - idx as f64) as f32;
-
-        let sample = if idx + 1 < samples.len() {
-            samples[idx] * (1.0 - frac) + samples[idx + 1] * frac
-        } else if idx < samples.len() {
-            samples[idx]
-        } else {
-            0.0
-        };
-        output.push(sample);
-    }
-    output
-}
 
 /// Convert frequency in Hz to the HTK mel scale.
 fn hz_to_mel(hz: f32) -> f32 {
@@ -274,34 +201,6 @@ pub fn compute_whisper_mel(audio: &AudioFrame) -> AudioResult<Vec<f32>> {
 mod tests {
     use super::*;
     use bytes::Bytes;
-
-    #[test]
-    fn test_downmix_mono_passthrough() {
-        let samples = vec![100i16, 200, 300];
-        let result = downmix_to_mono(&samples, 1);
-        assert_eq!(result, samples);
-    }
-
-    #[test]
-    fn test_downmix_stereo() {
-        let stereo = vec![100i16, 200, 300, 400];
-        let mono = downmix_to_mono(&stereo, 2);
-        assert_eq!(mono, vec![150, 350]);
-    }
-
-    #[test]
-    fn test_resample_passthrough() {
-        let samples = vec![1.0f32; 16000];
-        let result = resample_to_16khz(&samples, 16000);
-        assert_eq!(result.len(), 16000);
-    }
-
-    #[test]
-    fn test_resample_48k_to_16k() {
-        let samples = vec![0.5f32; 48000]; // 1 second at 48 kHz
-        let result = resample_to_16khz(&samples, 48000);
-        assert_eq!(result.len(), 16000);
-    }
 
     #[test]
     fn test_compute_whisper_mel_output_shape() {

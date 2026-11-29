@@ -96,6 +96,7 @@ dependencies = [
  "bytes",
  "futures",
  "reqwest",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",

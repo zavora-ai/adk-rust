@@ -70,8 +70,7 @@ curl -fsS http://127.0.0.1:8080/api/health
 ```
 
 For a page where you talk to your agents, decide what they ask to do and review what they
-did, install the CLI with `cargo install adk-cli` (before 3.0.0 is published it installs 2.3.0, so
-install from the clone as above); `adk-rust serve` serves
+did, install the CLI with `cargo install adk-cli`; `adk-rust serve` serves
 [the web home](docs/official_docs/surfaces/web-home.md) at
 [http://127.0.0.1:8080/ui/](http://127.0.0.1:8080/ui/): Threads, Today and Memory & rules, in
 light and dark.

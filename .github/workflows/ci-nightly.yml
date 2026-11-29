@@ -74,7 +74,7 @@ jobs:
   #
   # Feature names below were verified against the real Cargo.toml manifests:
   #   • adk-realtime  `full`  = openai + gemini + vertex-live + livekit
-  #   • adk-audio     `all-onnx` = every ONNX backend (implies `onnx`)
+  #   • adk-audio     `all-onnx` = every ONNX backend (implies `onnx`), `mlx` = Apple Silicon Whisper STT
   #   • adk-graph     `functional`, `action-full` = functional API, action nodes
   #   • adk-server    `background` = background runs + cron scheduling
   #   • adk-mistralrs `metal` = mistralrs/metal (macOS GPU acceleration)
@@ -136,6 +136,12 @@ jobs:
             os: macos-latest
             neutralize-wild: 'false'
             command: cargo check -p adk-mistralrs --features metal
+          # On-device MLX Whisper STT for adk-audio on Apple Silicon (Metal toolchain
+          # from Xcode + cmake installed below).
+          - name: audio-mlx
+            os: macos-latest
+            neutralize-wild: 'false'
+            command: cargo clippy -p adk-audio --features mlx --all-targets -- -D warnings
           # Gemini Enterprise Agent Platform meta-features on the umbrella crate.
           # `gemini-agent-platform` also runs in the PR-tier feature-coverage matrix; the
           # `-full` variant compiles the adk-realtime stack (vertex-live) and is

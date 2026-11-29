@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.0.0] - 2026-11-28
+## [3.0.0] - 2026-11-29
 
 ### Highlights
 
@@ -1730,6 +1730,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ManagedBuiltinTool::new` takes a `BuiltinTools`, and `DefaultManagedAgentRuntime::sandbox()`
   becomes `builtin_tools()`.
 
+- **The OpenAI webhook handler verifies Standard Webhooks deliveries** (`adk-server`,
+  `openai-webhooks`): `OpenAIWebhookHandler::new` returns `Result<Self, WebhookError>` and
+  refuses a secret that is not `whsec_`-prefixed or bare base64.
+  `OpenAIWebhookHandler::validate_signature` is removed; `verify(&WebhookHeaders, body)`
+  replaces it, and `with_verifier` takes a `WebhookVerifier` for a rotating secret or another
+  tolerance. See the [migration guide](docs/official_docs/migration/2.x-to-3.0.md#adk-server).
+
 ### Security
 
 - **A2A push notifications check the address they connect to** (`adk-server`, feature
@@ -2746,6 +2753,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Built-in `bash` and `code_execution` run under the OS sandbox with an allowlisted
   environment, so a command no longer sees the runtime's provider keys or writes outside its
   session's workspace.
+
+- **OpenAI webhook deliveries are checked the way OpenAI signs them** (`adk-server`,
+  `openai-webhooks`): the handler read a hex HMAC of the body from `x-openai-signature`, a
+  header OpenAI does not send, and a signature without a timestamp could be replayed
+  indefinitely. It now verifies `webhook-id`, `webhook-timestamp` and `webhook-signature` over
+  the raw body, refuses a delivery signed more than five minutes from the local clock, and
+  broadcasts a `webhook-id` once. `OpenAIWebhookConfig`'s `Debug` output redacts the secret.
+
+- **A PNG held as evidence cannot make a crop allocate without bound** (`adk-surface`, `web`):
+  cropping or covering an image decoded a frame of whatever size the PNG header declared. An
+  image of more than 40 million pixels is refused before it is decoded, and pixel offsets are
+  computed in `usize`.
+
+- **The AWP beacon's 2 KiB limit applies while the body is read** (`adk-server`, `awp`): a
+  larger body was buffered up to the server's body limit before it was refused.
+
+- **vite 6.4.5** (`adk-surface` web tooling): clears GHSA-8g5g-mxqh-grgj in the development
+  server. The committed bundle is unchanged.
 
 ### Added
 
@@ -7841,6 +7866,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (Windows) lets a launcher start the process itself, which `BashTool` then runs as it runs a
   command it spawns.
 
+- **On-device MLX Whisper STT on Apple Silicon** (`adk-audio`, feature `mlx`): `MlxSttProvider`
+  now runs Whisper speech-to-text on Metal GPU (`aarch64-apple-darwin`) via `mlx-rs`, with
+  automatic mono downmixing and 16 kHz resampling, greedy decoding in 30-second windows up to
+  `MlxSttConfig::max_duration_secs`, and a dedicated worker thread. Supports unquantized
+  safetensors checkpoints (`weights.safetensors` or `model.safetensors`, including
+  `mlx-community/whisper-large-v3-turbo` and `mlx-community/whisper-*-fp16`); `.npz` and
+  quantized checkpoints return `AudioError::Stt`, and non-Apple-Silicon targets compile
+  load-only and return `AudioError::Stt` from `transcribe`.
+
 ### Changed
 
 - **Any page may read the A2A agent card** (`adk-server`): as a2a-go serves it, `/.well-known/agent-card.json` and `/.well-known/agent.json` answer a CORS preflight (`GET`, `OPTIONS` with `Content-Type`, for a day) and echo the requesting page's `Origin` with credentials, or `*` without one. The origin guard no longer refuses cross-origin reads of the card; the host guard still refuses a rebinding `Host`, and every other route keeps `SecurityConfig::allowed_origins`.
@@ -11528,6 +11562,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and tool-started events with the workflow's name instead of its own. They are authored by
   the agent that issued the call, so a call and its result share an author in the session and
   a resumed held call's result releases its hold.
+
+- **MLX Whisper skips silent windows and bounds its buffers** (`adk-audio`, feature `mlx`):
+  a window below about -80 dBFS, such as digital silence or the zero padding after a clip,
+  yields no text; Whisper answered it with a stock word. `MlxSttConfig::max_duration_secs`
+  above 600 no longer sizes the worker's buffers, which a very large limit turned into an
+  allocation that aborted the process. A transcription whose caller went away stops at the
+  next 30-second window.
+
+- **MLX Whisper tokenizer fallback when `tokenizer.json` is absent** (`adk-audio`, feature
+  `mlx`; fixes #1548): `MlxSttProvider` now uses `tokenizer.json` in the model directory when
+  present and otherwise downloads only `tokenizer.json` from the matching `openai/whisper-*`
+  Hugging Face repository based on `config.json` `n_vocab`, unblocking the default
+  `mlx-community/whisper-large-v3-turbo` checkpoint.
 
 ## [2.3.0] - 2026-10-09
 

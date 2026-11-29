@@ -229,7 +229,11 @@ pub(crate) struct BeaconState {
 
 impl BeaconState {
     pub(crate) fn router(&self) -> Router {
-        Router::new().route(BEACON_PATH, post(beacon)).with_state(self.clone())
+        // The limit applies while the body is read, so an oversized beacon is never buffered.
+        Router::new()
+            .route(BEACON_PATH, post(beacon))
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_BEACON_BODY))
+            .with_state(self.clone())
     }
 }
 
