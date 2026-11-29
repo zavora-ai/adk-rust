@@ -953,6 +953,7 @@ name = "adk-mistralrs"
 version = "3.0.0"
 dependencies = [
  "adk-core",
+ "adk-tool",
  "anyhow",
  "async-stream",
  "async-trait",

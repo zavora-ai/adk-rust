@@ -1,33 +1,38 @@
-//! MCP (Model Context Protocol) client integration for mistral.rs.
+//! MCP (Model Context Protocol) servers as tools for a local model.
 //!
-//! This module provides configuration types and utilities for connecting
-//! to MCP servers and discovering tools for use with mistral.rs models.
+//! A model running in mistral.rs reaches MCP tools the way any ADK-Rust model does: as
+//! `adk-tool` [`McpToolset`](adk_tool::McpToolset)s on an `LlmAgent`. The agent runs every
+//! call through `adk_core::authorize_tool_call`, so tool policies, confirmations, the
+//! governance kill switch and audit apply to it. mistral.rs's own MCP client is not used: it
+//! runs tools inside the inference engine, where none of those controls can see the call.
+//!
+//! [`McpClientConfig::connect`] (feature `mcp`) turns this configuration into connected
+//! toolsets, one per enabled server: stdio processes and Streamable HTTP servers.
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use adk_mistralrs::{MistralRsConfig, McpClientConfig, McpServerConfig, McpServerSource};
+//! ```rust,no_run
+//! # #[cfg(feature = "mcp")]
+//! # async fn run(model: std::sync::Arc<adk_mistralrs::MistralRsModel>) -> Result<(), Box<dyn std::error::Error>> {
+//! use adk_agent::LlmAgentBuilder;
+//! use adk_mistralrs::{McpClientConfig, McpServerConfig};
 //!
-//! let mcp_config = McpClientConfig {
-//!     servers: vec![
-//!         McpServerConfig {
-//!             name: "Filesystem Tools".to_string(),
-//!             source: McpServerSource::Process {
-//!                 command: "mcp-server-filesystem".to_string(),
-//!                 args: vec!["--root".to_string(), "/tmp".to_string()],
-//!                 work_dir: None,
-//!                 env: None,
-//!             },
-//!             ..Default::default()
-//!         },
-//!     ],
-//!     ..Default::default()
-//! };
+//! let config = McpClientConfig::new()
+//!     .add_server(
+//!         McpServerConfig::process("filesystem", "mcp-server-filesystem")
+//!             .with_args(vec!["/srv/docs".to_string()])
+//!             .with_allowed_tools(vec!["read_file".to_string()]),
+//!     )
+//!     .add_server(McpServerConfig::http("search", "https://mcp.example.com/mcp"));
 //!
-//! let config = MistralRsConfig::builder()
-//!     .model_source(ModelSource::huggingface("microsoft/Phi-3.5-mini-instruct"))
-//!     .mcp_client(mcp_config)
-//!     .build();
+//! let mut agent = LlmAgentBuilder::new("assistant").model(model);
+//! for toolset in config.connect().await? {
+//!     agent = agent.toolset(toolset);
+//! }
+//! let agent = agent.build()?;
+//! # let _ = agent;
+//! # Ok(())
+//! # }
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -44,13 +49,11 @@ use crate::error::{MistralRsError, Result};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum McpServerSource {
-    /// HTTP-based MCP server using JSON-RPC over HTTP.
-    ///
-    /// Best for: Public APIs, RESTful services, servers behind load balancers.
+    /// Streamable HTTP MCP server.
     Http {
-        /// Base URL of the MCP server (http:// or https://)
+        /// URL of the MCP endpoint (http:// or https://)
         url: String,
-        /// Optional timeout in seconds for HTTP requests
+        /// Timeout in seconds for each HTTP request, tool calls included; 30 seconds when unset
         #[serde(default)]
         timeout_secs: Option<u64>,
         /// Optional headers to include in requests
@@ -73,9 +76,13 @@ pub enum McpServerSource {
         #[serde(default)]
         env: Option<HashMap<String, String>>,
     },
-    /// WebSocket-based MCP server for real-time bidirectional communication.
-    ///
-    /// Best for: Interactive applications, real-time data, low-latency requirements.
+    /// WebSocket-based MCP server. `adk-tool` has no WebSocket transport, so
+    /// [`McpClientConfig::connect`] rejects it.
+    #[deprecated(
+        since = "3.0.0",
+        note = "only mistral.rs's own MCP client spoke WebSocket; use `Http` (Streamable HTTP) \
+                or `Process`"
+    )]
     WebSocket {
         /// WebSocket URL (ws:// or wss://)
         url: String,
@@ -88,22 +95,37 @@ pub enum McpServerSource {
     },
 }
 
-/// Configuration for MCP client integration.
+/// MCP servers whose tools a local model uses through an `LlmAgent`.
 ///
-/// This structure defines how the MCP client should connect to and manage
-/// multiple MCP servers, including authentication, tool registration, and
-/// execution policies.
+/// [`McpClientConfig::connect`] (feature `mcp`) connects the enabled servers. Tool-call
+/// timeouts and concurrency are the agent's: `LlmAgentBuilder::tool_timeout` bounds every
+/// call, and the agent runs calls in parallel only for tools that declare it safe.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpClientConfig {
     /// List of MCP servers to connect to
     pub servers: Vec<McpServerConfig>,
-    /// Whether to automatically register discovered tools with the model
+    /// Not read: the toolsets from [`McpClientConfig::connect`] reach the model through the
+    /// agent they are attached to.
+    #[deprecated(
+        since = "3.0.0",
+        note = "only mistral.rs's own MCP client registered tools with the model; attach the \
+                toolsets from `McpClientConfig::connect` to an `LlmAgent`"
+    )]
     #[serde(default = "default_true")]
     pub auto_register_tools: bool,
-    /// Timeout for individual tool execution in seconds
+    /// Not read: `LlmAgentBuilder::tool_timeout` bounds every tool call.
+    #[deprecated(
+        since = "3.0.0",
+        note = "tool calls run on the agent's governed path; set `LlmAgentBuilder::tool_timeout`"
+    )]
     #[serde(default)]
     pub tool_timeout_secs: Option<u64>,
-    /// Maximum number of concurrent tool calls across all MCP servers
+    /// Not read: the agent decides which tool calls run concurrently.
+    #[deprecated(
+        since = "3.0.0",
+        note = "tool calls run on the agent's governed path, which runs calls in parallel only \
+                for tools that declare it safe"
+    )]
     #[serde(default)]
     pub max_concurrent_calls: Option<usize>,
 }
@@ -125,18 +147,29 @@ pub struct McpServerConfig {
     /// Whether this server should be activated
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Optional prefix to add to all tool names from this server
+    /// Prefix added to the name of every tool from this server, as `<prefix>_<name>`
     #[serde(default)]
     pub tool_prefix: Option<String>,
-    /// Optional resource URI patterns this server provides
+    /// Names of the tools the model sees; every tool the server lists when unset
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
+    /// Not read by [`McpClientConfig::connect`].
+    #[deprecated(
+        since = "3.0.0",
+        note = "not read; read resources with `McpToolset::list_resources` and `read_resource`"
+    )]
     #[serde(default)]
     pub resources: Option<Vec<String>>,
-    /// Optional Bearer token for authentication
+    /// Bearer token sent to a Streamable HTTP server; not used for a process server
     #[serde(default)]
     pub bearer_token: Option<String>,
 }
 
 /// Information about a tool discovered from an MCP server.
+#[deprecated(
+    since = "3.0.0",
+    note = "nothing in this crate produces it; an `McpToolset` discovers the server's tools"
+)]
 #[derive(Debug, Clone)]
 pub struct McpToolInfo {
     /// Name of the tool as reported by the MCP server
@@ -152,6 +185,8 @@ pub struct McpToolInfo {
 }
 
 impl Default for McpClientConfig {
+    // The deprecated fields still need default values.
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             servers: Vec::new(),
@@ -163,6 +198,8 @@ impl Default for McpClientConfig {
 }
 
 impl Default for McpServerConfig {
+    // The deprecated field still needs a default value.
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             id: generate_uuid(),
@@ -170,6 +207,7 @@ impl Default for McpServerConfig {
             source: McpServerSource::Http { url: String::new(), timeout_secs: None, headers: None },
             enabled: true,
             tool_prefix: None,
+            allowed_tools: None,
             resources: None,
             bearer_token: None,
         }
@@ -201,19 +239,36 @@ impl McpClientConfig {
         self
     }
 
-    /// Set the tool timeout in seconds.
+    /// Set the tool timeout in seconds. Not read.
+    #[deprecated(
+        since = "3.0.0",
+        note = "tool calls run on the agent's governed path; set `LlmAgentBuilder::tool_timeout`"
+    )]
+    #[allow(deprecated)]
     pub fn with_tool_timeout(mut self, timeout_secs: u64) -> Self {
         self.tool_timeout_secs = Some(timeout_secs);
         self
     }
 
-    /// Set the maximum number of concurrent tool calls.
+    /// Set the maximum number of concurrent tool calls. Not read.
+    #[deprecated(
+        since = "3.0.0",
+        note = "tool calls run on the agent's governed path, which runs calls in parallel only \
+                for tools that declare it safe"
+    )]
+    #[allow(deprecated)]
     pub fn with_max_concurrent_calls(mut self, max_calls: usize) -> Self {
         self.max_concurrent_calls = Some(max_calls);
         self
     }
 
-    /// Disable automatic tool registration.
+    /// Disable automatic tool registration. Not read.
+    #[deprecated(
+        since = "3.0.0",
+        note = "only mistral.rs's own MCP client registered tools with the model; attach the \
+                toolsets from `McpClientConfig::connect` to an `LlmAgent`"
+    )]
+    #[allow(deprecated)]
     pub fn without_auto_register(mut self) -> Self {
         self.auto_register_tools = false;
         self
@@ -286,6 +341,8 @@ impl McpClientConfig {
 
             // Validate source-specific requirements
             match &server.source {
+                // The deprecated variant is still validated while configurations carry it.
+                #[allow(deprecated)]
                 McpServerSource::Http { url, .. } | McpServerSource::WebSocket { url, .. } => {
                     if url.is_empty() {
                         return Err(MistralRsError::mcp_client(
@@ -348,7 +405,14 @@ impl McpServerConfig {
         }
     }
 
-    /// Create a new WebSocket-based MCP server configuration.
+    /// Create a new WebSocket-based MCP server configuration, which
+    /// [`McpClientConfig::connect`] rejects.
+    #[deprecated(
+        since = "3.0.0",
+        note = "only mistral.rs's own MCP client spoke WebSocket; use `McpServerConfig::http` \
+                (Streamable HTTP) or `McpServerConfig::process`"
+    )]
+    #[allow(deprecated)]
     pub fn websocket(name: impl Into<String>, url: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -370,6 +434,22 @@ impl McpServerConfig {
     /// Set the tool prefix.
     pub fn with_tool_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.tool_prefix = Some(prefix.into());
+        self
+    }
+
+    /// Limit the tools the model sees to `names`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_mistralrs::McpServerConfig;
+    ///
+    /// let server = McpServerConfig::http("search", "https://mcp.example.com/mcp")
+    ///     .with_allowed_tools(vec!["search".to_string()]);
+    /// assert_eq!(server.allowed_tools, Some(vec!["search".to_string()]));
+    /// ```
+    pub fn with_allowed_tools(mut self, names: Vec<String>) -> Self {
+        self.allowed_tools = Some(names);
         self
     }
 
@@ -412,11 +492,13 @@ impl McpServerConfig {
     /// Set the timeout in seconds (for HTTP/WebSocket servers).
     pub fn with_timeout(mut self, timeout_secs: u64) -> Self {
         match &mut self.source {
+            // The deprecated variant keeps its setters while configurations carry it.
+            #[allow(deprecated)]
             McpServerSource::Http { timeout_secs: t, .. }
             | McpServerSource::WebSocket { timeout_secs: t, .. } => {
                 *t = Some(timeout_secs);
             }
-            _ => {}
+            McpServerSource::Process { .. } => {}
         }
         self
     }
@@ -424,17 +506,127 @@ impl McpServerConfig {
     /// Set custom headers (for HTTP/WebSocket servers).
     pub fn with_headers(mut self, headers: HashMap<String, String>) -> Self {
         match &mut self.source {
+            // The deprecated variant keeps its setters while configurations carry it.
+            #[allow(deprecated)]
             McpServerSource::Http { headers: h, .. }
             | McpServerSource::WebSocket { headers: h, .. } => {
                 *h = Some(headers);
             }
-            _ => {}
+            McpServerSource::Process { .. } => {}
         }
         self
     }
 }
 
+#[cfg(feature = "mcp")]
+impl McpClientConfig {
+    /// Connects every enabled server and returns one toolset per server, to attach to an
+    /// `LlmAgent` with `LlmAgentBuilder::toolset`.
+    ///
+    /// | Setting | Effect |
+    /// |---------|--------|
+    /// | `Process` source | Starts the command with its arguments, working directory and environment, and speaks MCP over its stdio |
+    /// | `Http` source | Connects over Streamable HTTP with the source's headers and timeout, and `bearer_token` as the `Authorization` header |
+    /// | `name` | The toolset's name; its tools report the origin `mcp:<name>`, which policies and approvals bind to |
+    /// | `allowed_tools` | The only tools the model sees |
+    /// | `tool_prefix` | Tool names become `<prefix>_<name>` |
+    ///
+    /// Every call goes through the agent's governed tool path. `Runner::close` ends the
+    /// sessions and stops the processes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`McpClientConfig::validate`] error for an invalid configuration, and
+    /// [`MistralRsError::McpClient`] naming the server when a process cannot start, a
+    /// connection or handshake fails, or a server uses the WebSocket transport.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use adk_mistralrs::{McpClientConfig, McpServerConfig};
+    ///
+    /// # async fn run() -> adk_mistralrs::Result<()> {
+    /// let toolsets = McpClientConfig::with_server(McpServerConfig::http(
+    ///     "search",
+    ///     "http://127.0.0.1:8080/mcp",
+    /// ))
+    /// .connect()
+    /// .await?;
+    /// assert_eq!(toolsets.len(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn connect(&self) -> Result<Vec<std::sync::Arc<dyn adk_core::Toolset>>> {
+        use adk_tool::mcp::rmcp::ServiceExt;
+        use adk_tool::mcp::rmcp::transport::TokioChildProcess;
+        use adk_tool::{McpAuth, McpHttpClientBuilder, McpToolset, PrefixedToolset};
+        use std::sync::Arc;
+
+        self.validate()?;
+        let mut toolsets: Vec<Arc<dyn adk_core::Toolset>> = Vec::new();
+        for server in self.servers.iter().filter(|server| server.enabled) {
+            let failed = |reason: String| MistralRsError::mcp_client(&server.name, reason);
+            let toolset: McpToolset = match &server.source {
+                McpServerSource::Process { command, args, work_dir, env } => {
+                    let mut process = tokio::process::Command::new(command);
+                    process.args(args);
+                    if let Some(dir) = work_dir {
+                        process.current_dir(dir);
+                    }
+                    if let Some(env) = env {
+                        process.envs(env);
+                    }
+                    let transport = TokioChildProcess::new(process)
+                        .map_err(|e| failed(format!("cannot start '{command}': {e}")))?;
+                    let client = ().serve(transport).await.map_err(|e| {
+                        failed(format!("the MCP handshake with '{command}' failed: {e}"))
+                    })?;
+                    McpToolset::new(client)
+                }
+                McpServerSource::Http { url, timeout_secs, headers } => {
+                    let mut builder = McpHttpClientBuilder::new(url);
+                    if let Some(secs) = timeout_secs {
+                        builder = builder.timeout(std::time::Duration::from_secs(*secs));
+                    }
+                    for (name, value) in headers.iter().flatten() {
+                        builder = builder.header(name, value);
+                    }
+                    if let Some(token) = &server.bearer_token {
+                        builder = builder.with_auth(McpAuth::bearer(token));
+                    }
+                    builder
+                        .connect()
+                        .await
+                        .map_err(|e| failed(format!("cannot connect to '{url}': {e}")))?
+                }
+                // The deprecated variant is refused with guidance while configurations carry it.
+                #[allow(deprecated)]
+                McpServerSource::WebSocket { url, .. } => {
+                    return Err(failed(format!(
+                        "'{url}' uses WebSocket, which adk-tool does not speak; use a \
+                         Streamable HTTP endpoint (McpServerSource::Http) or a stdio process"
+                    )));
+                }
+            };
+            let mut toolset = toolset.with_name(&server.name);
+            if let Some(names) = &server.allowed_tools {
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                toolset = toolset.with_tools(&names);
+            }
+            let toolset: Arc<dyn adk_core::Toolset> = Arc::new(toolset);
+            toolsets.push(match &server.tool_prefix {
+                Some(prefix) => Arc::new(PrefixedToolset::new(toolset, prefix.clone())),
+                None => toolset,
+            });
+            tracing::info!(mcp.server = %server.name, "mcp server connected as a governed toolset");
+        }
+        Ok(toolsets)
+    }
+}
+
 #[cfg(test)]
+// The tests cover the deprecated fields and constructors too.
+#[allow(deprecated)]
 mod tests {
     use super::*;
 

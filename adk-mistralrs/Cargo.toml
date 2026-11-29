@@ -21,6 +21,8 @@ features = ["reqwest"]
 [dependencies]
 # ADK core dependencies
 adk-core = { workspace = true }
+# MCP tools as governed `McpToolset`s (feature `mcp`)
+adk-tool = { workspace = true, optional = true, features = ["mcp", "http-transport"] }
 
 # Async runtime
 async-trait = { workspace = true }
@@ -64,6 +66,10 @@ default = []
 
 # Enable URL-based image loading
 reqwest = ["dep:reqwest"]
+
+# `McpClientConfig::connect`: MCP servers (stdio and Streamable HTTP) as `adk-tool`
+# `McpToolset`s for an `LlmAgent`, so MCP calls run on the governed tool path.
+mcp = ["dep:adk-tool", "tokio/process"]
 
 # Enable real inference benchmarks (requires model downloads)
 bench-inference = []

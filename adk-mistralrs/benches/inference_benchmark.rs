@@ -243,9 +243,10 @@ fn mcp_config_benchmark(c: &mut Criterion) {
                 McpClientConfig::new()
                     .add_server(McpServerConfig::http("Server1", "https://api1.example.com"))
                     .add_server(McpServerConfig::http("Server2", "https://api2.example.com"))
-                    .add_server(McpServerConfig::process("Local", "mcp-local"))
-                    .with_tool_timeout(60)
-                    .with_max_concurrent_calls(5),
+                    .add_server(
+                        McpServerConfig::process("Local", "mcp-local")
+                            .with_allowed_tools(vec!["read".to_string()]),
+                    ),
             )
         });
     });
