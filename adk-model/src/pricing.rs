@@ -1745,7 +1745,7 @@ mod tests {
         // Every model with a recorded window is priced, so none is silently dropped.
         let recorded =
             catalog.prices().iter().filter(|p| p.context_window_tokens.is_some()).count();
-        assert_eq!(recorded, 102);
+        assert_eq!(recorded, 103);
     }
 
     #[test]
