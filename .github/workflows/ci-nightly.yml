@@ -20,6 +20,9 @@ name: CI Nightly
 #   • vision-bench — every local adk-vision backend's latency, accuracy and cost on
 #     Apple Silicon and Linux CPU, published as an artifact, and each backend's eval
 #     scores gated against its committed baseline (spec 3.7 §7.17, Q10).
+#   • mistralrs-inference — adk-mistralrs's real-inference tests on a small GGUF model
+#     on the CPU: replies, streaming, token limits, GGUF loading, tool calls through an
+#     LlmAgent, and an MCP tool on the governed path.
 #
 # This is an INFORMATIONAL tier: per the spec's required-check policy these jobs
 # are NOT branch-protection-required. A nightly failure is a signal to triage,
@@ -40,7 +43,7 @@ on:
         description: The job to run; `all` runs every job
         type: choice
         default: all
-        options: [all, feature-combinations, feature-coverage-isolated, supply-chain, durable-stores, integration-tests, harness-eval-live, site-soak, website-wordpress, website-soak, site-hosts, site-generators, vision-bench]
+        options: [all, feature-combinations, feature-coverage-isolated, supply-chain, durable-stores, integration-tests, harness-eval-live, site-soak, website-wordpress, website-soak, site-hosts, site-generators, vision-bench, mistralrs-inference]
 
 permissions:
   contents: read
@@ -833,12 +836,13 @@ jobs:
     # above are what we test against.
     # The workspace build enables adk-session's `postgres` feature (adk-managed's tests
     # depend on it), so the PostgreSQL suites compile here but have no server; they run
-    # in ci.yml's `postgres` job and the `durable-stores` job above.
+    # in ci.yml's `postgres` job and the `durable-stores` job above. adk-mistralrs's
+    # real-inference tests need no secrets and run in the `mistralrs-inference` job below.
     - name: Run ignored integration tests
       if: ${{ env.GOOGLE_API_KEY != '' || env.OPENAI_API_KEY != '' || env.ANTHROPIC_API_KEY != '' }}
       run: >-
         cargo nextest run --workspace --run-ignored ignored-only
-        -E 'not (binary(/postgres|pgvector/) or test(/postgres|pgvector/))'
+        -E 'not (binary(/postgres|pgvector/) or test(/postgres|pgvector/) or binary_id(adk-mistralrs::inference_tests))'
 
     - name: Skip notice (no provider secrets configured)
       if: ${{ env.GOOGLE_API_KEY == '' && env.OPENAI_API_KEY == '' && env.ANTHROPIC_API_KEY == '' }}
@@ -968,3 +972,43 @@ jobs:
         name: vision-bench-${{ matrix.name }}
         path: vision-bench-${{ matrix.name }}.*
         if-no-files-found: ignore
+
+  # ── Local inference on mistral.rs ──────────────────────────────
+  # adk-mistralrs's `#[ignore]`d real-inference tests on Qwen/Qwen3-0.6B-GGUF
+  # (`Qwen3-0.6B-Q8_0.gguf`, 640 MB, kept in the Hugging Face cache across runs) on the
+  # CPU: a plain and a streamed reply, `max_output_tokens`, a response schema, GGUF
+  # loading from the Hub and from disk, layer-range validation, a FunctionTool round trip
+  # through an LlmAgent on a Runner, and an MCP tool served in process on the governed
+  # path. Built with the `ci` profile, because unoptimized inference is too slow. Needs no
+  # secrets.
+  mistralrs-inference:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.job == 'all' || inputs.job == 'mistralrs-inference' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # Both mistral.rs and hf-hub keep downloads under `$HF_HOME/hub`.
+      HF_HOME: ${{ github.workspace }}/.hf-home
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+    - name: Setup Rust
+      uses: ./.github/actions/setup-rust
+      with:
+        enable-cache: 'false'
+        neutralize-wild: 'true'
+
+    - name: Model weights
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .hf-home
+        key: mistralrs-qwen3-0.6b-gguf-q8_0
+
+    - name: Install cargo-nextest
+      uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+      with:
+        tool: cargo-nextest
+
+    - name: Run the real-inference tests
+      run: >-
+        cargo nextest run --locked --cargo-profile ci -p adk-mistralrs --features mcp
+        --test inference_tests --run-ignored all --no-capture

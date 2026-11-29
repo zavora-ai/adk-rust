@@ -952,11 +952,15 @@ dependencies = [
 name = "adk-mistralrs"
 version = "3.0.0"
 dependencies = [
+ "adk-agent",
  "adk-core",
+ "adk-runner",
+ "adk-session",
  "adk-tool",
  "anyhow",
  "async-stream",
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "candle-core 0.10.2",
  "criterion 0.5.1",
@@ -968,6 +972,7 @@ dependencies = [
  "mistralrs",
  "proptest",
  "reqwest 0.13.5",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

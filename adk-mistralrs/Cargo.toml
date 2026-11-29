@@ -60,6 +60,15 @@ reqwest = { workspace = true, optional = true }
 [dev-dependencies]
 proptest = "1.0"
 criterion = { version = "0.5", features = ["async_tokio"] }
+# Real-inference tests: an `LlmAgent` on a local model through the `Runner`, with
+# `FunctionTool`s and an in-process MCP server. Path-only so they do not constrain publish order.
+adk-agent = { path = "../adk-agent" }
+adk-runner = { path = "../adk-runner", default-features = false }
+adk-session = { path = "../adk-session" }
+adk-tool = { path = "../adk-tool", features = ["mcp", "http-transport", "mcp-server"] }
+axum = "0.8"
+schemars = "1.0"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 
 [features]
 default = []
