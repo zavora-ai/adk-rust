@@ -102,9 +102,10 @@ jobs:
         # The runner's stable cargo reads the manifests; the pinned toolchain is not needed.
         RUSTUP_TOOLCHAIN=stable python3 scripts/ci-scope.py <<<"$files" >> "$GITHUB_OUTPUT"
 
-  # ── The web home: source, component tests, and embedded build ─
+  # ── The web home: source, component tests, embedded build, notices ─
   # adk-surface's `web` feature embeds the React app built from adk-surface/web
-  # (spec 3.3 §6.1); the committed build must match its source.
+  # (spec 3.3 §6.1); the committed build must match its source, and
+  # adk-surface/THIRD-PARTY-NOTICES.md its dependencies (`npm run notices:check`, in `verify`).
   web:
     if: github.event_name != 'push'
     runs-on: ubuntu-latest

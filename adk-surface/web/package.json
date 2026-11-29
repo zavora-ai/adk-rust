@@ -9,10 +9,12 @@
     "build": "tsc -b && vite build",
     "test": "vitest run",
     "check": "tsc -b --pretty false",
-    "verify": "npm run check && npm test && npm run build && node scripts/check-chunks.mjs",
+    "verify": "npm run check && npm test && npm run build && node scripts/check-chunks.mjs && npm run notices:check",
     "e2e": "playwright test",
     "e2e:build": "node --experimental-strip-types e2e/build-servers.mjs",
-    "check:chunks": "node scripts/check-chunks.mjs"
+    "check:chunks": "node scripts/check-chunks.mjs",
+    "notices": "node scripts/third-party-notices.mjs",
+    "notices:check": "node scripts/third-party-notices.mjs --check"
   },
   "dependencies": {
     "@fontsource-variable/geist": "5.3.0",

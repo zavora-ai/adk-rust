@@ -177,7 +177,8 @@ exists where the server serves less.
 
 ```bash
 cd adk-surface/web
-npm ci && npm run verify   # type check, component tests, build into ../assets/web
+npm ci && npm run verify   # type check, component tests, build into ../assets/web, notices check
+npm run notices            # regenerate ../THIRD-PARTY-NOTICES.md after a dependency change
 npm run e2e:build          # build every end-to-end server first
 npm run e2e                # Playwright against examples/scripted_home.rs
 ```
@@ -263,4 +264,7 @@ address, which mounts `WhatsAppWebhook::router()`. See
 
 ## License
 
-Apache-2.0
+Apache-2.0. The web home in `assets/web/` bundles third-party code and the Geist fonts, each
+under its own license;
+[`THIRD-PARTY-NOTICES.md`](https://github.com/zavora-ai/adk-rust/blob/main/adk-surface/THIRD-PARTY-NOTICES.md),
+which ships in the crate, lists every package with its license text.
