@@ -371,6 +371,27 @@ async fn a_turn_without_an_answer_fails_with_model_empty_response() {
 }
 
 #[tokio::test]
+async fn a_turn_that_spends_its_output_limit_on_thinking_names_the_limit() {
+    let thinking = LlmResponse {
+        content: Some(Content {
+            role: "model".to_string(),
+            parts: vec![Part::Thinking { thinking: String::new(), signature: Some("sig".into()) }],
+        }),
+        turn_complete: true,
+        finish_reason: Some(FinishReason::MaxTokens),
+        ..Default::default()
+    };
+    let model = Arc::new(ScriptedLlm::new("model", [ScriptedResponse::from(thinking)]));
+    let agent = LlmAgentBuilder::new("desk").model(model).build().unwrap();
+    let (_, error) = Harness::new().await.run(Arc::new(agent), "hello?").await;
+    let error = error.expect("the run must fail");
+    assert_eq!(error.code, "model.empty_response");
+    assert_eq!(error.details.metadata.get("finish_reason"), Some(&json!("MaxTokens")));
+    assert!(error.message.contains("output-token limit"), "{}", error.message);
+    assert!(error.message.contains("lower its reasoning effort"), "{}", error.message);
+}
+
+#[tokio::test]
 async fn an_after_model_replacement_keeps_the_chunk_stream_flags_and_usage() {
     let last = LlmResponse {
         content: None,

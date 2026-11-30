@@ -192,3 +192,39 @@ async fn zero_argument_tool_call_has_empty_object_arguments() {
         }]
     );
 }
+
+/// The stream Claude Sonnet 5.5 sent on 2026-11-29 for a `max`-effort request capped at
+/// 64,000 tokens, with the signature shortened: every output token went to thinking.
+#[tokio::test]
+async fn a_turn_that_spends_its_cap_on_thinking_reports_max_tokens_and_its_usage() {
+    let body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-5-5\",\"id\":\"msg_011ChWtKDmKS1nDJzWXTX9Hw\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"container\":null,\"stop_reason\":null,\"stop_sequence\":null,\"stop_details\":null,\"usage\":{\"input_tokens\":157,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":0},\"output_tokens\":2,\"service_tier\":\"standard\",\"inference_geo\":\"global\",\"speed\":\"standard\"},\"diagnostics\":null}            }\n\n\
+event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n\
+event: ping\ndata: {\"type\": \"ping\"}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"\"}            }\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"CAQSlsYKChAIFBgCOAFCCHRoaW5raW5n\"}}\n\n\
+event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0             }\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null,\"stop_details\":null,\"container\":null},\"usage\":{\"input_tokens\":157,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":64000,\"output_tokens_details\":{\"thinking_tokens\":64000}}            }\n\n\
+event: message_stop\ndata: {\"type\":\"message_stop\"        }\n\n";
+
+    let items = stream_items(body.to_owned()).await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    let response = items[0].as_ref().unwrap();
+    assert!(!response.partial);
+    assert_eq!(response.error_code, None);
+    assert_eq!(response.finish_reason, Some(adk_core::FinishReason::MaxTokens));
+    assert_eq!(
+        response.content.as_ref().map(|content| content.parts.as_slice()),
+        Some(
+            [Part::Thinking {
+                thinking: String::new(),
+                signature: Some("CAQSlsYKChAIFBgCOAFCCHRoaW5raW5n".to_string()),
+            }]
+            .as_slice()
+        )
+    );
+    let usage = response.usage_metadata.as_ref().unwrap();
+    assert_eq!(
+        (usage.prompt_token_count, usage.candidates_token_count, usage.thinking_token_count),
+        (157, 64_000, Some(64_000))
+    );
+}

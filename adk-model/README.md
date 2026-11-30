@@ -356,7 +356,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Option | Effect |
 |--------|--------|
-| `with_max_tokens(n)` | Output-token cap. Without it the client requests 32,000 tokens from Claude 4 and later models and 4,096 from older or unrecognized ones (`catalog::anthropic_default_max_tokens`) |
+| `with_max_tokens(n)` | Output-token cap. Without it the client requests 64,000 tokens from Claude 5, Opus 4.6 to 4.8 and Sonnet 4.6 (128,000 at `xhigh` or `max` effort), 32,000 from earlier Claude 4 models and 4,096 from older or unrecognized ones (`catalog::anthropic_default_max_tokens`) |
+| `with_task_budget(n)` | Tokens the model paces a task against (`output_config.task_budget`, at least 20,000). `max_tokens` is invisible to the model; a task budget is a countdown it sees. Without it the client sends half of `max_tokens` at `Effort::XHigh` and `Effort::Max`, where a turn otherwise thinks through the cap; `without_automatic_task_budget()` turns that off |
 | `with_prompt_caching(bool)` | Automatic cache breakpoints on the system prompt and the conversation tail; on by default |
 | `with_prompt_cache_ttl(CacheTtl::one_hour())` | Lifetime of both breakpoints, for prefixes reused more than five minutes apart |
 | `with_thinking_mode(ThinkingMode::Adaptive)` | Adaptive thinking, the thinking mode of Claude 4.6 and later models |

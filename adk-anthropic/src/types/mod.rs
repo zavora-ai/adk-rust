@@ -154,7 +154,7 @@ pub use model_capabilities::ModelCapabilities;
 pub use model_info::{ModelInfo, ModelType};
 pub use model_list_params::ModelListParams;
 pub use model_list_response::ModelListResponse;
-pub use output_config::OutputConfig;
+pub use output_config::{OutputConfig, TASK_BUDGET_MINIMUM, TASK_BUDGETS_BETA, TaskBudget};
 pub use output_format::OutputFormat;
 pub use paginated_list::PaginatedList;
 pub use plain_text_source::PlainTextSource;
