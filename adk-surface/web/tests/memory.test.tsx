@@ -247,7 +247,9 @@ describe("Allowed without asking", () => {
     await userEvent.click(within(accountant).getByRole("button", { name: "Extend" }));
     const field = within(accountant).getByLabelText("Until the end of");
     await userEvent.clear(field);
-    await userEvent.type(field, `${new Date().getFullYear()}-12-24`);
+    // The year the rule ends in: next year once this year's 30 November has passed.
+    const year = date.min.slice(0, 4);
+    await userEvent.type(field, `${year}-12-24`);
     await userEvent.click(within(accountant).getByRole("button", { name: "Extend" }));
     const row = (await within(canDo).findByText("Until 24 December")).closest("li")!;
     expect(within(row).getByRole("status").textContent).toBe("Was until 30 November. Now until 24 December.");
