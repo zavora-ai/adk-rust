@@ -39,6 +39,7 @@ No feature is enabled by default, so the default build runs on the CPU.
 | `nccl` | Multi-GPU through NCCL (implies `cuda`) |
 | `mkl` | Intel MKL acceleration |
 | `ring` | Ring distributed backend |
+| `mcp` | `McpClientConfig::connect`: MCP servers as governed `adk-tool` toolsets |
 | `reqwest` | Image loading from URLs (`image_from_url`, `image_from_url_async`) |
 | `bench-inference` | Inference benchmarks that download models |
 
@@ -53,13 +54,16 @@ adk-mistralrs = { version = "3.0.0", features = ["cuda"] }
 ## Features
 
 - **In-process inference** — mistral.rs runs inside the application; no daemon
-- **ISQ (in-situ quantization)** — quantize weights while loading
+- **Tool calling** — through the ADK `Llm` interface, streamed or not; an `LlmAgent` runs the
+  calls on the governed tool path
+- **MCP tools** — `McpClientConfig::connect` (feature `mcp`) connects MCP servers as `adk-tool`
+  toolsets for the agent
+- **GGUF and safetensors** — from the Hugging Face Hub or local files
+- **ISQ (in-situ quantization)** — quantize safetensors weights while loading
 - **PagedAttention** — memory-efficient attention for long contexts
-- **Devices** — CPU, CUDA, and Metal, with layer ranges split across GPUs
+- **Devices** — CPU, CUDA, and Metal, and layer ranges split across GPUs
 - **Multimodal** — vision, speech, image generation, and embedding models
 - **LoRA and X-LoRA** — adapters with runtime swapping
-- **Tool calling** — through the ADK `Llm` interface
-- **MCP client** — mistral.rs connects to MCP servers for tools
 - **UQFF** — load pre-quantized models
 
 `MistralRsModel`, `MistralRsAdapterModel`, `MistralRsVisionModel`, and `MistralRsMultiModel`
@@ -75,11 +79,11 @@ use futures::StreamExt;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Downloads the model from Hugging Face on first use.
-    let model = MistralRsModel::from_hf("Qwen/Qwen3-4B").await?;
+    // Downloads the 640 MB GGUF file to the Hugging Face cache on first use.
+    let model = MistralRsModel::from_hf_gguf("Qwen/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q8_0.gguf").await?;
 
     let request = LlmRequest::new(
-        "Qwen/Qwen3-4B",
+        "Qwen/Qwen3-0.6B",
         vec![Content::new("user").with_text("Name one planet in a short sentence.")],
     );
     let mut responses = model.generate_content(request, false).await?;
@@ -99,14 +103,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Loading models
 
+| Source | Constructor | Loader |
+|--------|-------------|--------|
+| Hugging Face model ID | `MistralRsModel::from_hf`, `ModelSource::huggingface` | safetensors |
+| Local model directory | `ModelSource::local` | safetensors |
+| GGUF file in a Hugging Face repository | `MistralRsModel::from_hf_gguf`, `ModelSource::huggingface_gguf` | GGUF |
+| Local GGUF file | `MistralRsModel::from_gguf`, `ModelSource::gguf` | GGUF |
+| UQFF files in a Hugging Face repository | `MistralRsModel::from_uqff` | UQFF |
+
+A GGUF model takes its tokenizer and chat template from the file's metadata unless
+`tokenizer_path` or `chat_template` name others. ISQ does not apply to a GGUF model, which is
+already quantized, so a GGUF source with `isq` fails to load.
+
 <!-- ignore: adk-mistralrs is outside the adk-rust `full` tier -->
 ```rust,ignore
 use adk_mistralrs::{MistralRsConfig, MistralRsModel, ModelSource, QuantizationLevel};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // A local GGUF file.
-    let gguf = MistralRsModel::from_gguf("/path/to/model.gguf").await?;
+    // A GGUF file from the Hugging Face Hub, and the same file loaded from disk.
+    let hub = MistralRsModel::from_hf_gguf("Qwen/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q8_0.gguf").await?;
+    let local = MistralRsModel::from_gguf("/models/Qwen3-0.6B-Q8_0.gguf").await?;
 
     // Pre-quantized UQFF files from a Hugging Face repository.
     let uqff = MistralRsModel::from_uqff(
@@ -123,46 +140,140 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build();
     let quantized = MistralRsModel::new(config).await?;
 
-    let _ = (gguf, uqff, quantized);
+    let _ = (hub, local, uqff, quantized);
     Ok(())
 }
 ```
 
 ## Tool calling
 
-Tools go in `LlmRequest::tools`, keyed by name, with a `description` and JSON Schema
-`parameters`:
+A mistral.rs model takes tools the way every ADK-Rust model does: put them on an `LlmAgent`.
 
 <!-- ignore: adk-mistralrs is outside the adk-rust `full` tier -->
 ```rust,ignore
-use adk_core::{Content, Llm, LlmRequest};
-use adk_mistralrs::MistralRsModel;
+use std::sync::Arc;
+
+use adk_agent::LlmAgentBuilder;
+use adk_mistralrs::{MistralRsConfig, MistralRsModel, ModelSource};
+use adk_tool::FunctionTool;
+use schemars::JsonSchema;
+use serde::Serialize;
 use serde_json::json;
+
+#[derive(Serialize, JsonSchema)]
+struct City {
+    city: String,
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model = MistralRsModel::from_hf("Qwen/Qwen3-4B").await?;
+    let model = MistralRsModel::new(
+        MistralRsConfig::builder()
+            .model_source(ModelSource::huggingface_gguf("Qwen/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q8_0.gguf"))
+            .enable_thinking(false)
+            .build(),
+    )
+    .await?;
+    let weather = FunctionTool::new("get_weather", "Returns today's weather for a city.", |_ctx, args| async move {
+        Ok(json!({ "city": args["city"], "forecast": "rainy", "temperature_c": 17 }))
+    })
+    .with_parameters_schema::<City>();
 
-    let mut request = LlmRequest::new(
-        "Qwen/Qwen3-4B",
-        vec![Content::new("user").with_text("What's the weather in Tokyo?")],
-    );
-    request.tools.insert(
-        "get_weather".to_string(),
-        json!({
-            "description": "Get current weather for a location",
-            "parameters": {
-                "type": "object",
-                "properties": { "location": { "type": "string" } },
-                "required": ["location"]
-            }
-        }),
-    );
-
-    let _responses = model.generate_content(request, false).await?;
+    let agent = LlmAgentBuilder::new("assistant")
+        .model(Arc::new(model))
+        .instruction("Always call get_weather first, then answer with the temperature it returns.")
+        .tool(Arc::new(weather))
+        .build()?;
+    // Run the agent through a `Runner`.
+    let _ = agent;
     Ok(())
 }
 ```
+
+| Step | What the crate does |
+|------|---------------------|
+| Request | Declares the request's tools to mistral.rs with their JSON Schemas, with automatic tool choice (`adk-core` has no tool-choice setting) |
+| History | Sends earlier function calls as the assistant message's `tool_calls`, and function responses as `tool` messages with the call's ID and the function's name |
+| Reply | Turns each tool call, parallel calls included, into a `Part::FunctionCall` with mistral.rs's call ID and the arguments parsed as JSON |
+| Malformed arguments | Keeps the call with `adk_core::invalid_tool_arguments`, so the agent answers it with an error instead of running the tool |
+| Finish | A tool-call turn finishes with `FinishReason::Stop` and `turn_complete: false`, as the other Chat Completions providers report it |
+
+The model's chat template must render tools (Qwen 3's does), and the model must emit tool
+calls in a format mistral.rs parses. The agent runs every call through `adk_core::authorize_tool_call`, so tool policies,
+confirmations and the governance kill switch apply as they do on hosted models.
+
+### Streaming
+
+A streamed turn yields partial responses for the text and thinking deltas, then one non-partial
+response with the whole content, the tool calls, the finish reason and the token usage, marked
+`content_complete`. An engine error ends the stream with an `AdkError` whose code starts with
+`model.mistralrs.`, and a stream that closes before its final chunk ends with
+`model.mistralrs.unfinished_stream`.
+
+### Generation settings
+
+| `GenerateContentConfig` | mistral.rs |
+|-------------------------|------------|
+| `temperature`, `top_p`, `top_k` | Sampling; without any of them decoding is greedy. `MistralRsConfig` values are the defaults |
+| `max_output_tokens` | Token limit; `MistralRsConfig::max_tokens` is the default |
+| `stop_sequences`, `frequency_penalty`, `presence_penalty` | Stop strings and penalties |
+| `response_schema` | Not sent: mistral.rs 0.8.1's schema constraint keeps generating end tokens after the JSON on models whose tokenizer and chat template name different end tokens (Qwen 3 GGUF) |
+| `seed`, `top_logprobs`, `response_modalities` | Rejected with `model.unsupported_config` |
+| `effort` | Ignored; `MistralRsConfig::enable_thinking` turns a template's thinking mode on or off |
+
+Reasoning that mistral.rs returns separately (`reasoning_content`) becomes `Part::Thinking`.
+
+## MCP tools
+
+MCP tools reach a local model as `adk-tool` `McpToolset`s on the agent, so every call goes
+through the governed tool path. mistral.rs's own MCP client is not used: it runs tools inside
+the inference engine, where tool policies, confirmations, the kill switch and audit cannot see
+the call. With the `mcp` feature, `McpClientConfig::connect` builds the toolsets:
+
+<!-- ignore: adk-mistralrs is outside the adk-rust `full` tier -->
+```rust,ignore
+use std::sync::Arc;
+
+use adk_agent::LlmAgentBuilder;
+use adk_mistralrs::{McpClientConfig, McpServerConfig, MistralRsModel};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = MistralRsModel::from_hf_gguf("Qwen/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q8_0.gguf").await?;
+    let toolsets = McpClientConfig::new()
+        .add_server(
+            McpServerConfig::process("filesystem", "mcp-server-filesystem")
+                .with_args(vec!["/srv/docs".to_string()])
+                .with_allowed_tools(vec!["read_file".to_string()]),
+        )
+        .add_server(McpServerConfig::http("search", "https://mcp.example.com/mcp").with_bearer_token("token"))
+        .connect()
+        .await?;
+
+    let mut agent = LlmAgentBuilder::new("assistant").model(Arc::new(model));
+    for toolset in toolsets {
+        agent = agent.toolset(toolset);
+    }
+    let _agent = agent.build()?;
+    Ok(())
+}
+```
+
+| `McpServerConfig` | Effect |
+|-------------------|--------|
+| `Process` source | Starts the command with its arguments, working directory and environment, and speaks MCP over stdio |
+| `Http` source | Streamable HTTP with the source's headers and timeout (30 seconds by default) |
+| `name` | The toolset's name; its tools report the origin `mcp:<name>`, which policies and approvals bind to |
+| `allowed_tools` | The only tools the model sees |
+| `tool_prefix` | Tool names become `<prefix>_<name>` |
+| `bearer_token` | `Authorization: Bearer` for a Streamable HTTP server |
+| `enabled: false` | The server is not connected |
+
+`McpServerSource::WebSocket`, `McpClientConfig::auto_register_tools`, `tool_timeout_secs`,
+`max_concurrent_calls`, `McpServerConfig::resources`, `McpToolInfo`, and
+`MistralRsConfig::mcp_config` and `mcp_client` are deprecated: they only made sense for
+mistral.rs's own MCP client. `connect` refuses a WebSocket server; `LlmAgentBuilder::tool_timeout`
+bounds tool calls.
 
 ## LoRA adapters
 
@@ -248,7 +359,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `MistralRsMultiModel::from_config("models.json")` loads the models listed in a JSON file.
 
-## Multi-GPU splitting
+## Devices and layer splitting
+
+| `DeviceConfig` | Placement |
+|----------------|-----------|
+| `Device::Auto` (default) | The build's best device (Metal with `metal`, CUDA 0 with `cuda`, otherwise the CPU), layers placed by free memory |
+| `Device::Cpu` | Every layer on the CPU, also in a GPU build |
+| `Device::Cuda(0)` | Every layer on CUDA device 0; needs `cuda` |
+| `Device::Metal` | Every layer on the Metal device; needs `metal` |
+| `DeviceConfig::multi_gpu(ranges)` | Each range's layers on its device, in order from layer 0; layers after the last GPU range run on the CPU |
+
+Model loading rejects, with an error naming the broken rule, ranges that are empty, overlap,
+leave a gap, start after layer 0, mix CUDA and Metal, put a GPU range after a CPU range, or end
+past the model's last layer (read from its `config.json` or GGUF metadata). It also rejects a
+device the build lacks, and `Device::Cuda(n)` with `n > 0` as the only device: mistral.rs 0.8.1
+loads a single-GPU model on CUDA 0, so select the GPU with `CUDA_VISIBLE_DEVICES`.
+`DeviceConfig::validate` runs the checks that need no model.
 
 <!-- ignore: adk-mistralrs is outside the adk-rust `full` tier -->
 ```rust,ignore
@@ -264,24 +390,6 @@ fn main() {
         ]))
         .build();
     assert_eq!(config.device.device_count(), 2);
-}
-```
-
-## MCP client
-
-<!-- ignore: adk-mistralrs is outside the adk-rust `full` tier -->
-```rust,ignore
-use adk_mistralrs::{McpClientConfig, McpServerConfig, MistralRsConfig, ModelSource};
-
-fn main() {
-    let config = MistralRsConfig::builder()
-        .model_source(ModelSource::huggingface("Qwen/Qwen3-4B"))
-        .mcp_client(McpClientConfig::with_server(
-            McpServerConfig::process("Filesystem", "mcp-server-filesystem")
-                .with_args(vec!["--root".to_string(), "/tmp".to_string()]),
-        ))
-        .build();
-    assert!(config.mcp_client.is_some());
 }
 ```
 
@@ -337,18 +445,20 @@ These are the loader architectures of mistral.rs 0.8.1, with example models.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `model_source` | `ModelSource` | `huggingface`, `local`, `gguf`, or `uqff` |
+| `model_source` | `ModelSource` | `huggingface`, `local`, `gguf`, `huggingface_gguf`, or `uqff` |
 | `architecture` | `ModelArchitecture` | `Plain`, `Vision`, `Diffusion`, `Speech`, `Embedding`, `Lora`, `XLora` |
 | `dtype` | `DataType` | `F32`, `F16`, `BF16`, `Auto` |
 | `device` | `DeviceConfig` | `Device::Auto`, `Cpu`, `Cuda(index)`, `Metal`, or layer ranges |
 | `isq` | `Option<IsqConfig>` | In-situ quantization |
 | `adapter` | `Option<AdapterConfig>` | LoRA or X-LoRA adapters |
-| `temperature`, `top_p`, `top_k`, `max_tokens` | `Option<_>` | Sampling defaults |
-| `num_ctx` | `Option<usize>` | Context length |
-| `paged_attention` | `bool` | PagedAttention |
+| `temperature`, `top_p`, `top_k`, `max_tokens` | `Option<_>` | Defaults a request's `GenerateContentConfig` overrides |
+| `num_ctx` | `Option<usize>` | The sequence length `Device::Auto` plans memory for, and the PagedAttention KV-cache size; mistral.rs 0.8.1 has no setting that caps a model's context |
+| `max_num_seqs` | `Option<usize>` | Most sequences the engine runs at once (mistral.rs default 32) |
+| `enable_thinking` | `Option<bool>` | Turns a chat template's thinking mode on or off |
+| `paged_attention` | `bool` | PagedAttention; needs a GPU |
 | `topology_path`, `tokenizer_path`, `chat_template` | `Option<_>` | Topology file, tokenizer, chat template |
 | `matformer` | `Option<MatFormerConfig>` | MatFormer slicing |
-| `mcp_config`, `mcp_client` | `Option<_>` | MCP client from a file or in code |
+| `mcp_config`, `mcp_client` | `Option<_>` | Deprecated: no model reads them; see [MCP tools](#mcp-tools) |
 
 ### Quantization levels
 
@@ -363,6 +473,15 @@ cargo bench -p adk-mistralrs
 
 # Inference benchmarks (downloads models)
 cargo bench -p adk-mistralrs --features bench-inference
+```
+
+## Tests
+
+The real-inference tests download `Qwen/Qwen3-0.6B-GGUF` (`Qwen3-0.6B-Q8_0.gguf`, 640 MB) and
+run on the CPU:
+
+```bash
+cargo nextest run -p adk-mistralrs --features mcp --test inference_tests --run-ignored all --no-capture
 ```
 
 ## Diagnostic logging

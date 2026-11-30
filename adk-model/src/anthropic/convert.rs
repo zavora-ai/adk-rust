@@ -481,6 +481,12 @@ pub fn from_anthropic_message(
         total_token_count: prompt_token_count.saturating_add(usage.output_tokens),
         cache_read_input_token_count: usage.cache_read_input_tokens,
         cache_creation_input_token_count: usage.cache_creation_input_tokens,
+        thinking_token_count: message
+            .usage
+            .raw
+            .as_deref()
+            .and_then(|raw| raw["output_tokens_details"]["thinking_tokens"].as_i64())
+            .and_then(|tokens| i32::try_from(tokens).ok()),
         // As received, so fields such as `service_tier` and the `cache_creation` breakdown survive.
         provider_usage: message
             .usage

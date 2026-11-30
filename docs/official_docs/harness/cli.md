@@ -52,7 +52,7 @@ feature to reinstall with (`cargo install adk-cli --features <feature>`, or `all
 | `opencode` (Zen), `opencode-go` (Go) | `opencode` | `deepseek-v4.1-flash`; any model the service's endpoint table lists | `OPENCODE_API_KEY` |
 | `bedrock` | `bedrock` | None: `--model` names the model or inference profile | `AWS_BEARER_TOKEN_BEDROCK`, else the AWS credential chain; region from `AWS_REGION` or `AWS_DEFAULT_REGION`, else `us-east-1` |
 | `azure-ai` | `azure-ai` | None: `--model` names the deployed model | `AZURE_AI_API_KEY`, endpoint URL in `AZURE_AI_ENDPOINT` |
-| `mistralrs` | `mistralrs` | None: `--model` names a Hugging Face id or a `.gguf` path | None |
+| `mistralrs` | `mistralrs` | None: `--model` names a Hugging Face id or a local `.gguf` file | None |
 
 ## Shared flags
 
@@ -384,8 +384,8 @@ uncached prompt tokens per turn.
 ## Local posture
 
 `--provider ollama` (compiled in by default) and `--provider mistralrs --model <Hugging Face
-id or .gguf path>` (feature `mistralrs`, a heavy build; GPU through `adk-mistralrs`'s `cuda`
-or `metal`) run the model on this machine (spec 3.1 §8.1, H10). With a local provider,
+id or local .gguf file>` (feature `mistralrs`, a heavy build; GPU through `adk-mistralrs`'s
+`cuda` or `metal`) run the model on this machine, with the harness's tools (spec 3.1 §8.1, H10). With a local provider,
 long-term memory recalls with a local ONNX embedder (`BAAI/bge-small-en-v1.5`, fetched
 once into the Hugging Face hub cache, feature `memory-local`), never another provider's,
 so with `--sandbox` and `--store-key` nothing leaves the machine but the local model

@@ -23,8 +23,11 @@ const MAX_BUFFER_SIZE: usize = 1024 * 1024;
 /// Maximum event size (64KB)
 const MAX_EVENT_SIZE: usize = 64 * 1024;
 
-/// Longest wait for the next chunk from the server before the stream fails (30 seconds).
-const CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest wait for the next chunk from the server before the stream fails (10 minutes).
+///
+/// A model that thinks before it answers can send nothing for longer than a minute, so the
+/// bound matches the idle default of the other provider clients.
+const CHUNK_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[cfg(test)]
 #[path = "sse/unicode.rs"]
@@ -52,7 +55,7 @@ struct SseState {
 /// Production features:
 /// - Buffer size limits to prevent memory exhaustion
 /// - Event size validation
-/// - Inactivity timeout: when the server sends nothing for 30 seconds the
+/// - Inactivity timeout: when the server sends nothing for 10 minutes the
 ///   stream yields an `Error::Timeout` and then ends. Time the consumer spends
 ///   between polls does not count towards it.
 /// - Terminal errors: after a transport error, an inactivity timeout, or a
