@@ -543,7 +543,7 @@ mod namespace {
     unsafe fn wait_for_loopback() -> std::io::Result<()> {
         // bubblewrap raises the interface within milliseconds; the bound covers a loaded host.
         const ATTEMPTS: u32 = 2_500;
-        const PAUSE: libc::timespec = libc::timespec { tv_sec: 0, tv_nsec: 2_000_000 };
+        let pause = libc::timespec { tv_sec: 0, tv_nsec: 2_000_000 };
         // SAFETY: a zeroed `ifreq` is a valid value; the name is NUL-terminated.
         unsafe {
             let socket = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
@@ -564,7 +564,7 @@ mod namespace {
                     outcome = Ok(());
                     break;
                 }
-                libc::nanosleep(&raw const PAUSE, std::ptr::null_mut());
+                libc::nanosleep(&raw const pause, std::ptr::null_mut());
             }
             libc::close(socket);
             outcome
