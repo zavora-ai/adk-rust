@@ -45,6 +45,13 @@ pub enum FinishReason {
     UnexpectedToolCall,
     /// Model called too many tools consecutively, thus the system exited execution.
     TooManyToolCalls,
+    /// The request is missing at least one thought signature.
+    MissingThoughtSignature,
+    /// Generation finished because the response was malformed.
+    MalformedResponse,
+    /// The response reached the per-request token limit before generation finished; a later
+    /// request that carries the response's continuation token continues it (long decode).
+    Continuation,
 }
 
 impl FinishReason {
@@ -65,6 +72,9 @@ impl FinishReason {
             "IMAGE_SAFETY" => Self::ImageSafety,
             "UNEXPECTED_TOOL_CALL" => Self::UnexpectedToolCall,
             "TOO_MANY_TOOL_CALLS" => Self::TooManyToolCalls,
+            "MISSING_THOUGHT_SIGNATURE" => Self::MissingThoughtSignature,
+            "MALFORMED_RESPONSE" => Self::MalformedResponse,
+            "CONTINUATION" => Self::Continuation,
             _ => Self::Other,
         }
     }
@@ -729,46 +739,58 @@ impl GenerateContentRequest {
     }
 }
 
-/// Native thinking level for Gemini 3 models.
+/// Native thinking level for Gemini 4 and Gemini 3 models.
 ///
 /// Controls the amount of reasoning effort the model applies. This is the
 /// Gemini 3 native thinking control — for Gemini 2.5 budget-based thinking,
 /// use [`ThinkingConfig::with_thinking_budget`] instead.
 ///
 /// Serializes as lowercase per the Gemini API contract
-/// (e.g., `"low"`, `"high"`).
+/// (e.g., `"low"`, `"xhigh"`).
 ///
-/// Available levels (model support and defaults vary by model):
+/// Available levels (model support and defaults vary by model, see
+/// <https://aistudio.google.com/docs/thinking#thinking-levels>):
 /// - `Minimal` — matches "no thinking" for most queries; model may still
-///   think minimally for complex coding tasks. Not supported on Gemini 3.1 Pro.
+///   think minimally for complex coding tasks. Not supported on Gemini 4 models,
+///   Gemini 3.8 Flash or Gemini 3.1 Pro.
 /// - `Low` — minimizes latency and cost; improved for code and agentic tasks
 ///   that require fewer steps.
-/// - `Medium` — balanced thinking for most tasks. Default for Gemini 3.5 Flash.
-/// - `High` — maximizes reasoning depth. Default for Gemini 3 Flash Preview and
-///   Gemini 3.1 Pro.
+/// - `Medium` — balanced thinking for most tasks. Default for Gemini 4 Carbon,
+///   Gemini 4 Argon and Gemini 3.8 Flash.
+/// - `High` — maximizes reasoning depth. Default for Gemini 4 Neon, Gemini 4
+///   Hydrogen and Gemini 3.1 Pro.
+/// - `XHigh` — the deepest reasoning, for hard multi-step problems. Supported on
+///   Gemini 4 Neon and Gemini 4 Hydrogen only.
+///
+/// The enum is `#[non_exhaustive]`: Google adds levels.
 ///
 /// Note: `temperature`, `top_p`, and `top_k` are no longer recommended for
 /// Gemini 3.x models — their reasoning is tuned for the default sampling
 /// settings. Use `thinking_level` to control reasoning effort instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum ThinkingLevel {
     /// Minimal reasoning effort. Matches "no thinking" for most queries.
-    /// Not supported on Gemini 3.1 Pro.
+    /// Not supported on Gemini 4 models, Gemini 3.8 Flash or Gemini 3.1 Pro.
     Minimal,
     /// Low reasoning effort. Best for simple instruction following and chat.
     Low,
     /// Medium reasoning effort. Balanced thinking for most tasks.
-    /// Default for Gemini 3.5 Flash.
+    /// Default for Gemini 4 Carbon, Gemini 4 Argon and Gemini 3.8 Flash.
     Medium,
     /// High reasoning effort — maximizes reasoning depth. Default for
-    /// Gemini 3 Flash Preview and Gemini 3.1 Pro.
+    /// Gemini 4 Neon, Gemini 4 Hydrogen and Gemini 3.1 Pro.
     High,
+    /// Extra-high reasoning effort: the most tokens and the deepest reasoning.
+    /// Supported on Gemini 4 Neon and Gemini 4 Hydrogen only.
+    XHigh,
 }
 
 /// The harness effort levels (spec 3.1 §7.23): `Low`, `Medium` and `High` map to the
-/// thinking level of the same name; `Minimal` stays reachable only through
-/// [`ThinkingConfig::with_thinking_level`].
+/// thinking level of the same name; `Minimal` and `XHigh` stay reachable only through
+/// [`ThinkingConfig::with_thinking_level`], since [`adk_core::Effort`] has no level below
+/// `Low` or above `High`.
 ///
 /// # Example
 ///

@@ -263,6 +263,101 @@ fn parses_error_event() {
     }
 }
 
+/// The delta shapes of <https://aistudio.google.com/docs/streaming#event-step-delta>, verbatim.
+#[test]
+fn parses_documented_step_delta_shapes() {
+    let delta = |data: &str| match serde_json::from_str::<InteractionSseEvent>(data).unwrap() {
+        InteractionSseEvent::StepDelta { delta, .. } => delta,
+        other => panic!("expected step.delta, got {other:?}"),
+    };
+
+    assert_eq!(
+        delta(
+            r#"{"index": 0, "delta": {"type": "arguments_delta", "arguments": "{\"location\": \"San Francisco, CA\"}"}, "event_type": "step.delta"}"#
+        ),
+        StepDelta::ArgumentsDelta {
+            arguments: Some(r#"{"location": "San Francisco, CA"}"#.to_string())
+        }
+    );
+    assert_eq!(
+        delta(
+            r#"{"index": 0, "delta": {"type": "thought_summary", "content": {"type": "text", "text": "I need to find the GCD..."}}, "event_type": "step.delta"}"#
+        ),
+        StepDelta::ThoughtSummary { content: Some(Content::text("I need to find the GCD...")) }
+    );
+    assert_eq!(
+        delta(
+            r#"{"index":0,"delta":{"signature":"...","type":"thought_signature"},"event_type":"step.delta"}"#
+        ),
+        StepDelta::ThoughtSignature { signature: Some("...".to_string()) }
+    );
+    assert!(matches!(
+        delta(
+            r#"{"index": 0, "delta": {"type": "image", "mime_type": "image/jpeg", "data": "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAoHBwgHBgoICAgLCg..."}, "event_type": "step.delta"}"#
+        ),
+        StepDelta::Image(image) if image.mime_type.as_deref() == Some("image/jpeg")
+    ));
+    // A server-side tool's delta has no dedicated variant.
+    assert!(matches!(
+        delta(
+            r#"{"index":0,"delta":{"signature":"...","type":"google_search_call","arguments":{"queries":["largest mountain in Europe"]}},"event_type":"step.delta"}"#
+        ),
+        StepDelta::Other(_)
+    ));
+}
+
+/// A function call's name and id arrive on its `step.start`
+/// (<https://aistudio.google.com/docs/streaming#event-step-start>).
+#[test]
+fn parses_documented_function_call_step_start() {
+    let event: InteractionSseEvent = serde_json::from_str(
+        r#"{"index": 0, "step": {"type": "function_call", "id":"un6k8t18", "name": "get_weather", "arguments":{}}, "event_type": "step.start"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        event,
+        InteractionSseEvent::StepStart {
+            index: 0,
+            step: Step::FunctionCall {
+                id: "un6k8t18".to_string(),
+                name: "get_weather".to_string(),
+                arguments: json!({}),
+                signature: None,
+            },
+            event_id: None,
+        }
+    );
+}
+
+/// `requires_continuation` and its `continuation_token`
+/// (<https://aistudio.google.com/docs/long-decode>), and a status a
+/// later API revision adds, all parse.
+#[test]
+fn parses_continuation_and_unknown_statuses() {
+    let interaction: Interaction = serde_json::from_value(json!({
+        "id": "v1_hop",
+        "status": "requires_continuation",
+        "continuation_token": "CiQ4ZmQ3...",
+        "steps": []
+    }))
+    .unwrap();
+    assert_eq!(interaction.status, InteractionStatus::RequiresContinuation);
+    assert!(interaction.status.is_terminal());
+    assert_eq!(interaction.continuation_token.as_deref(), Some("CiQ4ZmQ3..."));
+
+    let update: InteractionSseEvent = serde_json::from_value(json!({
+        "event_type": "interaction.status_update",
+        "interaction_id": "v1_hop",
+        "status": "a_status_from_a_later_revision"
+    }))
+    .unwrap();
+    let InteractionSseEvent::InteractionStatusUpdate { status, .. } = update else {
+        panic!("expected interaction.status_update, got {update:?}");
+    };
+    assert_eq!(status, InteractionStatus::Unknown);
+    assert!(!status.is_terminal() && !status.requires_action());
+}
+
 #[test]
 fn unknown_sse_event_falls_back_to_other() {
     let raw = json!({ "event_type": "interaction.future_thing", "data": 1 });

@@ -120,6 +120,84 @@ fn gemini_37_rejects_removed_generation_parameters() {
     );
 }
 
+/// Gemini 4 refuses `minimal` on every model and `xhigh` on Carbon and Argon
+/// (<https://aistudio.google.com/docs/thinking#thinking-levels>), and takes no sampling
+/// parameters; a token budget still maps to a level, so it passes.
+#[test]
+fn gemini_4_rejects_unsupported_thinking_levels_and_sampling() {
+    use crate::client::validate_generation_config_for_model;
+    use crate::generation::ThinkingLevel;
+
+    let with_level = |level| GenerationConfig {
+        thinking_config: Some(ThinkingConfig::new().with_thinking_level(level)),
+        ..Default::default()
+    };
+    for id in ["gemini-4-carbon", "gemini-4-argon", "gemini-4-neon", "gemini-4-hydrogen"] {
+        let model = Model::Custom(format!("models/{id}"));
+        let rejected = [
+            with_level(ThinkingLevel::Minimal),
+            GenerationConfig { temperature: Some(0.7), ..Default::default() },
+            GenerationConfig { top_k: Some(20), ..Default::default() },
+        ];
+        for config in rejected {
+            assert!(validate_generation_config_for_model(&model, &config).is_err(), "{id}");
+        }
+        for level in [ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High] {
+            assert!(validate_generation_config_for_model(&model, &with_level(level)).is_ok());
+        }
+        let budget = GenerationConfig {
+            thinking_config: Some(ThinkingConfig::new().with_thinking_budget(1024)),
+            ..Default::default()
+        };
+        assert!(validate_generation_config_for_model(&model, &budget).is_ok(), "{id}");
+    }
+
+    for (id, accepts_xhigh) in [
+        ("gemini-4-carbon", false),
+        ("gemini-4-argon", false),
+        ("gemini-4-neon", true),
+        ("gemini-4-hydrogen", true),
+    ] {
+        let model = Model::Custom(format!("models/{id}"));
+        let result =
+            validate_generation_config_for_model(&model, &with_level(ThinkingLevel::XHigh));
+        assert_eq!(result.is_ok(), accepts_xhigh, "{id}");
+    }
+}
+
+#[cfg(feature = "interactions")]
+#[test]
+fn gemini_4_interactions_reject_minimal_and_sampling() {
+    use crate::client::validate_interaction_generation_config_for_model;
+    use crate::generation::ThinkingLevel;
+    use crate::interactions::GenerationConfig as InteractionGenerationConfig;
+
+    let minimal = InteractionGenerationConfig {
+        thinking_level: Some(ThinkingLevel::Minimal),
+        ..Default::default()
+    };
+    let error = validate_interaction_generation_config_for_model(Some("gemini-4-neon"), &minimal)
+        .expect_err("Gemini 4 must reject minimal thinking");
+    assert!(error.to_string().contains("thinking level minimal"));
+
+    let sampling = InteractionGenerationConfig { top_p: Some(0.5), ..Default::default() };
+    assert!(
+        validate_interaction_generation_config_for_model(Some("gemini-4-carbon"), &sampling)
+            .is_err()
+    );
+
+    let xhigh = InteractionGenerationConfig {
+        thinking_level: Some(ThinkingLevel::XHigh),
+        ..Default::default()
+    };
+    assert!(
+        validate_interaction_generation_config_for_model(Some("gemini-4-argon"), &xhigh).is_err()
+    );
+    assert!(
+        validate_interaction_generation_config_for_model(Some("gemini-4-hydrogen"), &xhigh).is_ok()
+    );
+}
+
 #[cfg(feature = "interactions")]
 #[test]
 fn gemini_37_interactions_reject_removed_sampling_parameters() {
@@ -546,6 +624,7 @@ fn test_thinking_level_serialization() {
         (ThinkingLevel::Low, "low"),
         (ThinkingLevel::Medium, "medium"),
         (ThinkingLevel::High, "high"),
+        (ThinkingLevel::XHigh, "xhigh"),
     ] {
         let serialized = serde_json::to_string(&variant).unwrap();
         assert_eq!(serialized, format!("\"{expected}\""));

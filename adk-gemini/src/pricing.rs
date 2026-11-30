@@ -51,10 +51,23 @@ impl GeminiPricing {
         cache_storage_per_hour: 0.0,
     };
 
+    /// Gemini 4 Neon (GA). One rate at every prompt size; implicit caching only, so there is
+    /// no storage charge.
+    pub const GEMINI_4_NEON: Self = Self {
+        input: 3.00,
+        input_long: 3.00,
+        output: 15.00,
+        output_long: 15.00,
+        cache_input: 0.15,
+        cache_input_long: 0.15,
+        cache_storage_per_hour: 0.0,
+    };
+
     /// Gemini 4 Carbon and Gemini 4 Argon (GA) introductory pricing through November 30, 2026.
     ///
-    /// From December 1, 2026 these rates double to $4.00 input, $20.00 output and $0.20
-    /// cache. Implicit caching only, so there is no storage charge.
+    /// From December 1, 2026 the rates are [`Self::GEMINI_4_CARBON_FROM_DECEMBER_2026`];
+    /// [`Self::for_model_id_on`] picks the one in force on a date. Implicit caching only, so
+    /// there is no storage charge.
     pub const GEMINI_4_CARBON: Self = Self {
         input: 2.00,
         input_long: 2.00,
@@ -62,6 +75,18 @@ impl GeminiPricing {
         output_long: 10.00,
         cache_input: 0.10,
         cache_input_long: 0.10,
+        cache_storage_per_hour: 0.0,
+    };
+
+    /// Gemini 4 Carbon and Gemini 4 Argon (GA) pricing from December 1, 2026: $4.00 input,
+    /// $20.00 output and $0.20 cache. Implicit caching only, so there is no storage charge.
+    pub const GEMINI_4_CARBON_FROM_DECEMBER_2026: Self = Self {
+        input: 4.00,
+        input_long: 4.00,
+        output: 20.00,
+        output_long: 20.00,
+        cache_input: 0.20,
+        cache_input_long: 0.20,
         cache_storage_per_hour: 0.0,
     };
 
@@ -426,6 +451,8 @@ impl GeminiPricing {
     /// Returns `None` when Google publishes no per-token text price for the ID.
     /// `None` means unpriced, never free.
     ///
+    /// The rates are those in force today (UTC); [`Self::for_model_id_on`] takes the date.
+    ///
     /// # Example
     ///
     /// ```rust,ignore
@@ -435,10 +462,40 @@ impl GeminiPricing {
     /// assert_eq!(p.input, 0.75);
     /// ```
     pub fn for_model_id(model_id: &str) -> Option<Self> {
+        Self::for_model_id_on(model_id, time::OffsetDateTime::now_utc().date())
+    }
+
+    /// Returns the standard (paid-tier) pricing for a raw Gemini model ID on `date`.
+    ///
+    /// Gemini 4 Carbon and Gemini 4 Argon change price on December 1, 2026; every other
+    /// model has one price. Accepts the bare ID and the `models/`-prefixed resource name, and
+    /// returns `None` when Google publishes no per-token text price for the ID.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use adk_gemini::pricing::GeminiPricing;
+    /// use time::{Date, Month};
+    ///
+    /// let november = Date::from_calendar_date(2026, Month::November, 30)?;
+    /// let december = Date::from_calendar_date(2026, Month::December, 1)?;
+    /// assert_eq!(GeminiPricing::for_model_id_on("gemini-4-argon", november).unwrap().input, 2.00);
+    /// assert_eq!(GeminiPricing::for_model_id_on("gemini-4-argon", december).unwrap().input, 4.00);
+    /// ```
+    pub fn for_model_id_on(model_id: &str, date: time::Date) -> Option<Self> {
         let bare = model_id.strip_prefix("models/").unwrap_or(model_id);
         let pricing = match bare {
             "gemini-4-hydrogen" => Self::GEMINI_4_HYDROGEN,
-            "gemini-4-carbon" | "gemini-4-argon" => Self::GEMINI_4_CARBON,
+            "gemini-4-neon" => Self::GEMINI_4_NEON,
+            "gemini-4-carbon" | "gemini-4-argon" => {
+                let december = time::Date::from_calendar_date(2026, time::Month::December, 1)
+                    .unwrap_or(time::Date::MAX);
+                if date >= december {
+                    Self::GEMINI_4_CARBON_FROM_DECEMBER_2026
+                } else {
+                    Self::GEMINI_4_CARBON
+                }
+            }
             "gemini-3.8-flash" => Self::GEMINI_38_FLASH,
             "gemini-3.7-flash" => Self::GEMINI_37_FLASH,
             "gemini-3.6-flash" => Self::GEMINI_36_FLASH,
@@ -615,13 +672,16 @@ mod tests {
     }
 
     /// Anchor values from <https://aistudio.google.com/docs/pricing>
-    /// (paid tier, standard) verified 2026-11-17. Update only against the page.
+    /// (paid tier, standard) verified 2026-11-29, as they stand from 2026-12-01. Update only
+    /// against the page.
     #[test]
     fn published_rates_match_vendor_page() {
+        let december = time::Date::from_calendar_date(2026, time::Month::December, 1).unwrap();
         for (id, input, output, cache) in [
             ("gemini-4-hydrogen", 1.50, 7.50, 0.075),
-            ("gemini-4-carbon", 2.00, 10.00, 0.10),
-            ("gemini-4-argon", 2.00, 10.00, 0.10),
+            ("gemini-4-neon", 3.00, 15.00, 0.15),
+            ("gemini-4-carbon", 4.00, 20.00, 0.20),
+            ("gemini-4-argon", 4.00, 20.00, 0.20),
             ("gemini-3.8-flash", 0.75, 3.75, 0.075),
             ("gemini-3.7-flash", 0.75, 3.75, 0.075),
             ("gemini-3.6-flash", 0.75, 3.75, 0.075),
@@ -636,7 +696,8 @@ mod tests {
             ("gemini-embedding-2", 0.20, 0.0, 0.0),
             ("gemini-embedding-001", 0.15, 0.0, 0.0),
         ] {
-            let p = GeminiPricing::for_model_id(id).unwrap_or_else(|| panic!("{id} missing"));
+            let p = GeminiPricing::for_model_id_on(id, december)
+                .unwrap_or_else(|| panic!("{id} missing"));
             assert!((p.input - input).abs() < 1e-9, "{id} input {} != {input}", p.input);
             assert!((p.output - output).abs() < 1e-9, "{id} output {} != {output}", p.output);
             assert!(
@@ -645,6 +706,22 @@ mod tests {
                 p.cache_input
             );
         }
+    }
+
+    /// Gemini 4 Carbon and Argon keep their introductory rates through 2026-11-30
+    /// (<https://aistudio.google.com/docs/pricing#gemini-4-carbon>).
+    #[test]
+    fn gemini_4_carbon_and_argon_change_price_on_december_first() {
+        let november = time::Date::from_calendar_date(2026, time::Month::November, 30).unwrap();
+        let december = november.next_day().unwrap();
+        for id in ["gemini-4-carbon", "models/gemini-4-argon"] {
+            let before = GeminiPricing::for_model_id_on(id, november).unwrap();
+            assert_eq!((before.input, before.output, before.cache_input), (2.00, 10.00, 0.10));
+            let after = GeminiPricing::for_model_id_on(id, december).unwrap();
+            assert_eq!((after.input, after.output, after.cache_input), (4.00, 20.00, 0.20));
+        }
+        let neon = GeminiPricing::for_model_id_on("gemini-4-neon", november).unwrap();
+        assert_eq!((neon.input, neon.output), (3.00, 15.00));
     }
 
     /// Anchor values from <https://aistudio.google.com/docs/pricing#gemini-3.8-live>

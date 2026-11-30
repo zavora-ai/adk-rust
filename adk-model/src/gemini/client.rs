@@ -456,11 +456,20 @@ fn interaction_status_to_result(status: adk_gemini::interactions::InteractionSta
             "model.gemini.interactions.budget_exceeded",
             "the Gemini interaction terminated with status `budget_exceeded`",
         )),
+        InteractionStatus::RequiresContinuation => {
+            tracing::warn!(
+                "gemini interaction stopped at its per-request output cap with token budget left; \
+                 no continuation request is sent, so the turn ends with finish reason MaxTokens"
+            );
+            Ok(())
+        }
         InteractionStatus::InProgress
         | InteractionStatus::RequiresAction
         | InteractionStatus::Completed
         | InteractionStatus::Cancelled
-        | InteractionStatus::Incomplete => Ok(()),
+        | InteractionStatus::Incomplete
+        | InteractionStatus::Unknown => Ok(()),
+        _ => Ok(()),
     }
 }
 
@@ -607,7 +616,7 @@ impl GeminiModel {
         }
     }
 
-    fn validate_request_contract(&self, req: &LlmRequest) -> Result<()> {
+    fn validate_request_contract(&self, req: &LlmRequest, stream: bool) -> Result<()> {
         // Server-side RAG grounding is a Vertex AI capability; reject it on
         // the AI Studio backend before any network IO (mirrors the request-
         // time gating the Vertex backend applies to Studio-only fields).
@@ -623,7 +632,10 @@ impl GeminiModel {
         }
 
         let model = self.model_name.strip_prefix("models/").unwrap_or(&self.model_name);
-        if !matches!(model, "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash") {
+        let gemini_4 = !self.supports_explicit_cache();
+        if !gemini_4
+            && !matches!(model, "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash")
+        {
             return Ok(());
         }
 
@@ -640,18 +652,104 @@ impl GeminiModel {
             )
             .with_provider("gemini"));
         }
-        if self.thinking_config.as_ref().is_some_and(|config| config.thinking_budget.is_some()) {
+        if !gemini_4 {
+            if self.thinking_config.as_ref().is_some_and(|config| config.thinking_budget.is_some())
+            {
+                return Err(adk_core::AdkError::new(
+                    ErrorComponent::Model,
+                    ErrorCategory::InvalidInput,
+                    "model.gemini.thinking_budget_unsupported",
+                    format!(
+                        "{model} uses thinking levels instead of token budgets; set thinking_level and clear thinking_budget"
+                    ),
+                )
+                .with_provider("gemini"));
+            }
+            return Ok(());
+        }
+
+        // Gemini 4 (https://aistudio.google.com/docs/whats-new-gemini-4-hydrogen and the Neon,
+        // Carbon and Argon pages): a token budget maps to the nearest level, so only levels
+        // are checked.
+        let carbon_or_argon = matches!(model, "gemini-4-carbon" | "gemini-4-argon");
+        let refused_level = match self.request_thinking_config(req).and_then(|c| c.thinking_level) {
+            Some(adk_gemini::ThinkingLevel::Minimal) => Some("minimal"),
+            Some(adk_gemini::ThinkingLevel::XHigh) if carbon_or_argon => Some("xhigh"),
+            _ => None,
+        };
+        if let Some(level) = refused_level {
             return Err(adk_core::AdkError::new(
                 ErrorComponent::Model,
                 ErrorCategory::InvalidInput,
-                "model.gemini.thinking_budget_unsupported",
+                "model.gemini.thinking_level_unsupported",
                 format!(
-                    "{model} uses thinking levels instead of token budgets; set thinking_level and clear thinking_budget"
+                    "{model} does not accept thinking level {level}; set low, medium or high \
+                     (xhigh runs on gemini-4-neon and gemini-4-hydrogen)"
+                ),
+            )
+            .with_provider("gemini"));
+        }
+        if req.config.as_ref().is_some_and(|config| config.cached_content.is_some()) {
+            return Err(adk_core::AdkError::new(
+                ErrorComponent::Model,
+                ErrorCategory::Unsupported,
+                "model.gemini.explicit_cache_unsupported",
+                format!(
+                    "{model} does not support explicit context caching; remove cached_content \
+                     (implicit caching applies to prompts of at least 4,096 tokens)"
+                ),
+            )
+            .with_provider("gemini"));
+        }
+        // https://aistudio.google.com/docs/long-decode: a direct non-streaming generateContent
+        // call to Carbon or Argon returns at most 32,768 tokens and refuses a larger cap.
+        #[cfg(feature = "gemini-interactions")]
+        let interactions = self.transport == GeminiTransport::Interactions;
+        #[cfg(not(feature = "gemini-interactions"))]
+        let interactions = false;
+        if carbon_or_argon
+            && !stream
+            && !interactions
+            && req
+                .config
+                .as_ref()
+                .and_then(|config| config.max_output_tokens)
+                .is_some_and(|max| max > 32_768)
+        {
+            return Err(adk_core::AdkError::new(
+                ErrorComponent::Model,
+                ErrorCategory::InvalidInput,
+                "model.gemini.output_cap_exceeded",
+                format!(
+                    "{model} returns at most 32,768 output tokens on a non-streaming call; set \
+                     max_output_tokens to 32768 or less, or stream the request"
                 ),
             )
             .with_provider("gemini"));
         }
         Ok(())
+    }
+
+    /// Whether the model supports explicit context caching
+    /// ([`create_cached_content`](Self::create_cached_content) and `cached_content` on a
+    /// request). The Gemini 4 models do not: they cache implicitly
+    /// (<https://aistudio.google.com/docs/whats-new-gemini-4-hydrogen>).
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use adk_model::GeminiModel;
+    ///
+    /// let model = GeminiModel::new("api-key", "gemini-4-hydrogen")?;
+    /// assert!(!model.supports_explicit_cache());
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// ```
+    pub fn supports_explicit_cache(&self) -> bool {
+        let model = self.model_name.strip_prefix("models/").unwrap_or(&self.model_name);
+        !matches!(
+            model,
+            "gemini-4-carbon" | "gemini-4-argon" | "gemini-4-neon" | "gemini-4-hydrogen"
+        )
     }
 
     /// Builds a `GeminiModel` from a constructed client and model name with all
@@ -1258,7 +1356,11 @@ impl GeminiModel {
         let finish_reason =
             resp.candidates.first().and_then(|c| c.finish_reason.as_ref()).map(|fr| match fr {
                 adk_gemini::FinishReason::Stop => FinishReason::Stop,
-                adk_gemini::FinishReason::MaxTokens => FinishReason::MaxTokens,
+                // A long-decode hop stops at the per-request cap; no continuation request is
+                // sent, so the response is cut short.
+                adk_gemini::FinishReason::MaxTokens | adk_gemini::FinishReason::Continuation => {
+                    FinishReason::MaxTokens
+                }
                 adk_gemini::FinishReason::Safety
                 | adk_gemini::FinishReason::Blocklist
                 | adk_gemini::FinishReason::ProhibitedContent
@@ -1273,7 +1375,9 @@ impl GeminiModel {
                 adk_gemini::FinishReason::FinishReasonUnspecified
                 | adk_gemini::FinishReason::Language
                 | adk_gemini::FinishReason::Other
-                | adk_gemini::FinishReason::TooManyToolCalls => FinishReason::Other,
+                | adk_gemini::FinishReason::TooManyToolCalls
+                | adk_gemini::FinishReason::MissingThoughtSignature
+                | adk_gemini::FinishReason::MalformedResponse => FinishReason::Other,
                 _ => FinishReason::Other,
             });
         // A blocked prompt has no candidates: it ends the turn as a safety stop, and
@@ -1920,12 +2024,31 @@ impl GeminiModel {
     ///
     /// Returns the cache name (e.g., "cachedContents/abc123") on success.
     /// The cache is created using the model configured on this `GeminiModel` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns `model.gemini.explicit_cache_unsupported` for a model without explicit caching
+    /// (see [`supports_explicit_cache`](Self::supports_explicit_cache)), and an error when the
+    /// cache cannot be created.
     pub async fn create_cached_content(
         &self,
         system_instruction: &str,
         tools: &adk_core::ToolDeclarations,
         ttl_seconds: u32,
     ) -> Result<String> {
+        if !self.supports_explicit_cache() {
+            return Err(adk_core::AdkError::new(
+                ErrorComponent::Model,
+                ErrorCategory::Unsupported,
+                "model.gemini.explicit_cache_unsupported",
+                format!(
+                    "{} does not support explicit context caching; it caches prompts of at least \
+                     4,096 tokens implicitly",
+                    self.model_name
+                ),
+            )
+            .with_provider("gemini"));
+        }
         let mut cache_builder = self
             .client
             .create_cache()
@@ -2419,7 +2542,7 @@ impl Llm for GeminiModel {
             &adk_core::history::ProviderOrigin::new("gemini", &self.model_name),
         );
         adk_telemetry::info!("Generating content");
-        self.validate_request_contract(&req)?;
+        self.validate_request_contract(&req, stream)?;
         #[cfg(feature = "gemini-vertex")]
         let provider = if self.vertex_backend { "gemini-vertex" } else { "gemini" };
         #[cfg(not(feature = "gemini-vertex"))]
@@ -3606,6 +3729,8 @@ mod interactions_transport_tests {
             InteractionStatus::Completed,
             InteractionStatus::Cancelled,
             InteractionStatus::Incomplete,
+            InteractionStatus::RequiresContinuation,
+            InteractionStatus::Unknown,
         ] {
             assert!(
                 interaction_status_to_result(status).is_ok(),
@@ -3630,6 +3755,7 @@ mod interactions_transport_tests {
             created: None,
             updated: None,
             environment_id: None,
+            continuation_token: None,
         };
 
         let err = interaction_status_to_result(interaction.status)
@@ -3646,7 +3772,7 @@ mod interactions_transport_tests {
                 Some(GenerateContentConfig { temperature: Some(0.2), ..Default::default() });
 
             let error = model
-                .validate_request_contract(&request)
+                .validate_request_contract(&request, false)
                 .expect_err("sampling must be rejected locally");
             assert_eq!(error.code, "model.gemini.sampling_unsupported", "{name}");
         }
@@ -3663,9 +3789,99 @@ mod interactions_transport_tests {
             });
 
         let error = model
-            .validate_request_contract(&LlmRequest::new("gemini-3.7-flash", Vec::new()))
+            .validate_request_contract(&LlmRequest::new("gemini-3.7-flash", Vec::new()), false)
             .expect_err("token budgets must be rejected locally");
         assert_eq!(error.code, "model.gemini.thinking_budget_unsupported");
+    }
+
+    /// The error code a Gemini 4 request gets before anything is sent, if any.
+    fn gemini_4_refusal(
+        name: &str,
+        level: Option<adk_gemini::ThinkingLevel>,
+        config: GenerateContentConfig,
+        stream: bool,
+    ) -> Option<&'static str> {
+        let mut model = GeminiModel::new("test-key", name).expect("construct model");
+        if let Some(level) = level {
+            model = model
+                .with_thinking_config(adk_gemini::ThinkingConfig::new().with_thinking_level(level));
+        }
+        let mut request = LlmRequest::new(name, Vec::new());
+        request.config = Some(config);
+        model.validate_request_contract(&request, stream).err().map(|error| error.code)
+    }
+
+    /// Every Gemini 4 model refuses `minimal` thinking, explicit caching and sampling
+    /// parameters (<https://aistudio.google.com/docs/thinking#thinking-levels>,
+    /// <https://aistudio.google.com/docs/whats-new-gemini-4-hydrogen>).
+    #[test]
+    fn gemini_4_rejects_minimal_thinking_explicit_caches_and_sampling() {
+        use adk_gemini::ThinkingLevel;
+
+        for name in ["gemini-4-carbon", "gemini-4-argon", "gemini-4-neon", "gemini-4-hydrogen"] {
+            let plain = GenerateContentConfig::default;
+            assert_eq!(
+                gemini_4_refusal(name, Some(ThinkingLevel::Minimal), plain(), true),
+                Some("model.gemini.thinking_level_unsupported"),
+                "{name}"
+            );
+            let cached = GenerateContentConfig {
+                cached_content: Some("cachedContents/abc".to_string()),
+                ..Default::default()
+            };
+            assert_eq!(
+                gemini_4_refusal(name, None, cached, true),
+                Some("model.gemini.explicit_cache_unsupported"),
+                "{name}"
+            );
+            let sampled = GenerateContentConfig { top_p: Some(0.5), ..Default::default() };
+            assert_eq!(
+                gemini_4_refusal(name, None, sampled, true),
+                Some("model.gemini.sampling_unsupported"),
+                "{name}"
+            );
+            assert_eq!(gemini_4_refusal(name, Some(ThinkingLevel::High), plain(), false), None);
+            assert!(
+                !GeminiModel::new("test-key", name)
+                    .expect("construct model")
+                    .supports_explicit_cache()
+            );
+        }
+        assert!(
+            GeminiModel::new("test-key", "gemini-3.8-flash")
+                .expect("construct model")
+                .supports_explicit_cache()
+        );
+    }
+
+    /// `xhigh` runs on Neon and Hydrogen only, and a non-streaming generateContent call to
+    /// Carbon or Argon returns at most 32,768 tokens
+    /// (<https://aistudio.google.com/docs/long-decode>).
+    #[test]
+    fn gemini_4_carbon_and_argon_refuse_xhigh_and_a_non_streaming_cap_above_32k() {
+        use adk_gemini::ThinkingLevel;
+
+        let plain = GenerateContentConfig::default;
+        let capped =
+            |max| GenerateContentConfig { max_output_tokens: Some(max), ..Default::default() };
+        for name in ["gemini-4-carbon", "gemini-4-argon"] {
+            assert_eq!(
+                gemini_4_refusal(name, Some(ThinkingLevel::XHigh), plain(), true),
+                Some("model.gemini.thinking_level_unsupported"),
+                "{name}"
+            );
+            assert_eq!(
+                gemini_4_refusal(name, None, capped(65_536), false),
+                Some("model.gemini.output_cap_exceeded"),
+                "{name}"
+            );
+            assert_eq!(gemini_4_refusal(name, None, capped(65_536), true), None, "{name}");
+            assert_eq!(gemini_4_refusal(name, None, capped(32_768), false), None, "{name}");
+        }
+        for name in ["gemini-4-neon", "gemini-4-hydrogen"] {
+            assert_eq!(gemini_4_refusal(name, Some(ThinkingLevel::XHigh), plain(), false), None);
+            assert_eq!(gemini_4_refusal(name, None, capped(65_536), false), None, "{name}");
+        }
     }
 }
 
@@ -3690,7 +3906,7 @@ mod vertex_rag_tests {
         let model = vertex_model().with_vertex_rag_store(test_store());
 
         model
-            .validate_request_contract(&LlmRequest::new("gemini-3.7-flash", Vec::new()))
+            .validate_request_contract(&LlmRequest::new("gemini-3.7-flash", Vec::new()), false)
             .expect("vertex backend must accept the rag store");
 
         // The stored store is handed to adk-gemini's ContentBuilder per
@@ -3706,7 +3922,7 @@ mod vertex_rag_tests {
             .with_vertex_rag_store(test_store());
 
         let error = model
-            .validate_request_contract(&LlmRequest::new("gemini-3.7-flash", Vec::new()))
+            .validate_request_contract(&LlmRequest::new("gemini-3.7-flash", Vec::new()), false)
             .expect_err("studio backend must reject the rag store locally");
         assert_eq!(error.code, "model.gemini.rag_store_requires_vertex");
         assert_eq!(error.category, adk_core::ErrorCategory::Unsupported);
@@ -3718,7 +3934,7 @@ mod vertex_rag_tests {
         let model = GeminiModel::new("test-key", "gemini-3.7-flash").expect("construct model");
         assert_eq!(model.vertex_rag_store(), None);
         model
-            .validate_request_contract(&LlmRequest::new("gemini-3.7-flash", Vec::new()))
+            .validate_request_contract(&LlmRequest::new("gemini-3.7-flash", Vec::new()), false)
             .expect("no store configured, nothing to reject");
     }
 }

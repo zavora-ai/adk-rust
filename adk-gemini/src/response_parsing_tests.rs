@@ -496,6 +496,11 @@ fn parse_all_finish_reason_strings() {
         ("PROHIBITED_CONTENT", FinishReason::ProhibitedContent),
         ("SPII", FinishReason::Spii),
         ("MALFORMED_FUNCTION_CALL", FinishReason::MalformedFunctionCall),
+        // https://aistudio.google.com/api-reference/generate-content/generate-content
+        ("MISSING_THOUGHT_SIGNATURE", FinishReason::MissingThoughtSignature),
+        ("MALFORMED_RESPONSE", FinishReason::MalformedResponse),
+        ("CONTINUATION", FinishReason::Continuation),
+        ("A_REASON_FROM_A_LATER_RELEASE", FinishReason::Other),
     ] {
         let json = json!({
             "candidates": [{

@@ -92,7 +92,7 @@ pub const DEEPGRAM_DEFAULT: &str = "nova-3";
 /// Recommended Cartesia text-to-speech model.
 pub const CARTESIA_DEFAULT: &str = "sonic-3.5";
 /// Recommended Gemini text-to-speech model.
-pub const GEMINI_TTS_DEFAULT: &str = "gemini-3.1-flash-tts-preview";
+pub const GEMINI_TTS_DEFAULT: &str = "gemini-3.8-flash-tts";
 /// Recommended Gemini embedding model.
 pub const GEMINI_EMBEDDING_DEFAULT: &str = "gemini-embedding-2";
 /// Recommended OpenAI embedding model.
@@ -247,9 +247,10 @@ pub const KNOWN_PROVIDERS: &[&str] = &[
 
 /// Curated model entries bundled with ADK-Rust.
 pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
-    // Gemini: https://aistudio.google.com/docs/models and /docs/deprecations, 2026-11-17.
+    // Gemini: https://aistudio.google.com/docs/models and /docs/deprecations, 2026-11-29.
     ModelCatalogEntry::default("gemini", GEMINI_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::active("gemini", "gemini-4-hydrogen", ModelRole::Balanced),
+    ModelCatalogEntry::active("gemini", "gemini-4-neon", ModelRole::Flagship),
     ModelCatalogEntry::active("gemini", "gemini-4-carbon", ModelRole::Flagship),
     ModelCatalogEntry::active("gemini", "gemini-4-argon", ModelRole::Flagship),
     ModelCatalogEntry::active("gemini", "gemini-3.6-flash", ModelRole::Balanced),
@@ -350,8 +351,7 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ),
     ModelCatalogEntry::default("deepgram", DEEPGRAM_DEFAULT, ModelRole::Transcription),
     ModelCatalogEntry::default("cartesia", CARTESIA_DEFAULT, ModelRole::Speech),
-    ModelCatalogEntry::default_preview("gemini-tts", GEMINI_TTS_DEFAULT, ModelRole::Speech),
-    ModelCatalogEntry::active("gemini-tts", "gemini-3.8-flash-tts", ModelRole::Speech),
+    ModelCatalogEntry::default("gemini-tts", GEMINI_TTS_DEFAULT, ModelRole::Speech),
     ModelCatalogEntry::active("gemini-tts", "gemini-3.8-flash-lite-tts", ModelRole::Speech),
     ModelCatalogEntry::default("openai-embedding", OPENAI_EMBEDDING_DEFAULT, ModelRole::Embedding),
     // ── Deprecated: still served, migration recommended ──
@@ -412,6 +412,13 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         ModelLifecycle::Deprecated,
         "gemini-3.1-flash-lite-image",
         Some("2027-03-15"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "gemini-tts",
+        "gemini-3.1-flash-tts-preview",
+        ModelLifecycle::Deprecated,
+        GEMINI_TTS_DEFAULT,
+        Some("2026-12-18"),
     ),
     ModelCatalogEntry::obsolete(
         "gemini-tts",

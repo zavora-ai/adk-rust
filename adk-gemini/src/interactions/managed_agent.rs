@@ -35,7 +35,7 @@ use crate::interactions::environment::EnvironmentConfig;
 /// // Deserialize from a server response
 /// let json = r#"{
 ///     "id": "my-coding-agent",
-///     "base_agent": "antigravity-preview-05-2026",
+///     "base_agent": "antigravity-preview-09-2026",
 ///     "system_instruction": "You are a Rust expert.",
 ///     "created": "2026-06-01T10:00:00Z",
 ///     "updated": "2026-06-01T10:00:00Z"
@@ -49,7 +49,7 @@ pub struct SavedAgent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
 
-    /// The base managed agent (e.g. `"antigravity-preview-05-2026"`).
+    /// The base managed agent (e.g. `"antigravity-preview-09-2026"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_agent: Option<String>,
 
@@ -84,7 +84,7 @@ pub struct SavedAgent {
 /// ```rust
 /// use adk_gemini::interactions::managed_agent::CreateAgentRequest;
 ///
-/// let request = CreateAgentRequest::new("my-coding-agent", "antigravity-preview-05-2026")
+/// let request = CreateAgentRequest::new("my-coding-agent", "antigravity-preview-09-2026")
 ///     .with_system_instruction("You are a Rust expert.");
 ///
 /// let json = serde_json::to_string(&request).unwrap();
@@ -115,9 +115,9 @@ impl CreateAgentRequest {
     /// ```rust
     /// use adk_gemini::interactions::managed_agent::CreateAgentRequest;
     ///
-    /// let request = CreateAgentRequest::new("my-agent", "antigravity-preview-05-2026");
+    /// let request = CreateAgentRequest::new("my-agent", "antigravity-preview-09-2026");
     /// assert_eq!(request.id, "my-agent");
-    /// assert_eq!(request.base_agent, "antigravity-preview-05-2026");
+    /// assert_eq!(request.base_agent, "antigravity-preview-09-2026");
     /// ```
     pub fn new(id: impl Into<String>, base_agent: impl Into<String>) -> Self {
         Self {
@@ -135,7 +135,7 @@ impl CreateAgentRequest {
     /// ```rust
     /// use adk_gemini::interactions::managed_agent::CreateAgentRequest;
     ///
-    /// let request = CreateAgentRequest::new("my-agent", "antigravity-preview-05-2026")
+    /// let request = CreateAgentRequest::new("my-agent", "antigravity-preview-09-2026")
     ///     .with_system_instruction("You are a Rust expert.");
     /// assert_eq!(request.system_instruction.as_deref(), Some("You are a Rust expert."));
     /// ```
@@ -152,7 +152,7 @@ impl CreateAgentRequest {
     /// use adk_gemini::interactions::managed_agent::CreateAgentRequest;
     /// use adk_gemini::interactions::EnvironmentConfig;
     ///
-    /// let request = CreateAgentRequest::new("my-agent", "antigravity-preview-05-2026")
+    /// let request = CreateAgentRequest::new("my-agent", "antigravity-preview-09-2026")
     ///     .with_base_environment(EnvironmentConfig::new());
     /// assert!(request.base_environment.is_some());
     /// ```
@@ -214,7 +214,7 @@ pub struct ListAgentsResponse {
 ///
 /// let agent = gemini.create_agent()
 ///     .id("my-coding-agent")
-///     .base_agent("antigravity-preview-05-2026")
+///     .base_agent("antigravity-preview-09-2026")
 ///     .system_instruction("You are a Rust expert.")
 ///     .build_and_save()
 ///     .await?;
@@ -246,13 +246,13 @@ impl ManagedAgentBuilder {
         self
     }
 
-    /// Set the base managed agent (e.g. `"antigravity-preview-05-2026"`).
+    /// Set the base managed agent (e.g. `"antigravity-preview-09-2026"`).
     ///
     /// # Example
     ///
     /// ```rust,ignore
     /// let builder = gemini.create_agent()
-    ///     .base_agent("antigravity-preview-05-2026");
+    ///     .base_agent("antigravity-preview-09-2026");
     /// ```
     pub fn base_agent(mut self, agent: impl Into<String>) -> Self {
         self.request.base_agent = agent.into();
@@ -303,7 +303,7 @@ impl ManagedAgentBuilder {
     /// ```rust,ignore
     /// let agent = gemini.create_agent()
     ///     .id("my-coding-agent")
-    ///     .base_agent("antigravity-preview-05-2026")
+    ///     .base_agent("antigravity-preview-09-2026")
     ///     .system_instruction("You are a Rust expert.")
     ///     .build_and_save()
     ///     .await?;
