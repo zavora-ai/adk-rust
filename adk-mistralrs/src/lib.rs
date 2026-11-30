@@ -121,6 +121,11 @@
 //! `nccl`, `mkl`, and `ring` pass through to mistral.rs; `mcp` adds
 //! `McpClientConfig::connect`; `reqwest` adds image loading from URLs; `bench-inference`
 //! enables the inference benchmarks, which download models.
+//!
+//! ## Stability
+//!
+//! Beta — real-model inference runs in the nightly tier (`mistralrs-inference`), not on pull
+//! requests. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 mod adapter;
 mod chat;

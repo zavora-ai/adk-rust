@@ -102,9 +102,10 @@ jobs:
         # The runner's stable cargo reads the manifests; the pinned toolchain is not needed.
         RUSTUP_TOOLCHAIN=stable python3 scripts/ci-scope.py <<<"$files" >> "$GITHUB_OUTPUT"
 
-  # ── The web home: source, component tests, and embedded build ─
+  # ── The web home: source, component tests, embedded build, notices ─
   # adk-surface's `web` feature embeds the React app built from adk-surface/web
-  # (spec 3.3 §6.1); the committed build must match its source.
+  # (spec 3.3 §6.1); the committed build must match its source, and
+  # adk-surface/THIRD-PARTY-NOTICES.md its dependencies (`npm run notices:check`, in `verify`).
   web:
     if: github.event_name != 'push'
     runs-on: ubuntu-latest
@@ -646,6 +647,9 @@ jobs:
         # one capability at a time, and the axes it grew along were unenforced,
         # so a 144th alias for a runtime choice could land unremarked.
         bash scripts/check-feature-growth.sh
+        # Stability guard: every publishable crate has one tier in STABILITY.md, and its
+        # README's label, which crates.io shows, names the same tier.
+        bash scripts/check-stability-labels.sh
         python3 -m unittest discover -s scripts/tests
 
   # ── Scaffolds: cargo-adk generated projects compile ────────────

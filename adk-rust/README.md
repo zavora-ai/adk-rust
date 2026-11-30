@@ -6,6 +6,9 @@
 [![Documentation](https://docs.rs/adk-rust/badge.svg)](https://docs.rs/adk-rust)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](../LICENSE)
 
+> **Stability:** Stable — for its own API; each crate it re-exports keeps its own tier. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 `adk-rust` is the umbrella crate: it re-exports the ADK-Rust crates behind feature flags, grouped into four tiers. It is model-agnostic and deployment-agnostic.
 
 ## Autonomous Agents

@@ -5,6 +5,9 @@ designed for agentic commerce flows that need one durable transaction model
 across multiple protocol adapters without leaking raw payment artifacts into
 conversation history or semantic memory.
 
+> **Note:** `adk-payments` is **Beta**, and its `wallet` feature and wallet stores are
+> **Experimental** ([STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md#feature-carve-outs)).
+
 ## Support Levels
 
 - ACP stable `2026-01-30`: the production-oriented baseline for checkout, completion, cancelation, delegated payment, and order follow-up.

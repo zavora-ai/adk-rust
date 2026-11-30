@@ -6,6 +6,10 @@ Semantic memory and search for Rust Agent Development Kit (ADK-Rust) agents.
 [![Documentation](https://docs.rs/adk-memory/badge.svg)](https://docs.rs/adk-memory)
 [![License](https://img.shields.io/crates/l/adk-memory.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning; the `redis-memory`, `mongodb-memory` and
+> `neo4j-memory` backends are Alpha. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-memory` provides long-term memory capabilities for the Rust Agent Development Kit ([ADK-Rust](https://github.com/zavora-ai/adk-rust)):

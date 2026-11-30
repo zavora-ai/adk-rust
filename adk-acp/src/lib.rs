@@ -67,6 +67,11 @@
 //!   the SDK's `unstable_protocol_v2`. The server serves v1 and v2 clients;
 //!   [`AcpConnection::connect`] prefers v2 and falls back to v1. The SDK may
 //!   change v2 in any 5.x minor release.
+//!
+//! ## Stability
+//!
+//! Beta — tracks the Agent Client Protocol, which is still evolving upstream. See
+//! [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 #![warn(missing_docs)]
 

@@ -6,6 +6,9 @@ Binary artifact storage for Rust Agent Development Kit (ADK-Rust) agents.
 [![Documentation](https://docs.rs/adk-artifact/badge.svg)](https://docs.rs/adk-artifact)
 [![License](https://img.shields.io/crates/l/adk-artifact.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-artifact` provides versioned binary data storage for the Rust Agent Development Kit ([ADK-Rust](https://github.com/zavora-ai/adk-rust)). Artifacts are useful for storing images, documents, audio, and other binary data that agents produce or consume.

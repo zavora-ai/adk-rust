@@ -6,6 +6,9 @@ Dedicated Anthropic API client for [ADK-Rust](https://github.com/zavora-ai/adk-r
 [![Documentation](https://docs.rs/adk-anthropic/badge.svg)](https://docs.rs/adk-anthropic)
 [![License](https://img.shields.io/crates/l/adk-anthropic.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Legal Disclaimer
 
 This project is an **unofficial** community-maintained library. It is not affiliated with, endorsed by, or sponsored by Anthropic, PBC. Use of the Anthropic API through this library is subject to [Anthropic's Terms of Service](https://www.anthropic.com).

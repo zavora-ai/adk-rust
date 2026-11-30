@@ -1,17 +1,55 @@
-# ADK Studio (retired)
+# ADK Studio
 
-ADK Studio, the visual editor for ADK-Rust agents, is retired (spec 3.3 §13 decision 12). Its
-last release, adk-studio 1.0.1 on ADK-Rust 1.0, stays in
-[zavora-ai/adk-studio](https://github.com/zavora-ai/adk-studio); ADK-Rust 3.0 has no Studio.
+ADK Studio designs, checks and runs ADK-Rust agents. Studio 3 is rebuilt on ADK-Rust 3.0 and
+lives in its own repository, [zavora-ai/adk-studio](https://github.com/zavora-ai/adk-studio).
 
-| Studio did | In ADK-Rust 3.0 |
+> **Note:** Studio 3 is in development against ADK-Rust 3.0 and is not on crates.io. The
+> repository's README describes building it from source. The 1.x Studio stays at the
+> repository's `v1.0.1` tag.
+
+## A Project Is Two Files
+
+A Studio project is two plain files in a workspace folder, so a project diffs, reviews and
+merges like the rest of the code.
+
+| File | Holds |
 |---|---|
-| Watched a workflow's runs and steps | The [workflow observer](../surfaces/workflow.md): a graph agent's runs, steps and forks on the developer panel's **Runs** tab, from `adk-surface`'s `workflow` feature in a server that mounts it |
-| Built workflows on a canvas | A [YAML or JSON workflow file](../agents/graph-workflows-yaml.md), checked with `adk-rust graph validate` and run with `adk-rust graph run`; `adk-rust graph schema` prints its JSON Schema for editor completion |
-| Action nodes | [`adk-action`](../tools/action-nodes.md)'s 14 node types, run by `adk-graph`'s `ActionNodeExecutor` in a graph built in Rust or in a workflow file |
-| Webhook, schedule and event triggers | The agent kernel's wake sources: [cron wakes](../kernel/scheduling.md#cron-wakes-and-missed-occurrences), file changes and webhooks with [`adk-rust wake`](../kernel/cli.md#adk-rust-wake) |
+| `studio.project.json` | What the project does: agents, workflows, entrypoints and tool servers |
+| `studio.layout.json` | Where each part sits on the canvas |
 
-> **Note:** `adk-rust serve` does not mount the workflow observer: no adk-rust umbrella feature
-> and no adk-cli feature turns it on, so `/api/surface/workflow/*` answers `404` there and the
-> developer panel shows no **Runs** tab. The `scripted_workflow` example of `adk-surface` serves
-> it; [The Workflow Observer](../surfaces/workflow.md#try-it) shows how to run it.
+Secrets never enter the project file: a tool server's credential is a named slot that Studio
+reads from its own environment when a run starts.
+
+## Three Surfaces, One Core
+
+The canvas, the command line and the MCP server are the same operations over the same two files.
+
+| Surface | What it is |
+|---|---|
+| Canvas | The UI that `adk-studio serve` serves; every save writes the files, and a change made to them from outside (a coding agent, an editor, `git checkout`) is marked for **Keep changes** or **Revert** |
+| `adk-studio` CLI | `new`, `check`, `test`, `run`, `replay`, `diff`, `schedule` and the rest; commands that report something take `--json` |
+| MCP server | `adk-studio mcp` serves the workspace to a coding agent as `studio_*` tools over stdio |
+
+A VS Code extension puts the canvas, findings, tests and a terminal conversation in the editor.
+
+## What It Does
+
+| Capability | Detail |
+|---|---|
+| Agent library | 51 templates in 12 categories, each a working project with suggested first messages and scripted tests |
+| Checks | 76 checks with stable codes (`agent.unreachable`, `workflow.cycle_without_exit`, ...) run on every change; `adk-studio check` exits 1 on an error, so it serves as a CI gate |
+| Builder | A built-in ADK-Rust agent that changes the project through the same tools an external agent uses, fixes the findings it caused and stops inside a token budget |
+| Runs | Studio generates a native ADK-Rust 3.0 target, builds it and runs it; a conversation runs on the canvas, in a terminal with `adk-studio run`, or from a coding agent with `studio_talk` |
+| Tests | Tests replay scripted replies, so they need no provider key; a baseline marks later regressions, and `adk-studio replay` sends an earlier conversation to the project as it is now |
+| Schedules | A project's agent answers a fixed message at set times while a Studio server runs over the workspace |
+
+## Studio and the Workflow Observer
+
+The [workflow observer](../surfaces/workflow.md) is a separate tool in `adk-surface`: it observes a
+running graph agent.
+
+| | ADK Studio | Workflow observer |
+|---|---|---|
+| Where it lives | [zavora-ai/adk-studio](https://github.com/zavora-ai/adk-studio) | `adk-surface`'s `workflow` feature (Beta) |
+| What it works on | A project's two files | A running graph agent's runs and steps |
+| What it does | Designs, checks, tests, builds and runs agents | Draws each step and what it changed, and forks a run from an earlier step |

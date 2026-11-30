@@ -7,6 +7,10 @@ APIs and compares ADK-Rust with other agent frameworks through a subprocess prot
 [![Documentation](https://docs.rs/adk-bench/badge.svg)](https://docs.rs/adk-bench)
 [![License](https://img.shields.io/crates/l/adk-bench.svg)](../LICENSE)
 
+> **Stability:** Experimental — the `tau2` and `bfcl` adapters are placeholders, and the `vision`
+> features build on Experimental `adk-vision`. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## How it works
 
 ```text

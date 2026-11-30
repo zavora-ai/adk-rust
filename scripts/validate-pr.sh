@@ -166,7 +166,8 @@ step "documentation gates" bash -c '
     bash scripts/check-doc-versions.sh &&
     bash scripts/check-release-consistency.sh &&
     bash scripts/changelog-assemble.sh --check &&
-    bash scripts/check-publish-order.sh'
+    bash scripts/check-publish-order.sh &&
+    bash scripts/check-stability-labels.sh'
 
 if [ "$WITH_EXAMPLES" -eq 1 ] && [ -n "$DIRECT" ]; then
     export CARGO_TARGET_DIR="$CARGO_TARGET_DIR/examples-check"

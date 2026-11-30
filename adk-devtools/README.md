@@ -7,6 +7,9 @@ to work on a codebase, scoped to a sandboxed workspace.
 [![Documentation](https://docs.rs/adk-devtools/badge.svg)](https://docs.rs/adk-devtools)
 [![License](https://img.shields.io/crates/l/adk-devtools.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 | Tool | Purpose |
 |------|---------|
 | `read_file` | Read a text file with line numbers (optional offset/limit), or a PNG, JPEG, GIF, WebP or PDF as inline data the model can look at (sniffed from the bytes, capped at 4 MiB, with a text stub naming the type and size). Refuses excluded secret files. |

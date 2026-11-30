@@ -10,7 +10,11 @@ from anywhere, and every other window shows who made it.
 [![Documentation](https://docs.rs/adk-surface/badge.svg)](https://docs.rs/adk-surface)
 [![License](https://img.shields.io/crates/l/adk-surface.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
-**Stability: Beta.** `default = []`. `adk-cli` depends on it, with `web`, through its `surface`
+> **Stability:** Beta — new in 3.0.0; `verb-ui` and the WhatsApp, Slack, Discord, Matrix and Teams
+> adapters are Experimental. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
+`default = []`. `adk-cli` depends on it, with `web`, through its `surface`
 feature, which is on by default so the `adk-rust` binary serves the web home; build `adk-cli`
 with `default-features = false` to leave it out.
 
@@ -36,7 +40,7 @@ with `default-features = false` to leave it out.
 | `genui` | Agent-drawn UI: forms, cards, tables and screens an agent draws in a thread (A2UI v0.9.1 on the `forms` 1.0 catalog), checked so they never contain approval controls; a form's Send asks the drawing agent for the call, held for the person; charts; extension catalogs that add another crate's display-only components under their own id, including 3D scenes the home draws in WebGL and cards with depth, registered with `SurfaceEngineBuilder::with_catalog` (spec 3.3 §6.1, §7.4 rule 5) | `genui::DrawToolset`, `genui::Validator`, `genui::Catalog::extend`, `web::genui::router` |
 | `genui-apps` | Apps from MCP servers in a thread, implies `genui` and `web`: framed sandboxed on their own origin, blocked when they show a decision's words or reach this computer, and their tool calls held for the person; also the React package `@zavora-ai/adk-surface-react` in `react/` (spec 3.3 §6.1) | `genui::McpAppsHost`, `web::genui::apps_router`, `web::genui::refuse_apps_origin` |
 
-`genui` replaces `adk-ui` 2, and `workflow` the retired `adk-studio` app. `adk-ui` 3 builds on `genui`: it adds charts, metrics, pages and scenes as extension catalogs ([Agent-Drawn UI](../docs/official_docs/surfaces/genui.md#extension-catalogs)).
+`genui` replaces `adk-ui` 2. `adk-ui` 3 builds on `genui`: it adds charts, metrics, pages and scenes as extension catalogs ([Agent-Drawn UI](../docs/official_docs/surfaces/genui.md#extension-catalogs)).
 
 ## Sources
 
@@ -177,7 +181,8 @@ exists where the server serves less.
 
 ```bash
 cd adk-surface/web
-npm ci && npm run verify   # type check, component tests, build into ../assets/web
+npm ci && npm run verify   # type check, component tests, build into ../assets/web, notices check
+npm run notices            # regenerate ../THIRD-PARTY-NOTICES.md after a dependency change
 npm run e2e:build          # build every end-to-end server first
 npm run e2e                # Playwright against examples/scripted_home.rs
 ```
@@ -263,4 +268,7 @@ address, which mounts `WhatsAppWebhook::router()`. See
 
 ## License
 
-Apache-2.0
+Apache-2.0. The web home in `assets/web/` bundles third-party code and the Geist fonts, each
+under its own license;
+[`THIRD-PARTY-NOTICES.md`](https://github.com/zavora-ai/adk-rust/blob/main/adk-surface/THIRD-PARTY-NOTICES.md),
+which ships in the crate, lists every package with its license text.

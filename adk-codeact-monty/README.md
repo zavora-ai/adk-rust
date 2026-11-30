@@ -4,6 +4,9 @@
 [![Documentation](https://docs.rs/adk-codeact-monty/badge.svg)](https://docs.rs/adk-codeact-monty)
 [![License](https://img.shields.io/crates/l/adk-codeact-monty.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
+> **Stability:** Experimental — it runs on the Monty interpreter at `0.0.21`. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 A Python [`CodeRuntime`](https://docs.rs/adk-agent/latest/adk_agent/codeact/trait.CodeRuntime.html) for the ADK-Rust
 [`CodeActAgent`](https://docs.rs/adk-agent/latest/adk_agent/codeact/struct.CodeActAgent.html), backed by
 [Pydantic Monty](https://github.com/pydantic/monty) — a minimal, secure,
@@ -42,9 +45,6 @@ adk-rust = { version = "3.0.0", features = ["codeact-monty"] }
 ```
 
 The crate has no feature flags of its own.
-
-> **Note:** this crate is **Experimental** (see [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md)) —
-> the API may change in a minor release; pin an exact version for production use.
 
 ## Dependencies
 

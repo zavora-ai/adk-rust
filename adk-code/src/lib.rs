@@ -64,7 +64,6 @@
 //!
 //! - Depends on `adk-core` for shared error types
 //! - `adk-tool` depends on this crate for language-preset tool wrappers
-//! - `adk-studio` depends on this crate for live runner and code generation
 //! - Container executors drop every capability, set `no-new-privileges`, and limit the
 //!   container to [`DEFAULT_PIDS_LIMIT`] processes unless the config turns each off
 

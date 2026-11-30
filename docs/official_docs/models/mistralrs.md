@@ -2,6 +2,9 @@
 
 Run LLMs locally with native Rust inference - no external servers, no API keys.
 
+> **Note:** `adk-mistralrs` is **Beta** ([STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md)): no CI job runs real-model
+> inference, so its API may change in a minor release.
+
 ---
 
 ## What is mistral.rs?

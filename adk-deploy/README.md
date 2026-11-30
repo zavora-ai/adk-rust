@@ -6,6 +6,9 @@ Deployment manifest, bundling, and control-plane client for ADK-Rust agents.
 [![Documentation](https://docs.rs/adk-deploy/badge.svg)](https://docs.rs/adk-deploy)
 [![License](https://img.shields.io/crates/l/adk-deploy.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-deploy` provides everything needed to package and deploy ADK-Rust agents to a control plane:

@@ -78,13 +78,12 @@ Standalone crates demonstrating current ADK-Rust features. Each has its own `Car
 
 ## Quick Start
 
+Each teaching example is a crate of its own under the playground's `examples/`, and its README
+names the keys it reads:
+
 ```bash
 git clone https://github.com/zavora-ai/adk-playground.git
-cd adk-playground
-
-# Set your API key
+cd adk-playground/examples/yaml_agent
 export GOOGLE_API_KEY="your-key"
-
-# Run any example
-cargo run --example quickstart
+cargo run
 ```

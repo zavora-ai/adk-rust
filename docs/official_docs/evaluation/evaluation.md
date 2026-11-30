@@ -840,7 +840,9 @@ With `--num-runs` above 1, the table lists each case's passed runs, pass rate an
 ```bash
 cargo adk eval tests/ --agent-cmd "target/release/eval_agent" --num-runs 5 --min-pass-rate 0.8 \
   --judge-model claude-haiku-5-5 --judge-max-calls 100 --check-regression
-``` A criteria file that sets no threshold, or sets `custom` criteria, which `Evaluator` does not score, is refused before any case runs.
+```
+
+A criteria file that sets no threshold, or sets `custom` criteria, which `Evaluator` does not score, is refused before any case runs.
 
 A Rust agent binary that speaks the protocol, built from the same agent as the application:
 

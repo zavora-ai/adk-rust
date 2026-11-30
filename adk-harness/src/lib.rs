@@ -62,6 +62,11 @@
 //! let session = harness.open_session(&user, None).await?;
 //! let events = harness.send(&user, &session, "make the failing test pass").await?;
 //! ```
+//!
+//! ## Stability
+//!
+//! Beta — new in 3.0.0, and its team, plan-graph, goal and pack layers are still taking shape in
+//! use. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 #![warn(missing_docs)]
 

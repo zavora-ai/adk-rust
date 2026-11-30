@@ -11,7 +11,8 @@ conformance suite; and reference adapters.
 [![Documentation](https://docs.rs/adk-drivers/badge.svg)](https://docs.rs/adk-drivers)
 [![License](https://img.shields.io/crates/l/adk-drivers.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
-**Stability: Experimental.**
+> **Stability:** Experimental — new in 3.0.0 (spec 3.5), and its API may change while the spec
+> lands. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 ## Classes
 

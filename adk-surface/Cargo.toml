@@ -10,8 +10,9 @@ repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/adk-surface"
 readme = "README.md"
-# The web home's built assets ship in the crate; its TypeScript source does not.
-include = ["src/**/*", "assets/**/*", "Cargo.toml", "README.md", "LICENSE"]
+# The web home's built assets ship in the crate with the notices for the third-party code and
+# fonts they bundle; its TypeScript source does not.
+include = ["src/**/*", "assets/**/*", "Cargo.toml", "README.md", "LICENSE", "THIRD-PARTY-NOTICES.md"]
 keywords = ["adk", "agent", "approvals", "ui", "kernel"]
 categories = ["asynchronous", "web-programming"]
 

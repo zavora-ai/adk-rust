@@ -6,6 +6,9 @@ Isolated code execution runtime for [ADK-Rust](https://github.com/zavora-ai/adk-
 [![Documentation](https://docs.rs/adk-sandbox/badge.svg)](https://docs.rs/adk-sandbox)
 [![License](https://img.shields.io/crates/l/adk-sandbox.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
+> **Stability:** Stable — follows semantic versioning; the `sandbox-windows` and `remote-*` features
+> are Beta. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 `adk-sandbox` provides the `SandboxBackend` trait and two implementations for executing code in isolation. It separates the *isolation concern* from language-specific toolchains — `adk-code` handles compilation and language pipelines, while `adk-sandbox` handles running the resulting code safely.
 
 ## Installation

@@ -48,6 +48,11 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## Stability
+//!
+//! Beta — AWP 2.0's normative text is not yet published. See
+//! [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 #[cfg(feature = "awp-v1")]
 pub mod a2a;

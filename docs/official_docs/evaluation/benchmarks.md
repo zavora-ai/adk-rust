@@ -6,6 +6,9 @@ network, the machine, and the workload, so this page describes how to produce an
 rather than publishing fixed numbers. The [Benchmarking](../tools/benchmarking.md) guide is the
 full CLI reference.
 
+> **Note:** `adk-bench` is **Experimental** ([STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md)): its `tau2` and `bfcl`
+> adapters are placeholders.
+
 ## Output
 
 The `table` format reports, per workload, the mean, P95, minimum, maximum, and CV of the cold

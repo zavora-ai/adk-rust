@@ -6,6 +6,10 @@ Audio intelligence and pipeline orchestration for ADK-Rust agents.
 [![Documentation](https://docs.rs/adk-audio/badge.svg)](https://docs.rs/adk-audio)
 [![License](https://img.shields.io/crates/l/adk-audio.svg)](../LICENSE)
 
+> **Stability:** Beta — the local ONNX TTS backends are untested, `MlxTtsProvider` does not
+> synthesize yet, and MLX Whisper is new. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 `adk-audio` defines traits for text-to-speech (TTS), speech-to-text (STT), music generation,
 audio DSP, and voice activity detection (VAD), ships cloud TTS and STT providers, local ONNX,
 Candle, and tokenizer-based models, and composes them into pipelines for voice agents,
@@ -245,11 +249,17 @@ and `MlxSttProvider::transcribe` returns `AudioError::Stt` stating Apple Silicon
   `n_vocab`.
 - **Language:** `.en` checkpoints (`n_vocab < 51865`) ignore `SttOptions::language`; multilingual
   checkpoints default to `"en"` when `language` is `None`.
+- **Silence:** a 30-second window whose RMS level is below about -80 dBFS is skipped and yields
+  no text, so audio that is silent throughout returns an empty transcript.
+- **Limits:** audio longer than `max_duration_secs` returns `AudioError::Stt`. The worker
+  reserves buffers for at most 600 s of audio up front; a higher limit grows them with the audio
+  submitted. A request whose caller drops it stops at the next 30-second window.
 - **Streaming and TTS:** `MlxSttProvider::transcribe_stream` returns `AudioError::Stt` (call
   `transcribe` with buffered audio), and `MlxTtsProvider` inference is not implemented
   (`synthesize` returns `AudioError::Tts`).
 - **Build requirements on Apple Silicon (`--features mlx` and `--features all`):** `cmake` and
-  Xcode's Metal toolchain.
+  Xcode's Metal toolchain. The `mlx-sys` build fetches MLX from GitHub, so it needs network
+  access, and writes `mlx.metallib` (about 175 MB) under `~/.mlx/lib/`.
 
 The example needs the `mlx` feature (and Apple Silicon to run inference).
 

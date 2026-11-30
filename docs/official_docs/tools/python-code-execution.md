@@ -10,6 +10,10 @@ no subprocess, microsecond startup. The capability ships in two layers:
 - **`adk-tool`** (`code-embedded-python` feature) — `MontyPythonCodeTool`
   (`monty_python_code`), the agent-facing tool over those executors.
 
+> **Note:** both features are **Experimental** inside their Stable crates, as
+> `adk-codeact-monty` is: Monty is at `0.0.21`
+> ([STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md#feature-carve-outs)).
+
 This is a complement to the container-backed `PythonCodeTool` (`python_code`),
 which runs full CPython in Docker — use that when scripts need the real Python
 ecosystem (pip packages, C extensions, the complete standard library). Monty

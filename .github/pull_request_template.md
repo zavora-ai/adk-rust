@@ -14,10 +14,12 @@ Summary of the approach taken.
 
 ### Quality Gates (all required)
 
-- [ ] `devenv shell ws-fmt` — code is formatted (Edition 2024)
-- [ ] `devenv shell ws-clippy` — zero warnings (-D warnings)
-- [ ] `devenv shell ws-test` — all non-ignored tests pass
-- [ ] `devenv shell ws-check` — fast workspace compilation check
+Without devenv, run the `cargo` command in parentheses.
+
+- [ ] `devenv shell ws-fmt` (`cargo fmt --all`) — code is formatted (Edition 2024)
+- [ ] `devenv shell ws-clippy` (`cargo clippy --workspace --all-targets -- -D warnings`) — zero warnings
+- [ ] `devenv shell ws-test` (`cargo nextest run --workspace`) — all non-ignored tests pass
+- [ ] `devenv shell ws-check` (`cargo check --workspace`) — fast workspace compilation check
 
 ### Code Quality
 

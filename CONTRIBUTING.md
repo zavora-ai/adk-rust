@@ -96,7 +96,7 @@ confirm the setup.
 - `cargo-nextest` — backs the test gate: `cargo install cargo-nextest --locked`
 - For `adk-rag --features lancedb`: `protoc` (lance's build script requires it)
 - For `openai-webrtc` feature: cmake (audiopus builds Opus from source)
-- For `adk-audio --features mlx` (and `--features all`) on Apple Silicon: cmake and Xcode (Metal toolchain)
+- For `adk-audio --features mlx` (and `--features all`) on Apple Silicon: cmake and Xcode (Metal toolchain); the build fetches MLX from GitHub and writes `mlx.metallib` under `~/.mlx/lib/`
 - For browser examples: Chrome/Chromium
 - On Linux outside the devenv shell: `clang` and the `wild` linker (see
   [Dev Environment Setup](#dev-environment-setup))
@@ -203,9 +203,9 @@ ADK-Rust is a Cargo workspace of publishable crates organized by responsibility.
 ### Excluded from Workspace
 
 ```
-adk-studio/        Retired in favour of adk-surface's workflow observer
-                   (docs/official_docs/surfaces/workflow.md).
-                   Repo: https://github.com/zavora-ai/adk-studio
+adk-studio/        Studio 3: designs, checks and runs agents over two project files,
+                   in development against ADK-Rust 3.0 (docs/official_docs/studio/studio.md).
+                   1.x is at the v1.0.1 tag. Repo: https://github.com/zavora-ai/adk-studio
 adk-ui/            Extension catalogs for adk-surface's `genui` (3.x); 2.x is for
                    ADK-Rust 2 only (docs/official_docs/surfaces/genui.md).
                    Repo: https://github.com/zavora-ai/adk-ui

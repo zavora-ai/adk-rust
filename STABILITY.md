@@ -22,13 +22,13 @@ The table below assigns one stability tier to every public `adk-*` crate in the 
 | `adk-agent` | **Stable** | Agent implementations: LlmAgent, workflows |
 | `adk-model` | **Stable** | LLM provider facade (Gemini, OpenAI, Anthropic, etc.) |
 | `adk-gemini` | **Stable** | Dedicated Gemini client with Studio + Vertex AI backends |
-| `adk-tool` | **Stable** | Tool system: FunctionTool, MCP integration |
+| `adk-tool` | **Stable** | Tool system: FunctionTool, MCP integration; `mcp-server` and `code-embedded-python` are Experimental ([Feature Carve-Outs](#feature-carve-outs)) |
 | `adk-runner` | **Stable** | Agent execution runtime with event streaming |
 | `adk-session` | **Stable** | Session management and state persistence |
-| `adk-rust` | **Stable** | Umbrella crate re-exporting the workspace |
+| `adk-rust` | **Stable** | Umbrella crate re-exporting the workspace; each re-exported crate keeps its own tier ([Re-exports and Scaffolds](#re-exports-and-scaffolds)) |
 | `adk-server` | **Stable** | HTTP server (Axum) and A2A protocol |
 | `adk-graph` | **Stable** | Graph-based workflow orchestration with checkpoints |
-| `adk-memory` | **Stable** | Semantic memory and RAG search |
+| `adk-memory` | **Stable** | Semantic memory and RAG search; the `redis-memory`, `mongodb-memory` and `neo4j-memory` backends are Alpha ([Alpha Backends](#alpha-backends)) |
 | `adk-anthropic` | **Stable** | Dedicated Anthropic client and tool search |
 | `adk-artifact` | **Stable** | Binary artifact storage for agents |
 | `adk-auth` | **Stable** | Authentication: API keys, JWT, OAuth2, OIDC, SSO |
@@ -36,31 +36,30 @@ The table below assigns one stability tier to every public `adk-*` crate in the 
 | `adk-guardrail` | **Stable** | Input/output guardrails: validation, content filtering, PII redaction |
 | `adk-plugin` | **Stable** | Plugin system for agent lifecycle hooks |
 | `adk-skill` | **Stable** | Skill discovery, parsing, and convention-based agent capabilities |
-| `adk-cli` | **Stable** | Command-line launcher for agents |
+| `adk-cli` | **Stable** | Command-line launcher for agents; each crate behind a command keeps its own tier ([Re-exports and Scaffolds](#re-exports-and-scaffolds)) |
 | `adk-rag` | **Stable** | Retrieval-augmented generation pipelines |
 | `adk-action` | **Stable** | Action node execution for deterministic workflow operations |
 | `adk-deploy` | **Stable** | Deployment utilities |
-| `adk-payments` | **Stable** | Payment integration for agent services |
-| `adk-bench` | **Stable** | Benchmarking framework for framework performance measurement |
 | `adk-rust-macros` | **Stable** | Procedural macros for ADK-Rust |
-| `cargo-adk` | **Stable** | Cargo subcommand for ADK project management |
+| `cargo-adk` | **Stable** | Cargo subcommand for ADK project management; each scaffolded crate keeps its own tier ([Re-exports and Scaffolds](#re-exports-and-scaffolds)) |
 | `adk-realtime` | **Stable** | Real-time bidirectional audio/video streaming |
 | `adk-retry-reflect` | **Stable** | Retry & Reflect plugin — failure interception, reflection prompts, circuit breaker |
 | `adk-browser` | **Stable** | Browser automation tools via WebDriver |
 | `adk-eval` | **Stable** | Evaluation framework: trajectory, semantic, rubric, LLM-judge |
-| `adk-code` | **Stable** | Code generation and execution |
-| `adk-sandbox` | **Stable** | Sandboxed execution environments |
-| `adk-audio` | **Stable** | Audio processing and STT/TTS providers |
-| `adk-mistralrs` | **Stable** | Native local LLM inference via mistral.rs |
+| `adk-code` | **Stable** | Code generation and execution; `embedded-python` is Experimental and `vertex-sandbox` Beta ([Feature Carve-Outs](#feature-carve-outs)) |
+| `adk-sandbox` | **Stable** | Sandboxed execution environments; `sandbox-windows` and the `remote-e2b`, `remote-daytona` and `remote-modal` backends are Beta ([Feature Carve-Outs](#feature-carve-outs)) |
 | `adk-acp` | **Beta** | Agent Client Protocol client and server (tracks the upstream ACP spec) |
 | `adk-awp` | **Beta** | Agentic Web Protocol implementation: the AWP 2.0 routes, signing, verifier and conformance kit (spec 3.5); the AWP 1.x routes behind `awp-v1` for one release line |
 | `awp-types` | **Beta** | AWP 1.x and 2.0 protocol types and the 2.0 JSON Schemas, zero `adk-*` dependencies |
-| `adk-devtools` | **Beta** | Coding-agent dev tools scoped to a `Workspace` (new in 2.0.0) |
+| `adk-devtools` | **Stable** | Coding-agent dev tools scoped to a `Workspace` |
 | `adk-computer-use` | **Beta** | Governed orchestration for the `computer-use-mcp` server (new in 2.0.0) |
-| `adk-gcp` | **Beta** | Shared Google Cloud REST plumbing for Vertex AI backends (new in 2.1.0) |
+| `adk-gcp` | **Stable** | Shared Google Cloud REST plumbing for Vertex AI backends |
 | `adk-harness` | **Beta** | Governed harness agent: modes, standing approvals, shell, todos, instructions, skills (new in 3.0.0) |
 | `adk-kernel` | **Beta** | Agent kernel: supervisor, process model, wake sources, event bus, control plane (spec 3.2) |
 | `adk-surface` | **Beta** | Agent surfaces: the engine every surface runs on, and the web home with its HTTP API (spec 3.3) |
+| `adk-audio` | **Beta** | Audio processing and STT/TTS providers; moved from Stable in 3.0.0 |
+| `adk-mistralrs` | **Beta** | Native local LLM inference via mistral.rs; moved from Stable in 3.0.0 |
+| `adk-payments` | **Beta** | Agentic commerce (ACP, AP2) and the owner-funded wallet; moved from Stable in 3.0.0 |
 | `adk-enterprise` | **Experimental** | Enterprise client SDK for ADK-Rust Managed Agent Service |
 | `adk-managed` | **Experimental** | Managed agent runtime engine |
 | `adk-codeact-monty` | **Experimental** | Python CodeRuntime for the CodeActAgent via the Monty interpreter |
@@ -69,38 +68,89 @@ The table below assigns one stability tier to every public `adk-*` crate in the 
 | `adk-vision` | **Experimental** | Local-first perception: media by digest, regions in source pixels with their transform chains, model manifests pinned by revision and SHA-256, the perception traits with conformance suites, the runtime and the egress gate (spec 3.7) |
 | `adk-vision-sam-codec` | **Experimental** | Meta `sam-3.1` mask codec, ported from `@meta-sam/parser` and distributed under the SAM License, not Apache-2.0 (spec 3.7 §7.7) |
 | `adk-website` | **Experimental** | The prebuilt AWP 2.0 website: site kinds, the team of eight agents, onboarding, themes, capability packs, playbooks, incidents, alarms and the weekly review (spec 3.5 Part C) |
+| `adk-bench` | **Experimental** | Benchmarking framework for framework performance measurement; moved from Stable in 3.0.0 |
 
 ### Beta Crate Rationale
 
-The crates listed as Beta in the table above are fully functional but track
-external specifications that are still moving, so their public API may change in a
-minor release. Every other crate was promoted to Stable in 1.0.0.
+The crates listed as Beta in the table above are functional, but their public API may
+change in a minor release: each tracks an external specification that is still moving, is
+new in a recent release, or lacks the proof the Stable contract needs. `adk-audio`,
+`adk-mistralrs` and `adk-payments` moved from Stable to Beta in 3.0.0.
 
 | Crate | Reason for Beta | Path to Stable |
 |-------|----------------|----------------|
 | `adk-acp` | Agent Client Protocol is evolving upstream; capability negotiation follows the SDK | Stabilize once the ACP wire spec settles past v1 |
 | `adk-awp` | Agentic Web Protocol is a young specification; AWP 2.0's normative text is not yet published (spec 3.5 §13 Q1) | Stabilize when the AWP 2.0 text is published at a domain the project controls |
 | `awp-types` | Mirrors the AWP wire format, so it moves with the spec | Stabilize alongside `adk-awp` |
-| `adk-devtools` | New in 2.0.0; the coding-agent tool surface is still being shaped by use | Promote after 1-2 release cycles without breaking changes |
 | `adk-computer-use` | New in 2.0.0; tracks the `computer-use-mcp` wire contracts | Stabilize when the upstream contracts are versioned |
-| `adk-gcp` | New in 2.1.0; the shared ADC/LRO surface is still absorbing the per-crate GCP clients | Promote once the remaining Vertex backends consume it without API changes |
 | `adk-harness` | New in 3.0.0 (spec 3.1); the team, plan-graph, goal and pack layers are implemented and still taking shape in use | Review for Stable in 3.2.0 (spec 3.1 §12 phase 6) |
 | `adk-kernel` | New in 3.0.0 (spec 3.2); the process model, wake sources, the agenda and consolidation tick, drivers, partitions, `/proc` and service installation ship, and their API is still taking shape in use | Review for Stable once the 3.0 line ships them without breaking changes |
-| `adk-surface` | New in 3.0.0 (spec 3.3); the engine, the web home (`web`), the terminal (`tui`), chat channels (`channels`), the phone (`mobile`), voice (`voice`), the workflow observer (`workflow`) and agent-drawn UI (`genui`) ship, and their API is still taking shape in use. The desktop tray is the exception: a separate, unpublished, **Experimental** app in `adk-surface/desktop/` with its own workspace, not a feature of the crate. The `verb-ui` feature (screen actions) is **Experimental** inside the Beta crate, and so are the `whatsapp`, `slack`, `discord`, `matrix` and `teams` chat adapters (spec 3.5 §10 X12) | Review for Stable once the 3.0 line ships them without breaking changes; the desktop app leaves Experimental with signed installers; `verb-ui` is reviewed once its catalogue grows past snooze |
+| `adk-surface` | New in 3.0.0 (spec 3.3); the engine, the web home (`web`), the terminal (`tui`), chat channels (`channels`), the phone (`mobile`), voice (`voice`), the workflow observer (`workflow`) and agent-drawn UI (`genui`) ship, and their API is still taking shape in use. The desktop tray is the exception: a separate, unpublished, **Experimental** app in `adk-surface/desktop/` with its own workspace, not a feature of the crate. Its Experimental features are listed under [Feature Carve-Outs](#feature-carve-outs) | Review for Stable once the 3.0 line ships them without breaking changes; the desktop app leaves Experimental with signed installers |
+| `adk-audio` | Moved from Stable in 3.0.0: the local ONNX TTS backends (`kokoro`, `chatterbox`) have no tests, `MlxTtsProvider` loads a model but does not synthesize, and the Metal Whisper STT behind `mlx` is new in this release | Tests for each local TTS backend, MLX TTS inference or its removal, and one release of `mlx` STT without breaking changes |
+| `adk-mistralrs` | Moved from Stable in 3.0.0: real-inference tests run only in the nightly `mistralrs-inference` job, on CPU with one small GGUF model; no pull request runs them, and GPU and multi-device loading are unverified | The nightly job passing across a release cycle, and a recorded GPU run |
+| `adk-payments` | Moved from Stable in 3.0.0: `ap2` implements AP2 `v0.1-alpha`, `acp-experimental` tracks a draft, and `wallet` with its stores is Experimental | AP2 reaches a versioned release, and `wallet` and its stores leave Experimental |
+
+### Experimental Crate Rationale
+
+The crates listed as Experimental in the table above may change without notice. The ones new
+in 3.0.0 are listed under the [3.0 Milestone](#30-milestone); the crate below moved down to
+Experimental.
+
+| Crate | Reason for Experimental | Path out of Experimental |
+|-------|-------------------------|--------------------------|
+| `adk-bench` | Moved from Stable in 3.0.0: the `tau2` and `bfcl` adapters are placeholders (`Tau2Adapter` returns an empty action list, `BfclAdapter` scores an empty output), and the `vision` features build on Experimental `adk-vision` | Real `tau2` and `bfcl` execution, or the adapters' removal; the `vision` features then carry `adk-vision`'s tier |
+
+### Feature Carve-Outs
+
+A feature can carry a lower tier than its crate. The crate's tier covers everything else in
+it, and a carve-out takes the crate's tier when its path below is met.
+
+A feature that exists to reach a Beta or Experimental crate carries that crate's tier without
+a row here: `adk-harness`'s and `adk-kernel`'s `managed` features are as Experimental as
+`adk-managed`, and their `vision` features as `adk-vision`. The table lists the other
+carve-outs.
+
+| Crate | Crate tier | Features | Feature tier | Reason | Path to the crate's tier |
+|-------|------------|----------|--------------|--------|--------------------------|
+| `adk-tool` | Stable | `mcp-server` | **Experimental** | Publishes the MCP Server Card extension, which is experimental upstream | The Server Card extension is final upstream |
+| `adk-tool` | Stable | `code-embedded-python` | **Experimental** | `MontyPythonCodeTool` runs on `adk-code`'s `embedded-python` | Follows `embedded-python` |
+| `adk-code` | Stable | `embedded-python` | **Experimental** | Runs on the Monty interpreter at `0.0.21`, the base of Experimental `adk-codeact-monty` | Monty reaches a stable release and the executors hold their API for a release |
+| `adk-code` | Stable | `vertex-sandbox` | **Beta** | Calls the Agent Engine `sandboxEnvironments` API at `v1beta1` | The upstream API reaches `v1` |
+| `adk-sandbox` | Stable | `sandbox-windows` | **Beta** | The restricted-token enforcer confines only through `WindowsEnforcer::run_confined` and `spawn_contained`, enforces no network policy, and `probe` reports the generic `sandboxed_command` path unavailable | Network enforcement and the generic path, or one release without breaking changes to the enforcer |
+| `adk-sandbox` | Stable | `remote-e2b`, `remote-daytona`, `remote-modal` | **Beta** | Clients of third-party sandbox APIs whose live tests run in no CI job; Modal states no compatibility guarantee for its gRPC API | Each provider's live tests run in CI |
+| `adk-payments` | Beta | `wallet`, `sqlite`, `postgres`, `redis` | **Experimental** | The owner-funded wallet and its durable stores track spec 3.5 | Spec 3.5's wallet design is final |
+| `adk-surface` | Beta | `verb-ui` | **Experimental** | The screen-action catalogue holds only Snooze | Reviewed once the catalogue grows past Snooze |
+| `adk-surface` | Beta | `whatsapp`, `slack`, `discord`, `matrix`, `teams` | **Experimental** | Chat adapters added in 3.0.0 (spec 3.5 §10 X12) | Reviewed when the crate is reviewed for Stable |
 
 ### Alpha Backends
 
-A backend inside a Beta or Stable crate can be **Alpha**: it implements its store's whole
-contract and carries the store's conformance suite, but that suite has not yet passed
-against a live server in CI, so its storage layout may change in a minor release without a
-migration. A backend leaves Alpha when its store's conformance suite passes against a live
-server in CI, and then carries its crate's tier.
+A backend inside a Beta or Stable crate can be **Alpha**: its store's conformance suite has
+not yet passed against a live server in CI, so its storage layout may change in a minor
+release without a migration, and part of its store's contract may still be missing. A
+backend leaves Alpha when it implements its store's whole contract and that suite passes
+against a live server in CI, and then carries its crate's tier.
 
-No backend is Alpha. Backends that have left Alpha:
+| Crate | Features | Backends | Gap | Leaves Alpha when |
+|-------|----------|----------|-----|-------------------|
+| `adk-memory` | `redis-memory`, `mongodb-memory`, `neo4j-memory` | `RedisMemoryService`, `MongoMemoryService`, `Neo4jMemoryService` | The user-wide `add_entry`, `delete_entries` and `list_recent` return an error, while the project-scoped `add_entry_to_project` and `delete_entries_in_project` work; `memory_conformance_tests` runs against none of the three servers in CI | The three calls are implemented and `memory_conformance_tests` passes against each server in the nightly `durable-stores` job |
+
+Backends that have left Alpha:
 
 | Crate | Features | Backends | Left Alpha | Tier |
 |-------|----------|----------|------------|------|
 | `adk-kernel` | `mongodb`, `firestore`, `neo4j` | `ProcessStore`, `AgendaStore`, `DriverStore`, `LedgerStore`, `PartitionStore` and `CronWatermarkStore` on MongoDB, Firestore and Neo4j (`Mongo*`, `Firestore*`, `Neo4j*`) | 2026-10-25, once each store's conformance suite had passed on the backend in the nightly `durable-stores` job (spec 3.2 §13 Q8) | **Beta** |
+
+### Re-exports and Scaffolds
+
+`adk-rust`, `adk-cli` and `cargo-adk` are Stable for their own API. Each crate they re-export,
+run or scaffold keeps its own tier, so a Stable umbrella feature or command can reach a Beta
+or Experimental crate.
+
+| Crate | Stable for | Beta or Experimental crates it reaches |
+|-------|------------|----------------------------------------|
+| `adk-rust` | Its features, the four presets, `prelude` and the re-exported module names | `standard`: `adk-computer-use` (Beta). `enterprise`: `adk-payments`, `adk-awp`, `adk-harness`, `adk-kernel` (Beta). `full`: `adk-audio` (Beta), `adk-website`, `adk-site`, `adk-vision` (Experimental) |
+| `adk-cli` | The `adk-rust` binary's commands and flags, and `Launcher` | By default `adk-harness`, `adk-kernel` and `adk-surface` (Beta) and the Experimental `slack`, `discord`, `matrix` and `teams` chat adapters; the `website` and `vision` features run Experimental crates |
+| `cargo-adk` | `cargo adk`'s commands, flags and template names | `--template harness` and `--template autonomous` scaffold projects on Beta crates; `--template website` and `--template vision` on Experimental ones |
 
 ### Excluded from Workspace
 
@@ -108,7 +158,7 @@ The following crates are not part of the main workspace and are not covered by t
 
 | Crate | Reason |
 |-------|--------|
-| `adk-studio` | Retired in favour of `adk-surface`'s [workflow observer](docs/official_docs/surfaces/workflow.md); [repository](https://github.com/zavora-ai/adk-studio). |
+| `adk-studio` | Separate [repository](https://github.com/zavora-ai/adk-studio). Studio 3 designs, checks and runs agents and is in development against ADK-Rust 3.0 ([ADK Studio](docs/official_docs/studio/studio.md)); 1.x stays at the `v1.0.1` tag. |
 | `adk-ui` | Separate repository. 3.x adds extension catalogs (charts, metrics, pages, scenes) to `adk-surface`'s `genui`, which keeps drawing, provenance and approvals; 2.2.x serves ADK-Rust 2 only. |
 
 ## Deprecation Policy

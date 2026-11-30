@@ -6,7 +6,10 @@ Local-first perception for Rust Agent Development Kit (ADK-Rust) agents.
 [![Documentation](https://docs.rs/adk-vision/badge.svg)](https://docs.rs/adk-vision)
 [![License](https://img.shields.io/crates/l/adk-vision.svg)](../LICENSE)
 
-> **Note:** `adk-vision` is **Experimental** (spec 3.7). This release holds the contracts —
+> **Stability:** Experimental — new in 3.0.0 (spec 3.7), and its API may change while the spec
+> lands. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
+> **Note:** this release holds the contracts —
 > media, regions, manifests, traits, the runtime, the egress boundary and the conformance
 > suite, the local ONNX backends (`onnx`), the document readers (`ocr`, `ocr-vl`, `nim`), and
 > the cloud backends: Gemini, Claude, Muse and NVIDIA NIM describers (`cloud`, `nim`) and Meta

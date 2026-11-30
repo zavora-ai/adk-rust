@@ -6,6 +6,9 @@ Agent execution runtime for ADK-Rust.
 [![Documentation](https://docs.rs/adk-runner/badge.svg)](https://docs.rs/adk-runner)
 [![License](https://img.shields.io/crates/l/adk-runner.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-runner` provides the execution runtime for [ADK-Rust](https://github.com/zavora-ai/adk-rust):

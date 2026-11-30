@@ -487,14 +487,10 @@
 //!
 //! ## Examples
 //!
-//! The [examples directory](https://github.com/zavora-ai/adk-rust/tree/main/examples)
-//! contains working examples for every feature:
-//!
-//! - **Agents**: LLM agent, workflow agents, multi-agent systems
-//! - **Tools**: Function tools, Google Search, MCP integration
-//! - **Sessions**: State management, conversation history
-//! - **Callbacks**: Logging, guardrails, caching
-//! - **Deployment**: Console, server, A2A protocol
+//! The [adk-playground](https://github.com/zavora-ai/adk-playground) repository holds the
+//! teaching examples. This repository's
+//! [examples directory](https://github.com/zavora-ai/adk-rust/tree/main/examples) holds the
+//! standalone scenario and release-validation crates that CI runs.
 //!
 //! ## Related Crates
 //!
@@ -764,7 +760,7 @@ pub mod awp {
 
 /// Code execution substrate (experimental — `full` preset).
 ///
-/// First-class code execution for agents, Studio, and generated projects:
+/// First-class code execution for agents and generated projects:
 /// - [`CodeExecutor`](code::CodeExecutor) - Backend trait for execution
 /// - [`ExecutionRequest`](code::ExecutionRequest) - Typed execution request
 /// - [`ExecutionResult`](code::ExecutionResult) - Structured execution result

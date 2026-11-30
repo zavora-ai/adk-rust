@@ -6,6 +6,9 @@ Access control and authentication for Rust Agent Development Kit (ADK-Rust).
 [![Documentation](https://docs.rs/adk-auth/badge.svg)](https://docs.rs/adk-auth)
 [![License](https://img.shields.io/crates/l/adk-auth.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-auth` provides access control for AI agents:

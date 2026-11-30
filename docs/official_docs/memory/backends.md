@@ -4,6 +4,11 @@ All backends implement the same [`MemoryService`](concepts.md#the-memoryservice-
 trait, so you choose one by enabling a feature flag and constructing it — your
 agent code doesn't change.
 
+> **Note:** the Redis, MongoDB and Neo4j backends are **Alpha**
+> ([STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md#alpha-backends)): their user-wide `add_entry`, `delete_entries` and
+> `list_recent` return an error, the project-scoped calls work, and the memory conformance
+> suite does not yet run against them in CI.
+
 ## At a glance
 
 | Backend | Feature | Persistence | Search | Use when |

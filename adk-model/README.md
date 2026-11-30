@@ -7,6 +7,9 @@ Every client implements the `adk_core::Llm` trait, so agents and runners accept 
 [![Documentation](https://docs.rs/adk-model/badge.svg)](https://docs.rs/adk-model)
 [![License](https://img.shields.io/crates/l/adk-model.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Providers
 
 | Provider | Client | Feature | Catalog default model |

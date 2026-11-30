@@ -6,6 +6,9 @@ Agent implementations for ADK-Rust (LLM, Custom, Workflow agents).
 [![Documentation](https://docs.rs/adk-agent/badge.svg)](https://docs.rs/adk-agent)
 [![License](https://img.shields.io/crates/l/adk-agent.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-agent` provides ready-to-use agent implementations for [ADK-Rust](https://github.com/zavora-ai/adk-rust):

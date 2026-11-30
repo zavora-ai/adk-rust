@@ -45,7 +45,9 @@ watches. 3.0 makes that safe to run:
 | **Always on** | `adk-rust up` runs the harness as the agent kernel; the web home, the terminal, a phone and chat channels attach to the same running state | [kernel](docs/official_docs/kernel/index.md), [surfaces](docs/official_docs/surfaces/index.md) |
 
 Start with **[Build an autonomous agent](docs/official_docs/autonomy/index.md)**: one agent from a
-scaffold to running on its own, and which runtime fits your deployment.
+scaffold to running on its own, and which runtime fits your deployment. The harness and the
+kernel that run it (`adk-harness`, `adk-kernel`) are Beta: their API may change in a minor
+release ([STABILITY.md](STABILITY.md)).
 
 ---
 
@@ -86,6 +88,8 @@ generated files and the console-only alternative.
 [dependencies]
 adk-rust = "3.0.0"                                        # Gemini, agents, runner, sessions
 # adk-rust = { version = "3.0.0", features = ["standard"] }  # + server, auth, graph, eval
+tokio = { version = "1", features = ["full"] }            # #[tokio::main] in the example below
+dotenvy = "0.15"                                          # loads .env
 ```
 
 | Tier | Includes | Use case |
@@ -99,6 +103,10 @@ A tier is a starting point, not a ceiling. Add any single capability on top of o
 without moving to the next tier, so `features = ["minimal", "audio"]` gives you the
 minimal build plus audio. [`adk-rust/Cargo.toml`](adk-rust/Cargo.toml) lists every feature you
 can add this way.
+
+> **Note:** A tier selects crates, not a stability level. Each crate keeps its own tier in
+> [STABILITY.md](STABILITY.md): `standard` and above include Beta crates, and `full` includes
+> the Experimental website and vision crates.
 
 ## One agent, end to end
 
@@ -133,7 +141,10 @@ Swap the provider by swapping the client. The agent, runner and tools are unchan
 | Groq | `GroqClient::new(GroqConfig::gpt_oss_120b(key))` | `groq` | `GROQ_API_KEY` |
 | Ollama | `OllamaModel::new(OllamaConfig::new(model))` | `ollama` | none |
 | Bedrock | `BedrockClient::new(BedrockConfig::new(region, model_id)).await?` | `bedrock` | AWS credential chain |
-| mistral.rs | `MistralRsModel::new(config).await?` | `adk-mistralrs` | none, local |
+| mistral.rs | `MistralRsModel::new(config).await?` | `mistralrs` | none, local |
+
+`adk_rust::prelude` re-exports every client above except `MistralRsModel`, which comes from
+`adk_rust::mistralrs` (feature `mistralrs`) or the `adk-mistralrs` crate.
 
 Or let it choose: `adk_rust::run(instructions, input)` picks a provider from the
 environment, among those you compiled in.
@@ -188,7 +199,7 @@ lives in [adk-playground](https://github.com/zavora-ai/adk-playground).
 | Coding agents — read, edit and run code in a confined workspace | [coding-agent](docs/official_docs/coding-agent/index.md) | `coding_goal` |
 | Realtime voice and video — OpenAI Realtime, Gemini Live, Vertex, LiveKit, WebRTC | [realtime](docs/official_docs/agents/realtime-agents.md) | `realtime_voice` |
 | Governed computer use — approval interrupts bound to a digest | [computer-use](docs/official_docs/computer-use/index.md) | — |
-| RAG — chunking, embeddings, vector search, 6 backends | [rag](docs/official_docs/tools/rag.md) | — |
+| RAG — chunking, embeddings, vector search on five vector stores, Vertex AI RAG Engine retrieval | [rag](docs/official_docs/tools/rag.md) | — |
 | Memory — semantic search, project isolation, a bi-temporal knowledge graph | [memory](docs/official_docs/tools/memory-tools.md) | [`examples/skill_memory_improvements`](examples/skill_memory_improvements) |
 | Servers — REST with SSE, A2A v1.0.0, durable background runs, cron, webhook wake-ups, approvals | [deployment](docs/official_docs/deployment/server.md) | `background_runs` |
 | Governance — tool policies, a replicated kill switch, run budgets, a spend ledger, an action ledger, and signed audit logs | [tool authorization](docs/official_docs/security/tool-authorization.md) | `durable_company` |
@@ -216,8 +227,8 @@ cargo adk new my-agent --template realtime   # realtime voice agent
 cargo adk new my-agent --template agent-engine # Gemini Enterprise Agent Engine BYOC
 cargo adk new my-agent --template harness    # governed harness: REPL with approvals, AGENTS.md, skills
 cargo adk new my-agent --template autonomous # unattended agent: goals and a schedule on the kernel, durable stores
-cargo adk new my-site --template website     # AWP 2.0 website: content, theme, charter, data and its edge
-cargo adk new my-desk --template vision      # Document desk: perception on the device, a gated cloud describer
+cargo adk new my-site --template website     # AWP 2.0 website (Experimental): content, theme, charter, data, edge
+cargo adk new my-desk --template vision      # Document desk (Experimental): on-device perception, gated cloud describer
 
 # Compose addons with a template
 cargo adk new my-agent --template tools --addon telemetry --addon sessions
@@ -248,7 +259,12 @@ cargo run
 | `harness` | Governed harness agent: modes, approvals, a shell, `AGENTS.md` and skills, at the console or served |
 | `autonomous` | An agent that runs unattended: a rubric-graded goal and a schedule on the kernel, durable stores, an approval-gated side effect, a budget and the OS sandbox |
 | `website` | An AWP 2.0 site project and the edge binary that serves it |
-| `vision` | A Document desk: on-device readers and a cloud describer behind the egress gate |
+| `vision` | A Document desk: on-device readers and a cloud describer behind the egress gate. It turns on `vision-local`, so the first build downloads ONNX Runtime and compiles `oar-ocr-vl` on Candle |
+
+> **Note:** `cargo-adk` is Stable, and each crate a template builds on keeps its own tier:
+> `harness` and `autonomous` scaffold projects on Beta `adk-harness` and `adk-kernel`, and
+> `website` and `vision` on Experimental `adk-website`, `adk-site` and `adk-vision`. See
+> [STABILITY.md](STABILITY.md).
 
 **Enterprise patterns** — pre-composed, several capabilities already wired together.
 
@@ -287,6 +303,9 @@ checks an agent definition without building. `cargo adk templates` and
 
 ## Crates
 
+A crate whose purpose names no tier is Stable. [STABILITY.md](STABILITY.md) assigns every
+crate's tier and lists the features that carry a lower one.
+
 | Crate | Purpose | Key Features |
 |-------|---------|--------------|
 | `adk-core` | Foundational traits and types | `Agent`, `Tool`, `Llm`, `Content`, `Event`, `AdkError`, the governed tool path, agent identity, budgets, and durable runtime contracts |
@@ -296,22 +315,22 @@ checks an agent definition without building. `cargo adk templates` and
 | `adk-gemini` | Gemini client | Google Gemini API client with streaming and multimodal support |
 | `adk-gcp` | Shared Google Cloud plumbing | ADC credential caching, bounded REST transport, Vertex resource names, and LRO polling |
 | `adk-anthropic` | Anthropic client | Dedicated Anthropic API client with streaming, thinking, caching, citations, vision, PDF, pricing |
-| `adk-mistralrs` | Native local inference | mistral.rs v0.8 — **Gemma 4**, Qwen 3.5, Voxtral, ISQ/MXFP4 quantization, LoRA adapters |
+| `adk-mistralrs` | Native local inference (Beta) | mistral.rs v0.8 — **Gemma 4**, Qwen 3.5, Voxtral, ISQ/MXFP4 quantization, LoRA adapters |
 | `adk-tool` | Tool system and extensibility | Typed Rust tools, provider-native tools, MCP clients and server SDK, and Vertex AI Example Store |
 | `adk-devtools` | Coding-agent dev tools | `read_file`/`write_file`/`edit_file`/`glob`/`grep`/`bash` as a `DevToolset`, scoped to a sandboxed `Workspace` |
 | `adk-session` | Session and state management | In-memory, SQLite, PostgreSQL, Redis, MongoDB, Firestore, Neo4j, and Vertex AI backends; encrypted sessions; durable stores (spend, action, approval, audit, lease, run, schedule, governance) on every backend |
 | `adk-artifact` | Binary artifacts for agents | In-memory and GCS storage, versioning, MIME types, and image/PDF/video support |
 | `adk-memory` | Long-term memory | Semantic stores, Vertex AI Memory Bank, project isolation, and bi-temporal knowledge graphs |
-| `adk-payments` | Agentic commerce orchestration | ACP/AP2 adapters, canonical transaction kernel, durable journals, evidence-backed payment flows |
-| `awp-types` | AWP protocol types | AWP 2.0 site contract, keys, releases, capabilities, status, events, consent, charter and signals, with JSON Schemas; the AWP 1.x types — zero `adk-*` deps |
-| `adk-awp` | Agentic Web Protocol implementation | AWP 2.0 routes and version negotiation, capabilities as tools, signing and the static bundle, the verifier and conformance kit; the AWP 1.x routes behind `awp-v1` |
+| `adk-payments` | Agentic commerce orchestration (Beta) | ACP/AP2 adapters, canonical transaction kernel, durable journals, evidence-backed payment flows |
+| `awp-types` | AWP protocol types (Beta) | AWP 2.0 site contract, keys, releases, capabilities, status, events, consent, charter and signals, with JSON Schemas; the AWP 1.x types — zero `adk-*` deps |
+| `adk-awp` | Agentic Web Protocol implementation (Beta) | AWP 2.0 routes and version negotiation, capabilities as tools, signing and the static bundle, the verifier and conformance kit; the AWP 1.x routes behind `awp-v1` |
 | `adk-site` | Site pipeline (Experimental) | Content, the built-in and sandboxed external generators, the launch gate, signed releases and the site log, host adapters, migration, constant updates |
 | `adk-drivers` | Service drivers (Experimental) | DNS and registrar, email, analytics and search console, social and advertising, as kernel driver manifests with conformance suites |
 | `adk-website` | The AWP website product (Experimental) | Site kinds, the team of eight agents, onboarding, capability packs, playbooks, incidents, alarms, the weekly review and deployment shapes |
 | `adk-vision` | Local-first perception (Experimental) | Regions in source pixels with their transform chains, model manifests pinned by revision and SHA-256, detection, segmentation, document, embedding, description, tracking and editing traits with conformance suites, crop escalation and the egress gate |
 | `adk-vision-sam-codec` | Meta `sam-3.1` mask codec (Experimental, SAM License) | A Rust port of the mask codec in Meta's `@meta-sam/parser`, distributed under the SAM License rather than Apache-2.0; `adk-vision` reaches it through the opt-in `sam-codec` feature after recorded licence acceptance |
-| `adk-acp` | Agent Client Protocol integration | Official stable v1 client and server, one-shot and persistent sessions, streaming, cancellation, async permissions, client files and terminals, per-session MCP, and editor-facing ADK agents |
-| `adk-rag` | RAG pipeline | Document chunking, embeddings, vector search, reranking, 6 backends |
+| `adk-acp` | Agent Client Protocol integration (Beta) | Official stable v1 client and server, one-shot and persistent sessions, streaming, cancellation, async permissions, client files and terminals, per-session MCP, and editor-facing ADK agents |
+| `adk-rag` | RAG pipeline | Document chunking, embeddings, vector search, reranking; in-memory, Qdrant, LanceDB, pgvector and Agent Retrieval vector stores, and Vertex AI RAG Engine retrieval |
 | `adk-runner` | Agent execution runtime | Event streaming, session persistence, transfer enforcement, plugins, run budgets, spend and action ledgers, durable cancellation, `Runner::close` |
 | `adk-server` | Production API servers | REST and SSE, A2A, loopback-first security defaults, durable background runs and cron, webhook wake-ups, approvals, governance endpoints, and Gemini Enterprise Agent Engine runtime dispatch |
 | `adk-harness` | Governed harness agent (Beta) | `HarnessAgent` over `LlmAgent`: modes, standing approvals, host or OS-sandboxed `bash`, todos, `AGENTS.md`, skills, team members, plan graphs, durable goals |
@@ -321,7 +340,7 @@ checks an agent definition without building. `cargo adk templates` and
 | `adk-realtime` | Real-time voice & multimodal agents | OpenAI Realtime + Gemini Live, bidirectional audio, video frames, VAD, affective dialogue, server-side tools via `IntegratedRealtimeRunner` |
 | `adk-graph` | Graph-based workflows | LangGraph-style orchestration, state reducers, checkpointing (memory, SQLite, delta), durable resume, human-in-the-loop interrupts, subgraphs, `with_goto` routing, per-node retry and timeouts, time travel |
 | `adk-browser` | Browser automation | WebDriver tools for navigation, forms, screenshots, and PDF generation, with private-network and upload confinement |
-| `adk-computer-use` | Governed desktop automation | Deterministic graph over `computer-use-mcp`: parallel observation, digest-bound approval interrupts, single-executor mutation, verification; wire contracts + tamper-evident evaluation receipts |
+| `adk-computer-use` | Governed desktop automation (Beta) | Deterministic graph over `computer-use-mcp`: parallel observation, digest-bound approval interrupts, single-executor mutation, verification; wire contracts + tamper-evident evaluation receipts |
 | `adk-eval` | Agent evaluation | Test definitions, trajectory validation, LLM-judged scoring, rubrics |
 | `adk-guardrail` | Runtime validation | Input/output checks, PII redaction, and argument-level tool allow/deny/revision |
 | `adk-auth` | Access control | Role-based permissions, declarative scope-based security, SSO/OAuth, audit logging |
@@ -334,14 +353,14 @@ checks an agent definition without building. `cargo adk templates` and
 | `adk-action` | Action node types | 14 deterministic node types, `StandardProperties`, variable interpolation — the shared types behind `adk-graph`'s `ActionNodeExecutor` |
 | `adk-code` | Code execution substrate | Process, Docker, embedded runtimes, and Vertex AI Agent Engine managed sandboxes |
 | `adk-codeact-monty` | Python runtime for CodeAct (Experimental) | Pydantic Monty interpreter, sandboxed OS access, suspend and resume snapshots |
-| `adk-audio` | Audio processing | STT and TTS providers, Deepgram streaming, desktop capture and playback, VAD, ONNX models (Whisper, Moonshine, Kokoro) |
-| `adk-bench` | Benchmarking | Framework runtime performance against real LLM APIs, and cross-framework comparison with Python ADK |
+| `adk-audio` | Audio processing (Beta) | STT and TTS providers, Deepgram streaming, desktop capture and playback, VAD, ONNX models (Whisper, Moonshine, Kokoro) |
+| `adk-bench` | Benchmarking (Experimental) | Framework runtime performance against real LLM APIs, and cross-framework comparison with Python ADK |
 | `adk-deploy` | Deployment utilities | Targets, manifests, and Gemini Enterprise Agent Engine BYOC deployment |
 | `adk-rust-macros` | Procedural macros | `#[tool]` with `read_only`/`idempotent`/`concurrency_safe`/`long_running`/`lenient_args`, `#[entrypoint]` and `#[task]` for the functional API |
 | `cargo-adk` | Cargo subcommand | Project templates including the harness and Agent Engine BYOC, composable addons, eval runs, benchmarks, and deployment |
 | `adk-rust` | Umbrella crate | Re-exports every crate above behind tiered feature presets — the one dependency most projects need |
 
-> **Retired and extracted repos:** [adk-ui](https://github.com/zavora-ai/adk-ui) 3 builds on `adk-surface`'s `genui` feature with extension catalogs ([Agent-Drawn UI](docs/official_docs/surfaces/genui.md#extension-catalogs)); its 2.x line is retired. And [adk-studio](https://github.com/zavora-ai/adk-studio) is retired in favour of the workflow observer; [adk-playground](https://github.com/zavora-ai/adk-playground) holds more examples.
+> **Companion repos:** [adk-ui](https://github.com/zavora-ai/adk-ui) 3 builds on `adk-surface`'s `genui` feature with extension catalogs ([Agent-Drawn UI](docs/official_docs/surfaces/genui.md#extension-catalogs)); its 2.x line is retired. [adk-studio](https://github.com/zavora-ai/adk-studio) 3 designs, checks and runs agents and is in development against ADK-Rust 3.0 ([ADK Studio](docs/official_docs/studio/studio.md)); [adk-playground](https://github.com/zavora-ai/adk-playground) holds more examples.
 
 ## Performance
 
@@ -350,13 +369,15 @@ framework.
 
 | Framework | Cold Start | Agent Loop Overhead (mean) | Agent Loop Overhead (P95) | Peak RSS |
 |-----------|-----------|---------------------------|--------------------------|----------|
-| **ADK-Rust** | **109 ms** | **568 μs** | **615 μs** | ~15 MB |
-| Gemini Python SDK | 501 ms | 253 μs | 334 μs | 69.7 MB |
+| ADK-Rust | **109 ms** | 568 μs | 615 μs | **~15 MB** |
+| Gemini Python SDK | 501 ms | **253 μs** | **334 μs** | 69.7 MB |
 | LangGraph | 502 ms | 1,228 ms | 1,228 ms | 92.7 MB |
 
-Cold start is process launch to first API call. Overhead is turn time minus the LLM
-round trip, for one tool call on a fresh session. Apple M-series, macOS, June 2026. Run it
-yourself with `cargo adk bench --dry-run` to see the cost estimate first.
+Bold marks the best value in each column. Cold start is process launch to first API call.
+Overhead is turn time minus the LLM round trip, for one tool call on a fresh session. Apple
+M-series, macOS, June 2026. `cargo adk bench` is behind cargo-adk's `bench` feature: install it
+with `cargo install cargo-adk --features bench`, then run `cargo adk bench --dry-run` to see the
+cost estimate first.
 
 ### Long sessions
 
@@ -498,7 +519,7 @@ per-platform tool matrix and the CI cost tiers.
 
 | Project | What it is |
 |---------|------------|
-| [adk-studio](https://github.com/zavora-ai/adk-studio) | Visual agent builder, retired in favour of the [workflow observer](docs/official_docs/surfaces/workflow.md) (spec 3.3 §13 decision 12) |
+| [adk-studio](https://github.com/zavora-ai/adk-studio) | 3.x: designs, checks and runs agents — a project is two files that a canvas, the `adk-studio` CLI and an MCP server for coding agents edit; in development against ADK-Rust 3.0 ([ADK Studio](docs/official_docs/studio/studio.md)). 1.x is at the `v1.0.1` tag |
 | [adk-ui](https://github.com/zavora-ai/adk-ui) | 3.x: extension catalogs for `adk-surface`'s `genui` — charts, metrics, pages and scenes; 2.x is for ADK-Rust 2 only |
 | [adk-playground](https://github.com/zavora-ai/adk-playground) | Working examples, and a hosted playground |
 

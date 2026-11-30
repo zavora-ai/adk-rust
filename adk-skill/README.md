@@ -6,6 +6,9 @@ AgentSkills parser, index, matcher, and runtime injection helpers for ADK-Rust.
 [![Documentation](https://docs.rs/adk-skill/badge.svg)](https://docs.rs/adk-skill)
 [![License](https://img.shields.io/crates/l/adk-skill.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-skill` is the engine for **specification-driven agent skills**, implementing the [**agentskills.io**](https://agentskills.io) specification. It discovers, parses, indexes, and selects skills defined as Markdown with YAML frontmatter, and injects the selected instructions into an agent's context.

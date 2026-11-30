@@ -7,6 +7,9 @@ Agentic Web Protocol (AWP) implementation for [ADK-Rust](https://github.com/zavo
 [![License](https://img.shields.io/crates/l/adk-awp.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 [![AWP](https://img.shields.io/badge/AWP-agenticwebprotocol.com-0F8A8A)](https://agenticwebprotocol.com)
 
+> **Stability:** Beta — AWP 2.0's normative text is not yet published. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 `adk-awp` provides AWP protocol types, route registration, middleware, rate
 limiting, consent, events, health monitoring, and business context management.
 Applications provide the agent-specific A2A dispatcher and protect management

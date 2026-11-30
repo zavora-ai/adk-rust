@@ -9,6 +9,10 @@ durable-run machinery of `adk-core` and `adk-server`
 [![Documentation](https://docs.rs/adk-kernel/badge.svg)](https://docs.rs/adk-kernel)
 [![License](https://img.shields.io/crates/l/adk-kernel.svg)](https://github.com/zavora-ai/adk-rust/blob/main/LICENSE)
 
+> **Stability:** Beta — new in 3.0.0, and its process model, wake sources and control plane are
+> still taking shape in use. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## What it is
 
 The kernel is a background program, started with `adk-rust up`, that keeps your agents

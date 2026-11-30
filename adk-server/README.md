@@ -6,6 +6,9 @@ HTTP server and A2A protocol for Rust Agent Development Kit (ADK-Rust) agents.
 [![Documentation](https://docs.rs/adk-server/badge.svg)](https://docs.rs/adk-server)
 [![License](https://img.shields.io/crates/l/adk-server.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-server` provides HTTP infrastructure for the Rust Agent Development Kit ([ADK-Rust](https://github.com/zavora-ai/adk-rust)):
@@ -47,7 +50,7 @@ No feature is enabled by default.
 | `google-triggers` | `ServerBuilder::with_google_push`: Google Pub/Sub push (`POST /triggers/pubsub/{name}`) and Eventarc CloudEvents (`POST /triggers/eventarc/{name}`) that verify Google-signed OIDC tokens (issuer, audience, service-account allowlist, cached JWKS) and enqueue one durable run per message id |
 | `approvals` | `ServerBuilder::with_approval_service`: the `/api/approvals` inbox, `spawn_approval_ticker`, and `WebhookApprovalNotifier` |
 | `mcp` | `mcp::McpAgentHost`: agents served over MCP (stdio and Streamable HTTP), each call a durable run followed as an MCP task, held calls asked as elicitations and decided through the approval inbox; `RequestContextCallers` for the server's identity layer (implies `background`; experimental; [Serve an agent over MCP](../docs/official_docs/mcp/agent-server.md)) |
-| `openai-webhooks` | `OpenAIWebhookHandler` for OpenAI background-task completion events |
+| `openai-webhooks` | `OpenAIWebhookHandler` for OpenAI background-task completion events: it verifies the Standard Webhooks headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`) over the raw body, answers `401` to a delivery that fails, and broadcasts each delivery once; `OpenAIWebhookHandler::new` returns `Result` and takes the `whsec_` secret |
 | `yaml-agent` | `AgentConfigLoader` and `HotReloadWatcher` for YAML agent definitions |
 | `agent-registry` | The agent registry REST API, `registry::registry_router(store, extractor)`: every request authenticates through a `RequestContextExtractor`, and only a card's owner updates or deletes it |
 | `agent-engine` | The Gemini Enterprise Agent Platform (ReasoningEngine) dispatch surface and `serve_agent_engine` |

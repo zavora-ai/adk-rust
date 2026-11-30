@@ -5,6 +5,9 @@
 and the `adk-code` executors take any client, so a remote provider is a configuration choice,
 not a different code path.
 
+> **Note:** `remote-e2b`, `remote-daytona` and `remote-modal` are **Beta** inside the Stable
+> crate ([STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md#feature-carve-outs)): their live tests run in no CI job.
+
 | Provider | Feature | Isolation | API |
 |----------|---------|-----------|-----|
 | [E2B](https://e2b.dev) | `remote-e2b` | Firecracker microVM | REST control plane ([OpenAPI](https://github.com/e2b-dev/E2B/blob/main/spec/openapi.yml)) plus the in-VM `envd` daemon: files over HTTP ([envd.yaml](https://github.com/e2b-dev/E2B/blob/main/spec/envd/envd.yaml)), processes over the [Connect protocol](https://connectrpc.com/docs/protocol/) ([process.proto](https://github.com/e2b-dev/E2B/blob/main/spec/envd/process/process.proto)) |

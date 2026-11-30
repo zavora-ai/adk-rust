@@ -7,6 +7,9 @@ LLM inference inside your process, without a separate server such as Ollama.
 [![Documentation](https://docs.rs/adk-mistralrs/badge.svg)](https://docs.rs/adk-mistralrs)
 [![License](https://img.shields.io/crates/l/adk-mistralrs.svg)](../LICENSE)
 
+> **Stability:** Beta — real-model inference runs in the nightly tier (`mistralrs-inference`), not on pull requests. See
+> [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 The crate uses mistral.rs 0.8 from crates.io, whose loaders cover Gemma 4, Qwen 3.5, Voxtral,
 Llama 4, GPT-OSS, and the other architectures listed under [Supported models](#supported-models).
 

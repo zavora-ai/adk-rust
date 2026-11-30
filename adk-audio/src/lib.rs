@@ -42,6 +42,12 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## Stability
+//!
+//! Beta — the local ONNX TTS backends are untested, `MlxTtsProvider` does not synthesize yet, and
+//! MLX Whisper is new. See
+//! [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 pub mod codec;
 pub mod error;

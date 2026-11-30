@@ -6,6 +6,9 @@ Core traits and types for ADK-Rust agents, tools, sessions, and events.
 [![Documentation](https://docs.rs/adk-core/badge.svg)](https://docs.rs/adk-core)
 [![License](https://img.shields.io/crates/l/adk-core.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-core` provides the foundational abstractions for [ADK-Rust](https://github.com/zavora-ai/adk-rust). Every other ADK crate builds on the traits and types it defines:

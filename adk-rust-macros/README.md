@@ -6,6 +6,9 @@ Procedural macros for ADK-Rust: `#[tool]` for tool definitions, and `#[entrypoin
 [![Documentation](https://docs.rs/adk-rust-macros/badge.svg)](https://docs.rs/adk-rust-macros)
 [![License](https://img.shields.io/crates/l/adk-rust-macros.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 | Macro | Generates | Used with |

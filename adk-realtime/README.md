@@ -6,6 +6,9 @@ Real-time bidirectional audio streaming for Rust Agent Development Kit (ADK-Rust
 [![Documentation](https://docs.rs/adk-realtime/badge.svg)](https://docs.rs/adk-realtime)
 [![License](https://img.shields.io/crates/l/adk-realtime.svg)](../LICENSE)
 
+> **Stability:** Stable — follows semantic versioning, so breaking changes wait for the next major
+> release. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
+
 ## Overview
 
 `adk-realtime` connects voice agents to real-time streaming APIs. It offers a low-level session

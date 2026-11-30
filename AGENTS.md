@@ -313,9 +313,9 @@ adk-acp/           Agent Client Protocol: ACP agents as tools, and ADK agents se
 ### Excluded from workspace
 
 ```
-adk-studio/      Retired in favour of adk-surface's workflow observer
-                 (docs/official_docs/surfaces/workflow.md).
-                 Repo: https://github.com/zavora-ai/adk-studio
+adk-studio/      Studio 3: designs, checks and runs agents over two project files, in
+                 development against ADK-Rust 3.0 (docs/official_docs/studio/studio.md).
+                 1.x is at the v1.0.1 tag. Repo: https://github.com/zavora-ai/adk-studio
 
 adk-ui/          Extension catalogs for genui (spec 3.3 decision 11, amended): charts,
                  metrics, pages and scenes on `Catalog::extend`. It owns no render tool,
@@ -580,6 +580,9 @@ DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
 - When making a change that adds or changes an API, ensure that `docs/official_docs/` is up to date.
 - Documented examples (Cargo snippets, feature names, and package/example references in `README.md` and `docs/official_docs/`) are validated in CI by `scripts/check-doc-examples.sh` against `cargo metadata`. The PR tier compiles the standalone example workspaces and cargo-adk templates, so if you change a public API, keep those in sync.
 - Update the crate's `README.md` if capabilities changed.
+- A crate's tier lives in `STABILITY.md` and in the `> **Stability:**` label under its README's
+  badges; change both together. `scripts/check-stability-labels.sh` (in `doc-gates`) fails when
+  they disagree or a publishable crate is missing from the table.
 - Keep `AGENTS.md` under 60 KB — agent harnesses truncate larger instruction files. Detail about a
   crate belongs in its README, and about a feature in `adk-rust/Cargo.toml`.
 - Add a changelog fragment under `changelog.d/` for user-facing changes (`<section>.<slug>.md`,

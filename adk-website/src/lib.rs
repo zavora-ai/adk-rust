@@ -57,6 +57,11 @@
 //! let charter = personal.draft_charter(&team, &inputs);
 //! assert!(charter.validate().is_ok());
 //! ```
+//!
+//! ## Stability
+//!
+//! Experimental — new in 3.0.0 (spec 3.5), and its API may change while the spec lands. See
+//! [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 #![warn(missing_docs)]
 

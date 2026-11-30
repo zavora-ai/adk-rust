@@ -92,6 +92,11 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## Stability
+//!
+//! Beta — new in 3.0.0, and its process model, wake sources and control plane are still taking
+//! shape in use. See [STABILITY.md](https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md).
 
 #![deny(missing_docs)]
 
