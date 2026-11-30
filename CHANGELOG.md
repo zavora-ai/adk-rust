@@ -11768,6 +11768,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   place in the run store's lock queue, so the roster read behind it never returned and the run
   never ended. The feed is now read on a task of its own.
 
+- **Anthropic streams accept `event:` lines without a space after the colon**
+  (`adk-anthropic`): the SSE grammar makes that space optional, and some
+  Anthropic-compatible endpoints omit it. Every event of such a stream came out as an
+  unknown event, and the stream ended without `message_stop`.
+
+- **OpenRouter keeps a tool call whose arguments are not valid JSON** (`adk-model`): a
+  nonstreaming Chat Completions response dropped such a call and reported a completed turn with
+  only its valid siblings. The call now arrives marked as having invalid arguments, as it does on
+  the streaming and Responses paths, so the agent answers it with an error and the model can send
+  it again.
+
 ## [2.3.0] - 2026-10-09
 
 ### Breaking
