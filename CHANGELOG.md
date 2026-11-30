@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.0.0] - 2026-11-29
+## [3.0.0] - 2026-11-30
 
 ### Highlights
 
@@ -1736,6 +1736,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `OpenAIWebhookHandler::validate_signature` is removed; `verify(&WebhookHeaders, body)`
   replaces it, and `with_verifier` takes a `WebhookVerifier` for a rotating secret or another
   tolerance. See the [migration guide](docs/official_docs/migration/2.x-to-3.0.md#adk-server).
+
+- **`InteractionStatus` is `#[non_exhaustive]` and reads unknown statuses** (`adk-gemini`,
+  `interactions`): `RequiresContinuation` (a long-decode hop at its output cap, terminal) and
+  `Unknown` (a status a later API revision adds) are added. `Interaction` and
+  `CreateInteractionRequest` gain a `continuation_token` field, and
+  `InteractionBuilder::continuation_token` sets it. The `gemini-interactions` transport ends a
+  `requires_continuation` turn with `FinishReason::MaxTokens`.
+
+- **`StepDelta` follows the documented stream** (`adk-gemini`, `interactions`): the
+  `StepDelta::FunctionCall` variant, a delta shape the Interactions API does not send, is
+  removed; `ArgumentsDelta`, `ThoughtSignature`, `ThoughtSummary`, `Image`, `Audio`, `Document`
+  and `Video` are added, and the enum is `#[non_exhaustive]`.
+  `InteractionSseEvent::InteractionStatusUpdate` gains a `continuation_token` field.
+
+- **`ThinkingLevel` is `#[non_exhaustive]` and adds `XHigh`** (`adk-gemini`, `adk-model`): the
+  `xhigh` level runs on `gemini-4-neon` and `gemini-4-hydrogen`. `adk_core::Effort` has no level
+  above `High`, so `XHigh` is set through `ThinkingConfig::with_thinking_level`.
+
+- **`adk-mistralrs` conversion and configuration API** (`adk-mistralrs`):
+  - `convert::tools_to_mistralrs` takes `&adk_core::ToolDeclarations` and returns
+    `Vec<mistralrs::Tool>`; `convert::content_to_message` and the `extract_tool_*` helpers are
+    removed.
+  - `ModelSource` has a `HuggingFaceGguf` variant, `MistralRsConfig` has `max_num_seqs` and
+    `enable_thinking`, and `McpServerConfig` has `allowed_tools`, so exhaustive matches and
+    struct literals need updating.
+  - A `DeviceConfig` with a `device_map`, a `Device::Cuda` or `Device::Metal` the build lacks,
+    `Device::Cuda(n)` with `n > 0` as the only device, or PagedAttention on the CPU now fails to
+    load instead of being ignored; ISQ on a GGUF source fails instead of being ignored.
+  - `MistralRsVisionModel`, `MistralRsAdapterModel` and `MistralRsEmbeddingModel` reject GGUF
+    sources.
+  - Deprecated: `MistralRsConfig::mcp_config` and `mcp_client`, `DeviceConfig::device_map` and
+    `with_map`, `McpServerSource::WebSocket`, `McpServerConfig::websocket` and `resources`,
+    `McpClientConfig::auto_register_tools`, `tool_timeout_secs`, `max_concurrent_calls` and
+    their setters, and `McpToolInfo`.
 
 ### Security
 
@@ -7880,6 +7914,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `OpenAIClient` and `OpenAIConfig`, so an agent on the Responses API needs no
   `adk_model::openai::` path.
 
+- **Anthropic task budgets** (`adk-anthropic`, `adk-model`): `OutputConfig::with_task_budget` and
+  `TaskBudget` carry `output_config.task_budget`, a token ceiling the model sees and paces itself
+  against, and add the `task-budgets-2026-03-13` beta. `AnthropicConfig::with_task_budget` sets one
+  for every request of a client.
+
+- **Gemini 4 Neon** (`adk-model`, `adk-gemini`, `adk-eval`): `gemini-4-neon` is catalogued as a
+  flagship model and priced at $3.00 input, $15.00 output and $0.15 cached input per million
+  tokens. Gemini 4 Carbon and Argon are priced at $4.00, $20.00 and $0.20 from 2026-12-01 in
+  `adk-gemini` (`GeminiPricing::for_model_id_on` takes the date) and `adk-eval`, as they already
+  were in `adk-model`.
+
+- **Gemini finish reasons `CONTINUATION`, `MISSING_THOUGHT_SIGNATURE` and
+  `MALFORMED_RESPONSE`** (`adk-gemini`, `adk-model`): `FinishReason` adds `Continuation`,
+  `MissingThoughtSignature` and `MalformedResponse`; `GeminiModel` reports `Continuation` as
+  `FinishReason::MaxTokens` and the other two as `FinishReason::Other`.
+
+- **Layer ranges across GPUs, and GGUF from the Hugging Face Hub** (`adk-mistralrs`):
+  `DeviceConfig` layer ranges map onto mistral.rs's device mapping, and model loading rejects
+  ranges that are empty, overlap, leave a gap, mix CUDA and Metal, or end past the model's last
+  layer (read from `config.json` or GGUF metadata). `DeviceConfig::validate` runs the checks that
+  need no model. `ModelSource::huggingface_gguf` and `MistralRsModel::from_hf_gguf` load a GGUF
+  file from a Hub repository.
+
+- **MCP servers as governed toolsets for local models** (`adk-mistralrs`, feature `mcp`):
+  `McpClientConfig::connect` connects each enabled stdio or Streamable HTTP server as an
+  `adk-tool` `McpToolset` named after the server, with `allowed_tools` and `tool_prefix`, for an
+  `LlmAgent`. Every MCP call goes through `adk_core::authorize_tool_call`; mistral.rs's own MCP
+  client, which runs tools inside the engine, is not used.
+
+- **Tool calling on local mistral.rs models** (`adk-mistralrs`): `MistralRsModel`,
+  `MistralRsVisionModel` and `MistralRsAdapterModel` declare the request's tools to the model,
+  send earlier calls and results back as `tool_calls` and `tool` messages with their call IDs,
+  and turn tool calls in replies, parallel calls included, into `Part::FunctionCall`s, streamed
+  or not. An `LlmAgent` runs them on the governed tool path. Malformed arguments keep the call,
+  marked with `adk_core::invalid_tool_arguments`.
+
+- **Generation settings and reasoning on mistral.rs models** (`adk-mistralrs`): the request's
+  `temperature`, `top_p`, `top_k`, `max_output_tokens`, `stop_sequences` and penalties apply
+  over the `MistralRsConfig` defaults, and `reasoning_content` becomes `Part::Thinking`. `MistralRsConfig::enable_thinking` and
+  `max_num_seqs` are new; `seed`, `top_logprobs` and `response_modalities` fail with
+  `model.unsupported_config`.
+
 ### Changed
 
 - **Any page may read the A2A agent card** (`adk-server`): as a2a-go serves it, `/.well-known/agent-card.json` and `/.well-known/agent.json` answer a CORS preflight (`GET`, `OPTIONS` with `Content-Type`, for a day) and echo the requesting page's `Origin` with credentials, or `*` without one. The origin guard no longer refuses cross-origin reads of the card; the host guard still refuses a rebinding `Host`, and every other route keeps `SecurityConfig::allowed_origins`.
@@ -8557,6 +8633,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one kill switch mirrored over the governance store (`SiteStores::governance`). A new gate,
   `website_replicas_tests`, runs the release chain across two runtimes over one SQLite or
   PostgreSQL database.
+
+- **Anthropic requests ask for 64,000 output tokens by default, and 128,000 at `xhigh` or `max`
+  effort** (`adk-model`): thinking counts toward `max_tokens`, and a `max`-effort turn on Claude
+  Fable 5.2, Opus 5.5 or Sonnet 5.5 spent a whole 64,000-token cap on thinking and stopped with
+  `max_tokens` before answering. The defaults apply to Claude 5, Opus 4.6 to 4.8 and Sonnet 4.6;
+  earlier Claude 4 models keep 32,000. `AnthropicConfig::with_max_tokens` and a request's
+  `max_output_tokens` still set the cap, and a budget's worst-case cost estimate follows the
+  larger default. `ANTHROPIC_DEFAULT_MAX_TOKENS` is now 64,000; `ANTHROPIC_CLAUDE_4_MAX_TOKENS`,
+  `ANTHROPIC_DEEP_EFFORT_MAX_TOKENS` and `anthropic_deep_effort_max_tokens` are new.
+
+- **`Effort::XHigh` and `Effort::Max` send a task budget** (`adk-model`): `max_tokens` is
+  invisible to the model, and a turn at either level thought through a 128,000-token cap, ending
+  with no answer or a cut-off one. The client now sends half of `max_tokens` as
+  `output_config.task_budget` at those levels on models that accept one; the `max` request
+  answered within it in under four minutes.
+  `AnthropicConfig::without_automatic_task_budget` turns it off.
+
+- **A turn that runs out of output tokens while thinking says so** (`adk-agent`, `adk-model`):
+  `model.empty_response` with finish reason `MaxTokens` names the limit and the two fixes, and
+  Anthropic usage reports `thinking_token_count`.
+
+- **Anthropic streams wait 10 minutes for data, not 30 seconds** (`adk-anthropic`,
+  `adk-model`): a stream that sent nothing for 30 seconds failed with a timeout, which a model
+  thinking at high effort reaches before its first token. The default now matches the idle
+  bound of the other provider clients; `AnthropicClient::with_timeouts` and
+  `Anthropic::with_http_timeouts` still set another.
+
+- **`GeminiModel` applies the Gemini 4 request rules before sending** (`adk-model`,
+  `adk-gemini`, `adk-cli`): on `gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon` and
+  `gemini-4-hydrogen` the `minimal` thinking level, `cached_content` and sampling parameters
+  fail with `model.gemini.thinking_level_unsupported`, `model.gemini.explicit_cache_unsupported`
+  and `model.gemini.sampling_unsupported`; Carbon and Argon also refuse `xhigh` and, on a
+  non-streaming `generateContent` call, `max_output_tokens` above 32,768
+  (`model.gemini.output_cap_exceeded`). `GeminiModel::supports_explicit_cache` reports whether
+  a model takes an explicit cache, `create_cached_content` refuses one on Gemini 4, and the
+  harness creates no explicit cache for a Gemini 4 model.
+
+- **Current Gemini TTS model, Interactions targets and Antigravity agent** (`adk-audio`,
+  `adk-model`, `adk-gemini`): `GeminiTts` and `GEMINI_TTS_DEFAULT` use `gemini-3.8-flash-tts`,
+  since `gemini-3.1-flash-tts-preview` shuts down on 2026-12-18. The `gemini-interactions`
+  allowlist matches Google's supported list: it adds the Gemini 4 models, `gemini-3-flash-preview`,
+  the Gemini 2.5 models, the image and TTS models, `gemma-4-31b-it`, `gemma-4-26b-a4b-it`,
+  `lyria-3.5` and the `antigravity-preview-09-2026` agent, and drops the shut-down
+  `deep-research-pro-preview-12-2025`. `InteractionBuilder::antigravity()` targets
+  `antigravity-preview-09-2026`, which runs in the background and takes function tools; its
+  local tools take PascalCase parameters.
+
+- **Stability tiers match the code** (`STABILITY.md`): four crates leave Stable, two join it, and the
+  features that carry a lower tier than their crate are listed. Every crate's README, and so
+  its crates.io page, opens with its tier, and `scripts/check-stability-labels.sh` keeps the
+  labels and `STABILITY.md` in step.
+  - `adk-audio`, Stable → Beta: the local ONNX TTS backends are untested, `MlxTtsProvider`
+    does not synthesize, and MLX Whisper is new.
+  - `adk-mistralrs`, Stable → Beta: no CI job runs real-model inference.
+  - `adk-payments`, Stable → Beta: AP2 is `v0.1-alpha` and the ACP extensions a draft;
+    `wallet` and its `sqlite`, `postgres` and `redis` stores are Experimental.
+  - `adk-bench`, Stable → Experimental: the `tau2` and `bfcl` adapters are placeholders.
+  - `adk-gcp`, Beta → Stable: the Vertex backends of session, memory, RAG, eval, code,
+    telemetry and artifact consume it, and `adk-tool` exposes its `LroPoller`.
+  - `adk-devtools`, Beta → Stable: its tool surface held through 2.0, 2.3 and 3.0.
+  - Beta inside Stable crates: `adk-sandbox`'s `sandbox-windows`, `remote-e2b`,
+    `remote-daytona` and `remote-modal`, and `adk-code`'s `vertex-sandbox`.
+  - Experimental inside Stable crates: `adk-code`'s `embedded-python`, and `adk-tool`'s
+    `mcp-server` and `code-embedded-python`.
+  - Alpha backends: `adk-memory`'s `redis-memory`, `mongodb-memory` and `neo4j-memory`.
+  - `adk-rust`, `adk-cli` and `cargo-adk` stay Stable for their own API; each crate they
+    re-export, run or scaffold keeps its own tier.
+
+- **`adk-surface` ships `THIRD-PARTY-NOTICES.md`** (`adk-surface`): the crate's prebuilt web
+  home bundles React, three.js, the unified/remark Markdown stack and the Geist fonts; the
+  notices file lists every package in that bundle with its version, license and license text,
+  the SIL OFL-1.1 text the fonts require included. `npm run notices` in `adk-surface/web`
+  regenerates it, and `npm run verify` fails when a dependency change leaves it stale. The
+  crate's own license stays Apache-2.0.
 
 ### Fixed
 
@@ -11580,6 +11730,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   present and otherwise downloads only `tokenizer.json` from the matching `openai/whisper-*`
   Hugging Face repository based on `config.json` `n_vocab`, unblocking the default
   `mlx-community/whisper-large-v3-turbo` checkpoint.
+
+- **`FileWatchTrigger` ignores reads** (`adk-agent`): on Linux, `notify` 9 delivers every
+  open and close of a watched path as an `Access` event, which fired file-change triggers and
+  woke kernel `Wake::FileChange` processes that nothing had written to.
+
+- **Streamed Gemini Interactions turns keep all their content** (`adk-gemini`, `adk-model`,
+  `gemini-interactions`): a function call's arguments are read from `arguments_delta` fragments
+  and its name and id from its `step.start`; a `model_output` step's first content on
+  `step.start` reaches the turn; thought signatures on `step.start` or in a `thought_signature`
+  delta, and `thought_summary` text, arrive as `Part::Thinking`. A short reply or a tool call
+  no longer ends the turn with `model.empty_response`, and the closing `data: [DONE]` ends the
+  `InteractionBuilder::stream` stream instead of failing it.
+
+- **mistral.rs loading does what its configuration says** (`adk-mistralrs`):
+  - GGUF sources load through mistral.rs's GGUF loader instead of the safetensors one, so
+    `MistralRsModel::from_gguf` and `adk-rust --provider mistralrs --model <file>.gguf` work.
+  - `Device::Cpu` forces the CPU in a GPU build, `Device::Cuda` and `Device::Metal` fail when
+    the build lacks the device, and `dtype` applies.
+  - `num_ctx` sets the memory plan of automatic placement and the PagedAttention KV-cache size,
+    instead of the number of concurrent sequences.
+  - The embedding model examples use `google/embeddinggemma-300m`, which exists on the Hub.
+
+- **Streamed mistral.rs turns end with a complete response** (`adk-mistralrs`): a streamed turn
+  ends with one non-partial response carrying the whole content, the finish reason and the
+  token usage of the final chunk. Engine errors end the stream as `Err` items with
+  `model.mistralrs.*` codes instead of being dropped, and a stream that closes early ends with
+  `model.mistralrs.unfinished_stream`.
+
+- **Proxied bubblewrap sandboxes no longer fail at start** (`adk-sandbox`): under
+  `NetworkAccess::Proxied` the listener helper raised the sandbox's loopback interface, and when
+  it ran before bubblewrap's own setup bubblewrap exited with `loopback: Failed RTM_NEWADDR` and
+  the program never ran. The helper now waits for bubblewrap to bring loopback up.
+
+- **`--output json` no longer stalls on a kernel-hosted harness** (`adk-surface`): the JSON run
+  read the session's feed and the roster from one loop, and a feed read left half-way kept its
+  place in the run store's lock queue, so the roster read behind it never returned and the run
+  never ended. The feed is now read on a task of its own.
 
 ## [2.3.0] - 2026-10-09
 
