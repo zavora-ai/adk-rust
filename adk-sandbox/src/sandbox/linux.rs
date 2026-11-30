@@ -49,9 +49,9 @@
 //! `Proxied` (feature `egress-proxy`) keeps `--unshare-net` and places the egress proxy's
 //! listener inside the call's network namespace: bubblewrap reports the sandbox's process id on
 //! [`INFO_FD`] and holds the program on [`BLOCK_FD`]; a short-lived helper joins the sandbox's
-//! user and network namespaces, brings up its loopback interface, opens the listening socket on
-//! `127.0.0.1:<port>` and passes it back; the call's [`CallProxy`] serves it, and only then is
-//! the program released. When any step fails the program is released with no listener, so it
+//! user and network namespaces, waits for bubblewrap to bring up loopback, opens the listening
+//! socket on `127.0.0.1:<port>` and passes it back; the call's [`CallProxy`] serves it, and only
+//! then is the program released. When any step fails the program is released with no listener, so it
 //! reaches nothing. Without `egress-proxy`, `Proxied` is refused with
 //! [`SandboxError::Unenforceable`].
 //!
@@ -520,7 +520,7 @@ mod namespace {
                 {
                     return Err(std::io::Error::last_os_error());
                 }
-                loopback_up()?;
+                wait_for_loopback()?;
                 let listener = bind_loopback(port)?;
                 send_fd(child_fd, listener)
             });
@@ -534,8 +534,16 @@ mod namespace {
         Ok(std::net::TcpListener::from(fd))
     }
 
-    /// Sets `lo` up in the current network namespace.
-    unsafe fn loopback_up() -> std::io::Result<()> {
+    /// Waits until bubblewrap has brought `lo` up in the current network namespace.
+    ///
+    /// bubblewrap reports its child's process id before that child configures loopback, and
+    /// adds `127.0.0.1` exclusively: an interface this helper raised first already carries
+    /// the address, and bubblewrap then exits with `loopback: Failed RTM_NEWADDR`. The helper
+    /// therefore changes nothing and binds only once bubblewrap's own setup shows as `IFF_UP`.
+    unsafe fn wait_for_loopback() -> std::io::Result<()> {
+        // bubblewrap raises the interface within milliseconds; the bound covers a loaded host.
+        const ATTEMPTS: u32 = 2_500;
+        const PAUSE: libc::timespec = libc::timespec { tv_sec: 0, tv_nsec: 2_000_000 };
         // SAFETY: a zeroed `ifreq` is a valid value; the name is NUL-terminated.
         unsafe {
             let socket = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
@@ -546,14 +554,20 @@ mod namespace {
             for (slot, byte) in request.ifr_name.iter_mut().zip(b"lo\0") {
                 *slot = *byte as libc::c_char;
             }
-            let mut result = libc::ioctl(socket, libc::SIOCGIFFLAGS as _, &raw mut request);
-            if result != -1 {
-                request.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
-                result = libc::ioctl(socket, libc::SIOCSIFFLAGS as _, &raw const request);
+            let mut outcome = Err(std::io::Error::from_raw_os_error(libc::ETIMEDOUT));
+            for _ in 0..ATTEMPTS {
+                if libc::ioctl(socket, libc::SIOCGIFFLAGS as _, &raw mut request) == -1 {
+                    outcome = Err(std::io::Error::last_os_error());
+                    break;
+                }
+                if request.ifr_ifru.ifru_flags & libc::IFF_UP as libc::c_short != 0 {
+                    outcome = Ok(());
+                    break;
+                }
+                libc::nanosleep(&raw const PAUSE, std::ptr::null_mut());
             }
-            let error = std::io::Error::last_os_error();
             libc::close(socket);
-            if result == -1 { Err(error) } else { Ok(()) }
+            outcome
         }
     }
 
