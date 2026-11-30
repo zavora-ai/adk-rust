@@ -310,6 +310,14 @@ where
         )));
     };
 
+    // A field's value starts after the colon, less one optional space, so `event:name` and
+    // `event: name` name the same event.
+    let event_type = match event_type.strip_prefix("event:") {
+        Some(name) => format!("event: {}", name.strip_prefix(' ').unwrap_or(name)),
+        None => event_type.to_string(),
+    };
+    let event_type = event_type.as_str();
+
     // Handle multiple data lines (SSE spec allows this)
     let data_lines: Vec<&str> = event_text
         .lines()
@@ -556,6 +564,23 @@ mod tests {
         let event = sse_stream.next().await.unwrap();
 
         assert!(matches!(event, Ok(MessageStreamEvent::Ping)));
+    }
+
+    #[tokio::test]
+    async fn an_event_field_without_a_space_names_the_same_event() {
+        let data =
+            b"event:message_stop\ndata:{\"type\":\"message_stop\"}\n\nevent:ping\ndata:{}\n\n";
+        let stream = Box::pin(stream::once(async { Ok(Bytes::from_static(data)) }));
+
+        let events: Vec<_> = Box::pin(process_sse(stream)).collect().await;
+
+        assert_eq!(
+            events.into_iter().collect::<Result<Vec<_>>>().unwrap(),
+            vec![
+                MessageStreamEvent::MessageStop(MessageStopEvent::new()),
+                MessageStreamEvent::Ping
+            ]
+        );
     }
 
     #[tokio::test]
