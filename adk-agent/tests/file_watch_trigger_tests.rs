@@ -89,7 +89,9 @@ async fn reading_a_watched_file_is_not_a_change() {
     std::fs::write(&file, "before").unwrap();
     let trigger = FileWatchTrigger::new(dir.path(), "*.txt").unwrap();
     let mut events = trigger.subscribe().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // FSEvents replays the file's creation to a watcher that starts just after it, so the
+    // stream is drained until it is quiet before the read.
+    while tokio::time::timeout(Duration::from_millis(500), events.next()).await.is_ok() {}
 
     std::fs::read(&file).unwrap();
     std::fs::read_dir(dir.path()).unwrap().count();
