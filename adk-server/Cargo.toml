@@ -51,7 +51,7 @@ a2a-protocol-types = { version = "0.15", optional = true }
 # Optional: YAML agent definition parsing
 serde-saphyr = { workspace = true, optional = true }
 # Optional: filesystem watcher for hot reload
-notify = { version = "8", optional = true }
+notify = { version = "9", optional = true }
 # Optional: environment variable interpolation in YAML configs
 regex = { workspace = true, optional = true }
 # Optional: HMAC-SHA256 signature validation for webhooks

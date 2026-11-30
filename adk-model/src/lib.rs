@@ -268,7 +268,10 @@ pub use muse::{
 #[cfg(feature = "ollama")]
 pub use ollama::{OllamaConfig, OllamaModel};
 #[cfg(feature = "openai")]
-pub use openai::{AzureConfig, AzureOpenAIClient, OpenAIClient, OpenAIConfig, ReasoningEffort};
+pub use openai::{
+    AzureConfig, AzureOpenAIClient, OpenAIClient, OpenAIConfig, OpenAIResponsesClient,
+    OpenAIResponsesConfig, ReasoningEffort,
+};
 #[cfg(feature = "openai")]
 pub use openai_compatible::{OpenAICompatible, OpenAICompatibleConfig, ReasoningReplayField};
 #[cfg(feature = "opencode")]

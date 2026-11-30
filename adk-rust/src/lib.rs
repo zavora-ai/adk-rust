@@ -1627,7 +1627,9 @@ pub mod prelude {
 
     // Model providers (when specific features are enabled)
     #[cfg(feature = "openai")]
-    pub use crate::model::openai::{OpenAIClient, OpenAIConfig};
+    pub use crate::model::openai::{
+        OpenAIClient, OpenAIConfig, OpenAIResponsesClient, OpenAIResponsesConfig,
+    };
 
     #[cfg(feature = "openrouter")]
     pub use crate::model::openrouter::{
