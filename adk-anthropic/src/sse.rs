@@ -327,7 +327,15 @@ where
 
     let event_data = data_lines.join("\n");
 
-    Ok(Some((parser(event_type, &event_data), rest)))
+    // The SSE grammar makes the space optional — `event:ping` and `event: ping` name
+    // the same event — and Anthropic-compatible endpoints differ in which they send.
+    // The parsers match the spelling with the space.
+    let event_type = match event_type.strip_prefix("event:") {
+        Some(name) if !name.starts_with(' ') => format!("event: {name}"),
+        _ => event_type.to_string(),
+    };
+
+    Ok(Some((parser(&event_type, &event_data), rest)))
 }
 
 fn parse_standard_event(event_type: &str, event_data: &str) -> Result<MessageStreamEvent> {
@@ -577,6 +585,70 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
                     serde_json::json!({"type": "untyped_event", "detail": 8})
                 ),
                 MessageStreamEvent::MessageStop(MessageStopEvent::new()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn spaceless_event_lines_parse_like_spaced_ones() {
+        use crate::types::{ContentBlock, ContentBlockDelta, TextBlock, TextDelta};
+
+        // The space after the colon is optional in the SSE grammar, and some
+        // Anthropic-compatible endpoints omit it.
+        let data = concat!(
+            "event:ping\ndata:{\"type\":\"ping\"}\n\n",
+            "event:content_block_start\n",
+            "data:{\"type\":\"content_block_start\",\"index\":0,",
+            "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event:content_block_delta\n",
+            "data:{\"type\":\"content_block_delta\",\"index\":0,",
+            "\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
+            "event:content_block_stop\ndata:{\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event:message_stop\ndata:{\"type\":\"message_stop\"}\n\n",
+        );
+        let stream = Box::pin(stream::once(async { Ok(Bytes::from_static(data.as_bytes())) }));
+
+        let events: Vec<_> = Box::pin(process_sse(stream)).collect().await;
+
+        assert_eq!(
+            events.into_iter().collect::<Result<Vec<_>>>().unwrap(),
+            vec![
+                MessageStreamEvent::Ping,
+                MessageStreamEvent::ContentBlockStart(ContentBlockStartEvent::new(
+                    ContentBlock::Text(TextBlock::new(String::new())),
+                    0,
+                )),
+                MessageStreamEvent::ContentBlockDelta(ContentBlockDeltaEvent::new(
+                    ContentBlockDelta::from_text_delta(TextDelta::new("Hello".to_string())),
+                    0,
+                )),
+                MessageStreamEvent::ContentBlockStop(ContentBlockStopEvent::new(0)),
+                MessageStreamEvent::MessageStop(MessageStopEvent::new()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn spaceless_event_lines_parse_like_spaced_ones_in_json_streams() {
+        let data = concat!(
+            "event:ping\ndata:{\"type\":\"ping\"}\n\n",
+            "event:error\n",
+            "data:{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",",
+            "\"message\":\"Overloaded\"}}\n\n",
+        );
+        let stream = Box::pin(stream::once(async { Ok(Bytes::from_static(data.as_bytes())) }));
+
+        let events: Vec<_> =
+            Box::pin(process_json_sse::<_, serde_json::Value>(stream, None)).collect().await;
+
+        assert_eq!(
+            events.into_iter().collect::<Result<Vec<_>>>().unwrap(),
+            vec![
+                serde_json::json!({"type": "ping"}),
+                serde_json::json!({
+                    "type": "stream_error",
+                    "error": {"type": "overloaded_error", "message": "Overloaded"},
+                }),
             ]
         );
     }
