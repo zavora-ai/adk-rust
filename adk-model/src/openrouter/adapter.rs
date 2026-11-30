@@ -1045,8 +1045,13 @@ fn chat_tool_calls_to_parts(tool_calls: Option<&Vec<OpenRouterChatToolCall>>) ->
 fn chat_tool_call_to_part(tool_call: &OpenRouterChatToolCall) -> Option<Part> {
     let function = tool_call.function.as_ref()?;
     let name = function.name.clone()?;
-    let arguments = function.arguments.as_deref()?;
-    let args = serde_json::from_str(arguments).ok()?;
+    // Undecodable arguments keep the call, marked invalid, so the agent answers it with an
+    // error instead of the turn ending as if the model had never made it.
+    let args = crate::tool_args::streamed_tool_arguments(
+        "openrouter",
+        &name,
+        function.arguments.as_deref().unwrap_or_default(),
+    );
 
     Some(Part::FunctionCall { name, args, id: tool_call.id.clone(), thought_signature: None })
 }
@@ -1729,6 +1734,33 @@ mod tests {
             }))
             .unwrap();
         super::chat_response_to_llm_response(&response)
+    }
+
+    #[test]
+    fn a_chat_tool_call_with_malformed_arguments_is_kept_and_marked_invalid() {
+        let call = |name: &str, arguments: &str| {
+            json!({
+                "id": name,
+                "type": "function",
+                "function": { "name": name, "arguments": arguments }
+            })
+        };
+        let reply = chat_choice(
+            json!({ "role": "assistant", "tool_calls": [call("lookup", "{}"), call("check", "{")] }),
+            "tool_calls",
+            "tool_calls",
+        );
+        let parts = reply.content.unwrap().parts;
+        let calls: Vec<(&str, bool)> = parts
+            .iter()
+            .filter_map(|part| match part {
+                adk_core::Part::FunctionCall { name, args, .. } => {
+                    Some((name.as_str(), adk_core::invalid_tool_arguments_reason(args).is_some()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, vec![("lookup", false), ("check", true)]);
     }
 
     #[test]
