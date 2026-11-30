@@ -21,7 +21,7 @@
 //! `adk-memory/graph-memory`):
 //!
 //! ```toml
-//! adk-tool = { version = "1.1", features = ["graph-memory-tools"] }
+//! adk-tool = { version = "3.0.0", features = ["graph-memory-tools"] }
 //! ```
 //!
 //! # Example

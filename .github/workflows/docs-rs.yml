@@ -1,0 +1,73 @@
+name: docs.rs Build
+
+# Builds every publishable crate's documentation the way docs.rs does: the nightly
+# toolchain, `--cfg docsrs`, `DOCS_RS=1`, and the features each crate declares under
+# `[package.metadata.docs.rs]`. The PR tier's `docs` job documents the workspace with default
+# features only, so a feature-gated module or a docs.rs feature list that stops building is
+# first seen here.
+#
+# Runs on demand (`gh workflow run docs-rs.yml --ref <branch>`), on a pull request that
+# changes `CHANGELOG.md` (a release-preparation pull request) or this check, and nightly.
+# Not branch-protection-required.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '30 2 * * *'
+  pull_request:
+    paths:
+      - 'CHANGELOG.md'
+      - 'scripts/check-docs-rs.sh'
+      - '.github/workflows/docs-rs.yml'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  PROTOC: protoc
+
+concurrency:
+  group: docs-rs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs-rs:
+    name: docs.rs (${{ matrix.shard }}/6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+    - name: Free disk space
+      run: |
+        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+        df -h /
+
+    # No build cache: the nightly toolchain and the docs.rs feature sets produce artifacts
+    # no other job restores.
+    - name: Setup Rust
+      uses: ./.github/actions/setup-rust
+      with:
+        enable-cache: 'false'
+
+    # docs.rs builds with nightly; the workspace toolchain stays the pinned stable.
+    - name: Install the nightly toolchain
+      run: rustup toolchain install nightly --profile minimal
+
+    # The docs.rs build image carries these; the hosted runner does not.
+    - name: Install system libraries
+      timeout-minutes: 10
+      uses: ./.github/actions/apt-install
+      with:
+        packages: protobuf-compiler cmake libasound2-dev libudev-dev
+
+    - name: Build the documentation as docs.rs does
+      run: bash scripts/check-docs-rs.sh ${{ matrix.shard }} 6

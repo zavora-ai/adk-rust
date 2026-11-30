@@ -649,6 +649,11 @@ step.
    `gh workflow run release-dry-run.yml --ref <branch>`. It verifies each crate from its
    packaged tarball and uploads nothing.
 
+   The `docs.rs Build` workflow (`docs-rs.yml`) builds each crate's documentation with
+   the nightly toolchain and the features its `[package.metadata.docs.rs]` declares
+   (`bash scripts/check-docs-rs.sh`). It runs on the same pull request, nightly, and on
+   demand.
+
    The publish dry-run must run from a clean checkout without ignored build
    artifacts inside crate directories. A warning about yanked `spin 0.9.x` is
    currently expected through upstream `flume/sqlx` and `heapless/postcard`
