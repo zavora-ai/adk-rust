@@ -26,12 +26,19 @@ pub const GEMINI_DEFAULT: &str = "gemini-3.8-flash";
 pub const OPENAI_DEFAULT: &str = "gpt-6.1-sol";
 /// Recommended Anthropic model balancing capability, latency, and cost.
 pub const ANTHROPIC_DEFAULT: &str = "claude-sonnet-5-5";
-/// Output-token cap ADK requests from Claude 4 and later models when the caller sets none.
+/// Output-token cap ADK requests when the caller sets none, from Claude models whose
+/// output limit is 128,000 tokens: Claude 5, Opus 4.6 to 4.8 and Sonnet 4.6.
 ///
 /// Thinking counts toward the cap, and Claude 5 models think on every turn, so a
-/// small cap ends turns with `max_tokens` before the answer. Every Claude 4 and
-/// later model accepts at least 32,000 output tokens.
-pub const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 32_000;
+/// small cap ends turns with `max_tokens` before the answer.
+pub const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 64_000;
+/// Output-token cap ADK requests from the models of [`ANTHROPIC_DEFAULT_MAX_TOKENS`] at
+/// `xhigh` or `max` effort when the caller sets none: their output limit, because a turn
+/// at those levels can spend more than 64,000 tokens on thinking alone.
+pub const ANTHROPIC_DEEP_EFFORT_MAX_TOKENS: u32 = 128_000;
+/// Output-token cap ADK requests from earlier Claude 4 models when the caller sets none;
+/// every one of them accepts at least 32,000 output tokens.
+pub const ANTHROPIC_CLAUDE_4_MAX_TOKENS: u32 = 32_000;
 /// Output-token cap ADK requests from older or unrecognized Anthropic models.
 pub const ANTHROPIC_LEGACY_MAX_TOKENS: u32 = 4_096;
 /// Recommended DeepSeek model for general agent workloads.
@@ -85,7 +92,7 @@ pub const DEEPGRAM_DEFAULT: &str = "nova-3";
 /// Recommended Cartesia text-to-speech model.
 pub const CARTESIA_DEFAULT: &str = "sonic-3.5";
 /// Recommended Gemini text-to-speech model.
-pub const GEMINI_TTS_DEFAULT: &str = "gemini-3.1-flash-tts-preview";
+pub const GEMINI_TTS_DEFAULT: &str = "gemini-3.8-flash-tts";
 /// Recommended Gemini embedding model.
 pub const GEMINI_EMBEDDING_DEFAULT: &str = "gemini-embedding-2";
 /// Recommended OpenAI embedding model.
@@ -240,9 +247,10 @@ pub const KNOWN_PROVIDERS: &[&str] = &[
 
 /// Curated model entries bundled with ADK-Rust.
 pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
-    // Gemini: https://aistudio.google.com/docs/models and /docs/deprecations, 2026-11-17.
+    // Gemini: https://aistudio.google.com/docs/models and /docs/deprecations, 2026-11-29.
     ModelCatalogEntry::default("gemini", GEMINI_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::active("gemini", "gemini-4-hydrogen", ModelRole::Balanced),
+    ModelCatalogEntry::active("gemini", "gemini-4-neon", ModelRole::Flagship),
     ModelCatalogEntry::active("gemini", "gemini-4-carbon", ModelRole::Flagship),
     ModelCatalogEntry::active("gemini", "gemini-4-argon", ModelRole::Flagship),
     ModelCatalogEntry::active("gemini", "gemini-3.6-flash", ModelRole::Balanced),
@@ -343,8 +351,7 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ),
     ModelCatalogEntry::default("deepgram", DEEPGRAM_DEFAULT, ModelRole::Transcription),
     ModelCatalogEntry::default("cartesia", CARTESIA_DEFAULT, ModelRole::Speech),
-    ModelCatalogEntry::default_preview("gemini-tts", GEMINI_TTS_DEFAULT, ModelRole::Speech),
-    ModelCatalogEntry::active("gemini-tts", "gemini-3.8-flash-tts", ModelRole::Speech),
+    ModelCatalogEntry::default("gemini-tts", GEMINI_TTS_DEFAULT, ModelRole::Speech),
     ModelCatalogEntry::active("gemini-tts", "gemini-3.8-flash-lite-tts", ModelRole::Speech),
     ModelCatalogEntry::default("openai-embedding", OPENAI_EMBEDDING_DEFAULT, ModelRole::Embedding),
     // ── Deprecated: still served, migration recommended ──
@@ -405,6 +412,13 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         ModelLifecycle::Deprecated,
         "gemini-3.1-flash-lite-image",
         Some("2027-03-15"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "gemini-tts",
+        "gemini-3.1-flash-tts-preview",
+        ModelLifecycle::Deprecated,
+        GEMINI_TTS_DEFAULT,
+        Some("2026-12-18"),
     ),
     ModelCatalogEntry::obsolete(
         "gemini-tts",
@@ -927,29 +941,74 @@ pub fn recommended_model(provider: &str) -> Option<&'static str> {
 /// Returns the output-token cap ADK requests from an Anthropic model when the
 /// caller sets none.
 ///
-/// Claude 4 and later models (`claude-opus-*`, `claude-sonnet-*`, `claude-haiku-*`,
-/// `claude-fable-*`, `claude-mythos-*`, with or without a platform prefix such as
-/// `us.anthropic.`) get [`ANTHROPIC_DEFAULT_MAX_TOKENS`]; older and unrecognized
-/// identifiers get [`ANTHROPIC_LEGACY_MAX_TOKENS`], which every model accepts.
+/// A platform prefix such as `us.anthropic.` is ignored.
+///
+/// | Model | Cap |
+/// |-------|-----|
+/// | Claude 5 (`claude-fable-5*`, `claude-mythos-5*`, `claude-opus-5*`, `claude-sonnet-5*`, `claude-haiku-5*`), `claude-opus-4-6` to `claude-opus-4-8`, `claude-sonnet-4-6` | [`ANTHROPIC_DEFAULT_MAX_TOKENS`] |
+/// | Other `claude-opus-*`, `claude-sonnet-*`, `claude-haiku-*`, `claude-fable-*`, `claude-mythos-*` | [`ANTHROPIC_CLAUDE_4_MAX_TOKENS`] |
+/// | Older and unrecognized identifiers | [`ANTHROPIC_LEGACY_MAX_TOKENS`], which every model accepts |
 ///
 /// # Example
 ///
 /// ```
 /// use adk_model::catalog::{
-///     ANTHROPIC_DEFAULT_MAX_TOKENS, ANTHROPIC_LEGACY_MAX_TOKENS, anthropic_default_max_tokens,
+///     ANTHROPIC_CLAUDE_4_MAX_TOKENS, ANTHROPIC_DEFAULT_MAX_TOKENS, ANTHROPIC_LEGACY_MAX_TOKENS,
+///     anthropic_default_max_tokens,
 /// };
 ///
 /// assert_eq!(anthropic_default_max_tokens("claude-opus-5-5"), ANTHROPIC_DEFAULT_MAX_TOKENS);
+/// assert_eq!(anthropic_default_max_tokens("claude-haiku-4-5"), ANTHROPIC_CLAUDE_4_MAX_TOKENS);
 /// assert_eq!(anthropic_default_max_tokens("claude-3-5-haiku-20241022"), ANTHROPIC_LEGACY_MAX_TOKENS);
 /// ```
 pub fn anthropic_default_max_tokens(model: &str) -> u32 {
-    let current_family = model.find("claude-").is_some_and(|start| {
-        let family = &model[start + "claude-".len()..];
-        ["opus-", "sonnet-", "haiku-", "fable-", "mythos-"]
-            .iter()
-            .any(|prefix| family.starts_with(prefix))
-    });
-    if current_family { ANTHROPIC_DEFAULT_MAX_TOKENS } else { ANTHROPIC_LEGACY_MAX_TOKENS }
+    let family = model.find("claude-").map_or("", |start| &model[start + "claude-".len()..]);
+    let large_output = [
+        "fable-5",
+        "mythos-5",
+        "opus-5",
+        "sonnet-5",
+        "haiku-5",
+        "opus-4-6",
+        "opus-4-7",
+        "opus-4-8",
+        "sonnet-4-6",
+    ];
+    if large_output.iter().any(|prefix| family.starts_with(prefix)) {
+        ANTHROPIC_DEFAULT_MAX_TOKENS
+    } else if ["opus-", "sonnet-", "haiku-", "fable-", "mythos-"]
+        .iter()
+        .any(|prefix| family.starts_with(prefix))
+    {
+        ANTHROPIC_CLAUDE_4_MAX_TOKENS
+    } else {
+        ANTHROPIC_LEGACY_MAX_TOKENS
+    }
+}
+
+/// Returns the output-token cap ADK requests from an Anthropic model at `xhigh` or `max`
+/// effort when the caller sets none.
+///
+/// A model whose default is [`ANTHROPIC_DEFAULT_MAX_TOKENS`] gets
+/// [`ANTHROPIC_DEEP_EFFORT_MAX_TOKENS`]; every other model keeps
+/// [`anthropic_default_max_tokens`].
+///
+/// # Example
+///
+/// ```
+/// use adk_model::catalog::{
+///     ANTHROPIC_CLAUDE_4_MAX_TOKENS, ANTHROPIC_DEEP_EFFORT_MAX_TOKENS,
+///     anthropic_deep_effort_max_tokens,
+/// };
+///
+/// assert_eq!(anthropic_deep_effort_max_tokens("claude-fable-5-2"), ANTHROPIC_DEEP_EFFORT_MAX_TOKENS);
+/// assert_eq!(anthropic_deep_effort_max_tokens("claude-opus-4-5"), ANTHROPIC_CLAUDE_4_MAX_TOKENS);
+/// ```
+pub fn anthropic_deep_effort_max_tokens(model: &str) -> u32 {
+    match anthropic_default_max_tokens(model) {
+        ANTHROPIC_DEFAULT_MAX_TOKENS => ANTHROPIC_DEEP_EFFORT_MAX_TOKENS,
+        other => other,
+    }
 }
 
 /// Return whether a provider requires an account-, endpoint-, or deployment-specific model ID.
@@ -1131,14 +1190,35 @@ mod tests {
             "claude-opus-5-5",
             "claude-fable-5-1",
             "claude-haiku-5-5",
+            "claude-opus-4-8",
+            "us.anthropic.claude-sonnet-4-6",
+        ] {
+            assert_eq!(
+                anthropic_default_max_tokens(model),
+                ANTHROPIC_DEFAULT_MAX_TOKENS,
+                "{model}"
+            );
+            assert_eq!(
+                anthropic_deep_effort_max_tokens(model),
+                ANTHROPIC_DEEP_EFFORT_MAX_TOKENS,
+                "{model}"
+            );
+        }
+        for model in [
             "claude-mythos-preview",
             "claude-opus-4-1-20250805",
+            "claude-opus-4-5",
             "claude-haiku-4-5",
             "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
         ] {
             assert_eq!(
                 anthropic_default_max_tokens(model),
-                ANTHROPIC_DEFAULT_MAX_TOKENS,
+                ANTHROPIC_CLAUDE_4_MAX_TOKENS,
+                "{model}"
+            );
+            assert_eq!(
+                anthropic_deep_effort_max_tokens(model),
+                ANTHROPIC_CLAUDE_4_MAX_TOKENS,
                 "{model}"
             );
         }

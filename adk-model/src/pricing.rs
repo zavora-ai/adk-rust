@@ -1084,10 +1084,11 @@ fn standard_catalog() -> PricingCatalog {
 
     let prices = vec![
         // ── Google Gemini ──
-        // https://aistudio.google.com/docs/pricing, retrieved 2026-11-17. `gemini-3.7-flash`
+        // https://aistudio.google.com/docs/pricing, retrieved 2026-11-29. `gemini-3.7-flash`
         // is deprecated and not listed there; requests for it are routed to and reported as
         // `gemini-3.8-flash` (https://aistudio.google.com/docs/deprecations).
         gemini("gemini-4-hydrogen", 1.50, 7.50, 0.075),
+        gemini("gemini-4-neon", 3.00, 15.00, 0.15),
         gemini("gemini-4-carbon", 2.00, 10.00, 0.10).with_change(gemini_4_december, gemini_4_rates),
         gemini("gemini-4-argon", 2.00, 10.00, 0.10).with_change(gemini_4_december, gemini_4_rates),
         gemini("gemini-3.8-flash", 0.75, 3.75, 0.075).with_change(flash_2027, flash_2027_rates),
@@ -1320,6 +1321,7 @@ fn standard_catalog() -> PricingCatalog {
         ("claude-sonnet-4", 64_000),
         ("claude-haiku-4-5", 64_000),
         ("gemini-4-hydrogen", GEMINI_MAX_OUTPUT),
+        ("gemini-4-neon", GEMINI_MAX_OUTPUT),
         ("gemini-4-carbon", GEMINI_MAX_OUTPUT),
         ("gemini-4-argon", GEMINI_MAX_OUTPUT),
         ("gemini-3.8-flash", GEMINI_MAX_OUTPUT),
@@ -1433,6 +1435,7 @@ fn standard_catalog() -> PricingCatalog {
         ("claude-sonnet-4", 200_000),
         ("claude-haiku-4-5", 200_000),
         ("gemini-4-hydrogen", GEMINI_INPUT),
+        ("gemini-4-neon", GEMINI_INPUT),
         ("gemini-4-carbon", GEMINI_INPUT),
         ("gemini-4-argon", GEMINI_INPUT),
         ("gemini-3.8-flash", GEMINI_INPUT),
@@ -1742,7 +1745,7 @@ mod tests {
         // Every model with a recorded window is priced, so none is silently dropped.
         let recorded =
             catalog.prices().iter().filter(|p| p.context_window_tokens.is_some()).count();
-        assert_eq!(recorded, 102);
+        assert_eq!(recorded, 103);
     }
 
     #[test]
@@ -2097,11 +2100,19 @@ mod tests {
             else {
                 continue;
             };
-            assert_eq!(price.rates.input, vendor.input, "{}", price.model);
-            assert_eq!(price.rates.output, vendor.output, "{}", price.model);
-            if vendor.cache_input > 0.0 {
-                assert_eq!(price.rates.cache_read, vendor.cache_input, "{}", price.model);
-            }
+            // adk-gemini prices on today's date, so it matches the base rates or, once a
+            // dated change is in force (Gemini 4 Carbon and Argon from 2026-12-01), the new ones.
+            let same = |a: f64, b: f64| (a - b).abs() < 1e-9;
+            let matches = |rates: ModelRates| {
+                same(rates.input, vendor.input)
+                    && same(rates.output, vendor.output)
+                    && (vendor.cache_input <= 0.0 || same(rates.cache_read, vendor.cache_input))
+            };
+            assert!(
+                matches(price.rates) || price.change.is_some_and(|change| matches(change.rates)),
+                "{}: adk-gemini prices it at {vendor:?}",
+                price.model
+            );
             match price.long_context {
                 Some(tier) => assert_eq!(tier.rates.input, vendor.input_long, "{}", price.model),
                 None => assert_eq!(vendor.input_long, vendor.input, "{}", price.model),

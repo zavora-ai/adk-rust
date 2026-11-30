@@ -360,6 +360,7 @@ Use current-generation models. Gemini 2.0 models were shut down on June 1, 2026.
 |----------|----------|-------|
 | Default / general | `gemini-3.8-flash` | Default in `adk-gemini` and `adk-model` |
 | Cost-efficient / high-volume | `gemini-3.5-flash-lite` | Fast routing and high-volume work |
+| Coding and agentic work | `gemini-4-hydrogen` | `gemini-4-neon` for harder tasks; both take `xhigh` thinking |
 | Advanced reasoning | `gemini-4-carbon` | Strongest reasoning model; `gemini-4-argon` is the efficient one |
 | Image generation | `gemini-nano-banana-2.1` | Native image output |
 | Live voice | `gemini-3.1-flash-live-preview` | Realtime audio and video; default in `adk-realtime` and `adk-model` |
@@ -371,9 +372,16 @@ Use current-generation models. Gemini 2.0 models were shut down on June 1, 2026.
 `gemini-2.5-computer-use-preview-10-2025`.
 
 **Avoid deprecated models:** `gemini-3.7-flash` (routed to `gemini-3.8-flash`),
-`gemini-3.5-flash`, `gemini-3.1-flash-image`, and `gemini-2.5-pro` / `gemini-2.5-flash`
-(shut down on December 1, 2026). `adk-model/src/catalog.rs` lists every provider's
-deprecated and retired IDs.
+`gemini-3.5-flash` (routed to `gemini-3.6-flash`), `gemini-3.1-flash-image`,
+`gemini-3.1-flash-tts-preview` (shuts down on December 18, 2026; `gemini-3.8-flash-tts`
+replaces it), and `gemini-2.5-pro` / `gemini-2.5-flash` (from December 1, 2026 routed to
+`gemini-3.8-flash` and `gemini-3.5-flash-lite`). `adk-model/src/catalog.rs` lists every
+provider's deprecated and retired IDs.
+
+**Gemini 4 request rules:** all four models reject the `minimal` thinking level and
+explicit caching and take no `temperature`, `top_p` or `top_k`; `xhigh` runs on Neon and
+Hydrogen only; a non-streaming `generateContent` call to Carbon or Argon returns at most
+32,768 tokens. `GeminiModel` refuses each before sending.
 
 ### adk-realtime
 

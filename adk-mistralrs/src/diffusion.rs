@@ -270,12 +270,7 @@ impl MistralRsDiffusionModel {
     /// ```
     #[instrument(skip(config), fields(model_source = ?config.model_source))]
     pub async fn new(config: DiffusionConfig) -> Result<Self> {
-        let model_id = match &config.model_source {
-            ModelSource::HuggingFace(id) => id.clone(),
-            ModelSource::Local(path) => path.display().to_string(),
-            ModelSource::Gguf(path) => path.display().to_string(),
-            ModelSource::Uqff(path) => path.display().to_string(),
-        };
+        let model_id = config.model_source.id();
 
         info!("Loading mistral.rs diffusion model: {}", model_id);
 

@@ -981,9 +981,11 @@ pub mod anthropic_client {
 /// Local inference in process through mistral.rs, with no separate model server.
 ///
 /// Everything `adk-mistralrs` exports:
-/// - [`MistralRsModel`](mistralrs::MistralRsModel) - Text models implementing [`Llm`]
+/// - [`MistralRsModel`](mistralrs::MistralRsModel) - Text models implementing [`Llm`], with
+///   tool calling for an `LlmAgent`, streamed or not
 /// - [`MistralRsConfig`](mistralrs::MistralRsConfig), [`ModelSource`](mistralrs::ModelSource),
-///   [`QuantizationLevel`](mistralrs::QuantizationLevel) - Loading and in-situ quantization
+///   [`QuantizationLevel`](mistralrs::QuantizationLevel) - Loading from safetensors or GGUF,
+///   in-situ quantization, and [`DeviceConfig`](mistralrs::DeviceConfig) layer ranges across GPUs
 /// - [`MistralRsAdapterModel`](mistralrs::MistralRsAdapterModel) - LoRA and X-LoRA adapters
 /// - [`MistralRsVisionModel`](mistralrs::MistralRsVisionModel),
 ///   [`MistralRsEmbeddingModel`](mistralrs::MistralRsEmbeddingModel),
@@ -991,7 +993,9 @@ pub mod anthropic_client {
 ///   [`MistralRsDiffusionModel`](mistralrs::MistralRsDiffusionModel) - Other modalities
 /// - [`MistralRsMultiModel`](mistralrs::MistralRsMultiModel) - Several models served by name
 ///
-/// GPU support comes from `adk-mistralrs`'s own `cuda` and `metal` features.
+/// GPU support comes from `adk-mistralrs`'s own `cuda` and `metal` features, and
+/// `McpClientConfig::connect`, which connects MCP servers as governed toolsets, from its `mcp`
+/// feature.
 ///
 /// Available with feature: `mistralrs`
 ///

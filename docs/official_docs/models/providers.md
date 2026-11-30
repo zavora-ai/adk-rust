@@ -201,6 +201,7 @@ async fn main() -> anyhow::Result<()> {
 |-------|--------------|
 | `gemini-3.8-flash` | Default, balanced |
 | `gemini-4-hydrogen` | Balanced |
+| `gemini-4-neon` | Flagship |
 | `gemini-4-carbon` | Flagship |
 | `gemini-4-argon` | Flagship |
 | `gemini-3.6-flash` | Balanced |
@@ -208,9 +209,23 @@ async fn main() -> anyhow::Result<()> {
 | `gemini-3.1-pro-preview` | Flagship (preview) |
 
 `gemini-3.7-flash` and `gemini-3.5-flash` are deprecated (the Gemini API routes them to
-`gemini-3.8-flash` and `gemini-3.6-flash`), and `gemini-2.5-pro` and `gemini-2.5-flash` shut down
-on 2026-12-01. Gemini 4 Hydrogen does not support explicit caching and rejects the `minimal`
-thinking level.
+`gemini-3.8-flash` and `gemini-3.6-flash`), and from 2026-12-01 the Gemini API routes
+`gemini-2.5-pro` to `gemini-3.8-flash` and `gemini-2.5-flash` to `gemini-3.5-flash-lite`, billed
+at those models' rates ([deprecations](https://aistudio.google.com/docs/deprecations)).
+
+Gemini 4 Neon sits between Hydrogen and Carbon for frequent complex tasks. The four Gemini 4
+models share these rules, which `GeminiModel` applies before anything is sent:
+
+| Rule | Result |
+|------|--------|
+| `minimal` thinking level | `model.gemini.thinking_level_unsupported` (`InvalidInput`) |
+| `xhigh` thinking level on `gemini-4-carbon` or `gemini-4-argon` | `model.gemini.thinking_level_unsupported`; Neon and Hydrogen accept it |
+| `cached_content` on a request | `model.gemini.explicit_cache_unsupported` (`Unsupported`); the models cache prompts of at least 4,096 tokens implicitly |
+| `GeminiModel::create_cached_content` | `model.gemini.explicit_cache_unsupported`; `supports_explicit_cache()` reports `false` |
+| `temperature`, `top_p` or `top_k` | `model.gemini.sampling_unsupported` (`InvalidInput`) |
+| `max_output_tokens` above 32,768 on a non-streaming `generateContent` call to Carbon or Argon | `model.gemini.output_cap_exceeded` (`InvalidInput`); stream the request or lower the cap |
+
+A `thinking_budget` still works on Gemini 4: the API maps it to the nearest thinking level.
 
 `GeminiModel::new` logs a warning when the model is deprecated or retired in the catalog, naming
 its replacement.
@@ -237,6 +252,7 @@ fn build(api_key: &str) -> adk_core::Result<GeminiModel> {
 | Thought signatures | `thoughtSignature` values are kept on the parts that carry them and sent back on later turns |
 | `thinking_budget` | The token-budget control of earlier models; `ThinkingConfig::validate` rejects a config that sets it together with `thinking_level` |
 | `gemini-3.6-flash`, `gemini-3.7-flash`, `gemini-3.8-flash` | A request with `temperature`, `top_p`, or `top_k` fails with `model.gemini.sampling_unsupported`, and a `thinking_budget` with `model.gemini.thinking_budget_unsupported` (`InvalidInput`), before anything is sent |
+| `ThinkingLevel::XHigh` | The deepest level, for `gemini-4-neon` and `gemini-4-hydrogen`; `adk_core::Effort` has no level above `High`, so it is set through `ThinkingConfig::with_thinking_level` |
 
 ### Failed, Blocked, and Unfinished Responses
 
@@ -251,7 +267,8 @@ fn build(api_key: &str) -> adk_core::Result<GeminiModel> {
 | `finishReason` `SAFETY`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII`, `IMAGE_SAFETY`, or `MODEL_ARMOR` | `FinishReason::Safety` |
 | `finishReason` `RECITATION` | `FinishReason::Recitation` |
 | `finishReason` `MALFORMED_FUNCTION_CALL` or `UNEXPECTED_TOOL_CALL` | `FinishReason::MalformedToolCall`; `LlmAgent` ends the run with `model.malformed_tool_call` |
-| `finishReason` `LANGUAGE`, `TOO_MANY_TOOL_CALLS`, `OTHER`, or a value this version does not know | `FinishReason::Other` |
+| `finishReason` `CONTINUATION` (a long-decode hop reached the per-request cap; ADK sends no continuation request) | `FinishReason::MaxTokens` |
+| `finishReason` `LANGUAGE`, `TOO_MANY_TOOL_CALLS`, `MISSING_THOUGHT_SIGNATURE`, `MALFORMED_RESPONSE`, `OTHER`, or a value this version does not know | `FinishReason::Other` |
 
 HTTP failures take their category from the status: 500, 502, and the other 5xx statuses are
 `Unavailable` and 504 is `Timeout`, all retried; 403 is `Forbidden`.
@@ -536,12 +553,55 @@ async fn main() -> anyhow::Result<()> {
 
 | Setting | Default | Override |
 |---------|---------|----------|
-| `max_tokens` | 32,000 (`ANTHROPIC_DEFAULT_MAX_TOKENS`) for Claude 4 and later model IDs (`claude-opus-*`, `claude-sonnet-*`, `claude-haiku-*`, `claude-fable-*`, `claude-mythos-*`), 4,096 for others (`adk_model::catalog::anthropic_default_max_tokens`) | `AnthropicConfig::with_max_tokens`, or `max_output_tokens` per request |
+| `max_tokens` | 64,000 (`ANTHROPIC_DEFAULT_MAX_TOKENS`) for Claude 5, Opus 4.6 to 4.8 and Sonnet 4.6, raised to 128,000 at `xhigh` or `max` effort because thinking counts toward the cap; 32,000 for earlier Claude 4 model IDs; 4,096 for others (`adk_model::catalog::anthropic_default_max_tokens`) | `AnthropicConfig::with_max_tokens`, or `max_output_tokens` per request |
+| Task budget | None, except at `Effort::XHigh` and `Effort::Max`, where the client sends half of `max_tokens` as `output_config.task_budget` (beta `task-budgets-2026-03-13`) on Opus 4.7 and later Opus models, Sonnet 5.5, Haiku 5.5, and Fable and Mythos 5 | `AnthropicConfig::with_task_budget`, `without_automatic_task_budget` |
 | Request timeout | 10 minutes for a whole non-streaming request, such as an agent called through `AgentTool`, and for the response headers of a stream; connecting is capped at 60 seconds | `AnthropicConfig::with_request_timeout` |
-| Streamed body | Fails after 30 seconds without data | — |
+| Streamed body | Fails after 10 minutes without data, so a model that thinks before it answers is not cut off | `AnthropicClient::with_timeouts` |
 
 Thinking counts toward `max_tokens`, and Claude 5 models think on every turn, so a small cap
 ends turns with `max_tokens` before the answer.
+
+#### Effort, the output cap and task budgets
+
+`max_tokens` bounds thinking and the answer together, and the model cannot see it. A task
+budget is the ceiling it can see: a countdown of its thinking, tool calls and output that it
+paces itself against.
+
+| Effort | Use it for | What the client sends when you set no cap or budget |
+|--------|------------|------------------------------------------------------|
+| `Low`, `Medium`, `High` | Most work; `High` is the level to start from on a hard task | `max_tokens` 64,000 |
+| `XHigh` | The hardest long-running work, where a gain over `High` is measured | `max_tokens` 128,000 and a 64,000-token task budget |
+| `Max` | Measuring a model's ceiling, or a task where time and tokens do not matter | `max_tokens` 128,000 and a 64,000-token task budget |
+
+Neither level stops thinking for the cap's sake. One request to Claude Sonnet 5.5 on
+2026-11-29, with `max_tokens` 128,000:
+
+| Effort | Task budget | Duration | Output tokens (thinking) | Outcome |
+|--------|-------------|----------|--------------------------|---------|
+| `Max` | none | 17 min | 128,000 (128,000) | Stopped with `max_tokens`, no answer |
+| `XHigh` | none | 18 min | 128,000 (121,527) | Answer cut off by `max_tokens` |
+| `Max` | 64,000 | under 4 min | 27,640 (21,050) | Complete answer |
+
+A run that still exhausts its cap before answering fails with `model.empty_response` and
+finish reason `MaxTokens`.
+
+> **Note:** a non-streaming request is bounded by the 10-minute request timeout, which a `Max`
+> turn can exceed. Stream at `XHigh` and `Max`.
+
+```rust
+use adk_model::anthropic::{AnthropicClient, AnthropicConfig, Effort, ThinkingMode};
+
+fn main() -> Result<(), adk_core::AdkError> {
+    let api_key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_default();
+    // A budget of your own replaces the automatic one, at any effort level.
+    let config = AnthropicConfig::new(api_key, "claude-opus-5-5")
+        .with_thinking_mode(ThinkingMode::Adaptive)
+        .with_effort(Effort::XHigh)
+        .with_task_budget(48_000);
+    let _client = AnthropicClient::new(config)?;
+    Ok(())
+}
+```
 
 ```rust
 use adk_model::anthropic::{AnthropicClient, AnthropicConfig};

@@ -28,6 +28,7 @@
 //! }
 //! ```
 
+use adk_core::{AdkError, ErrorCategory, ErrorComponent};
 use thiserror::Error;
 
 /// Errors that can occur when using mistral.rs models.
@@ -525,6 +526,87 @@ impl MistralRsError {
             MistralRsError::TopologyFile { .. } => "topology_file",
             MistralRsError::Other(_) => "other",
         }
+    }
+}
+
+/// Converts to an [`AdkError`] with component `Model`, provider `mistralrs`, and a code of the
+/// form `model.mistralrs.<category>`.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::{AdkError, ErrorCategory};
+/// use adk_mistralrs::MistralRsError;
+///
+/// let error = AdkError::from(MistralRsError::tool_conversion("lookup", "not an object"));
+/// assert_eq!(error.category, ErrorCategory::InvalidInput);
+/// assert_eq!(error.code, "model.mistralrs.tool_conversion");
+/// ```
+impl From<MistralRsError> for AdkError {
+    fn from(error: MistralRsError) -> Self {
+        let (category, code) = match &error {
+            MistralRsError::ModelLoad { .. } => {
+                (ErrorCategory::Internal, "model.mistralrs.model_load")
+            }
+            MistralRsError::ModelNotFound { .. } => {
+                (ErrorCategory::NotFound, "model.mistralrs.model_not_found")
+            }
+            MistralRsError::UnsupportedArchitecture { .. } => {
+                (ErrorCategory::Unsupported, "model.mistralrs.unsupported_architecture")
+            }
+            MistralRsError::DeviceNotAvailable { .. } => {
+                (ErrorCategory::Unsupported, "model.mistralrs.device_not_available")
+            }
+            MistralRsError::OutOfMemory { .. } => {
+                (ErrorCategory::ResourceExhausted, "model.mistralrs.out_of_memory")
+            }
+            MistralRsError::Inference { .. } => {
+                (ErrorCategory::Internal, "model.mistralrs.inference")
+            }
+            MistralRsError::InvalidConfig { .. } => {
+                (ErrorCategory::InvalidInput, "model.mistralrs.invalid_config")
+            }
+            MistralRsError::ImageProcessing { .. } => {
+                (ErrorCategory::InvalidInput, "model.mistralrs.image_processing")
+            }
+            MistralRsError::AudioProcessing { .. } => {
+                (ErrorCategory::InvalidInput, "model.mistralrs.audio_processing")
+            }
+            MistralRsError::ToolConversion { .. } => {
+                (ErrorCategory::InvalidInput, "model.mistralrs.tool_conversion")
+            }
+            MistralRsError::ChatTemplate { .. } => {
+                (ErrorCategory::InvalidInput, "model.mistralrs.chat_template")
+            }
+            MistralRsError::AdapterLoad { .. } => {
+                (ErrorCategory::Internal, "model.mistralrs.adapter_load")
+            }
+            MistralRsError::AdapterNotFound { .. } => {
+                (ErrorCategory::NotFound, "model.mistralrs.adapter_not_found")
+            }
+            MistralRsError::McpClient { .. } => {
+                (ErrorCategory::Unavailable, "model.mistralrs.mcp_client")
+            }
+            MistralRsError::Embedding { .. } => {
+                (ErrorCategory::Internal, "model.mistralrs.embedding")
+            }
+            MistralRsError::Speech { .. } => (ErrorCategory::Internal, "model.mistralrs.speech"),
+            MistralRsError::Diffusion { .. } => {
+                (ErrorCategory::Internal, "model.mistralrs.diffusion")
+            }
+            MistralRsError::MultiModelRouting { .. } => {
+                (ErrorCategory::NotFound, "model.mistralrs.multi_model_routing")
+            }
+            MistralRsError::UqffValidation { .. } => {
+                (ErrorCategory::InvalidInput, "model.mistralrs.uqff_validation")
+            }
+            MistralRsError::TopologyFile { .. } => {
+                (ErrorCategory::InvalidInput, "model.mistralrs.topology_file")
+            }
+            MistralRsError::Other(_) => (ErrorCategory::Internal, "model.mistralrs.other"),
+        };
+        AdkError::new(ErrorComponent::Model, category, code, error.to_string())
+            .with_provider(crate::convert::PROVIDER)
     }
 }
 

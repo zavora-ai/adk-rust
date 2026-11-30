@@ -94,7 +94,7 @@ Every TTS provider implements `TtsProvider` with `synthesize` and `synthesize_st
 |----------|---------------|----------------------|
 | `ElevenLabsTts` | `eleven_multilingual_v2` | `ELEVENLABS_API_KEY` |
 | `OpenAiTts` | `tts-1`; `hd()` selects `tts-1-hd` | `OPENAI_API_KEY` |
-| `GeminiTts` | `gemini-3.1-flash-tts-preview` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
+| `GeminiTts` | `gemini-3.8-flash-tts` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
 | `CartesiaTts` | `sonic-3.5` | `CARTESIA_API_KEY` |
 
 ```rust

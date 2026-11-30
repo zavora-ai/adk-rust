@@ -11,6 +11,7 @@ fn arb_thinking_level() -> impl Strategy<Value = ThinkingLevel> {
         Just(ThinkingLevel::Low),
         Just(ThinkingLevel::Medium),
         Just(ThinkingLevel::High),
+        Just(ThinkingLevel::XHigh),
     ]
 }
 

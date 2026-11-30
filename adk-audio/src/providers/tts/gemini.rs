@@ -1,9 +1,12 @@
 //! Gemini native audio TTS provider.
 //!
-//! Supports all Gemini TTS models:
-//! - `gemini-3.1-flash-tts-preview` — expressive, audio tags, multi-speaker (default)
-//! - `gemini-2.5-flash-preview-tts` — fast, multi-speaker
-//! - `gemini-2.5-pro-preview-tts` — high-fidelity, multi-speaker
+//! Supports all Gemini TTS models
+//! (<https://aistudio.google.com/docs/speech-generation>):
+//! - `gemini-3.8-flash-tts` — studio-grade, expressive, multi-speaker (default)
+//! - `gemini-3.8-flash-lite-tts` — fast, cost-efficient, multi-speaker
+//! - `gemini-3.1-flash-tts-preview` — shuts down on 2026-12-18
+//! - `gemini-2.5-flash-preview-tts` — shuts down on 2026-12-18
+//! - `gemini-2.5-pro-preview-tts` — shuts down on 2026-12-18
 
 use std::pin::Pin;
 
@@ -19,7 +22,11 @@ use crate::traits::{TtsProvider, TtsRequest, Voice};
 /// Available Gemini TTS model IDs.
 #[allow(dead_code)]
 pub mod models {
-    /// Gemini 3.1 Flash TTS — expressive audio tags, multi-speaker, low-latency.
+    /// Gemini 3.8 Flash TTS — studio-grade voice fidelity, expressive, multi-speaker.
+    pub const GEMINI_3_8_FLASH_TTS: &str = "gemini-3.8-flash-tts";
+    /// Gemini 3.8 Flash-Lite TTS — fast and cost-efficient, multi-speaker.
+    pub const GEMINI_3_8_FLASH_LITE_TTS: &str = "gemini-3.8-flash-lite-tts";
+    /// Gemini 3.1 Flash TTS preview. Shuts down on 2026-12-18; use [`GEMINI_3_8_FLASH_TTS`].
     pub const GEMINI_3_1_FLASH_TTS: &str = "gemini-3.1-flash-tts-preview";
     /// Gemini 2.5 Flash TTS — fast, multi-speaker.
     pub const GEMINI_2_5_FLASH_TTS: &str = "gemini-2.5-flash-preview-tts";
@@ -50,11 +57,11 @@ impl SpeakerConfig {
 /// ```rust,ignore
 /// use adk_audio::GeminiTts;
 ///
-/// // Default: gemini-3.1-flash-tts-preview
+/// // Default: gemini-3.8-flash-tts
 /// let tts = GeminiTts::from_env()?;
 ///
 /// // Specific model
-/// let tts = GeminiTts::from_env()?.with_model("gemini-2.5-pro-preview-tts");
+/// let tts = GeminiTts::from_env()?.with_model("gemini-3.8-flash-lite-tts");
 ///
 /// // Multi-speaker
 /// let tts = GeminiTts::from_env()?.with_speakers(vec![
@@ -87,7 +94,7 @@ impl GeminiTts {
         Self {
             config,
             client: reqwest::Client::new(),
-            model: models::GEMINI_3_1_FLASH_TTS.into(),
+            model: models::GEMINI_3_8_FLASH_TTS.into(),
             voices: build_voice_catalog(),
             speakers: None,
         }

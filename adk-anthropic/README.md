@@ -197,7 +197,7 @@ fn main() -> Result<(), adk_anthropic::Error> {
 | Non-streaming request | `with_timeout` bounds the whole request (default 10 minutes) |
 | Connecting | `with_timeout`, capped at 60 seconds |
 | Streaming request | `with_timeout` bounds the wait for response headers; the body has no total bound |
-| Stalled stream | The stream yields `Error::Timeout` and ends after 30 seconds without data |
+| Stalled stream | The stream yields `Error::Timeout` and ends after 10 minutes without data; `with_http_timeouts` sets another bound |
 | Total stream bound | Opt in with `with_stream_timeout(Some(duration))` |
 | Byte-inactivity mode | `with_http_timeouts(connect, idle)` replaces the total request bound with connection and HTTP-byte inactivity limits; SSE comments count as activity |
 | Mid-stream `error` event | `AccumulatingStream` yields it as `Err` (`overloaded_error` → `Error::ServiceUnavailable`, `rate_limit_error` → `Error::RateLimit`) and sends the error, not the partial message, through its channel |

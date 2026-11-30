@@ -5,15 +5,24 @@
 //! model replaces the legacy `content.*` events with a step-oriented model:
 //!
 //! - `interaction.created` — the interaction resource was created (in progress).
-//! - `step.start` — a new step begins (carries the step shell).
+//! - `step.start` — a new step begins. It carries the step's type and may already carry
+//!   content: a `function_call` step's `name` and `id`, a `model_output` step's first
+//!   content blocks, or a `thought` step's signature.
 //! - `step.delta` — incremental content for the in-flight step.
 //! - `step.stop` — the current step is complete.
 //! - `interaction.status_update` — a lifecycle status change.
-//! - `interaction.completed` — the interaction finished (empty steps; accumulate
-//!   deltas for the output).
+//! - `interaction.completed` — the interaction finished (no steps; accumulate the
+//!   `step.start` and `step.delta` content for the output).
 //! - `error` — a terminal error occurred.
+//!
+//! The stream ends with an `event: done` whose data is `[DONE]`, which is not an
+//! [`InteractionSseEvent`]; the stream skips it. See
+//! <https://aistudio.google.com/docs/streaming>.
 
-use super::model::{Interaction, InteractionStatus, Step};
+use super::model::{
+    AudioContent, Content, DocumentContent, ImageContent, Interaction, InteractionStatus, Step,
+    VideoContent,
+};
 use serde::{Deserialize, Serialize};
 
 /// A streamed interaction event.
@@ -52,14 +61,19 @@ pub enum InteractionSseEvent {
         /// Token for resuming the stream from this event.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         event_id: Option<String>,
+        /// Opaque checkpoint token that resumes decoding after a disconnected stream.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuation_token: Option<String>,
     },
-    /// A new step has begun. The `step` carries the step shell (e.g. an empty
-    /// `model_output`); content arrives via subsequent `step.delta` events.
+    /// A new step has begun. The `step` carries the step's type and whatever content the
+    /// server sends with it: a `function_call` step's `name` and `id` (its arguments follow
+    /// as [`StepDelta::ArgumentsDelta`]), a `model_output` step's first content blocks, or a
+    /// `thought` step's signature. Further content arrives as `step.delta` events.
     #[serde(rename = "step.start")]
     StepStart {
         /// The index of the step in the timeline.
         index: i64,
-        /// The step shell.
+        /// The step as the server starts it.
         step: Step,
         /// Token for resuming the stream from this event.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,29 +125,66 @@ impl InteractionSseEvent {
     }
 }
 
-/// The incremental payload carried by a `step.delta` event.
+/// The incremental payload carried by a `step.delta` event, discriminated on `type`.
 ///
-/// For text generation this is a `text` fragment. For streaming function calls,
-/// `arguments_delta` carries a partial JSON string that must be accumulated.
+/// A `model_output` step streams `text`, `image`, `audio`, `document` and `video` deltas; a
+/// `function_call` step streams `arguments_delta` fragments of its arguments JSON, which
+/// concatenate to the arguments object; a `thought` step streams `thought_summary` items and
+/// ends with a `thought_signature`. Delta types this crate version does not model
+/// deserialize into [`StepDelta::Other`]. The enum is `#[non_exhaustive]`.
+///
+/// # Example
+///
+/// ```
+/// use adk_gemini::interactions::StepDelta;
+///
+/// // https://aistudio.google.com/docs/streaming#event-step-delta
+/// let delta: StepDelta = serde_json::from_str(
+///     r#"{"type": "arguments_delta", "arguments": "{\"location\": \"San Francisco, CA\"}"}"#,
+/// )
+/// .unwrap();
+/// assert_eq!(
+///     delta,
+///     StepDelta::ArgumentsDelta {
+///         arguments: Some(r#"{"location": "San Francisco, CA"}"#.to_string())
+///     }
+/// );
+/// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum StepDelta {
-    /// An incremental text fragment.
+    /// An incremental text fragment of a `model_output` step.
     Text {
         /// The text fragment to append.
         text: String,
     },
-    /// An incremental function-call arguments fragment (partial JSON string).
-    FunctionCall {
+    /// Image content of a `model_output` step.
+    Image(ImageContent),
+    /// Audio content of a `model_output` step.
+    Audio(AudioContent),
+    /// Document content of a `model_output` step.
+    Document(DocumentContent),
+    /// Video content of a `model_output` step.
+    Video(VideoContent),
+    /// A fragment of a `function_call` step's arguments, as a partial JSON string. The
+    /// step's `name` and `id` arrive on its `step.start`.
+    ArgumentsDelta {
         /// Partial JSON string of arguments to accumulate.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        arguments_delta: Option<String>,
-        /// The function name, present on the first delta.
+        arguments: Option<String>,
+    },
+    /// A `thought` step's signature, sent as the step's last delta.
+    ThoughtSignature {
+        /// The signature that ties the thought to the backend's generation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-        /// The call ID, present on the first delta.
+        signature: Option<String>,
+    },
+    /// A summary item of a `thought` step, sent when `thinking_summaries` is enabled.
+    ThoughtSummary {
+        /// The summary item, text or image.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
+        content: Option<Content>,
     },
     /// A delta type not modelled by this crate version.
     #[serde(untagged)]

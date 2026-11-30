@@ -65,7 +65,7 @@ async fn always_thinking_models_get_room_beyond_4096_output_tokens() {
             serde_json::from_slice::<Value>(&request.body).unwrap()["max_tokens"].clone()
         })
         .collect();
-    assert_eq!(sent, vec![json!(32_000), json!(2_048)]);
+    assert_eq!(sent, vec![json!(64_000), json!(2_048)]);
 }
 
 #[tokio::test]

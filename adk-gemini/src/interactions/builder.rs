@@ -67,7 +67,7 @@ impl InteractionBuilder {
         self
     }
 
-    /// Set the agent to use, e.g. `"deep-research-pro-preview-12-2025"`
+    /// Set the agent to use, e.g. `"deep-research-preview-04-2026"`
     /// (mutually exclusive with [`model`](Self::model)).
     pub fn agent(mut self, agent: impl Into<String>) -> Self {
         self.request.agent = Some(agent.into());
@@ -165,6 +165,40 @@ impl InteractionBuilder {
     /// Incompatible with `store = false`.
     pub fn background(mut self, background: bool) -> Self {
         self.request.background = Some(background);
+        self
+    }
+
+    /// Continue a long decode from a prior interaction's
+    /// [`continuation_token`](crate::interactions::Interaction::continuation_token).
+    ///
+    /// Pass the token back unchanged together with
+    /// [`previous_interaction_id`](Self::previous_interaction_id) when the prior status was
+    /// [`RequiresContinuation`](crate::interactions::InteractionStatus::RequiresContinuation).
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use adk_gemini::interactions::InteractionStatus;
+    ///
+    /// let mut interaction = gemini
+    ///     .create_interaction()
+    ///     .model("gemini-4-carbon".to_string())
+    ///     .input_text("Prove the lemma in full.")
+    ///     .send()
+    ///     .await?;
+    /// while interaction.status == InteractionStatus::RequiresContinuation {
+    ///     let Some(token) = interaction.continuation_token.clone() else { break };
+    ///     interaction = gemini
+    ///         .create_interaction()
+    ///         .model("gemini-4-carbon".to_string())
+    ///         .previous_interaction_id(&interaction.id)
+    ///         .continuation_token(token)
+    ///         .send()
+    ///         .await?;
+    /// }
+    /// ```
+    pub fn continuation_token(mut self, token: impl Into<String>) -> Self {
+        self.request.continuation_token = Some(token.into());
         self
     }
 
@@ -299,10 +333,13 @@ impl InteractionBuilder {
         self
     }
 
-    /// Convenience: configure for Antigravity.
+    /// Convenience: configure for the Antigravity agent.
     ///
-    /// Sets `agent = "antigravity-preview-05-2026"`, clears `model`, and sets
-    /// `store = true`. Does **not** set `background` (Antigravity forbids it).
+    /// Sets `agent = "antigravity-preview-09-2026"`, clears `model`, and sets
+    /// `store = true`, which background execution requires. Its local tools take PascalCase
+    /// parameters (`write_to_file(TargetFile, CodeContent, ...)`), and it accepts custom
+    /// function tools in stateful mode only
+    /// (<https://aistudio.google.com/docs/antigravity-agent>).
     ///
     /// This is a direct-client capability and is not wired into the `adk-runner`
     /// `Agent` trait.
@@ -321,7 +358,7 @@ impl InteractionBuilder {
     ///     .await?;
     /// ```
     pub fn antigravity(mut self) -> Self {
-        self.request.agent = Some("antigravity-preview-05-2026".to_string());
+        self.request.agent = Some("antigravity-preview-09-2026".to_string());
         self.request.model = None;
         self.request.store = Some(true);
         self
