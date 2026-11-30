@@ -199,7 +199,7 @@ Events form the conversation history and enable replay and debugging.
 
 The underlying LLM that powers LlmAgents. Gemini is the default provider, and every provider implements the `Llm` trait:
 
-- **Gemini**: `gemini-3.8-flash` (default), `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-3.5-flash-lite`
+- **Gemini**: `gemini-3.8-flash` (default), `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-3.5-flash-lite`
 - **OpenAI**: `gpt-6.1-sol` (default), `gpt-6-astra`, `gpt-6-luna`, `gpt-5.6-terra`, Azure OpenAI deployments
 - **Anthropic**: `claude-sonnet-5-5` (default), `claude-fable-5-2`, `claude-opus-5-5`, `claude-haiku-5-5`
 - **DeepSeek**: `deepseek-flash` (default), `deepseek-v4-pro`

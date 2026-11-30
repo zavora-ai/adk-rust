@@ -272,7 +272,7 @@ It prints the `Partial` with `"pay"`, the `Final` with `"pay the invoice"`, and
 
 | Provider | Feature | Model | Voices | `synthesize_stream` | Credentials |
 |----------|---------|-------|--------|---------------------|-------------|
-| `GeminiTts` | `tts` | `gemini-3.1-flash-tts-preview`; `with_model` sets another | 30 named voices (`Kore`, `Puck`, …); `with_speakers` voices a dialogue between named speakers | One frame | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
+| `GeminiTts` | `tts` | `gemini-3.8-flash-tts`; `with_model` sets another | 30 named voices (`Kore`, `Puck`, …); `with_speakers` voices a dialogue between named speakers | One frame | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
 | `ElevenLabsTts` | `tts` | `eleven_multilingual_v2` | Four catalog voices; any ElevenLabs voice id | Chunks as they arrive | `ELEVENLABS_API_KEY` |
 | `OpenAiTts` | `tts` | `tts-1`; `hd()` selects `tts-1-hd` | `alloy`, `echo`, `fable`, `onyx`, `nova`, `shimmer` | One frame | `OPENAI_API_KEY` |
 | `CartesiaTts` | `tts` | `sonic-3.5` | Two catalog voices; any Cartesia voice id | One frame | `CARTESIA_API_KEY` |

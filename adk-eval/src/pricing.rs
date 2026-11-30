@@ -67,16 +67,18 @@ impl ModelPricing {
 /// Returns default pricing tables for current LLM models.
 ///
 /// Rates are the vendors' published standard-tier list prices, converted to USD
-/// per 1,000 tokens, verified 2026-08-23 against:
+/// per 1,000 tokens, verified 2026-08-23 (Gemini 2026-11-29) against:
 ///
-/// - <https://ai.google.dev/gemini-api/docs/pricing>
+/// - <https://aistudio.google.com/docs/pricing>
 /// - <https://developers.openai.com/api/docs/pricing>
 /// - <https://docs.claude.com/en/docs/about-claude/pricing>
 /// - <https://api-docs.deepseek.com/quick_start/pricing>
 ///
 /// Only text input and output are modelled. Prompt-cache reads, batch discounts,
 /// long-context tiers, audio and image rates, and DeepSeek's off-peak halving are
-/// not represented; use the provider crates' pricing modules for those.
+/// not represented; use the provider crates' pricing modules for those. Gemini 4 Carbon and
+/// Argon carry the rates in force today (UTC): introductory through 2026-11-30, doubled
+/// from 2026-12-01.
 ///
 /// # Example
 ///
@@ -88,12 +90,20 @@ impl ModelPricing {
 /// assert!(flash.is_some());
 /// ```
 pub fn default_pricing() -> Vec<ModelPricing> {
+    let gemini_4_change =
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap_or(chrono::NaiveDate::MAX);
+    let gemini_4 = if chrono::Utc::now().date_naive() >= gemini_4_change {
+        (0.004, 0.02)
+    } else {
+        (0.002, 0.01)
+    };
     vec![
         // Google Gemini. 3.8, 3.7 and 3.6 Flash carry introductory rates that double
         // on 2027-01-01; Gemini 4 Carbon and Argon rates double on 2026-12-01.
         ModelPricing::new("gemini-4-hydrogen", 0.0015, 0.0075),
-        ModelPricing::new("gemini-4-carbon", 0.002, 0.01),
-        ModelPricing::new("gemini-4-argon", 0.002, 0.01),
+        ModelPricing::new("gemini-4-neon", 0.003, 0.015),
+        ModelPricing::new("gemini-4-carbon", gemini_4.0, gemini_4.1),
+        ModelPricing::new("gemini-4-argon", gemini_4.0, gemini_4.1),
         ModelPricing::new("gemini-3.8-flash", 0.00075, 0.00375),
         ModelPricing::new("gemini-3.7-flash", 0.00075, 0.00375),
         ModelPricing::new("gemini-3.6-flash", 0.00075, 0.00375),
@@ -176,6 +186,26 @@ mod tests {
         let gemini = gemini.unwrap();
         assert!(gemini.input_cost_per_1k > 0.0);
         assert!(gemini.output_cost_per_1k > 0.0);
+    }
+
+    /// <https://aistudio.google.com/docs/pricing#gemini-4-neon>: $3.00 input and $15.00
+    /// output per million tokens; Carbon and Argon cost $2.00 and $10.00, or $4.00 and $20.00
+    /// from 2026-12-01.
+    #[test]
+    fn test_default_pricing_prices_gemini_4() {
+        let pricing = default_pricing();
+        let rates = |model: &str| {
+            pricing
+                .iter()
+                .find(|p| p.model_name == model)
+                .map(|p| (p.input_cost_per_1k, p.output_cost_per_1k))
+        };
+        assert_eq!(rates("gemini-4-neon"), Some((0.003, 0.015)));
+        let carbon = rates("gemini-4-carbon").expect("gemini-4-carbon is priced");
+        let close =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-12 && (a.1 - b.1).abs() < 1e-12;
+        assert!(close(carbon, (0.002, 0.01)) || close(carbon, (0.004, 0.02)), "{carbon:?}");
+        assert_eq!(rates("gemini-4-argon"), Some(carbon));
     }
 
     #[test]

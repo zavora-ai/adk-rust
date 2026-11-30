@@ -541,10 +541,13 @@ impl GeminiBackend for StudioBackend {
             .context(PerformRequestNewSnafu)?;
         let response = Self::check_response(response).await?;
 
+        // The stream ends with `event: done` and `data: [DONE]`, which is no event to parse
+        // (https://aistudio.google.com/docs/streaming).
         let stream = response
             .bytes_stream()
             .eventsource()
             .map_err(|e| Error::BadPart { source: e })
+            .try_filter(|event| futures::future::ready(event.data.trim() != "[DONE]"))
             .and_then(|event| async move {
                 serde_json::from_str::<crate::interactions::InteractionSseEvent>(&event.data)
                     .context(crate::client::DeserializeSnafu)
@@ -728,6 +731,84 @@ mod tests {
                 other => panic!("expected an HTTP failure, got {other:?}"),
             }
         }
+    }
+
+    /// The documented stream of <https://aistudio.google.com/docs/streaming> ends with
+    /// `event: done` and `data: [DONE]`, which ends the stream instead of failing it. The
+    /// page's `...` line, which elides deltas, is left out.
+    #[cfg(feature = "interactions")]
+    #[tokio::test]
+    async fn interaction_stream_ends_on_the_done_sentinel() {
+        use futures::StreamExt;
+
+        const BODY: &str = r#"event: interaction.created
+data: {"interaction":{"id":"v1_...","status":"in_progress","object":"interaction","model":"gemini-4-hydrogen"},"event_type":"interaction.created"}
+
+event: interaction.status_update
+data: {"interaction_id":"v1_...","status":"in_progress","event_type":"interaction.status_update"}
+
+event: step.start
+data: {"index":0,"step":{"type":"thought"},"event_type":"step.start"}
+
+event: step.delta
+data: {"index":0,"delta":{"signature":"...","type":"thought_signature"},"event_type":"step.delta"}
+
+event: step.stop
+data: {"index":0,"event_type":"step.stop"}
+
+event: step.start
+data: {"index":1,"step":{"type":"model_output"},"event_type":"step.start"}
+
+event: step.delta
+data: {"index":1,"delta":{"text":"1, 2, 3, 4, 5, 6, ","type":"text"},"event_type":"step.delta"}
+
+event: step.delta
+data: {"index":1,"delta":{"text":"7, 8, 9, 10, 11, 12, 13,","type":"text"},"event_type":"step.delta"}
+
+event: step.stop
+data: {"index":1,"event_type":"step.stop"}
+
+event: interaction.completed
+data: {"interaction":{"id":"v1_...","status":"completed","usage":{"total_tokens":346,"total_input_tokens":11,"input_tokens_by_modality":[{"modality":"text","tokens":11}],"total_cached_tokens":0,"total_output_tokens":90,"total_tool_use_tokens":0,"total_thought_tokens":245},"created":"2026-05-12T18:44:51Z","updated":"2026-05-12T18:44:51Z","service_tier":"standard","object":"interaction","model":"gemini-4-hydrogen"},"event_type":"interaction.completed"}
+
+event: done
+data: [DONE]
+
+"#;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw(BODY, "text/event-stream"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let backend = StudioBackend::new(
+            "test-key",
+            Model::default(),
+            Url::parse(&format!("{}/v1beta/", server.uri())).unwrap(),
+        )
+        .unwrap();
+        let request = crate::interactions::CreateInteractionRequest {
+            model: Some("gemini-4-hydrogen".to_string()),
+            input: crate::interactions::Input::Text("Count from 1 to 25.".to_string()),
+            ..Default::default()
+        };
+
+        let events = backend
+            .create_interaction_stream(request)
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("every event parses and the sentinel ends the stream");
+        assert_eq!(events.len(), 10);
+        assert!(matches!(
+            events.last(),
+            Some(crate::interactions::InteractionSseEvent::InteractionCompleted { .. })
+        ));
     }
 
     #[test]

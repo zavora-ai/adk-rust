@@ -21,14 +21,33 @@ use adk_core::{AdkError, ErrorCategory, ErrorComponent};
 /// When the Interactions transport is configured with one of these
 /// identifiers, the request's `model` field is set. Any identifier outside
 /// this list (and [`AGENT_TARGETS`]) is rejected with an `InvalidInput` error.
+///
+/// The list is Google's supported models
+/// (<https://aistudio.google.com/docs/interactions-overview#supported-models-agents>), plus
+/// `gemini-3.7-flash` and `gemini-3.5-flash`, deprecated ids whose endpoints route to
+/// `gemini-3.8-flash` and `gemini-3.6-flash`.
 pub const MODEL_TARGETS: &[&str] = &[
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.7-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash",
+    "gemini-3.1-pro-preview",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemini-3.1-pro-preview",
+    "gemini-3-flash-preview",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3-pro-image",
+    "gemini-3.1-flash-image",
+    "gemini-3.1-flash-tts-preview",
+    "gemma-4-31b-it",
+    "gemma-4-26b-a4b-it",
+    "lyria-3.5",
     "lyria-3-clip-preview",
     "lyria-3-pro-preview",
 ];
@@ -40,9 +59,9 @@ pub const MODEL_TARGETS: &[&str] = &[
 /// identifier outside this list (and [`MODEL_TARGETS`]) is rejected with an
 /// `InvalidInput` error.
 pub const AGENT_TARGETS: &[&str] = &[
-    "deep-research-pro-preview-12-2025",
     "deep-research-preview-04-2026",
     "deep-research-max-preview-04-2026",
+    "antigravity-preview-09-2026",
 ];
 
 /// A validated Interactions destination.
@@ -189,14 +208,31 @@ mod tests {
         }
     }
 
+    /// Google's "Supported models & agents" table
+    /// (<https://aistudio.google.com/docs/interactions-overview#supported-models-agents>),
+    /// checked 2026-11-29.
     #[test]
     fn documented_model_targets_present() {
         for expected in [
-            "gemini-3.7-flash",
-            "gemini-3.5-flash",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3.1-pro-preview",
             "gemini-3.5-flash-lite",
             "gemini-3.1-flash-lite",
-            "gemini-3.1-pro-preview",
+            "gemini-3-flash-preview",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-3-pro-image",
+            "gemini-3.1-flash-image",
+            "gemini-3.1-flash-tts-preview",
+            "gemma-4-31b-it",
+            "gemma-4-26b-a4b-it",
+            "lyria-3.5",
             "lyria-3-clip-preview",
             "lyria-3-pro-preview",
         ] {
@@ -207,11 +243,20 @@ mod tests {
     #[test]
     fn documented_agent_targets_present() {
         for expected in [
-            "deep-research-pro-preview-12-2025",
             "deep-research-preview-04-2026",
             "deep-research-max-preview-04-2026",
+            "antigravity-preview-09-2026",
         ] {
             assert!(AGENT_TARGETS.contains(&expected), "missing agent target: {expected}");
+        }
+    }
+
+    /// Agents Google shut down are refused
+    /// (<https://aistudio.google.com/docs/deprecations#managed-agents>).
+    #[test]
+    fn shut_down_agents_are_refused() {
+        for id in ["deep-research-pro-preview-12-2025", "antigravity-preview-05-2026"] {
+            assert!(InteractionTarget::parse(id).is_err(), "{id}");
         }
     }
 
@@ -253,8 +298,8 @@ mod tests {
         for id in [
             "gpt-4",
             "gemini-2.0-flash",
-            "gemini-2.5-flash",
-            "gemini-3-flash-preview",
+            "gemini-3-pro-preview",
+            "gemini-3.1-flash-lite-preview",
             "",
             "deep-research",
             "GEMINI-3.7-FLASH",

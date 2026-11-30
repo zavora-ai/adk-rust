@@ -266,12 +266,7 @@ impl MistralRsSpeechModel {
     /// ```
     #[instrument(skip(config), fields(model_source = ?config.model_source))]
     pub async fn new(config: SpeechConfig) -> Result<Self> {
-        let model_id = match &config.model_source {
-            ModelSource::HuggingFace(id) => id.clone(),
-            ModelSource::Local(path) => path.display().to_string(),
-            ModelSource::Gguf(path) => path.display().to_string(),
-            ModelSource::Uqff(path) => path.display().to_string(),
-        };
+        let model_id = config.model_source.id();
 
         info!("Loading mistral.rs speech model: {}", model_id);
 

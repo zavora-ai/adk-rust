@@ -366,7 +366,7 @@ pub struct GenerationConfig {
     /// A list of character sequences that stop generation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stop_sequences: Vec<String>,
-    /// The reasoning effort level (`minimal`, `low`, `medium`, `high`).
+    /// The reasoning effort level (`minimal`, `low`, `medium`, `high`, `xhigh`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<crate::ThinkingLevel>,
     /// Whether to include thought summaries in the response.
@@ -590,6 +590,10 @@ pub struct CreateInteractionRequest {
     /// Managed-agent-specific configuration (e.g. Deep Research options).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_config: Option<AgentConfig>,
+    /// The latest [`Interaction::continuation_token`], passed back unchanged to continue a
+    /// long decode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_token: Option<String>,
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -597,8 +601,25 @@ pub struct CreateInteractionRequest {
 // ══════════════════════════════════════════════════════════════════════
 
 /// The lifecycle status of an interaction.
+///
+/// The enum is `#[non_exhaustive]`: the API adds statuses, and a value this version does not
+/// know deserializes as [`Unknown`](Self::Unknown) instead of failing the response.
+///
+/// # Example
+///
+/// ```
+/// use adk_gemini::interactions::InteractionStatus;
+///
+/// let status: InteractionStatus = serde_json::from_str("\"requires_continuation\"").unwrap();
+/// assert_eq!(status, InteractionStatus::RequiresContinuation);
+/// assert!(status.is_terminal());
+///
+/// let later: InteractionStatus = serde_json::from_str("\"a_later_status\"").unwrap();
+/// assert_eq!(later, InteractionStatus::Unknown);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum InteractionStatus {
     /// The interaction is still running.
     InProgress,
@@ -610,14 +631,24 @@ pub enum InteractionStatus {
     Failed,
     /// The interaction was cancelled.
     Cancelled,
-    /// The interaction stopped before completion.
+    /// The interaction stopped before completion, for example on `max_output_tokens`.
     Incomplete,
+    /// The interaction reached its single-request output cap with token budget left: the next
+    /// request continues it with [`Interaction::continuation_token`] (long decode).
+    RequiresContinuation,
     /// The interaction exceeded its budget.
     BudgetExceeded,
+    /// A status this crate version does not model. It is neither terminal nor awaiting
+    /// action.
+    #[serde(other)]
+    Unknown,
 }
 
 impl InteractionStatus {
     /// Returns `true` if the interaction has reached a terminal state.
+    ///
+    /// [`RequiresContinuation`](Self::RequiresContinuation) is terminal: the interaction
+    /// makes no further progress until a new request continues it.
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
@@ -625,6 +656,7 @@ impl InteractionStatus {
                 | InteractionStatus::Failed
                 | InteractionStatus::Cancelled
                 | InteractionStatus::Incomplete
+                | InteractionStatus::RequiresContinuation
                 | InteractionStatus::BudgetExceeded
         )
     }
@@ -766,6 +798,12 @@ pub struct Interaction {
     /// The server-assigned environment ID, if an environment was attached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment_id: Option<String>,
+    /// Opaque token that resumes a long decode, set when the status is
+    /// [`RequiresContinuation`](InteractionStatus::RequiresContinuation) or
+    /// [`Incomplete`](InteractionStatus::Incomplete) and decoding can resume. Pass it back
+    /// unchanged through [`CreateInteractionRequest::continuation_token`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_token: Option<String>,
 }
 
 fn default_status() -> InteractionStatus {

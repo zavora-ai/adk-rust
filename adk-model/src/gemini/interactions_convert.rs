@@ -85,8 +85,8 @@ const BUILTIN_TOOL_MARKER: &str = "x-adk-gemini-tool";
 /// |--------|-----------------|-----------------|-----------|
 /// | `Completed` | `Some(Stop)` | `true` | `false` |
 /// | `RequiresAction` | `None` | `false` | `false` |
-/// | `Incomplete` | `Some(MaxTokens)` | `true` | `false` |
-/// | `Failed` / `BudgetExceeded` / `Cancelled` | `Some(Other)` | `true` | `false` |
+/// | `Incomplete` / `RequiresContinuation` | `Some(MaxTokens)` | `true` | `false` |
+/// | `Failed` / `BudgetExceeded` / `Cancelled` / `Unknown` | `Some(Other)` | `true` | `false` |
 /// | `InProgress` | `None` | `false` | `true` |
 ///
 /// `Failed` / `BudgetExceeded` are left *total* here — they are mapped to a
@@ -258,11 +258,18 @@ fn status_to_completion(status: InteractionStatus) -> (Option<FinishReason>, boo
     match status {
         InteractionStatus::Completed => (Some(FinishReason::Stop), true, false),
         InteractionStatus::RequiresAction => (None, false, false),
-        InteractionStatus::Incomplete => (Some(FinishReason::MaxTokens), true, false),
+        // A long-decode hop that stops at its output cap is cut short like a turn that used
+        // all of `max_output_tokens`: ADK sends no continuation request.
+        InteractionStatus::Incomplete | InteractionStatus::RequiresContinuation => {
+            (Some(FinishReason::MaxTokens), true, false)
+        }
         InteractionStatus::Failed
         | InteractionStatus::BudgetExceeded
         | InteractionStatus::Cancelled => (Some(FinishReason::Other), true, false),
         InteractionStatus::InProgress => (None, false, true),
+        // A status this release does not model ends the turn without claiming a reason.
+        InteractionStatus::Unknown => (Some(FinishReason::Other), true, false),
+        _ => (Some(FinishReason::Other), true, false),
     }
 }
 
@@ -276,7 +283,10 @@ fn status_label(status: InteractionStatus) -> &'static str {
         InteractionStatus::Failed => "failed",
         InteractionStatus::Cancelled => "cancelled",
         InteractionStatus::Incomplete => "incomplete",
+        InteractionStatus::RequiresContinuation => "requires_continuation",
         InteractionStatus::BudgetExceeded => "budget_exceeded",
+        InteractionStatus::Unknown => "unknown",
+        _ => "unknown",
     }
 }
 
@@ -733,13 +743,12 @@ fn build_generation_config(
 
 /// Accumulator threaded across an interaction SSE stream.
 ///
-/// The Interactions API streams a turn as a sequence of
-/// [`InteractionSseEvent`]s rather than a single response. Text and function-call
-/// arguments arrive incrementally and the terminal `interaction.completed` event
-/// carries (typically) empty steps — so the final response must be assembled by
-/// folding the stream. This accumulator carries the cross-event state the fold
-/// needs: the server-assigned interaction id and the in-flight function-call
-/// builders keyed by step index.
+/// The Interactions API streams a turn as a sequence of [`InteractionSseEvent`]s rather than
+/// a single response (<https://aistudio.google.com/docs/streaming>). Each step opens with a
+/// `step.start`, streams `step.delta` events and closes with a `step.stop`, and the terminal
+/// `interaction.completed` event carries no steps, so the response is assembled by folding
+/// the stream. This accumulator carries the cross-event state the fold needs: the
+/// server-assigned interaction id and the in-flight function calls keyed by step index.
 ///
 /// The fold itself lives in [`sse_event_to_chunk`], which is a pure function of
 /// `(event, &mut SseAccumulator)` so it can be unit-tested without a network
@@ -751,18 +760,21 @@ pub(crate) struct SseAccumulator {
     /// `interaction.status_update`, or `interaction.completed`. Stamped onto
     /// every emitted chunk so the agent's continuity plumbing can chain turns.
     interaction_id: Option<String>,
-    /// In-flight function-call deltas keyed by step index. The Interactions API
-    /// streams `arguments_delta` fragments (partial JSON) that must be
-    /// concatenated; `name`/`id` arrive on the first delta.
+    /// In-flight function calls keyed by step index. A call's `name` and `id` arrive on its
+    /// `step.start`, its arguments as `arguments_delta` fragments of one JSON string.
     function_calls: HashMap<i64, FunctionCallBuilder>,
 }
 
-/// A function call being assembled from streamed `step.delta` fragments.
+/// A function call being assembled from its `step.start` and `step.delta` events.
 #[derive(Debug, Default)]
 struct FunctionCallBuilder {
     name: Option<String>,
     id: Option<String>,
+    /// The arguments the `step.start` carried: `{}` when they stream as deltas.
+    start_arguments: Option<Value>,
+    /// The concatenated `arguments_delta` fragments.
     arguments: String,
+    signature: Option<String>,
 }
 
 impl SseAccumulator {
@@ -786,27 +798,29 @@ impl SseAccumulator {
 ///
 /// This is the streaming counterpart to [`to_llm_response`]: where that maps a
 /// *completed* [`Interaction`] in one shot, this maps the SSE event timeline
-/// incrementally, following the design's "Streaming event → LlmResponse chunk"
-/// table:
+/// incrementally:
 ///
 /// | SSE event | Result |
 /// |-----------|--------|
-/// | `interaction.created` | record id; no chunk |
-/// | `interaction.status_update` | record id; no chunk |
-/// | `step.start` / `step.stop` | no chunk (function calls flush on completion) |
-/// | `step.delta` text | partial [`Part::Text`] chunk (`partial = true`) |
-/// | `step.delta` function_call | accumulate args; no chunk |
+/// | `interaction.created` / `interaction.status_update` | record id; no chunk |
+/// | `step.start` of a `model_output` step with content | partial chunk of that content |
+/// | `step.start` of a `thought` step with a summary or signature | partial [`Part::Thinking`] |
+/// | `step.start` of a `function_call` step | record name, id and arguments; no chunk |
+/// | `step.delta` `text`, `image`, `audio`, `document`, `video` | partial content chunk |
+/// | `step.delta` `thought_summary` / `thought_signature` | partial [`Part::Thinking`] |
+/// | `step.delta` `arguments_delta` | accumulate arguments; no chunk |
+/// | `step.stop` | no chunk |
 /// | `interaction.completed` | final chunk; tool-call turns remain open for Runner execution |
 /// | `error` | `Some(Err(AdkError))` |
 /// | `Other` | ignored (forward-compatible) |
 ///
-/// Text deltas are emitted immediately as partial chunks so the runner can
-/// stream tokens to the client. Function-call argument fragments are *not*
-/// emitted per-delta — a partial JSON arguments string is not a usable
-/// `FunctionCall` — they are accumulated and flushed as complete
-/// [`Part::FunctionCall`]s on `interaction.completed`. Each chunk carries the
-/// recorded `interaction_id` so the agent's continuity plumbing works
-/// identically to the non-streaming path.
+/// Content is emitted as partial chunks as it arrives so the runner can stream it to the
+/// client; the agent joins the partial [`Part::Thinking`] items of one thought, the last
+/// of which carries the signature. Function-call argument fragments are *not* emitted
+/// per-delta — a partial JSON arguments string is not a usable `FunctionCall` — they are
+/// accumulated and flushed as complete [`Part::FunctionCall`]s on `interaction.completed`.
+/// Each chunk carries the recorded `interaction_id` so the agent's continuity plumbing
+/// works identically to the non-streaming path.
 ///
 /// # Arguments
 ///
@@ -830,6 +844,9 @@ pub(crate) fn sse_event_to_chunk(
             record_id(acc, interaction_id);
             None
         }
+        InteractionSseEvent::StepStart { index, step, .. } => {
+            sse_step_start_to_chunk(index, step, acc)
+        }
         InteractionSseEvent::StepDelta { index, delta, .. } => {
             sse_step_delta_to_chunk(index, delta, acc)
         }
@@ -837,12 +854,9 @@ pub(crate) fn sse_event_to_chunk(
             Some(Ok(complete_chunk(interaction, acc)))
         }
         InteractionSseEvent::Error { error, .. } => Some(Err(stream_error_to_adk(&error))),
-        // `step.start` / `step.stop` carry no content for the chunk stream; the
-        // accumulated function calls flush on completion. `Other` is ignored for
-        // forward-compatibility with future event types.
-        InteractionSseEvent::StepStart { .. }
-        | InteractionSseEvent::StepStop { .. }
-        | InteractionSseEvent::Other(_) => None,
+        // `step.stop` carries no content: a function call flushes on completion, once its
+        // arguments are whole. `Other` is ignored for forward-compatibility.
+        InteractionSseEvent::StepStop { .. } | InteractionSseEvent::Other(_) => None,
     }
 }
 
@@ -853,41 +867,100 @@ fn record_id(acc: &mut SseAccumulator, id: String) {
     }
 }
 
-/// Maps a `step.delta` to a chunk (text) or accumulates it (function call).
+/// Maps a `step.start` to a chunk, or records the function call it opens.
+///
+/// A step can start with content already in it
+/// (<https://aistudio.google.com/docs/interactions-breaking-changes-may-2026#streaming>):
+/// a `model_output` step's first content blocks, a `thought` step's signature, or a
+/// `function_call` step's `name`, `id` and (empty) `arguments`.
+fn sse_step_start_to_chunk(
+    index: i64,
+    step: Step,
+    acc: &mut SseAccumulator,
+) -> Option<adk_core::Result<LlmResponse>> {
+    match step {
+        Step::ModelOutput { content } => {
+            partial_chunk(content.iter().filter_map(content_to_part).collect(), acc)
+        }
+        Step::Thought { signature, summary } => {
+            let thinking: String = summary.iter().filter_map(IxContent::as_text).collect();
+            if thinking.is_empty() && signature.is_none() {
+                return None;
+            }
+            partial_chunk(vec![Part::Thinking { thinking, signature }], acc)
+        }
+        Step::FunctionCall { id, name, arguments, signature } => {
+            let call = acc.function_calls.entry(index).or_default();
+            call.name = Some(name);
+            call.id = Some(id);
+            call.start_arguments = Some(arguments);
+            call.signature = signature;
+            None
+        }
+        // Request-side steps and server-side tool steps add nothing to the model turn.
+        Step::UserInput { .. } | Step::FunctionResult { .. } | Step::Other(_) => None,
+    }
+}
+
+/// Maps a `step.delta` to a partial chunk, or accumulates a function call's arguments.
 fn sse_step_delta_to_chunk(
     index: i64,
     delta: StepDelta,
     acc: &mut SseAccumulator,
 ) -> Option<adk_core::Result<LlmResponse>> {
-    match delta {
-        StepDelta::Text { text } => Some(Ok(partial_text_chunk(text, acc.interaction_id.clone()))),
-        StepDelta::FunctionCall { arguments_delta, name, id } => {
-            let builder = acc.function_calls.entry(index).or_default();
-            if let Some(name) = name {
-                builder.name = Some(name);
-            }
-            if let Some(id) = id {
-                builder.id = Some(id);
-            }
-            if let Some(fragment) = arguments_delta {
-                builder.arguments.push_str(&fragment);
-            }
-            None
+    let parts = match delta {
+        StepDelta::Text { text } => vec![Part::Text { text }],
+        StepDelta::Image(image) => content_to_part(&IxContent::Image(image)).into_iter().collect(),
+        StepDelta::Audio(audio) => content_to_part(&IxContent::Audio(audio)).into_iter().collect(),
+        StepDelta::Document(document) => {
+            content_to_part(&IxContent::Document(document)).into_iter().collect()
         }
-        // A delta type this crate version does not model: ignore it.
-        StepDelta::Other(_) => None,
-    }
+        StepDelta::Video(video) => content_to_part(&IxContent::Video(video)).into_iter().collect(),
+        StepDelta::ArgumentsDelta { arguments } => {
+            let call = acc.function_calls.entry(index).or_default();
+            call.arguments.push_str(arguments.as_deref().unwrap_or_default());
+            Vec::new()
+        }
+        StepDelta::ThoughtSignature { signature } => match acc.function_calls.get_mut(&index) {
+            // A signature streamed on a function-call step belongs to that call.
+            Some(call) => {
+                call.signature = signature;
+                Vec::new()
+            }
+            None => signature
+                .map(|signature| Part::Thinking {
+                    thinking: String::new(),
+                    signature: Some(signature),
+                })
+                .into_iter()
+                .collect(),
+        },
+        StepDelta::ThoughtSummary { content } => content
+            .as_ref()
+            .and_then(IxContent::as_text)
+            .map(|text| Part::Thinking { thinking: text.to_string(), signature: None })
+            .into_iter()
+            .collect(),
+        // A delta type this release does not model, now or in a later API revision.
+        StepDelta::Other(_) => Vec::new(),
+        _ => Vec::new(),
+    };
+    partial_chunk(parts, acc)
 }
 
-/// Builds a partial text chunk (`partial = true`, `turn_complete = false`).
-fn partial_text_chunk(text: String, interaction_id: Option<String>) -> LlmResponse {
-    LlmResponse {
-        content: Some(Content { role: "model".to_string(), parts: vec![Part::Text { text }] }),
+/// Builds a partial chunk (`partial = true`, `turn_complete = false`) of `parts`, or `None`
+/// when there are no parts.
+fn partial_chunk(parts: Vec<Part>, acc: &SseAccumulator) -> Option<adk_core::Result<LlmResponse>> {
+    if parts.is_empty() {
+        return None;
+    }
+    Some(Ok(LlmResponse {
+        content: Some(Content { role: "model".to_string(), parts }),
         partial: true,
         turn_complete: false,
-        interaction_id,
+        interaction_id: acc.interaction_id.clone(),
         ..Default::default()
-    }
+    }))
 }
 
 /// Builds the terminal chunk for an `interaction.completed` event.
@@ -929,21 +1002,27 @@ fn complete_chunk(interaction: Interaction, acc: &mut SseAccumulator) -> LlmResp
     response
 }
 
-/// Drains the accumulated function-call builders into [`Part::FunctionCall`]s.
+/// Drains the accumulated function calls into [`Part::FunctionCall`]s.
 ///
-/// Builders are flushed in step-index order so the produced parts are
-/// deterministic. Each accumulated `arguments` JSON string is parsed into a
-/// [`Value`]; an empty or unparseable string falls back to an empty object so
-/// the tool loop always receives a structured arguments value.
+/// Calls are flushed in step-index order so the produced parts are deterministic. The
+/// concatenated `arguments_delta` fragments are parsed into a [`Value`]; with no fragments,
+/// the arguments the `step.start` carried are used, and an empty or unparseable string falls
+/// back to an empty object so the tool loop always receives a structured arguments value.
 fn flush_function_calls(acc: &mut SseAccumulator) -> Vec<Part> {
     let mut entries: Vec<(i64, FunctionCallBuilder)> = acc.function_calls.drain().collect();
     entries.sort_by_key(|(index, _)| *index);
     entries
         .into_iter()
-        .filter_map(|(_, builder)| {
-            let name = builder.name?;
-            let args = parse_arguments(&builder.arguments);
-            Some(Part::FunctionCall { name, args, id: builder.id, thought_signature: None })
+        .filter_map(|(_, call)| {
+            let name = call.name?;
+            let args = if call.arguments.trim().is_empty() {
+                call.start_arguments
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| Value::Object(serde_json::Map::new()))
+            } else {
+                parse_arguments(&call.arguments)
+            };
+            Some(Part::FunctionCall { name, args, id: call.id, thought_signature: call.signature })
         })
         .collect()
 }
@@ -1554,6 +1633,7 @@ mod tests {
             created: None,
             updated: None,
             environment_id: None,
+            continuation_token: None,
         }
     }
 
@@ -1797,6 +1877,7 @@ mod tests {
             InteractionStatus::Failed,
             InteractionStatus::BudgetExceeded,
             InteractionStatus::Cancelled,
+            InteractionStatus::Unknown,
         ] {
             let interaction = interaction_with("v1_term", status, Vec::new());
             let response = to_llm_response(&interaction);
@@ -1807,16 +1888,21 @@ mod tests {
         }
     }
 
+    /// A hop that stops at its output cap (`requires_continuation`,
+    /// <https://aistudio.google.com/docs/long-decode>) ends the turn as cut short, like
+    /// `incomplete`.
     #[test]
-    fn incomplete_status_maps_to_max_tokens() {
-        let interaction = interaction_with(
-            "v1_inc",
-            InteractionStatus::Incomplete,
-            vec![Step::ModelOutput { content: vec![IxContent::text("partial answer")] }],
-        );
-        let response = to_llm_response(&interaction);
-        assert_eq!(response.finish_reason, Some(FinishReason::MaxTokens));
-        assert!(response.turn_complete);
+    fn incomplete_and_continuation_statuses_map_to_max_tokens() {
+        for status in [InteractionStatus::Incomplete, InteractionStatus::RequiresContinuation] {
+            let interaction = interaction_with(
+                "v1_inc",
+                status,
+                vec![Step::ModelOutput { content: vec![IxContent::text("partial answer")] }],
+            );
+            let response = to_llm_response(&interaction);
+            assert_eq!(response.finish_reason, Some(FinishReason::MaxTokens), "{status:?}");
+            assert!(response.turn_complete);
+        }
     }
 
     #[test]
@@ -1871,21 +1957,41 @@ mod tests {
         }
     }
 
-    fn function_call_delta_event(
-        index: i64,
-        name: Option<&str>,
-        id: Option<&str>,
-        arguments_delta: Option<&str>,
-    ) -> InteractionSseEvent {
-        InteractionSseEvent::StepDelta {
+    /// The `step.start` of a streamed function call: name and id, empty arguments
+    /// (<https://aistudio.google.com/docs/streaming#event-step-start>).
+    fn function_call_start_event(index: i64, name: &str, id: &str) -> InteractionSseEvent {
+        InteractionSseEvent::StepStart {
             index,
-            delta: StepDelta::FunctionCall {
-                arguments_delta: arguments_delta.map(ToString::to_string),
-                name: name.map(ToString::to_string),
-                id: id.map(ToString::to_string),
+            step: Step::FunctionCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments: serde_json::json!({}),
+                signature: None,
             },
             event_id: None,
         }
+    }
+
+    /// An `arguments_delta` fragment of a streamed function call.
+    fn arguments_delta_event(index: i64, fragment: &str) -> InteractionSseEvent {
+        InteractionSseEvent::StepDelta {
+            index,
+            delta: StepDelta::ArgumentsDelta { arguments: Some(fragment.to_string()) },
+            event_id: None,
+        }
+    }
+
+    fn delta_event(index: i64, delta: StepDelta) -> InteractionSseEvent {
+        InteractionSseEvent::StepDelta { index, delta, event_id: None }
+    }
+
+    /// The parts of the partial chunk an event emits.
+    fn partial_parts(event: InteractionSseEvent, acc: &mut SseAccumulator) -> Vec<Part> {
+        let chunk = sse_event_to_chunk(event, acc)
+            .expect("the event should emit a chunk")
+            .expect("the chunk should be Ok");
+        assert!(chunk.partial && !chunk.turn_complete, "{chunk:?}");
+        chunk.content.expect("the chunk should carry content").parts
     }
 
     fn completed_event(id: &str) -> InteractionSseEvent {
@@ -1910,6 +2016,7 @@ mod tests {
             interaction_id: "v1_status".to_string(),
             status: InteractionStatus::InProgress,
             event_id: None,
+            continuation_token: None,
         };
         let chunk = sse_event_to_chunk(event, &mut acc);
         assert!(chunk.is_none());
@@ -1973,23 +2080,15 @@ mod tests {
         let mut acc = SseAccumulator::new();
         sse_event_to_chunk(created_event("v1_fn"), &mut acc);
 
-        // First delta carries name + id + opening args fragment.
+        // The step's start carries name and id; argument fragments follow as deltas.
         assert!(
-            sse_event_to_chunk(
-                function_call_delta_event(0, Some("get_weather"), Some("call-1"), Some("{\"ci")),
-                &mut acc,
-            )
-            .is_none(),
-            "function-call deltas should not emit chunks mid-stream"
+            sse_event_to_chunk(function_call_start_event(0, "get_weather", "call-1"), &mut acc)
+                .is_none(),
+            "a function call emits no chunk mid-stream"
         );
-        // Subsequent deltas carry only argument fragments.
-        assert!(
-            sse_event_to_chunk(
-                function_call_delta_event(0, None, None, Some("ty\":\"NYC\"}")),
-                &mut acc,
-            )
-            .is_none()
-        );
+        for fragment in ["{\"ci", "ty\":\"NYC\"}"] {
+            assert!(sse_event_to_chunk(arguments_delta_event(0, fragment), &mut acc).is_none());
+        }
 
         let chunk = sse_event_to_chunk(completed_event("v1_fn"), &mut acc)
             .expect("completed event should emit a chunk")
@@ -2012,10 +2111,8 @@ mod tests {
     #[test]
     fn sse_function_call_with_unparseable_args_falls_back_to_empty_object() {
         let mut acc = SseAccumulator::new();
-        sse_event_to_chunk(
-            function_call_delta_event(0, Some("do_thing"), Some("call-9"), Some("not json")),
-            &mut acc,
-        );
+        sse_event_to_chunk(function_call_start_event(0, "do_thing", "call-9"), &mut acc);
+        sse_event_to_chunk(arguments_delta_event(0, "not json"), &mut acc);
 
         let chunk = sse_event_to_chunk(completed_event("v1_bad_args"), &mut acc)
             .expect("completed event should emit a chunk")
@@ -2034,15 +2131,11 @@ mod tests {
     #[test]
     fn sse_multiple_function_calls_flush_in_index_order() {
         let mut acc = SseAccumulator::new();
-        // Provide deltas out of index order to confirm deterministic ordering.
-        sse_event_to_chunk(
-            function_call_delta_event(1, Some("second"), Some("call-2"), Some("{}")),
-            &mut acc,
-        );
-        sse_event_to_chunk(
-            function_call_delta_event(0, Some("first"), Some("call-1"), Some("{}")),
-            &mut acc,
-        );
+        // Provide the calls out of index order to confirm deterministic ordering.
+        for (index, name, id) in [(1, "second", "call-2"), (0, "first", "call-1")] {
+            sse_event_to_chunk(function_call_start_event(index, name, id), &mut acc);
+            sse_event_to_chunk(arguments_delta_event(index, "{}"), &mut acc);
+        }
 
         let chunk = sse_event_to_chunk(completed_event("v1_multi"), &mut acc)
             .expect("completed event should emit a chunk")
@@ -2068,6 +2161,78 @@ mod tests {
         assert!(sse_event_to_chunk(start, &mut acc).is_none());
         assert!(sse_event_to_chunk(stop, &mut acc).is_none());
         assert!(sse_event_to_chunk(other, &mut acc).is_none());
+    }
+
+    /// A `model_output` step can start with its first content
+    /// (<https://aistudio.google.com/docs/interactions-breaking-changes-may-2026#streaming>),
+    /// so a short reply sent entirely on `step.start` still reaches the turn.
+    #[test]
+    fn sse_model_output_content_on_step_start_emits_a_partial_chunk() {
+        let mut acc = SseAccumulator::new();
+        let start = InteractionSseEvent::StepStart {
+            index: 1,
+            step: Step::ModelOutput { content: vec![IxContent::text("Once upon")] },
+            event_id: None,
+        };
+        assert_eq!(partial_parts(start, &mut acc), vec![Part::Text { text: "Once upon".into() }]);
+    }
+
+    /// A `thought` step's signature arrives on its `step.start` or as a `thought_signature`
+    /// delta, its summary as `thought_summary` deltas; each becomes a partial
+    /// [`Part::Thinking`] the agent joins (<https://aistudio.google.com/docs/streaming>).
+    #[test]
+    fn sse_thought_steps_emit_thinking_with_their_signature() {
+        let mut acc = SseAccumulator::new();
+        let start = InteractionSseEvent::StepStart {
+            index: 0,
+            step: Step::Thought { signature: Some("abc123...".into()), summary: Vec::new() },
+            event_id: None,
+        };
+        assert_eq!(
+            partial_parts(start, &mut acc),
+            vec![Part::Thinking { thinking: String::new(), signature: Some("abc123...".into()) }]
+        );
+
+        let bare_start = InteractionSseEvent::StepStart {
+            index: 2,
+            step: Step::Thought { signature: None, summary: Vec::new() },
+            event_id: None,
+        };
+        assert!(sse_event_to_chunk(bare_start, &mut acc).is_none());
+        let summary = delta_event(
+            2,
+            StepDelta::ThoughtSummary { content: Some(IxContent::text("I need the GCD...")) },
+        );
+        assert_eq!(
+            partial_parts(summary, &mut acc),
+            vec![Part::Thinking { thinking: "I need the GCD...".into(), signature: None }]
+        );
+        let signature =
+            delta_event(2, StepDelta::ThoughtSignature { signature: Some("sig-2".into()) });
+        assert_eq!(
+            partial_parts(signature, &mut acc),
+            vec![Part::Thinking { thinking: String::new(), signature: Some("sig-2".into()) }]
+        );
+    }
+
+    /// A signature streamed on a function-call step stays with the call.
+    #[test]
+    fn sse_signature_on_a_function_call_step_belongs_to_the_call() {
+        let mut acc = SseAccumulator::new();
+        sse_event_to_chunk(function_call_start_event(3, "get_weather", "ktr5aysg"), &mut acc);
+        let signature =
+            delta_event(3, StepDelta::ThoughtSignature { signature: Some("call-sig".into()) });
+        assert!(sse_event_to_chunk(signature, &mut acc).is_none());
+        let chunk = sse_event_to_chunk(completed_event("v1_sig"), &mut acc).unwrap().unwrap();
+        assert_eq!(
+            chunk.content.unwrap().parts,
+            vec![Part::FunctionCall {
+                name: "get_weather".into(),
+                args: serde_json::json!({}),
+                id: Some("ktr5aysg".into()),
+                thought_signature: Some("call-sig".into()),
+            }]
+        );
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::time::Duration;
 use adk_core::{AdkError, Result};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use notify::{Config, Event as NotifyEvent, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, Event as NotifyEvent, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
 use super::event_source::{EventSource, TriggerEvent};
@@ -155,6 +155,10 @@ impl EventSource for FileWatchTrigger {
             WatchSubscription { events: sync_rx, watcher_thread: watcher_thread.thread().clone() };
         let stream = async_stream::stream! {
             while let Some(event) = subscription.events.recv().await {
+                // A read is not a change: inotify reports every open and close as `Access`.
+                if matches!(event.kind, EventKind::Access(_)) {
+                    continue;
+                }
                 let event_kind = format!("{:?}", event.kind);
                 for event_path in &event.paths {
                     if FileWatchTrigger::matches_pattern(&pattern, event_path) {
