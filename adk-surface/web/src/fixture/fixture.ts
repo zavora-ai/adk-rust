@@ -288,6 +288,13 @@ export const agenda: AgendaItem[] = [
   },
 ];
 
+/** The 30 November still ahead: the rule it ends has not ended on any day the fixture loads. */
+function nextNovemberThirtieth(): Date {
+  const now = new Date();
+  const end = new Date(now.getFullYear(), 10, 30, 12);
+  return end > now ? end : new Date(now.getFullYear() + 1, 10, 30, 12);
+}
+
 export const rules: StandingRule[] = [
   {
     id: "rule_accountant",
@@ -296,7 +303,7 @@ export const rules: StandingRule[] = [
     label: "send_email: to [accountant email]",
     decision: { kind: "allow" },
     createdAt: at(9, 0, -20),
-    expiresAt: new Date(new Date().getFullYear(), 10, 30, 12).toISOString(),
+    expiresAt: nextNovemberThirtieth().toISOString(),
   },
   {
     id: "rule_tests",
