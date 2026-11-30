@@ -431,12 +431,52 @@ pub(crate) async fn run<W: Write + Send>(
     let mut known = versions(engine, caller).await;
     let mut last = baseline;
     let mut cards: Option<Vec<(String, u64)>> = None;
-    let mut feed = engine.feed(caller.clone(), session.clone(), Some(last));
+    // The feed is read on a task of its own. A read the feed has begun and this loop does not
+    // poll keeps its place in the queue of a fair lock, so the loop's own reads of the engine
+    // would wait behind it for good.
+    let (frames_tx, mut frames) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn({
+        let (engine, caller, session, poll) =
+            (engine.clone(), caller.clone(), session.clone(), surface.poll);
+        async move {
+            let mut after = last;
+            loop {
+                let mut feed = engine.feed(caller.clone(), session.clone(), Some(after));
+                loop {
+                    let frame = tokio::select! {
+                        () = frames_tx.closed() => return,
+                        frame = feed.next() => frame,
+                    };
+                    match frame {
+                        Some(Ok(frame)) => {
+                            match &frame {
+                                FeedFrame::Entry { entry } => after = entry.seq,
+                                FeedFrame::Reset { .. } => after = 0,
+                                FeedFrame::Decisions { .. } | FeedFrame::Changed { .. } => {}
+                            }
+                            if frames_tx.send(Ok(frame)).is_err() {
+                                return;
+                            }
+                        }
+                        // A new session exists once its turn starts.
+                        Some(Err(SurfaceError::NotFound { .. })) | None => {
+                            tokio::time::sleep(poll).await;
+                            break;
+                        }
+                        Some(Err(error)) => {
+                            let _ = frames_tx.send(Err(error));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    });
     let mut tick = tokio::time::interval(surface.poll);
     loop {
         tokio::select! {
-            frame = feed.next() => match frame {
-                Some(Ok(frame)) => {
+            Some(frame) = frames.recv() => match frame {
+                Ok(frame) => {
                     match &frame {
                         FeedFrame::Entry { entry } => {
                             settler.observe(entry);
@@ -459,12 +499,7 @@ pub(crate) async fn run<W: Write + Send>(
                         }
                     }
                 }
-                // A new session exists once its turn starts.
-                Some(Err(SurfaceError::NotFound { .. })) | None => {
-                    tokio::time::sleep(surface.poll).await;
-                    feed = engine.feed(caller.clone(), session.clone(), Some(last));
-                }
-                Some(Err(error)) => {
+                Err(error) => {
                     return end_line(&mut out, &End::error(error.to_string()), &session);
                 }
             },
