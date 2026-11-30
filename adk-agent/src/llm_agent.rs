@@ -951,15 +951,23 @@ fn empty_response_error(finish_reason: Option<adk_core::FinishReason>) -> adk_co
             .insert("finish_reason".to_string(), serde_json::json!(format!("{reason:?}")));
     }
     let reason = finish_reason.map_or_else(|| "none".to_string(), |reason| format!("{reason:?}"));
-    adk_core::AdkError::new(
-        adk_core::ErrorComponent::Model,
-        adk_core::ErrorCategory::Internal,
-        "model.empty_response",
-        format!(
+    let message = match finish_reason {
+        // Retrying spends the same limit the same way, so the guidance names the two fixes.
+        Some(adk_core::FinishReason::MaxTokens) => "the model reached its output-token limit \
+             before it answered: the whole limit went to thinking (finish reason: MaxTokens); \
+             raise the model's maximum output tokens or lower its reasoning effort"
+            .to_string(),
+        _ => format!(
             "the model ended its turn without an answer: no text, data or tool call, only \
              thinking or whitespace (finish reason: {reason}); retry the run, or check the \
              model's output limit and safety settings"
         ),
+    };
+    adk_core::AdkError::new(
+        adk_core::ErrorComponent::Model,
+        adk_core::ErrorCategory::Internal,
+        "model.empty_response",
+        message,
     )
     .with_details(details)
 }

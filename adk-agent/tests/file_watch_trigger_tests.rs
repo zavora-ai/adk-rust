@@ -81,3 +81,22 @@ async fn dropping_a_subscription_stops_its_watcher_thread() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+#[tokio::test]
+async fn reading_a_watched_file_is_not_a_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("notes.txt");
+    std::fs::write(&file, "before").unwrap();
+    let trigger = FileWatchTrigger::new(dir.path(), "*.txt").unwrap();
+    let mut events = trigger.subscribe().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    std::fs::read(&file).unwrap();
+    std::fs::read_dir(dir.path()).unwrap().count();
+    let read = tokio::time::timeout(Duration::from_millis(500), events.next()).await;
+    assert!(read.is_err(), "a read produced {read:?}");
+
+    std::fs::write(&file, "after").unwrap();
+    let written = tokio::time::timeout(Duration::from_secs(5), events.next()).await;
+    assert!(matches!(written, Ok(Some(_))), "a write produced {written:?}");
+}

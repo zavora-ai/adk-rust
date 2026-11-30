@@ -390,6 +390,19 @@ impl MessageCreateParams {
             ));
         }
 
+        if let Some(crate::types::TaskBudget::Tokens { total, .. }) =
+            self.output_config.as_ref().and_then(|output| output.task_budget.as_ref())
+            && *total < crate::types::TASK_BUDGET_MINIMUM
+        {
+            return Err(crate::Error::validation(
+                format!(
+                    "task_budget.total must be at least {}, got {total}",
+                    crate::types::TASK_BUDGET_MINIMUM
+                ),
+                Some("output_config.task_budget".to_string()),
+            ));
+        }
+
         // Security: Prevent DoS via excessive message count
         if self.messages.len() > MAX_MESSAGE_COUNT {
             return Err(crate::Error::validation(
@@ -714,6 +727,9 @@ impl MessageCreateParams {
         }
         if self.thread.is_some() {
             betas.push(crate::types::MESSAGE_THREADS_BETA);
+        }
+        if self.output_config.as_ref().is_some_and(|output| output.task_budget.is_some()) {
+            betas.push(crate::types::TASK_BUDGETS_BETA);
         }
         betas
     }
