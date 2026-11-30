@@ -1,8 +1,8 @@
-//! Property-based tests for MCP client configuration and tool discovery.
+//! Property-based tests for MCP client configuration: serialization and validation.
 //!
-//! **Feature: mistral-rs-integration, Property 13: MCP Tool Discovery**
-//! *For any* valid MCP server configuration, connecting SHALL discover available tools.
-//! **Validates: Requirements 15.1, 15.2**
+//! The deprecated fields and the WebSocket source stay covered while configurations carry
+//! them.
+#![allow(deprecated)]
 
 use proptest::prelude::*;
 
@@ -103,6 +103,7 @@ fn arb_mcp_server_config() -> impl Strategy<Value = McpServerConfig> {
             source,
             enabled,
             tool_prefix,
+            allowed_tools: None,
             resources: None,
             bearer_token,
         })

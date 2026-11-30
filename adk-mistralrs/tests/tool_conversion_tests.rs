@@ -1,228 +1,112 @@
-//! Property tests for tool declaration conversion.
+//! Property tests for the crate's tool conversions.
 //!
-//! **Property 2: Tool Declaration Conversion Roundtrip**
-//! *For any* valid ADK tool declaration (name, description, parameters schema),
-//! converting to mistral.rs format and inspecting the result SHALL preserve
-//! the tool name, description, and parameter structure.
-//!
-//! **Validates: Requirements 1.4, 1.5**
+//! - Converting ADK tool declarations with [`tools_to_mistralrs`] keeps every tool's name,
+//!   description and parameter schema, in declaration order.
+//! - A tool call whose arguments are a JSON object converts with [`tool_call_to_part`] to a
+//!   function call with the same name, ID and arguments; any other arguments keep the call and
+//!   mark it invalid.
 
+use adk_core::{Part, ToolDeclarations, invalid_tool_arguments_reason};
+use adk_mistralrs::convert::{tool_call_to_part, tools_to_mistralrs};
+use mistralrs::{CalledFunction, ToolCallResponse, ToolCallType};
 use proptest::prelude::*;
-use serde_json::{Map, json};
+use serde_json::{Value, json};
 
-// Import the conversion functions from the crate
-// Note: These are pub functions in convert.rs
-mod convert_helpers {
-    use serde_json::{Map, Value};
-
-    /// Convert ADK tool declarations to mistral.rs tool format
-    pub fn tools_to_mistralrs(tools: &Map<String, Value>) -> Vec<Value> {
-        let mut mistral_tools = Vec::new();
-
-        for (name, tool_def) in tools {
-            if let Some(tool_obj) = tool_def.as_object() {
-                let mut function = serde_json::Map::new();
-                function.insert("name".to_string(), Value::String(name.clone()));
-
-                if let Some(desc) = tool_obj.get("description") {
-                    function.insert("description".to_string(), desc.clone());
-                }
-
-                if let Some(params) = tool_obj.get("parameters") {
-                    function.insert("parameters".to_string(), params.clone());
-                }
-
-                let mut tool = serde_json::Map::new();
-                tool.insert("type".to_string(), Value::String("function".to_string()));
-                tool.insert("function".to_string(), Value::Object(function));
-
-                mistral_tools.push(Value::Object(tool));
-            }
-        }
-
-        mistral_tools
-    }
-
-    /// Extract tool name from mistral.rs tool format
-    pub fn extract_tool_name(tool: &Value) -> Option<String> {
-        tool.get("function")
-            .and_then(|f| f.get("name"))
-            .and_then(|n| n.as_str())
-            .map(|s| s.to_string())
-    }
-
-    /// Extract tool description from mistral.rs tool format
-    pub fn extract_tool_description(tool: &Value) -> Option<String> {
-        tool.get("function")
-            .and_then(|f| f.get("description"))
-            .and_then(|d| d.as_str())
-            .map(|s| s.to_string())
-    }
-
-    /// Extract tool parameters from mistral.rs tool format
-    pub fn extract_tool_parameters(tool: &Value) -> Option<Value> {
-        tool.get("function").and_then(|f| f.get("parameters")).cloned()
-    }
-}
-
-use convert_helpers::*;
-
-// Strategy for generating valid tool names (alphanumeric with underscores)
 fn arb_tool_name() -> impl Strategy<Value = String> {
-    "[a-z][a-z0-9_]{2,20}".prop_map(|s| s)
+    "[a-z][a-z0-9_]{0,30}"
 }
 
-// Strategy for generating tool descriptions
 fn arb_description() -> impl Strategy<Value = String> {
-    "[A-Za-z ]{10,50}".prop_map(|s| s.trim().to_string())
+    "[A-Za-z0-9 .,]{0,80}"
 }
 
-// Strategy for generating parameter property types
-fn arb_param_type() -> impl Strategy<Value = &'static str> {
-    prop_oneof![
-        Just("string"),
-        Just("number"),
-        Just("integer"),
-        Just("boolean"),
-        Just("array"),
-        Just("object"),
-    ]
+fn arb_schema() -> impl Strategy<Value = Value> {
+    prop::collection::btree_map(
+        "[a-z][a-z_]{0,12}",
+        prop_oneof![Just("string"), Just("number"), Just("integer"), Just("boolean")],
+        0..5,
+    )
+    .prop_map(|properties| {
+        let properties: serde_json::Map<String, Value> =
+            properties.into_iter().map(|(name, kind)| (name, json!({ "type": kind }))).collect();
+        json!({ "type": "object", "properties": properties })
+    })
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(100))]
+fn arb_arguments() -> impl Strategy<Value = Value> {
+    prop::collection::btree_map(
+        "[a-z][a-z_]{0,12}",
+        prop_oneof![
+            any::<i64>().prop_map(Value::from),
+            "[a-zA-Z ]{0,20}".prop_map(Value::from),
+            any::<bool>().prop_map(Value::from),
+        ],
+        0..5,
+    )
+    .prop_map(|fields| Value::Object(fields.into_iter().collect()))
+}
 
-    /// **Feature: mistral-rs-integration, Property 2: Tool Declaration Conversion Roundtrip**
-    /// *For any* valid ADK tool declaration, converting to mistral.rs format
-    /// SHALL preserve the tool name, description, and parameter structure.
-    #[test]
-    fn prop_tool_conversion_preserves_name_and_description(
-        name in arb_tool_name(),
-        description in arb_description(),
-    ) {
-        let mut tools = Map::new();
-        tools.insert(
-            name.clone(),
-            json!({
-                "description": description.clone(),
-                "parameters": {
-                    "type": "object",
-                    "properties": {}
-                }
-            }),
-        );
-
-        let converted = tools_to_mistralrs(&tools);
-
-        prop_assert_eq!(converted.len(), 1);
-        let tool = &converted[0];
-
-        // Verify name is preserved
-        prop_assert_eq!(extract_tool_name(tool), Some(name));
-
-        // Verify description is preserved
-        prop_assert_eq!(extract_tool_description(tool), Some(description));
-    }
-
-    /// Property test for parameter structure preservation
-    #[test]
-    fn prop_tool_conversion_preserves_parameters(
-        name in arb_tool_name(),
-        param_name in "[a-z][a-z0-9_]{2,10}",
-        param_type in arb_param_type(),
-    ) {
-        let params = json!({
-            "type": "object",
-            "properties": {
-                param_name.clone(): {
-                    "type": param_type
-                }
-            },
-            "required": [param_name.clone()]
-        });
-
-        let mut tools = Map::new();
-        tools.insert(
-            name.clone(),
-            json!({
-                "description": "Test tool",
-                "parameters": params.clone()
-            }),
-        );
-
-        let converted = tools_to_mistralrs(&tools);
-        let tool = &converted[0];
-
-        // Verify parameters are preserved
-        let extracted_params = extract_tool_parameters(tool);
-        prop_assert!(extracted_params.is_some());
-        prop_assert_eq!(extracted_params.unwrap(), params);
+fn tool_call(name: &str, id: &str, arguments: String) -> ToolCallResponse {
+    ToolCallResponse {
+        index: 0,
+        id: id.to_string(),
+        tp: ToolCallType::Function,
+        function: CalledFunction { name: name.to_string(), arguments },
     }
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
 
-    /// Property test for multiple tools conversion
     #[test]
-    fn prop_multiple_tools_conversion(
-        name1 in arb_tool_name(),
-        name2 in arb_tool_name(),
-        desc1 in arb_description(),
-        desc2 in arb_description(),
+    fn declarations_keep_name_description_schema_and_order(
+        tools in prop::collection::btree_map(arb_tool_name(), (arb_description(), arb_schema()), 1..6)
     ) {
-        // Skip if names are the same (would overwrite in map)
-        prop_assume!(name1 != name2);
+        let declarations = ToolDeclarations::from_iter(tools.iter().map(|(name, (description, schema))| {
+            (name.clone(), json!({ "description": description, "parameters": schema }))
+        }));
 
-        let mut tools = Map::new();
-        tools.insert(
-            name1.clone(),
-            json!({
-                "description": desc1.clone(),
-                "parameters": {"type": "object", "properties": {}}
-            }),
-        );
-        tools.insert(
-            name2.clone(),
-            json!({
-                "description": desc2.clone(),
-                "parameters": {"type": "object", "properties": {}}
-            }),
-        );
+        let converted = tools_to_mistralrs(&declarations).unwrap();
 
-        let converted = tools_to_mistralrs(&tools);
-
-        prop_assert_eq!(converted.len(), 2);
-
-        // Collect names from converted tools
-        let converted_names: Vec<String> = converted
+        let expected: Vec<Value> = tools
             .iter()
-            .filter_map(extract_tool_name)
+            .map(|(name, (description, schema))| json!({
+                "type": "function",
+                "function": { "name": name, "description": description, "parameters": schema },
+            }))
             .collect();
-
-        prop_assert!(converted_names.contains(&name1));
-        prop_assert!(converted_names.contains(&name2));
+        let actual: Vec<Value> = converted.iter().map(|tool| serde_json::to_value(tool).unwrap()).collect();
+        prop_assert_eq!(actual, expected);
     }
 
-    /// Property test for tool type field
     #[test]
-    fn prop_tool_has_function_type(
+    fn object_arguments_round_trip_with_the_call_id(
         name in arb_tool_name(),
+        id in "call-[a-f0-9]{8}",
+        arguments in arb_arguments(),
     ) {
-        let mut tools = Map::new();
-        tools.insert(
-            name,
-            json!({
-                "description": "Test",
-                "parameters": {"type": "object", "properties": {}}
-            }),
+        let part = tool_call_to_part(&tool_call(&name, &id, arguments.to_string()));
+        prop_assert_eq!(
+            part,
+            Part::FunctionCall { name, args: arguments, id: Some(id), thought_signature: None }
         );
+    }
 
-        let converted = tools_to_mistralrs(&tools);
-        let tool = &converted[0];
-
-        // Verify type is "function"
-        let tool_type = tool.get("type").and_then(|t| t.as_str());
-        prop_assert_eq!(tool_type, Some("function"));
+    #[test]
+    fn truncated_arguments_keep_the_call_marked_invalid(
+        name in arb_tool_name(),
+        arguments in arb_arguments().prop_filter("needs a field to truncate", |args| {
+            args.as_object().is_some_and(|fields| !fields.is_empty())
+        }),
+    ) {
+        let encoded = arguments.to_string();
+        let truncated = encoded[..encoded.len() - 1].to_string();
+        let Part::FunctionCall { name: converted, args, id, .. } =
+            tool_call_to_part(&tool_call(&name, "call-1", truncated))
+        else {
+            return Err(TestCaseError::fail("expected a function call"));
+        };
+        prop_assert_eq!((converted, id), (name, Some("call-1".to_string())));
+        prop_assert!(invalid_tool_arguments_reason(&args).is_some());
     }
 }

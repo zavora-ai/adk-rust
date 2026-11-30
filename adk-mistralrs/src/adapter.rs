@@ -41,22 +41,16 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use adk_core::{
-    Content, FinishReason, Llm, LlmRequest, LlmResponse, LlmResponseStream, Part, UsageMetadata,
-};
+use adk_core::{Llm, LlmRequest, LlmResponseStream};
 use async_trait::async_trait;
-use futures::stream;
 use mistralrs::core::Ordering;
-use mistralrs::{
-    AutoDeviceMapParams, DeviceMapSetting, IsqType, LoraModelBuilder, PagedAttentionMetaBuilder,
-    RequestBuilder, Response, TextMessageRole, TextMessages, TextModelBuilder, Topology,
-    XLoraModelBuilder,
-};
+use mistralrs::{LoraModelBuilder, TextModelBuilder, XLoraModelBuilder};
 use tokio::sync::RwLock;
-use tracing::{debug, info, instrument, warn};
+use tracing::{debug, info, instrument};
 
+use crate::chat;
 use crate::config::{
-    AdapterConfig, AdapterType, Device, MistralRsConfig, ModelSource, QuantizationLevel,
+    AdapterConfig, AdapterType, MistralRsConfig, ModelSource, apply_load_settings,
 };
 use crate::error::{MistralRsError, Result};
 
@@ -135,90 +129,28 @@ impl MistralRsAdapterModel {
             )
         })?;
 
-        let model_id = match &config.model_source {
-            ModelSource::HuggingFace(id) => id.clone(),
-            ModelSource::Local(path) => path.display().to_string(),
-            ModelSource::Gguf(path) => path.display().to_string(),
-            ModelSource::Uqff(path) => path.display().to_string(),
-        };
+        let model_id = config.model_source.id();
+        if let ModelSource::Gguf(_) | ModelSource::HuggingFaceGguf { .. } = &config.model_source {
+            return Err(MistralRsError::invalid_config(
+                "model_source",
+                "MistralRsAdapterModel loads safetensors base models, not GGUF",
+                "Use a Hugging Face model ID or a local model directory as the base model",
+            ));
+        }
 
         info!(
             "Loading mistral.rs adapter model: {} with {} adapter",
             model_id, adapter_config.adapter_type
         );
 
-        // Build the base text model builder
-        let mut text_builder = TextModelBuilder::new(model_id.clone());
-
-        // Apply ISQ quantization if configured
+        let settings = config.load_settings(false).await?;
+        let mut text_builder =
+            TextModelBuilder::new(model_id.clone()).with_dtype(config.dtype.model_dtype());
         if let Some(isq) = &config.isq {
-            let isq_type = quantization_level_to_isq(isq.level);
-            text_builder = text_builder.with_isq(isq_type);
+            text_builder = text_builder.with_isq(isq.level.isq_type());
             debug!("ISQ quantization enabled: {:?}", isq.level);
         }
-
-        // Apply device selection
-        let device_map = device_to_device_map(&config.device.device);
-        text_builder = text_builder.with_device_mapping(device_map);
-        debug!("Device configured: {:?}", config.device.device);
-
-        // Apply PagedAttention if configured
-        if config.paged_attention {
-            let paged_attn_cfg = PagedAttentionMetaBuilder::default().build().map_err(|e| {
-                MistralRsError::model_load(
-                    &model_id,
-                    format!("PagedAttention initialization failed: {e}"),
-                )
-            })?;
-            text_builder = text_builder.with_paged_attn(paged_attn_cfg);
-            debug!("PagedAttention enabled");
-        }
-
-        // Apply topology file if configured
-        if let Some(topology_path) = &config.topology_path {
-            if topology_path.exists() {
-                match Topology::from_path(topology_path) {
-                    Ok(topology) => {
-                        text_builder = text_builder.with_topology(topology);
-                        debug!("Topology loaded from: {:?}", topology_path);
-                    }
-                    Err(e) => {
-                        warn!("Failed to load topology file: {}", e);
-                        return Err(MistralRsError::topology_file(
-                            topology_path.display().to_string(),
-                            e.to_string(),
-                        ));
-                    }
-                }
-            } else {
-                return Err(MistralRsError::topology_file(
-                    topology_path.display().to_string(),
-                    "File does not exist",
-                ));
-            }
-        }
-
-        // Apply context length if configured
-        if let Some(num_ctx) = config.num_ctx {
-            text_builder = text_builder.with_max_num_seqs(num_ctx);
-            debug!("Context length configured: {}", num_ctx);
-        }
-
-        // Apply chat template if configured
-        if let Some(chat_template) = &config.chat_template {
-            text_builder = text_builder.with_chat_template(chat_template.clone());
-            debug!("Custom chat template configured");
-        }
-
-        // Apply tokenizer path if configured
-        if let Some(tokenizer_path) = &config.tokenizer_path {
-            text_builder =
-                text_builder.with_tokenizer_json(tokenizer_path.to_string_lossy().to_string());
-            debug!("Custom tokenizer path: {:?}", tokenizer_path);
-        }
-
-        // Enable logging
-        text_builder = text_builder.with_logging();
+        let text_builder = apply_load_settings!(text_builder, settings, &config);
 
         // Build the model based on adapter type
         let (model, available_adapters) = match adapter_config.adapter_type {
@@ -460,75 +392,6 @@ impl MistralRsAdapterModel {
     pub fn is_xlora(&self) -> bool {
         self.config.adapter.as_ref().map(|a| a.adapter_type == AdapterType::XLoRA).unwrap_or(false)
     }
-
-    /// Convert ADK request to mistral.rs messages with adapter selection
-    fn build_messages(&self, request: &LlmRequest) -> TextMessages {
-        let mut messages = TextMessages::new();
-
-        for content in &request.contents {
-            let role = match content.role.as_str() {
-                "user" => TextMessageRole::User,
-                "model" | "assistant" => TextMessageRole::Assistant,
-                "system" => TextMessageRole::System,
-                _ => TextMessageRole::User,
-            };
-
-            let text: String = content
-                .parts
-                .iter()
-                .filter_map(|part| match part {
-                    Part::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-
-            if !text.is_empty() {
-                messages = messages.add_message(role, text);
-            }
-        }
-
-        messages
-    }
-
-    /// Convert mistral.rs response to ADK response
-    fn convert_response(&self, response: &mistralrs::ChatCompletionResponse) -> LlmResponse {
-        let content = response
-            .choices
-            .first()
-            .and_then(|choice| choice.message.content.as_ref())
-            .map(|text| Content::new("model").with_text(text.clone()));
-
-        let usage_metadata = Some(UsageMetadata {
-            prompt_token_count: response.usage.prompt_tokens as i32,
-            candidates_token_count: response.usage.completion_tokens as i32,
-            total_token_count: response.usage.total_tokens as i32,
-            ..Default::default()
-        });
-
-        let finish_reason =
-            response.choices.first().map(|choice| match choice.finish_reason.as_str() {
-                "stop" => FinishReason::Stop,
-                "length" => FinishReason::MaxTokens,
-                _ => FinishReason::Other,
-            });
-
-        LlmResponse {
-            content,
-            usage_metadata,
-            finish_reason,
-            partial: false,
-            turn_complete: true,
-            interrupted: false,
-            error_code: None,
-            error_message: None,
-            citation_metadata: None,
-            provider_metadata: None,
-            interaction_id: None,
-            model: None,
-            provider: None,
-        }
-    }
 }
 
 #[async_trait]
@@ -554,113 +417,9 @@ impl Llm for MistralRsAdapterModel {
         stream: bool,
     ) -> adk_core::Result<LlmResponseStream> {
         debug!("Generating content with {} messages", request.contents.len());
-
-        let messages = self.build_messages(&request);
-
-        // Get the active adapter for this request
-        let active_adapter = self.active_adapter.read().await.clone();
-
-        if stream {
-            let model = Arc::clone(&self.model);
-            let adapter_for_stream = active_adapter.clone();
-
-            let response_stream = async_stream::stream! {
-                #[allow(unused_imports)]
-                use futures::StreamExt;
-
-                // Build request with adapter selection if available
-                let request = if let Some(adapter) = adapter_for_stream {
-                    RequestBuilder::from(messages)
-                        .set_adapters(vec![adapter])
-                } else {
-                    RequestBuilder::from(messages)
-                };
-
-                let stream_result = model.stream_chat_request(request).await;
-
-                match stream_result {
-                    Ok(mut stream) => {
-                        let mut accumulated_text = String::new();
-
-                        while let Some(chunk) = stream.next().await {
-                            match chunk {
-                                Response::Chunk(chunk_response) => {
-                                    if let Some(choice) = chunk_response.choices.first()
-                                        && let Some(content) = &choice.delta.content
-                                    {
-                                        accumulated_text.push_str(content);
-
-                                        let response = LlmResponse {
-                                            content: Some(Content::new("model").with_text(content.clone())),
-                                            usage_metadata: None,
-                                            finish_reason: None,
-                                            partial: true,
-                                            turn_complete: false,
-                                            interrupted: false,
-                                            citation_metadata: None,
-                                            error_code: None,
-                                            error_message: None,
-                                            provider_metadata: None,
-                                            interaction_id: None,
-                                            model: None,
-                                            provider: None,
-                                        };
-                                        yield Ok(response);
-                                    }
-                                }
-                                Response::Done(final_response) => {
-                                    let usage = Some(UsageMetadata {
-                                        prompt_token_count: final_response.usage.prompt_tokens as i32,
-                                        candidates_token_count: final_response.usage.completion_tokens as i32,
-                                        total_token_count: final_response.usage.total_tokens as i32,
-                                        ..Default::default()
-                                    });
-
-                                    let response = LlmResponse {
-                                        content: Some(Content::new("model").with_text(accumulated_text.clone())),
-                                        usage_metadata: usage,
-                                        finish_reason: Some(FinishReason::Stop),
-                                        partial: false,
-                                        turn_complete: true,
-                                        interrupted: false,
-                                        error_code: None,
-                                        error_message: None,
-                                        citation_metadata: None,
-                                        provider_metadata: None,
-                                        interaction_id: None,
-                                        model: None,
-                                        provider: None,
-                                    };
-                                    yield Ok(response);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        yield Err(adk_core::AdkError::model(e.to_string()));
-                    }
-                }
-            };
-
-            Ok(Box::pin(response_stream))
-        } else {
-            // Build request with adapter selection if available
-            let request = if let Some(adapter) = active_adapter {
-                RequestBuilder::from(messages).set_adapters(vec![adapter])
-            } else {
-                RequestBuilder::from(messages)
-            };
-
-            let response = self
-                .model
-                .send_chat_request(request)
-                .await
-                .map_err(|e| adk_core::AdkError::model(e.to_string()))?;
-
-            let adk_response = self.convert_response(&response);
-            Ok(Box::pin(stream::once(async { Ok(adk_response) })))
-        }
+        let adapter = self.active_adapter.read().await.clone();
+        let request = chat::chat_request(&request, &self.config, false, adapter)?;
+        chat::generate(Arc::clone(&self.model), self.name.clone(), request, stream).await
     }
 }
 
@@ -681,33 +440,6 @@ fn load_ordering_file(path: &Path) -> Result<Ordering> {
             "Verify the JSON format is correct. See mistral.rs documentation for ordering file schema.",
         )
     })
-}
-
-/// Convert QuantizationLevel to mistral.rs IsqType
-fn quantization_level_to_isq(level: QuantizationLevel) -> IsqType {
-    match level {
-        QuantizationLevel::Q4_0 => IsqType::Q4_0,
-        QuantizationLevel::Q4_1 => IsqType::Q4_1,
-        QuantizationLevel::Q5_0 => IsqType::Q5_0,
-        QuantizationLevel::Q5_1 => IsqType::Q5_1,
-        QuantizationLevel::Q8_0 => IsqType::Q8_0,
-        QuantizationLevel::Q8_1 => IsqType::Q8_1,
-        QuantizationLevel::Q2K => IsqType::Q2K,
-        QuantizationLevel::Q3K => IsqType::Q3K,
-        QuantizationLevel::Q4K => IsqType::Q4K,
-        QuantizationLevel::Q5K => IsqType::Q5K,
-        QuantizationLevel::Q6K => IsqType::Q6K,
-    }
-}
-
-/// Convert Device to mistral.rs DeviceMapSetting
-fn device_to_device_map(device: &Device) -> DeviceMapSetting {
-    match device {
-        Device::Auto => DeviceMapSetting::Auto(AutoDeviceMapParams::default_text()),
-        Device::Cpu => DeviceMapSetting::dummy(),
-        Device::Cuda(_) => DeviceMapSetting::Auto(AutoDeviceMapParams::default_text()),
-        Device::Metal => DeviceMapSetting::Auto(AutoDeviceMapParams::default_text()),
-    }
 }
 
 impl std::fmt::Debug for MistralRsAdapterModel {

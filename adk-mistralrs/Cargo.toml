@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "mistral.rs integration for ADK-Rust: in-process local LLM inference with Gemma 4, Qwen 3.5, Voxtral, Llama 4, and more"
+description = "mistral.rs integration for ADK-Rust: in-process local LLM inference with tool calling, GGUF and safetensors models, vision, and layer splitting across GPUs"
 repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/adk-mistralrs"
@@ -21,6 +21,8 @@ features = ["reqwest"]
 [dependencies]
 # ADK core dependencies
 adk-core = { workspace = true }
+# MCP tools as governed `McpToolset`s (feature `mcp`)
+adk-tool = { workspace = true, optional = true, features = ["mcp", "http-transport"] }
 
 # Async runtime
 async-trait = { workspace = true }
@@ -45,6 +47,12 @@ base64 = "0.22"
 
 # mistral.rs - native Rust LLM inference engine
 mistralrs = "0.8"
+# Message content type of mistral.rs chat messages
+either = "1.13"
+# Layer counts for layer-range validation: config.json from the Hugging Face Hub, and GGUF
+# metadata. Both are already dependencies of mistral.rs, at these versions.
+hf-hub = { version = "0.4.3", default-features = false, features = ["tokio", "rustls-tls"] }
+candle-core = "0.10.2"
 
 # Optional HTTP client for URL image loading
 reqwest = { workspace = true, optional = true }
@@ -52,12 +60,25 @@ reqwest = { workspace = true, optional = true }
 [dev-dependencies]
 proptest = "1.0"
 criterion = { version = "0.5", features = ["async_tokio"] }
+# Real-inference tests: an `LlmAgent` on a local model through the `Runner`, with
+# `FunctionTool`s and an in-process MCP server. Path-only so they do not constrain publish order.
+adk-agent = { path = "../adk-agent" }
+adk-runner = { path = "../adk-runner", default-features = false }
+adk-session = { path = "../adk-session" }
+adk-tool = { path = "../adk-tool", features = ["mcp", "http-transport", "mcp-server"] }
+axum = "0.8"
+schemars = "1.0"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 
 [features]
 default = []
 
 # Enable URL-based image loading
 reqwest = ["dep:reqwest"]
+
+# `McpClientConfig::connect`: MCP servers (stdio and Streamable HTTP) as `adk-tool`
+# `McpToolset`s for an `LlmAgent`, so MCP calls run on the governed tool path.
+mcp = ["dep:adk-tool", "tokio/process"]
 
 # Enable real inference benchmarks (requires model downloads)
 bench-inference = []

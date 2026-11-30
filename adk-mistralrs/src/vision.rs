@@ -29,20 +29,16 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use adk_core::{
-    Content, FinishReason, Llm, LlmRequest, LlmResponse, LlmResponseStream, Part, UsageMetadata,
-};
+use adk_core::{Llm, LlmRequest, LlmResponseStream};
 use async_trait::async_trait;
-use futures::stream;
 use image::DynamicImage;
-use mistralrs::{
-    AudioInput, AutoDeviceMapParams, DeviceMapSetting, IsqType, MultimodalMessages,
-    MultimodalModelBuilder, PagedAttentionMetaBuilder, Response, TextMessageRole, Topology,
-};
-use tracing::{debug, info, instrument, warn};
+use mistralrs::{AudioInput, MultimodalMessages, MultimodalModelBuilder, TextMessageRole};
+use tracing::{debug, info, instrument};
 
-use crate::config::{Device, MistralRsConfig, ModelArchitecture, ModelSource, QuantizationLevel};
-use crate::convert::{AudioFormat, ImageFormat};
+use crate::chat;
+use crate::config::{
+    MistralRsConfig, ModelArchitecture, ModelSource, QuantizationLevel, apply_load_settings,
+};
 use crate::error::{MistralRsError, Result};
 
 /// A mistral.rs vision model for multimodal inference.
@@ -92,82 +88,27 @@ impl MistralRsVisionModel {
     /// ```
     #[instrument(skip(config), fields(model_source = ?config.model_source))]
     pub async fn new(config: MistralRsConfig) -> Result<Self> {
-        let model_id = match &config.model_source {
-            ModelSource::HuggingFace(id) => id.clone(),
-            ModelSource::Local(path) => path.display().to_string(),
-            ModelSource::Gguf(path) => path.display().to_string(),
-            ModelSource::Uqff(path) => path.display().to_string(),
-        };
+        let model_id = config.model_source.id();
+        if let ModelSource::Gguf(_) | ModelSource::HuggingFaceGguf { .. } = &config.model_source {
+            return Err(MistralRsError::invalid_config(
+                "model_source",
+                "mistral.rs 0.8.1 loads vision models from safetensors weights, not GGUF",
+                "Use a Hugging Face model ID or a local model directory",
+            ));
+        }
 
         info!("Loading mistral.rs vision model: {}", model_id);
 
-        let mut builder = MultimodalModelBuilder::new(model_id.clone());
+        let settings = config.load_settings(true).await?;
+        let mut builder =
+            MultimodalModelBuilder::new(model_id.clone()).with_dtype(config.dtype.model_dtype());
 
         // Apply ISQ quantization if configured
         if let Some(isq) = &config.isq {
-            let isq_type = quantization_level_to_isq(isq.level);
-            builder = builder.with_isq(isq_type);
+            builder = builder.with_isq(isq.level.isq_type());
             debug!("ISQ quantization enabled: {:?}", isq.level);
         }
-
-        // Apply device selection
-        let device_map = device_to_device_map(&config.device.device);
-        builder = builder.with_device_mapping(device_map);
-        debug!("Device configured: {:?}", config.device.device);
-
-        // Apply PagedAttention if configured
-        if config.paged_attention {
-            let paged_attn_cfg = PagedAttentionMetaBuilder::default().build().map_err(|e| {
-                MistralRsError::model_load(
-                    &model_id,
-                    format!("PagedAttention initialization failed: {e}"),
-                )
-            })?;
-            builder = builder.with_paged_attn(paged_attn_cfg);
-            debug!("PagedAttention enabled");
-        }
-
-        // Apply topology file if configured
-        if let Some(topology_path) = &config.topology_path {
-            if topology_path.exists() {
-                match Topology::from_path(topology_path) {
-                    Ok(topology) => {
-                        builder = builder.with_topology(topology);
-                        debug!("Topology loaded from: {:?}", topology_path);
-                    }
-                    Err(e) => {
-                        warn!("Failed to load topology file: {}", e);
-                        return Err(MistralRsError::topology_file(
-                            topology_path.display().to_string(),
-                            e.to_string(),
-                        ));
-                    }
-                }
-            } else {
-                return Err(MistralRsError::topology_file(
-                    topology_path.display().to_string(),
-                    "File does not exist",
-                ));
-            }
-        }
-
-        // Apply context length if configured
-        if let Some(num_ctx) = config.num_ctx {
-            builder = builder.with_max_num_seqs(num_ctx);
-            debug!("Context length configured: {}", num_ctx);
-        }
-
-        // Apply chat template if configured
-        if let Some(chat_template) = &config.chat_template {
-            builder = builder.with_chat_template(chat_template.clone());
-            debug!("Custom chat template configured");
-        }
-
-        // Apply tokenizer path if configured
-        if let Some(tokenizer_path) = &config.tokenizer_path {
-            builder = builder.with_tokenizer_json(tokenizer_path.to_string_lossy().to_string());
-            debug!("Custom tokenizer path: {:?}", tokenizer_path);
-        }
+        builder = apply_load_settings!(builder, settings, &config);
 
         // Apply MatFormer configuration if present
         if let Some(matformer) = &config.matformer {
@@ -181,10 +122,6 @@ impl MistralRsVisionModel {
             debug!("MatFormer slice configured: {}", matformer.target_size);
         }
 
-        // Enable logging
-        builder = builder.with_logging();
-
-        // Build the model
         let model = builder
             .build()
             .await
@@ -342,113 +279,6 @@ impl MistralRsVisionModel {
             .and_then(|c| c.message.content.clone())
             .ok_or_else(|| MistralRsError::inference(&self.name, "No response content"))
     }
-
-    /// Build MultimodalMessages from an ADK LlmRequest.
-    ///
-    /// This extracts text, images, and audio from the request parts.
-    fn build_vision_messages(&self, request: &LlmRequest) -> Result<MultimodalMessages> {
-        let mut messages = MultimodalMessages::new();
-
-        for content in &request.contents {
-            let role = match content.role.as_str() {
-                "user" => TextMessageRole::User,
-                "model" | "assistant" => TextMessageRole::Assistant,
-                "system" => TextMessageRole::System,
-                _ => TextMessageRole::User,
-            };
-
-            // Collect text parts
-            let text: String = content
-                .parts
-                .iter()
-                .filter_map(|part| match part {
-                    Part::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-
-            // Collect image parts
-            let images: Vec<DynamicImage> = content
-                .parts
-                .iter()
-                .filter_map(|part| match part {
-                    Part::InlineData { mime_type, data, .. } => {
-                        if is_image_mime_type(mime_type) {
-                            image_from_bytes(data).ok()
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                })
-                .collect();
-
-            // Collect audio parts
-            let audios: Vec<AudioInput> = content
-                .parts
-                .iter()
-                .filter_map(|part| match part {
-                    Part::InlineData { mime_type, data, .. } => {
-                        if is_audio_mime_type(mime_type) {
-                            audio_from_bytes(data).ok()
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                })
-                .collect();
-
-            // Add message based on content type
-            if !images.is_empty() || !audios.is_empty() {
-                messages = messages.add_multimodal_message(role, &text, images, audios, vec![]);
-            } else if !text.is_empty() {
-                messages = messages.add_message(role, text);
-            }
-        }
-
-        Ok(messages)
-    }
-
-    /// Convert mistral.rs response to ADK response.
-    fn convert_response(&self, response: &mistralrs::ChatCompletionResponse) -> LlmResponse {
-        let content = response
-            .choices
-            .first()
-            .and_then(|choice| choice.message.content.as_ref())
-            .map(|text| Content::new("model").with_text(text.clone()));
-
-        let usage_metadata = Some(UsageMetadata {
-            prompt_token_count: response.usage.prompt_tokens as i32,
-            candidates_token_count: response.usage.completion_tokens as i32,
-            total_token_count: response.usage.total_tokens as i32,
-            ..Default::default()
-        });
-
-        let finish_reason =
-            response.choices.first().map(|choice| match choice.finish_reason.as_str() {
-                "stop" => FinishReason::Stop,
-                "length" => FinishReason::MaxTokens,
-                _ => FinishReason::Other,
-            });
-
-        LlmResponse {
-            content,
-            usage_metadata,
-            finish_reason,
-            partial: false,
-            turn_complete: true,
-            interrupted: false,
-            error_code: None,
-            error_message: None,
-            citation_metadata: None,
-            provider_metadata: None,
-            interaction_id: None,
-            model: None,
-            provider: None,
-        }
-    }
 }
 
 #[async_trait]
@@ -474,134 +304,9 @@ impl Llm for MistralRsVisionModel {
         stream: bool,
     ) -> adk_core::Result<LlmResponseStream> {
         debug!("Generating vision content with {} messages", request.contents.len());
-
-        let messages = self
-            .build_vision_messages(&request)
-            .map_err(|e| adk_core::AdkError::model(e.to_string()))?;
-
-        if stream {
-            let model = Arc::clone(&self.model);
-
-            let response_stream = async_stream::stream! {
-                #[allow(unused_imports)]
-                use futures::StreamExt;
-
-                let stream_result = model.stream_chat_request(messages).await;
-
-                match stream_result {
-                    Ok(mut stream) => {
-                        let mut accumulated_text = String::new();
-
-                        while let Some(chunk) = stream.next().await {
-                            match chunk {
-                                Response::Chunk(chunk_response) => {
-                                    if let Some(choice) = chunk_response.choices.first()
-                                        && let Some(content) = &choice.delta.content
-                                    {
-                                        accumulated_text.push_str(content);
-
-                                        let response = LlmResponse {
-                                            content: Some(Content::new("model").with_text(content.clone())),
-                                            usage_metadata: None,
-                                            finish_reason: None,
-                                            partial: true,
-                                            turn_complete: false,
-                                            interrupted: false,
-                                            citation_metadata: None,
-                                            error_code: None,
-                                            error_message: None,
-                                            provider_metadata: None,
-                                            interaction_id: None,
-                                            model: None,
-                                            provider: None,
-                                        };
-                                        yield Ok(response);
-                                    }
-                                }
-                                Response::Done(final_response) => {
-                                    let usage = Some(UsageMetadata {
-                                        prompt_token_count: final_response.usage.prompt_tokens as i32,
-                                        candidates_token_count: final_response.usage.completion_tokens as i32,
-                                        total_token_count: final_response.usage.total_tokens as i32,
-                                        ..Default::default()
-                                    });
-
-                                    let response = LlmResponse {
-                                        content: Some(Content::new("model").with_text(accumulated_text.clone())),
-                                        usage_metadata: usage,
-                                        finish_reason: Some(FinishReason::Stop),
-                                        partial: false,
-                                        turn_complete: true,
-                                        interrupted: false,
-                                        error_code: None,
-                                        error_message: None,
-                                        citation_metadata: None,
-                                        provider_metadata: None,
-                                        interaction_id: None,
-                                        model: None,
-                                        provider: None,
-                                    };
-                                    yield Ok(response);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        yield Err(adk_core::AdkError::model(e.to_string()));
-                    }
-                }
-            };
-
-            Ok(Box::pin(response_stream))
-        } else {
-            let response = self
-                .model
-                .send_chat_request(messages)
-                .await
-                .map_err(|e| adk_core::AdkError::model(e.to_string()))?;
-
-            let adk_response = self.convert_response(&response);
-            Ok(Box::pin(stream::once(async { Ok(adk_response) })))
-        }
+        let request = chat::chat_request(&request, &self.config, true, None)?;
+        chat::generate(Arc::clone(&self.model), self.name.clone(), request, stream).await
     }
-}
-
-/// Convert QuantizationLevel to mistral.rs IsqType.
-fn quantization_level_to_isq(level: QuantizationLevel) -> IsqType {
-    match level {
-        QuantizationLevel::Q4_0 => IsqType::Q4_0,
-        QuantizationLevel::Q4_1 => IsqType::Q4_1,
-        QuantizationLevel::Q5_0 => IsqType::Q5_0,
-        QuantizationLevel::Q5_1 => IsqType::Q5_1,
-        QuantizationLevel::Q8_0 => IsqType::Q8_0,
-        QuantizationLevel::Q8_1 => IsqType::Q8_1,
-        QuantizationLevel::Q2K => IsqType::Q2K,
-        QuantizationLevel::Q3K => IsqType::Q3K,
-        QuantizationLevel::Q4K => IsqType::Q4K,
-        QuantizationLevel::Q5K => IsqType::Q5K,
-        QuantizationLevel::Q6K => IsqType::Q6K,
-    }
-}
-
-/// Convert Device to mistral.rs DeviceMapSetting.
-fn device_to_device_map(device: &Device) -> DeviceMapSetting {
-    match device {
-        Device::Auto => DeviceMapSetting::Auto(AutoDeviceMapParams::default_multimodal()),
-        Device::Cpu => DeviceMapSetting::dummy(),
-        Device::Cuda(_) => DeviceMapSetting::Auto(AutoDeviceMapParams::default_multimodal()),
-        Device::Metal => DeviceMapSetting::Auto(AutoDeviceMapParams::default_multimodal()),
-    }
-}
-
-/// Check if a MIME type is an image type.
-fn is_image_mime_type(mime_type: &str) -> bool {
-    ImageFormat::is_supported_mime_type(mime_type)
-}
-
-/// Check if a MIME type is an audio type.
-fn is_audio_mime_type(mime_type: &str) -> bool {
-    AudioFormat::is_supported_mime_type(mime_type)
 }
 
 /// Decode a base64-encoded image.
@@ -708,32 +413,6 @@ impl std::fmt::Debug for MistralRsVisionModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_is_image_mime_type() {
-        assert!(is_image_mime_type("image/jpeg"));
-        assert!(is_image_mime_type("image/jpg"));
-        assert!(is_image_mime_type("image/png"));
-        assert!(is_image_mime_type("image/webp"));
-        assert!(is_image_mime_type("image/gif"));
-        assert!(is_image_mime_type("IMAGE/JPEG")); // Case insensitive
-        assert!(!is_image_mime_type("audio/wav"));
-        assert!(!is_image_mime_type("text/plain"));
-    }
-
-    #[test]
-    fn test_is_audio_mime_type() {
-        assert!(is_audio_mime_type("audio/wav"));
-        assert!(is_audio_mime_type("audio/wave"));
-        assert!(is_audio_mime_type("audio/x-wav"));
-        assert!(is_audio_mime_type("audio/mp3"));
-        assert!(is_audio_mime_type("audio/mpeg"));
-        assert!(is_audio_mime_type("audio/flac"));
-        assert!(is_audio_mime_type("audio/ogg"));
-        assert!(is_audio_mime_type("AUDIO/WAV")); // Case insensitive
-        assert!(!is_audio_mime_type("image/jpeg"));
-        assert!(!is_audio_mime_type("text/plain"));
-    }
 
     #[test]
     fn test_image_from_base64_invalid() {

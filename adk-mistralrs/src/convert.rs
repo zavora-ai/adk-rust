@@ -1,232 +1,488 @@
 //! Conversion layer between ADK types and mistral.rs types.
+//!
+//! The text, vision and adapter models share these conversions: tool declarations become
+//! mistral.rs [`Tool`]s, and mistral.rs responses become ADK [`LlmResponse`]s with their tool
+//! calls, thinking, finish reason and token usage.
 
-use adk_core::{Content, Part};
+use adk_core::{
+    Content, FinishReason, LlmResponse, Part, ToolDeclarations, UsageMetadata,
+    invalid_tool_arguments,
+};
 use image::DynamicImage;
-use indexmap::IndexMap;
-use mistralrs::AudioInput;
+use mistralrs::{
+    AudioInput, ChatCompletionResponse, Function, Tool, ToolCallResponse, ToolType, Usage,
+};
 use serde_json::Value;
 
 use crate::error::{MistralRsError, Result};
 
-/// Convert ADK Content to mistral.rs message format
-pub fn content_to_message(content: &Content) -> IndexMap<String, Value> {
-    let mut message = IndexMap::new();
+/// The provider name responses and errors carry.
+pub(crate) const PROVIDER: &str = "mistralrs";
 
-    // Convert role - map ADK roles to OpenAI-style roles
-    let role = match content.role.as_str() {
-        "user" => "user",
-        "model" | "assistant" => "assistant",
-        "system" => "system",
-        "tool" | "function" => "tool",
-        other => other, // Pass through unknown roles
-    };
-    message.insert("role".to_string(), Value::String(role.to_string()));
-
-    // Convert content parts to text
-    let text_parts: Vec<String> = content
-        .parts
+/// Converts ADK tool declarations to mistral.rs tools, in declaration order.
+///
+/// A declaration's `description` and `parameters` (a JSON Schema object) carry over; a
+/// declaration without `parameters` takes an empty object schema.
+///
+/// # Errors
+///
+/// Returns [`MistralRsError::ToolConversion`] when a declaration is not a JSON object, or its
+/// `parameters` is not a JSON object.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::ToolDeclarations;
+/// use adk_mistralrs::convert::tools_to_mistralrs;
+/// use serde_json::json;
+///
+/// let declarations = ToolDeclarations::from_iter([(
+///     "get_weather".to_string(),
+///     json!({
+///         "description": "Weather for a city",
+///         "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+///     }),
+/// )]);
+/// let tools = tools_to_mistralrs(&declarations)?;
+/// assert_eq!(tools[0].function.name, "get_weather");
+/// # Ok::<(), adk_mistralrs::MistralRsError>(())
+/// ```
+pub fn tools_to_mistralrs(tools: &ToolDeclarations) -> Result<Vec<Tool>> {
+    tools
         .iter()
-        .filter_map(|part| match part {
-            Part::Text { text } => Some(text.clone()),
-            _ => None,
-        })
-        .collect();
-
-    if !text_parts.is_empty() {
-        message.insert("content".to_string(), Value::String(text_parts.join("\n")));
-    }
-
-    // Handle function calls
-    let tool_calls: Vec<Value> = content
-        .parts
-        .iter()
-        .filter_map(|part| match part {
-            Part::FunctionCall { id, name, args, .. } => {
-                let mut call = serde_json::Map::new();
-                if let Some(id) = id {
-                    call.insert("id".to_string(), Value::String(id.clone()));
+        .map(|(name, declaration)| {
+            let declaration = declaration.as_object().ok_or_else(|| {
+                MistralRsError::tool_conversion(name, "the declaration is not a JSON object")
+            })?;
+            let parameters = match declaration.get("parameters") {
+                Some(Value::Object(schema)) => schema.clone(),
+                None | Some(Value::Null) => serde_json::Map::from_iter([
+                    ("type".to_string(), Value::String("object".to_string())),
+                    ("properties".to_string(), Value::Object(serde_json::Map::new())),
+                ]),
+                Some(_) => {
+                    return Err(MistralRsError::tool_conversion(
+                        name,
+                        "`parameters` is not a JSON Schema object",
+                    ));
                 }
-                call.insert("type".to_string(), Value::String("function".to_string()));
-
-                let mut function = serde_json::Map::new();
-                function.insert("name".to_string(), Value::String(name.clone()));
-                function.insert(
-                    "arguments".to_string(),
-                    Value::String(serde_json::to_string(args).unwrap_or_default()),
-                );
-                call.insert("function".to_string(), Value::Object(function));
-
-                Some(Value::Object(call))
-            }
-            _ => None,
+            };
+            Ok(Tool {
+                tp: ToolType::Function,
+                function: Function {
+                    name: name.clone(),
+                    description: declaration
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    parameters: Some(parameters.into_iter().collect()),
+                },
+            })
         })
-        .collect();
+        .collect()
+}
 
-    if !tool_calls.is_empty() {
-        message.insert("tool_calls".to_string(), Value::Array(tool_calls));
+/// Converts a tool call from a mistral.rs response into a [`Part::FunctionCall`] with the
+/// call's ID.
+///
+/// Arguments that are not a JSON object, such as truncated or malformed JSON, become
+/// [`adk_core::invalid_tool_arguments`]: the call is kept, and `LlmAgent` answers it with an
+/// error instead of running the tool, so the model can send the call again. Empty arguments
+/// are a call without arguments.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::{Part, invalid_tool_arguments_reason};
+/// use adk_mistralrs::convert::tool_call_to_part;
+/// use mistralrs::{CalledFunction, ToolCallResponse, ToolCallType};
+///
+/// let call = ToolCallResponse {
+///     index: 0,
+///     id: "call-1".to_string(),
+///     tp: ToolCallType::Function,
+///     function: CalledFunction { name: "add".to_string(), arguments: r#"{"a": 1"#.to_string() },
+/// };
+/// let Part::FunctionCall { args, id, .. } = tool_call_to_part(&call) else { unreachable!() };
+/// assert_eq!(id.as_deref(), Some("call-1"));
+/// assert!(invalid_tool_arguments_reason(&args).is_some());
+/// ```
+pub fn tool_call_to_part(call: &ToolCallResponse) -> Part {
+    let raw = call.function.arguments.as_str();
+    let invalid = |reason: String| {
+        tracing::warn!(
+            provider = PROVIDER,
+            tool.name = %call.function.name,
+            reason = %reason,
+            "model sent tool-call arguments that are not a JSON object"
+        );
+        invalid_tool_arguments(reason, raw)
+    };
+    let args = match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(fields)) => Value::Object(fields),
+        Ok(Value::Null) => Value::Object(serde_json::Map::new()),
+        Ok(other @ (Value::Array(_) | Value::Bool(_) | Value::Number(_) | Value::String(_))) => {
+            invalid(format!("arguments must be a JSON object, got {other}"))
+        }
+        Err(_) if raw.trim().is_empty() => Value::Object(serde_json::Map::new()),
+        Err(error) => invalid(format!("arguments are not valid JSON: {error}")),
+    };
+    Part::FunctionCall {
+        name: call.function.name.clone(),
+        args,
+        id: Some(call.id.clone()),
+        thought_signature: None,
     }
+}
 
-    // Handle function responses
-    for part in &content.parts {
-        if let Part::FunctionResponse { id, function_response, .. } = part {
-            message
-                .insert("tool_call_id".to_string(), Value::String(id.clone().unwrap_or_default()));
-            message.insert("name".to_string(), Value::String(function_response.name.clone()));
-            message.insert("content".to_string(), function_response.response.clone());
+/// Maps a mistral.rs finish reason to an ADK [`FinishReason`].
+///
+/// A tool-call turn finishes with [`FinishReason::Stop`], as the other Chat Completions
+/// providers report it; its response has `turn_complete: false`.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::FinishReason;
+/// use adk_mistralrs::convert::finish_reason;
+///
+/// assert_eq!(finish_reason("tool_calls"), FinishReason::Stop);
+/// assert_eq!(finish_reason("length"), FinishReason::MaxTokens);
+/// ```
+pub fn finish_reason(reason: &str) -> FinishReason {
+    match reason {
+        "stop" | "tool_calls" => FinishReason::Stop,
+        "length" => FinishReason::MaxTokens,
+        // "canceled", and any reason a later mistral.rs adds.
+        _ => FinishReason::Other,
+    }
+}
+
+/// Converts a complete mistral.rs chat response into a non-partial ADK response.
+///
+/// The content holds the reasoning as [`Part::Thinking`], then the text, then the tool calls.
+/// A response with tool calls has `turn_complete: false`, so the agent runs the tools and
+/// calls the model again.
+///
+/// # Example
+///
+/// ```rust,no_run
+/// use adk_mistralrs::convert::chat_response_to_llm;
+///
+/// # fn convert(response: &mistralrs::ChatCompletionResponse) {
+/// let response = chat_response_to_llm(response);
+/// assert!(!response.partial);
+/// # }
+/// ```
+pub fn chat_response_to_llm(response: &ChatCompletionResponse) -> LlmResponse {
+    let choice = response.choices.first();
+    let mut parts = Vec::new();
+    if let Some(choice) = choice {
+        let message = &choice.message;
+        if let Some(thinking) = message.reasoning_content.as_ref().filter(|t| !t.is_empty()) {
+            parts.push(Part::Thinking { thinking: thinking.clone(), signature: None });
+        }
+        if let Some(text) = message.content.as_ref().filter(|t| !t.is_empty()) {
+            parts.push(Part::Text { text: text.clone() });
+        }
+        if let Some(calls) = &message.tool_calls {
+            parts.extend(calls.iter().map(tool_call_to_part));
         }
     }
-
-    message
+    final_response(
+        parts,
+        choice.map(|choice| choice.finish_reason.as_str()),
+        Some(&response.usage),
+        &response.model,
+    )
 }
 
-/// Convert ADK tool declarations to mistral.rs tool format
-pub fn tools_to_mistralrs(tools: &serde_json::Map<String, Value>) -> Result<Vec<Value>> {
-    let mut mistral_tools = Vec::new();
+/// Openings of a tool call in model text, as mistral.rs's tool parser recognizes them.
+const TOOL_CALL_MARKERS: [&str; 5] =
+    ["<tool_call>", "<|tool_call>", "<｜tool▁call▁begin｜>", "<|python_tag|>", "[TOOL_CALLS]"];
 
-    for (name, tool_def) in tools {
-        let tool_obj = tool_def.as_object().ok_or_else(|| {
-            MistralRsError::tool_conversion(name, "Tool definition is not a JSON object")
-        })?;
-
-        let mut function = serde_json::Map::new();
-        function.insert("name".to_string(), Value::String(name.clone()));
-
-        if let Some(desc) = tool_obj.get("description") {
-            function.insert("description".to_string(), desc.clone());
-        }
-
-        if let Some(params) = tool_obj.get("parameters") {
-            function.insert("parameters".to_string(), params.clone());
-        }
-
-        let mut tool = serde_json::Map::new();
-        tool.insert("type".to_string(), Value::String("function".to_string()));
-        tool.insert("function".to_string(), Value::Object(function));
-
-        mistral_tools.push(Value::Object(tool));
+/// Builds the non-partial response that ends a turn.
+///
+/// In a turn with tool calls, the text keeps only what comes before the tool-call markup:
+/// mistral.rs 0.8.1 leaves the markup in the content of a model with a reasoning parser
+/// (Qwen 3) beside the calls it parsed from it, and the markup would reach the history twice.
+pub(crate) fn final_response(
+    parts: Vec<Part>,
+    reason: Option<&str>,
+    usage: Option<&Usage>,
+    model: &str,
+) -> LlmResponse {
+    let tool_call_turn = parts.iter().any(|part| matches!(part, Part::FunctionCall { .. }));
+    let parts: Vec<Part> = if tool_call_turn {
+        parts
+            .into_iter()
+            .filter_map(|part| match part {
+                Part::Text { text } => {
+                    let end = TOOL_CALL_MARKERS
+                        .iter()
+                        .filter_map(|marker| text.find(marker))
+                        .min()
+                        .unwrap_or(text.len());
+                    let kept = text[..end].trim_end();
+                    // A bare JSON call, which the parser also accepts, is markup too.
+                    let bare_call = serde_json::from_str::<Value>(kept.trim_start())
+                        .is_ok_and(|value| value.get("name").is_some() || value.is_array());
+                    (!kept.is_empty() && !bare_call).then(|| Part::Text { text: kept.to_string() })
+                }
+                other => Some(other),
+            })
+            .collect()
+    } else {
+        parts
+    };
+    let count = |tokens: usize| i32::try_from(tokens).unwrap_or(i32::MAX);
+    LlmResponse {
+        content: (!parts.is_empty()).then(|| Content { role: "model".to_string(), parts }),
+        usage_metadata: usage.map(|usage| UsageMetadata {
+            prompt_token_count: count(usage.prompt_tokens),
+            candidates_token_count: count(usage.completion_tokens),
+            total_token_count: count(usage.total_tokens),
+            ..Default::default()
+        }),
+        finish_reason: reason.map(finish_reason),
+        partial: false,
+        turn_complete: !tool_call_turn,
+        model: Some(model.to_string()).filter(|model| !model.is_empty()),
+        provider: Some(PROVIDER.to_string()),
+        ..Default::default()
     }
-
-    Ok(mistral_tools)
-}
-
-/// Extract tool name from mistral.rs tool format
-pub fn extract_tool_name(tool: &Value) -> Option<String> {
-    tool.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()).map(|s| s.to_string())
-}
-
-/// Extract tool description from mistral.rs tool format
-pub fn extract_tool_description(tool: &Value) -> Option<String> {
-    tool.get("function")
-        .and_then(|f| f.get("description"))
-        .and_then(|d| d.as_str())
-        .map(|s| s.to_string())
-}
-
-/// Extract tool parameters from mistral.rs tool format
-pub fn extract_tool_parameters(tool: &Value) -> Option<Value> {
-    tool.get("function").and_then(|f| f.get("parameters")).cloned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mistralrs::{CalledFunction, Choice, ResponseMessage, ToolCallType};
     use serde_json::json;
 
-    #[test]
-    fn test_content_to_message_user() {
-        let content = Content {
-            role: "user".to_string(),
-            parts: vec![Part::Text { text: "Hello, world!".to_string() }],
-        };
-
-        let message = content_to_message(&content);
-        assert_eq!(message.get("role").unwrap(), "user");
-        assert_eq!(message.get("content").unwrap(), "Hello, world!");
-    }
-
-    #[test]
-    fn test_content_to_message_assistant() {
-        let content = Content {
-            role: "model".to_string(),
-            parts: vec![Part::Text { text: "Hi there!".to_string() }],
-        };
-
-        let message = content_to_message(&content);
-        assert_eq!(message.get("role").unwrap(), "assistant");
-    }
-
-    #[test]
-    fn test_content_to_message_with_function_call() {
-        let content = Content {
-            role: "model".to_string(),
-            parts: vec![Part::FunctionCall {
-                id: Some("call_123".to_string()),
+    fn call(arguments: &str) -> ToolCallResponse {
+        ToolCallResponse {
+            index: 0,
+            id: "call-7".to_string(),
+            tp: ToolCallType::Function,
+            function: CalledFunction {
                 name: "get_weather".to_string(),
-                args: json!({"location": "Tokyo"}),
-                thought_signature: None,
+                arguments: arguments.to_string(),
+            },
+        }
+    }
+
+    fn usage(prompt: usize, completion: usize) -> Usage {
+        Usage {
+            completion_tokens: completion,
+            prompt_tokens: prompt,
+            total_tokens: prompt + completion,
+            avg_tok_per_sec: 0.0,
+            avg_prompt_tok_per_sec: 0.0,
+            avg_compl_tok_per_sec: 0.0,
+            total_time_sec: 0.0,
+            total_prompt_time_sec: 0.0,
+            total_completion_time_sec: 0.0,
+        }
+    }
+
+    fn response(message: ResponseMessage, finish_reason: &str) -> ChatCompletionResponse {
+        ChatCompletionResponse {
+            id: "1".to_string(),
+            choices: vec![Choice {
+                finish_reason: finish_reason.to_string(),
+                index: 0,
+                message,
+                logprobs: None,
             }],
-        };
-
-        let message = content_to_message(&content);
-        assert_eq!(message.get("role").unwrap(), "assistant");
-        let tool_calls = message.get("tool_calls").unwrap().as_array().unwrap();
-        assert_eq!(tool_calls.len(), 1);
+            created: 0,
+            model: "Qwen/Qwen3-0.6B".to_string(),
+            system_fingerprint: "local".to_string(),
+            object: "chat.completion".to_string(),
+            usage: usage(12, 5),
+        }
     }
 
     #[test]
-    fn test_tools_to_mistralrs() {
-        let mut tools = serde_json::Map::new();
-        tools.insert(
-            "get_weather".to_string(),
-            json!({
-                "description": "Get weather for a location",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "location": {"type": "string"}
-                    },
-                    "required": ["location"]
-                }
-            }),
+    fn tools_carry_name_description_and_schema_in_order() {
+        let schema = json!({"type": "object", "properties": {"city": {"type": "string"}}});
+        let declarations = ToolDeclarations::from_iter([
+            (
+                "get_weather".to_string(),
+                json!({"description": "Weather for a city", "parameters": schema}),
+            ),
+            ("now".to_string(), json!({"description": "The time"})),
+        ]);
+
+        let tools = tools_to_mistralrs(&declarations).unwrap();
+
+        let as_json: Vec<Value> = tools.iter().map(|t| serde_json::to_value(t).unwrap()).collect();
+        assert_eq!(
+            as_json,
+            vec![
+                json!({"type": "function", "function": {
+                    "name": "get_weather",
+                    "description": "Weather for a city",
+                    "parameters": schema,
+                }}),
+                json!({"type": "function", "function": {
+                    "name": "now",
+                    "description": "The time",
+                    "parameters": {"type": "object", "properties": {}},
+                }}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_declaration_that_is_not_an_object_is_rejected() {
+        let declarations = ToolDeclarations::from_iter([("bad".to_string(), json!("text"))]);
+        let error = tools_to_mistralrs(&declarations).unwrap_err();
+        assert!(
+            matches!(error, MistralRsError::ToolConversion { ref tool_name, .. } if tool_name == "bad")
         );
 
-        let result = tools_to_mistralrs(&tools).unwrap();
-        assert_eq!(result.len(), 1);
-
-        let tool = &result[0];
-        assert_eq!(extract_tool_name(tool), Some("get_weather".to_string()));
-        assert_eq!(extract_tool_description(tool), Some("Get weather for a location".to_string()));
-        assert!(extract_tool_parameters(tool).is_some());
+        let declarations = ToolDeclarations::from_iter([(
+            "bad_schema".to_string(),
+            json!({"description": "x", "parameters": ["not", "a", "schema"]}),
+        )]);
+        assert!(tools_to_mistralrs(&declarations).is_err());
     }
 
     #[test]
-    fn test_tool_conversion_roundtrip() {
-        let original_name = "test_function";
-        let original_desc = "A test function";
-        let original_params = json!({
-            "type": "object",
-            "properties": {
-                "arg1": {"type": "string"},
-                "arg2": {"type": "number"}
+    fn a_tool_call_keeps_its_id_and_parsed_arguments() {
+        assert_eq!(
+            tool_call_to_part(&call(r#"{"city": "Nairobi"}"#)),
+            Part::FunctionCall {
+                name: "get_weather".to_string(),
+                args: json!({"city": "Nairobi"}),
+                id: Some("call-7".to_string()),
+                thought_signature: None,
             }
-        });
-
-        let mut tools = serde_json::Map::new();
-        tools.insert(
-            original_name.to_string(),
-            json!({
-                "description": original_desc,
-                "parameters": original_params.clone()
-            }),
         );
+    }
 
-        let converted = tools_to_mistralrs(&tools).unwrap();
-        let tool = &converted[0];
+    #[test]
+    fn empty_or_null_arguments_are_a_call_without_arguments() {
+        for raw in ["", "  ", "null"] {
+            let Part::FunctionCall { args, .. } = tool_call_to_part(&call(raw)) else {
+                panic!("expected a function call");
+            };
+            assert_eq!(args, json!({}), "arguments {raw:?}");
+        }
+    }
 
-        // Verify roundtrip preserves structure
-        assert_eq!(extract_tool_name(tool), Some(original_name.to_string()));
-        assert_eq!(extract_tool_description(tool), Some(original_desc.to_string()));
-        assert_eq!(extract_tool_parameters(tool), Some(original_params));
+    #[test]
+    fn malformed_arguments_keep_the_call_marked_invalid() {
+        for raw in [r#"{"city": "Nair"#, "[1, 2]", "42", r#""Nairobi""#] {
+            let Part::FunctionCall { name, args, id, .. } = tool_call_to_part(&call(raw)) else {
+                panic!("expected a function call");
+            };
+            assert_eq!((name.as_str(), id.as_deref()), ("get_weather", Some("call-7")));
+            let reason = adk_core::invalid_tool_arguments_reason(&args);
+            assert!(reason.is_some(), "arguments {raw:?} must be marked invalid, got {args}");
+        }
+    }
+
+    #[test]
+    fn finish_reasons_map_like_the_chat_completions_providers() {
+        assert_eq!(finish_reason("stop"), FinishReason::Stop);
+        assert_eq!(finish_reason("tool_calls"), FinishReason::Stop);
+        assert_eq!(finish_reason("length"), FinishReason::MaxTokens);
+        assert_eq!(finish_reason("canceled"), FinishReason::Other);
+    }
+
+    #[test]
+    fn a_text_reply_completes_the_turn_with_usage() {
+        let converted = chat_response_to_llm(&response(
+            ResponseMessage {
+                content: Some("Paris".to_string()),
+                role: "assistant".to_string(),
+                tool_calls: None,
+                reasoning_content: Some("The capital of France.".to_string()),
+            },
+            "stop",
+        ));
+
+        assert_eq!(
+            converted.content,
+            Some(Content {
+                role: "model".to_string(),
+                parts: vec![
+                    Part::Thinking {
+                        thinking: "The capital of France.".to_string(),
+                        signature: None
+                    },
+                    Part::Text { text: "Paris".to_string() },
+                ],
+            })
+        );
+        assert_eq!(converted.finish_reason, Some(FinishReason::Stop));
+        assert!(converted.turn_complete && !converted.partial);
+        let usage = converted.usage_metadata.unwrap();
+        assert_eq!(
+            (usage.prompt_token_count, usage.candidates_token_count, usage.total_token_count),
+            (12, 5, 17)
+        );
+        assert_eq!(converted.provider.as_deref(), Some("mistralrs"));
+        assert_eq!(converted.model.as_deref(), Some("Qwen/Qwen3-0.6B"));
+    }
+
+    #[test]
+    fn tool_call_markup_beside_parsed_calls_is_removed_from_the_text() {
+        let reply = |content: &str| {
+            chat_response_to_llm(&response(
+                ResponseMessage {
+                    content: Some(content.to_string()),
+                    role: "assistant".to_string(),
+                    tool_calls: Some(vec![call(r#"{"city": "Nairobi"}"#)]),
+                    reasoning_content: None,
+                },
+                "tool_calls",
+            ))
+            .content
+            .unwrap()
+            .parts
+        };
+        let tagged = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Nairobi\"}}\n</tool_call>";
+        assert_eq!(reply(tagged), vec![tool_call_to_part(&call(r#"{"city": "Nairobi"}"#))]);
+        assert_eq!(
+            reply(&format!("Let me check.\n{tagged}")),
+            vec![
+                Part::Text { text: "Let me check.".to_string() },
+                tool_call_to_part(&call(r#"{"city": "Nairobi"}"#)),
+            ]
+        );
+        assert_eq!(
+            reply(r#"{"name": "get_weather", "arguments": {"city": "Nairobi"}}"#),
+            vec![tool_call_to_part(&call(r#"{"city": "Nairobi"}"#))]
+        );
+    }
+
+    #[test]
+    fn a_tool_call_reply_leaves_the_turn_open() {
+        let mut second = call(r#"{"city": "Lagos"}"#);
+        second.id = "call-8".to_string();
+        let converted = chat_response_to_llm(&response(
+            ResponseMessage {
+                content: None,
+                role: "assistant".to_string(),
+                tool_calls: Some(vec![call(r#"{"city": "Nairobi"}"#), second]),
+                reasoning_content: None,
+            },
+            "tool_calls",
+        ));
+
+        let parts = converted.content.unwrap().parts;
+        let ids: Vec<_> = parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::FunctionCall { id, .. } => id.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["call-7", "call-8"]);
+        assert_eq!(converted.finish_reason, Some(FinishReason::Stop));
+        assert!(!converted.turn_complete);
     }
 }
 

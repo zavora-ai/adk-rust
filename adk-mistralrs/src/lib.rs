@@ -11,14 +11,17 @@
 //! ## Features
 //!
 //! - **In-process inference**: mistral.rs runs inside the application
-//! - **ISQ (in-situ quantization)**: quantize weights while loading
+//! - **Tool calling** through the ADK [`Llm`] interface: an `LlmAgent` declares its tools to
+//!   the model, and runs the calls the model makes on the governed tool path, streamed or not
+//! - **MCP tools** (feature `mcp`): `McpClientConfig::connect` turns MCP servers into
+//!   `adk-tool` toolsets for the agent, so their calls are governed like any other tool
+//! - **GGUF and safetensors models**, from the Hugging Face Hub or local files
+//! - **ISQ (in-situ quantization)**: quantize safetensors weights while loading
+//! - **Devices**: CPU, CUDA and Metal, and layer ranges split across GPUs ([`DeviceConfig`])
 //! - **PagedAttention**: memory-efficient attention for long contexts
-//! - **Devices**: CPU, CUDA, and Metal, with layer ranges split across GPUs
-//! - **Tool calling** through the ADK [`Llm`] interface
 //! - **LoRA and X-LoRA adapters** with runtime swapping
 //! - **Vision, speech, image generation, and embedding models**
 //! - **Multi-model serving** with routing by name
-//! - **MCP client** for external tools
 //!
 //! ## Quick start
 //!
@@ -29,9 +32,9 @@
 //!
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let model = MistralRsModel::from_hf("Qwen/Qwen3-4B").await?;
+//! let model = MistralRsModel::from_hf_gguf("Qwen/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q8_0.gguf").await?;
 //! let request = LlmRequest::new(
-//!     "Qwen/Qwen3-4B",
+//!     "Qwen/Qwen3-0.6B",
 //!     vec![Content::new("user").with_text("Name one planet.")],
 //! );
 //! let mut responses = model.generate_content(request, false).await?;
@@ -44,6 +47,38 @@
 //!         }
 //!     }
 //! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! ## Tools on an agent
+//!
+//! ```rust,no_run
+//! use std::sync::Arc;
+//!
+//! use adk_agent::LlmAgentBuilder;
+//! use adk_mistralrs::MistralRsModel;
+//! use adk_tool::FunctionTool;
+//! use schemars::JsonSchema;
+//! use serde::Serialize;
+//! use serde_json::json;
+//!
+//! #[derive(Serialize, JsonSchema)]
+//! struct City {
+//!     city: String,
+//! }
+//!
+//! # async fn build() -> Result<(), Box<dyn std::error::Error>> {
+//! let model = MistralRsModel::from_hf_gguf("Qwen/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q8_0.gguf").await?;
+//! let weather = FunctionTool::new("get_weather", "Weather for a city", |_ctx, args| async move {
+//!     Ok(json!({ "city": args["city"], "forecast": "sunny" }))
+//! })
+//! .with_parameters_schema::<City>();
+//! let agent = LlmAgentBuilder::new("assistant")
+//!     .model(Arc::new(model))
+//!     .tool(Arc::new(weather))
+//!     .build()?;
+//! # let _ = agent;
 //! # Ok(())
 //! # }
 //! ```
@@ -76,17 +111,19 @@
 //! - [`MistralRsSpeechModel`] — speech synthesis
 //! - [`MistralRsDiffusionModel`] — image generation
 //! - [`MistralRsMultiModel`] — multi-model serving
-//! - [`McpClientConfig`] — MCP client configuration
+//! - [`McpClientConfig`] — MCP servers to connect as governed toolsets
 //! - [`convert`] — conversions between ADK and mistral.rs types
 //! - [`MistralRsError`] — errors
 //!
 //! ## Feature flags
 //!
 //! The default build runs on the CPU. `metal`, `accelerate`, `cuda`, `cudnn`, `flash-attn`,
-//! `nccl`, `mkl`, and `ring` pass through to mistral.rs; `reqwest` adds image loading from URLs;
-//! `bench-inference` enables the inference benchmarks, which download models.
+//! `nccl`, `mkl`, and `ring` pass through to mistral.rs; `mcp` adds
+//! `McpClientConfig::connect`; `reqwest` adds image loading from URLs; `bench-inference`
+//! enables the inference benchmarks, which download models.
 
 mod adapter;
+mod chat;
 mod client;
 mod config;
 pub mod convert;
