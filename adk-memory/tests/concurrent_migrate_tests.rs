@@ -62,8 +62,8 @@ mod mongodb {
         for result in results {
             result.expect("concurrent migrate");
         }
-        assert_eq!(versions, vec![1, 2]);
-        assert_eq!(schema_version, 2);
+        assert_eq!(versions, vec![1, 2, 3]);
+        assert_eq!(schema_version, 3);
     }
 }
 
@@ -111,7 +111,7 @@ mod neo4j {
         while let Some(row) = rows.next().await.expect("read registry") {
             versions.push(row.get::<i64>("version").expect("version"));
         }
-        assert_eq!(versions, vec![1, 2]);
-        assert_eq!(services[0].schema_version().await.expect("schema version"), 2);
+        assert_eq!(versions, vec![1, 2, 3]);
+        assert_eq!(services[0].schema_version().await.expect("schema version"), 3);
     }
 }
