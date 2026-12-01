@@ -14,10 +14,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  # The kind of release the next publish will be. `major` while the workspace is
-  # the 3.0.0 release candidate; the first pull request after 3.0.0 is published
-  # sets it back to `minor`. `scripts/validate-pr.sh` reads this value.
-  SEMVER_RELEASE_TYPE: major
+  # The kind of release the next publish will be: `minor` fails breakage, and `major`,
+  # during a major release candidate, accepts every change. `scripts/validate-pr.sh`
+  # reads this value.
+  SEMVER_RELEASE_TYPE: minor
   # Non-default features checked on top of `--default-features`, as
   # `crate=feature,feature` entries. The SQLx-exposing API (pools, `from_pool`
   # constructors, migration runners) sits behind these, so the default build
