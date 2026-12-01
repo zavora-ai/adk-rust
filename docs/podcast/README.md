@@ -1,18 +1,21 @@
 # Rust & Beyond Podcast
 
-AI-generated podcast series about ADK-Rust — two hosts, natural voices, zero manual recording. Every episode is produced entirely with code.
+AI-generated podcast series about ADK-Rust — two hosts, natural voices, zero manual recording.
 
 ## Episodes
 
 | # | Title | Duration | Date |
 |---|-------|----------|------|
+| 4 | [Inside ADK-Rust v3 — build autonomous agents](episode-4-script.md) (script) | 47:04 | 2026-11-30 |
 | 3 | [Agents That Act — the v2.0.0 release](https://www.youtube.com/watch?v=RIh-M0W1CiQ) | 40:50 | 2026-08-09 |
 | 2 | [v1.0.0 — The Stable Foundation](https://www.youtube.com/watch?v=tlqaE8qeHac) | 10:12 | 2026-06-07 |
 | 1 | What is ADK-Rust? | 2:21 | 2026-03-14 |
 
 ## How Episodes Are Made
 
-Each episode is produced using the [ADK-Rust MCP Toolkit](https://github.com/zavora-ai/adk-rust-mcp-toolkit) — a set of MCP servers that provide speech synthesis, audio processing, image generation, and video creation capabilities.
+Episode 4 uses studio hosts animated with HeyGen and screen recordings of the compiled ADK-Rust 3.0 examples. The pipeline below produced episodes 1 to 3.
+
+Each of those episodes is produced using the [ADK-Rust MCP Toolkit](https://github.com/zavora-ai/adk-rust-mcp-toolkit) — a set of MCP servers that provide speech synthesis, audio processing, image generation, and video creation capabilities.
 
 ### Pipeline
 
@@ -67,6 +70,10 @@ docs/podcast/
 ├── episode-2-thumbnail.jpg            # Thumbnail with play button
 ├── episode-2-v1-launch-script.md      # Full script
 ├── episode-2-slides.md                # Marp slide deck
+├── episode-3-script.md                # Episode 3 script
+├── episode-3-thumbnail.png            # Episode 3 cover
+├── episode-4-script.md                # Episode 4 chaptered script
+├── episode-4-thumbnail.jpg            # Episode 4 cover
 ├── ep2-segments/                      # Individual TTS segments
 └── slides/                            # Exported slide PNGs
 ```
