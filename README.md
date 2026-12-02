@@ -418,9 +418,11 @@ terminal closed on an agent mid-approval and end with a repaired checkout: agent
 that wake on a schedule, keep their place across a disconnect, and ask before they
 act. One million downloads across the crates.
 
-<img src="docs/podcast/episode-4-thumbnail.jpg" alt="Episode 4: Inside ADK-Rust v3 — Build autonomous agents" width="100%">
+<a href="https://youtu.be/FIN3v4QqLXs">
+  <img src="docs/podcast/episode-4-thumbnail.jpg" alt="▶ Watch Episode 4: Inside ADK-Rust v3 — Build autonomous agents" width="100%">
+</a>
 
-*47 min 4 sec · Hosts: James &amp; Ada · Studio hosts with recorded runs of the examples* ·
+**▶️ [Watch on YouTube](https://youtu.be/FIN3v4QqLXs)** — *47 min 4 sec · Hosts: James &amp; Ada · Studio hosts with recorded runs of the examples* ·
 [chaptered script](docs/podcast/episode-4-script.md)
 
 > *"I closed the terminal while your agent was asking permission. Did I just kill
