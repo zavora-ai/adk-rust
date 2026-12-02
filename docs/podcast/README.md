@@ -6,7 +6,7 @@ AI-generated podcast series about ADK-Rust — two hosts, natural voices, zero m
 
 | # | Title | Duration | Date |
 |---|-------|----------|------|
-| 4 | [Inside ADK-Rust v3 — build autonomous agents](episode-4-script.md) (script) | 47:04 | 2026-11-30 |
+| 4 | [Inside ADK-Rust v3 — build autonomous agents](https://youtu.be/FIN3v4QqLXs) ([script](episode-4-script.md)) | 47:04 | 2026-11-30 |
 | 3 | [Agents That Act — the v2.0.0 release](https://www.youtube.com/watch?v=RIh-M0W1CiQ) | 40:50 | 2026-08-09 |
 | 2 | [v1.0.0 — The Stable Foundation](https://www.youtube.com/watch?v=tlqaE8qeHac) | 10:12 | 2026-06-07 |
 | 1 | What is ADK-Rust? | 2:21 | 2026-03-14 |
