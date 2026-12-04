@@ -411,12 +411,55 @@ cargo run -p adk-bench --release --example long_history -- loop 1000
 
 Each episode covers the release it shipped with; the numbers are that release's.
 
-### 🎬 Rust & Beyond Podcast — Episode 3: Agents That Act
+### 🎬 Rust & Beyond Podcast — Episode 4: Inside ADK-Rust v3
 
-**ADK-Rust v2.0.0 — Agents That Act.** Eight chapters on agents that run on their
-own and finish what they start: a workflow that resumes exactly where it stopped,
-a graph that changes course when the problem does, and approvals you can trust
-down to the digest. 42 crates, 4,300+ tests, sub-millisecond loop overhead on a fresh session.
+**ADK-Rust v3.0.0 — Build autonomous agents.** Eighteen chapters that start with a
+terminal closed on an agent mid-approval and end with a repaired checkout: agents
+that wake on a schedule, keep their place across a disconnect, and ask before they
+act. One million downloads across the crates.
+
+<a href="https://youtu.be/FIN3v4QqLXs">
+  <img src="docs/podcast/episode-4-thumbnail.jpg" alt="▶ Watch Episode 4: Inside ADK-Rust v3 — Build autonomous agents" width="100%">
+</a>
+
+**▶️ [Watch on YouTube](https://youtu.be/FIN3v4QqLXs)** — *47 min 4 sec · Hosts: James &amp; Ada · Studio hosts with recorded runs of the examples* ·
+[chaptered script](docs/podcast/episode-4-script.md)
+
+> *"I closed the terminal while your agent was asking permission. Did I just kill
+> the job?"* — Ada, opening the episode
+
+<details>
+<summary>Episode highlights</summary>
+
+- **From v1 to v3** — an agent that runs a test, an agent given the goal of fixing
+  it, and an agent a failed build wakes
+- **Install from crates.io** — `cargo add adk-rust@3.0.0`, then `cargo adk` and the
+  `adk-rust` CLI
+- **The Harness And The Kernel** — goals with a check you control, wake-ups, budgets,
+  and a job that waits for approval without calling the model
+- **Governed Tools** — an approval covers one tool, one agent and one set of inputs;
+  the server listens on your own machine by default
+- **Surfaces** — Studio in VS Code, the agent web home and the Developer panel on the
+  same job
+- **Realtime, Vision And Protocols** — Mia answering by voice, a local model reading a
+  checkout screenshot, MCP, A2A, ACP and AWP 2.0
+- **Live Field Test** — a broken checkout, from two failing tests to the delivery price
+  the customer sees
+- **Graphs And Memory** — a graph that resumes and ships once, scoped memory, semantic
+  facts and vector search
+- **Vision In Practice** — Warehouse Watch flags a forklift near miss; Claims Desk
+  catches one damage photo in two claims
+
+</details>
+
+<details>
+<summary>Previous episodes</summary>
+
+#### 🎧 Episode 3: v2.0.0 — Agents That Act
+
+Eight chapters on agents that run on their own and finish what they start: a workflow
+that resumes exactly where it stopped, a graph that changes course when the problem
+does, and approvals you can trust down to the digest. 42 crates, 4,300+ tests.
 
 <a href="https://www.youtube.com/watch?v=RIh-M0W1CiQ">
   <img src="docs/podcast/episode-3-thumbnail.png" alt="▶ Watch Episode 3: ADK-Rust v2.0.0 — Agents That Act" width="100%">
@@ -426,31 +469,6 @@ down to the digest. 42 crates, 4,300+ tests, sub-millisecond loop overhead on a 
 
 > *"Show me."* — Ada, thirty seconds in, declining to be told about the visual
 > builder
-
-<details>
-<summary>Episode highlights</summary>
-
-- **The Numbers** — 42 crates, 4,300+ tests, 104 runnable examples, 568 μs agent-loop
-  overhead against LangGraph's 1,228 ms
-- **Agents That Survive** — SQLite checkpointers, delta checkpoints, and a pause that
-  resumes in a fresh process that shares only the database file
-- **Subgraphs** — a graph as a node, nested three deep, with channel mismatches caught
-  when the parent compiles rather than as an absent value at run time
-- **Deciding At Run Time** — `run_node_with` for work whose size comes from state, and
-  `with_goto` for a node that picks its own successor with no edge declared
-- **Built To Run Unattended** — retries with capped backoff, concurrency bounds,
-  node timeouts, and checkpoint retention that keeps a week-long thread steady
-- **Governed Computer Use** — approval interrupts bound to a digest, so what you
-  approved is what runs
-- **What It Costs** — no automatic crash recovery, an unbounded child ledger, and why
-  we kept two orchestration APIs when the other ADKs deprecated one
-  *(true of v2.0.0; in 3.0.0 a durable run resumes after a crash — see
-  [durable runtime](docs/official_docs/core/durable-runtime.md))*
-
-</details>
-
-<details>
-<summary>Previous episodes</summary>
 
 #### 🎧 Episode 2: v1.0.0 — The Stable Foundation
 
@@ -476,21 +494,27 @@ A deep-dive into what shipped, who built it, and where it was going. 39 crates.
 <details>
 <summary>How are these made?</summary>
 
-Episodes are generated using ADK-Rust's own audio capabilities — Chirp3-HD
+Episodes 1 to 3 are generated with ADK-Rust's own audio capabilities — Chirp3-HD
 multi-speaker TTS synthesis via `adk-audio`. The script, slide deck (Marp), and
 synthesized audio segments are concatenated with ffmpeg into a video presentation.
 Zero manual voice recording.
 
+Episode 4 puts the two hosts in a studio, animated with HeyGen, and cuts to screen
+recordings of the compiled ADK-Rust 3.0 examples running in a terminal, VS Code and
+the Playground.
+
 ```bash
+# Episode 4 assets
+docs/podcast/episode-4-script.md      # Chaptered script, eighteen chapters
+docs/podcast/episode-4-thumbnail.jpg  # Episode cover
+
 # Episode 3 assets
 docs/podcast/episode-3-script.md      # Full script, eight chapters
-docs/podcast/episode-3-slides.md      # Marp slide deck
-docs/podcast/adk-rust-episode-3.mp4   # Final video
-docs/podcast/episode-3-narration.mp3  # Audio-only
+docs/podcast/episode-3-thumbnail.png  # Episode cover
 ```
 
-The episode 3 video and slides are not in the repository: the video alone is about
-900 MB, over GitHub's 100 MB per-file limit. The script and the deck source are.
+The episode videos are not in the repository: episode 3 is about 900 MB and episode 4
+about 200 MB, over GitHub's 100 MB per-file limit. The scripts are.
 
 </details>
 
