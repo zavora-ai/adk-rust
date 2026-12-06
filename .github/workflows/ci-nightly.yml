@@ -216,7 +216,7 @@ jobs:
         packages: protobuf-compiler libasound2-dev libudev-dev
 
     - name: Install cargo-nextest
-      uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+      uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
       with:
         tool: cargo-nextest
 
@@ -248,7 +248,7 @@ jobs:
         neutralize-wild: 'true'
 
     - name: Install cargo-audit and cargo-deny
-      uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+      uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
       with:
         tool: cargo-audit,cargo-deny
 
@@ -325,7 +325,7 @@ jobs:
         neutralize-wild: 'true'
 
     - name: Install cargo-nextest
-      uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+      uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
       with:
         tool: cargo-nextest
 
@@ -504,7 +504,7 @@ jobs:
         neutralize-wild: 'true'
 
     - name: Install cargo-nextest
-      uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+      uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
       with:
         tool: cargo-nextest
 
@@ -532,7 +532,7 @@ jobs:
         neutralize-wild: 'true'
 
     - name: Install cargo-nextest
-      uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+      uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
       with:
         tool: cargo-nextest
 
@@ -625,7 +625,7 @@ jobs:
         neutralize-wild: 'true'
 
     - name: Install cargo-nextest
-      uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+      uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
       with:
         tool: cargo-nextest
 
@@ -733,7 +733,7 @@ jobs:
         neutralize-wild: ${{ runner.os == 'Linux' && 'true' || 'false' }}
 
     - name: Install cargo-nextest
-      uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+      uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
       with:
         tool: cargo-nextest
 
@@ -827,7 +827,7 @@ jobs:
         packages: protobuf-compiler
 
     - name: Install cargo-nextest
-      uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+      uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
       with:
         tool: cargo-nextest
 
@@ -1004,7 +1004,7 @@ jobs:
         key: mistralrs-qwen3-0.6b-gguf-q8_0
 
     - name: Install cargo-nextest
-      uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+      uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
       with:
         tool: cargo-nextest
 
