@@ -45,7 +45,7 @@ body.flat .fallback::after{content:"";position:absolute;inset:-30%;border-radius
 .bar{position:absolute;top:0;left:0;right:0;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px max(2vw,16px);z-index:6}
 .brand{display:flex;align-items:center;gap:12px;min-width:0}
 .brand>div{min-width:0}
-.brand svg{width:36px;height:36px;flex:none}
+.brand .mark{display:block;width:42px;height:42px;flex:none;margin:-3px -2px -3px -3px}
 .brand b{display:block;font:600 21px/1 Unbounded,Inter,sans-serif;letter-spacing:-.01em}
 .brand small{display:block;font-size:13px;color:var(--mut);margin-top:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .status{display:flex;align-items:center;gap:8px;flex:none}
@@ -202,7 +202,7 @@ body.flat .fallback::after{content:"";position:absolute;inset:-30%;border-radius
 .sheet.in{opacity:1}
 .card{width:min(480px,100%);max-height:calc(100svh - 32px);overflow:auto;background:var(--solid);border:1px solid var(--edge);border-radius:22px;padding:26px;transform:translateY(18px) scale(.98);transition:transform .6s cubic-bezier(.16,1,.3,1)}
 .sheet.in .card{transform:none}
-.card .mk{width:52px;height:52px;margin-bottom:14px}
+.card .mk{display:block;width:64px;height:64px;margin:-6px 0 10px -6px}
 .card h2{margin:0;font:600 28px/1.1 Unbounded,Inter,sans-serif;letter-spacing:-.02em}
 .card .long{margin:6px 0 14px;color:var(--mut);font-size:14px}
 .card p{margin:0 0 14px;font-size:15px}
@@ -236,7 +236,7 @@ body.flat .fallback::after{content:"";position:absolute;inset:-30%;border-radius
 @media (max-width:1100px){.rail{width:206px}.sc .sn{font-size:13px}}
 @media (max-height:780px) and (min-width:721px){.note{display:none}.sc button{padding:6px 10px 8px}.cam canvas{height:120px}}
 @media (max-width:720px){
-.bar{padding:10px 12px}.brand svg{width:30px;height:30px}.brand b{font-size:18px}.av{display:none}.chip{height:34px;padding:0 11px}
+.bar{padding:10px 12px}.brand .mark{width:36px;height:36px}.brand b{font-size:18px}.av{display:none}.chip{height:34px;padding:0 11px}
 .rec .lbl{display:none}
 .rail{left:0;right:0;top:58px;width:auto;padding:0 12px;border:0;border-radius:0;background:none;-webkit-backdrop-filter:none;backdrop-filter:none;display:flex;align-items:center;gap:8px}
 .rh{margin:0;flex:none}.rh b,.note{display:none}
@@ -273,7 +273,7 @@ body.asking #panels{opacity:0}
 
   <header class="bar">
     <div class="brand">
-      <svg viewBox="0 0 40 40" fill="none" aria-hidden="true"><circle cx="20" cy="20" r="17.5" stroke="currentColor" stroke-opacity=".3"/><ellipse cx="20" cy="20" rx="17.5" ry="6.5" transform="rotate(-24 20 20)" stroke="var(--or)" stroke-width="1.7"/><ellipse cx="20" cy="20" rx="6.5" ry="17.5" transform="rotate(-24 20 20)" stroke="currentColor" stroke-opacity=".55"/><circle cx="20" cy="20" r="6" fill="var(--or)"/></svg>
+      <canvas class="mark" aria-hidden="true"></canvas>
       <div><b>Zarvis</b><small>Zavora Autonomous Reasoning &amp; Vision Intelligence System</small></div>
     </div>
     <div class="status">
@@ -475,7 +475,7 @@ $('#ask').addEventListener('click', e => {
 });
 
 const SHEET = {
-  signup: () => `<svg class="mk" viewBox="0 0 40 40" fill="none" aria-hidden="true"><circle cx="20" cy="20" r="17.5" stroke="currentColor" stroke-opacity=".3"/><ellipse cx="20" cy="20" rx="17.5" ry="6.5" transform="rotate(-24 20 20)" stroke="var(--or)" stroke-width="1.7"/><ellipse cx="20" cy="20" rx="6.5" ry="17.5" transform="rotate(-24 20 20)" stroke="currentColor" stroke-opacity=".55"/><circle cx="20" cy="20" r="6" fill="var(--or)"/></svg>
+  signup: () => `<canvas class="mark mk" aria-hidden="true"></canvas>
     <h2>Meet Zarvis</h2><p class="long">Zavora Autonomous Reasoning &amp; Vision Intelligence System</p>
     <p>Zarvis is voice-first. Create a free account to talk with it. You start with <b>500 credits</b>.</p>
     <div class="notice"><p class="nt"><i></i>Your conversations are recorded</p><p>While you talk, Zarvis records your voice and shows subtitles. Every conversation is kept in your history so Zarvis can remember it, and you can replay or delete any of them.</p></div>
@@ -836,6 +836,74 @@ function drawWave(t) {
   wx.globalAlpha = 1;
 }
 
+// The logo is the mind in miniature: same palette, same state, drawn in 2D so it also runs without WebGL.
+let markDark = isDark();
+const hexRGB = h => [h >> 16 & 255, h >> 8 & 255, h & 255];
+const rgba = (c, a) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${Math.max(0, Math.min(1, a)).toFixed(3)})`;
+const MARK_PTS = Array.from({length:340}, () => { const y = Math.random() * 2 - 1, r = Math.sqrt(1 - y * y), a = Math.random() * Math.PI * 2, s = .62 + .38 * Math.sqrt(Math.random()); return {x:Math.cos(a) * r * s, y:y * s, z:Math.sin(a) * r * s, w:Math.random()}; });
+const MARK_RINGS = [
+  {r:.9, tx:.36, zr:-.42, spin:.5, pal:'glow', w:.055, front:1, dash:0},
+  {r:.9, tx:.36, zr:1.15, spin:-.38, pal:'line', w:.032, front:.75, dash:0},
+  {r:.68, tx:.95, zr:.2, spin:.9, pal:'b', w:.03, front:.6, dash:1}
+];
+const MK = {e:.25, spin:0, prec:0, t:0, a:hexRGB(PALS.light.a[0]), b:hexRGB(PALS.light.b[0]), glow:hexRGB(PALS.light.glow[0]), line:hexRGB(PALS.light.line[0])};
+function drawMarks(dt) {
+  const m = MODES[S.mode], k = 1 - Math.exp(-dt * 3), pal = markDark ? PALS.dark : PALS.light;
+  MK.e += (m.energy - MK.e) * k;
+  MK.spin += dt * (.3 + m.swirl * 1.4) * motion;
+  MK.prec += dt * (.12 + m.ring * 1.6) * motion;
+  MK.t += dt * (.5 + m.rate) * motion;
+  for (const key of ['a', 'b', 'glow', 'line']) { const tgt = hexRGB(pal[key][S.tone]); MK[key] = MK[key].map((v, i) => v + (tgt[i] - v) * k); }
+  const pulse = S.level * (performance.now() < S.talkUntil ? 1 : .25), dim = S.tone === 2 ? .55 : 1;
+  for (const cv of document.querySelectorAll('canvas.mark')) {
+    const dpr = Math.min(devicePixelRatio || 1, 2), sz = Math.round(cv.clientWidth * dpr);
+    if (!sz) continue;
+    if (cv.width !== sz) { cv.width = cv.height = sz; }
+    const x = cv.getContext('2d'), c = sz / 2, R = sz / 2;
+    x.clearRect(0, 0, sz, sz);
+    x.globalCompositeOperation = markDark ? 'lighter' : 'source-over';
+    const halo = x.createRadialGradient(c, c, 0, c, c, R);
+    halo.addColorStop(0, rgba(MK.glow, ((markDark ? .34 : .26) + MK.e * .18 + pulse * .2) * dim));
+    halo.addColorStop(.5, rgba(MK.glow, (markDark ? .1 : .06) * dim));
+    halo.addColorStop(1, rgba(MK.glow, 0));
+    x.fillStyle = halo; x.fillRect(0, 0, sz, sz);
+    // Each ring is a tilted circle; its back half is drawn before the core and its front half after.
+    const runs = [[], []], sats = [];
+    MARK_RINGS.forEach((rg, ri) => {
+      const zr = rg.zr + MK.prec * (ri % 2 ? -1 : 1) * (.35 + ri * .2), cz = Math.cos(zr), sz2 = Math.sin(zr), n = 96, rr = rg.r * R * .88;
+      const pt = a => { const px = Math.cos(a) * rr, py = -Math.sin(a) * rr * Math.sin(rg.tx), pz = Math.sin(a) * Math.cos(rg.tx); return [c + px * cz - py * sz2, c + px * sz2 + py * cz, pz]; };
+      let run = null;
+      for (let i = 0; i <= n; i++) {
+        const p = pt(i / n * Math.PI * 2), side = p[2] > 0 ? 1 : 0, gap = rg.dash && (i + Math.floor(MK.spin * 8)) % 6 > 2;
+        if (gap) { run = null; continue; }
+        if (!run || run.side !== side) { if (run) run.pts.push(p); run = {side, rg, pts:run ? [run.pts[run.pts.length - 1]] : []}; runs[side].push(run); }
+        run.pts.push(p);
+      }
+      if (ri < 2) sats.push(pt(MK.spin * rg.spin * 2.2 + ri * 2.6).concat([ri]));
+    });
+    const drawSegs = list => { x.lineCap = 'round'; x.lineJoin = 'round'; for (const {side, rg, pts} of list) { if (pts.length < 2) continue; x.strokeStyle = rgba(MK[rg.pal], (side ? rg.front : .3) * (markDark ? .9 : 1) * dim); x.lineWidth = Math.max(dpr * (side ? 1 : .8), R * rg.w * (side ? 1 : .7)); x.beginPath(); x.moveTo(pts[0][0], pts[0][1]); for (let i = 1; i < pts.length; i++) x.lineTo(pts[i][0], pts[i][1]); x.stroke(); } };
+    const drawSats = front => { for (const s of sats) { if ((s[2] > 0) !== front) continue; const rr = R * (s[3] ? .07 : .09), g = x.createRadialGradient(s[0], s[1], 0, s[0], s[1], rr * 3); g.addColorStop(0, rgba(MK.b, (front ? 1 : .45) * dim)); g.addColorStop(.35, rgba(MK.glow, (front ? .55 : .2) * dim)); g.addColorStop(1, rgba(MK.glow, 0)); x.fillStyle = g; x.beginPath(); x.arc(s[0], s[1], rr * 3, 0, Math.PI * 2); x.fill(); } };
+    drawSegs(runs[0]); drawSats(false);
+    // The core: a noisy particle sphere that swirls faster when the mind works and swells while it speaks.
+    const rc = R * .37 * (1 + pulse * .14 + MK.e * .05), cy = Math.cos(MK.spin), sy = Math.sin(MK.spin), tx = .38, cxr = Math.cos(tx), sxr = Math.sin(tx);
+    const pts = MARK_PTS.map(p => {
+      const d = 1 + (.08 + .16 * MK.e) * Math.sin(p.x * 2.6 + MK.t * 1.4 + p.w * 6) * Math.sin(p.y * 3.1 - MK.t * 1.1) + pulse * .1 * Math.sin(p.w * 20 + MK.t * 9);
+      const x1 = p.x * cy + p.z * sy, z1 = -p.x * sy + p.z * cy, y2 = p.y * cxr - z1 * sxr, z2 = p.y * sxr + z1 * cxr;
+      return [c + x1 * rc * d, c + y2 * rc * d, z2];
+    }).sort((p, q) => p[2] - q[2]);
+    for (const [px, py, pz] of pts) {
+      const dk = (pz + 1) / 2, col = MK.a.map((v, i) => v + (MK.b[i] - v) * dk);
+      x.fillStyle = rgba(col, (markDark ? .2 + .55 * dk : .45 + .55 * dk) * dim);
+      x.beginPath(); x.arc(px, py, Math.max((markDark ? .45 : .6) * dpr, R * (.01 + .017 * dk)), 0, Math.PI * 2); x.fill();
+    }
+    const core = x.createRadialGradient(c, c, 0, c, c, rc * 1.1);
+    core.addColorStop(0, rgba(MK.b, ((markDark ? .32 : .24) + pulse * .25) * dim)); core.addColorStop(1, rgba(MK.b, 0));
+    x.fillStyle = core; x.beginPath(); x.arc(c, c, rc * 1.1, 0, Math.PI * 2); x.fill();
+    drawSegs(runs[1]); drawSats(true);
+    x.globalCompositeOperation = 'source-over';
+  }
+}
+
 const HAND = {
   palm:[[.5,.9],[.4,.82],[.32,.72],[.27,.63],[.23,.55],[.42,.57],[.4,.43],[.39,.34],[.38,.26],[.5,.55],[.5,.39],[.5,.29],[.5,.2],[.58,.57],[.6,.43],[.61,.34],[.62,.27],[.65,.61],[.69,.51],[.71,.44],[.73,.37]],
   pinch:[[.5,.9],[.41,.82],[.35,.73],[.33,.62],[.37,.52],[.43,.59],[.42,.49],[.39,.48],[.375,.51],[.5,.57],[.52,.45],[.52,.37],[.51,.31],[.58,.59],[.61,.48],[.62,.41],[.62,.35],[.65,.63],[.69,.54],[.71,.48],[.72,.42]]
@@ -876,7 +944,7 @@ function drawHand(dt, t) {
   }
 }
 
-function onTheme() { ORC = isDark() ? '#ff7a2e' : '#d94000'; if (gl) gl.applyTheme(); }
+function onTheme() { ORC = isDark() ? '#ff7a2e' : '#d94000'; markDark = isDark(); if (gl) gl.applyTheme(); }
 new MutationObserver(onTheme).observe(document.documentElement, {attributes:true, attributeFilter:['data-theme']});
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', onTheme);
 function onResize() { if (gl) gl.resize(); computeLayout(); }
@@ -910,6 +978,7 @@ function loop(now) {
   if (px !== lastCx || py !== lastCy) { document.body.style.setProperty('--cx', px); document.body.style.setProperty('--cy', py); lastCx = px; lastCy = py; }
   updateWires(c);
   drawWave(t);
+  drawMarks(dt);
   if (S.cam) drawHand(dt, t);
 }
 
