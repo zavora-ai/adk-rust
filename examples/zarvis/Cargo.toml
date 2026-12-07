@@ -1,0 +1,51 @@
+[package]
+name = "zarvis"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+description = "Zarvis: an always-on agent on ADK-Rust v3 that develops ADK-Rust v4 in public, with text, voice and visual interaction"
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "zarvis"
+path = "src/main.rs"
+
+[dependencies]
+adk-core = { path = "../../adk-core" }
+adk-agent = { path = "../../adk-agent" }
+adk-model = { path = "../../adk-model", default-features = false, features = ["anthropic"] }
+adk-runner = { path = "../../adk-runner" }
+adk-session = { path = "../../adk-session", features = ["sqlite"] }
+adk-tool = { path = "../../adk-tool" }
+adk-devtools = { path = "../../adk-devtools" }
+adk-guardrail = { path = "../../adk-guardrail", default-features = false }
+anyhow = "1.0"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros"] }
+chrono = { version = "0.4", features = ["serde"] }
+dotenvy = "0.15"
+futures = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1.40", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+# Matches the workspace's dev profile so builds can share artifacts in a common target directory.
+[profile.dev]
+debug = 0
+incremental = false
+opt-level = 0
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
