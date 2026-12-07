@@ -137,6 +137,31 @@ and sit apart in the lower centre, so the two are never confused (spec 3.3 §7.4
 | Paused | Slate `#64748b` | Slate `#8fa3bd` |
 | Type | Unbounded for the wordmark, Inter for text and captions, JetBrains Mono for terminals | Same |
 
+### 6.7 Interaction model
+
+The mind answers the pointer as well as the voice, every element explains itself, and each pointer gesture has a touch
+or keyboard equivalent.
+
+| Action | Pointer | Touch | Keyboard | Result |
+|--------|---------|-------|----------|--------|
+| **Talk** | Hold the core or the mic | Press and hold the core or the mic | Hold Space | Recording starts, captions appear word by word, and letting go sends |
+| **Turn the mind** | Drag the scene | Drag | — | The scene turns with inertia; tilt is bounded and eases back |
+| **Zoom** | Wheel, or pinch on a trackpad | — | — | The core and rings scale within bounds |
+| **Reset the view** | Double-click | — | — | The scene glides back to its home angle |
+| **Inspect** | Hover a tool, team member or memory star | Tap it | — | A card names it and says whether it is in use; its orbit all but stops while the card is open |
+| **Panels** | Hover tilts and lights the panel; the close button takes the provenance label's place | The close button stays visible | Tab to the close button | A closed panel leaves, and the core recentres when none remain |
+| **Status chips** | Hover recording, credits, voice mind or deep mind | Tap | Focus | A popover gives the privacy terms, today's spending, or the model and its price |
+| **Suggestions** | Click a chip | Tap | Tab and Enter | Once the visitor takes over, four suggested questions sit under the mic |
+| **Dismiss** | — | — | Esc | Closes the sheet, cards and popovers |
+
+- **The core leans toward the cursor**: particles near the pointer swell and brighten, and holding presses harder.
+- **Thought sparks**: while the deep mind works, short summaries of what it weighs drift out of the core and fade.
+- **Coach and toasts**: a one-time coach mark under the core teaches hold and drag; a tap instead of a hold shows how
+  to talk; a memory saved during a reply is confirmed in a toast.
+- **Boot**: the particles assemble from scattered stars, then the rings, labels and interface fade in.
+- **Taking over the tour**: talking stops the tour and clears its highlight; Play resumes from the current scene.
+- **Reduced motion**: no assembly, sparks, tilt or magnetic mic; the tour starts paused with the suggestions showing.
+
 ## 7. Architecture
 
 ### 7.1 Two minds
