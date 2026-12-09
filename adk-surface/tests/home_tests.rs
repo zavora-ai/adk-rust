@@ -9,10 +9,12 @@ use axum::http::{Request, StatusCode, header};
 use tower::ServiceExt;
 
 async fn get(uri: &str) -> (StatusCode, axum::http::HeaderMap, String) {
-    let response = adk_surface::web::home()
-        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    get_from(adk_surface::web::home(), uri).await
+}
+
+async fn get_from(page: axum::Router, uri: &str) -> (StatusCode, axum::http::HeaderMap, String) {
+    let response =
+        page.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
     let status = response.status();
     let headers = response.headers().clone();
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
@@ -101,4 +103,28 @@ async fn a_file_the_home_does_not_ship_is_not_found() {
         let (status, _, _) = get(uri).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
     }
+}
+
+/// A home served for inspection tells the app so in the page's head, under the same policy;
+/// the full home does not.
+#[tokio::test]
+async fn a_home_served_for_inspection_says_so_in_the_page() {
+    use adk_surface::web::{HomeOptions, home_with};
+
+    const TAG: &str = r#"<meta name="adk-home-mode" content="inspect" />"#;
+    for uri in ["/ui/", "/ui/developer", "/ui/developer/runs/s-1"] {
+        let (status, headers, body) =
+            get_from(home_with(HomeOptions::new().inspect_only()), uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(body.matches(TAG).count(), 1, "{uri}");
+        assert!(body.find(TAG) < body.find("</head>"), "{uri}");
+        let policy = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(policy.contains("script-src 'self'"), "{uri}: {policy}");
+    }
+    let (_, _, full) = get_from(home_with(HomeOptions::new()), "/ui/developer").await;
+    assert!(!full.contains("adk-home-mode"));
+    let (status, _, script) =
+        get_from(home_with(HomeOptions::new().inspect_only()), "/ui/sw.js").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!script.contains("adk-home-mode"), "only the page carries the tag");
 }

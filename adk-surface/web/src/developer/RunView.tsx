@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { visible } from "../safe";
 import "./developer.css";
-import { duration, memberStates, shownSteps, tickText, ticks, tokensText } from "./run";
-import type { MemberState, Run, Step, StepKind } from "./run";
+import { duration, inspect, memberStates, shownSteps, tickText, ticks, tokensText } from "./run";
+import type { MemberState, Message, Payload, Run, Step, StepKind } from "./run";
 import type { TopologyMember } from "./types";
 
 export type Edge = { from: string; to: string; kind: "flow" | "delegate" | "handoff" | "contains" };
@@ -25,6 +25,7 @@ const STATE_LABEL: Record<MemberState, string> = {
   idle: "Idle",
   active: "Working",
   held: "Needs you",
+  failed: "Failed",
   done: "Done",
 };
 
@@ -85,6 +86,7 @@ export function RunView({
             <span className="dv-chip">
               {run.agents.length} {run.agents.length === 1 ? "agent" : "agents"} · {run.steps.length} {run.steps.length === 1 ? "step" : "steps"}
             </span>
+            {run.failed > 0 && <span className="dv-chip dv-chip-failed">{run.failed} failed</span>}
             {run.tokens.input + run.tokens.output > 0 && (
               <span className="dv-chip">
                 {tokensText(run.tokens.input)} in · {tokensText(run.tokens.output)} out
@@ -252,8 +254,8 @@ function Tree({
             />
             <span className={`dv-mark dv-kind-${step.kind}`} aria-hidden="true" />
             <span className="dv-tree-label">{step.label}</span>
-            <span className={`dv-time${step.kind === "held" && step.end === undefined ? " dv-time-held" : ""}`}>
-              {step.end === undefined ? "running" : duration(step.end - step.start)}
+            <span className={`dv-time${step.kind === "held" && step.end === undefined ? " dv-time-held" : step.error ? " dv-time-failed" : ""}`}>
+              {step.end === undefined ? "running" : step.error ? "failed" : step.unanswered ? "no reply" : duration(step.end - step.start)}
             </span>
           </li>
         );
@@ -284,7 +286,7 @@ function Trace({ run, steps, selected, onSelect }: { run: Run; steps: Step[]; se
                 type="button"
                 className="dv-row"
                 aria-pressed={step.id === selected}
-                aria-label={`${step.label}, ${KIND_LABEL[step.kind]}, starts at ${duration(step.start)}, ${step.end === undefined ? "still running" : duration(end - step.start)}`}
+                aria-label={`${step.label}, ${KIND_LABEL[step.kind]}${step.error ? ", failed" : ""}, starts at ${duration(step.start)}, ${step.end === undefined ? "still running" : duration(end - step.start)}`}
                 onClick={() => onSelect(step.id)}
               >
                 <span className="dv-row-label" style={{ paddingInlineStart: `${step.depth * 12}px` }}>
@@ -295,7 +297,7 @@ function Trace({ run, steps, selected, onSelect }: { run: Run; steps: Step[]; se
                     <span key={mark} className="dv-gridline" style={{ left: at(mark) }} />
                   ))}
                   <span
-                    className={`dv-span dv-kind-${step.kind}${step.end === undefined ? " dv-span-live" : ""}`}
+                    className={`dv-span dv-kind-${step.kind}${step.end === undefined ? " dv-span-live" : ""}${step.error ? " dv-span-failed" : ""}`}
                     style={{ left: at(step.start), width: `${width.toFixed(3)}%` }}
                   />
                 </span>
@@ -419,13 +421,23 @@ function place(members: TopologyMember[], edges: Edge[]) {
 function StepInspector({ step, run }: { step: Step; run: Run }) {
   const running = step.end === undefined;
   const length = (step.end ?? run.total) - step.start;
-  const facts: Array<[string, string, boolean?]> = [
+  const held = step.kind === "held" && running;
+  const status = held ? "Held for you" : running ? "Running" : step.error ? "Failed" : step.unanswered ? "No response" : "Done";
+  const facts: Array<[string, string, string?]> = [
     ["Duration", running ? `${duration(length)} so far` : duration(length)],
     ["Starts at", duration(step.start)],
-    ["Status", step.kind === "held" && running ? "Held for you" : running ? "Running" : "Done", step.kind === "held" && running],
+    ["Status", status, held ? "dv-accent" : step.error ? "dv-failed" : undefined],
     ["Agent", step.agent ?? "—"],
   ];
-  if (step.tokens) facts.push(["Tokens in", tokensText(step.tokens.input)], ["Tokens out", tokensText(step.tokens.output)]);
+  if (step.error) facts.push(["Error", step.error, "dv-failed"]);
+  if (step.tokens) {
+    facts.push(["Tokens in", tokensText(step.tokens.input)], ["Tokens out", tokensText(step.tokens.output)]);
+    if (step.tokens.cacheRead) facts.push(["Cache read", tokensText(step.tokens.cacheRead)]);
+    if (step.tokens.cacheWrite) facts.push(["Cache write", tokensText(step.tokens.cacheWrite)]);
+    if (step.tokens.reasoning) facts.push(["Reasoning", tokensText(step.tokens.reasoning)]);
+  }
+  // Payloads are read only for the step on show: a request can run to hundreds of kilobytes.
+  const { payloads, attrs } = useMemo(() => inspect(step), [step]);
   return (
     <>
       <div className="dv-inspect-head">
@@ -433,35 +445,176 @@ function StepInspector({ step, run }: { step: Step; run: Run }) {
         <h2 id="dv-inspect-title" className="dv-inspect-title">
           {step.label}
         </h2>
+        {step.spans && step.spans.length > 1 && <p className="dv-inspect-sub mono">{step.spans.join(" › ")}</p>}
       </div>
       <dl className="dv-facts">
-        {facts.map(([key, value, accent]) => (
+        {facts.map(([key, value, tone]) => (
           <div key={key}>
             <dt>{key}</dt>
-            <dd className={accent ? "dv-accent" : undefined}>{value}</dd>
+            <dd className={tone}>{value}</dd>
           </div>
         ))}
       </dl>
-      {step.detail && (
-        <div className="dv-block">
-          <h3>{step.detail.label}</h3>
-          <pre className="dv-pre">{step.detail.text}</pre>
-        </div>
+      {step.note && (
+        <p className="dv-note" role="note">
+          {step.note}
+        </p>
       )}
-      {step.attrs.length > 0 && (
+      {payloads.map((payload) => (
+        <PayloadBlock key={`${step.id}-${payload.label}`} payload={payload} />
+      ))}
+      {attrs.length > 0 && (
         <div className="dv-block">
           <h3>Attributes</h3>
           <dl className="dv-attrs">
-            {step.attrs.map(([key, value]) => (
+            {attrs.map(([key, value]) => (
               <div key={key}>
                 <dt>{key}</dt>
-                <dd>{value}</dd>
+                <dd>
+                  {value.length > 240 ? (
+                    <details>
+                      <summary>{value.slice(0, 120)}…</summary>
+                      <pre className="dv-attr-long">{value}</pre>
+                    </details>
+                  ) : (
+                    value
+                  )}
+                </dd>
               </div>
             ))}
           </dl>
         </div>
       )}
     </>
+  );
+}
+
+const PART_TAG: Record<Message["parts"][number]["kind"], string> = {
+  text: "",
+  thinking: "Thinking",
+  call: "Tool call",
+  result: "Tool result",
+  data: "Data",
+};
+
+/** One message: its role, and each part in full; older messages start folded. */
+function MessageView({ message, open }: { message: Message; open: boolean }) {
+  const first = message.parts.find((part) => part.kind === "text") ?? message.parts[0];
+  const peek = first ? `${first.name ? `${first.name} ` : ""}${first.text}`.replace(/\s+/g, " ").slice(0, 90) : "";
+  return (
+    <details className="dv-msg" open={open || undefined}>
+      <summary>
+        <span className="dv-role">{message.role || "message"}</span>
+        <span className="dv-peek">{peek}</span>
+      </summary>
+      {message.parts.map((part, index) => (
+        <div key={index} className={`dv-part dv-part-${part.kind}`}>
+          {part.kind !== "text" && (
+            <span className="dv-part-tag">
+              {PART_TAG[part.kind]}
+              {part.name ? ` · ${part.name}` : ""}
+            </span>
+          )}
+          <pre>{part.text}</pre>
+        </div>
+      ))}
+    </details>
+  );
+}
+
+/** How many of a payload's latest messages start open. */
+const OPEN_MESSAGES = 3;
+
+/** A request, response, arguments or result: readable or as recorded, in full, with a copy. */
+function PayloadBlock({ payload }: { payload: Payload }) {
+  const readable = Boolean(payload.messages?.length || payload.tools?.length || payload.settings?.length);
+  const [raw, setRaw] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+  const copy = () => {
+    void clipboard?.writeText(payload.raw).then(
+      () => {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1500);
+      },
+      () => setCopied(false),
+    );
+  };
+  const messages = payload.messages ?? [];
+  return (
+    <section className="dv-block dv-payload" aria-label={payload.label}>
+      <header className="dv-payload-head">
+        <h3>{payload.label}</h3>
+        {readable && (
+          <span className="dv-switch" role="group" aria-label={`Show the ${payload.label.toLowerCase()}`}>
+            <button type="button" aria-pressed={!raw} onClick={() => setRaw(false)}>
+              Readable
+            </button>
+            <button type="button" aria-pressed={raw} onClick={() => setRaw(true)}>
+              Raw
+            </button>
+          </span>
+        )}
+        {clipboard && (
+          <button type="button" className="dv-copy" onClick={copy} aria-label={`Copy the ${payload.label.toLowerCase()}`}>
+            {copied ? "Copied" : "Copy"}
+          </button>
+        )}
+      </header>
+      {payload.note && (
+        <p className="dv-note" role="note">
+          {payload.note}
+        </p>
+      )}
+      {readable && !raw ? (
+        <div className="dv-readable">
+          {messages.length > 0 && (
+            <div className="dv-msgs">
+              {messages.map((message, index) => (
+                <MessageView key={index} message={message} open={index >= messages.length - OPEN_MESSAGES} />
+              ))}
+            </div>
+          )}
+          {payload.tools && payload.tools.length > 0 && (
+            <details className="dv-msg">
+              <summary>
+                <span className="dv-role">tools</span>
+                <span className="dv-peek">
+                  {payload.tools.length} offered: {payload.tools.map((tool) => tool.name).join(", ")}
+                </span>
+              </summary>
+              {payload.tools.map((tool) => (
+                <div key={tool.name} className="dv-part dv-part-data">
+                  <span className="dv-part-tag">{tool.name}</span>
+                  {tool.description && <p className="dv-tool-text">{tool.description}</p>}
+                  <pre>{tool.parameters}</pre>
+                </div>
+              ))}
+            </details>
+          )}
+          {payload.settings && payload.settings.length > 0 && (
+            <details className="dv-msg">
+              <summary>
+                <span className="dv-role">settings</span>
+                <span className="dv-peek">{payload.settings.map(([key]) => key).join(", ")}</span>
+              </summary>
+              <dl className="dv-attrs">
+                {payload.settings.map(([key, value]) => (
+                  <div key={key}>
+                    <dt>{key}</dt>
+                    <dd>
+                      <pre className="dv-attr-long">{value}</pre>
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            </details>
+          )}
+        </div>
+      ) : (
+        <pre className="dv-pre">{payload.raw}</pre>
+      )}
+    </section>
   );
 }
 

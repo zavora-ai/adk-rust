@@ -10,7 +10,8 @@ import { Voice } from "../screens/Voice";
 import { TrayPanel } from "../tray/TrayPanel";
 import { Website } from "../website/Website";
 import { agentsFixture } from "./agents";
-import { DeveloperFixture } from "./developer";
+import { Inspect } from "../developer/Inspect";
+import { DeveloperFixture, InspectFixture } from "./developer";
 import { FixtureClient, fixtureSeams, releaseCard, takeOverCard } from "./fixture";
 import { genuiFixture } from "./genui";
 import { phoneFixture } from "./phone";
@@ -75,6 +76,9 @@ const screens: Record<string, () => ReactNode> = {
     }
     return <App client={new DeveloperFixture()} seams={fixtureSeams()} initialSection="developer" />;
   },
+  // The home served for inspecting runs (`HomeOptions::inspect_only`): the panel alone, over a
+  // team whose members ran at once, one of them refused by a spend limit.
+  inspect: () => <Inspect client={new InspectFixture()} />,
   // Agent-drawn UI (spec 3.3 §6.1 `genui`): `&genui=form|sent|display|refused|states|…`.
   genui: () => genuiFixture(params),
   // Approve with the image (spec 3.7 §8.2):

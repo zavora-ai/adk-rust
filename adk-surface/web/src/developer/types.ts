@@ -106,4 +106,9 @@ export type TraceSpan = {
   end_time: number;
   attributes: Record<string, string>;
   invoc_id?: string;
+  /**
+   * The span this one ran in. `adk-telemetry` records it in `attributes.parent_span_id`; a
+   * server that sends it at the top level is read the same way.
+   */
+  parent_span_id?: string;
 };

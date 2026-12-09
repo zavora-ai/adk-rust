@@ -609,6 +609,13 @@ export function App({
             <Developer
               client={client}
               sessionId={session}
+              sessions={rows.flatMap((row) => (row.sessionId ? [{ id: row.sessionId, label: row.agent.displayName }] : []))}
+              onSession={(id) => {
+                const row = rows.find((candidate) => candidate.sessionId === id);
+                if (!row) return;
+                follow(row.agent.name, id);
+                select(row.agent.name);
+              }}
               workflow={workflow && graphs.value ? { client: workflow, graphs: graphs.value } : undefined}
             />
           </Suspense>

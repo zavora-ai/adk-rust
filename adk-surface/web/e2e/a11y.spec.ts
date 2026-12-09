@@ -58,6 +58,22 @@ const SCREENS: Array<{ name: string; query: string; size?: { width: number; heig
   { name: "today", query: "section=today" },
   { name: "memory and rules", query: "section=memory" },
   { name: "developer run view", query: "screen=developer", then: async (page) => void (await page.getByRole("tree").waitFor()) },
+  {
+    name: "developer request and response",
+    query: "screen=developer",
+    then: async (page) => {
+      await page.getByRole("treeitem", { name: /claude-opus-5-5/ }).first().click();
+      await page.getByRole("region", { name: "Request" }).waitFor();
+    },
+  },
+  {
+    name: "developer panel served for inspection, a failed call",
+    query: "screen=inspect",
+    then: async (page) => {
+      await page.getByRole("treeitem", { name: /model call/ }).click();
+      await page.getByText("spend.limit_exceeded").first().waitFor();
+    },
+  },
   { name: "voice", query: "screen=voice" },
   { name: "phone", query: "screen=phone", size: { width: 390, height: 844 } },
   { name: "tray", query: "screen=tray", size: { width: 420, height: 700 } },
