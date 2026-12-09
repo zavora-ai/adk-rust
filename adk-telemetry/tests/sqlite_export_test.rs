@@ -74,6 +74,11 @@ fn spans_round_trip_through_sqlite() {
     assert_eq!(llm.span_id, "evt-inv-1-llm");
     assert!(llm.end_time_unix_nanos >= llm.start_time_unix_nanos);
     assert_eq!(llm.attributes.get("gcp.vertex.agent.llm_request").map(String::as_str), Some("{}"));
+    assert_eq!(
+        llm.attributes.get("parent_span_id").map(String::as_str),
+        Some("evt-inv-1-agent"),
+        "the model call names the agent span it ran in"
+    );
 
     // Trace lookup by invocation id.
     assert_eq!(reader.trace("inv-2").unwrap().len(), 2);

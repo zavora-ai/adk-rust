@@ -80,11 +80,13 @@ enum WriterMsg {
 /// [`init_with_sqlite`](crate::init_with_sqlite) convenience helper) and hand
 /// it to [`AdkSpanLayer`](crate::span_exporter::AdkSpanLayer).
 ///
-/// By default only the agent-loop spans are stored (`agent.execute`,
-/// `call_llm`, `send_data`, `execute_tool*`) — the same set the in-memory
+/// By default only the agent-loop spans are stored (agent runs as
+/// `invoke_agent {agent}`, `call_llm`, `send_data`, the model's `chat {model}`,
+/// `execute_tool {tool}` and the team spans) — the same set the in-memory
 /// [`AdkSpanExporter`](crate::span_exporter::AdkSpanExporter) keeps. Call
 /// [`record_all_spans`](Self::record_all_spans) to persist every span the
-/// active `EnvFilter` lets through.
+/// active `EnvFilter` lets through. Each span's `attributes` name its nearest
+/// stored ancestor as `parent_span_id`.
 pub struct SqliteSpanExporter {
     tx: Sender<WriterMsg>,
     writer: Mutex<Option<JoinHandle<()>>>,
@@ -159,12 +161,17 @@ impl std::fmt::Debug for SqliteSpanExporter {
 
 impl SpanSink for SqliteSpanExporter {
     fn export_span(&self, span_name: &str, attributes: HashMap<String, String>) {
-        if !self.record_all && !is_runtime_span(span_name) {
+        if !self.keeps(span_name) {
             return;
         }
         // Unbounded channel: never blocks the traced thread. If the writer
         // died, dropping the span is the only safe option.
         let _ = self.tx.send(WriterMsg::Span { name: span_name.to_string(), attributes });
+    }
+
+    /// The runtime spans, or every span with [`record_all_spans`](Self::record_all_spans).
+    fn keeps(&self, span_name: &str) -> bool {
+        self.record_all || is_runtime_span(span_name)
     }
 }
 

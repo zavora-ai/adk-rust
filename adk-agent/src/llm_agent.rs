@@ -4770,8 +4770,12 @@ impl Agent for LlmAgent {
                         "gcp.vertex.agent.invocation_id" = %invocation_id,
                         "gcp.vertex.agent.session_id" = %ctx.session_id(),
                         "gen_ai.conversation.id" = %ctx.session_id(),
+                        // A reader of concurrent agents' spans attributes each call to its agent.
+                        "gen_ai.agent.name" = %agent_name,
                         "gcp.vertex.agent.llm_request" = %trace_request_json,
-                        "gcp.vertex.agent.llm_response" = tracing::field::Empty  // Placeholder for later recording
+                        "gcp.vertex.agent.llm_response" = tracing::field::Empty,  // Placeholder for later recording
+                        // The code of the error that failed or refused the call, as on the tool span.
+                        "error.type" = tracing::field::Empty
                     );
                     // NOTE: do not `llm_span.enter()` here. This is an
                     // `async_stream` generator body: an entered guard is tied to the
@@ -4829,6 +4833,7 @@ impl Agent for LlmAgent {
                                     "model call failed"
                                 )
                             });
+                            llm_span.record("error.type", error.code);
                             // A request too long for the model is compacted and sent once more.
                             if ctx.run_config().history_compactor.is_some()
                                 && adk_core::intra_compaction::is_context_limit_error(&error)
@@ -4886,6 +4891,7 @@ impl Agent for LlmAgent {
                                         "model stream failed"
                                     )
                                 });
+                                llm_span.record("error.type", e.code);
                                 // A request too long for the model fails before any output;
                                 // it is compacted and sent once more.
                                 if last_chunk.is_none()
@@ -5204,6 +5210,7 @@ impl Agent for LlmAgent {
                                 "model turn ended without an answer it can act on"
                             )
                         });
+                        llm_span.record("error.type", error.code);
                         yield Err(error);
                         return;
                     }
@@ -5242,6 +5249,7 @@ impl Agent for LlmAgent {
                                 "model reported a terminal error"
                             )
                         });
+                        llm_span.record("error.type", provider_error.code);
                         yield Err(provider_error);
                         return;
                     }

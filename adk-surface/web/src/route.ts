@@ -51,6 +51,14 @@ export function decisionPath(id: string): string {
 }
 
 /**
+ * Whether the server serves the home for inspecting runs only
+ * (`adk_surface::web::HomeOptions::inspect_only`): its page says so in its head.
+ */
+export function inspectOnly(doc: Pick<Document, "querySelector"> = document): boolean {
+  return doc.querySelector('meta[name="adk-home-mode"]')?.getAttribute("content") === "inspect";
+}
+
+/**
  * The shell a page under `/ui/` starts (spec 3.3 §5), by the first part of its path: the web
  * home for every section and deep link; the tray panel and the phone add their own branches.
  */

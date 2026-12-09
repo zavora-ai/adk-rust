@@ -129,8 +129,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Spans are written by a background thread (batched transactions, WAL mode), so
 the traced code path never blocks on I/O. By default agent-loop and portable
-team spans are stored (`agent.execute`, `call_llm`, `send_data`,
-`execute_tool*`, and `team.*`);
+team spans are stored (agent runs as `invoke_agent {agent}`, `call_llm`,
+`send_data`, the model's `chat {model}`, `execute_tool {tool}`, and `team.*`);
 `SqliteSpanExporter::new(path)?.record_all_spans(true)` keeps everything the
 subscriber's telemetry-layer filter lets through.
 
@@ -202,7 +202,7 @@ for the collector-sidecar fallback.
 | `init_json_logging()` | Cloud Logging structured JSON on stdout (`gcp` feature) |
 | `shutdown_telemetry()` | Flush and shut down every tracer and meter provider this crate built, including the one held by the tracing layer |
 
-`AdkSpanExporter` retains at most `DEFAULT_MAX_SPANS` (10,000) spans, evicting the least recently stored; `with_max_spans` and `with_ttl` change the bound. Child spans inherit `adk.app_name` and `adk.user_id` from `agent.execute`, so the server's debug routes can check the owner of every span. Model and tool payloads are omitted from spans and logs unless `RunConfig::record_payloads` is set.
+`AdkSpanExporter` retains at most `DEFAULT_MAX_SPANS` (10,000) spans, evicting the least recently stored; `with_max_spans` and `with_ttl` change the bound. Each kept span's `parent_span_id` attribute names its nearest kept ancestor; a `SpanSink` of your own says which spans it keeps with `keeps`. Child spans inherit `adk.app_name` and `adk.user_id` from `agent.execute`, so the server's debug routes can check the owner of every span. Model and tool payloads are omitted from spans and logs unless `RunConfig::record_payloads` is set.
 
 ## Span Helpers
 

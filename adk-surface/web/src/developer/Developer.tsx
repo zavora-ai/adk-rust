@@ -41,13 +41,21 @@ function storedUser(): string {
  * run, the runtime services and UI protocols its server advertises, and a session's state — on
  * the server's own APIs. Developer panels may use technical words (§8).
  */
+/** A session the panel can show: the roster's rows, each the session of an agent's latest work. */
+export type SessionChoice = { id: string; label: string };
+
 export function Developer({
   client,
   sessionId,
+  sessions = [],
+  onSession,
   workflow,
 }: {
   client: HomeClient;
   sessionId?: string;
+  /** The sessions the person can switch to without leaving the panel. */
+  sessions?: SessionChoice[];
+  onSession?: (id: string) => void;
   /** The workflow observer's routes and graphs, where the server serves them (spec 3.3 §12). */
   workflow?: { client: WorkflowClient; graphs: GraphView[] };
 }) {
@@ -70,15 +78,23 @@ export function Developer({
     void Promise.all([
       client.get<string[]>("/apps").catch(() => [] as string[]),
       client.get<UiCapabilities>("/ui/capabilities").catch(() => undefined),
-      a2aCard().catch(() => undefined),
-    ]).then(([names, capabilities, card]) => {
+    ]).then(([names, capabilities]) => {
       const sorted = [...names].sort();
       setApps(sorted);
       setApp((current) => current || sorted[0] || "");
       setProtocols(capabilities);
-      setA2a(card);
     });
   }, [client]);
+
+  // The A2A card is looked for once, when Protocols first opens: few servers mount one.
+  const [probed, setProbed] = useState(false);
+  useEffect(() => {
+    if (tab !== "protocols" || probed) return;
+    setProbed(true);
+    void a2aCard()
+      .catch(() => undefined)
+      .then(setA2a);
+  }, [tab, probed]);
 
   useEffect(() => {
     if (!app) return;
@@ -88,16 +104,41 @@ export function Developer({
       .catch((error: unknown) => setProblem(error instanceof Error ? error.message : String(error)));
   }, [client, app]);
 
+  // A read answered after the person moved to another session is dropped.
   useEffect(() => {
     if (!sessionId) return;
-    client.get<TraceSpan[]>(`/debug/trace/session/${encodeURIComponent(sessionId)}`).then(setTraces).catch(() => setTraces([]));
-    if (app && user) {
-      client
-        .get<Session>(`/apps/${encodeURIComponent(app)}/users/${encodeURIComponent(user)}/sessions/${encodeURIComponent(sessionId)}`)
-        .then(setSession)
-        .catch(() => setSession(undefined));
+    let current = true;
+    client
+      .get<TraceSpan[]>(`/debug/trace/session/${encodeURIComponent(sessionId)}`)
+      .catch(() => [] as TraceSpan[])
+      .then((spans) => current && setTraces(spans));
+    return () => {
+      current = false;
+    };
+  }, [client, sessionId, reads]);
+
+  // The user a session belongs to is in its spans; one typed in the field wins.
+  const traced = useMemo(() => traces.find((span) => span.attributes?.["adk.user_id"])?.attributes["adk.user_id"], [traces]);
+  const reader = user.trim() || traced || "";
+  // A session's spans name its app: the panel shows that app's graph when it serves it.
+  const tracedApp = useMemo(() => traces.find((span) => span.attributes?.["adk.app_name"])?.attributes["adk.app_name"], [traces]);
+  useEffect(() => {
+    if (tracedApp && apps.includes(tracedApp)) setApp(tracedApp);
+  }, [tracedApp, apps]);
+  useEffect(() => {
+    if (!sessionId || !app || !reader) {
+      setSession(undefined);
+      return;
     }
-  }, [client, sessionId, app, user, reads]);
+    let current = true;
+    client
+      .get<Session>(`/apps/${encodeURIComponent(app)}/users/${encodeURIComponent(reader)}/sessions/${encodeURIComponent(sessionId)}`)
+      .catch(() => undefined)
+      .then((read) => current && setSession(read));
+    return () => {
+      current = false;
+    };
+  }, [client, sessionId, app, reader, reads]);
 
   const refresh = useCallback(() => setReads((count) => count + 1), []);
   // The trace where telemetry collects it, else the session's events.
@@ -111,9 +152,11 @@ export function Developer({
   const { activeEdge } = topologyActivity(members, session?.events ?? [], run.live);
   const waitingNote = !sessionId
     ? "Open a thread to see its run here."
-    : traces.length === 0 && !user
-      ? "No trace for this session. Enter the user ID above to read its events, or turn on telemetry for the full trace."
-      : "No steps yet. Send a message in this thread; its steps show here as they run.";
+    : traces.length === 0 && !reader
+      ? "No trace for this session. Enter the user ID above to read its events, or turn on telemetry (adk_telemetry::init_with_adk_exporter) for the full trace."
+      : traces.length === 0
+        ? "No trace and no events for this session yet. Its steps show here as they run; turn on telemetry (adk_telemetry::init_with_adk_exporter) for model and tool detail."
+        : "No steps yet. Its steps show here as they run.";
 
   const tabs: Tab[] = ["run", "protocols", "state", ...(workflow ? (["runs"] as const) : [])];
   const runsSession = runsPlace?.session ?? sessionId;
@@ -133,7 +176,7 @@ export function Developer({
           User ID
           <input
             value={user}
-            placeholder="for session state"
+            placeholder={traced ? `${traced}, from the trace` : "for session state"}
             onChange={(event) => {
               setUser(event.target.value);
               try {
@@ -144,8 +187,20 @@ export function Developer({
             }}
           />
         </label>
-        {(tab === "runs" ? runsSession : sessionId) && (
-          <span className="mono muted">session {tab === "runs" ? runsSession : sessionId}</span>
+        {tab !== "runs" && sessions.length > 0 && onSession ? (
+          <label>
+            Session
+            <select value={sessionId ?? ""} onChange={(event) => onSession(event.target.value)}>
+              {sessionId && !sessions.some((choice) => choice.id === sessionId) && <option value={sessionId}>{sessionId}</option>}
+              {sessions.map((choice) => (
+                <option key={choice.id} value={choice.id}>
+                  {choice.label} · {choice.id}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : (
+          (tab === "runs" ? runsSession : sessionId) && <span className="mono muted">session {tab === "runs" ? runsSession : sessionId}</span>
         )}
       </header>
       {problem && (
@@ -186,7 +241,13 @@ export function Developer({
         )}
         {tab === "state" &&
           (!session ? (
-            <p className="muted">Enter the user ID to read this session's state.</p>
+            <p className="muted">
+              {!sessionId
+                ? "Open a thread to see its session's state."
+                : reader
+                  ? `No session ${sessionId} of user ${reader} in ${app || "this app"}.`
+                  : "Enter the user ID the session belongs to, to read its state."}
+            </p>
           ) : (
             <div className="data-list">
               {Object.entries(session.state).map(([key, value]) => (

@@ -81,7 +81,57 @@ struct Assets;
 /// # }
 /// ```
 pub fn home() -> Router {
-    routes(None)
+    routes(None, false)
+}
+
+/// How [`home_with`] serves the web home's page.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_surface::web::HomeOptions;
+///
+/// let options = HomeOptions::new().inspect_only();
+/// # let _ = options;
+/// ```
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct HomeOptions {
+    inspect_only: bool,
+}
+
+impl HomeOptions {
+    /// The page as [`home`] serves it.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Serves the page for inspecting runs only: the developer panel alone, its session
+    /// picker over the roster, and no control that acts — no Stop all, thread composer,
+    /// decision answer or command palette action. For a server that shows runs it does not
+    /// steer, such as a finished run's trace.
+    ///
+    /// The page offers no action; the API routes it reads keep what they accept, so a
+    /// source that must refuse changes refuses them itself.
+    pub fn inspect_only(mut self) -> Self {
+        self.inspect_only = true;
+        self
+    }
+}
+
+/// [`home`] served as `options` set.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_surface::web::{HomeOptions, home_with};
+///
+/// // The developer panel alone, for a server that serves recorded runs.
+/// let page = home_with(HomeOptions::new().inspect_only());
+/// # let _ = page;
+/// ```
+pub fn home_with(options: HomeOptions) -> Router {
+    routes(None, options.inspect_only)
 }
 
 /// [`home`] for a home that frames apps from MCP servers on `apps_origin` (spec 3.3 §6.1
@@ -102,10 +152,13 @@ pub fn home_with_apps_origin(apps_origin: &str) -> Router {
             && !rest.is_empty()
             && rest.chars().all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))
     });
-    routes(plain.then(|| std::sync::Arc::from(origin)))
+    routes(plain.then(|| std::sync::Arc::from(origin)), false)
 }
 
-fn routes(frames: Option<std::sync::Arc<str>>) -> Router {
+/// The page tells the app it serves runs for inspection with this tag in its head.
+const INSPECT_ONLY_TAG: &str = r#"<meta name="adk-home-mode" content="inspect" />"#;
+
+fn routes(frames: Option<std::sync::Arc<str>>, inspect_only: bool) -> Router {
     let page = frames.clone();
     Router::new()
         .route("/", get(|| async { Redirect::to(HOME_PATH) }))
@@ -114,22 +167,22 @@ fn routes(frames: Option<std::sync::Arc<str>>) -> Router {
             HOME_PATH,
             get(move |headers: HeaderMap| {
                 let frames = page.clone();
-                async move { embedded("index.html", &headers, frames.as_deref()) }
+                async move { embedded("index.html", &headers, frames.as_deref(), inspect_only) }
             }),
         )
         .route(
             "/ui/{*path}",
             get(move |uri: Uri, headers: HeaderMap| {
                 let frames = frames.clone();
-                async move { asset(uri, headers, frames.as_deref()) }
+                async move { asset(uri, headers, frames.as_deref(), inspect_only) }
             }),
         )
 }
 
-fn asset(uri: Uri, headers: HeaderMap, frames: Option<&str>) -> Response {
+fn asset(uri: Uri, headers: HeaderMap, frames: Option<&str>, inspect_only: bool) -> Response {
     let path = uri.path().trim_start_matches(HOME_PATH);
     if Assets::get(path).is_some() {
-        return embedded(path, &headers, frames);
+        return embedded(path, &headers, frames, inspect_only);
     }
     // A section of the app (`/ui/today`) is the page; a missing file is not. A decision's deep
     // link (spec 3.3 §7.2) is always the page: its id may contain a dot.
@@ -138,10 +191,10 @@ fn asset(uri: Uri, headers: HeaderMap, frames: Option<&str>) -> Response {
     {
         return StatusCode::NOT_FOUND.into_response();
     }
-    embedded("index.html", &headers, frames)
+    embedded("index.html", &headers, frames, inspect_only)
 }
 
-fn embedded(path: &str, headers: &HeaderMap, frames: Option<&str>) -> Response {
+fn embedded(path: &str, headers: &HeaderMap, frames: Option<&str>, inspect_only: bool) -> Response {
     let Some(file) = Assets::get(path) else {
         return (
             StatusCode::NOT_FOUND,
@@ -153,7 +206,16 @@ fn embedded(path: &str, headers: &HeaderMap, frames: Option<&str>) -> Response {
     let page = path == "index.html";
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     let policy = page.then(|| content_security_policy(headers, frames));
-    let mut response = Body::from(file.data).into_response();
+    let body = if page && inspect_only {
+        Body::from(String::from_utf8_lossy(&file.data).replacen(
+            "</head>",
+            &format!("{INSPECT_ONLY_TAG}\n  </head>"),
+            1,
+        ))
+    } else {
+        Body::from(file.data)
+    };
+    let mut response = body.into_response();
     let headers = response.headers_mut();
     if let Ok(value) = header::HeaderValue::from_str(mime.as_ref()) {
         headers.insert(header::CONTENT_TYPE, value);
