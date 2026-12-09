@@ -17,6 +17,24 @@ use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
 pub trait SpanSink: Send + Sync {
     /// Receive one closed span with its collected attributes.
     fn export_span(&self, span_name: &str, attributes: HashMap<String, String>);
+
+    /// Whether the sink keeps spans named `span_name` (the name [`export_span`](Self::export_span)
+    /// receives). [`AdkSpanLayer`] records a span's `parent_span_id` as its nearest ancestor the
+    /// sink keeps, so a reader of the sink's spans can nest them. Every span by default.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_telemetry::{AdkSpanExporter, SpanSink};
+    ///
+    /// let exporter = AdkSpanExporter::new();
+    /// assert!(exporter.keeps("invoke_agent support"));
+    /// assert!(!exporter.keeps("model.generate_content"));
+    /// ```
+    fn keeps(&self, span_name: &str) -> bool {
+        let _ = span_name;
+        true
+    }
 }
 
 /// Spans an [`AdkSpanExporter`] retains by default before evicting the oldest.
@@ -213,7 +231,7 @@ impl AdkSpanExporter {
 impl SpanSink for AdkSpanExporter {
     /// Stores supported runtime spans in memory for the debug API.
     fn export_span(&self, span_name: &str, attributes: HashMap<String, String>) {
-        if is_runtime_span(span_name) {
+        if self.keeps(span_name) {
             if let Some(event_id) = attributes.get("gcp.vertex.agent.event_id") {
                 debug!(
                     "AdkSpanExporter: Storing span '{}' with event_id '{}'",
@@ -233,14 +251,62 @@ impl SpanSink for AdkSpanExporter {
             debug!("AdkSpanExporter: Skipping span '{}' - not in allowed list", span_name);
         }
     }
+
+    /// The runtime spans: agents, model calls, tools and teams.
+    fn keeps(&self, span_name: &str) -> bool {
+        is_runtime_span(span_name)
+    }
 }
 
+/// The GenAI operations whose spans are runtime spans, as the first word of their exported
+/// name (`invoke_agent support`, `chat claude-sonnet-5-5`).
+const GENAI_RUNTIME_OPERATIONS: [&str; 4] =
+    ["invoke_agent ", "chat ", "generate_content ", "text_completion "];
+
+/// Whether `span_name` names a runtime span: an agent run, a model call, a tool call or a team
+/// step. Both a span's own name and the `otel.name` it is exported under count, since the
+/// layer exports `agent.execute` as `invoke_agent {agent}` and `gen_ai.generate` as
+/// `chat {model}`.
 pub(crate) fn is_runtime_span(span_name: &str) -> bool {
-    span_name == "agent.execute"
-        || span_name == "call_llm"
-        || span_name == "send_data"
-        || span_name.starts_with("execute_tool")
-        || matches!(span_name, "team.run" | "team.member.run" | "team.relationship.execute")
+    matches!(
+        span_name,
+        "agent.execute"
+            | "agent.run"
+            | "call_llm"
+            | "send_data"
+            | "gen_ai.generate"
+            | "team.run"
+            | "team.member.run"
+            | "team.relationship.execute"
+    ) || span_name.starts_with("execute_tool")
+        || GENAI_RUNTIME_OPERATIONS.iter().any(|operation| span_name.starts_with(operation))
+}
+
+/// The layer filter of the runtime exporters: a runtime span by its own name, or a span that
+/// declares the `otel.name` it is exported under, such as a tool call's unnamed span, which
+/// the exporter then keeps or drops by that name.
+pub(crate) fn is_runtime_span_metadata(metadata: &tracing::Metadata<'_>) -> bool {
+    metadata.is_span()
+        && (is_runtime_span(metadata.name()) || metadata.fields().field("otel.name").is_some())
+}
+
+/// The name a span is exported under: its `otel.name` when it has one, else its own name.
+fn exported_name<'a>(metadata_name: &'a str, fields: Option<&'a SpanFields>) -> &'a str {
+    fields.and_then(|fields| fields.values.get("otel.name")).map_or(metadata_name, String::as_str)
+}
+
+/// The id a span is exported under. A span that declares its own event ID keeps it as its span
+/// ID; a span that inherits one uses tracing's unique ID so it cannot overwrite the span it
+/// inherited from or a sibling. `send_data` describes the same event as its enclosing
+/// `call_llm`, so it also takes its own ID.
+fn exported_span_id(id: &Id, span_name: &str, fields: Option<&SpanFields>) -> String {
+    let generated = format!("{:016x}", id.into_u64());
+    match fields {
+        Some(fields) if fields.event_id_declared && span_name != "send_data" => {
+            fields.values.get("gcp.vertex.agent.event_id").cloned().unwrap_or(generated)
+        }
+        _ => generated,
+    }
 }
 
 /// Tracing layer that captures spans and exports them via a [`SpanSink`]
@@ -339,13 +405,10 @@ where
 
         // Get captured fields
         let span_fields = extensions.get::<SpanFields>();
-        let event_id_declared = span_fields.is_some_and(|fields| fields.event_id_declared);
         let mut attributes = span_fields.map(|fields| fields.values.clone()).unwrap_or_default();
 
-        // Get span name - prefer otel.name attribute (for dynamic names), fallback to metadata
-        let metadata = span.metadata();
-        let span_name =
-            attributes.get("otel.name").cloned().unwrap_or_else(|| metadata.name().to_string());
+        // Dynamic names (`invoke_agent {agent}`) come from `otel.name`.
+        let span_name = exported_name(span.metadata().name(), span_fields).to_string();
 
         // Add span metadata and actual timing with unique IDs
         let now_nanos = std::time::SystemTime::now()
@@ -353,34 +416,30 @@ where
             .unwrap_or_default()
             .as_nanos() as u64;
 
-        // Use invocation_id as trace_id (for grouping in UI). Spans that
-        // declare their own event ID keep it as the span ID for compatibility;
-        // child spans that inherit a parent event ID use tracing's unique ID so
-        // they cannot overwrite the parent or a sibling. `send_data` describes
-        // the same event as its enclosing `call_llm`, so it also needs its own
-        // ID to preserve both operations.
-        let generated_span_id = format!("{:016x}", id.into_u64());
+        // The invocation ID is the trace ID, so a reader groups spans by invocation.
+        let span_id = exported_span_id(&id, &span_name, span_fields);
         let invocation_id = attributes
             .get("gcp.vertex.agent.invocation_id")
             .cloned()
-            .unwrap_or_else(|| generated_span_id.clone());
-        let event_id = attributes
-            .get("gcp.vertex.agent.event_id")
-            .cloned()
-            .unwrap_or_else(|| generated_span_id.clone());
-        let span_id = if event_id_declared && span_name != "send_data" {
-            event_id
-        } else {
-            generated_span_id
-        };
+            .unwrap_or_else(|| format!("{:016x}", id.into_u64()));
+
+        // The nearest ancestor the sink keeps, so a reader is not pointed at a span it never
+        // received.
+        let parent_span_id = span.scope().skip(1).find_map(|ancestor| {
+            let extensions = ancestor.extensions();
+            let fields = extensions.get::<SpanFields>();
+            let name = exported_name(ancestor.metadata().name(), fields);
+            self.exporter.keeps(name).then(|| exported_span_id(&ancestor.id(), name, fields))
+        });
 
         attributes.insert("span_name".to_string(), span_name.clone());
-        attributes.insert("trace_id".to_string(), invocation_id); // Group by invocation
+        attributes.insert("trace_id".to_string(), invocation_id);
         attributes.insert("span_id".to_string(), span_id);
+        if let Some(parent_span_id) = parent_span_id {
+            attributes.insert("parent_span_id".to_string(), parent_span_id);
+        }
         attributes.insert("start_time".to_string(), (now_nanos - duration_nanos).to_string());
         attributes.insert("end_time".to_string(), now_nanos.to_string());
-
-        // Don't set parent_span_id to keep all spans at same level like ADK-Go
 
         // Export the span
         self.exporter.export_span(&span_name, attributes);
@@ -574,6 +633,107 @@ mod tests {
             .filter_map(|span| span.get("span_id"))
             .collect::<std::collections::HashSet<_>>();
         assert_eq!(unique_span_ids.len(), 2);
+    }
+
+    /// One agent turn as the runtime traces it: the runner's agent span, the agent's model
+    /// call, the provider's span, the GenAI inference span, and a tool call's unnamed span.
+    fn emit_agent_turn() {
+        let agent = tracing::info_span!(
+            "agent.execute",
+            otel.name = "invoke_agent support",
+            "gen_ai.operation.name" = "invoke_agent",
+            "gcp.vertex.agent.event_id" = "inv-turn",
+            "gcp.vertex.agent.invocation_id" = "inv-turn",
+            "gcp.vertex.agent.session_id" = "session-turn"
+        );
+        let _agent = agent.enter();
+        {
+            let call = tracing::info_span!("call_llm", "gcp.vertex.agent.event_id" = "evt-llm");
+            let _call = call.enter();
+            let provider = tracing::info_span!("model.generate_content");
+            let _provider = provider.enter();
+            let _chat =
+                tracing::info_span!("gen_ai.generate", otel.name = "chat claude-sonnet-5-5")
+                    .entered();
+        }
+        let _tool = tracing::info_span!(
+            "",
+            otel.name = "execute_tool lookup",
+            "gcp.vertex.agent.event_id" = "evt-tool"
+        )
+        .entered();
+    }
+
+    /// Each retained span of the turn: its name and its parent's name.
+    fn parents(exporter: &AdkSpanExporter) -> Vec<(String, Option<String>)> {
+        let spans = exporter.get_session_trace("session-turn");
+        let name_of = |id: &str| {
+            spans
+                .iter()
+                .find(|span| span.get("span_id").is_some_and(|span_id| span_id == id))
+                .and_then(|span| span.get("span_name").cloned())
+        };
+        let mut parents: Vec<(String, Option<String>)> = spans
+            .iter()
+            .map(|span| {
+                let parent = span
+                    .get("parent_span_id")
+                    .map(|id| name_of(id).unwrap_or_else(|| format!("missing span {id}")));
+                (span["span_name"].clone(), parent)
+            })
+            .collect();
+        parents.sort();
+        parents
+    }
+
+    #[test]
+    fn runtime_spans_are_kept_by_their_exported_names_with_their_kept_parents() {
+        let exporter = Arc::new(AdkSpanExporter::new());
+        let layer =
+            AdkSpanLayer::new(exporter.clone()).with_filter(filter_fn(is_runtime_span_metadata));
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        tracing::subscriber::with_default(subscriber, emit_agent_turn);
+
+        // The provider's span is not kept, so the inference span's parent is the model call.
+        assert_eq!(
+            parents(&exporter),
+            vec![
+                ("call_llm".to_string(), Some("invoke_agent support".to_string())),
+                ("chat claude-sonnet-5-5".to_string(), Some("call_llm".to_string())),
+                ("execute_tool lookup".to_string(), Some("invoke_agent support".to_string())),
+                ("invoke_agent support".to_string(), None),
+            ]
+        );
+    }
+
+    /// A sink that keeps every span, as a custom sink does by default.
+    struct EverySpan(AdkSpanExporter);
+
+    impl SpanSink for EverySpan {
+        fn export_span(&self, _span_name: &str, attributes: HashMap<String, String>) {
+            let key = attributes["span_id"].clone();
+            self.0.store.write().unwrap().insert(key, attributes, DEFAULT_MAX_SPANS);
+        }
+    }
+
+    #[test]
+    fn a_sink_that_keeps_every_span_gets_each_span_s_own_parent() {
+        let sink = Arc::new(EverySpan(AdkSpanExporter::new()));
+        let subscriber = tracing_subscriber::registry().with(AdkSpanLayer::new(sink.clone()));
+
+        tracing::subscriber::with_default(subscriber, emit_agent_turn);
+
+        assert_eq!(
+            parents(&sink.0),
+            vec![
+                ("call_llm".to_string(), Some("invoke_agent support".to_string())),
+                ("chat claude-sonnet-5-5".to_string(), Some("model.generate_content".to_string())),
+                ("execute_tool lookup".to_string(), Some("invoke_agent support".to_string())),
+                ("invoke_agent support".to_string(), None),
+                ("model.generate_content".to_string(), Some("call_llm".to_string())),
+            ]
+        );
     }
 
     #[test]

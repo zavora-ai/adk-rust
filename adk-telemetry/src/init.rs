@@ -11,7 +11,7 @@ use tracing_subscriber::{
     util::SubscriberInitExt,
 };
 
-use crate::span_exporter::{AdkSpanExporter, AdkSpanLayer, is_runtime_span};
+use crate::span_exporter::{AdkSpanExporter, AdkSpanLayer, is_runtime_span_metadata};
 
 pub(crate) static INIT: Once = Once::new();
 static ADK_EXPORTER: OnceLock<Arc<AdkSpanExporter>> = OnceLock::new();
@@ -398,9 +398,8 @@ pub fn init_with_adk_exporter(service_name: &str) -> Result<Arc<AdkSpanExporter>
             .or_else(|_| EnvFilter::try_new("info"))
             .unwrap_or_else(|_| EnvFilter::new("info"));
 
-        let adk_layer = AdkSpanLayer::new(exporter).with_filter(filter_fn(|metadata| {
-            metadata.is_span() && is_runtime_span(metadata.name())
-        }));
+        let adk_layer =
+            AdkSpanLayer::new(exporter).with_filter(filter_fn(is_runtime_span_metadata));
 
         tracing_subscriber::registry()
             .with(
@@ -492,9 +491,8 @@ pub fn init_with_sqlite(
             .or_else(|_| EnvFilter::try_new("info"))
             .unwrap_or_else(|_| EnvFilter::new("info"));
 
-        let adk_layer = AdkSpanLayer::new(exporter_clone).with_filter(filter_fn(|metadata| {
-            metadata.is_span() && is_runtime_span(metadata.name())
-        }));
+        let adk_layer =
+            AdkSpanLayer::new(exporter_clone).with_filter(filter_fn(is_runtime_span_metadata));
 
         installed = tracing_subscriber::registry()
             .with(

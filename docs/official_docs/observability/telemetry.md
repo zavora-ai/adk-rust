@@ -146,6 +146,56 @@ Every span of a run carries the run's `adk.app_name` and `adk.user_id`, inherite
 from `agent.execute`, so the debug routes refuse another user's model and tool
 spans as well as their agent spans.
 
+#### Which spans are kept, and their parents
+
+`AdkSpanExporter` and `SqliteSpanExporter` keep the runtime spans, by the name each is
+exported under (its `otel.name` when it has one):
+
+| Span | Exported as |
+|------|-------------|
+| An agent's run (`agent.execute`) | `invoke_agent {agent}` |
+| An agent's model call | `call_llm`, and `send_data` |
+| The model's inference span (`gen_ai.generate`) | `chat {model}`, `generate_content {model}` or `text_completion {model}` |
+| A tool call | `execute_tool {tool}` |
+| A team | `team.run`, `team.member.run`, `team.relationship.execute` |
+
+`SqliteSpanExporter::record_all_spans` keeps every span instead. Each kept span's
+`parent_span_id` attribute names its nearest ancestor the exporter keeps, so a reader
+nests spans by parent even when agents run at once; the provider's own span
+(`model.generate_content`), which the exporters leave out, is skipped over. A root span has
+no `parent_span_id`. The debug route returns it inside `attributes`, beside `span_id` and
+`trace_id`.
+
+A sink of your own implements `SpanSink`; its `keeps` method says which spans it keeps, so
+`AdkSpanLayer` names a kept ancestor as each span's parent. Every span by default:
+
+```rust
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use adk_telemetry::SpanSink;
+
+/// Keeps model calls and tool calls only.
+#[derive(Default)]
+struct CallsOnly(Mutex<Vec<HashMap<String, String>>>);
+
+impl SpanSink for CallsOnly {
+    fn export_span(&self, span_name: &str, attributes: HashMap<String, String>) {
+        if self.keeps(span_name) {
+            self.0.lock().unwrap().push(attributes);
+        }
+    }
+
+    fn keeps(&self, span_name: &str) -> bool {
+        span_name == "call_llm" || span_name.starts_with("execute_tool ")
+    }
+}
+```
+
+A model call that fails or is refused before the model answers — a spend limit, a
+provider error — records the error's code on `call_llm` as `error.type`, as a failed tool
+call does on `execute_tool`.
+
 ### Payloads in spans and logs
 
 Model requests, model responses, and tool arguments and results carry user text
