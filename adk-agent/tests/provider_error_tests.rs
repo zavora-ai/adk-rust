@@ -187,9 +187,33 @@ impl InvocationContext for MockContext {
     }
 }
 
+/// A model that refuses every call before it sends anything, as a spend cap does.
+struct RefusingModel;
+
+#[async_trait]
+impl Llm for RefusingModel {
+    fn name(&self) -> &str {
+        "refusing-model"
+    }
+
+    async fn generate_content(&self, _req: LlmRequest, _stream: bool) -> Result<LlmResponseStream> {
+        Err(adk_core::AdkError::new(
+            adk_core::ErrorComponent::Model,
+            adk_core::ErrorCategory::Forbidden,
+            adk_core::SPEND_LIMIT_EXCEEDED_CODE,
+            "spend limit exceeded",
+        ))
+    }
+}
+
 /// Drain an agent run into (events, errors).
 async fn run(model: MockModel) -> (Vec<adk_core::Event>, Vec<adk_core::AdkError>) {
-    let agent = LlmAgentBuilder::new("test-agent").model(Arc::new(model)).build().unwrap();
+    drain(Arc::new(model)).await
+}
+
+/// Drain a run of `model` into (events, errors).
+async fn drain(model: Arc<dyn Llm>) -> (Vec<adk_core::Event>, Vec<adk_core::AdkError>) {
+    let agent = LlmAgentBuilder::new("test-agent").model(model).build().unwrap();
     let mut stream = agent.run(Arc::new(MockContext::new())).await.unwrap();
     let (mut events, mut errors) = (Vec::new(), Vec::new());
     while let Some(result) = stream.next().await {
@@ -259,4 +283,40 @@ async fn a_healthy_turn_still_succeeds() {
         events.iter().all(|e| e.llm_response.error_code.is_none()),
         "a healthy turn must not carry an error code"
     );
+}
+
+/// The `call_llm` span of one run of `model`, as the in-process exporter keeps it.
+async fn call_llm_span(model: Arc<dyn Llm>) -> HashMap<String, String> {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let exporter = Arc::new(adk_telemetry::AdkSpanExporter::new());
+    let subscriber =
+        tracing_subscriber::registry().with(adk_telemetry::AdkSpanLayer::new(exporter.clone()));
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let (_events, errors) = drain(model).await;
+    assert_eq!(errors.len(), 1, "the call fails the run");
+    exporter
+        .get_session_trace("session-1")
+        .into_iter()
+        .find(|span| span.get("span_name").is_some_and(|name| name == "call_llm"))
+        .expect("the model call has a span")
+}
+
+#[tokio::test]
+async fn a_refused_model_call_records_its_error_on_the_call_span() {
+    let span = call_llm_span(Arc::new(RefusingModel)).await;
+
+    assert_eq!(span.get("error.type").map(String::as_str), Some("spend.limit_exceeded"));
+    assert_eq!(span.get("gen_ai.agent.name").map(String::as_str), Some("test-agent"));
+}
+
+#[tokio::test]
+async fn a_provider_error_records_its_error_on_the_call_span() {
+    let span = call_llm_span(Arc::new(MockModel::new_provider_error(
+        "overloaded_error",
+        "the model is overloaded",
+    )))
+    .await;
+
+    assert_eq!(span.get("error.type").map(String::as_str), Some("model.provider_error"));
 }
