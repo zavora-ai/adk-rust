@@ -227,7 +227,8 @@ fn contained(
 
 /// A Git `bash` of the user's own holds the user's MSYS2 namespace, which the Low token
 /// cannot write: the confined `bash` runs from a private copy of the runtime, in a namespace
-/// of its own, and the programs it starts run there too.
+/// of its own, and the programs it starts run there too. `child.txt` is written only once
+/// the installation's `sleep` and `ls` have run.
 #[test]
 fn git_bash_starts_beside_the_users_own_git_bash() {
     if !git_installed() {
@@ -239,16 +240,47 @@ fn git_bash_starts_beside_the_users_own_git_bash() {
     let policy = SandboxPolicyBuilder::new().allow_read_write(&workspace).build();
 
     for shell in [r"usr\bin\bash.exe", r"bin\sh.exe"] {
+        let _ = std::fs::remove_file(workspace.join("child.txt"));
         let (code, stdout, stderr) = contained(
             &policy,
             &Path::new(GIT).join(shell),
-            &["-c", "sleep 1; ls -d / >/dev/null; echo child > child.txt; echo ran"],
+            &["-c", "sleep 1 && ls -d / >/dev/null && echo child > child.txt; echo ran"],
             &workspace,
         );
         assert_eq!(stdout.trim(), "ran", "{shell}: exit {code:#x}, stderr {stderr}");
         let written = std::fs::read_to_string(workspace.join("child.txt")).expect("child.txt");
         assert_eq!(written.trim(), "child", "{shell}");
     }
+}
+
+/// The installation's programs a confined shell starts load the installation's runtime, which
+/// an ASLR build maps at an address of Windows' choosing; the call's private copy is relocated
+/// there, so they take over their parent's Cygwin heap and run as they do outside the sandbox.
+#[test]
+fn a_confined_shell_runs_the_installations_programs() {
+    if !git_installed() {
+        return;
+    }
+    let (_root, _base, workspace) = layout();
+    let policy = SandboxPolicyBuilder::new().allow_read_write(&workspace).build();
+
+    let started = std::time::Instant::now();
+    let (code, stdout, stderr) = contained(
+        &policy,
+        &Path::new(GIT).join(r"bin\sh.exe"),
+        &[
+            "-c",
+            "sleep 1; echo \"sleep=$?\"; ls -d /; uname -o; (exec /usr/bin/true) && echo forked",
+        ],
+        &workspace,
+    );
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        (code, stdout.lines().collect::<Vec<_>>(), stderr.as_str()),
+        (0, vec!["sleep=0", "/", "Msys", "forked"], "")
+    );
+    assert!(elapsed >= Duration::from_secs(1), "`sleep 1` returned after {elapsed:?}");
 }
 
 /// The MSYS2 runtime's name for the user's namespace of the installation whose runtime is
