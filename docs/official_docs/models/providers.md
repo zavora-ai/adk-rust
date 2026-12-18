@@ -629,8 +629,8 @@ fn build() -> Result<AnthropicClient, adk_core::AdkError> {
 | `claude-sonnet-5`, `claude-sonnet-4-6` | Balanced |
 | `claude-haiku-4-5` | Economy |
 
-`claude-sonnet-4-5` is deprecated and retires on 2026-11-30; Claude Opus 4.1, Opus 4, Sonnet 4
-and the Claude 3 models are retired.
+`claude-opus-4-5` is deprecated and retires on 2027-01-22; Claude Sonnet 4.5, Opus 4.1, Opus 4,
+Sonnet 4 and the Claude 3 models are retired.
 
 ---
 

@@ -89,7 +89,7 @@ impl From<adk_core::Effort> for Effort {
 ///     .with_effort(Effort::Medium);
 ///
 /// // Budget-based thinking (legacy, rejected on Opus 4.7)
-/// let config = AnthropicConfig::new("sk-ant-xxx", "claude-sonnet-4-5")
+/// let config = AnthropicConfig::new("sk-ant-xxx", "claude-haiku-4-5")
 ///     .with_thinking_mode(ThinkingMode::Enabled { budget_tokens: 8192 });
 ///
 /// // Prompt caching (enabled by default, can be disabled)
@@ -160,8 +160,8 @@ pub struct AnthropicConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
 
-    /// Enable fast mode for Claude Opus 5 or Claude Opus 4.8 (research preview).
-    /// Delivers up to 2.5× higher output tokens/sec at premium pricing.
+    /// Enable fast mode on Claude Opus 5.5, Fable 5.2 or Mythos 5.2, or on Claude Opus 5
+    /// (research preview). Delivers up to 2.5× higher output tokens/sec at premium pricing.
     #[serde(default)]
     pub fast_mode: bool,
 
@@ -466,7 +466,20 @@ impl AnthropicConfig {
         self
     }
 
-    /// Enable fast mode for Claude Opus 5 or Claude Opus 4.8.
+    /// Enable fast mode (`speed: "fast"`).
+    ///
+    /// Claude Opus 5.5, Fable 5.2 and Mythos 5.2 take it, and Claude Opus 5 in research
+    /// preview. Any other model fails with `model.anthropic.fast_mode_unsupported` before
+    /// the request is sent.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_model::anthropic::AnthropicConfig;
+    ///
+    /// let config = AnthropicConfig::new("sk-ant-xxx", "claude-opus-5-5").with_fast_mode(true);
+    /// assert!(config.fast_mode);
+    /// ```
     pub fn with_fast_mode(mut self, enabled: bool) -> Self {
         self.fast_mode = enabled;
         self

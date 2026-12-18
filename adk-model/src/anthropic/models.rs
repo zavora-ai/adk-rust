@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 /// ```rust,ignore
 /// use adk_model::anthropic::{AnthropicClient, AnthropicConfig};
 ///
-/// let client = AnthropicClient::new(AnthropicConfig::new("sk-ant-xxx", "claude-sonnet-4-5-20250929"))?;
+/// let client = AnthropicClient::new(AnthropicConfig::new("sk-ant-xxx", "claude-sonnet-5-5"))?;
 /// let models = client.list_models().await?;
 /// for model in &models {
 ///     println!("{}: {} (created {})", model.id, model.display_name, model.created_at);
@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInfo {
-    /// Unique model identifier (e.g., "claude-sonnet-4-5-20250929").
+    /// Unique model identifier (e.g., "claude-sonnet-5-5").
     pub id: String,
     /// Human-readable name for the model.
     pub display_name: String,

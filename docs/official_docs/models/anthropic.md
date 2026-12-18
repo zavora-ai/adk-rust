@@ -30,8 +30,9 @@ The `adk-anthropic` crate is a dedicated Anthropic API client for ADK-Rust. It p
 
 Claude Fable 5.2 and Mythos 5.2 cost $8 / $40 per million input and output tokens, with cache
 reads at $0.20; Opus 5.5 $4 / $20; Sonnet 5.5 $2 / $10; Haiku 5.5 $0.10 / $0.50 for prompts up
-to 100,000 tokens. `claude-sonnet-4-5` is deprecated and retires on 2026-11-30, and
-`warn_if_obsolete` logs a warning when a client is built on it.
+to 100,000 tokens. `claude-opus-4-5` is deprecated and retires on 2027-01-22, and
+`warn_if_obsolete` logs a warning when a client is built on it. `claude-sonnet-4-5` retired on
+2026-11-30, and `validate_model_selection` rejects it in favour of `claude-sonnet-5-5`.
 
 `KnownModel` also names earlier models, such as `KnownModel::ClaudeOpus47` and
 `KnownModel::ClaudeSonnet46`, and `Model::Custom` takes any other ID.
@@ -244,7 +245,7 @@ included, as a starting map for `send_with_headers` and `stream_with_headers`.
 | Claude 5 and Opus 4.7/4.8 sampling | For `claude-opus-5*`, `claude-sonnet-5*`, `claude-haiku-5*`, `claude-fable-5*`, `claude-mythos-5*`, `claude-mythos-preview`, `claude-opus-4-8`, and `claude-opus-4-7`, a request with `temperature`, `top_p`, or `top_k` fails with `model.anthropic.claude5_sampling_unsupported`, and `ThinkingMode::Enabled` with `model.anthropic.claude5_manual_thinking_unsupported`, before anything is sent |
 | Platform model IDs | A platform-prefixed ID such as `anthropic.claude-sonnet-5-5` or `us.anthropic.claude-opus-4-7-v1` follows the sampling and fast-mode rules of the first-party model it names |
 | Refusals | A classifier refusal (`stop_reason: "refusal"`) ends the turn with `FinishReason::Refusal`, `error_code` `"refusal"`, an `error_message` naming the `stop_details` category and explanation, and `provider_metadata.stop_details` as sent; `LlmAgent` reports it as a failed turn, never as an answer |
-| Fast mode | `with_fast_mode(true)` is accepted for `claude-opus-5-5`, `claude-fable-5-2`, `claude-mythos-5-2`, `claude-opus-5`, and `claude-opus-4-8`; other models fail with `model.anthropic.fast_mode_unsupported` before anything is sent |
+| Fast mode | `with_fast_mode(true)` is accepted for `claude-opus-5-5`, `claude-fable-5-2`, `claude-mythos-5-2`, and `claude-opus-5` (research preview); other models, `claude-opus-4-8` among them since 2026-11-30, fail with `model.anthropic.fast_mode_unsupported` before anything is sent |
 | Forced tool choice | Requests never send a forced `tool_choice` (`any` or `tool`), which Claude Fable 5.1 and later, Mythos 5.1 and later, Opus 5.5, and Sonnet 5.5 reject; tools and `output_schema` leave the choice to the model |
 
 ## Key Features

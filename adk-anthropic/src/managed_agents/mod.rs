@@ -19,6 +19,10 @@
 //! - `anthropic-version: 2023-06-01` — the Anthropic API version
 //! - `anthropic-beta: managed-agents-2026-04-01` — the beta feature flag for managed agents
 //!
+//! Memory store calls send `anthropic-beta: agent-memory-2026-07-22` in place of the
+//! managed-agents flag; the API answers 400 to a memory store call that carries both.
+//! Sessions that attach a memory store keep the managed-agents flag.
+//!
 //! The base URL targets `https://api.anthropic.com/v1/beta/` endpoints.
 //!
 //! # Capabilities
