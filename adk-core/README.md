@@ -176,6 +176,8 @@ impl Toolset for WeatherTools {
 
 Wrappers around another `Llm` forward `max_cost_micro_usd`, `context_window`, `native_web_search`, `native_compaction`, and `data_locality`; a wrapper over several models reports `DataLocality::least_local` of them.
 
+`RequestOptions` carries provider-neutral per-request controls in `GenerateContentConfig::extensions["adk"]`: an `EffortLevel` from `None` to `Max` with an `EffortPolicy` (clamp or refuse), `ToolChoice`, `ServiceTier`, a `CachePolicy` (key, `CacheTtl`, breakpoints, diagnostics), an `EndUser` (`EndUser::hashed` salts and hashes a user ID), a `CompactionPolicy`, and a per-request `model`. `apply` writes them and `from_config` reads them back; its `effort` wins over `GenerateContentConfig::effort`.
+
 ### SchemaAdapter
 
 `normalize_schema` (required), `normalize_tool_name`, `empty_schema`, and `parameters_field` adapt tool declarations to a provider's schema dialect. Each `Llm` returns its adapter from `schema_adapter()`; `GenericSchemaAdapter` is the default.

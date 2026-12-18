@@ -9,6 +9,8 @@
 //! - [`Agent`] - The fundamental trait for all agents
 //! - [`Tool`] / [`Toolset`] - For extending agents with custom capabilities
 //! - [`Llm`] - The interface every model provider implements
+//! - [`RequestOptions`] - Provider-neutral per-request options: effort, tool choice, service
+//!   tier, caching, end-user identity, compaction, and a per-request model
 //! - [`Session`] / [`State`] - For managing conversation context
 //! - [`Event`] - For streaming agent responses
 //! - [`AdkError`] / [`Result`] - Unified error handling
@@ -195,6 +197,9 @@ pub mod principal;
 pub mod queue_source;
 /// HTTP request context extracted by auth middleware.
 pub mod request_context;
+/// Provider-neutral per-request options: effort, tool choice, service tier, caching, end-user
+/// identity, compaction, and a per-request model.
+pub mod request_options;
 /// Model-evaluated tool approval: a reviewer that decides held calls before a person.
 pub mod review;
 /// Durable runs: a queue of runs that workers claim under fenced leases.
@@ -348,6 +353,10 @@ pub use queue_source::{
     InMemoryQueueSource, IngressReport, QueueIngress, QueueMessage, QueueSource,
 };
 pub use request_context::RequestContext;
+pub use request_options::{
+    CachePolicy, CacheTtl, CompactionPolicy, EffortLevel, EffortPolicy, EndUser,
+    REQUEST_OPTIONS_INVALID_CODE, RequestOptions, ServiceTier, ToolChoice,
+};
 pub use review::{
     DEFAULT_REVIEW_TIMEOUT, MODEL_REVIEWER_PREFIX, ModelApprover, REVIEW_SOURCE, ReviewScope,
     ReviewVerdict, ToolReview, ToolReviewer,
