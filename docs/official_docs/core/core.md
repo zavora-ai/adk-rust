@@ -436,6 +436,39 @@ error by everything but its message, for log lines that must not carry request c
 See [Development Guidelines](../development/development-guidelines.md#error-handling) for the
 full guide.
 
+### Policy stops
+
+A policy stop is the error for a request a provider stopped under its safety policy, such as
+OpenAI's 403 `misalignment_policy_violation` or `cyber_policy`. It is final:
+
+| Property | Value |
+|----------|-------|
+| Constructor | `AdkError::policy_stop(provider, policy, message)` |
+| Category and code | `Forbidden`, `model.policy_stop` (`AdkError::POLICY_STOP_CODE`) |
+| Provider's reason | `details.metadata["policy"]` (`AdkError::POLICY_METADATA_KEY`), e.g. `"cyber_policy"` |
+| Check | `AdkError::is_policy_stop()`, true for any error with the code |
+| Retry | `is_retryable()` is false even when the retry hint is overridden; `RetryConfig` never retries it |
+| Fallback | Matches no `FallbackTrigger`, so `FallbackLlm` never sends the request to another model |
+
+```rust
+use adk_core::{AdkError, ErrorCategory};
+
+fn main() {
+    let err = AdkError::policy_stop(
+        "openai",
+        "misalignment_policy_violation",
+        "OpenAI stopped the response under its misalignment policy; review the request with \
+         an operator before sending it again",
+    )
+    .with_upstream_status(403);
+
+    assert!(err.is_policy_stop());
+    assert!(!err.is_retryable());
+    assert_eq!(err.category, ErrorCategory::Forbidden);
+    assert_eq!(err.details.metadata["policy"], "misalignment_policy_violation");
+}
+```
+
 ---
 
 ## Identity

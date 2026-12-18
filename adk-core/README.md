@@ -384,7 +384,7 @@ let _log_line = err.diagnostics().to_string(); // everything but the message
 | `Unsupported` | 501 | no |
 | `Unavailable` | 503 | yes |
 
-`ResourceExhausted` covers a used-up run budget and a provider account out of quota, credit, or spend limit; neither is retried within the run. `ErrorCategory` is not `#[non_exhaustive]`, so exhaustive matches list every category. `upstream_excerpt` and `json_error_summary` keep upstream text and JSON values out of messages and logs.
+`ResourceExhausted` covers a used-up run budget and a provider account out of quota, credit, or spend limit; neither is retried within the run. `AdkError::policy_stop(provider, policy, message)` is the error for a request a provider stopped under its safety policy, such as OpenAI's `misalignment_policy_violation`: `Forbidden` with code `model.policy_stop` and the provider's reason in `details.metadata["policy"]`. `is_policy_stop()` identifies it, `is_retryable()` is always false for it, and neither `RetryConfig` nor `FallbackLlm` sends the request again. `ErrorCategory` is not `#[non_exhaustive]`, so exhaustive matches list every category. `upstream_excerpt` and `json_error_summary` keep upstream text and JSON values out of messages and logs.
 
 ## Governed Tool Execution
 
