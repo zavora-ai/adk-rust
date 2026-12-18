@@ -1325,14 +1325,15 @@ pub enum FinishReason {
     /// A steering input redirected the turn, and the provider continues it in a new response:
     /// OpenAI Responses `incomplete_details.reason = "steered"`. The output up to the steer
     /// stands; the response is not an error.
-    Steered,
+    Steered = 7,
     /// The turn's time limit ran out before it finished: OpenAI Responses
     /// `incomplete_details.reason = "reasoning_deadline_exceeded"` under persistent
     /// reasoning, or a GPT-Live session closed as `expired`. The response is not an error.
-    DeadlineExceeded,
+    DeadlineExceeded = 8,
     /// Other/unknown reason, including a name a newer release wrote.
+    // Declared last for `#[serde(other)]`; pinned so variants added before it keep its 3.0 value.
     #[serde(other)]
-    Other,
+    Other = 6,
 }
 
 impl LlmRequest {
