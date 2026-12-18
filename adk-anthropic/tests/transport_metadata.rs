@@ -16,9 +16,20 @@ async fn endpoint(status: u16, retry_after: &str) -> String {
 }
 
 async fn endpoint_with_count(status: u16, retry_after: &str) -> (String, Arc<AtomicUsize>) {
+    let headers = format!("Retry-After: {retry_after}\r\nRequest-Id: request-fixture\r\n");
+    let body = r#"{"error":{"type":"api_error","message":"Fixture failure"}}"#;
+    endpoint_responding(status, headers, body).await
+}
+
+/// Answers every request with `status`, the extra header lines `headers` (each ending in
+/// CRLF) and the JSON `body`.
+async fn endpoint_responding(
+    status: u16,
+    headers: String,
+    body: &'static str,
+) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let retry_after = retry_after.to_owned();
     let requests = Arc::new(AtomicUsize::new(0));
     let observed = requests.clone();
     tokio::spawn(async move {
@@ -45,9 +56,8 @@ async fn endpoint_with_count(status: u16, retry_after: &str) -> (String, Arc<Ato
                     }
                 }
             }
-            let body = r#"{"error":{"type":"api_error","message":"Fixture failure"}}"#;
             let response = format!(
-                "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nContent-Type: application/json\r\nRetry-After: {retry_after}\r\nRequest-Id: request-fixture\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nContent-Type: application/json\r\n{headers}Connection: close\r\n\r\n{body}",
                 body.len()
             );
             socket.write_all(response.as_bytes()).await.unwrap();
@@ -85,6 +95,68 @@ async fn preserves_specialized_errors_and_statuses() {
             assert_eq!(error.request_id(), Some("request-fixture"));
         }
     }
+}
+
+/// What a caller learns from an error's predicates without matching its variant.
+fn predicates(error: &Error) -> [bool; 8] {
+    [
+        error.is_bad_request(),
+        error.is_authentication(),
+        error.is_permission(),
+        error.is_not_found(),
+        error.is_timeout(),
+        error.is_rate_limit(),
+        error.is_server_error(),
+        error.is_retryable(),
+    ]
+}
+
+#[tokio::test]
+async fn detailed_errors_keep_the_type_and_request_id_for_every_status() {
+    for status in [400, 401, 403, 404, 408, 409, 413, 429, 500, 502, 503, 504, 529, 599] {
+        let url = endpoint(status, "17").await;
+        let client = Anthropic::new_with_base_url("fixture-key", url).unwrap().with_max_retries(0);
+        let params = MessageCreateParams::simple("Hello", KnownModel::ClaudeSonnet46);
+        let default = client.send(params.clone()).await.unwrap_err();
+        let detailed = client.with_detailed_errors(true).send(params).await.unwrap_err();
+
+        let Error::Api { status_code, error_type, message, request_id, retry_after } = &detailed
+        else {
+            panic!("status {status} is not Error::Api: {detailed:?}");
+        };
+        assert_eq!(
+            (
+                *status_code,
+                error_type.as_deref(),
+                message.as_str(),
+                request_id.as_deref(),
+                *retry_after
+            ),
+            (status, Some("api_error"), "Fixture failure", Some("request-fixture"), Some(17)),
+        );
+        assert_eq!(detailed.request_id(), Some("request-fixture"));
+        assert_eq!(detailed.status_code(), default.status_code(), "status {status}");
+        assert_eq!(predicates(&detailed), predicates(&default), "status {status}");
+    }
+}
+
+#[tokio::test]
+async fn detailed_errors_read_the_request_id_from_the_body_without_the_header() {
+    let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Bad model"},"request_id":"req_body"}"#;
+    let (url, _) = endpoint_responding(400, String::new(), body).await;
+    let client = Anthropic::new_with_base_url("fixture-key", url)
+        .unwrap()
+        .with_max_retries(0)
+        .with_detailed_errors(true);
+    let error = client
+        .send(MessageCreateParams::simple("Hello", KnownModel::ClaudeSonnet46))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.request_id(), Some("req_body"));
+    assert_eq!(error.to_string(), "invalid_request_error: Bad model (Request ID: req_body)");
+    assert!(error.is_bad_request());
+    assert!(!error.is_retryable());
 }
 
 #[tokio::test]

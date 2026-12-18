@@ -247,6 +247,38 @@ included, as a starting map for `send_with_headers` and `stream_with_headers`.
 | Fast mode | `with_fast_mode(true)` is accepted for `claude-opus-5-5`, `claude-fable-5-2`, `claude-mythos-5-2`, `claude-opus-5`, and `claude-opus-4-8`; other models fail with `model.anthropic.fast_mode_unsupported` before anything is sent |
 | Forced tool choice | Requests never send a forced `tool_choice` (`any` or `tool`), which Claude Fable 5.1 and later, Mythos 5.1 and later, Opus 5.5, and Sonnet 5.5 reject; tools and `output_schema` leave the choice to the model |
 
+## Errors
+
+`AnthropicClient` turns on `Anthropic::with_detailed_errors`, so an HTTP error response
+becomes an `AdkError` with code `model.anthropic.api_error` (`model.anthropic.timeout` for a
+408), the category its status implies, `details.upstream_status_code`, `details.request_id`
+from the `request-id` header or the body's `request_id`, and the API's `error.type` in
+`details.metadata["provider_error_code"]` — for every status, 400 to 529. A failure without
+an HTTP response keeps its own message under its own category and code:
+
+| `adk_anthropic::Error` | Category | Code | Retried |
+|------------------------|----------|------|---------|
+| `Timeout` | `Timeout` | `model.anthropic.timeout` | Yes |
+| `Connection` | `Unavailable` | `model.anthropic.connection` | Yes |
+| `Io`, `HttpClient` | `Unavailable` | `model.anthropic.transport` | Yes |
+| `Streaming` | `Unavailable` | `model.anthropic.stream` | Yes |
+| `Serialization`, `Encoding` | `Internal` | `model.anthropic.decode` | No |
+| `Validation` | `InvalidInput` | `model.anthropic.validation` | No |
+| `Url` | `InvalidInput` | `model.anthropic.invalid_url` | No |
+| `Abort` | `Cancelled` | `model.anthropic.aborted` | No |
+| `Unknown` | `Internal` | `model.anthropic.unknown` | No |
+| `ToDo` | `Internal` | `model.anthropic.unimplemented` | No |
+
+None of them records an upstream status, except a 408 `Timeout`. A stream `error` event of a
+type `adk-anthropic` does not model is a `Streaming` failure whose type is kept as
+`provider_error_code`. A streamed turn that a transport or decode failure ends after the
+response started carries the code as its `error_code`.
+
+> **Note:** before 3.1 every failure without an HTTP response was `InvalidInput` with code
+> `model.anthropic.api_error` and provider code `client_error`, and was never retried. For
+> one minor release, `details.metadata["previous_code"]` holds `model.anthropic.api_error`
+> on the failures whose code changed.
+
 ## Key Features
 
 ### Adaptive Thinking

@@ -227,6 +227,32 @@ connection limit and a 300-second inactivity limit without sending a request.
 `Error::retry_after()` reads server delays, including HTTP-date headers. HTTP 529
 remains `Error::RateLimit`; `status_code()` preserves its original value.
 
+By default an HTTP error becomes the variant its status maps to (`BadRequest`,
+`Authentication`, `RateLimit`, ...), and only `InternalServer` and `Api` keep the request ID.
+`with_detailed_errors(true)` returns every HTTP error as `Error::Api` with its status,
+`error_type`, message, request ID (the `request-id` header, or the body's `request_id`) and
+`retry_after`. The status predicates (`is_rate_limit()`, `is_not_found()`, ...) and
+`is_retryable()` answer the same in both modes. `adk_model::anthropic::AnthropicClient`
+turns it on.
+
+```rust
+use adk_anthropic::{Anthropic, Error, KnownModel, MessageCreateParams};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = Anthropic::new(None)?.with_detailed_errors(true);
+    let params = MessageCreateParams::simple("Hello", KnownModel::ClaudeSonnet46);
+    match client.send(params).await {
+        Ok(message) => println!("{message:?}"),
+        Err(Error::Api { status_code, error_type, request_id, .. }) => {
+            eprintln!("HTTP {status_code} {error_type:?}, request {request_id:?}");
+        }
+        Err(other) => return Err(other.into()),
+    }
+    Ok(())
+}
+```
+
 Run any example with `cargo run -p adk-anthropic --example <name>`:
 
 | Example | Description |
