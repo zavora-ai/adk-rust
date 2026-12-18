@@ -3198,7 +3198,7 @@ mod tests {
     #[test]
     fn cache_writes_bill_at_their_ttl_rate() {
         // 12K input: 4K read from the cache, 3K written for 30 minutes, 4K for 12 hours.
-        let usage = UsageMetadata {
+        let openai = UsageMetadata {
             cache_read_input_token_count: Some(4_000),
             cache_creation_input_token_count: Some(7_000),
             provider_usage: Some(serde_json::json!({
@@ -3212,7 +3212,7 @@ mod tests {
             })),
             ..usage(12_000, 1_000)
         };
-        let cost = PricingCatalog::standard().cost_usd(Some("openai"), "gpt-6.3-astra", &usage);
+        let cost = PricingCatalog::standard().cost_usd(Some("openai"), "gpt-6.3-astra", &openai);
         // 1K × $8 + 4K × $0.40 + 3K × $10 + 4K × $20 + 1K output × $40.
         let expected = (8_000.0 + 1_600.0 + 30_000.0 + 80_000.0 + 40_000.0) / 1e6;
         assert!((cost.unwrap() - expected).abs() < 1e-12, "{cost:?}");
