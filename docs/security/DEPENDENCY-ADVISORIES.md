@@ -8,7 +8,7 @@ The purpose of this file is to provide transparency to consumers about the secur
 
 These accepted advisories are also configured in [`.cargo/audit.toml`](../../.cargo/audit.toml) so that `cargo audit` passes in CI while still surfacing new, unreviewed advisories.
 
-**Last reviewed:** 2026-11-28 (3.0.0)
+**Last reviewed:** 2026-12-18 (3.1.0)
 
 ---
 
@@ -72,6 +72,13 @@ These accepted advisories are also configured in [`.cargo/audit.toml`](../../.ca
 | RUSTSEC-2026-0367, RUSTSEC-2026-0368, RUSTSEC-2026-0369, RUSTSEC-2026-0429, RUSTSEC-2026-0545, RUSTSEC-2026-0547, RUSTSEC-2026-0548 (zip 6.0.0) | `zip` | `adk-audio` requires `ndarray-npy` 0.11, which is on zip 9; zip 6.0.0 left the lockfile. |
 | RUSTSEC-2026-0386 | `tokio` (unsound) | Lockfile updated to 1.54.1; the workspace now requires tokio 1.53.3. |
 | RUSTSEC-2026-0486, RUSTSEC-2026-0442 | `rustix`, `arrow-data` (unsound) | Lockfile updated to patched releases. |
+
+## Resolved in 3.1.0
+
+| Advisory | Crate | Resolution |
+|---|---|---|
+| RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659 | `serde_json` | The workspace, `adk-plugin` and `awp-types` require 1.0.157; every lockfile resolves to it. |
+| RUSTSEC-2026-0633 to RUSTSEC-2026-0643, RUSTSEC-2026-0646 to RUSTSEC-2026-0648 | `wasmtime`, `wasmtime-wasi` | Lockfile updated from 48.0.10 to 48.0.12, with the matching Cranelift 0.135.12 crates; `adk-sandbox` now requires 48.0.12. 48.0.12 also fixes GHSA-pjcp-54pf-p75p, GHSA-gcf4-4grr-pjg8 and GHSA-2fwf-9c8x-wc25, published 2026-12-17. Wasmtime 51 requires Rust 1.97. |
 
 ---
 
@@ -176,7 +183,7 @@ These accepted advisories are also configured in [`.cargo/audit.toml`](../../.ca
 - **Disposition:** Accepted risk — no security impact
 - **Conditions:** N/A — the notice names no vulnerability.
 - **ADK-Specific Context:** Replacing `chrono` changes the public API of most crates, so it is a breaking change in its own right rather than a dependency update.
-- **Mitigation:** Listed in `deny.toml` only; cargo-audit reports unmaintained notices as warnings. Remove the exceptions when the workspace moves off `chrono`.
+- **Mitigation:** Listed in `deny.toml` and, since 3.1.0, in `.cargo/audit.toml`, where `chrono-tz-build` (reached only through `neo4rs` 0.8's `chrono-tz` 0.8) and `humantime` (reached only through `lance` and `object_store`, behind `adk-rag/lancedb`) are listed too. Remove the exceptions when the workspace moves off `chrono`.
 
 ---
 
@@ -189,7 +196,21 @@ These accepted advisories are also configured in [`.cargo/audit.toml`](../../.ca
 - **Status:** The crate is unmaintained upstream; the Azure SDK is migrating away from it.
 - **Disposition:** Accepted risk — no ADK-reachable path
 - **ADK-Specific Context:** ADK-Rust never constructs `http-types` header values. The Azure SDK builds its own `Authorization` headers from tokens it obtains itself.
-- **Mitigation:** Listed in `deny.toml` only (cargo-audit treats the notice as informational). Remove the exception when the Azure SDK drops `http-types`.
+- **Mitigation:** Listed in `deny.toml` and, since 3.1.0, in `.cargo/audit.toml`. Remove the exception when the Azure SDK drops `http-types`.
+
+---
+
+### RUSTSEC-2026-0574 to RUSTSEC-2026-0582 — heapless 0.7.17: unsoundness
+
+- **Crate:** `heapless` (0.7.17)
+- **Severity:** Informational (unsoundness notices)
+- **Advisories:** [RUSTSEC-2026-0574](https://rustsec.org/advisories/RUSTSEC-2026-0574) through [RUSTSEC-2026-0582](https://rustsec.org/advisories/RUSTSEC-2026-0582) — `SortedLinkedList`, `Deque`, `IndexMap`, `HistoryBuf`, `spsc`, the pools, and `vec::IntoIter`'s `Drop`
+- **ADK Impact:** `postcard` 1.x → `heapless` 0.7, through `postcard`'s default `heapless-cas` feature. `postcard` is reached from `wasmtime` and Cranelift (`adk-sandbox/wasm`) and from `monty` (`adk-code/embedded-python`).
+- **Status:** Patched upstream in heapless ≥ 0.9.4. `postcard` 1.2.0, the latest stable release, keeps heapless 0.7 behind its default feature.
+- **Disposition:** Accepted risk — no ADK-reachable path
+- **Conditions:** Each notice requires calling the named `heapless` collection API.
+- **ADK-Specific Context:** `postcard` uses only `heapless::Vec`, as an optional serializer output. `wasmtime`, Cranelift and `monty` serialize into `Vec<u8>` and never call the affected collections.
+- **Mitigation:** Listed in `.cargo/audit.toml`; `cargo deny` does not report transitive unsoundness. Remove the exceptions when `postcard`'s default feature leaves heapless 0.7.
 
 ---
 
@@ -206,16 +227,17 @@ These accepted advisories are also configured in [`.cargo/audit.toml`](../../.ca
 
 ---
 
-### rand 0.7.3 — Outdated
+### RUSTSEC-2026-0097 — rand 0.7.3: `thread_rng` unsound from a custom logger
 
 - **Crate:** `rand` (0.7.3)
-- **Severity:** Informational (no known security vulnerability)
-- **ADK Impact:** Transitive dependency via `adk-auth` → `azure_security_keyvault` → `rand` 0.7.3
-- **Status:** The `rand` 0.7.x line is outdated (current stable is 0.8.x+). No security advisory exists, but `cargo audit` flags it as unmaintained/outdated.
-- **Disposition:** Accepted risk — no security impact
-- **Conditions:** N/A. The outdated version of `rand` has no known security vulnerabilities. The flag is purely informational.
-- **ADK-Specific Context:** The `rand` 0.7.3 dependency is pulled in by the Azure SDK crate. ADK-Rust does not depend on `rand` 0.7.3 directly. The Azure SDK team controls when to upgrade their dependency.
-- **Mitigation:** No immediate action required. Monitor Azure SDK releases for an upgrade to `rand` 0.8.x. This is a cosmetic `cargo audit` warning with no security impact.
+- **Severity:** Informational (unsoundness notice)
+- **Advisory:** [RUSTSEC-2026-0097](https://rustsec.org/advisories/RUSTSEC-2026-0097)
+- **ADK Impact:** `adk-auth` → `azure_core` 0.22 → `typespec` → `http-types` → `rand` 0.7.3, behind the opt-in `adk-auth/azure-keyvault` feature.
+- **Status:** Patched upstream in rand ≥ 0.8.6; the 0.7 line has no fix, and `http-types` 2.12.0, the latest release, requires rand 0.7.
+- **Disposition:** Accepted risk — not compiled
+- **Conditions:** rand's `log` feature, a custom logger that calls `thread_rng`, and a reseed from inside that logger.
+- **ADK-Specific Context:** The resolved graph enables `std`, `alloc`, `getrandom` and `libc` on rand 0.7.3, never `log`, so the unsound path is not compiled.
+- **Mitigation:** Listed in `.cargo/audit.toml`. Remove the exception when the Azure SDK drops `http-types`.
 
 ---
 
@@ -233,8 +255,13 @@ The following crates are flagged by `cargo audit` as unmaintained. Each has been
 | `fxhash` | [RUSTSEC-2025-0057](https://rustsec.org/advisories/RUSTSEC-2025-0057) | 0.2.1 | `adk-mistralrs` → `mistralrs` → `bm25` | Acceptable — no security impact | Non-crypto hash for BM25 lookup tables. No security context. |
 | `instant` | [RUSTSEC-2024-0384](https://rustsec.org/advisories/RUSTSEC-2024-0384) | 0.1.13 | `adk-auth` → `azure_core` → `http-types` → `futures-lite` → `fastrand` | Acceptable — no security impact | Time shim for non-WASM. Delegates to `std::time::Instant` on native. |
 | `number_prefix` | [RUSTSEC-2025-0119](https://rustsec.org/advisories/RUSTSEC-2025-0119) | 0.4.0 | `adk-mistralrs` → `mistralrs` → `indicatif`; `adk-audio` → `tokenizers` → `indicatif` | Acceptable — no security impact | Number formatting for progress bars. No unsafe code. |
+| `ocipkg` | [RUSTSEC-2026-0449](https://rustsec.org/advisories/RUSTSEC-2026-0449) | 0.2.9 | `adk-mistralrs` → `mistralrs` → `candle-core` → `intel-mkl-src` (`adk-mistralrs/mkl`) | Acceptable — build time only | Fetches the MKL image in `intel-mkl-src`'s build script; its path traversal (RUSTSEC-2026-0450) is covered above. Added 2026-12-18. |
 | `paste` | [RUSTSEC-2024-0436](https://rustsec.org/advisories/RUSTSEC-2024-0436) | 1.0.15 | Multiple crates (adk-mistralrs, adk-audio, adk-browser, adk-eval, adk-rag, adk-code, adk-auth, adk-session) | Acceptable — no security impact | Compile-time macro. No runtime behavior. Widely used across Rust ecosystem. |
+| `pin-utils` | [RUSTSEC-2026-0441](https://rustsec.org/advisories/RUSTSEC-2026-0441) | 0.1.1 | `adk-auth` → `azure_security_keyvault_secrets` 0.1 → `async-std` (`adk-auth/azure-keyvault`) | Acceptable — no security impact | Pinning macros inside `async-std`, itself listed above. Added 2026-12-18. |
 | `rustls-pemfile` | [RUSTSEC-2025-0134](https://rustsec.org/advisories/RUSTSEC-2025-0134) | 1.0.4, 2.2.0 | `adk-auth` → `azure_identity`/`oauth2`/`reqwest`; `adk-rag` → `qdrant-client`; `adk-tool` → `google-cloud-spanner` | Replacement planned | Superseded by built-in `rustls` PEM parser. Will be removed as deps update. |
+| `ttf-parser` | [RUSTSEC-2026-0192](https://rustsec.org/advisories/RUSTSEC-2026-0192) | 0.25.1 | `adk-vision` → `oar-ocr` → `imageproc` → `ab_glyph` → `owned_ttf_parser` (`adk-vision/ocr`) | Acceptable — no security impact | Font parsing for `imageproc`'s text drawing; ADK passes it no font data. Added 2026-12-18. |
+| `unsafe-libyaml` | [RUSTSEC-2024-0449](https://rustsec.org/advisories/RUSTSEC-2024-0449) | 0.2.11 | `adk-rag` → `lancedb` → `lance-tokenizer` → `lindera` → `serde_yaml_ng` (`adk-rag/lancedb`) | Acceptable — no security impact | `lindera` reads its tokenizer config file with it. ADK's own YAML uses `serde-saphyr`. Added 2026-12-18. |
+| `zbus_names`, `zvariant`, `zvariant_derive` | [RUSTSEC-2026-0371](https://rustsec.org/advisories/RUSTSEC-2026-0371), [RUSTSEC-2026-0370](https://rustsec.org/advisories/RUSTSEC-2026-0370), [RUSTSEC-2026-0372](https://rustsec.org/advisories/RUSTSEC-2026-0372) | 3.0.0, 4.2.0, 4.2.0 | `adk-cli`, `adk-harness` (`encrypted`) → `keyring` 3.6 → `zbus` 4, on Linux | Upgrade deferred | Merged into `zbus` 6. `keyring` 3.6.3 is the last 3.x release; the exceptions go with the move to `keyring` 4. Added 2026-12-18. |
 
 ---
 
