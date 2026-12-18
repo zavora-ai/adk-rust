@@ -2,25 +2,28 @@
 //!
 //! Provides per-model cost calculation based on token counts. Rates are the
 //! published standard-tier list prices, last verified against
-//! <https://developers.openai.com/api/docs/pricing> on 2026-11-17.
+//! <https://developers.openai.com/api/docs/pricing> on 2026-12-18.
 //!
 //! Prompt caching is automatic, and the discount on cached input reads varies
-//! by family: 90% for GPT-5.x, 75% for GPT-4.1, o3 and o4-mini, and 50% for
-//! GPT-4o, o1 and o3-mini. The Pro tiers publish no cached rate, so their
-//! `cached_input` mirrors `input`.
+//! by family: 95% for GPT-6.3 and 6.2 Astra, GPT-6.2 and 6.1 Sol and GPT-6.1
+//! Terra, 90% for other GPT-5.x and GPT-6 models, 75% for GPT-4.1, o3 and
+//! o4-mini, and 50% for GPT-4o, o1 and o3-mini. The Pro tiers publish no cached
+//! rate, so their `cached_input` mirrors `input`.
 //!
 //! # Limitations
 //!
-//! - **Cache writes are not modelled.** The GPT-5.6 family bills cache writes
-//!   as a separate category; [`OpenAIPricing`] carries only read rates.
+//! - **Cache writes, tiers and uplifts are in the rate cards.** [`OpenAIPricing`]
+//!   carries standard-tier read rates only; the GPT-6 family's 30-minute and
+//!   12-hour cache-write rates, its Fast, Ultrafast, Flex and Batch tiers,
+//!   background-window discounts and the 10% regional uplift are priced by
+//!   [`crate::pricing::RateCard`] in [`crate::pricing::PricingCatalog::standard`].
 //! - **Long context is a separate constant, not a computed tier.** Where OpenAI
 //!   publishes a long-context price, it is a `*_LONG` constant; callers pick the
 //!   tier. Long-context rates apply above 272K input tokens.
-//! - **Fast mode is not modelled.** Its multiplier over standard is not uniform
-//!   (roughly 1.75×–2.5× depending on the model), so it cannot be derived.
-//!   [`OpenAIPricing::GPT_53_CODEX_FAST`] is the one published exception.
-//! - **Regional (data residency) endpoints add a 10% uplift** for models
-//!   released on or after 2026-03-05. Not applied here.
+//! - **Fast mode is not modelled before GPT-6.** Its multiplier over standard is
+//!   not uniform on GPT-5.x (roughly 1.75×–2.5× depending on the model), so it
+//!   cannot be derived. [`OpenAIPricing::GPT_53_CODEX_FAST`] is the one published
+//!   exception.
 //! - [`lookup_pricing`] returns `None` for models OpenAI does not publish a rate
 //!   for. Treat `None` as unpriced, never as free.
 //!
@@ -51,7 +54,25 @@ impl OpenAIPricing {
     //
     // Standard tier. `*_LONG` constants carry the rates above 272K input tokens.
 
-    /// GPT-6 Astra — flagship capability.
+    /// GPT-6.3 Astra — flagship capability.
+    pub const GPT_63_ASTRA: Self = Self { input: 8.00, cached_input: 0.40, output: 40.00 };
+
+    /// GPT-6.3 Astra — long-context tier.
+    pub const GPT_63_ASTRA_LONG: Self = Self { input: 16.00, cached_input: 0.80, output: 60.00 };
+
+    /// GPT-6.2 Astra — superseded by GPT-6.3 Astra at the same price.
+    pub const GPT_62_ASTRA: Self = Self { input: 8.00, cached_input: 0.40, output: 40.00 };
+
+    /// GPT-6.2 Astra — long-context tier.
+    pub const GPT_62_ASTRA_LONG: Self = Self { input: 16.00, cached_input: 0.80, output: 60.00 };
+
+    /// GPT-6.2 Sol — the everyday default.
+    pub const GPT_62_SOL: Self = Self { input: 2.00, cached_input: 0.10, output: 10.00 };
+
+    /// GPT-6.2 Sol — long-context tier.
+    pub const GPT_62_SOL_LONG: Self = Self { input: 4.00, cached_input: 0.20, output: 15.00 };
+
+    /// GPT-6 Astra.
     pub const GPT_6_ASTRA: Self = Self { input: 10.00, cached_input: 1.00, output: 50.00 };
 
     /// GPT-6 Astra — long-context tier.
@@ -387,7 +408,8 @@ pub fn estimate_batch_cost(
 
 /// Look up pricing for a model by its identifier string.
 ///
-/// Returns `None` when OpenAI publishes no rate for the model.
+/// Returns `None` when OpenAI publishes no rate for the model. A dated
+/// snapshot (`gpt-6.3-astra-2026-12-11`) is priced as its model.
 ///
 /// `None` means unpriced, not free — a caller that treats it as zero will
 /// under-report spend on any model added since this table was verified.
@@ -399,17 +421,34 @@ pub fn estimate_batch_cost(
 /// # Example
 ///
 /// ```rust
-/// use adk_model::openai::pricing::lookup_pricing;
+/// use adk_model::openai::pricing::{OpenAIPricing, lookup_pricing};
 ///
 /// let pricing = lookup_pricing("gpt-6.1-sol");
 /// assert!(pricing.is_some());
+///
+/// let snapshot = lookup_pricing("gpt-6.3-astra-2026-12-11").unwrap();
+/// assert_eq!(snapshot.input, OpenAIPricing::GPT_63_ASTRA.input);
 ///
 /// let unknown = lookup_pricing("unknown-model");
 /// assert!(unknown.is_none());
 /// ```
 pub fn lookup_pricing(model_name: &str) -> Option<&'static OpenAIPricing> {
-    match model_name {
+    let is_snapshot_date = |suffix: &[u8]| {
+        suffix.len() == 11
+            && suffix.iter().enumerate().all(|(index, byte)| match index {
+                0 | 5 | 8 => *byte == b'-',
+                _ => byte.is_ascii_digit(),
+            })
+    };
+    let model = match model_name.len().checked_sub(11) {
+        Some(cut) if is_snapshot_date(&model_name.as_bytes()[cut..]) => &model_name[..cut],
+        _ => model_name,
+    };
+    match model {
+        "gpt-6.3-astra" => Some(&OpenAIPricing::GPT_63_ASTRA),
+        "gpt-6.2-astra" => Some(&OpenAIPricing::GPT_62_ASTRA),
         "gpt-6-astra" => Some(&OpenAIPricing::GPT_6_ASTRA),
+        "gpt-6.2-sol" => Some(&OpenAIPricing::GPT_62_SOL),
         "gpt-6.1-sol" => Some(&OpenAIPricing::GPT_61_SOL),
         "gpt-6.1-terra" => Some(&OpenAIPricing::GPT_61_TERRA),
         "gpt-6-sol" => Some(&OpenAIPricing::GPT_6_SOL),
@@ -643,7 +682,10 @@ mod tests {
             ("gpt-5.6-terra", 2.00, 0.20, 12.00),
             ("gpt-5.6-luna", 0.20, 0.02, 1.20),
             ("gpt-5.6-cyber", 12.50, 1.25, 75.00),
+            ("gpt-6.3-astra", 8.00, 0.40, 40.00),
+            ("gpt-6.2-astra", 8.00, 0.40, 40.00),
             ("gpt-6-astra", 10.00, 1.00, 50.00),
+            ("gpt-6.2-sol", 2.00, 0.10, 10.00),
             ("gpt-6.1-sol", 2.00, 0.10, 10.00),
             ("gpt-6.1-terra", 1.00, 0.05, 5.00),
             ("gpt-6-sol", 2.00, 0.20, 10.00),
@@ -690,6 +732,9 @@ mod tests {
     #[test]
     fn tier_and_alias_invariants() {
         for (short, long) in [
+            (OpenAIPricing::GPT_63_ASTRA, OpenAIPricing::GPT_63_ASTRA_LONG),
+            (OpenAIPricing::GPT_62_ASTRA, OpenAIPricing::GPT_62_ASTRA_LONG),
+            (OpenAIPricing::GPT_62_SOL, OpenAIPricing::GPT_62_SOL_LONG),
             (OpenAIPricing::GPT_56_SOL, OpenAIPricing::GPT_56_SOL_LONG),
             (OpenAIPricing::GPT_56_TERRA, OpenAIPricing::GPT_56_TERRA_LONG),
             (OpenAIPricing::GPT_56_LUNA, OpenAIPricing::GPT_56_LUNA_LONG),
@@ -706,5 +751,29 @@ mod tests {
         assert!((lookup_pricing("daybreak-blue-latest").unwrap().input - sol.input).abs() < 1e-9);
         let cyber = lookup_pricing("gpt-5.6-cyber").unwrap();
         assert!((lookup_pricing("daybreak-red-latest").unwrap().input - cyber.input).abs() < 1e-9);
+    }
+
+    /// A dated snapshot bills as its model (OA-C3); anything else after the
+    /// model name is not a snapshot.
+    #[test]
+    fn dated_snapshots_resolve_to_their_model() {
+        for (snapshot, model) in [
+            ("gpt-6.3-astra-2026-12-11", "gpt-6.3-astra"),
+            ("gpt-6.2-sol-2026-10-01", "gpt-6.2-sol"),
+            ("gpt-4.1-2025-04-14", "gpt-4.1"),
+        ] {
+            let resolved = lookup_pricing(snapshot).unwrap_or_else(|| panic!("{snapshot} missing"));
+            let listed = lookup_pricing(model).unwrap();
+            assert_eq!(
+                (resolved.input, resolved.cached_input, resolved.output),
+                (listed.input, listed.cached_input, listed.output),
+                "{snapshot}"
+            );
+        }
+        for id in
+            ["gpt-6.3-astra-2026-1211", "gpt-6.3-astra-latest", "gpt-6.3-astra-pro", "-2026-12-11"]
+        {
+            assert!(lookup_pricing(id).is_none(), "{id} is not a dated snapshot");
+        }
     }
 }

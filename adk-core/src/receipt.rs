@@ -547,8 +547,9 @@ impl From<&UsageMetadata> for ModalityUsage {
     /// `candidates_token_count`. Prompt tokens other than audio count as text, since
     /// `UsageMetadata` does not report images and video apart; a client that knows the split
     /// reports it with [`ProviderEcho::usage`]. Cache writes are short unless the provider
-    /// reports the one-hour share in `provider_usage` (`cache_creation_input_tokens_1h`, or
-    /// Anthropic's `cache_creation.ephemeral_1h_input_tokens`).
+    /// reports the long-TTL share in `provider_usage`: `cache_creation_input_tokens_1h`,
+    /// Anthropic's `cache_creation.ephemeral_1h_input_tokens`, or OpenAI Responses'
+    /// `input_tokens_details.cache_write_tokens_details.ttl_12h_tokens`.
     fn from(usage: &UsageMetadata) -> Self {
         let count = |tokens: i32| u64::try_from(tokens).unwrap_or(0);
         let prompt = count(usage.prompt_token_count);
@@ -565,6 +566,11 @@ impl From<&UsageMetadata> for ModalityUsage {
                 provider
                     .get("cache_creation_input_tokens_1h")
                     .or_else(|| provider.pointer("/cache_creation/ephemeral_1h_input_tokens"))
+                    .or_else(|| {
+                        provider.pointer(
+                            "/input_tokens_details/cache_write_tokens_details/ttl_12h_tokens",
+                        )
+                    })
             })
             .and_then(Value::as_u64)
             .unwrap_or(0)
@@ -1003,6 +1009,33 @@ mod tests {
             cache_read: 400,
             cache_write_short: 40,
             cache_write_long: 60,
+            ..ModalityUsage::default()
+        };
+        assert_eq!(ModalityUsage::from(&usage), expected);
+    }
+
+    #[test]
+    fn modality_usage_reads_the_openai_cache_write_ttl_split() {
+        // OpenAI Responses: `input_tokens` includes cache reads and writes.
+        let usage = UsageMetadata {
+            cache_read_input_token_count: Some(4_000),
+            cache_creation_input_token_count: Some(7_000),
+            provider_usage: Some(json!({
+                "input_tokens": 12_000,
+                "input_tokens_details": {
+                    "cached_tokens": 4_000,
+                    "cache_write_tokens": 7_000,
+                    "cache_write_tokens_details": { "ttl_30m_tokens": 3_000, "ttl_12h_tokens": 4_000 }
+                }
+            })),
+            ..usage(12_000, 10)
+        };
+        let expected = ModalityUsage {
+            input_text: 12_000,
+            output_text: 10,
+            cache_read: 4_000,
+            cache_write_short: 3_000,
+            cache_write_long: 4_000,
             ..ModalityUsage::default()
         };
         assert_eq!(ModalityUsage::from(&usage), expected);

@@ -918,6 +918,8 @@ fn convert_usage(usage: &serde_json::Value) -> Option<UsageMetadata> {
         total_token_count: count(usage, "/total_tokens")
             .unwrap_or_else(|| input.saturating_add(output)),
         cache_read_input_token_count: count(usage, "/input_tokens_details/cached_tokens"),
+        // The TTL split stays in `provider_usage`, where `ModalityUsage` reads the 12-hour share.
+        cache_creation_input_token_count: count(usage, "/input_tokens_details/cache_write_tokens"),
         thinking_token_count: count(usage, "/output_tokens_details/reasoning_tokens"),
         provider_usage: Some(usage.clone()),
         ..Default::default()

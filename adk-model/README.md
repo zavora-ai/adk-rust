@@ -677,6 +677,14 @@ fn main() {
 `Llm::max_cost_micro_usd` gives an upper bound on a request's cost from the same catalog; a run
 with a spend cap refuses a model call that has no bound.
 
+`pricing::RateCard` prices the current-generation models beyond their standard rates: OpenAI's
+GPT-6 family by service tier (Fast, Ultrafast, Flex, Batch), cache-write TTL (30 minutes and 12
+hours), background window and regional uplift; the OpenAI and Gemini decision endpoints (input
+only); GPT-Live sessions per active and standby minute; Gemini 4 priority, flex and batch; and
+Claude 5 fast mode and batches. A response is priced at the tier its provider reports serving, and
+`PricingCatalog::receipt_cost_micro_usd` prices an `adk_core::Receipt`. See
+[Rate cards](../docs/official_docs/models/providers.md#rate-cards).
+
 ## Behaviour shared by all clients
 
 | Area | Behaviour |

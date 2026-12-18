@@ -482,3 +482,90 @@ async fn mistral_responses_are_priced_at_mistral_rates() {
     // 1M × $1.50 + 100K × $7.50.
     assert_cost(&response, 1.50 + 0.75);
 }
+
+#[cfg(feature = "openai")]
+fn gpt_6_3_astra_response(service_tier: &str, usage: serde_json::Value) -> serde_json::Value {
+    json!({
+        "id": "resp_1", "object": "response", "created_at": 0,
+        "model": "gpt-6.3-astra-2026-12-11", "status": "completed", "service_tier": service_tier,
+        "output": [{"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": "ok", "annotations": []}]}],
+        "usage": usage
+    })
+}
+
+#[cfg(feature = "openai")]
+fn gpt_6_3_astra(server: &MockServer) -> adk_model::openai::OpenAIResponsesClient {
+    adk_model::openai::OpenAIResponsesClient::new(
+        adk_model::openai::OpenAIResponsesConfig::new("test-key", "gpt-6.3-astra")
+            .with_base_url(server.uri()),
+    )
+    .unwrap()
+}
+
+#[cfg(feature = "openai")]
+#[tokio::test]
+async fn openai_responses_price_cache_writes_by_ttl_at_the_served_tier() {
+    let usage = json!({
+        "input_tokens": 12_000,
+        "input_tokens_details": {
+            "cached_tokens": 4_000,
+            "cache_write_tokens": 7_000,
+            "cache_write_tokens_details": {"ttl_30m_tokens": 3_000, "ttl_12h_tokens": 4_000}
+        },
+        "output_tokens": 1_000, "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": 13_000
+    });
+    let standard = mock_json(gpt_6_3_astra_response("default", usage.clone())).await;
+    let response = final_response(&gpt_6_3_astra(&standard), "gpt-6.3-astra").await;
+    assert_eq!(
+        response.usage_metadata.as_ref().unwrap().cache_creation_input_token_count,
+        Some(7_000)
+    );
+    // 1K uncached × $8 + 4K cached × $0.40 + 3K 30-minute writes × $10 + 4K 12-hour writes ×
+    // $20 + 1K output × $40.
+    assert_cost(&response, (8_000.0 + 1_600.0 + 30_000.0 + 80_000.0 + 40_000.0) / 1e6);
+
+    // Served at the Fast (`priority`) tier, every rate doubles.
+    let fast = mock_json(gpt_6_3_astra_response("priority", usage)).await;
+    let response = final_response(&gpt_6_3_astra(&fast), "gpt-6.3-astra").await;
+    assert_cost(&response, (16_000.0 + 3_200.0 + 60_000.0 + 160_000.0 + 80_000.0) / 1e6);
+}
+
+/// Before rate cards, `gpt-6.3-astra` had no price, so a cost cap refused it.
+#[cfg(feature = "openai")]
+#[tokio::test]
+async fn a_cost_cap_admits_and_commits_a_gpt_6_3_astra_call() {
+    use adk_core::{
+        BudgetTracker, InMemorySpendLedger, ModelCallScope, RunBudget, SpendKey, SpendLedger,
+        SpendLimits, SpendPeriod,
+    };
+    use std::sync::Arc;
+
+    let server = mock_json(gpt_6_3_astra_response(
+        "default",
+        json!({"input_tokens": 1_000, "output_tokens": 100, "total_tokens": 1_100}),
+    ))
+    .await;
+    let tracker = Arc::new(BudgetTracker::new(RunBudget::new().max_cost_usd(1.0)));
+    let daily = SpendKey::org("studio").per(SpendPeriod::Day);
+    let ledger = Arc::new(InMemorySpendLedger::new(SpendLimits::new().limit(daily, 10_000_000)));
+    let scope = ModelCallScope::new()
+        .with_budget(tracker.clone())
+        .with_spend_ledger(ledger.clone(), "studio");
+    let model = gpt_6_3_astra(&server);
+    let request = LlmRequest::new("gpt-6.3-astra", vec![Content::new("user").with_text("Hello")]);
+
+    let responses: Vec<LlmResponse> = model
+        .generate_content_metered(&scope, request, false)
+        .await
+        .expect("a priced model is admitted under a cost cap")
+        .map(|item| item.unwrap())
+        .collect()
+        .await;
+
+    assert!(responses.iter().any(|response| response.usage_metadata.is_some()));
+    // 1K input × $8 + 100 output × $40.
+    assert_eq!(tracker.usage().cost_micro_usd, 12_000);
+    assert_eq!(ledger.spent(&SpendKey::org("studio"), SpendPeriod::Day).await.unwrap(), 12_000);
+}

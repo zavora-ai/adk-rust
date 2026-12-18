@@ -18,9 +18,41 @@
 //! |--------|------|
 //! | `prompt − cache reads − cache writes` | `input` |
 //! | `cache_read_input_token_count` | `cache_read` |
-//! | 5-minute cache writes | `cache_write_5m` |
-//! | 1-hour cache writes (Anthropic `cache_creation_input_tokens_1h`) | `cache_write_1h` |
+//! | Short-TTL cache writes (Anthropic 5 minutes, OpenAI 30 minutes) | `cache_write_5m` |
+//! | Long-TTL cache writes (Anthropic 1 hour, OpenAI 12 hours) | `cache_write_1h` |
 //! | `candidates_token_count` | `output` |
+//!
+//! The split of cache writes by TTL is [`ModalityUsage`]'s: the long-TTL share comes from
+//! Anthropic's `cache_creation.ephemeral_1h_input_tokens` or OpenAI's
+//! `input_tokens_details.cache_write_tokens_details.ttl_12h_tokens`, the rest is short.
+//!
+//! # Rate cards
+//!
+//! A [`RateCard`] prices a model beyond its standard rates: service tiers as multipliers
+//! keyed by the tier the provider reports serving, the long-context band of its standard
+//! [`ModelPrice`], background-window discounts, a regional-processing uplift, dated rate
+//! changes and per-minute session prices. [`PricingCatalog::cost_usd_with`] and
+//! [`PricingCatalog::receipt_cost_micro_usd`] consult a model's card before its
+//! [`ModelPrice`]; [`PricingCatalog::max_cost_micro_usd`] bounds a request at the tier it
+//! asks for. The standard catalog's cards:
+//!
+//! | Model | Tiers over standard | Other |
+//! |-------|---------------------|-------|
+//! | `gpt-6.3-astra` | priority 2×, batch 0.5× | background `2h` 0.7×, `8h` 0.6×; regional 1.1×; audio at 1,200 tokens per minute |
+//! | `gpt-6.2-astra`, `gpt-6.2-sol` | priority 2×, ultrafast 3× (6× from 2027-03-01), batch 0.5× | background `2h` 0.7×, `8h` 0.6×; regional 1.1× |
+//! | `gpt-6-astra`, `gpt-6.1-sol` | priority 2×, ultrafast 6×, batch and flex 0.5× | regional 1.1× |
+//! | `gpt-6-sol` | priority 2×, batch and flex 0.5× | regional 1.1× |
+//! | `gpt-6.1-terra`, `gpt-6-luna` | priority 2×, batch and flex 0.5× | background `2h` 0.7×, `8h` 0.6×; regional 1.1× |
+//! | `gpt-6-luna` on `openai-decisions` | — | input only: $0.10, cached $0.01, output free; regional 1.1× |
+//! | `gpt-live-1.1`, `gpt-live-1` | — | $0.05 per active minute, $0.02 per standby minute |
+//! | `gemini-decision-2` | priority 1.8× | input only: $0.10, output free; regional (`us`, `eu`) 1.1× |
+//! | `gemini-decision-1` | — | input only: $0.10, output free |
+//! | `gemini-4-hydrogen`, `-neon`, `-carbon`, `-argon` | priority 1.8×, flex and batch 0.5× | cache writes at 1.25× input from 2027-01-12 |
+//! | `claude-opus-5-5`, `claude-fable-5-2` | priority (`speed: "fast"`) 2×, batch 0.5× | — |
+//! | `claude-sonnet-5-5`, `claude-haiku-5-5` | batch 0.5× | — |
+//!
+//! A tier, background window or regional uplift a card does not list leaves the cost
+//! unknown (`None`), as does any tier other than standard on a model without a card.
 //!
 //! # Model resolution
 //!
@@ -28,12 +60,13 @@
 //! `vendor/`), Bedrock region and vendor prefixes (`us.anthropic.`) and
 //! version suffixes (`-v1:0`), then matches the identifier exactly or as a
 //! dated alias of a listed model: `claude-sonnet-4-5-20250929`,
-//! `gpt-4.1-2025-04-14` and `claude-sonnet-4-5@20250929` resolve, while an
-//! unlisted point release such as `claude-opus-4-9` does not.
+//! `gpt-4.1-2025-04-14`, `gpt-6.3-astra-2026-12-11` and `claude-sonnet-4-5@20250929`
+//! resolve, while an unlisted point release such as `claude-opus-4-9` does not.
 //!
 //! A vendor's list price applies only to providers that bill it: Google rates
-//! to `gemini` and `openrouter`; OpenAI rates to `openai`, `openai-responses`,
-//! `azure-openai`, `azure-ai` and `openrouter`; Anthropic rates to `anthropic`,
+//! to `gemini`, `gemini-decisions` and `openrouter`; OpenAI rates to `openai`,
+//! `openai-responses`, `openai-live`, `openai-decisions`, `azure-openai`, `azure-ai` and
+//! `openrouter`; Anthropic rates to `anthropic`,
 //! `bedrock`, `azure-ai` and `openrouter`; DeepSeek rates to `deepseek`; Groq
 //! rates to `groq`; xAI rates to `xai` and `openrouter`; Mistral rates to
 //! `mistral` and `openrouter`. `ollama` runs locally and costs zero, except
@@ -41,8 +74,8 @@
 //!
 //! # Limitations
 //!
-//! - Standard tier only: batch, flex, priority, fast mode, data-residency and
-//!   regional uplifts are not applied.
+//! - Tiers, background windows and regional uplifts apply only to models with a
+//!   [`RateCard`]; FedRAMP and Private Inference premiums are not modelled.
 //! - Image, audio and realtime output rates are not modelled; models whose
 //!   output is billed by modality are left out, so they resolve to `None`.
 //! - Cache storage (Gemini per-hour storage) is not a per-request cost.
@@ -91,8 +124,10 @@
 //! assert!(PricingCatalog::standard().cost_usd(Some("openai"), "my-fine-tune", &usage).is_none());
 //! ```
 
-use adk_core::{LlmRequest, Part, UnitRate, UsageMetadata, UsageUnit, UsageVector};
-use chrono::NaiveDate;
+use adk_core::{
+    LlmRequest, ModalityUsage, Part, Receipt, UnitRate, UsageMetadata, UsageUnit, UsageVector,
+};
+use chrono::{DateTime, NaiveDate, Utc};
 use std::sync::LazyLock;
 
 /// Date the standard catalog's rates were last verified against the vendors'
@@ -125,10 +160,16 @@ impl PriceVendor {
     /// Returns `true` when `provider` bills this vendor's models at list price.
     pub fn billed_by(self, provider: &str) -> bool {
         match self {
-            Self::Google => matches!(provider, "gemini" | "openrouter"),
+            Self::Google => matches!(provider, "gemini" | "gemini-decisions" | "openrouter"),
             Self::OpenAI => matches!(
                 provider,
-                "openai" | "openai-responses" | "azure-openai" | "azure-ai" | "openrouter"
+                "openai"
+                    | "openai-responses"
+                    | "openai-live"
+                    | "openai-decisions"
+                    | "azure-openai"
+                    | "azure-ai"
+                    | "openrouter"
             ),
             Self::Anthropic => {
                 matches!(provider, "anthropic" | "bedrock" | "azure-ai" | "openrouter")
@@ -251,9 +292,11 @@ pub struct ModelRates {
     pub output: f64,
     /// Input tokens read from a cache.
     pub cache_read: f64,
-    /// Input tokens written to a 5-minute (or untyped) cache entry.
+    /// Input tokens written to a cache entry with the short TTL (Anthropic 5 minutes,
+    /// OpenAI 30 minutes) or an untyped one.
     pub cache_write_5m: f64,
-    /// Input tokens written to a 1-hour cache entry.
+    /// Input tokens written to a cache entry with the long TTL (Anthropic 1 hour, OpenAI
+    /// 12 hours).
     pub cache_write_1h: f64,
 }
 
@@ -279,11 +322,28 @@ impl ModelRates {
         self
     }
 
-    /// Sets the 5-minute and 1-hour cache-write rates.
+    /// Sets the short-TTL and long-TTL cache-write rates (Anthropic 5 minutes and 1 hour,
+    /// OpenAI 30 minutes and 12 hours).
     pub const fn with_cache_writes(mut self, five_minute: f64, one_hour: f64) -> Self {
         self.cache_write_5m = five_minute;
         self.cache_write_1h = one_hour;
         self
+    }
+
+    /// Every rate multiplied by `factor`.
+    fn scaled(self, factor: f64) -> Self {
+        Self {
+            input: self.input * factor,
+            output: self.output * factor,
+            cache_read: self.cache_read * factor,
+            cache_write_5m: self.cache_write_5m * factor,
+            cache_write_1h: self.cache_write_1h * factor,
+        }
+    }
+
+    /// The highest rate an input token can be billed at: uncached, cache read or cache write.
+    fn max_input_rate(&self) -> f64 {
+        self.input.max(self.cache_read).max(self.cache_write_5m).max(self.cache_write_1h)
     }
 }
 
@@ -409,9 +469,8 @@ impl ModelPrice {
     /// long-context switches never push the actual cost above the bound.
     pub fn max_cost_usd(&self, prompt_tokens: u64, output_tokens: u64, date: NaiveDate) -> f64 {
         let rates = self.rates_for(prompt_tokens, date);
-        let input =
-            rates.input.max(rates.cache_read).max(rates.cache_write_5m).max(rates.cache_write_1h);
-        (prompt_tokens as f64 * input + output_tokens as f64 * rates.output) / 1_000_000.0
+        (prompt_tokens as f64 * rates.max_input_rate() + output_tokens as f64 * rates.output)
+            / 1_000_000.0
     }
 
     /// Adds a long-context tier.
@@ -457,41 +516,513 @@ impl ModelPrice {
     /// assert!((price.cost_usd(&usage, today) - 1.5).abs() < 1e-9);
     /// ```
     pub fn cost_usd(&self, usage: &UsageMetadata, date: NaiveDate) -> f64 {
-        self.cost_with_rates(usage, self.rates_for(non_negative(usage.prompt_token_count), date))
+        let usage = ModalityUsage::from(usage);
+        token_cost_usd(&usage, &self.rates_for(prompt_tokens(&usage), date))
     }
 
     /// Cost in USD of one response's usage at the instant `at`, with any off-peak
     /// discount applied.
     pub fn cost_usd_at(&self, usage: &UsageMetadata, at: chrono::DateTime<chrono::Utc>) -> f64 {
-        let mut rates = self.rates_for(non_negative(usage.prompt_token_count), at.date_naive());
-        if let Some(off_peak) = &self.off_peak
-            && !off_peak.is_peak(at)
-        {
-            rates = ModelRates {
-                input: rates.input * off_peak.factor,
-                output: rates.output * off_peak.factor,
-                cache_read: rates.cache_read * off_peak.factor,
-                cache_write_5m: rates.cache_write_5m * off_peak.factor,
-                cache_write_1h: rates.cache_write_1h * off_peak.factor,
-            };
-        }
-        self.cost_with_rates(usage, rates)
+        let usage = ModalityUsage::from(usage);
+        token_cost_usd(&usage, &self.rates_at(prompt_tokens(&usage), at))
     }
 
-    fn cost_with_rates(&self, usage: &UsageMetadata, rates: ModelRates) -> f64 {
-        let prompt = non_negative(usage.prompt_token_count);
-        let cache_read = non_negative(usage.cache_read_input_token_count.unwrap_or(0));
-        let cache_write = non_negative(usage.cache_creation_input_token_count.unwrap_or(0));
-        let write_1h = one_hour_cache_writes(usage).min(cache_write);
-        let write_5m = cache_write - write_1h;
-        let uncached = prompt.saturating_sub(cache_read.saturating_add(cache_write));
-        let output = non_negative(usage.candidates_token_count);
-        (uncached as f64 * rates.input
-            + cache_read as f64 * rates.cache_read
-            + write_5m as f64 * rates.cache_write_5m
-            + write_1h as f64 * rates.cache_write_1h
-            + output as f64 * rates.output)
-            / 1_000_000.0
+    /// The rate card for a prompt of `prompt_tokens` at the instant `at`, with any off-peak
+    /// discount applied.
+    fn rates_at(&self, prompt_tokens: u64, at: DateTime<Utc>) -> ModelRates {
+        let rates = self.rates_for(prompt_tokens, at.date_naive());
+        match &self.off_peak {
+            Some(off_peak) if !off_peak.is_peak(at) => rates.scaled(off_peak.factor),
+            _ => rates,
+        }
+    }
+}
+
+/// A processing tier a [`RateCard`] prices, keyed by the tier the provider reports serving.
+///
+/// | Tier | Reported as |
+/// |------|-------------|
+/// | `Standard` | `default`, `standard`, `standard_only`, or `auto` (the project default) |
+/// | `Priority` | OpenAI `priority` and `fast`, Gemini `priority`, Anthropic `speed: "fast"` |
+/// | `Ultrafast` | OpenAI `ultrafast` |
+/// | `Flex` | OpenAI and Gemini `flex` |
+/// | `Batch` | `batch`: the vendors' batch APIs |
+///
+/// # Example
+///
+/// ```
+/// use adk_model::pricing::PriceTier;
+///
+/// assert_eq!(PriceTier::from_served("default"), Some(PriceTier::Standard));
+/// assert_eq!(PriceTier::from_served("fast"), Some(PriceTier::Priority));
+/// assert_eq!(PriceTier::from_served("Priority"), Some(PriceTier::Priority));
+/// assert_eq!(PriceTier::from_served("scale"), None);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PriceTier {
+    /// Standard processing.
+    Standard,
+    /// Faster processing at a premium.
+    Priority,
+    /// OpenAI's fastest processing, on separate rate limits.
+    Ultrafast,
+    /// Slower, preemptible processing at a discount.
+    Flex,
+    /// Asynchronous batch processing at a discount.
+    Batch,
+}
+
+impl PriceTier {
+    /// The tier a reported `service_tier` (or Anthropic `speed`) value is priced at, ignoring
+    /// case; `None` for a value no rate card prices, such as OpenAI's legacy `scale`.
+    pub fn from_served(tier: &str) -> Option<Self> {
+        match tier.trim().to_ascii_lowercase().as_str() {
+            "default" | "standard" | "standard_only" | "auto" => Some(Self::Standard),
+            "priority" | "fast" => Some(Self::Priority),
+            "ultrafast" => Some(Self::Ultrafast),
+            "flex" => Some(Self::Flex),
+            "batch" => Some(Self::Batch),
+            _ => None,
+        }
+    }
+}
+
+/// An OpenAI background completion window, billed below the standard rate.
+///
+/// # Example
+///
+/// ```
+/// use adk_model::pricing::BackgroundWindow;
+///
+/// assert_eq!(BackgroundWindow::from_wire("8h"), Some(BackgroundWindow::EightHours));
+/// // `soonest` is billed at the standard rate.
+/// assert_eq!(BackgroundWindow::from_wire("soonest"), None);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BackgroundWindow {
+    /// `completion_window: "2h"`.
+    TwoHours,
+    /// `completion_window: "8h"`.
+    EightHours,
+}
+
+impl BackgroundWindow {
+    /// The window a `background_options.completion_window` value names, or `None` for a
+    /// value without a discount.
+    pub fn from_wire(window: &str) -> Option<Self> {
+        match window {
+            "2h" => Some(Self::TwoHours),
+            "8h" => Some(Self::EightHours),
+            _ => None,
+        }
+    }
+}
+
+/// Per-minute prices of a live session's time, billed to the millisecond without rounding.
+///
+/// # Example
+///
+/// ```
+/// use adk_model::pricing::DurationRates;
+///
+/// let live = DurationRates::per_minute(0.05, 0.02);
+/// // 90 s active and 30 s on standby.
+/// assert!((live.cost_usd(90_000, 30_000) - 0.085).abs() < 1e-12);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct DurationRates {
+    /// USD per minute while the session is active.
+    pub active_per_minute_usd: f64,
+    /// USD per minute while the session is on standby.
+    pub standby_per_minute_usd: f64,
+}
+
+impl DurationRates {
+    /// `active` USD per active minute and `standby` USD per standby minute.
+    pub const fn per_minute(active: f64, standby: f64) -> Self {
+        Self { active_per_minute_usd: active, standby_per_minute_usd: standby }
+    }
+
+    /// Cost in USD of `active_ms` active and `standby_ms` standby milliseconds.
+    pub fn cost_usd(&self, active_ms: u64, standby_ms: u64) -> f64 {
+        (active_ms as f64 * self.active_per_minute_usd
+            + standby_ms as f64 * self.standby_per_minute_usd)
+            / 60_000.0
+    }
+}
+
+/// How a call was served, for pricing it with a [`RateCard`]: the tier served, a background
+/// window, regional processing and the instant.
+///
+/// The default is the standard tier, now.
+///
+/// # Example
+///
+/// ```
+/// use adk_model::pricing::{PriceContext, PriceTier};
+///
+/// let context = PriceContext::new().with_served_tier("priority").with_regional_processing();
+/// assert_eq!(context.tier, Some(PriceTier::Priority));
+/// assert!(context.regional);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
+pub struct PriceContext {
+    /// The tier served; `None` is the standard tier.
+    pub tier: Option<PriceTier>,
+    /// The background completion window the call ran in, if any.
+    pub background: Option<BackgroundWindow>,
+    /// Whether the call was processed in a data-residency region at the vendor's uplift.
+    pub regional: bool,
+    /// When the call was served; `None` is now.
+    pub at: Option<DateTime<Utc>>,
+}
+
+impl PriceContext {
+    /// The standard tier, now.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Prices the call at `tier`.
+    pub fn with_tier(mut self, tier: PriceTier) -> Self {
+        self.tier = Some(tier);
+        self
+    }
+
+    /// Prices the call at the tier a provider reported serving
+    /// ([`Receipt::tier_served`]); a value [`PriceTier::from_served`] does not recognise
+    /// prices at the standard tier.
+    pub fn with_served_tier(mut self, served: &str) -> Self {
+        self.tier = PriceTier::from_served(served);
+        if self.tier.is_none() {
+            tracing::debug!(service_tier = %served, "unrecognised served tier; priced as standard");
+        }
+        self
+    }
+
+    /// Prices the call in a background completion window.
+    pub fn in_background(mut self, window: BackgroundWindow) -> Self {
+        self.background = Some(window);
+        self
+    }
+
+    /// Prices the call with the vendor's regional-processing uplift.
+    pub fn with_regional_processing(mut self) -> Self {
+        self.regional = true;
+        self
+    }
+
+    /// Prices the call as served at `at`.
+    pub fn priced_at(mut self, at: DateTime<Utc>) -> Self {
+        self.at = Some(at);
+        self
+    }
+
+    /// Whether the context is the standard tier with no window or uplift.
+    fn is_standard(&self) -> bool {
+        matches!(self.tier, None | Some(PriceTier::Standard))
+            && self.background.is_none()
+            && !self.regional
+    }
+}
+
+/// A tier's multiplier over the standard rates, from a date onward.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TierMultiplier {
+    tier: PriceTier,
+    multiplier: f64,
+    from: Option<NaiveDate>,
+}
+
+/// One model's prices by service tier, context band and cache-write TTL, with the vendor's
+/// background-window discounts, regional-processing uplift and per-minute session prices.
+///
+/// The standard tier is a [`ModelPrice`]: its base rates (cache reads and short- and
+/// long-TTL cache writes), its long-context band and its scheduled change. Every other tier
+/// multiplies those rates, keyed by the tier the provider reports serving
+/// ([`PriceContext::with_served_tier`]). A card restricted to one provider
+/// ([`for_provider`](Self::for_provider)) prices that provider's endpoint apart from the
+/// model's other uses, such as `gpt-6-luna` on OpenAI's Decisions endpoint.
+///
+/// # Example
+///
+/// ```
+/// use adk_core::ModalityUsage;
+/// use adk_model::pricing::{
+///     BackgroundWindow, ModelPrice, ModelRates, PriceContext, PriceTier, PriceVendor, RateCard,
+/// };
+///
+/// let standard = ModelPrice::new(
+///     PriceVendor::OpenAI,
+///     "my-model",
+///     ModelRates::new(8.0, 40.0).with_cache_read(0.40).with_cache_writes(10.0, 20.0),
+/// )
+/// .with_long_context(272_001, ModelRates::new(16.0, 60.0).with_cache_read(0.80));
+/// let card = RateCard::new(standard)
+///     .with_tier(PriceTier::Priority, 2.0)
+///     .with_background_discount(BackgroundWindow::TwoHours, 0.7);
+///
+/// let priority = PriceContext::new().with_tier(PriceTier::Priority);
+/// assert_eq!(card.rates_for(1_000, &priority).unwrap().input, 16.0);
+/// // Above 272K input tokens the long-context band applies to the whole request.
+/// assert_eq!(card.rates_for(300_000, &priority).unwrap().output, 120.0);
+/// // A tier the card does not list leaves the cost unknown.
+/// assert!(card.rates_for(1_000, &PriceContext::new().with_tier(PriceTier::Flex)).is_none());
+///
+/// let mut usage = ModalityUsage::default();
+/// usage.input_text = 100_000;
+/// // 100K input tokens at $8.00, 30% off in the two-hour window.
+/// let background = PriceContext::new().in_background(BackgroundWindow::TwoHours);
+/// assert!((card.cost_usd(&usage, &background).unwrap() - 0.56).abs() < 1e-9);
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct RateCard {
+    standard: ModelPrice,
+    provider: Option<String>,
+    changes: Vec<RateChange>,
+    tiers: Vec<TierMultiplier>,
+    background: Vec<(BackgroundWindow, f64)>,
+    regional_uplift: Option<f64>,
+    duration: Option<DurationRates>,
+    audio_input_tokens_per_minute: Option<u64>,
+}
+
+impl RateCard {
+    /// A card whose standard tier is `standard`, with no other tier.
+    pub fn new(standard: ModelPrice) -> Self {
+        Self {
+            standard,
+            provider: None,
+            changes: Vec::new(),
+            tiers: Vec::new(),
+            background: Vec::new(),
+            regional_uplift: None,
+            duration: None,
+            audio_input_tokens_per_minute: None,
+        }
+    }
+
+    /// A card for a session billed by time alone, such as a GPT-Live session, whose tokens
+    /// cost nothing apart from the backend calls it makes.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_core::ModalityUsage;
+    /// use adk_model::pricing::{DurationRates, PriceContext, PriceVendor, RateCard};
+    ///
+    /// let card = RateCard::session(PriceVendor::OpenAI, "my-live", DurationRates::per_minute(0.05, 0.02));
+    /// let mut usage = ModalityUsage::default();
+    /// usage.duration_active_ms = 60_000;
+    /// assert!((card.cost_usd(&usage, &PriceContext::new()).unwrap() - 0.05).abs() < 1e-12);
+    /// ```
+    pub fn session(vendor: PriceVendor, model: impl Into<String>, rates: DurationRates) -> Self {
+        Self::new(ModelPrice::new(vendor, model, ModelRates::new(0.0, 0.0)))
+            .with_duration_rates(rates)
+    }
+
+    /// Restricts the card to `provider`, so it prices that provider's endpoint only.
+    pub fn for_provider(mut self, provider: impl Into<String>) -> Self {
+        self.provider = Some(provider.into());
+        self
+    }
+
+    /// Prices `tier` at `multiplier` times the standard rates.
+    pub fn with_tier(self, tier: PriceTier, multiplier: f64) -> Self {
+        self.with_tier_multiplier(TierMultiplier { tier, multiplier, from: None })
+    }
+
+    /// Prices `tier` at `multiplier` times the standard rates from `effective` (UTC) onward.
+    pub fn with_tier_from(self, tier: PriceTier, effective: NaiveDate, multiplier: f64) -> Self {
+        self.with_tier_multiplier(TierMultiplier { tier, multiplier, from: Some(effective) })
+    }
+
+    fn with_tier_multiplier(mut self, entry: TierMultiplier) -> Self {
+        self.tiers.retain(|existing| existing.tier != entry.tier || existing.from != entry.from);
+        self.tiers.push(entry);
+        self
+    }
+
+    /// Replaces the standard rates below the long-context band from `effective` (UTC)
+    /// onward, for a change on top of the standard price's own scheduled change.
+    pub fn with_rates_from(mut self, effective: NaiveDate, rates: ModelRates) -> Self {
+        self.changes.push(RateChange { effective, rates });
+        self
+    }
+
+    /// Prices standard-tier calls in a background `window` at `multiplier` times the
+    /// standard rates.
+    pub fn with_background_discount(mut self, window: BackgroundWindow, multiplier: f64) -> Self {
+        self.background.retain(|(existing, _)| *existing != window);
+        self.background.push((window, multiplier));
+        self
+    }
+
+    /// Prices regionally processed calls at `multiplier` times their tier's rates.
+    pub fn with_regional_uplift(mut self, multiplier: f64) -> Self {
+        self.regional_uplift = Some(multiplier);
+        self
+    }
+
+    /// Prices session time at `rates`.
+    pub fn with_duration_rates(mut self, rates: DurationRates) -> Self {
+        self.duration = Some(rates);
+        self
+    }
+
+    /// Records that audio input bills as `tokens` input tokens per minute.
+    pub fn with_audio_input_tokens_per_minute(mut self, tokens: u64) -> Self {
+        self.audio_input_tokens_per_minute = Some(tokens);
+        self
+    }
+
+    /// Canonical model identifier.
+    pub fn model(&self) -> &str {
+        &self.standard.model
+    }
+
+    /// Vendor whose list price this is.
+    pub fn vendor(&self) -> PriceVendor {
+        self.standard.vendor
+    }
+
+    /// The one provider the card prices, if it is restricted.
+    pub fn provider(&self) -> Option<&str> {
+        self.provider.as_deref()
+    }
+
+    /// The standard-tier price.
+    pub fn standard(&self) -> &ModelPrice {
+        &self.standard
+    }
+
+    /// Per-minute session prices, if the card has them.
+    pub fn duration_rates(&self) -> Option<DurationRates> {
+        self.duration
+    }
+
+    /// The multiplier over the standard rates for `tier` on `date`, or `None` when the card
+    /// does not offer the tier. The standard tier's is 1.
+    pub fn tier_multiplier(&self, tier: PriceTier, date: NaiveDate) -> Option<f64> {
+        if tier == PriceTier::Standard {
+            return Some(1.0);
+        }
+        self.tiers
+            .iter()
+            .filter(|entry| entry.tier == tier && entry.from.is_none_or(|from| date >= from))
+            .max_by_key(|entry| entry.from)
+            .map(|entry| entry.multiplier)
+    }
+
+    /// Input tokens billed for `millis` of input audio, rounded up, when the vendor bills
+    /// audio by duration.
+    pub fn audio_input_tokens(&self, millis: u64) -> Option<u64> {
+        let per_minute = self.audio_input_tokens_per_minute?;
+        Some(millis.saturating_mul(per_minute).div_ceil(60_000))
+    }
+
+    /// The rates for a prompt of `prompt_tokens` served as `context` describes, or `None`
+    /// when the card does not price that tier, window or uplift.
+    pub fn rates_for(&self, prompt_tokens: u64, context: &PriceContext) -> Option<ModelRates> {
+        let at = context.at.unwrap_or_else(Utc::now);
+        let factor = self.factor(context, at, true)?;
+        Some(self.base_rates(prompt_tokens, at.date_naive()).scaled(factor))
+    }
+
+    /// Cost in USD of `usage` served as `context` describes: its tokens and, for a session,
+    /// its active and standby time. `None` when the card does not price the tier, window or
+    /// uplift, or the usage reports session time the card has no price for.
+    pub fn cost_usd(&self, usage: &ModalityUsage, context: &PriceContext) -> Option<f64> {
+        let at = context.at.unwrap_or_else(Utc::now);
+        let factor = self.factor(context, at, true)?;
+        let rates = self.base_rates(prompt_tokens(usage), at.date_naive()).scaled(factor);
+        let session = match self.duration {
+            Some(duration) => {
+                duration.cost_usd(usage.duration_active_ms, usage.duration_standby_ms) * factor
+            }
+            None if usage.duration_active_ms > 0 || usage.duration_standby_ms > 0 => return None,
+            None => 0.0,
+        };
+        Some(token_cost_usd(usage, &rates) + session)
+    }
+
+    /// Upper bound in USD on a request of at most `prompt_tokens` input tokens and
+    /// `output_tokens` output tokens served as `context` describes, with every input token at
+    /// the highest input-side rate and no off-peak discount.
+    ///
+    /// `None` when the card does not price the tier, window or uplift, or bills session time,
+    /// which a request's size does not bound.
+    pub fn max_cost_usd(
+        &self,
+        prompt_tokens: u64,
+        output_tokens: u64,
+        context: &PriceContext,
+    ) -> Option<f64> {
+        if self.duration.is_some() {
+            return None;
+        }
+        let at = context.at.unwrap_or_else(Utc::now);
+        let rates = self
+            .base_rates(prompt_tokens, at.date_naive())
+            .scaled(self.factor(context, at, false)?);
+        Some(
+            (prompt_tokens as f64 * rates.max_input_rate() + output_tokens as f64 * rates.output)
+                / 1_000_000.0,
+        )
+    }
+
+    /// Whether output tokens cost nothing in every band, as on a decision endpoint.
+    fn output_is_free(&self) -> bool {
+        self.standard.rates.output <= 0.0
+            && self.standard.long_context.is_none_or(|band| band.rates.output <= 0.0)
+            && self.standard.change.is_none_or(|change| change.rates.output <= 0.0)
+            && self.changes.iter().all(|change| change.rates.output <= 0.0)
+    }
+
+    /// The standard rates for a prompt of `prompt_tokens` on `date`.
+    fn base_rates(&self, prompt_tokens: u64, date: NaiveDate) -> ModelRates {
+        if let Some(band) = self.standard.long_context
+            && prompt_tokens >= band.min_prompt_tokens
+        {
+            return band.rates;
+        }
+        self.changes
+            .iter()
+            .filter(|change| date >= change.effective)
+            .max_by_key(|change| change.effective)
+            .map_or_else(|| self.standard.rates_for(prompt_tokens, date), |change| change.rates)
+    }
+
+    /// The multiplier `context` applies to the standard rates at `at`.
+    fn factor(&self, context: &PriceContext, at: DateTime<Utc>, discounted: bool) -> Option<f64> {
+        let tier = context.tier.unwrap_or(PriceTier::Standard);
+        let mut factor = self.tier_multiplier(tier, at.date_naive())?;
+        if let Some(window) = context.background {
+            // Background windows apply to standard processing only.
+            if tier != PriceTier::Standard {
+                return None;
+            }
+            factor *= self
+                .background
+                .iter()
+                .find(|(listed, _)| *listed == window)
+                .map(|(_, multiplier)| *multiplier)?;
+        }
+        if context.regional {
+            factor *= self.regional_uplift?;
+        }
+        if discounted
+            && let Some(off_peak) = &self.standard.off_peak
+            && !off_peak.is_peak(at)
+        {
+            factor *= off_peak.factor;
+        }
+        Some(factor)
     }
 }
 
@@ -551,6 +1082,7 @@ impl UnitPrice {
 pub struct PricingCatalog {
     version: String,
     prices: Vec<ModelPrice>,
+    cards: Vec<RateCard>,
     fees: Vec<BuiltinToolFee>,
     units: Vec<UnitPrice>,
 }
@@ -558,7 +1090,13 @@ pub struct PricingCatalog {
 impl PricingCatalog {
     /// Creates an empty catalog labelled `version`.
     pub fn new(version: impl Into<String>) -> Self {
-        Self { version: version.into(), prices: Vec::new(), fees: Vec::new(), units: Vec::new() }
+        Self {
+            version: version.into(),
+            prices: Vec::new(),
+            cards: Vec::new(),
+            fees: Vec::new(),
+            units: Vec::new(),
+        }
     }
 
     /// The standard catalog of published list prices, verified on
@@ -569,10 +1107,98 @@ impl PricingCatalog {
     }
 
     /// Adds or replaces the price for `price.model`.
+    ///
+    /// A [`RateCard`] for the model that is not restricted to one provider takes `price` as
+    /// its standard tier and keeps its other tiers, so the card and the price never disagree.
     pub fn with_price(mut self, price: ModelPrice) -> Self {
+        for card in &mut self.cards {
+            if card.provider.is_none() && card.standard.model == price.model {
+                card.standard = price.clone();
+            }
+        }
         self.prices.retain(|existing| existing.model != price.model);
         self.prices.push(price);
         self
+    }
+
+    /// Adds or replaces the rate card for `card.model()` and its provider restriction.
+    ///
+    /// The card prices the model before its [`ModelPrice`] does. [`lookup`](Self::lookup)
+    /// still returns the model's [`ModelPrice`]; add the card's standard price with
+    /// [`with_price`](Self::with_price) where callers of `lookup` should find it too.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_core::UsageMetadata;
+    /// use adk_model::pricing::{
+    ///     ModelPrice, ModelRates, PriceContext, PriceTier, PriceVendor, PricingCatalog, RateCard,
+    /// };
+    ///
+    /// let price = ModelPrice::new(PriceVendor::OpenAI, "ft-router", ModelRates::new(1.0, 4.0));
+    /// let catalog = PricingCatalog::new("internal")
+    ///     .with_price(price.clone())
+    ///     .with_rate_card(RateCard::new(price).with_tier(PriceTier::Batch, 0.5));
+    /// let usage = UsageMetadata { prompt_token_count: 1_000_000, ..Default::default() };
+    /// let batch = PriceContext::new().with_tier(PriceTier::Batch);
+    /// assert_eq!(catalog.cost_usd_with(Some("openai"), "ft-router", &usage, &batch), Some(0.5));
+    /// ```
+    pub fn with_rate_card(mut self, card: RateCard) -> Self {
+        self.cards.retain(|existing| {
+            existing.standard.model != card.standard.model || existing.provider != card.provider
+        });
+        self.cards.push(card);
+        self
+    }
+
+    /// Every rate card in the catalog.
+    pub fn rate_cards(&self) -> &[RateCard] {
+        &self.cards
+    }
+
+    /// Resolves the rate card for `model` as served by `provider`.
+    ///
+    /// The model matches as in [`lookup`](Self::lookup): exactly, or as a dated alias such as
+    /// `gpt-6.3-astra-2026-12-11`. A card restricted to a provider matches only that
+    /// provider and wins over an unrestricted one; an unrestricted card matches the
+    /// providers its vendor bills ([`PriceVendor::billed_by`]), or any provider for `None`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_model::pricing::PricingCatalog;
+    ///
+    /// let catalog = PricingCatalog::standard();
+    /// let card = catalog.rate_card(Some("openai"), "gpt-6.3-astra-2026-12-11").unwrap();
+    /// assert_eq!(card.model(), "gpt-6.3-astra");
+    /// // gpt-6-luna on the Decisions endpoint bills input only.
+    /// let decisions = catalog.rate_card(Some("openai-decisions"), "gpt-6-luna").unwrap();
+    /// assert_eq!(decisions.standard().rates.output, 0.0);
+    /// assert_eq!(catalog.rate_card(Some("openai"), "gpt-6-luna").unwrap().standard().rates.output, 0.50);
+    /// ```
+    pub fn rate_card(&self, provider: Option<&str>, model: &str) -> Option<&RateCard> {
+        let canonical = canonical_model_id(model);
+        self.cards
+            .iter()
+            .filter(|card| {
+                let model = card.standard.model.as_str();
+                let matches = canonical == model
+                    || canonical.strip_prefix(model).is_some_and(is_version_suffix);
+                let serves = match (card.provider.as_deref(), provider) {
+                    (Some(only), Some(provider)) => only == provider,
+                    (Some(_), None) => false,
+                    (None, Some(provider)) => card.standard.vendor.billed_by(provider),
+                    (None, None) => true,
+                };
+                matches && serves
+            })
+            .max_by_key(|card| {
+                (
+                    card.provider.is_some(),
+                    card.standard.model == canonical,
+                    card.standard.model.len(),
+                )
+            })
     }
 
     /// Version label; for the standard catalog, the verification date.
@@ -747,7 +1373,9 @@ impl PricingCatalog {
     /// assert_eq!(catalog.context_window(Some("openai"), "my-fine-tune"), None);
     /// ```
     pub fn context_window(&self, provider: Option<&str>, model: &str) -> Option<u64> {
-        self.lookup(provider, model)?.context_window_tokens
+        self.lookup(provider, model)
+            .or_else(|| self.rate_card(provider, model).map(RateCard::standard))?
+            .context_window_tokens
     }
 
     /// Resolves the price for `model` as served by `provider`.
@@ -776,12 +1404,19 @@ impl PricingCatalog {
     /// `provider`, or `None` when it cannot be bounded.
     ///
     /// `max_output_tokens` is the output cap the client sends with the request; `None`
-    /// uses the model's maximum output ([`ModelPrice::max_output_tokens`]). Built-in tool
+    /// uses the model's maximum output ([`ModelPrice::max_output_tokens`]), or zero on an
+    /// endpoint whose output is free. Built-in tool
     /// fees are included: per-response fees once each, per-use fees up to each declared
     /// built-in tool's `max_uses`. The bound is `None` for an unpriced model, a model with
     /// neither output cap, a request whose input size is unknown
     /// ([`request_input_token_bound`]), or a request declaring a fee-bearing built-in tool
     /// without `max_uses`. Local Ollama models bound at zero.
+    ///
+    /// A model with a [`RateCard`] is bounded at the tier the request asks for in
+    /// `extensions["openai"]["service_tier"]` or `extensions["adk"]["service_tier"]`, the
+    /// standard tier when it asks for none or for `auto`, and `None` when the card does not
+    /// offer that tier. A project whose default tier is a premium one asks for it explicitly
+    /// so the bound covers it. Regional-processing uplifts are not in the bound.
     ///
     /// # Example
     ///
@@ -806,16 +1441,31 @@ impl PricingCatalog {
         if provider == Some("ollama") {
             return (!model.contains("cloud")).then_some(0);
         }
-        let price = self.lookup(provider, model)?;
-        let output = max_output_tokens.or(price.max_output_tokens)?;
-        let prompt = request_input_token_bound(request)?;
-        let today = chrono::Utc::now().date_naive();
+        let now = Utc::now();
         // A call that starts before a scheduled rate change can be priced after it.
-        let tomorrow = today.succ_opt().unwrap_or(today);
-        let usd = price
-            .max_cost_usd(prompt, output, today)
-            .max(price.max_cost_usd(prompt, output, tomorrow))
-            + self.builtin_tool_fee_bound_usd(provider, model, price.vendor, request)?;
+        let tomorrow = now + chrono::Duration::days(1);
+        let (vendor, usd) = match self.rate_card(provider, model) {
+            Some(card) => {
+                let output = max_output_tokens
+                    .or(card.standard.max_output_tokens)
+                    .or_else(|| self.lookup(provider, model)?.max_output_tokens)
+                    .or_else(|| card.output_is_free().then_some(0))?;
+                let prompt = request_input_token_bound(request)?;
+                let context = PriceContext { tier: requested_tier(request), ..PriceContext::new() };
+                let today = card.max_cost_usd(prompt, output, &context.priced_at(now))?;
+                let next = card.max_cost_usd(prompt, output, &context.priced_at(tomorrow))?;
+                (card.vendor(), today.max(next))
+            }
+            None => {
+                let price = self.lookup(provider, model)?;
+                let output = max_output_tokens.or(price.max_output_tokens)?;
+                let prompt = request_input_token_bound(request)?;
+                let today = price.max_cost_usd(prompt, output, now.date_naive());
+                let next = price.max_cost_usd(prompt, output, tomorrow.date_naive());
+                (price.vendor, today.max(next))
+            }
+        };
+        let usd = usd + self.builtin_tool_fee_bound_usd(provider, model, vendor, request)?;
         // One extra micro-USD absorbs floating-point rounding in the commit.
         adk_core::usd_to_micro_usd(usd).map(|micro| micro.saturating_add(1))
     }
@@ -861,26 +1511,163 @@ impl PricingCatalog {
         Some(per_response + uses as f64 * per_use)
     }
 
-    /// Cost in USD of one response's usage, or `None` when the model is unpriced.
+    /// Cost in USD of one response's usage at the standard tier, now, or `None` when the
+    /// model is unpriced.
     ///
     /// The cost is the token cost plus the fees for the response's
     /// [`builtin_tool_uses`](UsageMetadata::builtin_tool_uses) that the catalog
-    /// prices. Local Ollama models cost zero.
+    /// prices. Local Ollama models cost zero. [`cost_usd_with`](Self::cost_usd_with) prices
+    /// another tier.
     pub fn cost_usd(
         &self,
         provider: Option<&str>,
         model: &str,
         usage: &UsageMetadata,
     ) -> Option<f64> {
+        self.cost_usd_with(provider, model, usage, &PriceContext::new())
+    }
+
+    /// Cost in USD of one response's usage served as `context` describes, or `None` when the
+    /// model, or the tier, window or uplift `context` names, is unpriced.
+    ///
+    /// The model's [`RateCard`] prices it when it has one; otherwise its [`ModelPrice`]
+    /// prices the standard tier and nothing else. Built-in tool fees are added as in
+    /// [`cost_usd`](Self::cost_usd).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_core::UsageMetadata;
+    /// use adk_model::pricing::{PriceContext, PricingCatalog};
+    ///
+    /// let catalog = PricingCatalog::standard();
+    /// let usage = UsageMetadata {
+    ///     prompt_token_count: 100_000,
+    ///     candidates_token_count: 10_000,
+    ///     ..Default::default()
+    /// };
+    /// let served = PriceContext::new().with_served_tier("priority");
+    /// let fast = catalog.cost_usd_with(Some("openai"), "gpt-6.3-astra-2026-12-11", &usage, &served);
+    /// // 100K × $16.00 + 10K × $80.00: twice the standard rates.
+    /// assert!((fast.unwrap() - 2.40).abs() < 1e-9);
+    /// // gpt-4.1 has no rate card, so only its standard tier is priced.
+    /// assert_eq!(catalog.cost_usd_with(Some("openai"), "gpt-4.1", &usage, &served), None);
+    /// ```
+    pub fn cost_usd_with(
+        &self,
+        provider: Option<&str>,
+        model: &str,
+        usage: &UsageMetadata,
+        context: &PriceContext,
+    ) -> Option<f64> {
         if provider == Some("ollama") {
             return (!model.contains("cloud")).then_some(0.0);
         }
-        let price = self.lookup(provider, model)?;
-        Some(
-            price.cost_usd_at(usage, chrono::Utc::now())
-                + self.builtin_tool_cost_usd(provider, model, usage),
-        )
+        let tokens = self.usage_cost_usd(provider, model, &ModalityUsage::from(usage), context)?;
+        Some(tokens + self.builtin_tool_cost_usd(provider, model, usage))
     }
+
+    /// Cost in micro-USD of the call `receipt` records, priced from what it says was served:
+    /// the provider, the served model (else the requested one), the tier served, its usage by
+    /// modality with cache writes split by TTL, its session time, and when it was made.
+    ///
+    /// `None` when the model or the tier served is unpriced. A receipt carries no built-in
+    /// tool uses, so their fees are not included.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_core::{ModalityUsage, Receipt};
+    /// use adk_model::pricing::PricingCatalog;
+    ///
+    /// let mut usage = ModalityUsage::default();
+    /// usage.duration_active_ms = 120_000;
+    /// usage.duration_standby_ms = 60_000;
+    /// let receipt = Receipt::new("gpt-live-1.1", "sha256:00")
+    ///     .with_provider("openai-live")
+    ///     .with_usage(usage);
+    /// // Two active minutes at $0.05 and one standby minute at $0.02.
+    /// assert_eq!(PricingCatalog::standard().receipt_cost_micro_usd(&receipt), Some(120_000));
+    /// ```
+    pub fn receipt_cost_micro_usd(&self, receipt: &Receipt) -> Option<u64> {
+        let provider = receipt.provider.as_deref();
+        let mut context = PriceContext::new().priced_at(receipt.at);
+        if let Some(tier) = &receipt.tier_served {
+            context = context.with_served_tier(tier);
+        }
+        let usd = if provider == Some("ollama") {
+            let model = receipt.served_model.as_deref().unwrap_or(&receipt.requested_model);
+            (!model.contains("cloud")).then_some(0.0)?
+        } else {
+            receipt
+                .served_model
+                .as_deref()
+                .and_then(|served| self.usage_cost_usd(provider, served, &receipt.usage, &context))
+                .or_else(|| {
+                    self.usage_cost_usd(
+                        provider,
+                        &receipt.requested_model,
+                        &receipt.usage,
+                        &context,
+                    )
+                })?
+        };
+        adk_core::usd_to_micro_usd(usd)
+    }
+
+    /// Token and session-time cost of `usage`: the model's rate card when it has one, else
+    /// its standard [`ModelPrice`] for a standard-tier call without session time.
+    fn usage_cost_usd(
+        &self,
+        provider: Option<&str>,
+        model: &str,
+        usage: &ModalityUsage,
+        context: &PriceContext,
+    ) -> Option<f64> {
+        if let Some(card) = self.rate_card(provider, model) {
+            return card.cost_usd(usage, context);
+        }
+        let price = self.lookup(provider, model)?;
+        if !context.is_standard() || usage.duration_active_ms > 0 || usage.duration_standby_ms > 0 {
+            return None;
+        }
+        let at = context.at.unwrap_or_else(Utc::now);
+        Some(token_cost_usd(usage, &price.rates_at(prompt_tokens(usage), at)))
+    }
+}
+
+/// The tier a request asks for: `extensions["openai"]["service_tier"]`, else
+/// `extensions["adk"]["service_tier"]`.
+fn requested_tier(request: &LlmRequest) -> Option<PriceTier> {
+    let extensions = &request.config.as_ref()?.extensions;
+    ["openai", "adk"]
+        .into_iter()
+        .find_map(|namespace| extensions.get(namespace)?.get("service_tier")?.as_str())
+        .and_then(PriceTier::from_served)
+}
+
+/// Prompt tokens, cache reads and writes included.
+fn prompt_tokens(usage: &ModalityUsage) -> u64 {
+    usage
+        .input_text
+        .saturating_add(usage.input_image)
+        .saturating_add(usage.input_audio)
+        .saturating_add(usage.input_video)
+}
+
+/// Cost in USD of `usage`'s tokens at `rates`, each prompt token billed once: uncached, read
+/// from a cache, or written to a cache with the short or the long TTL.
+fn token_cost_usd(usage: &ModalityUsage, rates: &ModelRates) -> f64 {
+    let writes = usage.cache_write_short.saturating_add(usage.cache_write_long);
+    let uncached = prompt_tokens(usage).saturating_sub(usage.cache_read.saturating_add(writes));
+    let output =
+        usage.output_text.saturating_add(usage.output_audio).saturating_add(usage.reasoning);
+    (uncached as f64 * rates.input
+        + usage.cache_read as f64 * rates.cache_read
+        + usage.cache_write_short as f64 * rates.cache_write_5m
+        + usage.cache_write_long as f64 * rates.cache_write_1h
+        + output as f64 * rates.output)
+        / 1_000_000.0
 }
 
 /// Tokens counted for one inline image, audio or video part when its byte size is smaller.
@@ -970,23 +1757,6 @@ mod erased {
     }
 }
 
-fn non_negative(tokens: i32) -> u64 {
-    u64::try_from(tokens).unwrap_or(0)
-}
-
-/// Anthropic reports the 1-hour share of `cache_creation_input_tokens`
-/// separately; it is carried in the retained provider usage.
-fn one_hour_cache_writes(usage: &UsageMetadata) -> u64 {
-    let Some(provider_usage) = usage.provider_usage.as_ref() else {
-        return 0;
-    };
-    provider_usage
-        .get("cache_creation_input_tokens_1h")
-        .or_else(|| provider_usage.pointer("/cache_creation/ephemeral_1h_input_tokens"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0)
-}
-
 /// Strips transport prefixes and suffixes so a served identifier matches the catalog.
 fn canonical_model_id(model: &str) -> String {
     let lowered = model.trim().to_ascii_lowercase();
@@ -1059,6 +1829,23 @@ fn standard_catalog() -> PricingCatalog {
     const GEMINI_LONG: u64 = 200_001;
     // OpenAI's long-context rates apply above 272K input tokens.
     const OPENAI_LONG: u64 = 272_001;
+    // GPT-6 cache writes bill 1.25× input (30-minute TTL) or 2.5× input (12-hour TTL); above
+    // 272K input tokens the whole request pays 2× the input and cache rates and 1.5× output.
+    let gpt_6 = |model: &str, input: f64, output: f64, cache_read: f64| {
+        ModelPrice::new(
+            OpenAI,
+            model,
+            ModelRates::new(input, output)
+                .with_cache_read(cache_read)
+                .with_cache_writes(input * 1.25, input * 2.5),
+        )
+        .with_long_context(
+            OPENAI_LONG,
+            ModelRates::new(input * 2.0, output * 1.5)
+                .with_cache_read(cache_read * 2.0)
+                .with_cache_writes(input * 2.5, input * 5.0),
+        )
+    };
     // xAI bills every token of a request at the long-context rate once the prompt
     // reaches 200K tokens.
     const XAI_LONG: u64 = 200_000;
@@ -1120,20 +1907,18 @@ fn standard_catalog() -> PricingCatalog {
         gemini("gemini-embedding-2", 0.20, 0.0, 0.20),
         gemini("gemini-embedding-001", 0.15, 0.0, 0.15),
         // ── OpenAI ──
-        // https://developers.openai.com/api/docs/pricing, retrieved 2026-11-17: "Short
-        // context: ≤272K input tokens. Long context: >272K input tokens."
-        openai("gpt-6-astra", 10.00, 50.00, 1.00)
-            .with_long_context(OPENAI_LONG, ModelRates::new(20.00, 75.00).with_cache_read(2.00)),
-        openai("gpt-6.1-sol", 2.00, 10.00, 0.10)
-            .with_long_context(OPENAI_LONG, ModelRates::new(4.00, 15.00).with_cache_read(0.20)),
-        openai("gpt-6.1-terra", 1.00, 5.00, 0.05)
-            .with_long_context(OPENAI_LONG, ModelRates::new(2.00, 7.50).with_cache_read(0.10)),
-        openai("gpt-6-sol", 2.00, 10.00, 0.20)
-            .with_long_context(OPENAI_LONG, ModelRates::new(4.00, 15.00).with_cache_read(0.40)),
-        openai("gpt-6-luna", 0.10, 0.50, 0.01)
-            .with_long_context(OPENAI_LONG, ModelRates::new(0.20, 0.75).with_cache_read(0.02)),
-        openai("gpt-6-cyber", 20.00, 100.00, 2.00)
-            .with_long_context(OPENAI_LONG, ModelRates::new(40.00, 150.00).with_cache_read(4.00)),
+        // https://developers.openai.com/api/docs/pricing, retrieved 2026-12-18: "Short
+        // context: ≤272K input tokens. Long context: >272K input tokens." Rate cards in
+        // `standard_rate_cards` price the other tiers.
+        gpt_6("gpt-6.3-astra", 8.00, 40.00, 0.40),
+        gpt_6("gpt-6.2-astra", 8.00, 40.00, 0.40),
+        gpt_6("gpt-6-astra", 10.00, 50.00, 1.00),
+        gpt_6("gpt-6.2-sol", 2.00, 10.00, 0.10),
+        gpt_6("gpt-6.1-sol", 2.00, 10.00, 0.10),
+        gpt_6("gpt-6.1-terra", 1.00, 5.00, 0.05),
+        gpt_6("gpt-6-sol", 2.00, 10.00, 0.20),
+        gpt_6("gpt-6-luna", 0.10, 0.50, 0.01),
+        gpt_6("gpt-6-cyber", 20.00, 100.00, 2.00),
         openai("gpt-5.6", 4.00, 20.00, 0.40)
             .with_long_context(OPENAI_LONG, ModelRates::new(8.00, 30.00).with_cache_read(0.80)),
         openai("gpt-5.6-sol", 4.00, 20.00, 0.40)
@@ -1205,14 +1990,17 @@ fn standard_catalog() -> PricingCatalog {
         claude("claude-haiku-3-5", 0.80, 4.0, 0.08, 1.0, 1.60),
         claude("claude-3-5-haiku", 0.80, 4.0, 0.08, 1.0, 1.60),
         // ── DeepSeek ──
-        // Source: https://api-docs.deepseek.com/quick_start/pricing, retrieved 2026-10-11.
+        // Source: https://api-docs.deepseek.com/quick_start/pricing, retrieved 2026-12-18.
         // Peak rates (cache miss, cache hit, output); "Peak hours are 01:00 - 04:00 and
         // 06:00 - 10:00 UTC, Monday through Friday" and "Off-peak rates are half of the
-        // peak rates". The legacy `deepseek-v4-flash` is "billed at the Flash price";
-        // `deepseek-chat` and `deepseek-reasoner` are no longer listed and stay unpriced.
+        // peak rates". The legacy `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp`
+        // are "billed at the Flash price"; `deepseek-chat` and `deepseek-reasoner` are no
+        // longer listed and stay unpriced.
         cached(DeepSeek, "deepseek-flash", 0.30, 1.20, 0.006)
             .with_off_peak(deepseek_off_peak.clone()),
         cached(DeepSeek, "deepseek-v4-flash", 0.30, 1.20, 0.006)
+            .with_off_peak(deepseek_off_peak.clone()),
+        cached(DeepSeek, "deepseek-v4-flash-vision-exp", 0.30, 1.20, 0.006)
             .with_off_peak(deepseek_off_peak.clone()),
         cached(DeepSeek, "deepseek-v4-pro", 1.32, 3.96, 0.044).with_off_peak(deepseek_off_peak),
         // ── Groq ──
@@ -1335,7 +2123,10 @@ fn standard_catalog() -> PricingCatalog {
         ("gemini-2.5-pro", GEMINI_MAX_OUTPUT),
         ("gemini-2.5-flash", GEMINI_MAX_OUTPUT),
         ("gemini-2.5-flash-lite", GEMINI_MAX_OUTPUT),
+        ("gpt-6.3-astra", 128_000),
+        ("gpt-6.2-astra", 128_000),
         ("gpt-6-astra", 128_000),
+        ("gpt-6.2-sol", 128_000),
         ("gpt-6.1-sol", 128_000),
         ("gpt-6.1-terra", 128_000),
         ("gpt-6-sol", 128_000),
@@ -1371,6 +2162,7 @@ fn standard_catalog() -> PricingCatalog {
         ("gpt-4o-mini", 16_384),
         ("deepseek-flash", 393_216),
         ("deepseek-v4-flash", 393_216),
+        ("deepseek-v4-flash-vision-exp", 393_216),
         ("deepseek-v4-pro", 393_216),
         ("gpt-oss-120b", 65_536),
         ("gpt-oss-20b", 65_536),
@@ -1449,7 +2241,10 @@ fn standard_catalog() -> PricingCatalog {
         ("gemini-2.5-pro", GEMINI_INPUT),
         ("gemini-2.5-flash", GEMINI_INPUT),
         ("gemini-2.5-flash-lite", GEMINI_INPUT),
+        ("gpt-6.3-astra", 922_000),
+        ("gpt-6.2-astra", 922_000),
         ("gpt-6-astra", 922_000),
+        ("gpt-6.2-sol", 922_000),
         ("gpt-6.1-sol", 922_000),
         ("gpt-6.1-terra", 922_000),
         ("gpt-6-sol", 922_000),
@@ -1483,6 +2278,7 @@ fn standard_catalog() -> PricingCatalog {
         ("o4-mini", 200_000),
         ("deepseek-flash", 1_000_000),
         ("deepseek-v4-flash", 1_000_000),
+        ("deepseek-v4-flash-vision-exp", 1_000_000),
         ("deepseek-v4-pro", 1_000_000),
         ("gpt-oss-120b", 131_072),
         ("gpt-oss-20b", 131_072),
@@ -1527,13 +2323,136 @@ fn standard_catalog() -> PricingCatalog {
             Some((_, tokens)) => price.with_context_window(*tokens),
             None => price,
         })
-        .collect();
+        .collect::<Vec<_>>();
     PricingCatalog {
         version: PRICING_EFFECTIVE_DATE.to_string(),
+        cards: standard_rate_cards(&prices),
         prices,
         fees: standard_fees(),
         units: standard_unit_prices(),
     }
+}
+
+/// Published tier, background, regional and per-minute prices, verified on 2026-12-18.
+fn standard_rate_cards(prices: &[ModelPrice]) -> Vec<RateCard> {
+    use PriceTier::{Batch, Flex, Priority, Ultrafast};
+    use PriceVendor::{Google, OpenAI};
+
+    // A card's standard tier is the model's standard price, so the two never disagree.
+    let card = |model: &str, configure: &dyn Fn(RateCard) -> RateCard| {
+        prices
+            .iter()
+            .find(|price| price.model == model)
+            .cloned()
+            .map(|price| configure(RateCard::new(price)))
+    };
+    const OPENAI_LONG: u64 = 272_001;
+
+    // https://developers.openai.com/api/docs/pricing, retrieved 2026-12-18. Fast is the
+    // `priority` service tier. Background windows apply to Standard processing on 6.3 Astra,
+    // 6.2 Astra, 6.2 Sol, 6.1 Terra and 6 Luna. Regional processing and data residency add
+    // 10% on models released on or after 2026-03-05. Ultrafast is 3× Standard on 6.2 Astra
+    // and Sol through 2027-02-28 and 6× from 2027-03-01; 6× on 6 Astra and 6.1 Sol. Flex
+    // is not offered on 6.2 or 6.3.
+    let ultrafast_change = NaiveDate::from_ymd_opt(2027, 3, 1).unwrap_or(NaiveDate::MAX);
+    let openai = |card: RateCard| card.with_tier(Priority, 2.0).with_regional_uplift(1.1);
+    let background = |card: RateCard| {
+        card.with_background_discount(BackgroundWindow::TwoHours, 0.7)
+            .with_background_discount(BackgroundWindow::EightHours, 0.6)
+    };
+    let promoted_ultrafast = |card: RateCard| {
+        card.with_tier(Ultrafast, 3.0).with_tier_from(Ultrafast, ultrafast_change, 6.0)
+    };
+    let mut cards: Vec<RateCard> = [
+        card("gpt-6.3-astra", &|card: RateCard| {
+            background(openai(card).with_tier(Batch, 0.5)).with_audio_input_tokens_per_minute(1_200)
+        }),
+        card("gpt-6.2-astra", &|card: RateCard| {
+            background(promoted_ultrafast(openai(card)).with_tier(Batch, 0.5))
+        }),
+        card("gpt-6.2-sol", &|card: RateCard| {
+            background(promoted_ultrafast(openai(card)).with_tier(Batch, 0.5))
+        }),
+        card("gpt-6-astra", &|card: RateCard| {
+            openai(card).with_tier(Ultrafast, 6.0).with_tier(Batch, 0.5).with_tier(Flex, 0.5)
+        }),
+        card("gpt-6.1-sol", &|card: RateCard| {
+            openai(card).with_tier(Ultrafast, 6.0).with_tier(Batch, 0.5).with_tier(Flex, 0.5)
+        }),
+        card("gpt-6-sol", &|card: RateCard| {
+            openai(card).with_tier(Batch, 0.5).with_tier(Flex, 0.5)
+        }),
+        card("gpt-6.1-terra", &|card: RateCard| {
+            background(openai(card).with_tier(Batch, 0.5).with_tier(Flex, 0.5))
+        }),
+        card("gpt-6-luna", &|card: RateCard| {
+            background(openai(card).with_tier(Batch, 0.5).with_tier(Flex, 0.5))
+        }),
+        // https://aistudio.google.com/docs/pricing, retrieved 2026-12-18: priority 1.8×, batch
+        // and flex 0.5× on Gemini 4.
+        card("gemini-4-hydrogen", &gemini_4),
+        card("gemini-4-neon", &gemini_4),
+        card("gemini-4-carbon", &gemini_4),
+        card("gemini-4-argon", &gemini_4),
+        // https://platform.claude.com/docs/en/about-claude/pricing, retrieved 2026-12-18:
+        // `speed: "fast"` bills Opus 5.5 at $8/$40 and Fable 5.2 at $16/$80, twice the
+        // standard rates; Message Batches bill 50%. Fast-mode cache rates are not published;
+        // the card scales them with the base rates.
+        card("claude-opus-5-5", &|card: RateCard| {
+            card.with_tier(Priority, 2.0).with_tier(Batch, 0.5)
+        }),
+        card("claude-fable-5-2", &|card: RateCard| {
+            card.with_tier(Priority, 2.0).with_tier(Batch, 0.5)
+        }),
+        card("claude-sonnet-5-5", &|card: RateCard| card.with_tier(Batch, 0.5)),
+        card("claude-haiku-5-5", &|card: RateCard| card.with_tier(Batch, 0.5)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    cards.extend([
+        // OpenAI Decisions (OpenAI blog, 2026-10-22): input $0.10, cached $0.01, cache writes
+        // charged, no output charge; the regional premium and long-context multipliers apply.
+        RateCard::new(
+            ModelPrice::new(
+                OpenAI,
+                "gpt-6-luna",
+                ModelRates::new(0.10, 0.0).with_cache_read(0.01).with_cache_writes(0.125, 0.25),
+            )
+            .with_long_context(
+                OPENAI_LONG,
+                ModelRates::new(0.20, 0.0).with_cache_read(0.02).with_cache_writes(0.25, 0.50),
+            ),
+        )
+        .for_provider("openai-decisions")
+        .with_regional_uplift(1.1),
+        // GPT-Live sessions (https://developers.openai.com/api/docs/guides/live): $0.05 per
+        // active minute and $0.02 per standby minute, billed per second; the Responses calls a
+        // session makes are billed separately.
+        RateCard::session(OpenAI, "gpt-live-1.1", DurationRates::per_minute(0.05, 0.02)),
+        RateCard::session(OpenAI, "gpt-live-1", DurationRates::per_minute(0.05, 0.02)),
+        // Gemini Decisions (https://aistudio.google.com/docs/pricing and
+        // https://cloud.google.com/model-garden/pricing): $0.10 per million input tokens,
+        // output not billed, no caching discount. Decision 2 on Google Cloud: $0.11 on `us` and
+        // `eu`, Priority PayGo $0.18 global and $0.198 on `us` and `eu`.
+        RateCard::new(ModelPrice::new(Google, "gemini-decision-2", ModelRates::new(0.10, 0.0)))
+            .with_tier(Priority, 1.8)
+            .with_regional_uplift(1.1),
+        RateCard::new(ModelPrice::new(Google, "gemini-decision-1", ModelRates::new(0.10, 0.0))),
+    ]);
+    cards
+}
+
+/// Gemini 4 tiers, and the cache writes Google bills from 2027-01-12 (1.25× input, with a
+/// five-minute TTL; reads stay at 0.05× input).
+fn gemini_4(card: RateCard) -> RateCard {
+    let effective = NaiveDate::from_ymd_opt(2027, 1, 12).unwrap_or(NaiveDate::MAX);
+    let rates = card.standard.rates_for(0, effective);
+    let writes = rates.input * 1.25;
+    card.with_tier(PriceTier::Priority, 1.8)
+        .with_tier(PriceTier::Flex, 0.5)
+        .with_tier(PriceTier::Batch, 0.5)
+        .with_rates_from(effective, rates.with_cache_writes(writes, writes))
 }
 
 /// Published per-unit prices, verified on 2026-10-31.
@@ -1745,7 +2664,7 @@ mod tests {
         // Every model with a recorded window is priced, so none is silently dropped.
         let recorded =
             catalog.prices().iter().filter(|p| p.context_window_tokens.is_some()).count();
-        assert_eq!(recorded, 103);
+        assert_eq!(recorded, 107);
     }
 
     #[test]
@@ -2152,5 +3071,445 @@ mod tests {
             assert_eq!(price.rates.cache_write_5m, vendor.cache_write_5m, "{}", price.model);
             assert_eq!(price.rates.cache_write_1h, vendor.cache_write_1h, "{}", price.model);
         }
+    }
+
+    fn on(year: i32, month: u32, day: u32) -> DateTime<Utc> {
+        NaiveDate::from_ymd_opt(year, month, day)
+            .and_then(|date| date.and_hms_opt(12, 0, 0))
+            .map(|naive| naive.and_utc())
+            .unwrap()
+    }
+
+    fn card(provider: &str, model: &str) -> &'static RateCard {
+        PricingCatalog::standard()
+            .rate_card(Some(provider), model)
+            .unwrap_or_else(|| panic!("{provider}/{model} should have a rate card"))
+    }
+
+    /// `(input, cached, output, write 30 m or 5 m, write 12 h or 1 h)` per million tokens.
+    fn rates_of(rates: ModelRates) -> [f64; 5] {
+        [rates.input, rates.cache_read, rates.output, rates.cache_write_5m, rates.cache_write_1h]
+    }
+
+    fn assert_rates(actual: Option<ModelRates>, expected: [f64; 5], what: &str) {
+        let actual = rates_of(actual.unwrap_or_else(|| panic!("{what} should be priced")));
+        for (got, want) in actual.iter().zip(expected) {
+            assert!((got - want).abs() < 1e-9, "{what}: {actual:?} != {expected:?}");
+        }
+    }
+
+    fn tier(tier: PriceTier, at: DateTime<Utc>) -> PriceContext {
+        PriceContext::new().with_tier(tier).priced_at(at)
+    }
+
+    /// The published `gpt-6.3-astra` table (spec 3.8 §7.5; developers.openai.com pricing,
+    /// 2026-12-18), short and long context.
+    #[test]
+    fn gpt_6_3_astra_matches_the_published_rate_card() {
+        let astra = card("openai", "gpt-6.3-astra");
+        let now = on(2026, 12, 18);
+        let short = 272_000;
+        let long = 272_001;
+        for (context, prompt, expected, what) in [
+            (tier(PriceTier::Standard, now), short, [8.00, 0.40, 40.00, 10.00, 20.00], "std short"),
+            (tier(PriceTier::Standard, now), long, [16.00, 0.80, 60.00, 20.00, 40.00], "std long"),
+            (tier(PriceTier::Priority, now), short, [16.00, 0.80, 80.00, 20.00, 40.00], "fast"),
+            (
+                tier(PriceTier::Priority, now),
+                long,
+                [32.00, 1.60, 120.00, 40.00, 80.00],
+                "fast long",
+            ),
+            (tier(PriceTier::Batch, now), short, [4.00, 0.20, 20.00, 5.00, 10.00], "batch"),
+            (tier(PriceTier::Batch, now), long, [8.00, 0.40, 30.00, 10.00, 20.00], "batch long"),
+        ] {
+            assert_rates(astra.rates_for(prompt, &context), expected, what);
+        }
+        // Flex and Ultrafast are not offered on 6.3, so their cost is unknown.
+        assert!(astra.rates_for(1, &tier(PriceTier::Flex, now)).is_none());
+        assert!(astra.rates_for(1, &tier(PriceTier::Ultrafast, now)).is_none());
+        // Audio bills 1,200 tokens per minute.
+        assert_eq!(astra.audio_input_tokens(90_000), Some(1_800));
+        // The catalog's standard price is the card's standard tier.
+        let catalog = PricingCatalog::standard();
+        assert_eq!(catalog.lookup(Some("openai"), "gpt-6.3-astra"), Some(astra.standard()));
+    }
+
+    /// The GPT-6 family table: Fast 2×, Ultrafast 3× (6× from 2027-03-01) on 6.2 Astra and
+    /// Sol, Ultrafast 6× on 6 Astra and 6.1 Sol, Batch and Flex 0.5×.
+    #[test]
+    fn gpt_6_family_tiers_match_the_published_table() {
+        let december = on(2026, 12, 18);
+        let march = on(2027, 3, 1);
+        let rows: &[(&str, PriceTier, DateTime<Utc>, [f64; 5])] = &[
+            ("gpt-6.2-astra", PriceTier::Standard, december, [8.0, 0.40, 40.0, 10.0, 20.0]),
+            ("gpt-6.2-astra", PriceTier::Priority, december, [16.0, 0.80, 80.0, 20.0, 40.0]),
+            ("gpt-6.2-astra", PriceTier::Ultrafast, december, [24.0, 1.20, 120.0, 30.0, 60.0]),
+            (
+                "gpt-6.2-astra",
+                PriceTier::Ultrafast,
+                on(2027, 2, 28),
+                [24.0, 1.20, 120.0, 30.0, 60.0],
+            ),
+            ("gpt-6.2-astra", PriceTier::Ultrafast, march, [48.0, 2.40, 240.0, 60.0, 120.0]),
+            ("gpt-6.2-astra", PriceTier::Batch, december, [4.0, 0.20, 20.0, 5.0, 10.0]),
+            ("gpt-6-astra", PriceTier::Standard, december, [10.0, 1.00, 50.0, 12.5, 25.0]),
+            ("gpt-6-astra", PriceTier::Priority, december, [20.0, 2.00, 100.0, 25.0, 50.0]),
+            ("gpt-6-astra", PriceTier::Ultrafast, december, [60.0, 6.00, 300.0, 75.0, 150.0]),
+            ("gpt-6-astra", PriceTier::Batch, december, [5.0, 0.50, 25.0, 6.25, 12.5]),
+            ("gpt-6-astra", PriceTier::Flex, december, [5.0, 0.50, 25.0, 6.25, 12.5]),
+            ("gpt-6.2-sol", PriceTier::Standard, december, [2.0, 0.10, 10.0, 2.5, 5.0]),
+            ("gpt-6.2-sol", PriceTier::Priority, december, [4.0, 0.20, 20.0, 5.0, 10.0]),
+            ("gpt-6.2-sol", PriceTier::Ultrafast, december, [6.0, 0.30, 30.0, 7.5, 15.0]),
+            ("gpt-6.2-sol", PriceTier::Ultrafast, march, [12.0, 0.60, 60.0, 15.0, 30.0]),
+            ("gpt-6.2-sol", PriceTier::Batch, december, [1.0, 0.05, 5.0, 1.25, 2.5]),
+            ("gpt-6.1-sol", PriceTier::Ultrafast, december, [12.0, 0.60, 60.0, 15.0, 30.0]),
+            ("gpt-6.1-sol", PriceTier::Flex, december, [1.0, 0.05, 5.0, 1.25, 2.5]),
+            ("gpt-6-sol", PriceTier::Priority, december, [4.0, 0.40, 20.0, 5.0, 10.0]),
+            ("gpt-6-sol", PriceTier::Batch, december, [1.0, 0.10, 5.0, 1.25, 2.5]),
+            ("gpt-6.1-terra", PriceTier::Standard, december, [1.0, 0.05, 5.0, 1.25, 2.5]),
+            ("gpt-6.1-terra", PriceTier::Priority, december, [2.0, 0.10, 10.0, 2.5, 5.0]),
+            ("gpt-6.1-terra", PriceTier::Flex, december, [0.5, 0.025, 2.5, 0.625, 1.25]),
+            ("gpt-6-luna", PriceTier::Standard, december, [0.10, 0.01, 0.50, 0.125, 0.25]),
+            ("gpt-6-luna", PriceTier::Priority, december, [0.20, 0.02, 1.00, 0.25, 0.5]),
+            ("gpt-6-luna", PriceTier::Batch, december, [0.05, 0.005, 0.25, 0.0625, 0.125]),
+        ];
+        for (model, served, at, expected) in rows {
+            let what = format!("{model} {served:?} {at}");
+            assert_rates(
+                card("openai", model).rates_for(1_000, &tier(*served, *at)),
+                *expected,
+                &what,
+            );
+        }
+        for (model, missing) in [
+            ("gpt-6.2-astra", PriceTier::Flex),
+            ("gpt-6.2-sol", PriceTier::Flex),
+            ("gpt-6-sol", PriceTier::Ultrafast),
+            ("gpt-6.1-terra", PriceTier::Ultrafast),
+        ] {
+            assert!(
+                card("openai", model).rates_for(1, &tier(missing, december)).is_none(),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_writes_bill_at_their_ttl_rate() {
+        // 12K input: 4K read from the cache, 3K written for 30 minutes, 4K for 12 hours.
+        let usage = UsageMetadata {
+            cache_read_input_token_count: Some(4_000),
+            cache_creation_input_token_count: Some(7_000),
+            provider_usage: Some(serde_json::json!({
+                "input_tokens": 12_000,
+                "input_tokens_details": {
+                    "cached_tokens": 4_000,
+                    "cache_write_tokens": 7_000,
+                    "cache_write_tokens_details": { "ttl_30m_tokens": 3_000, "ttl_12h_tokens": 4_000 }
+                },
+                "output_tokens": 1_000
+            })),
+            ..usage(12_000, 1_000)
+        };
+        let cost = PricingCatalog::standard().cost_usd(Some("openai"), "gpt-6.3-astra", &usage);
+        // 1K × $8 + 4K × $0.40 + 3K × $10 + 4K × $20 + 1K output × $40.
+        let expected = (8_000.0 + 1_600.0 + 30_000.0 + 80_000.0 + 40_000.0) / 1e6;
+        assert!((cost.unwrap() - expected).abs() < 1e-12, "{cost:?}");
+        // Anthropic's one-hour writes still bill at the one-hour rate.
+        let anthropic = UsageMetadata {
+            cache_creation_input_token_count: Some(1_000_000),
+            provider_usage: Some(serde_json::json!({
+                "cache_creation": { "ephemeral_1h_input_tokens": 400_000 }
+            })),
+            ..usage(1_000_000, 0)
+        };
+        let cost = price("anthropic", "claude-opus-5-5").cost_usd(&anthropic, today());
+        assert!((cost - (0.6 * 5.0 + 0.4 * 8.0)).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn background_windows_and_the_regional_uplift_apply_where_published() {
+        let now = on(2026, 12, 18);
+        let astra = card("openai", "gpt-6.3-astra");
+        let standard = PriceContext::new().priced_at(now);
+        let input = |context: PriceContext| astra.rates_for(1_000, &context).map(|r| r.input);
+        let close = |got: Option<f64>, want: f64| got.is_some_and(|got| (got - want).abs() < 1e-9);
+        assert!(close(input(standard.in_background(BackgroundWindow::TwoHours)), 5.6));
+        assert!(close(input(standard.in_background(BackgroundWindow::EightHours)), 4.8));
+        assert!(close(input(standard.with_regional_processing()), 8.8));
+        assert!(close(input(tier(PriceTier::Priority, now).with_regional_processing()), 17.6));
+        // Background windows discount Standard processing only.
+        assert_eq!(
+            input(tier(PriceTier::Priority, now).in_background(BackgroundWindow::TwoHours)),
+            None
+        );
+        // gpt-6-astra has no background discount.
+        let six = card("openai", "gpt-6-astra");
+        assert!(six.rates_for(1, &standard.in_background(BackgroundWindow::TwoHours)).is_none());
+        // A model without a rate card prices the standard tier only.
+        let catalog = PricingCatalog::standard();
+        let usage = usage(1_000_000, 0);
+        assert_eq!(catalog.cost_usd_with(Some("openai"), "gpt-4.1", &usage, &standard), Some(2.0));
+        assert_eq!(
+            catalog.cost_usd_with(
+                Some("openai"),
+                "gpt-4.1",
+                &usage,
+                &standard.with_regional_processing()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn decision_endpoints_bill_input_only() {
+        let catalog = PricingCatalog::standard();
+        let now = on(2026, 12, 18);
+        // 100K tokens in and out, below the 272K long-context band.
+        let usage = usage(100_000, 100_000);
+        let cost = |provider: &str, model: &str, context: PriceContext| {
+            catalog.cost_usd_with(Some(provider), model, &usage, &context.priced_at(now)).unwrap()
+        };
+        let close = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "{got} != {want}");
+        close(cost("openai-decisions", "gpt-6-luna", PriceContext::new()), 0.010);
+        close(
+            cost("openai-decisions", "gpt-6-luna", PriceContext::new().with_regional_processing()),
+            0.011,
+        );
+        // The same model on Responses bills its output.
+        close(cost("openai", "gpt-6-luna", PriceContext::new()), 0.060);
+        close(cost("gemini-decisions", "gemini-decision-2", PriceContext::new()), 0.010);
+        close(
+            cost(
+                "gemini-decisions",
+                "gemini-decision-2",
+                PriceContext::new().with_regional_processing(),
+            ),
+            0.011,
+        );
+        close(
+            cost(
+                "gemini-decisions",
+                "gemini-decision-2",
+                PriceContext::new().with_served_tier("priority"),
+            ),
+            0.018,
+        );
+        close(
+            cost(
+                "gemini-decisions",
+                "gemini-decision-2",
+                PriceContext::new().with_served_tier("priority").with_regional_processing(),
+            ),
+            0.0198,
+        );
+        close(cost("gemini-decisions", "gemini-decision-1", PriceContext::new()), 0.010);
+        let priority = PriceContext::new().with_tier(PriceTier::Priority).priced_at(now);
+        assert_eq!(
+            catalog.cost_usd_with(Some("gemini-decisions"), "gemini-decision-1", &usage, &priority),
+            None
+        );
+        // Cached input on the OpenAI Decisions endpoint and its long-context band.
+        let cached = UsageMetadata { cache_read_input_token_count: Some(100_000), ..usage.clone() };
+        close(catalog.cost_usd(Some("openai-decisions"), "gpt-6-luna", &cached).unwrap(), 0.001);
+        let decisions = card("openai-decisions", "gpt-6-luna");
+        assert_rates(
+            decisions.rates_for(300_000, &PriceContext::new()),
+            [0.20, 0.02, 0.0, 0.25, 0.50],
+            "decisions long",
+        );
+    }
+
+    #[test]
+    fn gpt_live_bills_active_and_standby_minutes() {
+        let catalog = PricingCatalog::standard();
+        let mut usage = ModalityUsage::default();
+        usage.duration_active_ms = 90_500;
+        usage.duration_standby_ms = 45_000;
+        for model in ["gpt-live-1.1", "gpt-live-1"] {
+            let receipt = Receipt::new(model, "sha256:00")
+                .with_provider("openai-live")
+                .with_usage(usage.clone());
+            // 90.5 s × $0.05/min + 45 s × $0.02/min, billed per second without rounding.
+            assert_eq!(catalog.receipt_cost_micro_usd(&receipt), Some(90_417), "{model}");
+        }
+        // A session's length is not bounded by its request.
+        let request = text_request("gpt-live-1.1", "hi");
+        assert_eq!(
+            catalog.max_cost_micro_usd(Some("openai-live"), "gpt-live-1.1", &request, None),
+            None
+        );
+        // A token-priced model has no price for session time.
+        let receipt =
+            Receipt::new("gpt-6.3-astra", "sha256:00").with_provider("openai").with_usage(usage);
+        assert_eq!(catalog.receipt_cost_micro_usd(&receipt), None);
+    }
+
+    #[test]
+    fn gemini_4_tiers_and_the_2027_cache_writes() {
+        let december = on(2026, 12, 18);
+        let after = on(2027, 1, 12);
+        for (model, served, at, expected) in [
+            ("gemini-4-carbon", PriceTier::Standard, december, [4.0, 0.20, 20.0, 4.0, 4.0]),
+            ("gemini-4-carbon", PriceTier::Priority, december, [7.2, 0.36, 36.0, 7.2, 7.2]),
+            ("gemini-4-carbon", PriceTier::Batch, december, [2.0, 0.10, 10.0, 2.0, 2.0]),
+            ("gemini-4-carbon", PriceTier::Flex, december, [2.0, 0.10, 10.0, 2.0, 2.0]),
+            ("gemini-4-carbon", PriceTier::Standard, after, [4.0, 0.20, 20.0, 5.0, 5.0]),
+            ("gemini-4-neon", PriceTier::Batch, december, [1.5, 0.075, 7.5, 1.5, 1.5]),
+            ("gemini-4-hydrogen", PriceTier::Batch, december, [0.75, 0.0375, 3.75, 0.75, 0.75]),
+            ("gemini-4-hydrogen", PriceTier::Standard, after, [1.5, 0.075, 7.5, 1.875, 1.875]),
+            ("gemini-4-argon", PriceTier::Standard, december, [4.0, 0.20, 20.0, 4.0, 4.0]),
+        ] {
+            let what = format!("{model} {served:?} {at}");
+            assert_rates(
+                card("gemini", model).rates_for(1_000, &tier(served, at)),
+                expected,
+                &what,
+            );
+        }
+        assert!(
+            card("gemini", "gemini-4-carbon")
+                .rates_for(1, &tier(PriceTier::Ultrafast, december))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn claude_fast_mode_and_batches() {
+        let now = on(2026, 12, 18);
+        for (model, served, expected) in [
+            ("claude-opus-5-5", "fast", [8.0, 0.40, 40.0, 10.0, 16.0]),
+            ("claude-fable-5-2", "fast", [16.0, 0.40, 80.0, 20.0, 32.0]),
+            ("claude-opus-5-5", "batch", [2.0, 0.10, 10.0, 2.5, 4.0]),
+            ("claude-sonnet-5-5", "batch", [1.0, 0.05, 5.0, 1.25, 2.0]),
+            ("claude-haiku-5-5", "batch", [0.05, 0.005, 0.25, 0.0625, 0.10]),
+            ("claude-fable-5-2", "batch", [4.0, 0.10, 20.0, 5.0, 8.0]),
+        ] {
+            let context = PriceContext::new().with_served_tier(served).priced_at(now);
+            assert_rates(card("anthropic", model).rates_for(1_000, &context), expected, model);
+        }
+        let fast = PriceContext::new().with_served_tier("fast").priced_at(now);
+        assert!(card("anthropic", "claude-sonnet-5-5").rates_for(1, &fast).is_none());
+        // Bedrock bills Anthropic's list price, cards included.
+        assert_eq!(card("bedrock", "claude-opus-5-5").model(), "claude-opus-5-5");
+    }
+
+    #[test]
+    fn rate_cards_resolve_snapshots_and_restricted_providers() {
+        let catalog = PricingCatalog::standard();
+        assert_eq!(card("openai", "gpt-6.3-astra-2026-12-11").model(), "gpt-6.3-astra");
+        assert_eq!(card("azure-openai", "gpt-6.2-sol").model(), "gpt-6.2-sol");
+        assert!(catalog.rate_card(Some("groq"), "gpt-6.3-astra").is_none());
+        assert!(catalog.rate_card(Some("openai"), "gpt-6.3-astra-pro").is_none());
+        // gpt-live-1 is not a dated alias of gpt-live-1.1, nor the reverse.
+        assert_eq!(card("openai-live", "gpt-live-1").model(), "gpt-live-1");
+        // The Decisions card prices only its endpoint; elsewhere the general card applies.
+        assert_eq!(card("openai-decisions", "gpt-6-luna").provider(), Some("openai-decisions"));
+        assert_eq!(card("openai", "gpt-6-luna").provider(), None);
+        assert_eq!(catalog.rate_card(None, "gpt-6-luna").map(RateCard::provider), Some(None));
+        // Every unrestricted token card's standard tier is the model's standard price.
+        for card in catalog.rate_cards() {
+            if card.provider().is_some() || card.duration_rates().is_some() {
+                continue;
+            }
+            if let Some(price) = catalog.lookup(None, card.model()) {
+                assert_eq!(price, card.standard(), "{}", card.model());
+            }
+        }
+        // A served tier from the dated snapshot prices at that tier: 100K × $16.
+        let usage = usage(100_000, 0);
+        let fast = PriceContext::new().with_served_tier("priority");
+        let cost = catalog.cost_usd_with(Some("openai"), "gpt-6.3-astra-2026-12-11", &usage, &fast);
+        assert!((cost.unwrap() - 1.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn with_price_keeps_a_card_in_step_and_with_rate_card_replaces() {
+        let rates = |input| ModelRates::new(input, input * 4.0);
+        let price = |input| ModelPrice::new(PriceVendor::OpenAI, "m", rates(input));
+        let catalog = PricingCatalog::new("t")
+            .with_rate_card(RateCard::new(price(1.0)).with_tier(PriceTier::Batch, 0.5))
+            .with_rate_card(RateCard::new(price(1.0)).with_tier(PriceTier::Batch, 0.25))
+            .with_rate_card(RateCard::new(price(9.0)).for_provider("p"))
+            .with_price(price(2.0));
+        assert_eq!(catalog.rate_cards().len(), 2);
+        let batch = PriceContext::new().with_tier(PriceTier::Batch);
+        let usage = usage(1_000_000, 0);
+        assert_eq!(catalog.cost_usd_with(Some("openai"), "m", &usage, &batch), Some(0.5));
+        // The restricted card keeps its own standard tier.
+        assert_eq!(catalog.cost_usd_with(Some("p"), "m", &usage, &PriceContext::new()), Some(9.0));
+    }
+
+    #[test]
+    fn cost_caps_bound_every_current_generation_model() {
+        let catalog = PricingCatalog::standard();
+        let request = text_request("m", &"word ".repeat(1_000));
+        for (provider, model) in [
+            ("openai", "gpt-6.3-astra"),
+            ("openai", "gpt-6.3-astra-2026-12-11"),
+            ("openai-responses", "gpt-6.2-astra"),
+            ("openai", "gpt-6.2-sol"),
+            ("openai", "gpt-6-astra"),
+            ("openai", "gpt-6.1-sol"),
+            ("openai", "gpt-6.1-terra"),
+            ("openai", "gpt-6-sol"),
+            ("openai", "gpt-6-luna"),
+            ("openai", "gpt-6-cyber"),
+            ("openai-decisions", "gpt-6-luna"),
+            ("gemini-decisions", "gemini-decision-1"),
+            ("gemini-decisions", "gemini-decision-2"),
+            ("gemini", "gemini-4-hydrogen"),
+            ("gemini", "gemini-4-neon"),
+            ("gemini", "gemini-4-carbon"),
+            ("anthropic", "claude-fable-5-2"),
+            ("anthropic", "claude-opus-5-5"),
+            ("anthropic", "claude-sonnet-5-5"),
+            ("anthropic", "claude-haiku-5-5"),
+            ("deepseek", "deepseek-flash"),
+            ("deepseek", "deepseek-v4-pro"),
+            ("deepseek", "deepseek-v4-flash-vision-exp"),
+        ] {
+            let bound = catalog.max_cost_micro_usd(Some(provider), model, &request, None);
+            assert!(bound.is_some_and(|bound| bound > 1), "{provider}/{model} is unbounded");
+        }
+        assert_eq!(
+            price("deepseek", "deepseek-v4-flash-vision-exp").rates,
+            price("deepseek", "deepseek-flash").rates
+        );
+    }
+
+    #[test]
+    fn the_cost_bound_is_taken_at_the_requested_tier() {
+        let catalog = PricingCatalog::standard();
+        let with_tier = |namespace: &str, tier: &str| {
+            let mut request = text_request("gpt-6.3-astra", &"word ".repeat(1_000));
+            let mut extensions = serde_json::Map::new();
+            extensions.insert(namespace.to_string(), serde_json::json!({ "service_tier": tier }));
+            request.config = Some(adk_core::GenerateContentConfig {
+                extensions,
+                max_output_tokens: Some(1_000),
+                ..Default::default()
+            });
+            request
+        };
+        let bound = |request: &LlmRequest| {
+            catalog.max_cost_micro_usd(Some("openai"), "gpt-6.3-astra", request, Some(1_000))
+        };
+        let standard = bound(&with_tier("openai", "default")).unwrap();
+        let priority = bound(&with_tier("openai", "priority")).unwrap();
+        let batch = bound(&with_tier("adk", "batch")).unwrap();
+        assert_eq!(bound(&with_tier("openai", "auto")), Some(standard));
+        assert!(priority.abs_diff(2 * standard) <= 2, "{priority} vs {standard}");
+        assert!(batch.abs_diff(standard / 2) <= 2, "{batch} vs {standard}");
+        // A tier 6.3 does not offer cannot be bounded.
+        assert_eq!(bound(&with_tier("openai", "flex")), None);
+        // Output on a decision endpoint is free, so no output cap is needed.
+        let request = text_request("gemini-decision-2", "is this spam?");
+        assert!(
+            catalog
+                .max_cost_micro_usd(Some("gemini-decisions"), "gemini-decision-2", &request, None)
+                .is_some()
+        );
     }
 }

@@ -970,11 +970,13 @@ returns that verification date (`PRICING_EFFECTIVE_DATE`).
 |------|-----------|
 | Cached tokens | `prompt_token_count` includes cache reads and writes; each prompt token is billed once, at the uncached, cache-read or cache-write rate |
 | Anthropic cache writes | The 1-hour share of `cache_creation_input_tokens` bills at the 1-hour rate, the rest at the 5-minute rate |
+| OpenAI cache writes | `input_tokens_details.cache_write_tokens` bills at the write rate: the `ttl_12h_tokens` share at 2.5× input, the rest (30 minutes) at 1.25× input on the GPT-6 family |
 | Long context | Gemini Pro models (over 200K), OpenAI GPT-6, GPT-5.6, GPT-5.5 and GPT-5.4 (over 272K), Claude Haiku 5.5 (over 100K) and Muse Ember (over 200K) switch the whole request to the long-context rates |
-| Dated aliases | `gpt-4.1-2025-04-14`, `claude-sonnet-4-5-20250929`, `claude-sonnet-4-5@20250929` and `us.anthropic.claude-sonnet-4-5-20250929-v1:0` resolve to the listed model |
+| Service tier | Models with a rate card are priced at the tier the provider reports serving (OpenAI `service_tier`, Anthropic `usage.speed`); see [Rate cards](#rate-cards) |
+| Dated aliases | `gpt-4.1-2025-04-14`, `gpt-6.3-astra-2026-12-11`, `claude-sonnet-4-5-20250929`, `claude-sonnet-4-5@20250929` and `us.anthropic.claude-sonnet-4-5-20250929-v1:0` resolve to the listed model |
 | Billing provider | A vendor's list price applies only to providers that bill it at that price; an OpenAI model name served by another gateway stays unpriced |
 | Gemini | `gemini-3.7-flash` is deprecated and its requests are reported as `gemini-3.8-flash`; both are priced at the Gemini 3.8 Flash rates, which change on 2027-01-01. Gemini 4 Carbon and Argon rates change on 2026-12-01 |
-| DeepSeek | `deepseek-flash` (and the deprecated `deepseek-v4-flash` alias) and `deepseek-v4-pro` at peak rates during 01:00–04:00 and 06:00–10:00 UTC on weekdays, half price otherwise; Chinese public holidays bill at peak; `deepseek-chat` and `deepseek-reasoner` are unpriced |
+| DeepSeek | `deepseek-flash` (and the legacy `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` names, billed at the Flash price) and `deepseek-v4-pro` at peak rates during 01:00–04:00 and 06:00–10:00 UTC on weekdays, half price otherwise; Chinese public holidays bill at peak; `deepseek-chat` and `deepseek-reasoner` are unpriced |
 | Groq | GPT-OSS and Qwen models at Groq's published rates; models Groq prices only on request (Llama, MiniMax) stay unpriced |
 | xAI | Grok models, with the whole request at the long-context rate once the prompt reaches 200K tokens |
 | Mistral | Current models and their `-latest` aliases, with `mistral-large-latest` at the Mistral Large 4 rate; retired dated ids stay unpriced |
@@ -998,6 +1000,73 @@ fn main() {
     // 600K × $0.30 + 400K × $0.03 + 200K × $2.50 per million tokens.
     assert!((cost.unwrap() - 0.692).abs() < 1e-9);
     assert_eq!(catalog.version(), PRICING_EFFECTIVE_DATE);
+}
+```
+
+### Rate cards
+
+A `RateCard` prices a model beyond its standard rates: service tiers as multipliers keyed by the
+tier served, the long-context band, cache writes by TTL, background-window discounts, the
+regional-processing uplift and per-minute session prices. `PricingCatalog::cost_usd_with` and
+`PricingCatalog::receipt_cost_micro_usd` consult a model's card before its `ModelPrice`, and
+`PricingCatalog::max_cost_micro_usd` bounds a request at the tier it asks for in
+`extensions["openai"]["service_tier"]` or `extensions["adk"]["service_tier"]`. A tier, window or
+uplift a card does not list leaves the cost `None`.
+
+| Model | Tiers over standard | Other |
+|-------|---------------------|-------|
+| `gpt-6.3-astra` | priority (Fast) 2×, batch 0.5× | background `2h` 0.7×, `8h` 0.6×; regional 1.1×; audio at 1,200 tokens per minute |
+| `gpt-6.2-astra`, `gpt-6.2-sol` | priority 2×, ultrafast 3× (6× from 2027-03-01), batch 0.5× | background `2h` 0.7×, `8h` 0.6×; regional 1.1× |
+| `gpt-6-astra`, `gpt-6.1-sol` | priority 2×, ultrafast 6×, batch and flex 0.5× | regional 1.1× |
+| `gpt-6-sol` | priority 2×, batch and flex 0.5× | regional 1.1× |
+| `gpt-6.1-terra`, `gpt-6-luna` | priority 2×, batch and flex 0.5× | background `2h` 0.7×, `8h` 0.6×; regional 1.1× |
+| `gpt-6-luna` on `openai-decisions` | — | input $0.10, cached $0.01, output free; regional 1.1× |
+| `gpt-live-1.1`, `gpt-live-1` | — | $0.05 per active minute, $0.02 per standby minute |
+| `gemini-decision-2` | priority 1.8× | input $0.10, output free; regional (`us`, `eu`) 1.1× |
+| `gemini-decision-1` | — | input $0.10, output free |
+| `gemini-4-hydrogen`, `-neon`, `-carbon`, `-argon` | priority 1.8×, flex and batch 0.5× | cache writes at 1.25× input from 2027-01-12 |
+| `claude-opus-5-5`, `claude-fable-5-2` | priority (`speed: "fast"`) 2×, batch 0.5× | — |
+| `claude-sonnet-5-5`, `claude-haiku-5-5` | batch 0.5× | — |
+
+`gpt-6.3-astra` resolves to this card, published table included:
+
+| Tier | Input | Cached | Output | Write 30 m | Write 12 h |
+|------|-------|--------|--------|------------|------------|
+| Standard ≤272K | 8.00 | 0.40 | 40.00 | 10.00 | 20.00 |
+| Standard >272K | 16.00 | 0.80 | 60.00 | 20.00 | 40.00 |
+| Fast ≤272K | 16.00 | 0.80 | 80.00 | 20.00 | 40.00 |
+| Batch ≤272K | 4.00 | 0.20 | 20.00 | 5.00 | 10.00 |
+
+```rust
+use adk_core::{ModalityUsage, Receipt, UsageMetadata};
+use adk_model::pricing::{BackgroundWindow, PriceContext, PricingCatalog};
+
+fn main() {
+    let catalog = PricingCatalog::standard();
+    let usage = UsageMetadata {
+        prompt_token_count: 100_000,
+        candidates_token_count: 10_000,
+        ..Default::default()
+    };
+
+    // Served at the Fast (`priority`) tier: 100K × $16 + 10K × $80.
+    let fast = PriceContext::new().with_served_tier("priority");
+    let cost = catalog.cost_usd_with(Some("openai"), "gpt-6.3-astra-2026-12-11", &usage, &fast);
+    assert!((cost.unwrap() - 2.40).abs() < 1e-9);
+
+    // The two-hour background window is 30% below standard: 0.7 × (100K × $8 + 10K × $40).
+    let background = PriceContext::new().in_background(BackgroundWindow::TwoHours);
+    let cost = catalog.cost_usd_with(Some("openai"), "gpt-6.3-astra", &usage, &background);
+    assert!((cost.unwrap() - 0.84).abs() < 1e-9);
+
+    // A GPT-Live session bills its active and standby minutes.
+    let mut session = ModalityUsage::default();
+    session.duration_active_ms = 60_000;
+    session.duration_standby_ms = 60_000;
+    let receipt = Receipt::new("gpt-live-1.1", "sha256:00")
+        .with_provider("openai-live")
+        .with_usage(session);
+    assert_eq!(catalog.receipt_cost_micro_usd(&receipt), Some(70_000));
 }
 ```
 

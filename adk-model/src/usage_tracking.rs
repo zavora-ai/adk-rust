@@ -8,8 +8,8 @@
 //! [`adk_telemetry::record_llm_usage`]. Each provider-executed built-in tool use
 //! on a final response is logged at `info` with its kind and count.
 
-use crate::pricing::PricingCatalog;
-use adk_core::{LlmResponse, LlmResponseStream, UsageMetadata};
+use crate::pricing::{PriceContext, PricingCatalog};
+use adk_core::{LlmResponse, LlmResponseStream, ProviderEcho, UsageMetadata};
 use futures::StreamExt;
 use std::pin::Pin;
 use tracing::Span;
@@ -158,7 +158,9 @@ pub fn with_priced_usage_tracking(
 }
 
 /// Sets `provider`/`model` when absent, records the replay origin, and fills a missing cost
-/// from the catalog.
+/// from the catalog at the tier the provider reports serving: the [`ProviderEcho`]'s
+/// `service_tier`, OpenAI's `service_tier`, or Anthropic's `usage.speed`. A tier the catalog
+/// does not price is costed at the standard rate.
 pub(crate) fn attribute_and_price(response: &mut LlmResponse, provider: &str, model: &str) {
     // The client's own family and requested model, which its `retain_replayable` call names:
     // `response.provider` can be rewritten for billing (OpenCode) and `response.model` is the
@@ -178,11 +180,23 @@ pub(crate) fn attribute_and_price(response: &mut LlmResponse, provider: &str, mo
     }
     let catalog = PricingCatalog::standard();
     let provider = response.provider.as_deref();
-    usage.cost = response
-        .model
-        .as_deref()
-        .and_then(|reported| catalog.cost_usd(provider, reported, usage))
-        .or_else(|| catalog.cost_usd(provider, model, usage));
+    let metadata = response.provider_metadata.as_ref();
+    let served = ProviderEcho::of_response(metadata)
+        .and_then(|echo| echo.service_tier)
+        .or_else(|| metadata?.pointer("/openai/service_tier")?.as_str().map(str::to_string))
+        .or_else(|| usage.provider_usage.as_ref()?.get("speed")?.as_str().map(str::to_string));
+    let context = match &served {
+        Some(tier) => PriceContext::new().with_served_tier(tier),
+        None => PriceContext::new(),
+    };
+    let priced: &UsageMetadata = usage;
+    let price = |model: &str| {
+        catalog
+            .cost_usd_with(provider, model, priced, &context)
+            .or_else(|| catalog.cost_usd(provider, model, priced))
+    };
+    let cost = response.model.as_deref().and_then(price).or_else(|| price(model));
+    usage.cost = cost;
 }
 
 /// Records the GenAI response attributes of a final response on its inference span: the
