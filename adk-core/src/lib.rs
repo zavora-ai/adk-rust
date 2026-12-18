@@ -17,6 +17,7 @@
 //! - [`ToolPolicy`] / [`DeclarativePolicy`] / [`authorize_tool_call`] - The governed tool execution path
 //! - [`GovernanceControl`] - Organisation-wide kill switch
 //! - [`RunBudget`] / [`SpendLedger`] / [`ActionLedger`] - Run limits, spend caps, and at-most-once tool calls
+//! - [`Receipt`] / [`ReceiptSink`] - A record of every metered model call: models, tier, usage, cost
 //! - [`AgentId`] / [`AgentPrincipal`] / [`ActingContext`] / [`ActingConfig`] - Agent identity
 //! - [`LeaseStore`] / [`DurableRunStore`] / [`ScheduleStore`] / [`GovernanceStateStore`] -
 //!   Durable runtime contracts: fenced leases, the run queue, schedules, and freeze state
@@ -193,6 +194,9 @@ pub mod policy;
 /// Agent identity: agent identifiers, principals, and acting contexts.
 pub mod principal;
 pub mod queue_source;
+/// Receipts: what each metered model call asked for, was served, used and cost, and where
+/// receipts are stored.
+pub mod receipt;
 /// HTTP request context extracted by auth middleware.
 pub mod request_context;
 /// Model-evaluated tool approval: a reviewer that decides held calls before a person.
@@ -347,6 +351,7 @@ pub use principal::{
 pub use queue_source::{
     InMemoryQueueSource, IngressReport, QueueIngress, QueueMessage, QueueSource,
 };
+pub use receipt::{InMemoryReceiptSink, ModalityUsage, ProviderEcho, Receipt, ReceiptSink};
 pub use request_context::RequestContext;
 pub use review::{
     DEFAULT_REVIEW_TIMEOUT, MODEL_REVIEWER_PREFIX, ModelApprover, REVIEW_SOURCE, ReviewScope,

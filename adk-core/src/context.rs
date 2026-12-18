@@ -2083,6 +2083,40 @@ impl RunConfig {
     ) -> crate::ActingContext {
         self.acting.acting_context_for(app_name, agent_name, user_id)
     }
+
+    /// The receipt sinks the run's [`invocation_hooks`](Self::invocation_hooks) name
+    /// ([`InvocationHooks::receipt_sink`](crate::InvocationHooks::receipt_sink)), in hook order.
+    ///
+    /// Every model call the run's agents meter stores its [`Receipt`](crate::Receipt) in each.
+    pub fn receipt_sinks(&self) -> Vec<Arc<dyn crate::ReceiptSink>> {
+        self.invocation_hooks.iter().filter_map(|hook| hook.receipt_sink()).collect()
+    }
+
+    /// Stores the receipt of every model call the run's agents meter in `sink` as well.
+    ///
+    /// Appends an invocation hook that names `sink`, unless a hook already names it. The run
+    /// config travels into transfer targets, workflow sub-agents and agent tools, and the sink
+    /// with it.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::sync::Arc;
+    ///
+    /// use adk_core::{InMemoryReceiptSink, RunConfig};
+    ///
+    /// let sink = Arc::new(InMemoryReceiptSink::new());
+    /// let mut config = RunConfig::default();
+    /// config.add_receipt_sink(sink.clone());
+    /// config.add_receipt_sink(sink);
+    /// assert_eq!(config.receipt_sinks().len(), 1);
+    /// ```
+    pub fn add_receipt_sink(&mut self, sink: Arc<dyn crate::ReceiptSink>) {
+        if self.receipt_sinks().iter().any(|existing| Arc::ptr_eq(existing, &sink)) {
+            return;
+        }
+        self.invocation_hooks.push(Arc::new(crate::receipt::ReceiptSinkHook(sink)));
+    }
 }
 
 /// Builder for [`RunConfig`].
@@ -2286,6 +2320,14 @@ impl RunConfigBuilder {
     /// See [`RunConfig::invocation_hooks`].
     pub fn invocation_hook(mut self, hook: Arc<dyn crate::InvocationHooks>) -> Self {
         self.config.invocation_hooks.push(hook);
+        self
+    }
+
+    /// Stores the receipt of every model call the run's agents meter in `sink`.
+    ///
+    /// See [`RunConfig::add_receipt_sink`].
+    pub fn receipt_sink(mut self, sink: Arc<dyn crate::ReceiptSink>) -> Self {
+        self.config.add_receipt_sink(sink);
         self
     }
 

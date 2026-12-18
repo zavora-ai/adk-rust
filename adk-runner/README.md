@@ -186,6 +186,8 @@ fn budgeted(agent: Arc<dyn Agent>, sessions: Arc<dyn SessionService>) -> Result<
 
 When `RunConfig::spend_ledger` is set, every model call of the run — agent turns, compaction summaries (session compaction and auto-compaction), LLM routing, and MCP sampling — reserves its upper-bound cost (`Llm::max_cost_micro_usd`) before it is sent and commits its reported `UsageMetadata::cost`, keyed by app, agent, and vendor, through `adk_core::ModelCallScope`. A reservation the ledger refuses fails the call with `spend.limit_exceeded`, so a capped run never spends past its cap. `Runner::with_llm_spend_estimate` sets what an unpriced call commits when it reports no cost. See [Spend Ledger](../docs/official_docs/security/spend-ledger.md).
 
+`Runner::builder().receipt_sink(sink)` (or `Runner::with_receipt_sink`) stores an `adk_core::Receipt` for every metered model call of every run, runs started with their own `RunConfig` included; the turn-complete model event carries the same receipt at `provider_metadata["adk"]["receipt"]`. See [Receipts](../docs/official_docs/security/spend-ledger.md#receipts).
+
 ## Model History After Overlapping or Interrupted Turns
 
 - **Actual results:** late tool responses are paired with their calls before a later user turn.

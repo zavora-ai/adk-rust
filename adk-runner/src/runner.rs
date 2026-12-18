@@ -622,6 +622,8 @@ pub struct Runner {
     audit: Option<adk_core::audit_log::AuditTrail>,
     identity_source: Option<Arc<dyn adk_core::IdentitySource>>,
     subject_delegation: Option<Arc<dyn adk_core::SubjectDelegationPolicy>>,
+    /// Receipt sinks installed on every run, including runs started with their own config.
+    receipt_sinks: Vec<Arc<dyn adk_core::ReceiptSink>>,
     /// Serializes externally triggered invocations per session. The weak values prevent the
     /// per-trigger session policy from retaining one lock forever for every completed event.
     pub(crate) external_session_locks: Arc<
@@ -660,6 +662,8 @@ impl Runner {
     /// Prefer [`Runner::builder()`] for a compile-time-safe construction API.
     pub fn new(config: RunnerConfig) -> Result<Self> {
         let run_config = config.run_config.unwrap_or_default();
+        // Sinks named by the runner's own run config reach runs started with another config.
+        let receipt_sinks = run_config.receipt_sinks();
 
         // When a cache-capable model is provided but no explicit cache config,
         // use the default ContextCacheConfig to enable caching automatically.
@@ -716,6 +720,7 @@ impl Runner {
             audit: config.audit,
             identity_source: config.identity_source,
             subject_delegation: config.subject_delegation,
+            receipt_sinks,
             external_session_locks: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -775,6 +780,22 @@ impl Runner {
     /// [`RunConfig::llm_spend_estimate`] when the run's config has none. Defaults to [`LlmSpendEstimate::default`](crate::LlmSpendEstimate::default).
     pub fn with_llm_spend_estimate(mut self, estimate: crate::LlmSpendEstimate) -> Self {
         self.llm_spend_estimate = estimate;
+        self
+    }
+
+    /// Stores the [`Receipt`](adk_core::Receipt) of every model call the runner's runs meter
+    /// in `sink`.
+    ///
+    /// The runner adds the sink to each run's config
+    /// ([`RunConfig::add_receipt_sink`]), including a run started with its own config, so the
+    /// run's agents, compaction summaries, MCP sampling and agent tools store their receipts
+    /// in it. A sink in the runner's own [`RunConfig`] is installed the same way.
+    /// [`RunnerConfigBuilder::receipt_sink`](crate::RunnerConfigBuilder::receipt_sink) sets it
+    /// at build time.
+    pub fn with_receipt_sink(mut self, sink: Arc<dyn adk_core::ReceiptSink>) -> Self {
+        if !self.receipt_sinks.iter().any(|existing| Arc::ptr_eq(existing, &sink)) {
+            self.receipt_sinks.push(sink);
+        }
         self
     }
 
@@ -1053,6 +1074,9 @@ impl Runner {
         }
         if run_config.audit.is_none() {
             run_config.audit = self.audit.clone();
+        }
+        for sink in &self.receipt_sinks {
+            run_config.add_receipt_sink(Arc::clone(sink));
         }
         if !run_config.governance.iter().any(|control| control.same_as(&self.governance)) {
             run_config.governance.push(self.governance.clone());
