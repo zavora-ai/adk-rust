@@ -9,6 +9,7 @@ use super::config::{
     INPUT_MESSAGE_LIMIT, LiveAudioFormat, LiveConfig, LiveDelegationMode, LiveMessage, LiveRole,
     ResponsesBackend,
 };
+use super::decisions::DecisionSets;
 use super::events::{LiveEvent, LiveSessionInfo};
 use super::session::{LiveSession, LiveSessions, Shape};
 use super::tokens::{INPUT_TOKEN_LIMIT, estimate_tokens};
@@ -273,7 +274,8 @@ impl LiveSessions {
         transcript: &TranscriptBuffer,
     ) -> Result<LiveSession> {
         let seeded = config.clone().with_input(transcript.seed());
-        match SessionContinuation::after(previous, config, transcript) {
+        let decisions = DecisionSets::from_config(&config);
+        let session = match SessionContinuation::after(previous, config, transcript) {
             SessionContinuation::Fork { session_id, options } => {
                 match self.fork(&session_id, options).await {
                     Err(error @ RealtimeError::AuthError(_)) => Err(error),
@@ -289,7 +291,10 @@ impl LiveSessions {
                 }
             }
             continuation => self.resume(continuation).await,
-        }
+        }?;
+        // A fork does not echo the triggers it inherits, so the configuration names them.
+        session.remember_decisions(decisions);
+        Ok(session)
     }
 
     /// Downloads the recording of stored session `session_id`: a stereo WAV, the caller
@@ -307,12 +312,7 @@ impl LiveSessions {
     pub async fn download_recording(&self, session_id: &str) -> Result<Bytes> {
         check_session_id(session_id)?;
         let key = self.api_key()?;
-        let base = self.base_url();
-        let base = match base.split_once("://") {
-            Some(("wss", rest)) => format!("https://{rest}"),
-            Some(("ws", rest)) => format!("http://{rest}"),
-            _ => base.to_string(),
-        };
+        let base = self.rest_url();
         adk_core::ensure_crypto_provider();
         let client = reqwest::Client::builder()
             .timeout(RECORDING_TIMEOUT)

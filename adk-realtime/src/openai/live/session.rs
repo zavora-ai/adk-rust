@@ -20,8 +20,13 @@ use tokio_tungstenite::tungstenite::{self, Message};
 
 use super::OPENAI_LIVE_URL;
 use super::config::{LiveAudioFormat, LiveConfig, LiveDelegationMode};
-use super::events::{CloseReason, LiveContext, LiveEvent, LiveSessionInfo, LiveUsage, parse};
+use super::decisions::{DecisionSets, TranscriptTrigger, triggers_wire};
+use super::events::{
+    CloseReason, LiveContext, LiveEvent, LiveSessionInfo, LiveUsage, ParseContext, parse,
+    parse_frame,
+};
 use super::meter::LiveMeter;
+use super::sideband::EventIds;
 use super::tokens::{APPEND_TOKEN_LIMIT, estimate_tokens};
 use crate::error::{RealtimeError, Result};
 use crate::openai::session::{
@@ -126,7 +131,9 @@ impl LiveSessions {
             );
         }
         let shape = Shape { format: config.audio_format(), delegation: config.delegation().kind() };
-        self.open(&self.base_url, start, shape).await
+        let session = self.open(&self.base_url, start, shape).await?;
+        session.remember_decisions(DecisionSets::from_config(&config));
+        Ok(session)
     }
 
     fn is_residency_host(&self) -> bool {
@@ -135,6 +142,42 @@ impl LiveSessions {
     }
 
     pub(crate) async fn open(&self, url: &str, start: Value, shape: Shape) -> Result<LiveSession> {
+        let mut transport = self.socket(url).await?;
+        let started = async {
+            transport
+                .outbound
+                .send(Message::Text(start.to_string().into()))
+                .await
+                .map_err(|_| RealtimeError::SessionClosed)?;
+            await_started(&mut transport.source).await
+        };
+        let info = match timeout(STARTUP_TIMEOUT, started).await {
+            Ok(Ok(info)) => info,
+            Ok(Err(error)) => {
+                transport.abort.abort();
+                return Err(error);
+            }
+            Err(_) => {
+                transport.abort.abort();
+                return Err(RealtimeError::Timeout("waiting for session.started".into()));
+            }
+        };
+        tracing::debug!(session.id = %info.id, "gpt-live session started");
+        // The echo is authoritative, which matters for a fork that inherits its source's.
+        let shape = Shape {
+            format: info.audio_format.unwrap_or(shape.format),
+            delegation: match info.delegation_type.as_deref() {
+                Some("client") => "client",
+                Some("responses") => "responses",
+                Some("decisions") => "decisions",
+                _ => shape.delegation,
+            },
+        };
+        Ok(LiveSession::new(transport, info, shape, None))
+    }
+
+    /// Opens an authenticated socket to `url` with its writer running.
+    pub(crate) async fn socket(&self, url: &str) -> Result<Transport> {
         let key = self.api_key()?;
         adk_core::ensure_crypto_provider();
         let mut request = url
@@ -161,57 +204,24 @@ impl LiveSessions {
                         "GPT-Live handshake failed; check the network and TLS",
                     ),
                 })?;
-        let (sink, mut source) = ws.split();
+        let (sink, source) = ws.split();
         let connected = Arc::new(AtomicBool::new(true));
         let (outbound, queue) = mpsc::channel(OUTBOUND_CAPACITY);
         let (close, close_signal) = oneshot::channel();
         let writer = tokio::spawn(writer_loop(sink, queue, close_signal, Arc::clone(&connected)));
         let abort = writer.abort_handle();
-        let started = async {
-            outbound
-                .send(Message::Text(start.to_string().into()))
-                .await
-                .map_err(|_| RealtimeError::SessionClosed)?;
-            await_started(&mut source).await
-        };
-        let info = match timeout(STARTUP_TIMEOUT, started).await {
-            Ok(Ok(info)) => info,
-            Ok(Err(error)) => {
-                abort.abort();
-                return Err(error);
-            }
-            Err(_) => {
-                abort.abort();
-                return Err(RealtimeError::Timeout("waiting for session.started".into()));
-            }
-        };
-        tracing::debug!(session.id = %info.id, "gpt-live session started");
-        // The echo is authoritative, which matters for a fork that inherits its source's.
-        let shape = Shape {
-            format: info.audio_format.unwrap_or(shape.format),
-            delegation: match info.delegation_type.as_deref() {
-                Some("client") => "client",
-                Some("responses") => "responses",
-                _ => shape.delegation,
-            },
-        };
-        Ok(LiveSession {
-            info,
-            shape,
-            outbound,
-            connected,
-            close: Mutex::new(Some(close)),
-            writer: Mutex::new(Some(writer)),
-            abort,
-            source: Mutex::new(source),
-            tap: broadcast::channel(TAP_CAPACITY).0,
-            closing: AtomicBool::new(false),
-            ended: AtomicBool::new(false),
-            ending: std::sync::Mutex::new(Ending::default()),
-            meter: std::sync::OnceLock::new(),
-            delegations: std::sync::Mutex::new(VecDeque::new()),
-        })
+        Ok(Transport { outbound, connected, close, writer, abort, source })
     }
+}
+
+/// An open socket: its reader, and the queue, state and handles of its writer.
+pub(crate) struct Transport {
+    outbound: mpsc::Sender<Message>,
+    connected: Arc<AtomicBool>,
+    close: oneshot::Sender<()>,
+    writer: JoinHandle<()>,
+    abort: AbortHandle,
+    source: WsSource,
 }
 
 /// Reads frames until `session.started`, turning a startup `error` into an `Err`.
@@ -247,6 +257,9 @@ async fn await_started(source: &mut WsSource) -> Result<LiveSessionInfo> {
         }
     }
 }
+
+/// The delegation type of a sideband, which does not learn it.
+pub(crate) const UNKNOWN_DELEGATION: &str = "unknown";
 
 /// What a session fixed at startup and its commands are checked against.
 #[derive(Debug, Clone, Copy)]
@@ -288,6 +301,10 @@ pub struct LiveSession {
     meter: std::sync::OnceLock<Arc<LiveMeter>>,
     /// The delegations this session created, newest last.
     delegations: std::sync::Mutex<VecDeque<String>>,
+    /// On a sideband, the event IDs already delivered, shared by every attach.
+    sideband: Option<Arc<std::sync::Mutex<EventIds>>>,
+    /// The questions `decision.event`s answer.
+    decisions: std::sync::Mutex<DecisionSets>,
 }
 
 impl std::fmt::Debug for LiveSession {
@@ -301,9 +318,56 @@ impl std::fmt::Debug for LiveSession {
 }
 
 impl LiveSession {
+    pub(crate) fn new(
+        transport: Transport,
+        info: LiveSessionInfo,
+        shape: Shape,
+        sideband: Option<Arc<std::sync::Mutex<EventIds>>>,
+    ) -> Self {
+        let Transport { outbound, connected, close, writer, abort, source } = transport;
+        Self {
+            info,
+            shape,
+            outbound,
+            connected,
+            close: Mutex::new(Some(close)),
+            writer: Mutex::new(Some(writer)),
+            abort,
+            source: Mutex::new(source),
+            tap: broadcast::channel(TAP_CAPACITY).0,
+            closing: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            ending: std::sync::Mutex::new(Ending::default()),
+            meter: std::sync::OnceLock::new(),
+            delegations: std::sync::Mutex::new(VecDeque::new()),
+            sideband,
+            decisions: std::sync::Mutex::new(DecisionSets::default()),
+        }
+    }
+
+    /// Sets the questions `decision.event`s are read against.
+    pub(crate) fn remember_decisions(&self, sets: DecisionSets) {
+        *self.decisions.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = sets;
+    }
+
     /// The session's ID.
     pub fn id(&self) -> &str {
         &self.info.id
+    }
+
+    /// Whether this is a sideband attached to a session another transport carries
+    /// ([`LiveSideband`](super::LiveSideband)).
+    pub fn is_sideband(&self) -> bool {
+        self.sideband.is_some()
+    }
+
+    fn refuse_audio_on_sideband(&self) -> Result<()> {
+        if self.is_sideband() {
+            return Err(RealtimeError::config(
+                "a GPT-Live sideband carries no audio; send it on the session's own transport",
+            ));
+        }
+        Ok(())
     }
 
     /// What `session.started` reported.
@@ -341,8 +405,10 @@ impl LiveSession {
     /// # Errors
     ///
     /// [`RealtimeError::AudioFormatError`] for an empty block, one that splits a sample, or
-    /// one over a second; [`RealtimeError::SessionClosed`] once the session is closing.
+    /// one over a second; [`RealtimeError::ConfigError`] on a sideband;
+    /// [`RealtimeError::SessionClosed`] once the session is closing.
     pub async fn append_audio(&self, audio: &[u8]) -> Result<()> {
+        self.refuse_audio_on_sideband()?;
         let format = self.shape.format;
         let per_second = format.sample_rate() as usize * format.bytes_per_sample();
         if audio.is_empty()
@@ -451,8 +517,10 @@ impl LiveSession {
     /// # Errors
     ///
     /// [`RealtimeError::AudioFormatError`] for an empty clip, one that splits a sample, or
-    /// one over 30 seconds (1,920,000 characters of base64).
+    /// one over 30 seconds (1,920,000 characters of base64); [`RealtimeError::ConfigError`] on
+    /// a sideband.
     pub async fn play_fixture(&self, pcm: &[u8]) -> Result<String> {
+        self.refuse_audio_on_sideband()?;
         if pcm.is_empty() || !pcm.len().is_multiple_of(2) || pcm.len() > FIXTURE_LIMIT {
             return Err(RealtimeError::audio(
                 "a GPT-Live fixture is 1 to 720,000 whole samples (30 s) of 24 kHz PCM16",
@@ -474,17 +542,90 @@ impl LiveSession {
     ///
     /// [`RealtimeError::ConfigError`] for another delegation type or an invalid setting.
     pub async fn update_delegation(&self, delegation: &LiveDelegationMode) -> Result<String> {
-        if delegation.kind() != self.shape.delegation {
+        if self.shape.delegation != UNKNOWN_DELEGATION && delegation.kind() != self.shape.delegation
+        {
             return Err(RealtimeError::config(format!(
                 "the session uses {} delegation, which is fixed; start a new session for {} delegation",
                 self.shape.delegation,
                 delegation.kind()
             )));
         }
-        self.command(
-            json!({ "type": "session.update", "session": { "delegation": delegation.to_wire()? } }),
-        )
-        .await
+        let event_id = self
+            .command(json!({
+                "type": "session.update",
+                "session": { "delegation": delegation.to_wire()? },
+            }))
+            .await?;
+        self.decisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_delegation(delegation);
+        Ok(event_id)
+    }
+
+    /// Replaces the transcript triggers (`session.update`); an empty list removes them.
+    /// Returns the event ID [`LiveEvent::Updated`] carries.
+    ///
+    /// # Errors
+    ///
+    /// [`RealtimeError::ConfigError`] for more than two triggers, two on one transcript, or
+    /// questions Live refuses.
+    pub async fn set_triggers(&self, triggers: &[TranscriptTrigger]) -> Result<String> {
+        let event_id = self
+            .command(json!({
+                "type": "session.update",
+                "session": { "triggers": triggers_wire(triggers)? },
+            }))
+            .await?;
+        self.decisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_triggers(triggers);
+        Ok(event_id)
+    }
+
+    /// Sends DTMF tones on the SIP call this sideband is attached to, one
+    /// `transport.dtmf.send` per tone, and returns their event IDs.
+    /// [`LiveEvent::CallProgress`] reports each tone as sent.
+    ///
+    /// # Errors
+    ///
+    /// [`RealtimeError::ConfigError`] on a session that is not a sideband, since Live takes
+    /// DTMF only on a SIP call's sideband; [`RealtimeError::SessionClosed`] once it is closing.
+    pub async fn send_dtmf(&self, tones: &crate::telephony::DtmfTones) -> Result<Vec<String>> {
+        if !self.is_sideband() {
+            return Err(RealtimeError::config(
+                "GPT-Live takes DTMF on a SIP call's sideband; attach a LiveSideband to the call",
+            ));
+        }
+        let mut sent = Vec::with_capacity(tones.as_str().len());
+        for tone in tones.as_str().chars() {
+            let event = json!({ "type": "transport.dtmf.send", "event": tone.to_string() });
+            sent.push(self.command(event).await?);
+        }
+        Ok(sent)
+    }
+
+    /// Asks Live to delegate now (`response.create`), as when a trigger says the caller wants
+    /// something done that Live would otherwise answer itself. Returns the event ID.
+    /// [`ForceDelegation`](super::ForceDelegation) decides when, at most once per utterance.
+    ///
+    /// # Errors
+    ///
+    /// [`RealtimeError::SessionClosed`] once the session is closing.
+    pub async fn force_delegation(&self) -> Result<String> {
+        self.command(json!({ "type": "response.create" })).await
+    }
+
+    /// Asks Decisions the configured questions now, over the conversation so far
+    /// (`decision.create`). Returns the event's ID, new for every call since Live refuses a
+    /// reused one; the answers arrive as a [`LiveEvent::Decision`].
+    ///
+    /// # Errors
+    ///
+    /// [`RealtimeError::SessionClosed`] once the session is closing.
+    pub async fn create_decision(&self) -> Result<String> {
+        self.command(json!({ "type": "decision.create" })).await
     }
 
     /// Sends a command with a generated event ID and returns the ID.
@@ -554,7 +695,8 @@ impl LiveSession {
     ///
     /// As [`append_context`](Self::append_context).
     pub async fn append_result(&self, delegation_id: &str, content: &str) -> Result<String> {
-        let routed = self.shape.delegation == "client" && self.knows_delegation(delegation_id);
+        let routed = matches!(self.shape.delegation, "client" | "decisions" | UNKNOWN_DELEGATION)
+            && self.knows_delegation(delegation_id);
         if !routed {
             tracing::debug!(session.id = %self.info.id, "gpt-live result re-routed session-wide");
         }
@@ -592,7 +734,29 @@ impl LiveSession {
         loop {
             match source.next().await {
                 Some(Ok(Message::Text(text))) => {
-                    let event = parse(&text, true)?;
+                    let frame = {
+                        let decisions = self
+                            .decisions
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let context = ParseContext {
+                            started: true,
+                            sideband: self.is_sideband(),
+                            decisions: Some(&*decisions),
+                        };
+                        parse_frame(&text, context)?
+                    };
+                    if let (Some(delivered), Some(id)) = (&self.sideband, &frame.event_id) {
+                        let first = delivered
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .first(id);
+                        if !first {
+                            tracing::debug!("gpt-live sideband replay skipped");
+                            continue;
+                        }
+                    }
+                    let event = frame.event;
                     match &event {
                         LiveEvent::Closed { reason, usage, .. } => self.end(*reason, *usage),
                         // Recorded before subscribers see it, so no result outruns its routing.
@@ -609,7 +773,10 @@ impl LiveSession {
                         _ => {}
                     }
                     if self.tap.receiver_count() > 0
-                        && !matches!(event, LiveEvent::OutputAudio { .. })
+                        && !matches!(
+                            event,
+                            LiveEvent::OutputAudio { .. } | LiveEvent::ReflectedAudio { .. }
+                        )
                     {
                         let _ = self.tap.send(event.clone());
                     }
@@ -631,7 +798,7 @@ impl LiveSession {
         }
     }
 
-    /// Every event a reader of this session takes from then on, output audio excepted, so a
+    /// Every event a reader of this session takes from then on, audio excepted, so a
     /// delegation handler or a logger sees delegations,
     /// transcripts and usage while another task drives the session, including through the
     /// [`RealtimeSession`](crate::RealtimeSession) interface, which has no place for them. A

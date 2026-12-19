@@ -5,7 +5,9 @@ use bytes::Bytes;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
+use super::decisions::{DecisionEventWire, DecisionSets, read_decision_event};
 use crate::error::{RealtimeError, Result};
+use crate::telephony::{CallProgress, DtmfTones};
 
 /// How the model should use an application update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -354,12 +356,113 @@ pub enum LiveEvent {
         /// The event's type, at most 128 characters.
         event_type: String,
     },
+    /// The session went to standby (`session.paused`): inference stops, standby is billed, and
+    /// the connection and any sideband stay open. Only the caller's speech wakes it.
+    Paused,
+    /// Inference is ready again (`session.resumed`), including the first wake of a session
+    /// created with a wake policy. History is restored; the first reply can be slower.
+    Resumed,
+    /// Audio a sideband reflects (`session.input_audio.append` and
+    /// `session.output_audio.delta` on `/attach`): mono 24 kHz PCM16 whatever the session's
+    /// format. It proves neither that the model heard the input nor that the caller heard the
+    /// output.
+    ReflectedAudio {
+        /// Whose audio it is.
+        direction: AudioDirection,
+        /// Decoded audio bytes. Input is reflected as received, before muting.
+        audio: Bytes,
+        /// Start of output audio on the session timeline; `None` for input.
+        start_ms: Option<u64>,
+        /// End of output audio on the session timeline; `None` for input.
+        end_ms: Option<u64>,
+    },
+    /// The answers of a Decisions delegation, a transcript trigger or an on-demand decision
+    /// (`decision.event`), read against the session's questions. A decision whose questions
+    /// the session does not know, such as on a fork or a sideband given no configuration,
+    /// reads as [`Other`](Self::Other).
+    Decision(Box<super::LiveDecision>),
+    /// A step of a SIP call's progress (`transport.ringing`, `transport.answered`,
+    /// `transport.failed`, `transport.dtmf.received`, `transport.dtmf.sent`), read on the
+    /// call's sideband.
+    CallProgress(CallProgress),
+    /// One chunk of a camera frame for a client delegation
+    /// (`session.delegation.video.delta`). [`FrameAssembler`](super::FrameAssembler) puts
+    /// the frames back together; Live may send none.
+    VideoChunk {
+        /// The delegation the frame belongs to.
+        delegation_id: String,
+        /// The frame's position among the delegation's frames.
+        frame_index: u32,
+        /// When the frame was taken, on the session timeline.
+        offset_ms: Option<u64>,
+        /// `image/jpeg` or `image/png`.
+        mime_type: String,
+        /// The chunk's position in the frame.
+        chunk_index: u32,
+        /// How many chunks the frame has.
+        chunk_count: u32,
+        /// The decoded chunk.
+        data: Bytes,
+    },
+}
+
+/// Whose audio a [`LiveEvent::ReflectedAudio`] carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AudioDirection {
+    /// The caller's audio.
+    Input,
+    /// Live's audio.
+    Output,
 }
 
 #[derive(Deserialize)]
 struct Envelope<'a> {
     #[serde(rename = "type", borrow)]
     kind: std::borrow::Cow<'a, str>,
+    #[serde(default, borrow)]
+    event_id: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct TransportFailedWire {
+    #[serde(default)]
+    error: Option<CodeWire>,
+}
+
+#[derive(Deserialize)]
+struct CodeWire {
+    #[serde(default)]
+    code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DtmfWire {
+    event: String,
+}
+
+#[derive(Deserialize)]
+struct VideoWire {
+    delegation_id: String,
+    frame_index: u32,
+    #[serde(default)]
+    offset_ms: Option<u64>,
+    mime_type: String,
+    chunk_index: u32,
+    chunk_count: u32,
+    delta: String,
+}
+
+#[derive(Deserialize)]
+struct ReflectedWire {
+    #[serde(default)]
+    audio: Option<String>,
+    #[serde(default)]
+    delta: Option<String>,
+    #[serde(default)]
+    start_ms: Option<u64>,
+    #[serde(default)]
+    end_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -475,11 +578,37 @@ pub(crate) fn decode_audio(data: &str) -> Result<Bytes> {
         .map_err(|_| RealtimeError::protocol("GPT-Live audio was not valid base64"))
 }
 
+/// What decides how a frame reads.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ParseContext<'a> {
+    /// Whether `session.started` has arrived, which decides whether an error is fatal.
+    pub(crate) started: bool,
+    /// Whether the frame came over a sideband, whose audio is reflected.
+    pub(crate) sideband: bool,
+    /// The questions `decision.event`s answer.
+    pub(crate) decisions: Option<&'a DecisionSets>,
+}
+
+/// One parsed server frame.
+#[derive(Debug)]
+pub(crate) struct Frame {
+    pub(crate) event: LiveEvent,
+    /// The frame's `event_id`, which a sideband replay keeps.
+    pub(crate) event_id: Option<String>,
+}
+
 /// Parses one server frame. `started` says whether `session.started` has arrived, which
 /// decides whether an error is fatal.
 pub(crate) fn parse(text: &str, started: bool) -> Result<LiveEvent> {
+    parse_frame(text, ParseContext { started, ..ParseContext::default() }).map(|frame| frame.event)
+}
+
+/// Parses one server frame with its event ID.
+pub(crate) fn parse_frame(text: &str, context: ParseContext<'_>) -> Result<Frame> {
     let envelope: Envelope<'_> = serde_json::from_str(text)
         .map_err(|_| RealtimeError::protocol("GPT-Live frame was not a typed JSON event"))?;
+    let event_id = envelope.event_id.as_deref().map(|id| sanitize(id, 512));
+    let started = context.started;
     let kind = envelope.kind.as_ref();
     let drifted = || {
         // A frame of a modelled type that no longer matches its schema is skipped, like an
@@ -491,7 +620,7 @@ pub(crate) fn parse(text: &str, started: bool) -> Result<LiveEvent> {
         ($ty:ty) => {
             match serde_json::from_str::<$ty>(text) {
                 Ok(wire) => wire,
-                Err(_) => return Ok(drifted()),
+                Err(_) => return Ok(Frame { event: drifted(), event_id }),
             }
         };
     }
@@ -500,6 +629,25 @@ pub(crate) fn parse(text: &str, started: bool) -> Result<LiveEvent> {
             let wire = wire!(SessionWire);
             LiveEvent::Started { session: wire.session }
         }
+        kind @ ("session.output_audio.delta" | "session.input_audio.append")
+            if context.sideband =>
+        {
+            let wire = wire!(ReflectedWire);
+            let (direction, data) = if kind == "session.input_audio.append" {
+                (AudioDirection::Input, wire.audio)
+            } else {
+                (AudioDirection::Output, wire.delta)
+            };
+            match data.as_deref().map(decode_audio) {
+                Some(Ok(audio)) => LiveEvent::ReflectedAudio {
+                    direction,
+                    audio,
+                    start_ms: wire.start_ms,
+                    end_ms: wire.end_ms,
+                },
+                _ => drifted(),
+            }
+        }
         "session.output_audio.delta" => {
             let wire = wire!(AudioWire);
             match decode_audio(&wire.delta) {
@@ -507,6 +655,54 @@ pub(crate) fn parse(text: &str, started: bool) -> Result<LiveEvent> {
                 Err(_) => drifted(),
             }
         }
+        "session.delegation.video.delta" => {
+            let wire = wire!(VideoWire);
+            let image = matches!(wire.mime_type.as_str(), "image/jpeg" | "image/png");
+            match decode_audio(&wire.delta) {
+                Ok(data) if image => LiveEvent::VideoChunk {
+                    // Kept as sent, so it matches the delegation's own ID.
+                    delegation_id: wire.delegation_id,
+                    frame_index: wire.frame_index,
+                    offset_ms: wire.offset_ms,
+                    mime_type: wire.mime_type,
+                    chunk_index: wire.chunk_index,
+                    chunk_count: wire.chunk_count,
+                    data,
+                },
+                _ => drifted(),
+            }
+        }
+        "decision.event" => {
+            let wire = wire!(DecisionEventWire);
+            match read_decision_event(wire, context.decisions) {
+                Some(decision) => LiveEvent::Decision(Box::new(decision)),
+                None => {
+                    tracing::debug!(
+                        "gpt-live decision.event not completed or for unknown questions; skipped"
+                    );
+                    LiveEvent::Other { event_type: "decision.event".to_string() }
+                }
+            }
+        }
+        "transport.ringing" => LiveEvent::CallProgress(CallProgress::Ringing),
+        "transport.answered" => LiveEvent::CallProgress(CallProgress::Answered),
+        "transport.failed" => {
+            let wire = wire!(TransportFailedWire);
+            let code = wire.error.and_then(|error| error.code).map(|code| sanitize(&code, 128));
+            LiveEvent::CallProgress(CallProgress::Failed { code })
+        }
+        kind @ ("transport.dtmf.received" | "transport.dtmf.sent") => {
+            let wire = wire!(DtmfWire);
+            match DtmfTones::parse(&wire.event) {
+                Ok(tones) if kind == "transport.dtmf.received" => {
+                    LiveEvent::CallProgress(CallProgress::DtmfReceived { tones })
+                }
+                Ok(tones) => LiveEvent::CallProgress(CallProgress::DtmfSent { tones }),
+                Err(_) => drifted(),
+            }
+        }
+        "session.paused" => LiveEvent::Paused,
+        "session.resumed" => LiveEvent::Resumed,
         kind @ ("session.output_transcript.delta" | "session.input_transcript.delta") => {
             let wire = wire!(TranscriptWire);
             let TranscriptWire { event_id, delta, start_ms, end_ms } = wire;
@@ -596,7 +792,7 @@ pub(crate) fn parse(text: &str, started: bool) -> Result<LiveEvent> {
         }
         other => LiveEvent::Other { event_type: sanitize(other, 128) },
     };
-    Ok(event)
+    Ok(Frame { event, event_id })
 }
 
 #[cfg(test)]
@@ -707,5 +903,66 @@ mod tests {
             LiveEvent::Other { event_type: "session.output_audio.delta".to_string() }
         );
         assert!(parse("[]", true).is_err());
+    }
+
+    #[test]
+    fn video_chunks_are_decoded() {
+        assert_eq!(
+            event(json!({"type": "session.delegation.video.delta", "event_id": "e",
+                "delegation_id": "del_1", "frame_index": 0, "offset_ms": 900, "mime_type": "image/jpeg",
+                "chunk_index": 1, "chunk_count": 2, "delta": "AAE="})),
+            LiveEvent::VideoChunk {
+                delegation_id: "del_1".to_string(),
+                frame_index: 0,
+                offset_ms: Some(900),
+                mime_type: "image/jpeg".to_string(),
+                chunk_index: 1,
+                chunk_count: 2,
+                data: Bytes::from_static(&[0, 1]),
+            }
+        );
+        assert_eq!(
+            event(json!({"type": "session.delegation.video.delta", "delegation_id": "del_1",
+                "frame_index": 0, "mime_type": "text/html", "chunk_index": 0, "chunk_count": 1, "delta": "AAE="})),
+            LiveEvent::Other { event_type: "session.delegation.video.delta".to_string() }
+        );
+    }
+
+    #[test]
+    fn standby_and_reflected_audio() {
+        assert_eq!(event(json!({"type": "session.paused", "event_id": "e"})), LiveEvent::Paused);
+        assert_eq!(event(json!({"type": "session.resumed"})), LiveEvent::Resumed);
+        let sideband = ParseContext { started: true, sideband: true, decisions: None };
+        let frame = |value: Value| parse_frame(&value.to_string(), sideband).unwrap();
+        let input = frame(json!({"type": "session.input_audio.append", "audio": "AAE="}));
+        assert_eq!(
+            (input.event, input.event_id),
+            (
+                LiveEvent::ReflectedAudio {
+                    direction: AudioDirection::Input,
+                    audio: Bytes::from_static(&[0, 1]),
+                    start_ms: None,
+                    end_ms: None
+                },
+                None
+            )
+        );
+        assert_eq!(
+            frame(json!({"type": "session.output_audio.delta", "delta": "AAE=", "start_ms": 40, "end_ms": 60})).event,
+            LiveEvent::ReflectedAudio {
+                direction: AudioDirection::Output,
+                audio: Bytes::from_static(&[0, 1]),
+                start_ms: Some(40),
+                end_ms: Some(60)
+            }
+        );
+        let replayed = frame(json!({"type": "session.input_transcript.delta", "event_id": "evt_7",
+            "delta": "hi", "start_ms": 0, "end_ms": 1}));
+        assert_eq!(replayed.event_id.as_deref(), Some("evt_7"));
+        // Off the sideband, output audio is the session's own.
+        assert!(matches!(
+            event(json!({"type": "session.output_audio.delta", "delta": "AAE=", "start_ms": 1})),
+            LiveEvent::OutputAudio { .. }
+        ));
     }
 }

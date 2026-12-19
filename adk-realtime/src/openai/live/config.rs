@@ -2,6 +2,7 @@
 
 use serde_json::{Map, Value, json};
 
+use super::decisions::{DecisionsBackend, TranscriptTrigger, triggers_wire};
 use super::tokens::{INPUT_TOKEN_LIMIT, INSTRUCTIONS_TOKEN_LIMIT, estimate_tokens};
 use crate::audio::{AudioEncoding, AudioFormat};
 use crate::error::{RealtimeError, Result};
@@ -338,7 +339,7 @@ impl ResponsesBackend {
 
 /// Who runs the tasks Live delegates. The mode is fixed for the session; its settings can
 /// change with [`LiveSession::update_delegation`](super::LiveSession::update_delegation).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum LiveDelegationMode {
     /// The application runs each task and answers with context appends.
@@ -349,6 +350,9 @@ pub enum LiveDelegationMode {
     },
     /// A Responses model runs each task; its answer feeds back to Live automatically.
     Responses(ResponsesBackend),
+    /// OpenAI Decisions answers fixed questions for each delegation; the answers arrive as
+    /// [`LiveEvent::Decision`](super::LiveEvent::Decision) with the delegation ID.
+    Decisions(DecisionsBackend),
 }
 
 impl LiveDelegationMode {
@@ -362,6 +366,7 @@ impl LiveDelegationMode {
         match self {
             Self::Client { .. } => "client",
             Self::Responses(_) => "responses",
+            Self::Decisions(_) => "decisions",
         }
     }
 
@@ -375,6 +380,7 @@ impl LiveDelegationMode {
                 Ok(delegation)
             }
             Self::Responses(backend) => backend.to_wire(),
+            Self::Decisions(backend) => backend.to_wire(),
         }
     }
 }
@@ -421,6 +427,7 @@ pub struct LiveConfig {
     audio_format: LiveAudioFormat,
     input: Vec<LiveMessage>,
     delegation: LiveDelegationMode,
+    triggers: Vec<TranscriptTrigger>,
     safety_identifier: Option<String>,
     store: Option<bool>,
 }
@@ -436,6 +443,7 @@ impl LiveConfig {
             audio_format: LiveAudioFormat::default(),
             input: Vec::new(),
             delegation: LiveDelegationMode::client(),
+            triggers: Vec::new(),
             safety_identifier: None,
             store: None,
         }
@@ -490,6 +498,15 @@ impl LiveConfig {
         self
     }
 
+    /// Sets the Decisions triggers on the transcripts: at most two, one per
+    /// [`TranscriptSource`](super::TranscriptSource). Change them later with
+    /// [`LiveSession::set_triggers`](super::LiveSession::set_triggers).
+    #[must_use]
+    pub fn with_triggers(mut self, triggers: Vec<TranscriptTrigger>) -> Self {
+        self.triggers = triggers;
+        self
+    }
+
     /// Sets the stable end-user identifier OpenAI uses for abuse monitoring (at most 128
     /// characters). Pass an opaque value, never an email address or name.
     #[must_use]
@@ -523,6 +540,11 @@ impl LiveConfig {
         &self.delegation
     }
 
+    /// The session's transcript triggers.
+    pub fn triggers(&self) -> &[TranscriptTrigger] {
+        &self.triggers
+    }
+
     /// The session's audio format.
     pub fn audio_format(&self) -> LiveAudioFormat {
         self.audio_format
@@ -530,6 +552,11 @@ impl LiveConfig {
 
     /// The `session.start` event, validated.
     pub(crate) fn start_event(&self) -> Result<Value> {
+        Ok(json!({ "type": "session.start", "session": self.session_body()? }))
+    }
+
+    /// The session object `session.start`, WebRTC creation and SIP accept carry, validated.
+    pub(crate) fn session_body(&self) -> Result<Value> {
         if self.model.trim().is_empty() {
             return Err(RealtimeError::config("set a GPT-Live model, such as gpt-live-1.2"));
         }
@@ -551,6 +578,9 @@ impl LiveConfig {
         if !self.input.is_empty() {
             session["input"] = input_wire(&self.input)?;
         }
+        if !self.triggers.is_empty() {
+            session["triggers"] = triggers_wire(&self.triggers)?;
+        }
         if let Some(id) = &self.safety_identifier {
             if id.trim().is_empty() || id.chars().count() > SAFETY_IDENTIFIER_LIMIT {
                 return Err(RealtimeError::config("a safety_identifier is 1 to 128 characters"));
@@ -560,7 +590,7 @@ impl LiveConfig {
         if let Some(store) = self.store {
             session["store"] = json!(store);
         }
-        Ok(json!({ "type": "session.start", "session": session }))
+        Ok(session)
     }
 }
 

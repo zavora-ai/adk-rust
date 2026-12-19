@@ -75,12 +75,17 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
 | Piece | What it does |
 |-------|--------------|
 | `LiveSessions` | Opens sessions on `wss://api.openai.com/v1/live/sessions`, or the `us.` and `eu.` residency hosts (`OPENAI_LIVE_US_URL`, `OPENAI_LIVE_EU_URL`) |
-| `LiveConfig` | `session.start`: model, instructions (at most 16,384 estimated tokens), voice (`Voice::Named` or `Voice::Custom`), audio format (`LiveAudioFormat`: PCM16 at 24 or 16 kHz, G.711 μ-law or A-law), startup history (`LiveMessage`, at most 128 messages and 8,192 estimated tokens), `safety_identifier` (`with_end_user`), `store`, and client or Responses delegation (`ResponsesBackend`) |
+| `LiveConfig` | `session.start`: model, instructions (at most 16,384 estimated tokens), voice (`Voice::Named` or `Voice::Custom`), audio format (`LiveAudioFormat`: PCM16 at 24 or 16 kHz, G.711 μ-law or A-law), startup history (`LiveMessage`, at most 128 messages and 8,192 estimated tokens), `safety_identifier` (`with_end_user`), `store`, client, Responses (`ResponsesBackend`) or Decisions (`DecisionsBackend`) delegation, and transcript triggers (`TranscriptTrigger`) |
 | `LiveSession` | Input audio, context appends (`append_context`, at most 500 estimated tokens each), `mute_input`, `play_fixture`, `update_delegation`, `request_close`, and `LiveEvent`s; `subscribe` taps every event but output audio |
 | `OpenAILiveModel` | GPT-Live as a `RealtimeModel`, so `LiveSession` serves as a `RealtimeSession` |
 | `LiveMeter` | Meters active and standby time in the run's spend ledger and budget |
 | `LiveSessions::fork`, `reconnect`, `download_recording` | Continue a stored session, or seed a new one from a `TranscriptBuffer`; fetch a stored session's stereo WAV |
 | `DelegationBridge` | Runs each client delegation as a governed `Runner` run and speaks its result |
+| `LiveSessions::create_webrtc` | Creates a browser's WebRTC session from its SDP offer (`WebRtcOffer`), forwarded unchanged; returns the SDP answer and the session |
+| `DataChannelPolicy` | What the browser may send and receive on the `oai-events` data channel; by default it sends only mute, unmute and close |
+| `LiveDecision`, `ForceDelegation` | Each `decision.event` read against the session's questions as an `adk_core::DecisionResponse` with `Readout::Native`; `ForceDelegation` sends `response.create` once per utterance when a predicate passes the application's threshold |
+| `incoming_live_call`, `LiveSipCall`, `LiveSipDialer`, `SipTrunk` | SIP calls: inbound accept, decline, transfer and hang up; outbound dialling through your trunk; DTMF and call progress on the sideband ([Telephony](telephony.md#openai-gpt-live-sip)) |
+| `LiveSideband` | The server's connection to a session a browser or a call carries (`/attach`): the same `LiveEvent`s and controls, the replay of each attach deduplicated by event ID, and `LiveEvent::ReflectedAudio` |
 
 - **Behind the realtime traits**: `send_text` becomes a session-wide thinking append and an
   instruction-only `mutate_context` an instructions append. `commit_audio`, `clear_audio`,
@@ -91,7 +96,22 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
   reported to Live as waiting for approval. The caller's next utterance is steered into the
   run (`Runner::steer`), a newer delegation or `DelegationBridge::stop` discards the older
   run's result, and the result goes back as one commentary append of at most 500 estimated
-  tokens.
+  tokens. When Live announces camera frames with a client delegation (`video_frame_count`),
+  the bridge waits up to two seconds for them (`FrameAssembler` puts the chunks back
+  together) and passes them to the run as image parts. GPT-Live 1.2's guide says client
+  delegations receive no frames, so nothing depends on their arriving.
+- **Decisions**: `LiveDelegationMode::Decisions` has OpenAI Decisions answer fixed
+  questions for each delegation, and `LiveConfig::with_triggers` asks questions of the
+  caller's or Live's transcript (at most two triggers, one per transcript;
+  `LiveSession::set_triggers` replaces them, and an empty list removes them). Questions are
+  the shared `NamedQuestion` kinds — binary, choice (2–255 options), score (2–10 levels) and
+  `openai` extensions — 1 to 64 per set with unique names, checked before sending. Each
+  `decision.event` becomes `LiveEvent::Decision`, one answer per question in question order,
+  with a receipt naming the requested and served model and the token usage; decisions can
+  arrive out of order. A trigger answer is advisory and authorizes nothing. A fork or a
+  sideband reads decisions only once it knows the questions (`LiveSideband::with_config`,
+  `reconnect`'s configuration); otherwise they arrive as `LiveEvent::Other`. Decision tokens
+  are not metered by `LiveMeter`.
 - **Reconnect**: GPT-Live has no resume handle. `LiveSessions::reconnect` forks a stored
   session and otherwise starts a new one seeded with the transcript; a late result of the
   earlier session's delegation goes to the new session without a delegation ID
@@ -100,6 +120,20 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
   (`DurationPricing::gpt_live`). `LiveMeter` reserves each next minute before it is used,
   commits about once a minute with an `openai-live` receipt, and closes the session when a
   minute is refused. `OpenAILiveModel` attaches one inside a metered `ModelCallScope`.
+- **Browsers**: GPT-Live has no ephemeral browser credentials. The server creates the
+  session with `create_webrtc` and returns the SDP answer; the browser never holds the key.
+  The default `DataChannelPolicy` lets the page mute, unmute and close, and nothing else:
+  it cannot append instructions or answer delegations. Widen it with `allow_client_event`
+  only for a page as trusted as the server. A WebRTC session takes no audio format: audio
+  travels as media tracks.
+- **Sideband**: each `LiveSideband::attach` replays the last three seconds; events an
+  earlier attach delivered are skipped by event ID, so a delegation is not run twice after a
+  reconnect. The sideband sends no audio. Give each action one owner, the browser or the
+  server.
+- **Standby**: `WebRtcOffer::with_idle_timeout` puts an idle session on standby
+  (`LiveEvent::Paused`, billed at $0.02 a minute) and `with_wake_on_speech` makes it wait for
+  speech (`LiveEvent::Resumed`). Only microphone speech wakes a session; keep the microphone
+  track live, and close the session for longer gaps.
 - **Auth**: `OPENAI_API_KEY`, sent as a bearer header; the first frame is `session.start`.
 
 ## Gemini Live

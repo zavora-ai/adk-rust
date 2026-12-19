@@ -198,7 +198,7 @@ openai = ["dep:tokio-tungstenite", "dep:getrandom"]
 # context appends, duration metering, forks and recordings (reqwest), and the delegation
 # bridge into a governed Runner run (adk-runner). Experimental (STABILITY.md, Feature
 # Carve-Outs).
-openai-live = ["openai", "dep:reqwest", "dep:adk-runner"]
+openai-live = ["openai", "telephony", "dep:reqwest", "dep:adk-runner"]
 # Enable Gemini Live API support
 gemini = ["dep:tokio-tungstenite", "dep:adk-gemini"]
 # Enable Vertex AI Live API support (requires gemini + OAuth2/ADC auth)
