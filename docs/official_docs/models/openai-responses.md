@@ -411,7 +411,47 @@ The `openai` extension also takes `previous_response_id`, `store`, `include`,
 `max_tool_calls`, `background`, `conversation_id`, `prompt_id`, `prompt_cache_retention`,
 `service_tier`, `built_in_tools`, `webhook_url` (sent as `metadata.webhook_url`, a tag the
 response echoes), and the [server-side compaction](#compaction) keys `auto_compaction` and
-`compact_threshold`.
+`compact_threshold`. `tool_choice`, `prompt_cache_key`, `prompt_cache_options` and
+`safety_identifier` are sent as given.
+
+### Request Options
+
+The provider-neutral `adk_core::RequestOptions`, stored in the request's `adk` extension, map
+to Responses fields. The model's capability row (`adk_model::catalog::capabilities`) decides
+what is refused before sending; a key of the `openai` extension wins over its neutral
+counterpart.
+
+| `RequestOptions` | Sent as | Checks |
+|------------------|---------|--------|
+| `effort` | `reasoning.effort`, `max` included; wins over `GenerateContentConfig::effort` | A level the row does not list is clamped, or under `EffortPolicy::Refuse` fails with `model.openai.effort_unsupported`; a model that takes no effort ignores it |
+| `tool_choice` | `auto`, `none`, `required`; `Only(names)` as `{"type": "allowed_tools", "mode": "auto", "tools": [...]}`, each declared tool referenced by type and name (an MCP tool by `server_label`, a hosted tool by type); `Only([])` as `none` | A name the request does not declare fails with `model.openai_responses.unknown_tool_choice`; a choice the row rejects with `model.openai_responses.tool_choice_unsupported` |
+| `service_tier` | `auto`, `default` (`Standard`), `priority`, `ultrafast`, `flex`, `scale`; wins over the client's tier | A tier the row does not list, and `Batch`, fail with `model.openai_responses.service_tier_unsupported` |
+| `cache.key` | `prompt_cache_key` | More than 64 characters fails with `model.openai_responses.invalid_prompt_cache_key` |
+| `cache.ttl` | `prompt_cache_options: {"mode": "implicit", "ttl": "30m"}` (`Short`) or `"12h"` (`Long`) | — |
+| `cache.breakpoints` | `prompt_cache_breakpoint: {"mode": "explicit", "ttl"?}` on the last input block of each indexed content: a user message, a tool result, or system text sent as a leading `developer` message | An index past the request's contents fails with `model.openai_responses.invalid_cache_breakpoint`; an assistant turn, and system text sent as `instructions`, take none |
+| `end_user` | `safety_identifier` | More than 128 characters fails with `model.openai_responses.invalid_safety_identifier`; `EndUser::hashed` derives a short, stable one |
+| `model` | Not sent; logged at debug level | — |
+
+```rust
+use adk_core::{
+    CachePolicy, CacheTtl, Content, EffortLevel, EndUser, LlmRequest, RequestOptions,
+    ServiceTier, ToolChoice,
+};
+
+fn request(history: Vec<Content>) -> LlmRequest {
+    let mut request = LlmRequest::new("gpt-6.3-astra", history);
+    RequestOptions::new()
+        .with_effort(EffortLevel::Max)
+        .with_tool_choice(ToolChoice::Only(vec!["lookup".to_string()]))
+        .with_service_tier(ServiceTier::Priority)
+        .with_cache(
+            CachePolicy::new().with_key("tenant-7").with_ttl(CacheTtl::Long).with_breakpoint(0),
+        )
+        .with_end_user(EndUser::hashed(b"salt", "ana@example.com"))
+        .apply_to_request(&mut request);
+    request
+}
+```
 
 ### Built-In Tools
 
