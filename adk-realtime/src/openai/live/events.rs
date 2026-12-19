@@ -5,6 +5,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
+use super::decisions::{DecisionEventWire, DecisionSets, read_decision_event};
 use crate::error::{RealtimeError, Result};
 
 /// How the model should use an application update.
@@ -374,6 +375,11 @@ pub enum LiveEvent {
         /// End of output audio on the session timeline; `None` for input.
         end_ms: Option<u64>,
     },
+    /// The answers of a Decisions delegation, a transcript trigger or an on-demand decision
+    /// (`decision.event`), read against the session's questions. A decision whose questions
+    /// the session does not know, such as on a fork or a sideband given no configuration,
+    /// reads as [`Other`](Self::Other).
+    Decision(Box<super::LiveDecision>),
     /// One chunk of a camera frame for a client delegation
     /// (`session.delegation.video.delta`). [`FrameAssembler`](super::FrameAssembler) puts
     /// the frames back together; Live may send none.
@@ -552,11 +558,13 @@ pub(crate) fn decode_audio(data: &str) -> Result<Bytes> {
 
 /// What decides how a frame reads.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct ParseContext {
+pub(crate) struct ParseContext<'a> {
     /// Whether `session.started` has arrived, which decides whether an error is fatal.
     pub(crate) started: bool,
     /// Whether the frame came over a sideband, whose audio is reflected.
     pub(crate) sideband: bool,
+    /// The questions `decision.event`s answer.
+    pub(crate) decisions: Option<&'a DecisionSets>,
 }
 
 /// One parsed server frame.
@@ -574,7 +582,7 @@ pub(crate) fn parse(text: &str, started: bool) -> Result<LiveEvent> {
 }
 
 /// Parses one server frame with its event ID.
-pub(crate) fn parse_frame(text: &str, context: ParseContext) -> Result<Frame> {
+pub(crate) fn parse_frame(text: &str, context: ParseContext<'_>) -> Result<Frame> {
     let envelope: Envelope<'_> = serde_json::from_str(text)
         .map_err(|_| RealtimeError::protocol("GPT-Live frame was not a typed JSON event"))?;
     let event_id = envelope.event_id.as_deref().map(|id| sanitize(id, 512));
@@ -640,6 +648,18 @@ pub(crate) fn parse_frame(text: &str, context: ParseContext) -> Result<Frame> {
                     data,
                 },
                 _ => drifted(),
+            }
+        }
+        "decision.event" => {
+            let wire = wire!(DecisionEventWire);
+            match read_decision_event(wire, context.decisions) {
+                Some(decision) => LiveEvent::Decision(Box::new(decision)),
+                None => {
+                    tracing::debug!(
+                        "gpt-live decision.event not completed or for unknown questions; skipped"
+                    );
+                    LiveEvent::Other { event_type: "decision.event".to_string() }
+                }
             }
         }
         "session.paused" => LiveEvent::Paused,
@@ -873,7 +893,7 @@ mod tests {
     fn standby_and_reflected_audio() {
         assert_eq!(event(json!({"type": "session.paused", "event_id": "e"})), LiveEvent::Paused);
         assert_eq!(event(json!({"type": "session.resumed"})), LiveEvent::Resumed);
-        let sideband = ParseContext { started: true, sideband: true };
+        let sideband = ParseContext { started: true, sideband: true, decisions: None };
         let frame = |value: Value| parse_frame(&value.to_string(), sideband).unwrap();
         let input = frame(json!({"type": "session.input_audio.append", "audio": "AAE="}));
         assert_eq!(

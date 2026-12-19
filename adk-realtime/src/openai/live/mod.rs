@@ -14,6 +14,7 @@
 //! | [`LiveSessions::fork`], [`LiveSessions::reconnect`] | Continue a conversation: fork a stored session ([`ForkOptions`]), or seed a new one from a [`TranscriptBuffer`] ([`SessionContinuation`]); late delegation results go out with [`LiveSession::append_result`] |
 //! | [`LiveSessions::download_recording`] | A stored session's stereo WAV recording |
 //! | [`LiveSessions::create_webrtc`] | Creates a WebRTC session for a browser from its SDP offer ([`WebRtcOffer`]), with what the browser may send limited by a [`DataChannelPolicy`], and standby after an idle timeout |
+//! | [`DecisionsBackend`], [`TranscriptTrigger`] | Decisions delegation and Decisions triggers on either transcript; each `decision.event` reads as a [`LiveDecision`] carrying an `adk_core::DecisionResponse`, and [`ForceDelegation`] forces a delegation once per utterance when a predicate passes a threshold |
 //! | [`LiveSideband`] | The server's connection to a session a browser or a call carries: the same events and controls, the attach replay deduplicated, and [`LiveEvent::ReflectedAudio`] |
 //! | [`DelegationBridge`] | Runs each client delegation as a governed [`Runner`](adk_runner::Runner) run, with the camera frames Live sent ([`FrameAssembler`]) as image parts, and speaks its verified result; [`DelegationHandler`] for a handler of your own |
 //! | [`LiveMeter`] | Meters a session's active and standby time in the run's spend ledger and budget, with a receipt per commit |
@@ -50,6 +51,7 @@
 
 mod config;
 mod continuation;
+mod decisions;
 mod delegation;
 mod events;
 mod frames;
@@ -66,6 +68,10 @@ pub use config::{
     LiveDelegationMode, LiveMessage, LiveRole, ResponsesBackend, Voice,
 };
 pub use continuation::{ForkOptions, SessionContinuation, TranscriptBuffer};
+pub use decisions::{
+    DEFAULT_DECISIONS_MODEL, DecisionsBackend, ForceDelegation, LiveDecision, TranscriptSource,
+    TranscriptTrigger,
+};
 pub use delegation::{DelegationBridge, DelegationContext, DelegationHandler};
 pub use events::{
     AudioDirection, CloseReason, LiveContext, LiveDelegation, LiveEvent, LiveSessionInfo, LiveUsage,

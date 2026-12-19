@@ -20,6 +20,7 @@ use tokio_tungstenite::tungstenite::{self, Message};
 
 use super::OPENAI_LIVE_URL;
 use super::config::{LiveAudioFormat, LiveConfig, LiveDelegationMode};
+use super::decisions::{DecisionSets, TranscriptTrigger, triggers_wire};
 use super::events::{
     CloseReason, LiveContext, LiveEvent, LiveSessionInfo, LiveUsage, ParseContext, parse,
     parse_frame,
@@ -130,7 +131,9 @@ impl LiveSessions {
             );
         }
         let shape = Shape { format: config.audio_format(), delegation: config.delegation().kind() };
-        self.open(&self.base_url, start, shape).await
+        let session = self.open(&self.base_url, start, shape).await?;
+        session.remember_decisions(DecisionSets::from_config(&config));
+        Ok(session)
     }
 
     fn is_residency_host(&self) -> bool {
@@ -166,6 +169,7 @@ impl LiveSessions {
             delegation: match info.delegation_type.as_deref() {
                 Some("client") => "client",
                 Some("responses") => "responses",
+                Some("decisions") => "decisions",
                 _ => shape.delegation,
             },
         };
@@ -299,6 +303,8 @@ pub struct LiveSession {
     delegations: std::sync::Mutex<VecDeque<String>>,
     /// On a sideband, the event IDs already delivered, shared by every attach.
     sideband: Option<Arc<std::sync::Mutex<EventIds>>>,
+    /// The questions `decision.event`s answer.
+    decisions: std::sync::Mutex<DecisionSets>,
 }
 
 impl std::fmt::Debug for LiveSession {
@@ -335,7 +341,13 @@ impl LiveSession {
             meter: std::sync::OnceLock::new(),
             delegations: std::sync::Mutex::new(VecDeque::new()),
             sideband,
+            decisions: std::sync::Mutex::new(DecisionSets::default()),
         }
+    }
+
+    /// Sets the questions `decision.event`s are read against.
+    pub(crate) fn remember_decisions(&self, sets: DecisionSets) {
+        *self.decisions.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = sets;
     }
 
     /// The session's ID.
@@ -538,10 +550,60 @@ impl LiveSession {
                 delegation.kind()
             )));
         }
-        self.command(
-            json!({ "type": "session.update", "session": { "delegation": delegation.to_wire()? } }),
-        )
-        .await
+        let event_id = self
+            .command(json!({
+                "type": "session.update",
+                "session": { "delegation": delegation.to_wire()? },
+            }))
+            .await?;
+        self.decisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_delegation(delegation);
+        Ok(event_id)
+    }
+
+    /// Replaces the transcript triggers (`session.update`); an empty list removes them.
+    /// Returns the event ID [`LiveEvent::Updated`] carries.
+    ///
+    /// # Errors
+    ///
+    /// [`RealtimeError::ConfigError`] for more than two triggers, two on one transcript, or
+    /// questions Live refuses.
+    pub async fn set_triggers(&self, triggers: &[TranscriptTrigger]) -> Result<String> {
+        let event_id = self
+            .command(json!({
+                "type": "session.update",
+                "session": { "triggers": triggers_wire(triggers)? },
+            }))
+            .await?;
+        self.decisions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_triggers(triggers);
+        Ok(event_id)
+    }
+
+    /// Asks Live to delegate now (`response.create`), as when a trigger says the caller wants
+    /// something done that Live would otherwise answer itself. Returns the event ID.
+    /// [`ForceDelegation`](super::ForceDelegation) decides when, at most once per utterance.
+    ///
+    /// # Errors
+    ///
+    /// [`RealtimeError::SessionClosed`] once the session is closing.
+    pub async fn force_delegation(&self) -> Result<String> {
+        self.command(json!({ "type": "response.create" })).await
+    }
+
+    /// Asks Decisions the configured questions now, over the conversation so far
+    /// (`decision.create`). Returns the event's ID, new for every call since Live refuses a
+    /// reused one; the answers arrive as a [`LiveEvent::Decision`].
+    ///
+    /// # Errors
+    ///
+    /// [`RealtimeError::SessionClosed`] once the session is closing.
+    pub async fn create_decision(&self) -> Result<String> {
+        self.command(json!({ "type": "decision.create" })).await
     }
 
     /// Sends a command with a generated event ID and returns the ID.
@@ -611,7 +673,7 @@ impl LiveSession {
     ///
     /// As [`append_context`](Self::append_context).
     pub async fn append_result(&self, delegation_id: &str, content: &str) -> Result<String> {
-        let routed = matches!(self.shape.delegation, "client" | UNKNOWN_DELEGATION)
+        let routed = matches!(self.shape.delegation, "client" | "decisions" | UNKNOWN_DELEGATION)
             && self.knows_delegation(delegation_id);
         if !routed {
             tracing::debug!(session.id = %self.info.id, "gpt-live result re-routed session-wide");
@@ -650,8 +712,18 @@ impl LiveSession {
         loop {
             match source.next().await {
                 Some(Ok(Message::Text(text))) => {
-                    let context = ParseContext { started: true, sideband: self.is_sideband() };
-                    let frame = parse_frame(&text, context)?;
+                    let frame = {
+                        let decisions = self
+                            .decisions
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let context = ParseContext {
+                            started: true,
+                            sideband: self.is_sideband(),
+                            decisions: Some(&*decisions),
+                        };
+                        parse_frame(&text, context)?
+                    };
                     if let (Some(delivered), Some(id)) = (&self.sideband, &frame.event_id) {
                         let first = delivered
                             .lock()

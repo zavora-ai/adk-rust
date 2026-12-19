@@ -75,7 +75,7 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
 | Piece | What it does |
 |-------|--------------|
 | `LiveSessions` | Opens sessions on `wss://api.openai.com/v1/live/sessions`, or the `us.` and `eu.` residency hosts (`OPENAI_LIVE_US_URL`, `OPENAI_LIVE_EU_URL`) |
-| `LiveConfig` | `session.start`: model, instructions (at most 16,384 estimated tokens), voice (`Voice::Named` or `Voice::Custom`), audio format (`LiveAudioFormat`: PCM16 at 24 or 16 kHz, G.711 μ-law or A-law), startup history (`LiveMessage`, at most 128 messages and 8,192 estimated tokens), `safety_identifier` (`with_end_user`), `store`, and client or Responses delegation (`ResponsesBackend`) |
+| `LiveConfig` | `session.start`: model, instructions (at most 16,384 estimated tokens), voice (`Voice::Named` or `Voice::Custom`), audio format (`LiveAudioFormat`: PCM16 at 24 or 16 kHz, G.711 μ-law or A-law), startup history (`LiveMessage`, at most 128 messages and 8,192 estimated tokens), `safety_identifier` (`with_end_user`), `store`, client, Responses (`ResponsesBackend`) or Decisions (`DecisionsBackend`) delegation, and transcript triggers (`TranscriptTrigger`) |
 | `LiveSession` | Input audio, context appends (`append_context`, at most 500 estimated tokens each), `mute_input`, `play_fixture`, `update_delegation`, `request_close`, and `LiveEvent`s; `subscribe` taps every event but output audio |
 | `OpenAILiveModel` | GPT-Live as a `RealtimeModel`, so `LiveSession` serves as a `RealtimeSession` |
 | `LiveMeter` | Meters active and standby time in the run's spend ledger and budget |
@@ -83,6 +83,7 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
 | `DelegationBridge` | Runs each client delegation as a governed `Runner` run and speaks its result |
 | `LiveSessions::create_webrtc` | Creates a browser's WebRTC session from its SDP offer (`WebRtcOffer`), forwarded unchanged; returns the SDP answer and the session |
 | `DataChannelPolicy` | What the browser may send and receive on the `oai-events` data channel; by default it sends only mute, unmute and close |
+| `LiveDecision`, `ForceDelegation` | Each `decision.event` read against the session's questions as an `adk_core::DecisionResponse` with `Readout::Native`; `ForceDelegation` sends `response.create` once per utterance when a predicate passes the application's threshold |
 | `LiveSideband` | The server's connection to a session a browser or a call carries (`/attach`): the same `LiveEvent`s and controls, the replay of each attach deduplicated by event ID, and `LiveEvent::ReflectedAudio` |
 
 - **Behind the realtime traits**: `send_text` becomes a session-wide thinking append and an
@@ -98,6 +99,18 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
   the bridge waits up to two seconds for them (`FrameAssembler` puts the chunks back
   together) and passes them to the run as image parts. GPT-Live 1.2's guide says client
   delegations receive no frames, so nothing depends on their arriving.
+- **Decisions**: `LiveDelegationMode::Decisions` has OpenAI Decisions answer fixed
+  questions for each delegation, and `LiveConfig::with_triggers` asks questions of the
+  caller's or Live's transcript (at most two triggers, one per transcript;
+  `LiveSession::set_triggers` replaces them, and an empty list removes them). Questions are
+  the shared `NamedQuestion` kinds — binary, choice (2–255 options), score (2–10 levels) and
+  `openai` extensions — 1 to 64 per set with unique names, checked before sending. Each
+  `decision.event` becomes `LiveEvent::Decision`, one answer per question in question order,
+  with a receipt naming the requested and served model and the token usage; decisions can
+  arrive out of order. A trigger answer is advisory and authorizes nothing. A fork or a
+  sideband reads decisions only once it knows the questions (`LiveSideband::with_config`,
+  `reconnect`'s configuration); otherwise they arrive as `LiveEvent::Other`. Decision tokens
+  are not metered by `LiveMeter`.
 - **Reconnect**: GPT-Live has no resume handle. `LiveSessions::reconnect` forks a stored
   session and otherwise starts a new one seeded with the transcript; a late result of the
   earlier session's delegation goes to the new session without a delegation ID

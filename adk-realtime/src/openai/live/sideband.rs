@@ -3,7 +3,8 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use super::config::LiveAudioFormat;
+use super::config::{LiveAudioFormat, LiveConfig};
+use super::decisions::DecisionSets;
 use super::events::LiveSessionInfo;
 use super::rest::check_resource_id;
 use super::session::{LiveSession, LiveSessions, Shape, UNKNOWN_DELEGATION};
@@ -82,6 +83,7 @@ pub struct LiveSideband {
     sessions: LiveSessions,
     session_id: String,
     delivered: Arc<Mutex<EventIds>>,
+    decisions: DecisionSets,
 }
 
 impl LiveSideband {
@@ -91,7 +93,17 @@ impl LiveSideband {
             sessions,
             session_id: session_id.into(),
             delivered: Arc::new(Mutex::new(EventIds::default())),
+            decisions: DecisionSets::default(),
         }
+    }
+
+    /// Reads `decision.event`s against the Decisions delegation and triggers of `config`, the
+    /// configuration the session was created or accepted with. Without it they read as
+    /// [`LiveEvent::Other`](super::LiveEvent::Other).
+    #[must_use]
+    pub fn with_config(mut self, config: &LiveConfig) -> Self {
+        self.decisions = DecisionSets::from_config(config);
+        self
     }
 
     /// The session the sideband attaches to.
@@ -113,7 +125,9 @@ impl LiveSideband {
         let info = LiveSessionInfo { id: self.session_id.clone(), ..LiveSessionInfo::default() };
         let shape = Shape { format: LiveAudioFormat::Pcm24k, delegation: UNKNOWN_DELEGATION };
         tracing::debug!(session.id = %self.session_id, "gpt-live sideband attached");
-        Ok(LiveSession::new(transport, info, shape, Some(Arc::clone(&self.delivered))))
+        let session = LiveSession::new(transport, info, shape, Some(Arc::clone(&self.delivered)));
+        session.remember_decisions(self.decisions.clone());
+        Ok(session)
     }
 }
 
