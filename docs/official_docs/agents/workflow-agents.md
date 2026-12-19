@@ -284,6 +284,7 @@ DecisionAgent::builder("name", model)
     .fallback(fallback_agent)                  // Optional
     .min_confidence(0.6)                       // Optional, default 0.0
     .output_key("decision")                    // Optional
+    .decision_model(decisions)                 // Optional: any Arc<dyn DecisionModel>
     .build()?
 ```
 
@@ -584,6 +585,13 @@ fn triage(model: Arc<dyn Llm>) -> Result<DecisionAgent> {
 | `routes::<T>(agent_for)` | One route per option of a `Choice` type `T` |
 | `min_confidence(x)` | Below `x` the `fallback` agent runs; without one the turn fails with `decision.low_confidence` |
 | `output_key(key)` | Writes `{option, rationale, confidence, followed, route}` to session state |
+| `decision_model(model)` | Decides with an `Arc<dyn DecisionModel>` instead of a prompted call; the `output_key` record also holds `readout` and `confidence_kind` |
+
+With `decision_model`, the route is the answer's most probable option and its confidence the
+answer's `Confidence` value. `readout` is the answer's `Readout` (`"native"`, `"prompted"`, ...)
+and `confidence_kind` its `ConfidenceKind` (`"max_probability"`, ...); both are `null` when a
+single route makes no call. A blocked, refused or unavailable answer fails the turn with
+`decision.blocked`, `decision.refused` or `decision.unavailable`.
 
 Each turn yields a routing event, `[Decision: billing (0.92)] The customer was charged twice.`,
 before the chosen agent's events. The decision's call runs in the run's `ModelCallScope`, so
