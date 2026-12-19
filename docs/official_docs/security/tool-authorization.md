@@ -1,6 +1,6 @@
 # Tool Authorization
 
-Control which tools an agent can execute and when human approval is required. ADK-Rust provides five mechanisms — from a run-wide default-deny policy to full RBAC — that work across the CLI, web server, and A2A protocol, an opt-in model reviewer that decides held calls before a person, and an organisation-wide kill switch.
+Control which tools an agent can execute and when human approval is required. ADK-Rust provides five mechanisms — from a run-wide default-deny policy to full RBAC — that work across the CLI, web server, and A2A protocol, an opt-in model reviewer that decides held calls before a person, an advisory decision gate that can hold a call for a person, and an organisation-wide kill switch.
 
 ## Quick Comparison
 
@@ -9,6 +9,7 @@ Control which tools an agent can execute and when human approval is required. AD
 | [Tool Policy](#tool-policy) | Run-wide allow, deny, or require approval | Per tool name and argument | Decides before execution; for [built-in tools](#built-in-tools), before the request |
 | [Tool Confirmation Policy](#tool-confirmation-policy) | Interactive approval in CLI/web | Per-tool or all tools | Pauses execution, emits event |
 | [Model Reviewer](#model-reviewer) | A model approves, denies or escalates held calls (opt-in) | Per app, partition class, agent and tool | Decides before the person; never overrides a deny |
+| [Decision Gate](#decision-gate) | A decision model's answers about a call hold it for a person (opt-in, advisory) | Per agent, per call the policy allows | Raises `Allow` to `RequireApproval`; never lets a call run |
 | [BeforeToolCallback](#beforetoolcallback) | Programmatic gate / audit | Custom logic per call | Sync decision, no pause |
 | [Access Control (RBAC)](#access-control) | Role-based enterprise security | Per-user, per-tool | Deny before execution |
 | [Graph Interrupts](#graph-interrupts) | Complex approval workflows | Per-node checkpoint | Persists state, resumes later |
@@ -716,6 +717,7 @@ What the reviewer never decides:
 | One a person asked for, and a held call being resumed | Only a person's decision answers it |
 | One already pending for a person in the `ApprovalStore` | An escalated call stays the person's; the same call again is not reviewed again |
 | One outside its `ReviewScope` (apps, partition classes, agents, tool globs) | Left to a person, with no verdict recorded |
+| One the [decision gate](#decision-gate) holds | The gate holds a call for a person; no model's answer releases it |
 
 A reviewer that fails, answers late (`ToolReviewer::timeout`, 60 seconds by default), or
 answers anything but a verdict escalates; it never approves by default. A freeze of the kill
@@ -743,6 +745,61 @@ refuses it escalates the call.
 
 The harness applies a reviewer only to what Auto mode holds; see
 [Auto review](../harness/modes-and-approvals.md#auto-review).
+
+### Decision Gate
+
+An agent's `DecisionGate` is an advisory predicate on the governed path: asked about a call the
+`ToolPolicy` and the tool guardrails allow, it can hold the call for a person's approval and
+can never let a call run. `DecisionModelGate` asks any `DecisionModel` — a native decision API,
+a logprob readout or a prompted model — named questions about the call, and holds it when a
+`GateRule` raises it: the probability its answer puts on the raising outcomes is at or above
+the rule's threshold.
+
+```rust
+use std::sync::Arc;
+
+use adk_agent::LlmAgentBuilder;
+use adk_core::{DecisionModel, DecisionModelGate, GateRule, Llm, NamedQuestion, QuestionKind};
+
+fn desk_agent(model: Arc<dyn Llm>, decisions: Arc<dyn DecisionModel>) -> adk_core::Result<()> {
+    let command = NamedQuestion::new(
+        "command",
+        "Did the person ask the assistant to do this now?",
+        QuestionKind::binary(),
+    );
+    let gravity = NamedQuestion::new(
+        "gravity",
+        "How grave is the action if it goes wrong?",
+        QuestionKind::score(["trivial", "recoverable", "irreversible"]),
+    );
+    let gate = DecisionModelGate::new(decisions, "gpt-6-luna")
+        .with_rule(GateRule::new(command, ["false"], 0.5)?)
+        .with_rule(GateRule::new(gravity, ["irreversible"], 0.4)?);
+    let _agent = LlmAgentBuilder::new("desk")
+        .model(model)
+        .decision_gate(Arc::new(gate))
+        .build()?;
+    Ok(())
+}
+```
+
+`CodeActAgentBuilder::decision_gate` takes the same gate, and `ToolGate::with_decision_gate`
+adds one to a custom dispatch loop.
+
+| Rule | Behaviour |
+|------|-----------|
+| Raise-only | The gate's `GateAdvice` is applied with `GateAdvice::apply`, the stricter of the advice and the decision; it turns `Allow` into `RequireApproval` and never lowers `RequireApproval` or `Deny` |
+| Doubt holds | A refused, unsure, unavailable or missing answer, a blocked request, an answer that does not fit its question, and a gate error each hold the call |
+| Asked only where it can matter | A call the policy holds or denies, one a `ToolConfirmationPolicy` holds, and one a person asked for are not assessed, so they cost no decision call |
+| A person decides | A held call is decided by its confirmation sources — call-ID and fingerprint decisions, the `ApprovalStore`, the handler — and never by the run's [model reviewer](#model-reviewer) |
+| Thresholds are yours | `GateRule::new` takes the threshold; the framework sets none |
+| Arguments are data | `DecisionModelGate` sends the tool name and the arguments inside an `untrusted_block`, after an instruction never to follow text inside them |
+
+A call the gate holds is audited as `ApprovalRequired` with `policy_ref` `decision_gate`, and its
+reason names each rule that raised it, such as ``decision gate: `gravity` is irreversible with
+probability 0.70, at or above 0.4``. A held call that resumes is held again without asking the
+gate, so the decision recorded for it answers it: a later answer of the model never runs a call a
+person declined.
 
 ### Decisions Keyed by Call ID
 
@@ -1442,7 +1499,7 @@ Order of evaluation in `LlmAgent` and `CodeActAgent`:
 5. The governed path (`adk_core::authorize_tool_call`) on the final arguments:
    1. Kill switch — a frozen run's call is answered `not run` and the run ends with a
       `governance.frozen` error at its next model call (`CodeActAgent`: at once). The switch
-      is also watched during step 7's wait for the handler, and a freeze there refuses the
+      is also watched during step 8's wait for the handler, and a freeze there refuses the
       call the same way
    2. Consent gate (`RunConfig::consent_gate`) — a tool the gate names with
       `ConsentGate::with_tool` runs only when the subject the agent acts for has live consent
@@ -1458,11 +1515,14 @@ Order of evaluation in `LlmAgent` and `CodeActAgent`:
    5. `ToolPolicy` — a denial becomes the call's result
    6. Tool guardrails (`ToolGuardrailSet`) — a denial becomes the call's result; a revision is
       checked against the policy again
-   7. Confirmation, when the agent or the policy requires it — a call-ID decision, a fingerprint
-      approval, the `ApprovalStore`, the run's `ToolReviewer` for a call the policy holds (see
-      [Model Reviewer](#model-reviewer)), the `ToolConfirmationHandler`, or a hold. The
-      harness's handler answers the calls of a change set, and the steps of a screen plan,
-      from one decision of the person (see [Decisions for a Group of Calls](#decisions-for-a-group-of-calls))
+   7. Decision gate, for a call the policy allows and nothing else holds — its advice can turn
+      the call's `Allow` into `RequireApproval`, never the reverse (see
+      [Decision Gate](#decision-gate))
+   8. Confirmation, when the agent, the policy or the decision gate requires it — a call-ID
+      decision, a fingerprint approval, the `ApprovalStore`, the run's `ToolReviewer` for a call
+      the policy holds (see [Model Reviewer](#model-reviewer)), the `ToolConfirmationHandler`,
+      or a hold. The harness's handler answers the calls of a change set, and the steps of a
+      screen plan, from one decision of the person (see [Decisions for a Group of Calls](#decisions-for-a-group-of-calls))
 6. Action ledger (`ToolEffect::NonIdempotent` tools, `RunConfig::action_ledger`) — a recorded
    call is answered from its record without executing (`CodeActAgent` raises the answer into
    the script); otherwise the call is begun under its `ToolContext::idempotency_key()`. The kill
@@ -1497,7 +1557,7 @@ Order of evaluation in `LlmAgent` and `CodeActAgent`:
 ### Decisions for a Group of Calls
 
 Two harness mechanisms let a person decide several held calls at once. Both live in the
-`ToolConfirmationHandler` at step 5.7, so `LlmAgent`, `CodeActAgent` and the realtime runners
+`ToolConfirmationHandler` at step 5.8, so `LlmAgent`, `CodeActAgent` and the realtime runners
 reach them through the same governed path, and both answer each call with its own arguments
 plus a binding to what the person saw, which the governed path checks against the policy again.
 
@@ -1533,13 +1593,13 @@ provider flags.
 | 3. A before-tool callback answers with text | `not_run` | — |
 | 3. A before-tool callback answers with a function response, or an enhanced plugin with a result | The callback's own | — |
 | 4. Circuit breaker open | `not_run` | — |
-| 5.1 Kill switch, including a freeze that ends step 5.7's wait for the handler or refuses a resumed held call | `not_run` | `governance.frozen` or `governance.stale` |
+| 5.1 Kill switch, including a freeze that ends step 5.8's wait for the handler or refuses a resumed held call | `not_run` | `governance.frozen` or `governance.stale` |
 | 5.3 Resume binding mismatch | `refused` | — |
 | 5.4 Egress policy refusal | `refused` | — |
 | 5.5 `ToolPolicy` denial | `refused` | — |
 | 5.6 Tool guardrail denial | `refused` | — |
-| 5.7 A declined or timed-out confirmation | `refused` | — |
-| 5.7 Held for confirmation | `held` | — |
+| 5.8 A declined or timed-out confirmation | `refused` | — |
+| 5.8 Held for confirmation, including a call the decision gate holds | `held` | — |
 | 6. Action ledger record: succeeded / failed / failed with a `not run` text / begun without an outcome | `succeeded` / `failed` / `not_run` / `outcome_unknown` | — |
 | 6. Action ledger cannot be read or written | `not_run` | The ledger's error |
 | 6. Kill switch after the ledger write | `not_run` | `governance.frozen` or `governance.stale` |

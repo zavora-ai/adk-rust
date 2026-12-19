@@ -168,6 +168,9 @@ pub mod credential;
 /// Typed decisions: a model picks one of a fixed set of options, with a rationale and a
 /// confidence.
 pub mod decision;
+/// The advisory decision gate: a decision model's answers about a tool call can hold it for
+/// approval, never let it run.
+pub mod decision_gate;
 /// Decision models: named, bounded questions answered with probability vectors, a typed
 /// confidence, a readout provenance, and a receipt.
 pub mod decision_model;
@@ -316,6 +319,10 @@ pub use credential::{
     RevocationScope, ScopedToken, StaticIdentitySource, resource_indicator,
 };
 pub use decision::{Choice, ChoiceOption, Decider, Decision, PromptedDecisionModel, decide};
+pub use decision_gate::{
+    DECISION_GATE_INVALID_RULE_CODE, DecisionGate, DecisionModelGate, GateAdvice, GateCall,
+    GateRule,
+};
 pub use decision_model::{
     Answer, AnswerStatus, ChoiceKey, Confidence, ConfidenceKind,
     DECISION_INVALID_PROBABILITIES_CODE, DECISION_INVALID_REQUEST_CODE, DECISION_PROFILE_CODE,
