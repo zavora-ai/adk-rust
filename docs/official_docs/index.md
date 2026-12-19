@@ -30,6 +30,7 @@ Welcome to the official documentation for ADK-Rust (Agent Development Kit for Ru
 - [Anthropic Client](models/anthropic.md) - `adk-anthropic`: the Messages API with streaming, thinking, prompt caching, and citations
 - [OpenAI Responses API](models/openai-responses.md) - The dedicated `/v1/responses` client
 - [Gemini Interactions API](models/gemini-interactions.md) - The Beta Interactions client and its `GeminiModel` transport
+- [Gemini Decisions](models/gemini-decisions.md) - Calibrated answers to keyed yes-or-no, choice and score questions
 - [OpenCode Go and Zen](models/opencode.md) - Per-model routing across four wire APIs with conversation headers
 - [Model Fallback](models/fallback.md) - `FallbackLlm`: an ordered chain of models across providers, metered per attempt
 - [Ollama](models/ollama.md) - Local inference with Ollama

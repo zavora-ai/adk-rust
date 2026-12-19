@@ -516,6 +516,66 @@ impl GeminiBackend for VertexBackend {
         Self::check_response(response).await?;
         Ok(())
     }
+
+    // ── Decisions API ───────────────────────────────────────────────────
+
+    #[cfg(feature = "decisions")]
+    #[instrument(skip_all, fields(decision.location, decision.api_version))]
+    async fn create_decision(
+        &self,
+        request: crate::decisions::CreateDecisionRequest,
+        options: crate::decisions::DecisionOptions,
+    ) -> Result<crate::decisions::DecisionResponse, Error> {
+        use reqwest::header::HeaderValue;
+
+        let (project, location) = self.project_and_location()?;
+        tracing::Span::current().record("decision.location", location.as_str());
+        crate::decisions::validate::validate_for_cloud(&request, &location)?;
+
+        let api_version = options.api_version.unwrap_or_default();
+        tracing::Span::current().record("decision.api_version", api_version.as_str());
+        let base = if crate::decisions::is_google_vertex_endpoint(&self.endpoint) {
+            crate::decisions::decisions_endpoint(&location, api_version)?
+        } else {
+            format!("{}/{}", self.endpoint.trim_end_matches('/'), api_version.as_str())
+        };
+        let url = Url::parse(&format!("{base}/projects/{project}/locations/{location}/decisions"))
+            .context(UrlParseSnafu)?;
+
+        let mut headers = self.auth_headers().await?;
+        if let Some(user_project) = options.user_project.as_deref() {
+            let value = HeaderValue::from_str(user_project).map_err(|_| Error::Validation {
+                message: format!(
+                    "user project `{user_project}` is not a valid header value; pass a project id"
+                ),
+            })?;
+            headers.insert("x-goog-user-project", value);
+        }
+        if options.priority {
+            headers.insert(
+                "x-vertex-ai-llm-shared-request-type",
+                HeaderValue::from_static("priority"),
+            );
+        }
+
+        debug!(decision.priority = options.priority, "sending decision request");
+        let response = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|source| Error::PerformRequestNew { source })?
+            .post(url.clone())
+            .headers(headers)
+            .json(&request)
+            .send()
+            .await
+            .map_err(|source| Error::PerformRequest { source, url })?;
+        let response = match Self::check_response(response).await {
+            Ok(response) => response,
+            Err(error) => return crate::decisions::model::recover_block(error),
+        };
+        let body = response.text().await.context(DecodeResponseSnafu)?;
+        crate::decisions::model::decode_decision_body(&body)
+    }
 }
 
 #[cfg(test)]

@@ -27,11 +27,14 @@ homepage.workspace = true
 authors.workspace = true
 
 [package.metadata.docs.rs]
-features = ["vertex", "interactions"]
+features = ["vertex", "interactions", "decisions"]
 
 [features]
 default = []
 interactions = []
+# Gemini Decisions on AI Studio, and on Google Cloud with `vertex`. The input blocks are the
+# Interactions API content blocks.
+decisions = ["interactions"]
 vertex = ["dep:google-cloud-aiplatform-v1", "dep:google-cloud-auth", "dep:google-cloud-gax"]
 backtrace = ["snafu/backtraces-impl-backtrace-crate"]
 
@@ -332,6 +335,10 @@ path = "tests/interactions_tests.rs"
 [[test]]
 name = "vertex_cache_live_tests"
 path = "tests/vertex_cache_live_tests.rs"
+
+[[test]]
+name = "decisions_tests"
+path = "tests/decisions_tests.rs"
 
 [dev-dependencies.base64]
 version = "0.22"

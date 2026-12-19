@@ -1,0 +1,16 @@
+{
+  "model": "gemini-decision-2",
+  "input": [
+    {"type": "text", "text": "Clip A:"},
+    {"type": "video", "uri": "https://storage.googleapis.com/generativeai-downloads/videos/ForBiggerBlazes.mp4", "mime_type": "video/mp4", "resolution": "low"},
+    {"type": "text", "text": "\nClip B:"},
+    {"type": "video", "uri": "https://www.youtube.com/watch?v=9hE5-98ZeCg", "mime_type": "video/mp4", "resolution": "low"}
+  ],
+  "questions": {
+    "has_fire": {
+      "type": "choice",
+      "instructions": "Which clip shows fire or flames?",
+      "criteria": {"clip_a": "Clip A only", "clip_b": "Clip B only", "both": "Both clips", "neither": "Neither clip"}
+    }
+  }
+}
