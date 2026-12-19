@@ -95,6 +95,11 @@ ALIASES: dict[str, tuple[str, str, str]] = {
     "mcp-sampling": ("keep", "sampling needs nothing beyond rmcp", "mcp"),
     "gemini": ("canonical", "the Gemini client", "gemini"),
     "gemini-interactions": ("keep", "a distinct Beta transport on the same client", "gemini-interactions"),
+    "decisions": (
+        "keep",
+        "compiles the decision model backends of adk-model (spec 3.8 §7.3): Gemini Decisions on the Gemini client, System One, vLLM and logprob readouts on its reqwest stack",
+        "",
+    ),
     "graph": ("canonical", "the graph crate", "graph"),
     "graph-time-travel": ("keep", "pure logic, no dependency", "graph-time-travel"),
     "graph-sqlite": ("keep", "SQLite checkpointer; shares the sqlx crate", "graph-sqlite"),
@@ -129,6 +134,7 @@ AXES: dict[str, str] = {
     "website": "website",
     "autonomy": "autonomy",
     "vision": "vision",
+    "decisions": "decisions",
 }
 
 TIERS = {

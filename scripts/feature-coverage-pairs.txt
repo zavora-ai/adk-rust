@@ -122,6 +122,8 @@
 # Local-first perception (spec 3.7 §8.3): `vision` is in `full`; `vision-local`, in no tier,
 # adds the on-device backends.
 1 adk-rust vision-local
+# Decision model backends (spec 3.8 §7.1): adk-model's `systemone` and `gemini-decisions`.
+1 adk-rust decisions
 
 # adk-server (shard 3), adk-kernel (2), adk-cli (5, 8 and 10) and adk-surface (9).
 # The background run store and its persistence are behind `background`; nothing compiled

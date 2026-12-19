@@ -55,6 +55,19 @@ takes one agent from a scaffold to running on its own.
 
 The catalog defaults are `adk_rust::model::catalog` constants; every client takes any model ID.
 
+Decision models (`adk_rust::DecisionModel`) answer keyed yes-or-no, choice and score questions
+with a confidence per answer:
+
+| Decision model | Feature | Default model |
+|----------------|---------|---------------|
+| `OpenAIDecisionModel` (OpenAI Decisions) | `openai` | `gpt-6-luna` |
+| `GeminiDecisionModel` (Gemini Decisions on AI Studio; on Google Cloud with `gemini-vertex`) | `decisions` (in `full`) | `gemini-decision-2` |
+| `SystemOneDecisionModel` (System One servers, vLLM `/v1/decisions`) | `decisions` (in `full`) | the model you name |
+| `LogprobDecisionModel` (a label-token readout over any OpenAI-compatible chat endpoint) | `decisions` (in `full`) | the model you name |
+
+`decisions` forwards `adk-model`'s `systemone` and `gemini-decisions`. `RoutedLlm`, which picks a
+model per request with any of them, needs only `models`.
+
 ## Quick Start
 
 **1. Create a new project:**
@@ -269,8 +282,9 @@ adk-rust = { version = "3.0.0", features = ["enterprise"] }
 # Autonomy alone — an agent that runs unattended, on any tier
 adk-rust = { version = "3.0.0", features = ["minimal", "anthropic", "autonomy", "cli"] }
 
-# Full — enterprise + audio, code, sandbox, code-tools, the AWP website, vision, and the
-# graph-functional, graph-node-cache, graph-delta, graph-time-travel, and graph-yaml capabilities
+# Full — enterprise + audio, code, sandbox, code-tools, the AWP website, vision, decision
+# models, and the graph-functional, graph-node-cache, graph-delta, graph-time-travel, and
+# graph-yaml capabilities
 adk-rust = { version = "3.0.0", features = ["full"] }
 
 # Gemini Enterprise Agent Platform — every Vertex/EAP integration except realtime

@@ -80,6 +80,8 @@ full = [
     "website",
     # Local-first perception, pure Rust (spec 3.7 §8.3, Q11).
     "vision",
+    # Decision model backends (spec 3.8 §7.1).
+    "decisions",
 ]
 
 # Gemini Enterprise Agent Platform — every Vertex/EAP integration except
@@ -241,6 +243,13 @@ enterprise-client = ["dep:adk-enterprise"]
 gemini = ["models", "adk-model/gemini", "adk-managed?/gemini"]
 gemini-vertex = ["gemini", "adk-model/gemini-vertex"]
 gemini-interactions = ["gemini", "adk-model/gemini-interactions"]
+# Decision model backends (spec 3.8 §7.3), `adk_core::DecisionModel` implementations under
+# `adk_rust::model`: `GeminiDecisionModel` (Gemini Decisions on AI Studio, and on Google Cloud
+# with `gemini-vertex`), `SystemOneDecisionModel` (System One servers and vLLM
+# `/v1/decisions`) and `LogprobDecisionModel` (a label-token readout over any
+# OpenAI-compatible chat endpoint). `OpenAIDecisionModel` comes with `openai` and `RoutedLlm`
+# with `models`. In `full`.
+decisions = ["gemini", "adk-model/systemone", "adk-model/gemini-decisions"]
 openai = ["models", "adk-model/openai", "adk-managed?/openai"]
 openrouter = ["models", "adk-model/openrouter"]
 opencode = ["models", "adk-model/opencode"]

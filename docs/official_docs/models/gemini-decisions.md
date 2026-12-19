@@ -170,6 +170,14 @@ adk-model = { version = "3.0.0", features = ["gemini-decisions"] }
 adk-core = "3.0.0"
 ```
 
+Through the umbrella crate, the `decisions` feature (in `full`) forwards `gemini-decisions`, and
+the type is `adk_rust::model::GeminiDecisionModel`:
+
+```toml
+[dependencies]
+adk-rust = { version = "3.0.0", features = ["decisions"] }
+```
+
 ```rust
 use adk_core::{AnswerStatus, DecisionModel, DecisionOutcome, DecisionRequest, NamedQuestion, Part, QuestionKind};
 use adk_model::GeminiDecisionModel;

@@ -472,6 +472,7 @@
 //! | `harness-kernel` | The agent kernel, the harness's always-on form (`adk-kernel`) | enterprise |
 //! | `website` | The AWP website product (`adk-website`, `adk-site`) | full |
 //! | `vision` | Local-first perception (`adk-vision`): regions, manifests, the egress gate, cloud describers, `sam-3.1`, the image privacy guardrail | full |
+//! | `decisions` | Decision model backends: `GeminiDecisionModel`, `SystemOneDecisionModel`, `LogprobDecisionModel` | full |
 //! | `vision-local` | `vision` + the on-device backends: RF-DETR, EfficientSAM, SAM 2.1, SigLIP 2, PP-OCRv6, PaddleOCR-VL-1.6 | opt-in |
 //! | `surface` | Agent surfaces: the engine and the web home (`adk-surface`) | opt-in |
 //! | `harness-browser`, `harness-computer-use`, `harness-payments`, `harness-voice`, `harness-managed` | Harness packs | opt-in |
@@ -1600,6 +1601,8 @@ pub async fn run(instructions: &str, input: &str) -> Result<String> {
 /// - Agent builders: `LlmAgentBuilder`, `CustomAgentBuilder`
 /// - Workflow agents: `SequentialAgent`, `ParallelAgent`, `LoopAgent`
 /// - Models: `GeminiModel`
+/// - Decision models (feature `decisions`): `DecisionModel`, `GeminiDecisionModel`,
+///   `SystemOneDecisionModel`, `LogprobDecisionModel`
 /// - Tools: `FunctionTool`, `GoogleSearchTool`, `McpToolset`
 /// - Services: `InMemorySessionService`, `InMemoryArtifactService`
 /// - Runtime: `Runner`, `RunnerConfig`
@@ -1624,6 +1627,12 @@ pub mod prelude {
     // Models
     #[cfg(feature = "gemini")]
     pub use crate::model::GeminiModel;
+
+    // Decision models: the trait and its Gemini, System One, vLLM and logprob backends
+    #[cfg(feature = "decisions")]
+    pub use crate::DecisionModel;
+    #[cfg(feature = "decisions")]
+    pub use crate::model::{GeminiDecisionModel, LogprobDecisionModel, SystemOneDecisionModel};
 
     // Model providers (when specific features are enabled)
     #[cfg(feature = "openai")]
