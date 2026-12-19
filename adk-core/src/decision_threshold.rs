@@ -603,7 +603,7 @@ mod tests {
         }
 
         let served = receipt().with_served_model("gemini-decision-2-002");
-        let key = ThresholdKey::for_questions(&[base.clone()], &served).remove(0);
+        let key = ThresholdKey::for_questions(std::slice::from_ref(&base), &served).remove(0);
         let expected = ThresholdKey::new(
             "gemini",
             "gemini-decision-2-002",
