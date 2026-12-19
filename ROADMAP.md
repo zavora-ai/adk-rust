@@ -187,7 +187,6 @@ Gaps that remain open after the fixes in #848–#877: from the October 2026 revi
 | `OpenRouterClient` Chat Completions drops `refusal` | Surface it as Chat Completions now does: refusal text with `FinishReason::Safety` | #861 |
 | OpenAI Responses refusals finish with `FinishReason::Stop` | Finish them with `FinishReason::Safety` | #861 |
 | A refusal under `output_schema` goes through schema correction retries | Skip correction retries when a turn finishes with `FinishReason::Safety` | #861 |
-| DeepSeek `finish_reason: "insufficient_system_resource"` maps to `Stop`, so a cut-off answer counts as complete | Map it to an incomplete-stream error | #861 |
 | DeepSeek and Azure AI streams lack the #850 framing fixes | Read `data:` without a space and a last line without a line ending; map unknown finish reasons to `Other` | #861 |
 | OpenRouter keeps the raw upstream body uncut in `AdkError` metadata | Bound it with the shared 512-byte excerpt helper | #859 |
 | Bedrock stream outcomes are verified by code reading only | A scripted Converse-stream test for truncation, error events and blocked content | October 2026 review |

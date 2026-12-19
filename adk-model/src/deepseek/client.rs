@@ -5,33 +5,72 @@
 //! `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` models were retired on 2026-09-10;
 //! their names are still accepted and served by `deepseek-flash`.
 
-use super::config::{DeepSeekConfig, ThinkingMode};
+use super::config::{DeepSeekConfig, DeepSeekEffort, ThinkingMode};
 use super::convert::{
     self, ChatCompletionRequest, ChatCompletionResponse, ResponseFormat, ThinkingConfig,
 };
 use crate::retry::{RetryConfig, execute_with_retry, is_retryable_model_error};
 use adk_core::{
-    AdkError, ErrorComponent, FinishReason, GenericSchemaAdapter, Llm, LlmRequest, LlmResponse,
-    LlmResponseStream, Part, SchemaAdapter,
+    AdkError, EffortLevel, EffortPolicy, ErrorCategory, ErrorComponent, GenericSchemaAdapter, Llm,
+    LlmRequest, LlmResponse, LlmResponseStream, Part, RequestOptions, SchemaAdapter,
 };
 use async_stream::try_stream;
 use async_trait::async_trait;
 use futures::StreamExt;
 use reqwest::Client;
+use serde_json::Value;
 
 /// Stream that ended, or whose connection failed, before a finish reason.
 const INCOMPLETE_STREAM: &str = "model.deepseek.incomplete_stream";
 /// Stream chunk that is not valid JSON or not a chat completion chunk.
 const INVALID_CHUNK: &str = "model.deepseek.invalid_chunk";
-/// Error frame DeepSeek sent inside the stream.
+/// Error DeepSeek reported after HTTP 200: an error frame inside the stream, or a
+/// non-streaming body carrying `error`.
 const STREAM_ERROR: &str = "model.deepseek.stream_error";
+/// Generation DeepSeek stopped for lack of server capacity.
+const INSUFFICIENT_RESOURCES: &str = "model.deepseek.insufficient_system_resource";
+/// Request effort the API has no level for, refused under `EffortPolicy::Refuse`.
+const EFFORT_UNSUPPORTED: &str = "model.deepseek.effort_unsupported";
+
+/// Adds the usage DeepSeek reported for a failed generation to `error`, priced from the
+/// catalog, so a run meters what DeepSeek billed for it.
+fn with_billed_usage(error: AdkError, usage: Option<&Value>, model: &str) -> AdkError {
+    let Some(mut usage) = usage.and_then(convert::usage) else {
+        return error;
+    };
+    usage.cost =
+        crate::pricing::PricingCatalog::standard().cost_usd(Some("deepseek"), model, &usage);
+    error.with_usage_metadata(usage)
+}
+
+/// A generation DeepSeek reported as failed after HTTP 200. The error object's numeric
+/// status or code sets the category; an unclassified failure is a retryable `Unavailable`.
+fn generation_failed(error: &Value, usage: Option<&Value>, model: &str) -> AdkError {
+    with_billed_usage(crate::stream_error::reported("deepseek", STREAM_ERROR, error), usage, model)
+}
+
+/// A generation DeepSeek ended with `insufficient_system_resource`: retryable, since the
+/// shortage is the server's.
+fn insufficient_resources(usage: Option<&Value>, model: &str) -> AdkError {
+    let error = AdkError::new(
+        ErrorComponent::Model,
+        ErrorCategory::Unavailable,
+        INSUFFICIENT_RESOURCES,
+        "DeepSeek stopped the generation for lack of server resources \
+         (finish_reason insufficient_system_resource); retry the request",
+    )
+    .with_provider("deepseek");
+    let error =
+        crate::error_metadata::with_code(error, Some(convert::INSUFFICIENT_SYSTEM_RESOURCE));
+    with_billed_usage(error, usage, model)
+}
 
 /// DeepSeek client for V4 and legacy models.
 ///
 /// # V4 Models
 ///
 /// ```rust,ignore
-/// use adk_model::deepseek::{DeepSeekClient, DeepSeekConfig, ReasoningEffort};
+/// use adk_model::deepseek::{DeepSeekClient, DeepSeekConfig, DeepSeekEffort, ReasoningEffort};
 ///
 /// // V4 Pro with max reasoning
 /// let pro = DeepSeekClient::new(
@@ -39,8 +78,11 @@ const STREAM_ERROR: &str = "model.deepseek.stream_error";
 ///         .with_reasoning_effort(ReasoningEffort::Max)
 /// )?;
 ///
-/// // V4 Flash (fast, no thinking by default)
+/// // Flash (fast, vision-capable; thinks at `high` by default)
 /// let flash = DeepSeekClient::v4_flash("api-key")?;
+///
+/// // Flash with light reasoning
+/// let light = DeepSeekClient::v4_flash("api-key")?.with_effort(DeepSeekEffort::Low);
 /// ```
 ///
 /// # Legacy Models
@@ -54,6 +96,7 @@ pub struct DeepSeekClient {
     client: Client,
     config: DeepSeekConfig,
     retry_config: RetryConfig,
+    effort: Option<DeepSeekEffort>,
 }
 
 impl DeepSeekClient {
@@ -66,7 +109,30 @@ impl DeepSeekClient {
             .build()
             .map_err(|e| AdkError::model(format!("failed to create HTTP client: {e}")))?;
 
-        Ok(Self { client, config, retry_config: RetryConfig::default() })
+        Ok(Self { client, config, retry_config: RetryConfig::default(), effort: None })
+    }
+
+    /// Sets the reasoning effort of every call on DeepSeek's own scale.
+    ///
+    /// [`DeepSeekEffort::None`] turns thinking off; `Low`, `High` and `Max` turn it on at that
+    /// depth. The level replaces the config's `thinking` and `reasoning_effort`. A request's
+    /// own effort (`adk_core::RequestOptions::effort`, else `GenerateContentConfig::effort`)
+    /// still wins for that call, unless this level turned thinking off.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_model::deepseek::{DeepSeekClient, DeepSeekConfig, DeepSeekEffort};
+    ///
+    /// let client = DeepSeekClient::new(DeepSeekConfig::v4_flash("sk-key"))?
+    ///     .with_effort(DeepSeekEffort::Low);
+    /// # let _ = client;
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// ```
+    #[must_use]
+    pub fn with_effort(mut self, effort: DeepSeekEffort) -> Self {
+        self.effort = Some(effort);
+        self
     }
 
     /// Sets the connect and idle timeouts of the HTTP transport, so a stalled stream fails
@@ -148,7 +214,10 @@ impl DeepSeekClient {
     /// # Errors
     ///
     /// Returns `model.unsupported_config` when the config sets `seed`, which DeepSeek does not
-    /// accept, or `top_logprobs`, whose results this client does not return.
+    /// accept, or `top_logprobs`, whose results this client does not return;
+    /// `request_options.invalid` when `extensions["adk"]` does not parse; and
+    /// `model.deepseek.effort_unsupported` when the request's effort has no DeepSeek level
+    /// and its `EffortPolicy` is `Refuse`.
     fn build_request(
         &self,
         request: &LlmRequest,
@@ -157,6 +226,7 @@ impl DeepSeekClient {
         let config = request.config.as_ref();
         {
             use crate::generation_config::{Supports, reject_unsupported};
+            // DeepSeek ignores the penalties in every mode, so they are dropped, not refused.
             let supports = Supports {
                 stop_sequences: true,
                 seed: false,
@@ -165,10 +235,23 @@ impl DeepSeekClient {
             };
             reject_unsupported("deepseek", config, supports)?;
         }
-        // A tool message carries only text, so images a tool returned follow it.
-        let mut messages: Vec<_> = crate::tool_result::with_images(&request.contents)
+        if config.is_some_and(|c| c.frequency_penalty.is_some() || c.presence_penalty.is_some()) {
+            tracing::debug!("deepseek ignores frequency_penalty and presence_penalty; not sent");
+        }
+        // `deepseek-flash`, and the retired Flash names it serves, take images in `tool` and
+        // `system` messages; other models get a tool's images in a user message after it.
+        let images_beyond_user = matches!(
+            self.config.model.as_str(),
+            "deepseek-flash" | "deepseek-v4-flash" | "deepseek-v4-flash-vision-exp"
+        );
+        let contents = if images_beyond_user {
+            std::borrow::Cow::Borrowed(request.contents.as_slice())
+        } else {
+            crate::tool_result::with_images(&request.contents)
+        };
+        let mut messages: Vec<_> = contents
             .iter()
-            .flat_map(convert::content_to_messages)
+            .flat_map(|content| convert::content_to_messages(content, images_beyond_user))
             .collect();
 
         // DeepSeek's structured-output contract is JSON Output: `response_format`
@@ -208,34 +291,74 @@ impl DeepSeekClient {
             .map(|t| t as u32)
             .or(self.config.max_tokens);
 
-        // Build thinking config from the new ThinkingMode or legacy bool
-        let thinking = match self.config.thinking {
-            Some(ThinkingMode::Enabled) => Some(ThinkingConfig::enabled()),
-            Some(ThinkingMode::Disabled) => Some(ThinkingConfig::disabled()),
-            None => {
-                if self.config.thinking_enabled {
-                    Some(ThinkingConfig::enabled())
-                } else {
-                    None
-                }
-            }
+        // The client's posture: `with_effort` replaces the config's thinking mode and effort.
+        let (client_thinking, client_effort) = match self.effort {
+            Some(DeepSeekEffort::None) => (Some(ThinkingMode::Disabled), None),
+            Some(effort) => (Some(ThinkingMode::Enabled), Some(effort)),
+            None => (
+                self.config
+                    .thinking
+                    .or(self.config.thinking_enabled.then_some(ThinkingMode::Enabled)),
+                self.config.reasoning_effort.map(DeepSeekEffort::from),
+            ),
         };
 
-        // Reasoning effort. The request's effort wins for this call (spec 3.1 §7.23); the
-        // API serves `low` and `medium` as `high`, so every level is sent as `high`. Thinking
-        // turned off takes no effort.
-        let reasoning_effort = match config.and_then(|c| c.effort) {
-            Some(level) if self.config.thinking == Some(ThinkingMode::Disabled) => {
+        // The request's effort wins for this call, `RequestOptions::effort` over
+        // `GenerateContentConfig::effort`; thinking the client turned off takes none.
+        let options = RequestOptions::from_request(request)?;
+        let (thinking, effort) = match options.effective_effort(config.and_then(|c| c.effort)) {
+            None => (client_thinking, client_effort),
+            Some(level) if client_thinking == Some(ThinkingMode::Disabled) => {
                 tracing::debug!(
                     effort = %level,
                     "deepseek thinking is disabled; the request's effort is ignored"
                 );
-                self.config.reasoning_effort
+                (client_thinking, client_effort)
             }
-            Some(_) => Some(super::config::ReasoningEffort::High),
-            None => self.config.reasoning_effort,
-        }
-        .map(|e| e.to_string());
+            Some(level) => {
+                // The API's own aliases: minimal is low, medium and xhigh are high.
+                let (effort, exact) = match level {
+                    EffortLevel::None => (DeepSeekEffort::None, true),
+                    EffortLevel::Minimal => (DeepSeekEffort::Low, false),
+                    EffortLevel::Low => (DeepSeekEffort::Low, true),
+                    EffortLevel::Medium => (DeepSeekEffort::High, false),
+                    EffortLevel::High => (DeepSeekEffort::High, true),
+                    EffortLevel::XHigh => (DeepSeekEffort::High, false),
+                    EffortLevel::Max => (DeepSeekEffort::Max, true),
+                    // A level added after this client: the API's default.
+                    _ => (DeepSeekEffort::High, false),
+                };
+                if !exact {
+                    if options.effort_policy == EffortPolicy::Refuse {
+                        return Err(AdkError::new(
+                            ErrorComponent::Model,
+                            ErrorCategory::InvalidInput,
+                            EFFORT_UNSUPPORTED,
+                            format!(
+                                "{} takes reasoning effort none, low, high or max, not {level}; \
+                                 choose one of those, or use EffortPolicy::Clamp to send \
+                                 {effort}",
+                                self.config.model
+                            ),
+                        )
+                        .with_provider("deepseek"));
+                    }
+                    tracing::debug!(
+                        effort.requested = %level,
+                        effort.sent = %effort,
+                        "deepseek has no such effort level; sending the nearest"
+                    );
+                }
+                match effort {
+                    DeepSeekEffort::None => (Some(ThinkingMode::Disabled), None),
+                    effort => (client_thinking, Some(effort)),
+                }
+            }
+        };
+        let thinking = thinking.map(|mode| match mode {
+            ThinkingMode::Enabled => ThinkingConfig::enabled(),
+            ThinkingMode::Disabled => ThinkingConfig::disabled(),
+        });
 
         Ok(ChatCompletionRequest {
             model: self.config.model.clone(),
@@ -247,10 +370,8 @@ impl DeepSeekClient {
             tools,
             response_format,
             thinking,
-            reasoning_effort,
+            reasoning_effort: effort.map(|effort| effort.as_str().to_string()),
             stop: config.map(|c| c.stop_sequences.clone()).filter(|stop| !stop.is_empty()),
-            frequency_penalty: config.and_then(|c| c.frequency_penalty),
-            presence_penalty: config.and_then(|c| c.presence_penalty),
         })
     }
 }
@@ -265,7 +386,7 @@ fn mentions_json(messages: &[convert::Message]) -> bool {
 
 #[async_trait]
 impl Llm for DeepSeekClient {
-    // DeepSeek does not state whether thinking counts toward `max_tokens`, so the model's output limit bounds every request.
+    // The model's output limit bounds every request, whatever `max_tokens` it sends.
     fn max_cost_micro_usd(&self, request: &adk_core::LlmRequest) -> Option<u64> {
         crate::pricing::PricingCatalog::standard().max_cost_micro_usd(
             Some("deepseek"),
@@ -321,7 +442,13 @@ impl Llm for DeepSeekClient {
         let chat_request = self.build_request(&request, stream)?;
         let client = self.client.clone();
         let retry_config = self.retry_config.clone();
-        let thinking_enabled = self.config.is_thinking_enabled();
+        let model = self.config.model.clone();
+        // The API thinks unless the request turns thinking off, so reasoning streams as it
+        // arrives; reasoning sent despite `disabled` is held for the final chunk.
+        let thinking_enabled = chat_request
+            .thinking
+            .as_ref()
+            .is_none_or(|thinking| thinking.thinking_type != "disabled");
 
         let response_stream = try_stream! {
             let response = execute_with_retry(&retry_config, is_retryable_model_error, || {
@@ -384,6 +511,8 @@ impl Llm for DeepSeekClient {
                 let mut tool_call_accumulators: std::collections::HashMap<u32, (String, String, String)> =
                     std::collections::HashMap::new();
                 let mut reasoning_buffer = String::new();
+                // A finished generation that fails the call, raised once its usage is read.
+                let mut rejected: Option<AdkError> = None;
 
                 'body: while let Some(chunk_result) = byte_stream.next().await {
                     let chunk = match chunk_result {
@@ -414,12 +543,14 @@ impl Llm for DeepSeekClient {
                                 Err(error) => Err(crate::stream_error::undecodable("deepseek", INVALID_CHUNK, &error))?,
                             };
                             if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
-                                Err(crate::stream_error::reported("deepseek", STREAM_ERROR, error))?;
+                                Err(generation_failed(error, value.get("usage"), &model))?;
                             }
                             match serde_json::from_value::<ChatCompletionResponse>(value) {
                                 Ok(chunk_response) => {
                                     if chunk_response.choices.is_empty() {
-                                        if let Some(usage) = chunk_response.usage.as_ref().and_then(convert::usage) {
+                                        if let Some(error) = rejected.take() {
+                                            rejected = Some(with_billed_usage(error, chunk_response.usage.as_ref(), &model));
+                                        } else if let Some(usage) = chunk_response.usage.as_ref().and_then(convert::usage) {
                                             yield LlmResponse { usage_metadata: Some(usage), partial: true, ..Default::default() };
                                         }
                                         continue;
@@ -476,18 +607,16 @@ impl Llm for DeepSeekClient {
                                         // Check for finish
                                         if choice.finish_reason.is_some() {
                                             if choice.finish_reason.as_deref() == Some("error") {
-                                                Err(crate::stream_error::reported("deepseek", STREAM_ERROR, &serde_json::Value::Null))?;
+                                                Err(generation_failed(&Value::Null, chunk_response.usage.as_ref(), &model))?;
                                             }
                                             finished = true;
-                                            let finish_reason = choice.finish_reason.as_ref().map(|fr| {
-                                                match fr.as_str() {
-                                                    "stop" => FinishReason::Stop,
-                                                    "length" => FinishReason::MaxTokens,
-                                                    "tool_calls" => FinishReason::Stop,
-                                                    "content_filter" => FinishReason::Safety,
-                                                    _ => FinishReason::Other,
-                                                }
-                                            });
+                                            if choice.finish_reason.as_deref() == Some(convert::INSUFFICIENT_SYSTEM_RESOURCE) {
+                                                // A usage trailer may still follow; the error carries it.
+                                                rejected = Some(insufficient_resources(chunk_response.usage.as_ref(), &model));
+                                                continue;
+                                            }
+                                            let interrupted = choice.finish_reason.as_deref() == Some(convert::ABORTED);
+                                            let finish_reason = choice.finish_reason.as_deref().map(convert::finish_reason);
 
                                             if !tool_call_accumulators.is_empty() {
                                                 let mut sorted_calls: Vec<_> =
@@ -514,6 +643,7 @@ impl Llm for DeepSeekClient {
                                                     tool_reasoning,
                                                 );
                                                 response.usage_metadata = chunk_response.usage.as_ref().and_then(convert::usage);
+                                                response.interrupted = interrupted;
                                                 yield response;
                                                 continue;
                                             }
@@ -543,6 +673,7 @@ impl Llm for DeepSeekClient {
                                                 finish_reason,
                                                 partial: false,
                                                 turn_complete,
+                                                interrupted,
                                                 ..Default::default()
                                             };
                                         } else {
@@ -573,6 +704,9 @@ impl Llm for DeepSeekClient {
                         }
                     }
                 }
+                if let Some(error) = rejected {
+                    Err(error)?;
+                }
                 if !finished {
                     Err(crate::stream_error::incomplete(
                         "deepseek",
@@ -589,11 +723,23 @@ impl Llm for DeepSeekClient {
                     format!("failed to read response: {e}"),
                 ).with_provider("deepseek"))?;
 
-                let chat_response: ChatCompletionResponse = serde_json::from_str(&response_text)
-                    .map_err(|e| AdkError::model(format!(
-                        "failed to parse response: {}",
-                        adk_core::json_error_summary(&e)
-                    )))?;
+                let parse_error = |e: serde_json::Error| AdkError::model(format!(
+                    "failed to parse response: {}",
+                    adk_core::json_error_summary(&e)
+                ));
+                let body: Value = serde_json::from_str(&response_text).map_err(parse_error)?;
+                // A generation that fails after the response started answers HTTP 200 with
+                // `{"error": ..., "usage": ...}`.
+                if let Some(error) = body.get("error").filter(|error| !error.is_null()) {
+                    Err(generation_failed(error, body.get("usage"), &model))?;
+                }
+                let chat_response: ChatCompletionResponse =
+                    serde_json::from_value(body).map_err(parse_error)?;
+                if chat_response.choices.first().and_then(|choice| choice.finish_reason.as_deref())
+                    == Some(convert::INSUFFICIENT_SYSTEM_RESOURCE)
+                {
+                    Err(insufficient_resources(chat_response.usage.as_ref(), &model))?;
+                }
 
                 yield convert::from_response(&chat_response);
             }
@@ -712,7 +858,7 @@ mod response_format_tests {
     }
 
     #[test]
-    fn stop_sequences_and_penalties_are_sent_and_seed_is_rejected() {
+    fn stop_sequences_are_sent_penalties_dropped_and_seed_rejected() {
         let request = request_with(
             Some(GenerateContentConfig {
                 stop_sequences: vec!["END".to_string()],
@@ -724,8 +870,9 @@ mod response_format_tests {
         );
         let wire = serde_json::to_value(client().build_request(&request, false).unwrap()).unwrap();
         assert_eq!(wire["stop"], json!(["END"]));
-        assert_eq!(wire["presence_penalty"], json!(0.5));
-        assert_eq!(wire["frequency_penalty"], json!(0.25));
+        // DeepSeek documents both penalties as deprecated and ignored in every mode.
+        assert_eq!(wire.get("presence_penalty"), None);
+        assert_eq!(wire.get("frequency_penalty"), None);
 
         for config in [
             GenerateContentConfig { seed: Some(1), ..Default::default() },

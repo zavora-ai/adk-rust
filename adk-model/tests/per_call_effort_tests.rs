@@ -376,27 +376,149 @@ mod openrouter {
 #[cfg(feature = "deepseek")]
 mod deepseek {
     use super::*;
-    use adk_model::deepseek::{DeepSeekClient, DeepSeekConfig, ReasoningEffort, ThinkingMode};
+    use adk_core::{EffortLevel, EffortPolicy, ErrorCategory, RequestOptions};
+    use adk_model::deepseek::{
+        DeepSeekClient, DeepSeekConfig, DeepSeekEffort, ReasoningEffort, ThinkingMode,
+    };
+    use adk_model::retry::RetryConfig;
+
+    fn client(server: &MockServer, config: DeepSeekConfig) -> DeepSeekClient {
+        DeepSeekClient::new(config.with_base_url(server.uri()))
+            .unwrap()
+            .with_retry_config(RetryConfig::disabled())
+    }
+
+    /// A request for `model` whose neutral options are `options`.
+    fn with_options(model: &str, effort: Option<Effort>, options: RequestOptions) -> LlmRequest {
+        let mut request = request(model, effort);
+        options.apply_to_request(&mut request);
+        request
+    }
+
+    /// The `thinking` and `reasoning_effort` of every request the server received.
+    fn postures(bodies: &[Value]) -> Vec<(Value, Value)> {
+        bodies
+            .iter()
+            .map(|body| (body["thinking"].clone(), body["reasoning_effort"].clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn each_request_effort_is_sent_at_its_own_level() {
+        let server = server_answering(chat_body()).await;
+        let client = client(&server, DeepSeekConfig::v4_flash("key"));
+        for effort in Effort::ALL {
+            sent(&client, request("deepseek-flash", Some(effort)), &server).await;
+        }
+        for level in [EffortLevel::None, EffortLevel::Minimal, EffortLevel::XHigh, EffortLevel::Max]
+        {
+            let options = RequestOptions::new().with_effort(level);
+            sent(&client, with_options("deepseek-flash", None, options), &server).await;
+        }
+        // The neutral option wins over `GenerateContentConfig::effort`.
+        let options = RequestOptions::new().with_effort(EffortLevel::Max);
+        let bodies =
+            sent(&client, with_options("deepseek-flash", Some(Effort::Low), options), &server)
+                .await;
+
+        let off = json!({"type": "disabled"});
+        assert_eq!(
+            postures(&bodies),
+            vec![
+                (Value::Null, json!("low")),
+                (Value::Null, json!("high")),
+                (Value::Null, json!("high")),
+                (off, Value::Null),
+                (Value::Null, json!("low")),
+                (Value::Null, json!("high")),
+                (Value::Null, json!("max")),
+                (Value::Null, json!("max")),
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn the_request_effort_wins_unless_thinking_is_off() {
         let server = server_answering(chat_body()).await;
-        let client = |config: DeepSeekConfig| {
-            DeepSeekClient::new(config.with_base_url(server.uri())).unwrap()
-        };
         let max = DeepSeekConfig::new("key", "deepseek-v4-pro")
             .with_thinking_mode(ThinkingMode::Enabled)
             .with_reasoning_effort(ReasoningEffort::Max);
-        sent(&client(max.clone()), request("deepseek-v4-pro", Some(Effort::Medium)), &server).await;
-        sent(&client(max), request("deepseek-v4-pro", None), &server).await;
+        sent(&client(&server, max.clone()), request("deepseek-v4-pro", Some(Effort::Low)), &server)
+            .await;
+        sent(&client(&server, max.clone()), request("deepseek-v4-pro", None), &server).await;
+        let none = RequestOptions::new().with_effort(EffortLevel::None);
+        sent(&client(&server, max), with_options("deepseek-v4-pro", None, none), &server).await;
         let off = DeepSeekConfig::new("key", "deepseek-v4-pro")
             .with_thinking_mode(ThinkingMode::Disabled);
         let bodies =
-            sent(&client(off), request("deepseek-v4-pro", Some(Effort::High)), &server).await;
+            sent(&client(&server, off), request("deepseek-v4-pro", Some(Effort::High)), &server)
+                .await;
 
-        let efforts: Vec<Option<&Value>> =
-            bodies.iter().map(|body| body.get("reasoning_effort")).collect();
-        assert_eq!(efforts, vec![Some(&json!("high")), Some(&json!("max")), None]);
+        let (on, off) = (json!({"type": "enabled"}), json!({"type": "disabled"}));
+        assert_eq!(
+            postures(&bodies),
+            vec![
+                (on.clone(), json!("low")),
+                (on, json!("max")),
+                (off.clone(), Value::Null),
+                (off, Value::Null),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_client_effort_sets_every_level_and_none_turns_thinking_off() {
+        let server = server_answering(chat_body()).await;
+        let flash = || DeepSeekConfig::v4_flash("key");
+        for effort in [DeepSeekEffort::Low, DeepSeekEffort::Max, DeepSeekEffort::None] {
+            let client = client(&server, flash()).with_effort(effort);
+            sent(&client, request("deepseek-flash", None), &server).await;
+        }
+        let pro = client(&server, DeepSeekConfig::v4_pro("key")).with_effort(DeepSeekEffort::Low);
+        sent(&pro, request("deepseek-v4-pro", Some(Effort::High)), &server).await;
+        let off = client(&server, flash()).with_effort(DeepSeekEffort::None);
+        let bodies = sent(&off, request("deepseek-flash", Some(Effort::High)), &server).await;
+
+        let (on, off) = (json!({"type": "enabled"}), json!({"type": "disabled"}));
+        assert_eq!(
+            postures(&bodies),
+            vec![
+                (on.clone(), json!("low")),
+                (on.clone(), json!("max")),
+                (off.clone(), Value::Null),
+                (on, json!("high")),
+                (off, Value::Null),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_level_deepseek_lacks_is_refused_before_sending_under_refuse() {
+        let server = server_answering(chat_body()).await;
+        let client = client(&server, DeepSeekConfig::v4_flash("key"));
+        for level in [EffortLevel::Minimal, EffortLevel::Medium, EffortLevel::XHigh] {
+            let options =
+                RequestOptions::new().with_effort(level).with_effort_policy(EffortPolicy::Refuse);
+            let error = client
+                .generate_content(with_options("deepseek-flash", None, options), false)
+                .await
+                .err()
+                .expect("the level is refused");
+            assert_eq!(
+                (error.code, error.category, error.details.provider.as_deref()),
+                (
+                    "model.deepseek.effort_unsupported",
+                    ErrorCategory::InvalidInput,
+                    Some("deepseek")
+                ),
+                "{level}"
+            );
+        }
+        let exact = RequestOptions::new()
+            .with_effort(EffortLevel::Low)
+            .with_effort_policy(EffortPolicy::Refuse);
+        let bodies = sent(&client, with_options("deepseek-flash", None, exact), &server).await;
+        assert_eq!(postures(&bodies), vec![(Value::Null, json!("low"))]);
     }
 }
 

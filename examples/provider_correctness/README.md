@@ -13,7 +13,7 @@ produce on demand (a stalled stream, a DeepSeek-V3 server without a tool-call pa
 | ML5 | `ml5-openai-chat`, `ml5-groq`, `ml5-deepseek` | live | A run budget refuses two parallel calls, so one content answers both; the next two turns on the session succeed |
 | ML5 | `ml5-compatible`, `ml5-azure-openai`, `ml5-groq-scripted`, `ml5-deepseek-scripted`, `ml5-azure-ai` | scripted | The follow-up request answers every tool call with its own `tool` message |
 | ML6 | `ml6-responses`, `ml6-openai-routed` | live | An `output_schema` agent with a tool sends `text.format` `json_schema` on every Responses request and answers with JSON matching it |
-| ML12 | `ml12-openai-chat`, `ml12-anthropic`, `ml12-groq`, `ml12-deepseek` | live | Stop sequences, seed, and penalties reach the request and the stop sequence cuts the answer; an unsupported field fails naming it |
+| ML12 | `ml12-openai-chat`, `ml12-anthropic`, `ml12-groq`, `ml12-deepseek` | live | Stop sequences, seed, and penalties reach the request and the stop sequence cuts the answer; an unsupported field fails naming it. DeepSeek, which ignores the penalties, is sent none |
 | ML12 | `ml12-responses` | live | `stop_sequences` and `seed` fail naming the field instead of being dropped |
 | ML12 | `ml12-azure-ai` | scripted | The same fields reach an Azure AI Inference request; `top_logprobs` fails naming it |
 | ML13 | `ml13-anthropic-whitespace`, `ml13-anthropic-empty-text` | live | After a turn that answered with only whitespace (or empty text), the next live `claude-sonnet-4-6` turn succeeds and no blank text block is sent |

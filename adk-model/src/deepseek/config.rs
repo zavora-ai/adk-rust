@@ -28,19 +28,21 @@ pub enum ThinkingMode {
     Disabled,
 }
 
-/// Reasoning effort level for thinking mode.
+/// Reasoning effort level for thinking mode, as [`DeepSeekConfig::reasoning_effort`] sets it.
 ///
-/// Controls how much computation the model spends on chain-of-thought reasoning.
-/// V4 defaults to `High` for regular requests; complex agent requests auto-set `Max`.
+/// Controls how much computation the model spends on chain-of-thought reasoning. With no
+/// effort set, the API reasons at `high`.
 ///
-/// For compatibility, `Low` and `Medium` are mapped to `High` by the API,
-/// and `XHigh` is mapped to `Max`.
+/// DeepSeek's levels are `none`, `low`, `high` and `max`; the API also accepts `minimal` as
+/// `low`, `medium` and `xhigh` as `high`, and `ultra` as `max`. This enum offers `High` and
+/// `Max`; [`DeepSeekEffort`] with [`DeepSeekClient::with_effort`](super::DeepSeekClient::with_effort)
+/// offers every level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
-    /// Standard reasoning depth (default for regular requests).
+    /// Standard reasoning depth (the API's default).
     High,
-    /// Maximum reasoning depth (default for complex agent requests).
+    /// Maximum reasoning depth.
     Max,
 }
 
@@ -49,6 +51,63 @@ impl std::fmt::Display for ReasoningEffort {
         match self {
             Self::High => write!(f, "high"),
             Self::Max => write!(f, "max"),
+        }
+    }
+}
+
+/// Reasoning effort on DeepSeek's own scale: `none`, `low`, `high` and `max`.
+///
+/// `None` turns thinking off; every other level turns it on at that depth.
+/// [`DeepSeekClient::with_effort`](super::DeepSeekClient::with_effort) sets it for every call
+/// of a client, and a request's neutral effort (`adk_core::RequestOptions::effort`, else
+/// `GenerateContentConfig::effort`) maps onto it for one call.
+///
+/// # Example
+///
+/// ```
+/// use adk_model::deepseek::{DeepSeekEffort, ReasoningEffort};
+///
+/// assert_eq!(DeepSeekEffort::Low.as_str(), "low");
+/// assert_eq!(DeepSeekEffort::from(ReasoningEffort::Max), DeepSeekEffort::Max);
+/// assert_eq!(serde_json::to_value(DeepSeekEffort::None).unwrap(), "none");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum DeepSeekEffort {
+    /// No reasoning: thinking is turned off.
+    None,
+    /// Light reasoning.
+    Low,
+    /// Standard reasoning depth (the API's default).
+    High,
+    /// Maximum reasoning depth.
+    Max,
+}
+
+impl DeepSeekEffort {
+    /// The level's name as the API spells it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Low => "low",
+            Self::High => "high",
+            Self::Max => "max",
+        }
+    }
+}
+
+impl std::fmt::Display for DeepSeekEffort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<ReasoningEffort> for DeepSeekEffort {
+    fn from(effort: ReasoningEffort) -> Self {
+        match effort {
+            ReasoningEffort::High => Self::High,
+            ReasoningEffort::Max => Self::Max,
         }
     }
 }
@@ -89,7 +148,8 @@ pub struct DeepSeekConfig {
     /// Reasoning effort level. `None` = server default (`high`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
-    /// Maximum tokens for output.
+    /// Maximum tokens for output, thinking tokens included. `None` keeps the server's
+    /// default: 8K tokens without thinking, 64K with thinking, 128K at effort `max`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     /// Enable beta features (prefix completion, FIM, strict tool mode).
@@ -149,13 +209,15 @@ impl DeepSeekConfig {
     // --- V4 model constructors ---
 
     /// Create a config for `deepseek-v4-pro` (strongest reasoning, thinking enabled).
+    ///
+    /// No output cap is set: `max_tokens` counts thinking tokens, so the server's default
+    /// leaves room for the answer after long reasoning.
     pub fn v4_pro(api_key: impl Into<String>) -> Self {
         Self {
             api_key: api_key.into(),
             model: "deepseek-v4-pro".to_string(),
             thinking: Some(ThinkingMode::Enabled),
             reasoning_effort: Some(ReasoningEffort::High),
-            max_tokens: Some(8192),
             ..Default::default()
         }
     }
@@ -179,14 +241,14 @@ impl DeepSeekConfig {
     ///
     /// Resolves to `deepseek-v4-pro`. Previously this selected
     /// `deepseek-reasoner`, which DeepSeek retired on 2026-07-24. Thinking is a
-    /// per-request mode on the V4 models rather than a separate model.
+    /// per-request mode on the V4 models rather than a separate model. No output cap is set,
+    /// as for [`v4_pro`](Self::v4_pro).
     pub fn reasoner(api_key: impl Into<String>) -> Self {
         Self {
             api_key: api_key.into(),
             model: "deepseek-v4-pro".to_string(),
             thinking: Some(ThinkingMode::Enabled),
             thinking_enabled: true,
-            max_tokens: Some(8192),
             ..Default::default()
         }
     }
@@ -195,15 +257,15 @@ impl DeepSeekConfig {
 
     /// Set thinking mode explicitly.
     ///
-    /// When set to `Disabled`, `reasoning_effort` is cleared since the API
-    /// rejects the combination of disabled thinking with a reasoning effort.
+    /// When set to `Disabled`, `reasoning_effort` is cleared, since the API ignores an effort
+    /// while thinking is disabled.
     pub fn with_thinking_mode(mut self, mode: ThinkingMode) -> Self {
         self.thinking = Some(mode);
         if mode == ThinkingMode::Enabled {
             self.thinking_enabled = true;
         } else {
             self.thinking_enabled = false;
-            self.reasoning_effort = None; // API rejects disabled + effort
+            self.reasoning_effort = None;
         }
         self
     }
@@ -213,7 +275,7 @@ impl DeepSeekConfig {
         self.thinking_enabled = enabled;
         self.thinking = Some(if enabled { ThinkingMode::Enabled } else { ThinkingMode::Disabled });
         if !enabled {
-            self.reasoning_effort = None; // API rejects disabled + effort
+            self.reasoning_effort = None;
         }
         self
     }
@@ -224,7 +286,8 @@ impl DeepSeekConfig {
         self
     }
 
-    /// Set max tokens for output.
+    /// Set max tokens for output. The cap counts thinking tokens too, so a low cap can end
+    /// a thinking turn with `FinishReason::MaxTokens` before any answer.
     pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = Some(max_tokens);
         self
@@ -262,7 +325,10 @@ impl DeepSeekConfig {
         DEEPSEEK_API_BASE
     }
 
-    /// Whether thinking mode is effectively enabled.
+    /// Whether this config turns thinking on explicitly.
+    ///
+    /// A config that sets no thinking mode returns the legacy `thinking_enabled` flag, though
+    /// the API then thinks by default; the client streams that reasoning as it arrives.
     pub fn is_thinking_enabled(&self) -> bool {
         match self.thinking {
             Some(ThinkingMode::Enabled) => true,
@@ -289,6 +355,28 @@ mod tests {
         assert_eq!(config.thinking, Some(ThinkingMode::Enabled));
         assert_eq!(config.reasoning_effort, Some(ReasoningEffort::High));
         assert!(config.is_thinking_enabled());
+    }
+
+    #[test]
+    fn thinking_constructors_keep_the_server_output_cap() {
+        // `max_tokens` counts thinking tokens, so a fixed 8,192 cap cut long reasoning off
+        // before any answer.
+        for config in [DeepSeekConfig::v4_pro("key"), DeepSeekConfig::reasoner("key")] {
+            assert_eq!(config.max_tokens, None, "{}", config.model);
+        }
+    }
+
+    #[test]
+    fn deepseek_effort_names_every_api_level() {
+        let levels =
+            [DeepSeekEffort::None, DeepSeekEffort::Low, DeepSeekEffort::High, DeepSeekEffort::Max];
+        let names: Vec<String> = levels.iter().map(ToString::to_string).collect();
+        assert_eq!(names, ["none", "low", "high", "max"]);
+        for level in levels {
+            assert_eq!(serde_json::to_value(level).unwrap(), level.as_str());
+        }
+        assert_eq!(DeepSeekEffort::from(ReasoningEffort::High), DeepSeekEffort::High);
+        assert_eq!(DeepSeekEffort::from(ReasoningEffort::Max), DeepSeekEffort::Max);
     }
 
     #[test]

@@ -243,11 +243,12 @@ async fn deepseek(key: &str) -> Verdict {
     let honoured = async {
         let proxy = Proxy::start("https://api.deepseek.com").await?;
         let config = DeepSeekConfig::v4_flash(key).with_base_url(proxy.base.clone());
+        // DeepSeek ignores both penalties, so the client drops them; the request still runs.
         honours_stop(
             Arc::new(DeepSeekClient::new(config)?),
             GenerateContentConfig { presence_penalty: Some(0.1), ..stop_config() },
             last_body(&proxy),
-            &[("/stop", json!(["7"])), ("/presence_penalty", json!(0.1))],
+            &[("/stop", json!(["7"]))],
         )
         .await
     }
@@ -262,7 +263,7 @@ async fn deepseek(key: &str) -> Verdict {
         .await
     }
     .await;
-    merge(vec![("stop/penalty", setup(honoured)), ("seed", setup(seed))])
+    merge(vec![("stop", setup(honoured)), ("seed", setup(seed))])
 }
 
 async fn azure_ai_scripted() -> Verdict {

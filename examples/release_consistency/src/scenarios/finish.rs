@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use crate::common::{Mode, Report, Verdict, agent_turn, check, describe, direct_call, fail};
 use crate::upstream::{Reply, Upstream, sse};
 
-/// DeepSeek documents this finish reason; Groq's is a value the client does not know.
-const DEEPSEEK_REASON: &str = "insufficient_system_resource";
+/// Finish reasons neither client knows.
+const DEEPSEEK_REASON: &str = "server_paused";
 const GROQ_REASON: &str = "model_context_window_exceeded";
 
 fn completion(finish_reason: &str) -> Value {

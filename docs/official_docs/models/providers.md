@@ -708,8 +708,54 @@ async fn main() -> anyhow::Result<()> {
 
 DeepSeek retired `deepseek-chat` and `deepseek-reasoner` on 2026-07-24. The
 `deepseek-v4-flash` model was retired on 2026-09-10; its name is still accepted and served by
-`deepseek-flash`, and the catalog marks it deprecated. With thinking on, the reasoning arrives
-as `Part::Thinking`.
+`deepseek-flash`, and the catalog marks it deprecated.
+
+### Thinking and effort
+
+Both models think unless a request turns thinking off; the reasoning streams as
+`Part::Thinking` as it arrives. DeepSeek's effort levels are `none`, `low`, `high` and `max`.
+
+| Setting | Sent |
+|---------|------|
+| `DeepSeekClient::with_effort(DeepSeekEffort::None)` | `thinking: {"type": "disabled"}` on every call |
+| `DeepSeekClient::with_effort(DeepSeekEffort::Low)` (or `High`, `Max`) | `thinking: {"type": "enabled"}` and that `reasoning_effort`; replaces the config's thinking mode and effort |
+| `RequestOptions::effort`, else `GenerateContentConfig::effort` | That level for the call: `none` turns thinking off, `minimal` is sent as `low`, `medium` and `xhigh` as `high`. Under `EffortPolicy::Refuse` those three fail with `model.deepseek.effort_unsupported` before sending |
+| Client or config with thinking disabled | No effort; a request's effort is ignored |
+
+`max_tokens` counts thinking tokens. `DeepSeekConfig::v4_pro` and `DeepSeekConfig::reasoner` set
+no cap, so the server default applies; a small `with_max_tokens` cap can end a call in
+`FinishReason::MaxTokens` before any answer. `presence_penalty` and `frequency_penalty`, which
+DeepSeek ignores, are not sent.
+
+```rust
+use adk_rust::model::deepseek::{DeepSeekClient, DeepSeekConfig, DeepSeekEffort};
+use adk_rust::prelude::*;
+use std::sync::Arc;
+
+fn build() -> anyhow::Result<LlmAgent> {
+    let api_key = std::env::var("DEEPSEEK_API_KEY")?;
+    let model = DeepSeekClient::new(DeepSeekConfig::v4_flash(api_key))?
+        .with_effort(DeepSeekEffort::Low);
+    Ok(LlmAgentBuilder::new("quick").model(Arc::new(model)).build()?)
+}
+```
+
+### Images
+
+`deepseek-flash` reads images in user, system and tool messages, so the images a tool returns
+stay in its `tool` message. `deepseek-v4-pro` receives them in a user message after the tool
+messages. Neither model accepts images in an assistant message.
+
+### Failures after HTTP 200
+
+| DeepSeek sends | `DeepSeekClient` returns |
+|----------------|--------------------------|
+| A body, or a stream's final chunk, carrying `error` | `model.deepseek.stream_error`; retryable `Unavailable` unless the error object's status, `code` or `type` names another category |
+| `finish_reason: "insufficient_system_resource"` | `model.deepseek.insufficient_system_resource`, retryable `Unavailable` |
+| `finish_reason: "aborted"` | The response with `FinishReason::Other` and `interrupted: true` |
+
+Both errors carry the usage DeepSeek reported for the call (`AdkError::usage_metadata`), priced
+from the catalog, so the run budget and the spend ledger count it.
 
 ### Web search
 
@@ -1221,7 +1267,7 @@ OpenAI-compatible, Azure OpenAI, Azure AI Inference, Anthropic, DeepSeek, Groq).
 | Malformed tool arguments | Arguments that are not a JSON object, streamed or not (truncated JSON, an array, a number), or an Anthropic call cut off by `max_tokens`, become `adk_core::invalid_tool_arguments(reason, raw)`; the turn continues and `LlmAgent` answers the call with an error without executing it, so the model can send it again. An empty payload is a zero-argument call with `{}` |
 | Text-encoded tool calls | Recognised only when the request declares the named tool; a ` ```json ` fence also needs an `arguments` or `parameters` object. DeepSeek-V3 native tokens (`<｜tool▁call▁begin｜>function<｜tool▁sep｜>NAME` with a fenced arguments object, and the V3.1 `NAME<｜tool▁sep｜>{...}` form) become calls. The OpenAI-compatible clients and `OllamaModel` recognise them in streamed and complete responses |
 | Several function responses in one content | The Chat Completions clients (OpenAI-compatible and its presets, OpenCode Chat, Azure OpenAI, Groq, DeepSeek, OpenRouter) send one `tool` message per response, in order, and the content's other parts as a user message after them; these clients and Azure AI Inference also send function responses in a user-role content as `tool` messages |
-| Images a tool returns | Anthropic sends them inside the `tool_result` block and Bedrock inside the `toolResult` (Bedrock also carries supported documents); the OpenAI clients, Groq, DeepSeek, Azure AI Inference, and Ollama, whose tool messages carry only text, send them in a user message after the tool messages |
+| Images a tool returns | Anthropic sends them inside the `tool_result` block, Bedrock inside the `toolResult` (Bedrock also carries supported documents), and DeepSeek on `deepseek-flash` inside the `tool` message; the OpenAI clients, Groq, DeepSeek on other models, Azure AI Inference, and Ollama, whose tool messages carry only text, send them in a user message after the tool messages |
 | Tool order | Every provider sends tool definitions in the order the agent declares them (`LlmRequest.tools` is an ordered `ToolDeclarations`), as adk-python and adk-go do. The order is the same on every request, so the prompt-cache prefix is stable |
 | API keys | Provider configs redact the key in `Debug` output and omit it when serialized |
 | Error messages | Every client, Gemini, Ollama, and OpenRouter included, quotes an HTTP error body or a provider's error message up to `adk_core::UPSTREAM_EXCERPT_BYTES` (512 bytes), since it can echo the prompt or tool arguments. A response that cannot be decoded is described by its decoder error class and position (`adk_core::json_error_summary`), never quoted |
@@ -1259,7 +1305,7 @@ instead of a generation that silently runs without it.
 | Anthropic | `stop_sequences` | rejected | rejected | rejected |
 | Bedrock | `stopSequences` | rejected | rejected | rejected |
 | Groq | `stop` | `seed` | sent | rejected |
-| DeepSeek | `stop` | rejected | sent | rejected |
+| DeepSeek | `stop` | rejected | not sent (DeepSeek ignores them) | rejected |
 | Azure AI Inference | `stop` | `seed` | sent | rejected |
 | Ollama | `options.stop` | `options.seed` | `options.frequency_penalty`, `options.presence_penalty` | `logprobs` and `top_logprobs`; tokens in `provider_metadata["logprobs"]` |
 | OpenRouter Chat Completions | `stop` | `seed` | sent | `top_logprobs`; tokens in `provider_metadata["logprobs"]` |
@@ -1300,7 +1346,7 @@ keeps the client's configuration. The harness sets it on every request from its
 | `OpenAIResponsesClient`, and `OpenAIClient` when it routes a tool call through Responses | `reasoning.effort` | the same |
 | `GeminiModel`, both transports | `thinking_level`, replacing a configured token budget | Gemini 3 and later, and any model whose client sets a thinking level |
 | `OpenRouterClient` | `reasoning.effort`, unless the request's `openrouter` options set an effort, a token budget, or `enabled: false` | every model |
-| `DeepSeekClient` | `reasoning_effort: "high"` (the API serves `low` and `medium` as `high`) | every model, unless the client disables thinking |
+| `DeepSeekClient` | `reasoning_effort` `low` or `high` (`medium` is sent as `high`); `RequestOptions::effort` also takes `max`, and `none` turns thinking off ([details](#thinking-and-effort)) | every model, unless the client disables thinking |
 | `GroqClient` | `reasoning_effort` | GPT-OSS models |
 | `OllamaModel`, `BedrockClient`, `AzureAIClient` | not sent | none |
 
@@ -1391,7 +1437,7 @@ is `Timeout`), and an error object's message and code are kept the same way:
 
 | Client | Ends early | Error inside the stream | Undecodable chunk |
 |--------|------------|-------------------------|-------------------|
-| `DeepSeekClient` | `model.deepseek.incomplete_stream` | `model.deepseek.stream_error` | `model.deepseek.invalid_chunk` |
+| `DeepSeekClient` | `model.deepseek.incomplete_stream` | `model.deepseek.stream_error`, also for a non-streaming body carrying `error`; `model.deepseek.insufficient_system_resource` for that finish reason ([details](#failures-after-http-200)) | `model.deepseek.invalid_chunk` |
 | `AzureAIClient` | `model.azure_ai.incomplete_stream` | `model.azure_ai.stream_error` | `model.azure_ai.invalid_chunk` |
 
 [OpenAI Responses](./openai-responses.md#failed-and-unfinished-responses),
