@@ -328,7 +328,12 @@ async fn sent_efforts(server: &MockServer) -> Vec<Value> {
 async fn max_effort_reaches_the_responses_wire_per_request() {
     use adk_core::{EffortLevel, RequestOptions};
 
-    let server = server_streaming(&meta_stream()).await;
+    // Meta echoes the level in the response; `max` is not a level the OpenAI SDK knows.
+    let mut events = meta_stream();
+    if let Some(completed) = events.last_mut() {
+        completed["response"]["reasoning"] = json!({"effort": "max"});
+    }
+    let server = server_streaming(&events).await;
     let client = client(&server);
     collect(&client, request(muse_options(json!({"reasoning": {"effort": "max"}}))), true)
         .await
@@ -404,6 +409,8 @@ async fn request_options_and_muse_keys_reach_the_responses_wire() {
     ]
     .map(|key| body[key].clone());
     assert_eq!(fields, [json!("ideate"), json!("24h"), json!(3), json!(false), json!("user-42")]);
+    // The engine's OpenAI mapping of the neutral options does not reach Meta.
+    assert_eq!(body.get("prompt_cache_options"), None);
 }
 
 /// Meta's `safety_identifier` takes at most 64 characters, so a longer end user is refused

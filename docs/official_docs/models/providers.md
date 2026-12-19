@@ -1305,7 +1305,9 @@ Responses alike:
 | `end_user` | `safety_identifier`; an identifier that is empty or over 64 characters fails with `model.muse.invalid_safety_identifier` before sending, and `EndUser::hashed` gives 64 hex characters |
 | `cache.key` | `prompt_cache_key` |
 | `cache.ttl` | `prompt_cache_retention`: `CacheTtl::Short` → `in_memory`, `CacheTtl::Long` → `24h` |
-| `service_tier` | Not sent; Meta has no tier field |
+| `effort` | `reasoning_effort` on Chat Completions, `reasoning.effort` on Responses, checked against the model's capability row |
+| `tool_choice` | `Auto` sends nothing; any other choice fails with `model.unsupported_config` before sending |
+| `service_tier`, `compaction` | Not sent; Meta has no tier field and no compaction endpoint |
 
 Settings the Meta Responses API rejects fail with `model.unsupported_config` before any request
 is sent: `background` with streaming, `top_logprobs`, reasoning effort `none`,
