@@ -30,7 +30,9 @@
 //! Each model call is metered once, from the first non-partial response that
 //! carries usage. Partial streaming chunks never add to the totals — Gemini
 //! repeats cumulative usage on every chunk, so counting chunks would multiply
-//! the spend.
+//! the spend. A call that fails after the provider billed it, such as a response
+//! rejected for an unfinished tool call, is metered from the usage its error
+//! reports ([`AdkError::usage_metadata`]).
 //!
 //! When a cost cap is set and a response has no known cost, the tracker fails
 //! closed and stops the run with `cost unknown for model …`. Use
@@ -1313,9 +1315,10 @@ enum Counter {
 
 /// Records the usage of one model call into a [`BudgetTracker`].
 ///
-/// Feed every response of the call to [`observe`](Self::observe). The meter
-/// records once: at the first non-partial response that carries usage, or —
-/// when the stream ends early or carries usage only on partial chunks — when
+/// Feed every response of the call to [`observe`](Self::observe) and every error
+/// to [`observe_error`](Self::observe_error). The meter records once: at the first
+/// non-partial response that carries usage, at the first error that carries usage,
+/// or — when the stream ends early or carries usage only on partial chunks — when
 /// the meter is dropped, from the last usage it saw. Created by
 /// [`BudgetTracker::begin_model_call`].
 #[derive(Debug)]
@@ -1344,6 +1347,38 @@ impl ModelCallMeter {
         }
         self.settled = true;
         self.tracker.record_usage(&model, Some(usage));
+    }
+
+    /// Observes an error of the call.
+    ///
+    /// Records the usage the error reports ([`AdkError::usage_metadata`]): a provider can
+    /// bill a response that the client then rejects, such as one ending in an unfinished
+    /// tool call. An error without usage records nothing.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use adk_core::{AdkError, BudgetTracker, RunBudget, UsageMetadata};
+    ///
+    /// let tracker = Arc::new(BudgetTracker::new(RunBudget::new()));
+    /// let mut meter = tracker.begin_model_call("qwen/qwen3.7-max").unwrap();
+    /// let usage = UsageMetadata { total_token_count: 10, cost: Some(0.001), ..Default::default() };
+    /// meter.observe_error(&AdkError::model("unfinished tool call").with_usage_metadata(usage));
+    /// assert!(meter.is_settled());
+    /// let used = tracker.usage();
+    /// assert_eq!((used.model_calls, used.total_tokens, used.cost_micro_usd), (1, 10, 1_000));
+    /// ```
+    pub fn observe_error(&mut self, error: &AdkError) {
+        if self.settled {
+            return;
+        }
+        let Some(usage) = error.usage_metadata() else {
+            return;
+        };
+        self.responses_seen = true;
+        self.settled = true;
+        self.tracker.record_usage(&self.model, Some(&usage));
     }
 
     /// Returns `true` once the call's usage has been recorded.
@@ -1399,10 +1434,15 @@ impl Stream for MeteredStream {
                     meter.observe(response);
                 }
             }
+            Poll::Ready(Some(Err(error))) => {
+                if let Some(meter) = self.meter.as_mut() {
+                    meter.observe_error(error);
+                }
+            }
             Poll::Ready(None) => {
                 self.meter.take();
             }
-            Poll::Ready(Some(Err(_))) | Poll::Pending => {}
+            Poll::Pending => {}
         }
         item
     }
@@ -1434,8 +1474,11 @@ pub async fn generate_with_budget(
     let Some(tracker) = tracker else {
         return model.generate_content(request, stream).await;
     };
-    let meter = tracker.begin_model_call(model.name())?;
-    let responses = model.generate_content(request, stream).await?;
+    let mut meter = tracker.begin_model_call(model.name())?;
+    let responses = model
+        .generate_content(request, stream)
+        .await
+        .inspect_err(|error| meter.observe_error(error))?;
     Ok(meter_stream(responses, meter))
 }
 

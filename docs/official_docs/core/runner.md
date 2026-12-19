@@ -595,6 +595,10 @@ fn build(agent: Arc<dyn adk_core::Agent>) -> adk_core::Result<Runner> {
   [Built-in Tools](../security/tool-authorization.md#built-in-tools).
 - **Partial chunks never count**: each model call is metered once, from its
   first non-partial response carrying usage.
+- **A rejected response still counts**: a call that fails after the provider
+  billed it — such as an OpenRouter response rejected for an unfinished tool
+  call — is metered once from the usage its error carries
+  (`AdkError::usage_metadata`). The turn still fails with the error.
 - **Cost comes from the provider response**: `adk-model` fills
   `UsageMetadata::cost` from `adk_model::pricing::PricingCatalog`. With a cost
   cap set, a response whose cost is unknown stops the run with

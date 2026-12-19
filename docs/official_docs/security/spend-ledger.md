@@ -152,6 +152,7 @@ let runner = Runner::builder()
 | What the call returned | Ledger action |
 |------------------------|---------------|
 | A response reporting `usage_metadata.cost` | Commit that cost at the turn-complete response |
+| An error reporting usage (`AdkError::usage_metadata`), such as a response rejected for an unfinished tool call | Commit the cost it reports, under `details.provider`, before the caller sees the error |
 | Responses, but no cost | Commit the bound (or, for an unbounded call, the estimate) and log a warning |
 | No response (the call failed) | Release |
 

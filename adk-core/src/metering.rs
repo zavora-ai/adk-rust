@@ -8,6 +8,7 @@
 //! |------|----------------------------------------|--------------------------------------------|
 //! | Before the call | [`BudgetTracker::begin_model_call`] refuses a call over the limit | [`SpendLedger::reserve`] holds the call's upper-bound cost ([`Llm::max_cost_micro_usd`]) or refuses the call |
 //! | After the call | the call's usage and cost are counted once | the reported cost is committed under `LlmResponse::provider` |
+//! | Call failed after the provider billed it ([`AdkError::usage_metadata`]) | the usage and cost the error reports are counted once | the cost the error reports is committed under `ErrorDetails::provider` |
 //! | Call failed | — | the hold is released |
 //!
 //! A refused call is never sent to the provider.
@@ -67,7 +68,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 
 use crate::{
-    BudgetTracker, GovernanceControl, Llm, LlmRequest, LlmResponse, LlmResponseStream,
+    AdkError, BudgetTracker, GovernanceControl, Llm, LlmRequest, LlmResponse, LlmResponseStream,
     ReservationId, Result, RunConfig, SpendKey, SpendLedger, ToolContext, UsageVector,
     budget::meter_stream, schema_adapter::SchemaAdapter, usd_to_micro_usd,
 };
@@ -187,6 +188,7 @@ pub fn vendor_for_model(model: &str) -> &'static str {
 /// | What the hold observed | Ledger action on [`settle`](Self::settle) |
 /// |------------------------|--------------------------------------------|
 /// | A response reporting `usage_metadata.cost` | Commit that cost |
+/// | An error reporting usage ([`observe_error`](Self::observe_error)) | Commit the cost it reports, or the estimate when it reports none |
 /// | Responses, but no cost | Commit the estimate and log a warning |
 /// | No response (the call failed) | Release |
 ///
@@ -296,6 +298,45 @@ impl ModelSpendHold {
             state.cost_micro_usd = usd_to_micro_usd(cost);
         }
         if let Some(provider) = &response.provider {
+            state.provider = Some(provider.clone());
+        }
+    }
+
+    /// Records the cost and provider an error of the call reports.
+    ///
+    /// An error that carries usage ([`AdkError::usage_metadata`]) stands for a response the
+    /// provider billed before the client rejected it, so the hold commits its cost under
+    /// the error's provider (`details.provider`). An error without usage changes nothing.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use adk_core::{AdkError, InMemorySpendLedger, ModelSpendHold, SpendKey, SpendLedger, SpendPeriod, UsageMetadata};
+    ///
+    /// # async fn demo() -> adk_core::Result<()> {
+    /// let ledger = Arc::new(InMemorySpendLedger::default());
+    /// let mut hold = ModelSpendHold::reserve(ledger.clone(), SpendKey::org("acme"), 50_000).await?;
+    ///
+    /// let usage = UsageMetadata { total_token_count: 10, cost: Some(0.001), ..Default::default() };
+    /// hold.observe_error(&AdkError::model("unfinished tool call").with_usage_metadata(usage));
+    /// hold.settle().await;
+    /// assert_eq!(ledger.spent(&SpendKey::org("acme"), SpendPeriod::Day).await?, 1_000);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn observe_error(&mut self, error: &AdkError) {
+        let Some(state) = self.inner.as_mut() else {
+            return;
+        };
+        let Some(usage) = error.usage_metadata() else {
+            return;
+        };
+        state.saw_response = true;
+        if let Some(cost) = usage.cost {
+            state.cost_micro_usd = usd_to_micro_usd(cost);
+        }
+        if let Some(provider) = &error.details.provider {
             state.provider = Some(provider.clone());
         }
     }
@@ -714,7 +755,9 @@ impl ModelCallScope {
     /// [`UNBOUNDED_HOLD_MICRO_USD`] when there is none), then the budget's model call,
     /// before the request is sent; a refusal from either stops the call. The returned
     /// stream counts the call's usage once and commits its cost at the turn-complete
-    /// response, or when the stream ends or is dropped. The spend is reserved under the
+    /// response, at an error that reports usage ([`AdkError::usage_metadata`]), or when the
+    /// stream ends or is dropped; a call that fails with such an error before any stream
+    /// counts and commits it the same way. The spend is reserved under the
     /// vendor of `request.model` ([`vendor_for_model`]) and committed under the provider
     /// the response reports.
     ///
@@ -760,7 +803,11 @@ impl ModelCallScope {
         let responses = match model.generate_content(request, stream).await {
             Ok(responses) => responses,
             Err(error) => {
-                if let Some(hold) = hold {
+                if let Some(mut meter) = meter {
+                    meter.observe_error(&error);
+                }
+                if let Some(mut hold) = hold {
+                    hold.observe_error(&error);
                     hold.settle().await;
                 }
                 return Err(error);
@@ -1074,16 +1121,29 @@ fn commit_on_completion(responses: LlmResponseStream, hold: ModelSpendHold) -> L
         let (mut responses, mut hold) = state?;
         match responses.next().await {
             Some(item) => {
-                if let (Ok(response), Some(open)) = (&item, hold.as_mut()) {
-                    open.observe(response);
-                    // Committed before the caller sees the final response, so the next
-                    // call's reservation already counts this one's cost.
-                    if response.turn_complete
-                        && !response.partial
-                        && let Some(open) = hold.take()
-                    {
-                        open.settle().await;
+                match (&item, hold.as_mut()) {
+                    (Ok(response), Some(open)) => {
+                        open.observe(response);
+                        // Committed before the caller sees the final response, so the next
+                        // call's reservation already counts this one's cost.
+                        if response.turn_complete
+                            && !response.partial
+                            && let Some(open) = hold.take()
+                        {
+                            open.settle().await;
+                        }
                     }
+                    (Err(error), Some(open)) => {
+                        open.observe_error(error);
+                        // An error that reports usage ends a billed response; it commits
+                        // before the caller sees the error, as a final response does.
+                        if error.usage_metadata().is_some()
+                            && let Some(open) = hold.take()
+                        {
+                            open.settle().await;
+                        }
+                    }
+                    (_, None) => {}
                 }
                 Some((item, Some((responses, hold))))
             }
@@ -1598,6 +1658,92 @@ mod tests {
         let key = SpendKey::org("acme").with_vendor("anthropic");
         assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 2_000);
         assert_eq!(tracker.usage().model_calls, 1);
+    }
+
+    /// Fails every call with an error from `openrouter` that reports `usage`: from
+    /// `generate_content`, or with `in_stream` as the only item of its stream.
+    struct Rejected {
+        in_stream: bool,
+        usage: Option<crate::UsageMetadata>,
+    }
+
+    impl Rejected {
+        fn error(&self) -> AdkError {
+            let error = AdkError::model("unfinished tool call").with_provider("openrouter");
+            match &self.usage {
+                Some(usage) => error.with_usage_metadata(usage.clone()),
+                None => error,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Llm for Rejected {
+        fn name(&self) -> &str {
+            "qwen/qwen3.7-max"
+        }
+
+        async fn generate_content(&self, _: LlmRequest, _: bool) -> Result<LlmResponseStream> {
+            if self.in_stream {
+                Ok(Box::pin(futures::stream::iter([Err::<LlmResponse, _>(self.error())])))
+            } else {
+                Err(self.error())
+            }
+        }
+
+        fn max_cost_micro_usd(&self, _: &LlmRequest) -> Option<u64> {
+            Some(50_000)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_response_counts_the_usage_its_error_reports_once() {
+        let billed = crate::UsageMetadata {
+            prompt_token_count: 10,
+            candidates_token_count: 5,
+            total_token_count: 15,
+            cost: Some(0.002),
+            ..Default::default()
+        };
+        for (in_stream, usage, expected) in [
+            (false, Some(billed.clone()), (15, 2_000)),
+            (true, Some(billed), (15, 2_000)),
+            (false, None, (0, 0)),
+            (true, None, (0, 0)),
+        ] {
+            let ledger = capped(1_000_000);
+            let tracker = Arc::new(BudgetTracker::new(RunBudget::new()));
+            let scope = ModelCallScope::new()
+                .with_budget(tracker.clone())
+                .with_spend_ledger(ledger.clone(), "acme");
+            let model = Rejected { in_stream, usage };
+
+            // The stream stays open: the cost is committed before the caller sees the error.
+            let (message, _open) = match scope
+                .generate(&model, LlmRequest::new("qwen/qwen3.7-max", vec![]), false)
+                .await
+            {
+                Err(error) => (error.message, None),
+                Ok(mut responses) => {
+                    let error = responses.next().await.unwrap().unwrap_err();
+                    (error.message, Some(responses))
+                }
+            };
+
+            assert_eq!(message, "unfinished tool call");
+            let usage = tracker.usage();
+            assert_eq!(
+                (usage.model_calls, (usage.total_tokens, usage.cost_micro_usd)),
+                (1, expected),
+                "in_stream {in_stream}"
+            );
+            let key = SpendKey::org("acme").with_vendor("openrouter");
+            assert_eq!(
+                ledger.spent(&key, SpendPeriod::Day).await.unwrap(),
+                expected.1,
+                "in_stream {in_stream}"
+            );
+        }
     }
 
     #[tokio::test]

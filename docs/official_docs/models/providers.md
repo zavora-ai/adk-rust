@@ -950,7 +950,12 @@ fn config() -> adk_core::Result<GenerateContentConfig> {
 
 An error OpenRouter relays from an upstream provider carries the generic message "Provider
 returned error"; the `AdkError` message appends the provider name and its explanation, cut
-to 512 bytes. `adk-model/examples/openrouter_chat.rs`, `openrouter_responses.rs`,
+to 512 bytes. A response that ends in an unfinished or unnamed tool call fails the turn with
+`model.openrouter.invalid_tool_call`, and a Responses API reply that is `failed`,
+`cancelled`, or `incomplete` for a reason other than the output limit or a content filter
+fails it too. Each such error carries the usage
+and cost OpenRouter reported for the response (`AdkError::usage_metadata`), so run budgets
+and the spend ledger count what OpenRouter billed. `adk-model/examples/openrouter_chat.rs`, `openrouter_responses.rs`,
 `openrouter_discovery.rs`, and `openrouter_adapter.rs` cover each API.
 
 ---
