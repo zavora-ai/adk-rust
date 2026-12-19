@@ -862,6 +862,44 @@ keep requests across restarts and share them between processes — `SqliteApprov
 and `FirestoreApprovalStore` — each passing the same conformance suite. Install one with
 `Runner::builder().approval_store(...)`. See [Durable Stores](durable-stores.md).
 
+### Standing Grants
+
+A `StandingGrant` is a person's approval, given once, of one effect class within one task: while
+it is live, a held call of that class in that task runs without asking again (spec 3.8 §7.11).
+A run names its task with `RunConfig::builder().task(id)` (`RunConfig::task`, stored under
+`TASK_METADATA_KEY` in the run's request metadata); `ToolGate::with_task` overrides it for one
+gate. `adk_core::record_standing_grant(gate, grant)` records the grant in the run's audit trail
+and stores it with `ApprovalStore::grant_standing`; the governed path reads it with
+`ApprovalStore::standing_grant_for`.
+
+| A held call | Answered by a live grant |
+|-------------|--------------------------|
+| Its effect class, the tool's raised by any declared one, equals the grant's, in the grant's scope and task | Yes, after a decision recorded for that exact call |
+| Another class — `delete` under a `write_local` grant — or another task | No |
+| A tool or declared class that is never auto-allowed (`financial`, `publish_public`) | No; `record_standing_grant` refuses such a grant |
+| A call a person asked for, or one the decision gate holds | No |
+| A call whose effect class the governed path does not know (`authorize_tool_call` without `CallFacts`) | No |
+
+A grant with `expires_at` lapses at that instant. Each use is audited as an `approval` record
+with source `standing_grant`, the task, the effect class, the expiry and the grantor.
+`InMemoryApprovalStore` keeps grants; another store answers no call by a grant until it
+implements both methods, whose defaults report `approval.store_unsupported` and find none.
+
+```rust
+use adk_core::{ApprovalScope, EffectClass, RunConfig, StandingGrant, ToolGate};
+use adk_core::principal::SubjectRef;
+
+async fn grant_tidying(config: &RunConfig) -> adk_core::Result<()> {
+    let scope = ApprovalScope::new("desk", "ana", "session-1");
+    let gate = ToolGate::new(config, "desk-agent", "inv-1", scope.clone());
+    let grant = StandingGrant::new(scope, EffectClass::WriteLocal)
+        .for_task("tidy-downloads")
+        .expires_at(chrono::Utc::now() + chrono::Duration::hours(1))
+        .granted_by(SubjectRef::human("ana"));
+    adk_core::record_standing_grant(&gate, grant).await
+}
+```
+
 ### Approval Service
 
 For approvals that need an inbox — several approvers, a quorum, delegation, escalation,
@@ -1888,6 +1926,41 @@ control.unfreeze();
 
 The error is `ErrorCategory::Forbidden` and not retryable, so a caller's retry loop does not
 spin against a frozen runner.
+
+### Pausing a Task
+
+`GovernanceControl::pause_task(task, reason)` pauses one task instead of freezing everything:
+each run whose `RunConfig::task` is `task` holds at its next tool call, where the governed path
+reaches it, and goes on when `resume_task(task)` lifts the pause. Runs of other tasks proceed,
+and the paused run is not ended (spec 3.8 §7.11).
+
+| While a task is paused | Effect |
+|------------------------|--------|
+| A tool call of the task | Waits before the kill-switch check; nothing is recorded until it goes on |
+| A freeze | Ends the wait, and the call meets the kill switch |
+| The batch's approval fails | Ends the wait with an error, as for a confirmation wait |
+| Another task's call | Proceeds |
+
+A mirrored control pauses a task whose `GovernanceScope::Task(id)` state is frozen in its
+`GovernanceStateStore`, when the scope is among `GovernanceMirrorConfig::with_scopes`; a task's
+state never freezes execution. Pauses and resumes are recorded as `governance.task_pause` and
+`governance.task_resume` with an attached audit trail.
+
+```rust
+use adk_core::{Content, RunConfig, SessionId, UserId};
+
+runner.governance().pause_task("tidy-downloads", "the user stepped in");
+let held = runner
+    .run_with_config(
+        UserId::new("ana")?,
+        SessionId::new("session-1")?,
+        Content::new("user").with_text("carry on"),
+        Some(RunConfig::builder().task("tidy-downloads").build()),
+    )
+    .await?;
+// ... the run holds at its next tool call ...
+runner.governance().resume_task("tidy-downloads");
+```
 
 `adk-server` shares one control across every runner it builds (`ServerConfig::governance`) and
 exposes `POST /api/admin/freeze` and `POST /api/admin/unfreeze` to administrators — callers with
