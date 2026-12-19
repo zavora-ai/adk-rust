@@ -237,17 +237,21 @@ async fn k10_two_weeks_of_late_finishes_yield_one_observation_after_the_warm_up_
     assert_eq!(audited[0].ext["windows"], serde_json::json!([7, 14]));
     assert!(!serde_json::to_string(&audited[0].ext).unwrap().contains("1050"), "no values");
 
-    // Each pass was a `Maintenance` process, one per day, and finished.
-    let passes: Vec<_> = runs
-        .list(RunFilter::default().queue("maintenance"))
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|run| run.target == adk_kernel::proc::baselines::PROC_TARGET)
-        .filter(|run| run.input["asOf"].as_str() >= Some("2026-08-31"))
-        .collect();
+    // Each pass was a `Maintenance` process, one per day, and finished. A pass stores its
+    // state before its run completes, so the last day's run may still be finishing.
+    let passes = eventually("every pass to finish", || async {
+        let passes: Vec<_> = runs
+            .list(RunFilter::default().queue("maintenance"))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|run| run.target == adk_kernel::proc::baselines::PROC_TARGET)
+            .filter(|run| run.input["asOf"].as_str() >= Some("2026-08-31"))
+            .collect();
+        passes.iter().all(|run| run.state == adk_core::RunState::Completed).then_some(passes)
+    })
+    .await;
     assert_eq!(passes.len(), 49);
-    assert!(passes.iter().all(|run| run.state == adk_core::RunState::Completed));
 
     // Each observation is a question for alice: in her Auto partition it waits in the
     // inbox, open, and becomes no run (spec 3.2 §7.10).
