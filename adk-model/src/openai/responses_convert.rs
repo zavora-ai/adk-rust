@@ -717,6 +717,22 @@ pub(super) fn build_create_response_with(
     if let Some(max_tool_calls) = max_tool_calls {
         builder.max_tool_calls(max_tool_calls);
     }
+    // Request fields an OpenAI-compatible client, such as Muse's Responses mode, forwards
+    // through the extension.
+    let text_option = |key: &str| {
+        openai_ext.and_then(|o| o.get(key)).and_then(serde_json::Value::as_str).map(str::to_string)
+    };
+    if let Some(key) = text_option("prompt_cache_key") {
+        builder.prompt_cache_key(key);
+    }
+    if let Some(identifier) = text_option("safety_identifier") {
+        builder.safety_identifier(identifier);
+    }
+    if let Some(parallel) =
+        openai_ext.and_then(|o| o.get("parallel_tool_calls")).and_then(serde_json::Value::as_bool)
+    {
+        builder.parallel_tool_calls(parallel);
+    }
     if let Some(top_logprobs) = top_logprobs {
         builder.top_logprobs(top_logprobs);
     }

@@ -206,6 +206,9 @@ pub struct ChatCompletionRequest {
     /// Prompt-cache retention hint (`in_memory` or `24h`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_retention: Option<String>,
+    /// A stable identifier of the end user, at most 64 characters, for Meta's abuse detection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub safety_identifier: Option<String>,
 }
 
 /// Muse chat completion response.

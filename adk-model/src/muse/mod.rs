@@ -6,6 +6,7 @@
 //! - `muse-spark-1.3` ([`MuseConfig::spark_1_3`], the default, recommended for new work)
 //! - `muse-spark-1.2` ([`MuseConfig::spark_1_2`], the previous version)
 //! - `muse-spark-1.1` ([`MuseConfig::spark_1_1`], the original version)
+//! - `muse-ember-1.1` ([`MuseConfig::ember_1_1`], the economy model)
 //!
 //! Any other model the API serves works through [`MuseConfig::new`]. Meta removed the
 //! `-contributor` checkpoints on 2026-12-16; the catalog lists them as retired, with

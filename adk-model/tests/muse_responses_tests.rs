@@ -374,3 +374,56 @@ async fn max_effort_follows_the_capability_row() {
     assert_eq!(error.code, "model.muse.effort_unsupported");
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
+
+/// Spec 3.8 §7.13 item 3: Responses mode forwards the cache, tool and safety fields from
+/// `extensions["muse"]`, and the neutral `RequestOptions` fill what the extension leaves unset.
+#[tokio::test]
+async fn request_options_and_muse_keys_reach_the_responses_wire() {
+    use adk_core::{CachePolicy, CacheTtl, EndUser, RequestOptions};
+
+    let server = server_streaming(&meta_stream()).await;
+    let client = client(&server);
+    let mut config = muse_options(json!({
+        "prompt_cache_key": "ideate",
+        "max_tool_calls": 3,
+        "parallel_tool_calls": false,
+    }));
+    RequestOptions::default()
+        .with_cache(CachePolicy::new().with_key("tenant-7").with_ttl(CacheTtl::Long))
+        .with_end_user(EndUser::opaque("user-42"))
+        .apply(&mut config);
+    collect(&client, request(config), true).await.unwrap();
+
+    let body = sent_body(&server).await;
+    let fields = [
+        "prompt_cache_key",
+        "prompt_cache_retention",
+        "max_tool_calls",
+        "parallel_tool_calls",
+        "safety_identifier",
+    ]
+    .map(|key| body[key].clone());
+    assert_eq!(fields, [json!("ideate"), json!("24h"), json!(3), json!(false), json!("user-42")]);
+}
+
+/// Meta's `safety_identifier` takes at most 64 characters, so a longer end user is refused
+/// before sending; `EndUser::hashed` always fits.
+#[tokio::test]
+async fn a_long_end_user_is_refused_before_sending() {
+    use adk_core::{EndUser, RequestOptions};
+
+    let server = server_streaming(&meta_stream()).await;
+    let client = client(&server);
+    let mut config = GenerateContentConfig::default();
+    RequestOptions::default().with_end_user(EndUser::opaque("u".repeat(65))).apply(&mut config);
+    let error = collect(&client, request(config), true).await.unwrap_err();
+    assert_eq!(error.code, "model.muse.invalid_safety_identifier");
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let mut config = GenerateContentConfig::default();
+    RequestOptions::default()
+        .with_end_user(EndUser::hashed(b"application salt", "user-42"))
+        .apply(&mut config);
+    collect(&client, request(config), true).await.unwrap();
+    assert_eq!(sent_body(&server).await["safety_identifier"].as_str().map(str::len), Some(64));
+}

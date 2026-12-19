@@ -115,6 +115,22 @@ impl MuseConfig {
         Self::new(api_key, "muse-spark-1.1")
     }
 
+    /// Create a config for `muse-ember-1.1`, the economy model
+    /// ([`MUSE_ECONOMY`](crate::catalog::MUSE_ECONOMY)): $0.07 / $0.35 per million tokens at
+    /// every context size.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_model::muse::MuseConfig;
+    ///
+    /// let config = MuseConfig::ember_1_1("LLM-key");
+    /// assert_eq!(config.model, "muse-ember-1.1");
+    /// ```
+    pub fn ember_1_1(api_key: impl Into<String>) -> Self {
+        Self::new(api_key, crate::catalog::MUSE_ECONOMY)
+    }
+
     /// Create a config for `muse-wonder-1.0`, the flagship (preview) model.
     pub fn wonder(api_key: impl Into<String>) -> Self {
         Self::new(api_key, "muse-wonder-1.0")

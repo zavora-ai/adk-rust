@@ -1078,7 +1078,7 @@ async fn main() -> anyhow::Result<()> {
 | `muse-spark-1.3` (default, recommended for new work) | `MuseConfig::spark_1_3(key)` |
 | `muse-spark-1.2` (previous version) | `MuseConfig::spark_1_2(key)` |
 | `muse-spark-1.1` (original version) | `MuseConfig::spark_1_1(key)` |
-| `muse-ember-1.1` (`MUSE_ECONOMY`, $0.07 / $0.35 per million tokens, 524,288 output tokens) | `MuseConfig::new(key, "muse-ember-1.1")` |
+| `muse-ember-1.1` (`MUSE_ECONOMY`, $0.07 / $0.35 per million tokens, 524,288 output tokens) | `MuseConfig::ember_1_1(key)` |
 | Any model the API serves | `MuseConfig::new(key, model)` |
 
 The catalog also lists `muse-image-2.0` ($0.01 per image), `muse-video-2.0`
@@ -1189,6 +1189,19 @@ fn responses_client(api_key: &str) -> adk_core::Result<(MuseClient, GenerateCont
 | `reasoning` | `effort` and `summary` |
 | `include` | Extra output, such as `reasoning.encrypted_content` |
 | `background` | Runs the response asynchronously (not streamed) |
+| `prompt_cache_key`, `prompt_cache_retention` | Prompt-cache routing key, and retention `in_memory` or `24h` |
+| `max_tool_calls`, `parallel_tool_calls` | Tool-call budget, and whether calls run in parallel |
+| `safety_identifier` | A stable end-user identifier, at most 64 characters |
+
+The neutral request options fill what `extensions["muse"]` leaves unset, on Chat Completions and
+Responses alike:
+
+| `RequestOptions` | Sent as |
+|------------------|---------|
+| `end_user` | `safety_identifier`; an identifier that is empty or over 64 characters fails with `model.muse.invalid_safety_identifier` before sending, and `EndUser::hashed` gives 64 hex characters |
+| `cache.key` | `prompt_cache_key` |
+| `cache.ttl` | `prompt_cache_retention`: `CacheTtl::Short` → `in_memory`, `CacheTtl::Long` → `24h` |
+| `service_tier` | Not sent; Meta has no tier field |
 
 Settings the Meta Responses API rejects fail with `model.unsupported_config` before any request
 is sent: `background` with streaming, `top_logprobs`, reasoning effort `none`,

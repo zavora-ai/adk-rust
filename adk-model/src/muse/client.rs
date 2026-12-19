@@ -100,6 +100,52 @@ const INVALID_CHUNK: &str = "model.muse.invalid_chunk";
 /// Error Muse reported inside the stream.
 const STREAM_ERROR: &str = "model.muse.stream_error";
 
+/// The longest `safety_identifier` Meta accepts, in characters.
+const MAX_SAFETY_IDENTIFIER_CHARS: usize = 64;
+
+/// Meta's request fields for the neutral options: `safety_identifier` from
+/// `RequestOptions::end_user`, and `prompt_cache_key` and `prompt_cache_retention` (`in_memory`
+/// for `CacheTtl::Short`, `24h` for `CacheTtl::Long`) from `RequestOptions::cache`.
+///
+/// # Errors
+///
+/// Returns `model.muse.invalid_safety_identifier` for an end-user identifier that is empty or
+/// longer than 64 characters.
+fn option_fields(options: &RequestOptions) -> Result<serde_json::Map<String, Value>, AdkError> {
+    let mut fields = serde_json::Map::new();
+    if let Some(user) = &options.end_user {
+        let length = user.id.chars().count();
+        if length == 0 || length > MAX_SAFETY_IDENTIFIER_CHARS {
+            return Err(AdkError::new(
+                ErrorComponent::Model,
+                ErrorCategory::InvalidInput,
+                "model.muse.invalid_safety_identifier",
+                format!(
+                    "Meta's safety_identifier takes 1 to {MAX_SAFETY_IDENTIFIER_CHARS} \
+                     characters, and the end user's identifier has {length}; use \
+                     EndUser::hashed, which gives 64 hex characters"
+                ),
+            )
+            .with_provider("muse"));
+        }
+        fields.insert("safety_identifier".to_string(), Value::from(user.id.clone()));
+    }
+    if let Some(cache) = &options.cache {
+        if let Some(key) = &cache.key {
+            fields.insert("prompt_cache_key".to_string(), Value::from(key.clone()));
+        }
+        let retention = match cache.ttl {
+            Some(adk_core::CacheTtl::Short) => Some("in_memory"),
+            Some(adk_core::CacheTtl::Long) => Some("24h"),
+            _ => None,
+        };
+        if let Some(retention) = retention {
+            fields.insert("prompt_cache_retention".to_string(), Value::from(retention));
+        }
+    }
+    Ok(fields)
+}
+
 /// Muse client for Meta's Muse Spark models.
 ///
 /// Calls Chat Completions by default, or the Responses API with
@@ -331,9 +377,10 @@ impl MuseClient {
     ///
     /// # Errors
     ///
-    /// Returns `model.unsupported_config` for a setting the Meta Responses API rejects, and
+    /// Returns `model.unsupported_config` for a setting the Meta Responses API rejects,
     /// `model.muse.effort_unsupported` for an effort outside the model's row under
-    /// `EffortPolicy::Refuse`.
+    /// `EffortPolicy::Refuse`, and `model.muse.invalid_safety_identifier` for an end user Meta's
+    /// `safety_identifier` does not accept.
     #[cfg(feature = "muse-responses")]
     fn responses_request(
         &self,
@@ -386,11 +433,25 @@ impl MuseClient {
         }
         // The engine reads `extensions["openai"]`; an OpenAI namespace set for another client
         // is not sent to Meta.
-        let mut forwarded: serde_json::Map<String, Value> =
-            ["previous_response_id", "store", "reasoning", "include", "background"]
-                .into_iter()
-                .filter_map(|key| option(key).map(|value| (key.to_string(), value.clone())))
-                .collect();
+        let mut forwarded: serde_json::Map<String, Value> = [
+            "previous_response_id",
+            "store",
+            "reasoning",
+            "include",
+            "background",
+            "prompt_cache_key",
+            "prompt_cache_retention",
+            "max_tool_calls",
+            "parallel_tool_calls",
+            "safety_identifier",
+        ]
+        .into_iter()
+        .filter_map(|key| option(key).map(|value| (key.to_string(), value.clone())))
+        .collect();
+        // The neutral options fill what `extensions["muse"]` leaves unset.
+        for (key, value) in option_fields(&RequestOptions::from_request(&request)?)? {
+            forwarded.entry(key).or_insert(value);
+        }
         let wire_effort = wire_effort.map(str::to_string);
         let effort = self.requested_effort(&request, wire_effort.as_deref())?;
         let config = request.config.get_or_insert_with(Default::default);
@@ -464,6 +525,15 @@ impl MuseClient {
             .map(|cap| cap.max(super::config::MUSE_MIN_MAX_TOKENS));
         let reasoning_effort =
             self.requested_effort(request, None)?.map(|level| level.as_str().to_string());
+        // `extensions["muse"]` wins over the neutral options.
+        let neutral = option_fields(&RequestOptions::from_request(request)?)?;
+        let field = |key: &str| {
+            options
+                .and_then(|options| options.get(key))
+                .or_else(|| neutral.get(key))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
         let response_format = config
             .and_then(|c| c.response_schema.as_ref())
             .map(|schema| response_format_for(&self.config.model, schema));
@@ -486,14 +556,9 @@ impl MuseClient {
             parallel_tool_calls: options
                 .and_then(|options| options.get("parallel_tool_calls"))
                 .and_then(Value::as_bool),
-            prompt_cache_key: options
-                .and_then(|options| options.get("prompt_cache_key"))
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            prompt_cache_retention: options
-                .and_then(|options| options.get("prompt_cache_retention"))
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            prompt_cache_key: field("prompt_cache_key"),
+            prompt_cache_retention: field("prompt_cache_retention"),
+            safety_identifier: field("safety_identifier"),
         })
     }
 }
@@ -1110,6 +1175,36 @@ mod tests {
         let no_effort = client.build_request(&request(Default::default()), false).unwrap();
         assert_eq!(no_effort.reasoning_effort, None);
         assert_eq!(no_effort.max_tokens, None);
+    }
+
+    /// Spec 3.8 §7.13 item 3: Chat Completions sends `safety_identifier` from the end user and
+    /// the cache fields from `CachePolicy`, and `extensions["muse"]` wins over them.
+    #[test]
+    fn request_options_reach_the_chat_wire() {
+        use adk_core::{CachePolicy, CacheTtl, EndUser};
+
+        let client = MuseClient::new(MuseConfig::ember_1_1("test-key")).unwrap();
+        let mut config = muse_options(serde_json::json!({"prompt_cache_key": "ideate"}));
+        RequestOptions::default()
+            .with_cache(CachePolicy::new().with_key("tenant-7").with_ttl(CacheTtl::Short))
+            .with_end_user(EndUser::opaque("user-42"))
+            .apply(&mut config);
+        let wire =
+            serde_json::to_value(client.build_request(&request(config), false).unwrap()).unwrap();
+        assert_eq!(
+            [
+                &wire["model"],
+                &wire["prompt_cache_key"],
+                &wire["prompt_cache_retention"],
+                &wire["safety_identifier"]
+            ],
+            ["muse-ember-1.1", "ideate", "in_memory", "user-42"]
+        );
+
+        let mut config = GenerateContentConfig::default();
+        RequestOptions::default().with_end_user(EndUser::opaque("")).apply(&mut config);
+        let error = client.build_request(&request(config), false).unwrap_err();
+        assert_eq!(error.code, "model.muse.invalid_safety_identifier");
     }
 
     #[test]
