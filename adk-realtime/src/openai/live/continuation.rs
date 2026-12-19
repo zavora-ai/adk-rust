@@ -22,7 +22,11 @@ const RECORDING_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const RECORDING_LIMIT: usize = 1 << 30;
 
 /// What a fork changes from its source. A fork inherits the source's model, voice,
-/// instructions and context, and only these settings can be overridden.
+/// instructions and context, and only these settings can be overridden. Its speech
+/// eagerness and whether its Responses backend hears the caller's audio are inherited too,
+/// and Live refuses any override of them: [`LiveSessions::fork`] refuses a backend that sets
+/// [`include_input_audio`](ResponsesBackend::include_input_audio), even to `false`, before
+/// connecting.
 ///
 /// # Example
 ///
@@ -80,6 +84,7 @@ impl ForkOptions {
             session["audio"] = json!({ "format": format.to_wire() });
         }
         if let Some(backend) = &self.responses {
+            backend.check_unchanged_input_audio("a fork")?;
             session["delegation"] = LiveDelegationMode::Responses(backend.clone()).to_wire()?;
         }
         Ok(json!({ "type": "session.start", "session": session }))
@@ -516,6 +521,14 @@ mod tests {
             Err(RealtimeError::ConfigError(_))
         ));
         assert!(sessions.fork("live_a/b", ForkOptions::new()).await.is_err());
+        // A fork inherits whether the backend hears the caller; even `false` is refused unsent.
+        for include in [true, false] {
+            let backend = ResponsesBackend::new("gpt-6.3-astra").include_input_audio(include);
+            assert!(matches!(
+                sessions.fork("live_src", ForkOptions::new().with_responses(backend)).await,
+                Err(RealtimeError::ConfigError(_))
+            ));
+        }
         let options = ForkOptions::new()
             .with_store(false)
             .with_audio_format(LiveAudioFormat::Pcmu)

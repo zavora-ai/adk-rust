@@ -15,6 +15,8 @@ pub const DATA_CHANNEL_LABEL: &str = "oai-events";
 const ALLOW_LIST_LIMIT: usize = 256;
 /// The largest SDP offer forwarded.
 const OFFER_LIMIT: usize = 256 * 1024;
+/// The model that takes video, as an H.264 track negotiated in the first offer.
+const VIDEO_MODEL: &str = "gpt-live-1.2";
 
 const MUTE: &str = "session.input_audio.mute";
 const UNMUTE: &str = "session.input_audio.unmute";
@@ -212,12 +214,55 @@ impl WebRtcOffer {
         &self.sdp
     }
 
+    /// Whether the offer carries video Live can take: an enabled `m=video` section that
+    /// offers H.264. Video cannot be added to a session later, so a `gpt-live-1.2` session
+    /// that should see the caller's camera or screen needs it in the first offer.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_realtime::openai::live::WebRtcOffer;
+    ///
+    /// let offer = WebRtcOffer::new(
+    ///     "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n\
+    ///      m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=sendonly\r\na=rtpmap:102 H264/90000\r\n",
+    /// );
+    /// assert!(offer.carries_h264_video());
+    /// ```
+    pub fn carries_h264_video(&self) -> bool {
+        let mut section: Option<(bool, Vec<&str>)> = None;
+        for line in self.sdp.lines().map(str::trim_end) {
+            if let Some(media) = line.strip_prefix("m=") {
+                let mut fields = media.split_ascii_whitespace();
+                let video = fields.next() == Some("video");
+                // Port 0 marks a section that is offered disabled.
+                let enabled = fields.next().is_some_and(|port| port != "0");
+                let formats = fields.skip(1).collect();
+                section = Some((video && enabled, formats));
+            } else if let Some((true, formats)) = &section
+                && let Some(map) = line.strip_prefix("a=rtpmap:")
+                && let Some((format, codec)) = map.split_once(' ')
+                && formats.contains(&format)
+                && codec.split('/').next().is_some_and(|name| name.eq_ignore_ascii_case("H264"))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The body of `POST /v1/live/sessions`.
     pub(crate) fn request_body(&self, config: &LiveConfig) -> Result<Value> {
         if !self.sdp.starts_with("v=0") || self.sdp.len() > OFFER_LIMIT {
             return Err(RealtimeError::config(
                 "a WebRTC offer is an SDP document starting with v=0, at most 256 KiB",
             ));
+        }
+        if config.model() == VIDEO_MODEL && !self.carries_h264_video() {
+            tracing::warn!(
+                model = VIDEO_MODEL,
+                "the webrtc offer has no h264 video section; the session cannot take video later"
+            );
         }
         if config.audio_format() != LiveAudioFormat::default() {
             return Err(RealtimeError::config(
@@ -446,6 +491,66 @@ mod tests {
         assert!(refused(WebRtcOffer::new(OFFER).with_idle_timeout(61)));
         assert!(refused(WebRtcOffer::new(OFFER).with_wake_on_speech(1.5)));
         assert!(refused(WebRtcOffer::new(OFFER).with_wake_on_speech(f64::NAN)));
+    }
+
+    /// A browser offer with a send-only H.264 camera track, as Chrome writes it.
+    const VIDEO_OFFER: &str = "v=0\r\no=- 46117 2 IN IP4 127.0.0.1\r\ns=-\r\n\
+        a=group:BUNDLE 0 1 2\r\n\
+        m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=sendrecv\r\na=rtpmap:111 opus/48000/2\r\n\
+        m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:1\r\n\
+        m=video 9 UDP/TLS/RTP/SAVPF 96 97 102 103\r\na=mid:2\r\na=sendonly\r\n\
+        a=rtpmap:96 VP8/90000\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n\
+        a=rtpmap:102 H264/90000\r\n\
+        a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n\
+        a=rtpmap:103 rtx/90000\r\na=fmtp:103 apt=102\r\n";
+
+    #[test]
+    fn an_offer_without_h264_video_on_gpt_live_1_2_warns() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Logs(Arc<Mutex<Vec<u8>>>);
+        impl Write for Logs {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let video = WebRtcOffer::new(VIDEO_OFFER);
+        assert!(video.carries_h264_video());
+        assert!(!WebRtcOffer::new(OFFER).carries_h264_video());
+        // VP8 only, or H.264 in a section offered disabled, is no video Live takes.
+        assert!(!WebRtcOffer::new(VIDEO_OFFER.replace("H264", "VP9")).carries_h264_video());
+        assert!(
+            !WebRtcOffer::new(VIDEO_OFFER.replace("m=video 9", "m=video 0")).carries_h264_video()
+        );
+        // H.264 named in another section does not count.
+        let misplaced = "v=0\r\nm=audio 9 RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\n";
+        assert!(!WebRtcOffer::new(misplaced).carries_h264_video());
+
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish(),
+        );
+        let warned = |offer: &WebRtcOffer, model: &str| {
+            logs.0.lock().unwrap().clear();
+            tracing::dispatcher::with_default(&dispatch, || {
+                offer.request_body(&LiveConfig::new("hi").with_model(model)).unwrap();
+            });
+            String::from_utf8(logs.0.lock().unwrap().clone()).unwrap().contains("no h264 video")
+        };
+        assert!(warned(&WebRtcOffer::new(OFFER), "gpt-live-1.2"));
+        assert!(!warned(&video, "gpt-live-1.2"));
+        assert!(!warned(&WebRtcOffer::new(OFFER), "gpt-live-1.1"));
+        // The offer is forwarded unchanged.
+        let body = video.request_body(&LiveConfig::new("hi")).unwrap();
+        assert_eq!(body["transport"]["sdp"], VIDEO_OFFER);
     }
 
     #[tokio::test]

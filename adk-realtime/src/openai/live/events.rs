@@ -205,6 +205,17 @@ pub struct LiveSessionInfo {
     /// The delegation type the session echoed: `client` or `responses`.
     #[serde(default, rename = "delegation", deserialize_with = "echoed_delegation")]
     pub delegation_type: Option<String>,
+    /// The speech eagerness the session echoed; `None` from a snapshot older than
+    /// `gpt-live-1.2`, which omits it, or for a value this version does not know.
+    #[serde(default, deserialize_with = "echoed_eagerness")]
+    pub speech_eagerness: Option<super::SpeechEagerness>,
+}
+
+fn echoed_eagerness<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<super::SpeechEagerness>, D::Error> {
+    let eagerness = Option::<Value>::deserialize(deserializer)?;
+    Ok(eagerness.as_ref().and_then(Value::as_str).and_then(super::SpeechEagerness::from_wire))
 }
 
 fn echoed_format<'de, D: Deserializer<'de>>(
@@ -404,6 +415,16 @@ pub enum LiveEvent {
         /// The decoded chunk.
         data: Bytes,
     },
+    /// One event of the Responses backend's stream under Responses delegation
+    /// (`response.event`), such as `response.output_item.done` or `response.done`.
+    /// [`LiveResponsesDriver`](super::LiveResponsesDriver) runs the items the backend leaves to
+    /// the client. Lifecycle snapshots omit the request's input, tools and output.
+    ResponseEvent {
+        /// The delegation the backend works on.
+        delegation_id: Option<String>,
+        /// The nested Responses stream event, as sent; it carries the backend's output.
+        event: Value,
+    },
 }
 
 /// Whose audio a [`LiveEvent::ReflectedAudio`] carries.
@@ -451,6 +472,13 @@ struct VideoWire {
     chunk_index: u32,
     chunk_count: u32,
     delta: String,
+}
+
+#[derive(Deserialize)]
+struct ResponseEventWire {
+    event: Value,
+    #[serde(default)]
+    delegation_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -672,6 +700,14 @@ pub(crate) fn parse_frame(text: &str, context: ParseContext<'_>) -> Result<Frame
                 _ => drifted(),
             }
         }
+        "response.event" => {
+            let wire = wire!(ResponseEventWire);
+            if wire.event.get("type").and_then(Value::as_str).is_some() {
+                LiveEvent::ResponseEvent { delegation_id: wire.delegation_id, event: wire.event }
+            } else {
+                drifted()
+            }
+        }
         "decision.event" => {
             let wire = wire!(DecisionEventWire);
             match read_decision_event(wire, context.decisions) {
@@ -845,6 +881,22 @@ mod tests {
     }
 
     #[test]
+    fn speech_eagerness_is_read_back_when_echoed() {
+        let started =
+            |session: Value| match event(json!({"type": "session.started", "session": session})) {
+                LiveEvent::Started { session } => session.speech_eagerness,
+                other => panic!("{other:?}"),
+            };
+        assert_eq!(
+            started(json!({"id": "live_1", "speech_eagerness": "low"})),
+            Some(super::super::SpeechEagerness::Low)
+        );
+        // An older snapshot omits it; an unknown value does not drop the snapshot.
+        assert_eq!(started(json!({"id": "live_1"})), None);
+        assert_eq!(started(json!({"id": "live_1", "speech_eagerness": "eager"})), None);
+    }
+
+    #[test]
     fn usage_is_whole_seconds_and_context_pressure() {
         assert_eq!(
             event(json!({"type": "session.usage.updated", "usage": {"seconds": 1.6},
@@ -925,6 +977,22 @@ mod tests {
             event(json!({"type": "session.delegation.video.delta", "delegation_id": "del_1",
                 "frame_index": 0, "mime_type": "text/html", "chunk_index": 0, "chunk_count": 1, "delta": "AAE="})),
             LiveEvent::Other { event_type: "session.delegation.video.delta".to_string() }
+        );
+    }
+
+    #[test]
+    fn backend_events_keep_the_nested_event() {
+        let nested = json!({"type": "response.output_item.done", "output_index": 0,
+            "item": {"type": "function_call", "call_id": "call_1", "name": "find_order", "arguments": "{}"}});
+        assert_eq!(
+            event(
+                json!({"type": "response.event", "event_id": "e", "delegation_id": "del_1", "event": nested})
+            ),
+            LiveEvent::ResponseEvent { delegation_id: Some("del_1".to_string()), event: nested }
+        );
+        assert_eq!(
+            event(json!({"type": "response.event", "event": {"no": "type"}})),
+            LiveEvent::Other { event_type: "response.event".to_string() }
         );
     }
 

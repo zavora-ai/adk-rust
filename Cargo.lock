@@ -1101,6 +1101,7 @@ dependencies = [
 name = "adk-realtime"
 version = "3.0.0"
 dependencies = [
+ "adk-agent",
  "adk-core",
  "adk-gemini",
  "adk-guardrail",
