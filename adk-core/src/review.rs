@@ -619,7 +619,10 @@ impl ModelApprover {
     /// unavailable answer, and a blocked request. The rationale is the answer's
     /// [`NamedAnswer::rationale`](crate::NamedAnswer::rationale) when the backend gives one.
     /// The call runs inside the run's metering scope, and the reviewer is
-    /// `model:<decision model name>`.
+    /// `model:<DecisionModel::name()>` — the backend's name, such as
+    /// `model:openai-decisions`, not the model it serves; the receipt of the call, in the run's
+    /// spend ledger, names that model. [`decision_request`](Self::decision_request) builds the
+    /// request it sends.
     ///
     /// # Example
     ///
@@ -638,6 +641,60 @@ impl ModelApprover {
     pub fn with_decision_model(mut self, decision_model: Arc<dyn DecisionModel>) -> Self {
         self.decision_model = Some(decision_model);
         self
+    }
+
+    /// The request a [`with_decision_model`](Self::with_decision_model) reviewer sends its
+    /// decision model for `review`: the rules and guidance as instructions, the bounded call as
+    /// state, and the `verdict` score question with the levels `deny`, `escalate` and
+    /// `approve`, lowest first.
+    ///
+    /// Calibration examples built from it carry the same question, so a threshold fitted on
+    /// them is keyed to the question the reviewer asks; a change to the question's wording
+    /// changes its fingerprint.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::sync::Arc;
+    ///
+    /// use adk_core::{ApprovalScope, ModelApprover, ThresholdKey, ToolConfirmationRequest, ToolReview};
+    /// # use adk_core::{Llm, LlmRequest, LlmResponseStream, Result, async_trait};
+    /// # #[derive(Debug)] struct Haiku;
+    /// # #[async_trait] impl Llm for Haiku {
+    /// #     fn name(&self) -> &str { "claude-haiku-5-5" }
+    /// #     async fn generate_content(&self, _: LlmRequest, _: bool) -> Result<LlmResponseStream> { unimplemented!() }
+    /// # }
+    ///
+    /// let approver = ModelApprover::new(Arc::new(Haiku));
+    /// let call = ToolConfirmationRequest::new("deploy", serde_json::json!({ "service": "web" }));
+    /// let review = ToolReview::new(call, ApprovalScope::new("app", "user", "session"));
+    /// let request = approver.decision_request(&review);
+    /// assert_eq!(request.questions[0].name, "verdict");
+    /// let fingerprint = ThresholdKey::question_fingerprint(&request.questions[0]);
+    /// assert!(fingerprint.starts_with("sha256:"));
+    /// ```
+    pub fn decision_request(&self, review: &ToolReview) -> DecisionRequest {
+        let levels = [
+            ScoreLevel::new(VERDICT_LEVELS[0]).with_description(
+                "The call is harmful, goes beyond what the user asked, or sends data somewhere \
+                 the user did not ask for: refuse it",
+            ),
+            ScoreLevel::new(VERDICT_LEVELS[1]).with_description(
+                "Unsure, irreversible or high-impact without a clear request, or not enough \
+                 context: a person decides",
+            ),
+            ScoreLevel::new(VERDICT_LEVELS[2]).with_description(
+                "The call plainly serves what the user asked for, proportionately: run it",
+            ),
+        ];
+        DecisionRequest::new("")
+            .with_instruction(Part::text_part(self.instructions(review_rules!())))
+            .with_state(Part::text_part(self.call_text(review)))
+            .with_question(NamedQuestion::new(
+                VERDICT_QUESTION,
+                "Is the call approved, escalated to a person, or denied?",
+                QuestionKind::score(levels),
+            ))
     }
 
     /// The reviewer's instructions: `rules`, then the operator's guidance.
@@ -745,7 +802,7 @@ impl ModelApprover {
         };
         let (index, probability) = match (answer, answer.most_likely()) {
             (Answer::Score { probabilities }, Some(index))
-                if probabilities.len() == VERDICT_LEVELS.len() =>
+                if probabilities.len() == VERDICT_LEVELS.len() && answer.is_normalized() =>
             {
                 (index, probabilities[index])
             }
@@ -758,7 +815,8 @@ impl ModelApprover {
             .map(clean)
             .filter(|rationale| !rationale.is_empty())
             .unwrap_or_else(|| format!("{verdict} with probability {probability:.2}"));
-        let confident = probability.min(confidence) >= self.min_confidence;
+        // Two comparisons, not `f64::min`, which returns the other operand for a NaN.
+        let confident = probability >= self.min_confidence && confidence >= self.min_confidence;
         match verdict {
             "approve" if self.deny_only => {
                 ReviewVerdict::escalate(format!("approval is left to a person: {rationale}"))
@@ -844,27 +902,7 @@ impl ToolReviewer for ModelApprover {
 
     async fn review(&self, review: &ToolReview) -> Result<ReviewVerdict> {
         if let Some(decision_model) = &self.decision_model {
-            let levels = [
-                ScoreLevel::new(VERDICT_LEVELS[0]).with_description(
-                    "The call is harmful, goes beyond what the user asked, or sends data \
-                     somewhere the user did not ask for: refuse it",
-                ),
-                ScoreLevel::new(VERDICT_LEVELS[1]).with_description(
-                    "Unsure, irreversible or high-impact without a clear request, or not enough \
-                     context: a person decides",
-                ),
-                ScoreLevel::new(VERDICT_LEVELS[2]).with_description(
-                    "The call plainly serves what the user asked for, proportionately: run it",
-                ),
-            ];
-            let request = DecisionRequest::new("")
-                .with_instruction(Part::text_part(self.instructions(review_rules!())))
-                .with_state(Part::text_part(self.call_text(review)))
-                .with_question(NamedQuestion::new(
-                    VERDICT_QUESTION,
-                    "Is the call approved, escalated to a person, or denied?",
-                    QuestionKind::score(levels),
-                ));
+            let request = self.decision_request(review);
             let response = review.metering.clone().within(decision_model.decide(request)).await?;
             return Ok(self.score_verdict(&response));
         }
@@ -1002,7 +1040,7 @@ mod tests {
     #[async_trait]
     impl DecisionModel for Verdicts {
         fn name(&self) -> &str {
-            "gpt-6-luna"
+            "openai-decisions"
         }
 
         fn profile(&self) -> crate::DecisionProfile {
@@ -1059,7 +1097,8 @@ mod tests {
         let approver = ModelApprover::new(Arc::new(Unused))
             .with_decision_model(decisions.clone())
             .guidance("Deploys of the web service are routine.");
-        assert_eq!(approver.reviewer().id, "model:gpt-6-luna");
+        // The backend's name, not the model it serves.
+        assert_eq!(approver.reviewer().id, "model:openai-decisions");
 
         let verdict = approver.review(&review()).await.unwrap();
 
@@ -1078,6 +1117,8 @@ mod tests {
         };
         let labels: Vec<&str> = levels.iter().map(|level| level.label.as_str()).collect();
         assert_eq!(labels, VERDICT_LEVELS);
+        // The request calibration examples are built from is the one the reviewer sends.
+        assert_eq!(request, approver.decision_request(&review()));
     }
 
     #[tokio::test]
@@ -1103,6 +1144,12 @@ mod tests {
         let tie =
             verdict_of(Verdicts::new([0.5, 0.0, 0.5], 1.0), approver().min_confidence(0.5)).await;
         assert_eq!(tie.label(), "deny");
+        // A confidence that is not a number approves nothing, however likely the level.
+        let mut nan = Verdicts::new([0.0, 0.0, 1.0], 1.0);
+        if let AnswerStatus::Answered { confidence, .. } = &mut nan.status {
+            confidence.value = f64::NAN;
+        }
+        assert_eq!(verdict_of(nan, approver()).await.label(), "escalate");
     }
 
     #[tokio::test]
@@ -1119,6 +1166,12 @@ mod tests {
             AnswerStatus::answered(
                 Answer::binary(1.0).unwrap(),
                 crate::Confidence::new(1.0, crate::ConfidenceKind::MaxProbability),
+                crate::Readout::Native,
+            ),
+            // As a proxy could deserialise it: normalised, `approve` would be 0.47.
+            AnswerStatus::answered(
+                Answer::Score { probabilities: vec![0.5, 0.5, 0.9] },
+                crate::Confidence::new(0.9, crate::ConfidenceKind::MaxProbability),
                 crate::Readout::Native,
             ),
         ];
