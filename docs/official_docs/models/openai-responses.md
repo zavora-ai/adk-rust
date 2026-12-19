@@ -171,7 +171,8 @@ Responses mode uses it to bill at Meta's rates ([Meta Muse](providers.md#respons
 
 ### Reasoning Models
 
-For GPT-5.6 reasoning models, configure reasoning effort and summary:
+For reasoning models, configure reasoning effort and summary. [OpenAI GPT-6](openai-gpt6.md)
+lists the effort levels each GPT-6 model takes:
 
 ```rust
 use adk_model::openai::{
@@ -179,7 +180,7 @@ use adk_model::openai::{
 };
 
 fn build() -> Result<OpenAIResponsesClient, adk_core::AdkError> {
-    let config = OpenAIResponsesConfig::new("sk-...", "gpt-5.6-terra")
+    let config = OpenAIResponsesConfig::new("sk-...", "gpt-6.2-sol")
         .with_reasoning_summary(ReasoningSummary::Detailed);
     OpenAIResponsesClient::new_with_reasoning_effort(config, OpenAIReasoningEffort::Max)
 }
@@ -310,7 +311,8 @@ fn build(api_key: String) -> Result<OpenAIResponsesClient, adk_core::AdkError> {
 | `gpt-5.6-luna` | Economy |
 
 The client sends any other model ID as given, such as `gpt-4.1-mini` in
-`examples/openai_responses`.
+`examples/openai_responses`. [OpenAI GPT-6](openai-gpt6.md) compares the GPT-6 models and
+lists what changes when moving from GPT-5.6.
 
 ---
 
@@ -1202,6 +1204,7 @@ These examples live in [adk-playground](https://github.com/zavora-ai/adk-playgro
 
 ## Related
 
+- [OpenAI GPT-6](./openai-gpt6.md) — Model selection and migration from GPT-5.6
 - [Cloud Model Providers](./providers.md) — All supported LLM providers
 - [Ollama (Local)](./ollama.md) — Run models locally
 - [LlmAgent](../agents/llm-agent.md) — Using models with agents
