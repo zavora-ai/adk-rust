@@ -21,6 +21,12 @@ pub struct Message {
     /// Reasoning content from thinking mode (only in responses).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    /// What the safety check blocked, when it blocked the reply (only in responses).
+    #[serde(default)]
+    pub refusal: Option<String>,
+    /// The conversation title a request with `title` enabled asked for (only in responses).
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 impl Serialize for Message {
@@ -110,6 +116,18 @@ pub struct ChatCompletionRequest {
     /// Stop sequences.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop: Option<Vec<String>>,
+    /// `none`, `auto`, `required` or `{"type": "function", "function": {"name": ...}}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<Value>,
+    /// `{"level": "low" | "high"}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub safety_check: Option<Value>,
+    /// `{"enabled": true}` asks for a conversation title in `message.title`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<Value>,
+    /// The end user, for DeepSeek's safety review and KV-cache isolation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
 }
 
 /// Response format configuration.
@@ -182,6 +200,9 @@ pub struct DeltaMessage {
     pub reasoning_content: Option<String>,
     #[serde(default)]
     pub tool_calls: Option<Vec<DeltaToolCall>>,
+    /// What the safety check blocked, when it blocked the reply.
+    #[serde(default)]
+    pub refusal: Option<String>,
 }
 
 /// Streaming delta tool call.
@@ -229,6 +250,8 @@ pub fn system_message(text: impl Into<String>) -> Message {
         tool_calls: None,
         tool_call_id: None,
         reasoning_content: None,
+        refusal: None,
+        title: None,
     }
 }
 
@@ -297,6 +320,8 @@ pub fn content_to_messages(content: &Content, images_beyond_user: bool) -> Vec<M
                     tool_calls: None,
                     tool_call_id: id.map(str::to_string),
                     reasoning_content: None,
+                    refusal: None,
+                    title: None,
                 }
             })
             .collect();
@@ -401,6 +426,8 @@ pub fn content_to_message(content: &Content, images_beyond_user: bool) -> Messag
         tool_calls: if tool_calls.is_empty() { None } else { Some(tool_calls) },
         tool_call_id,
         reasoning_content,
+        refusal: None,
+        title: None,
     }
 }
 
@@ -484,9 +511,19 @@ pub fn convert_tools(tools: &adk_core::ToolDeclarations, strict: bool) -> Vec<To
 }
 
 /// Convert DeepSeek response to ADK LlmResponse.
+///
+/// A reply the safety check blocked finishes with `FinishReason::Safety` and its `refusal`
+/// text in `error_message`; a requested conversation title is returned in
+/// `provider_metadata["deepseek"]["title"]`.
 pub fn from_response(response: &ChatCompletionResponse) -> LlmResponse {
     let choice = response.choices.first();
     let interrupted = choice.and_then(|choice| choice.finish_reason.as_deref()) == Some(ABORTED);
+    let message = choice.and_then(|choice| choice.message.as_ref());
+    let refusal = message.and_then(|message| message.refusal.clone()).filter(|r| !r.is_empty());
+    let provider_metadata = message
+        .and_then(|message| message.title.as_deref())
+        .filter(|title| !title.is_empty())
+        .map(|title| serde_json::json!({"deepseek": {"title": title}}));
 
     let (content, finish_reason) = if let Some(choice) = choice {
         let finish = choice.finish_reason.as_deref().map(finish_reason);
@@ -555,8 +592,8 @@ pub fn from_response(response: &ChatCompletionResponse) -> LlmResponse {
         turn_complete,
         interrupted,
         error_code: None,
-        error_message: None,
-        provider_metadata: None,
+        error_message: refusal,
+        provider_metadata,
         interaction_id: None,
         model: None,
         provider: None,

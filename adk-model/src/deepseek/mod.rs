@@ -17,6 +17,11 @@
 //!   `deepseek-flash`, images a tool returns stay in its `tool` message
 //! - **Strict Tool Mode** (beta): Model strictly follows JSON schema for tool args
 //! - **Streaming**: Real-time streaming responses with reasoning chunks
+//! - **Request options**: `safety_check` ([`DeepSeekClient::with_safety_check`] or
+//!   `extensions["deepseek"]["safety_check"]`), `user_id` from `RequestOptions::end_user`,
+//!   `tool_choice` from `RequestOptions::tool_choice` (a forced choice is refused in thinking
+//!   mode, which DeepSeek answers with HTTP 400), and `title` through
+//!   `extensions["deepseek"]["title"]`, returned in `provider_metadata["deepseek"]["title"]`
 //! - **Prefix Caching**: Automatic disk-based KV cache (server-side, zero config)
 //! - **JSON Output**: `GenerateContentConfig::response_schema` turns on DeepSeek's
 //!   JSON Output (`response_format: {"type": "json_object"}`), which guarantees
@@ -116,5 +121,5 @@ mod convert;
 pub use client::DeepSeekClient;
 pub use config::{
     DEEPSEEK_ANTHROPIC_API_BASE, DEEPSEEK_API_BASE, DEEPSEEK_BETA_API_BASE, DeepSeekConfig,
-    DeepSeekEffort, ReasoningEffort, ThinkingMode,
+    DeepSeekEffort, DeepSeekSafety, ReasoningEffort, ThinkingMode,
 };

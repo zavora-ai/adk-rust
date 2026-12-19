@@ -397,3 +397,234 @@ async fn the_thinking_constructors_leave_the_output_cap_to_the_server() {
         .collect();
     assert_eq!(caps, vec![Value::Null, Value::Null, json!(100_000)]);
 }
+
+/// The body of the one request `server` received.
+async fn sent_body(server: &MockServer) -> Value {
+    let requests = server.received_requests().await.expect("recorded requests");
+    serde_json::from_slice(&requests[0].body).expect("a JSON body")
+}
+
+fn weather_tools(request: &mut LlmRequest) {
+    for name in ["get_weather", "get_time"] {
+        request.tools.insert(
+            name.to_string(),
+            json!({"name": name, "description": name, "parameters": {"type": "object"}}),
+        );
+    }
+}
+
+fn with_options(mut request: LlmRequest, options: adk_core::RequestOptions) -> LlmRequest {
+    options.apply_to_request(&mut request);
+    request
+}
+
+fn with_deepseek_extension(mut request: LlmRequest, fields: Value) -> LlmRequest {
+    request
+        .config
+        .get_or_insert_with(Default::default)
+        .extensions
+        .insert("deepseek".to_string(), fields);
+    request
+}
+
+/// Spec 3.8 §7.9 item 8: `safety_check`, `user_id` from `EndUser`, `tool_choice` and `title`
+/// reach the wire in DeepSeek's shapes.
+#[tokio::test]
+async fn request_options_reach_the_wire() {
+    use adk_core::{EndUser, RequestOptions, ToolChoice};
+    use adk_model::deepseek::{DeepSeekEffort, DeepSeekSafety};
+
+    let server =
+        server_answering(ResponseTemplate::new(200).set_body_json(completion("Sunny.", "stop")))
+            .await;
+    let client = client(&server, DeepSeekConfig::v4_flash("key"))
+        .with_safety_check(DeepSeekSafety::High)
+        .with_effort(DeepSeekEffort::None);
+    let mut request = ask("deepseek-flash");
+    weather_tools(&mut request);
+    let request = with_options(
+        request,
+        RequestOptions::default()
+            .with_tool_choice(ToolChoice::Required)
+            .with_end_user(EndUser::opaque("user-7f3a")),
+    );
+    let request = with_deepseek_extension(request, json!({"title": true}));
+    let (_, error) = collect(&client, request, false).await;
+    assert!(error.is_none(), "{error:?}");
+
+    let body = sent_body(&server).await;
+    assert_eq!(body["safety_check"], json!({"level": "high"}));
+    assert_eq!(body["tool_choice"], "required");
+    assert_eq!(body["user_id"], "user-7f3a");
+    assert_eq!(body["title"], json!({"enabled": true}));
+    assert_eq!(body["thinking"], json!({"type": "disabled"}));
+}
+
+/// A request's `extensions["deepseek"]` wins over the client's safety level, and
+/// `ToolChoice::Only` declares only the named tools, since DeepSeek has no allowed-tools list.
+#[tokio::test]
+async fn the_extension_wins_and_only_narrows_the_declared_tools() {
+    use adk_core::{RequestOptions, ToolChoice};
+    use adk_model::deepseek::DeepSeekSafety;
+
+    let server =
+        server_answering(ResponseTemplate::new(200).set_body_json(completion("Sunny.", "stop")))
+            .await;
+    let client =
+        client(&server, DeepSeekConfig::v4_flash("key")).with_safety_check(DeepSeekSafety::High);
+    let mut request = ask("deepseek-flash");
+    weather_tools(&mut request);
+    let request = with_options(
+        request,
+        RequestOptions::default().with_tool_choice(ToolChoice::Only(vec!["get_time".into()])),
+    );
+    let request = with_deepseek_extension(request, json!({"safety_check": "low"}));
+    let (_, error) = collect(&client, request, false).await;
+    assert!(error.is_none(), "{error:?}");
+
+    let body = sent_body(&server).await;
+    assert_eq!(body["safety_check"], json!({"level": "low"}));
+    assert_eq!(body["tool_choice"], "auto");
+    let names: Vec<&str> = body["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["get_time"]);
+    assert!(body.get("user_id").is_none(), "no end user, no user_id");
+    assert!(body.get("title").is_none());
+}
+
+/// DeepSeek answers `required` or a named function with HTTP 400 in thinking mode, so the
+/// client refuses either before sending while thinking is on, as it is by default.
+#[tokio::test]
+async fn a_forced_tool_choice_in_thinking_mode_is_refused_before_sending() {
+    use adk_core::{RequestOptions, ToolChoice};
+
+    let server =
+        server_answering(ResponseTemplate::new(200).set_body_json(completion("Sunny.", "stop")))
+            .await;
+    let client = client(&server, DeepSeekConfig::v4_flash("key"));
+    let mut forced = ask("deepseek-flash");
+    weather_tools(&mut forced);
+    let required = with_options(
+        forced.clone(),
+        RequestOptions::default().with_tool_choice(ToolChoice::Required),
+    );
+    let named = with_deepseek_extension(
+        forced.clone(),
+        json!({"tool_choice": {"type": "function", "function": {"name": "get_weather"}}}),
+    );
+    for request in [required, named] {
+        let (_, error) = collect(&client, request, false).await;
+        let error = error.expect("refused");
+        assert_eq!(error.code, "model.deepseek.tool_choice_in_thinking_mode");
+        assert_eq!(error.category, ErrorCategory::InvalidInput);
+    }
+    // `none` and `auto` leave the choice to the model, so thinking mode takes them.
+    let auto = with_options(forced, RequestOptions::default().with_tool_choice(ToolChoice::None));
+    let (_, error) = collect(&client, auto, false).await;
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(server.received_requests().await.expect("recorded").len(), 1);
+}
+
+/// `user_id` takes at most 512 ASCII bytes; a longer or non-ASCII identifier is refused before
+/// sending, and an undeclared tool in `ToolChoice::Only` is too.
+#[tokio::test]
+async fn an_invalid_user_id_or_unknown_tool_is_refused_before_sending() {
+    use adk_core::{EndUser, RequestOptions, ToolChoice};
+
+    let server =
+        server_answering(ResponseTemplate::new(200).set_body_json(completion("Sunny.", "stop")))
+            .await;
+    let client = client(&server, DeepSeekConfig::v4_flash("key"));
+    for id in ["x".repeat(513), "usér".to_string()] {
+        let request = with_options(
+            ask("deepseek-flash"),
+            RequestOptions::default().with_end_user(EndUser::opaque(id)),
+        );
+        let (_, error) = collect(&client, request, false).await;
+        assert_eq!(error.expect("refused").code, "model.deepseek.invalid_user_id");
+    }
+    let mut request = ask("deepseek-flash");
+    weather_tools(&mut request);
+    let request = with_options(
+        request,
+        RequestOptions::default().with_tool_choice(ToolChoice::Only(vec!["get_stock".into()])),
+    );
+    let (_, error) = collect(&client, request, false).await;
+    assert_eq!(error.expect("refused").code, "model.deepseek.tool_choice_unsupported");
+    assert!(server.received_requests().await.expect("recorded").is_empty());
+}
+
+/// A reply the safety check blocked: `finish_reason: "content_filter"`, empty content and
+/// `message.refusal`, with `completion_tokens_details.safety_tokens` kept in the usage.
+#[tokio::test]
+async fn a_blocked_reply_finishes_with_safety_and_its_refusal() {
+    let blocked = json!({
+        "id": "c1", "object": "chat.completion", "created": 0, "model": "deepseek-flash",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "", "refusal": "image 1 was blocked"},
+            "finish_reason": "content_filter"
+        }],
+        "usage": {
+            "prompt_tokens": 40, "completion_tokens": 3, "total_tokens": 43,
+            "completion_tokens_details": {"safety_tokens": 3}
+        }
+    });
+    let server = server_answering(ResponseTemplate::new(200).set_body_json(blocked)).await;
+    let client = client(&server, DeepSeekConfig::v4_flash("key"));
+    let (responses, error) = collect(&client, ask("deepseek-flash"), false).await;
+    assert!(error.is_none(), "{error:?}");
+    let response = responses.last().expect("a response");
+    assert_eq!(response.finish_reason, Some(FinishReason::Safety));
+    assert_eq!(response.error_message.as_deref(), Some("image 1 was blocked"));
+    assert!(response.content.is_none());
+    let usage = response.usage_metadata.as_ref().expect("usage");
+    assert_eq!(
+        usage
+            .provider_usage
+            .as_ref()
+            .and_then(|raw| raw.pointer("/completion_tokens_details/safety_tokens")),
+        Some(&json!(3))
+    );
+
+    // Streamed, the refusal arrives in `delta.refusal`.
+    let body = sse(&[
+        chunk(json!({"role": "assistant", "content": ""}), Value::Null),
+        chunk(json!({"refusal": "image 1 was blocked"}), json!("content_filter")),
+    ]);
+    let server = server_answering(event_stream(body)).await;
+    let client = self::client(&server, DeepSeekConfig::v4_flash("key"));
+    let (responses, error) = collect(&client, ask("deepseek-flash"), true).await;
+    assert!(error.is_none(), "{error:?}");
+    let last = responses.iter().rfind(|response| !response.partial).expect("a final response");
+    assert_eq!(last.finish_reason, Some(FinishReason::Safety));
+    assert_eq!(last.error_message.as_deref(), Some("image 1 was blocked"));
+}
+
+/// A requested title returns in `message.title`, and the client keeps it in
+/// `provider_metadata["deepseek"]["title"]`.
+#[tokio::test]
+async fn a_requested_title_returns_in_provider_metadata() {
+    let titled = json!({
+        "id": "c1", "object": "chat.completion", "created": 0, "model": "deepseek-flash",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "Sunny.", "title": "Paris weather"},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 40, "completion_tokens": 3, "total_tokens": 43}
+    });
+    let server = server_answering(ResponseTemplate::new(200).set_body_json(titled)).await;
+    let client = client(&server, DeepSeekConfig::v4_flash("key"));
+    let request = with_deepseek_extension(ask("deepseek-flash"), json!({"title": true}));
+    let (responses, error) = collect(&client, request, false).await;
+    assert!(error.is_none(), "{error:?}");
+    let metadata = responses.last().and_then(|response| response.provider_metadata.clone());
+    let title = metadata.as_ref().and_then(|metadata| metadata.pointer("/deepseek/title"));
+    assert_eq!(title, Some(&json!("Paris weather")));
+    assert_eq!(text(&responses), "Sunny.");
+}

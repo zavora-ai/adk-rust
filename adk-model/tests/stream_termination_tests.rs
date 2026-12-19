@@ -950,7 +950,9 @@ mod unknown_finish_reason {
         let client = |base: String| {
             DeepSeekClient::new(DeepSeekConfig::new("sk-test", "m").with_base_url(base)).unwrap()
         };
-        let reason = "insufficient_system_resource";
+        // `insufficient_system_resource` and `aborted` have their own handling; this one is
+        // unknown to the client.
+        let reason = "model_context_window_exceeded";
         let base = serve("application/json", completion(reason)).await;
         let outcome = collect(&client(base), request("m"), false).await;
         assert_eq!(finish_reason(outcome), Some(FinishReason::Other));

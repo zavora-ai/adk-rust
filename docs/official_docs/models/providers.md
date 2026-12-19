@@ -897,6 +897,36 @@ messages. Neither model accepts images in an assistant message.
 Both errors carry the usage DeepSeek reported for the call (`AdkError::usage_metadata`), priced
 from the catalog, so the run budget and the spend ledger count it.
 
+### Request options
+
+| Option | Set with | Sent |
+|--------|----------|------|
+| Safety check | `DeepSeekClient::with_safety_check(DeepSeekSafety::High)`, or `extensions["deepseek"]["safety_check"]` (`"low"`, `"high"` or the wire object) for one call | `safety_check: {"level": "high"}` |
+| End user | `RequestOptions::end_user`, which the runner fills only when the application opts in | `user_id`, 1 to 512 ASCII bytes; another identifier fails with `model.deepseek.invalid_user_id` |
+| Tool choice | `RequestOptions::tool_choice`, or the wire form in `extensions["deepseek"]["tool_choice"]` | `auto`, `none`, `required`; `ToolChoice::Only` declares only the named tools and sends `auto`, since DeepSeek has no allowed-tools list |
+| Title | `extensions["deepseek"]["title"] = true` | `title: {"enabled": true}`; the title returns in `provider_metadata["deepseek"]["title"]` on non-streaming calls |
+
+DeepSeek answers a forced tool choice — `required` or a named function — with HTTP 400 in
+thinking mode, so the client refuses one before sending with
+`model.deepseek.tool_choice_in_thinking_mode` unless the call turns thinking off (effort `none`).
+A reply the safety check blocks finishes with `FinishReason::Safety`, its `refusal` text in
+`LlmResponse::error_message`; `completion_tokens_details.safety_tokens` stays in
+`UsageMetadata::provider_usage`. With a safety check or a title, DeepSeek ignores `temperature`
+and `top_p`, and a title adds up to five seconds.
+
+```rust
+use adk_rust::model::deepseek::{DeepSeekClient, DeepSeekConfig, DeepSeekSafety};
+use adk_rust::prelude::*;
+use std::sync::Arc;
+
+fn build() -> anyhow::Result<LlmAgent> {
+    let api_key = std::env::var("DEEPSEEK_API_KEY")?;
+    let model = DeepSeekClient::new(DeepSeekConfig::v4_flash(api_key))?
+        .with_safety_check(DeepSeekSafety::High);
+    Ok(LlmAgentBuilder::new("public_assistant").model(Arc::new(model)).build()?)
+}
+```
+
 ### Web search
 
 `DeepSeekClient` speaks Chat Completions, which accepts function tools only. DeepSeek runs
