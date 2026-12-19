@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::StreamExt;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
@@ -16,10 +17,10 @@ use tokio_tungstenite::tungstenite::http::{HeaderValue, header::AUTHORIZATION};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{self, Message};
 
-use super::config::LiveConfig;
+use super::OPENAI_LIVE_URL;
+use super::config::{LiveAudioFormat, LiveConfig, LiveDelegationMode};
 use super::events::{CloseReason, LiveContext, LiveEvent, LiveSessionInfo, LiveUsage, parse};
 use super::tokens::{APPEND_TOKEN_LIMIT, estimate_tokens};
-use super::{OPENAI_LIVE_URL, SAMPLE_RATE};
 use crate::error::{RealtimeError, Result};
 use crate::openai::session::{
     CLOSE_GRACE, OUTBOUND_CAPACITY, WsSource, shutdown_writer, writer_loop,
@@ -35,6 +36,8 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 /// Most characters of an `event_id` or a `delegation_id`.
 const ID_LIMIT: usize = 512;
+/// Most bytes of a fixture clip: 30 s of 24 kHz PCM16, 1,920,000 characters of base64.
+const FIXTURE_LIMIT: usize = 30 * 24_000 * 2;
 
 /// Opens GPT-Live sessions (`/v1/live/sessions`) for one API key.
 ///
@@ -108,7 +111,8 @@ impl LiveSessions {
                 "openai documents live data residency for gpt-live-1 and gpt-live-1.1 only; set gpt-live-1.1 for a residency deployment"
             );
         }
-        self.open(&self.base_url, start).await
+        let shape = Shape { format: config.audio_format(), delegation: config.delegation().kind() };
+        self.open(&self.base_url, start, shape).await
     }
 
     fn is_residency_host(&self) -> bool {
@@ -116,7 +120,7 @@ impl LiveSessions {
         host.starts_with("us.api.") || host.starts_with("eu.api.")
     }
 
-    pub(crate) async fn open(&self, url: &str, start: Value) -> Result<LiveSession> {
+    pub(crate) async fn open(&self, url: &str, start: Value, shape: Shape) -> Result<LiveSession> {
         let key = self.api_key.expose_secret();
         if key.trim().is_empty() {
             return Err(RealtimeError::AuthError("set an OpenAI API key for GPT-Live".into()));
@@ -173,6 +177,7 @@ impl LiveSessions {
         tracing::debug!(session.id = %info.id, "gpt-live session started");
         Ok(LiveSession {
             info,
+            shape,
             outbound,
             connected,
             close: Mutex::new(Some(close)),
@@ -220,6 +225,14 @@ async fn await_started(source: &mut WsSource) -> Result<LiveSessionInfo> {
     }
 }
 
+/// What a session fixed at startup and its commands are checked against.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Shape {
+    pub(crate) format: LiveAudioFormat,
+    /// The delegation mode's wire name.
+    pub(crate) delegation: &'static str,
+}
+
 /// How a session ended, once it has.
 #[derive(Debug, Default)]
 struct Ending {
@@ -238,6 +251,7 @@ struct Ending {
 /// events until [`LiveEvent::Closed`], then [`close`](Self::close).
 pub struct LiveSession {
     info: LiveSessionInfo,
+    shape: Shape,
     outbound: mpsc::Sender<Message>,
     connected: Arc<AtomicBool>,
     close: Mutex<Option<oneshot::Sender<()>>>,
@@ -289,21 +303,32 @@ impl LiveSession {
             && !self.ended.load(Ordering::SeqCst)
     }
 
-    /// Queues one block of 24 kHz mono PCM16 input, up to one second. Pace input in real time.
+    /// The session's audio format, in and out.
+    pub fn audio_format(&self) -> LiveAudioFormat {
+        self.shape.format
+    }
+
+    /// Queues one block of input audio in the session's format, up to one second. Pace input
+    /// in real time, silence included.
     ///
     /// # Errors
     ///
-    /// [`RealtimeError::AudioFormatError`] for an empty, odd-length or over-long block;
-    /// [`RealtimeError::SessionClosed`] once the session is closing.
-    pub async fn append_audio(&self, pcm: &[u8]) -> Result<()> {
-        if pcm.is_empty() || !pcm.len().is_multiple_of(2) || pcm.len() > SAMPLE_RATE * 2 {
-            return Err(RealtimeError::audio(
-                "send 1 to 24,000 whole PCM16 samples per GPT-Live audio block",
-            ));
+    /// [`RealtimeError::AudioFormatError`] for an empty block, one that splits a sample, or
+    /// one over a second; [`RealtimeError::SessionClosed`] once the session is closing.
+    pub async fn append_audio(&self, audio: &[u8]) -> Result<()> {
+        let format = self.shape.format;
+        let per_second = format.sample_rate() as usize * format.bytes_per_sample();
+        if audio.is_empty()
+            || !audio.len().is_multiple_of(format.bytes_per_sample())
+            || audio.len() > per_second
+        {
+            return Err(RealtimeError::audio(format!(
+                "send 1 to {} whole samples of {format:?} audio per GPT-Live block",
+                format.sample_rate()
+            )));
         }
-        use base64::Engine as _;
-        let audio = base64::engine::general_purpose::STANDARD.encode(pcm);
-        self.send(json!({ "type": "session.input_audio.append", "audio": audio })).await
+        self.send(json!({ "type": "session.input_audio.append", "audio": STANDARD.encode(audio) }))
+            .await
     }
 
     /// Queues a context append and returns its event ID, which the matching
@@ -323,6 +348,24 @@ impl LiveSession {
         content: &str,
         delegation_id: Option<&str>,
     ) -> Result<String> {
+        self.append_context_with_event_id(kind, content, delegation_id, None).await
+    }
+
+    /// As [`append_context`](Self::append_context), with the caller's own event ID (1–512
+    /// characters) instead of a generated one, so a retry or a sideband replay can be matched.
+    ///
+    /// # Errors
+    ///
+    /// As [`append_context`](Self::append_context), and [`RealtimeError::ConfigError`] for an
+    /// event ID out of range or a delegation ID under Responses delegation, which the API
+    /// refuses.
+    pub async fn append_context_with_event_id(
+        &self,
+        kind: LiveContext,
+        content: &str,
+        delegation_id: Option<&str>,
+        event_id: Option<&str>,
+    ) -> Result<String> {
         if content.trim().is_empty() && kind != LiveContext::Thinking {
             return Err(RealtimeError::config(
                 "a GPT-Live commentary or instructions append needs content",
@@ -334,12 +377,15 @@ impl LiveSession {
                 "the append is an estimated {tokens} tokens; GPT-Live takes at most {APPEND_TOKEN_LIMIT} per append, so summarize it or split it over several appends"
             )));
         }
-        if let Some(id) = delegation_id
-            && (id.trim().is_empty() || id.len() > ID_LIMIT)
-        {
-            return Err(RealtimeError::config("a delegation ID is 1 to 512 characters"));
+        if let Some(id) = delegation_id {
+            if self.shape.delegation == "responses" {
+                return Err(RealtimeError::config(
+                    "GPT-Live refuses a delegation ID under Responses delegation; send the append session-wide",
+                ));
+            }
+            check_id("delegation ID", id)?;
         }
-        let event_id = format!("evt_{}", uuid::Uuid::new_v4().simple());
+        let event_id = event_id_or_new(event_id)?;
         self.send(json!({
             "type": kind.append_type(),
             "event_id": event_id,
@@ -347,6 +393,78 @@ impl LiveSession {
             "delegation_id": delegation_id,
         }))
         .await?;
+        Ok(event_id)
+    }
+
+    /// Mutes input: Live hears silence until [`unmute_input`](Self::unmute_input) and keeps
+    /// talking. Returns the event ID [`LiveEvent::InputMuted`] carries. A muted session is
+    /// billed as active.
+    ///
+    /// # Errors
+    ///
+    /// [`RealtimeError::SessionClosed`] once the session is closing.
+    pub async fn mute_input(&self) -> Result<String> {
+        self.command(json!({ "type": "session.input_audio.mute" })).await
+    }
+
+    /// Unmutes input. Returns the event ID [`LiveEvent::InputUnmuted`] carries.
+    ///
+    /// # Errors
+    ///
+    /// [`RealtimeError::SessionClosed`] once the session is closing.
+    pub async fn unmute_input(&self) -> Result<String> {
+        self.command(json!({ "type": "session.input_audio.unmute" })).await
+    }
+
+    /// Plays a recorded clip verbatim: mono 24 kHz PCM16, at most 30 seconds. Live validates
+    /// it, interrupts its own speech, and mutes input while it plays; one clip plays at a
+    /// time. Returns the event ID [`LiveEvent::FixturePlaying`] and
+    /// [`LiveEvent::FixturePlayed`] carry.
+    ///
+    /// # Errors
+    ///
+    /// [`RealtimeError::AudioFormatError`] for an empty clip, one that splits a sample, or
+    /// one over 30 seconds (1,920,000 characters of base64).
+    pub async fn play_fixture(&self, pcm: &[u8]) -> Result<String> {
+        if pcm.is_empty() || !pcm.len().is_multiple_of(2) || pcm.len() > FIXTURE_LIMIT {
+            return Err(RealtimeError::audio(
+                "a GPT-Live fixture is 1 to 720,000 whole samples (30 s) of 24 kHz PCM16",
+            ));
+        }
+        self.command(
+            json!({ "type": "session.output_audio.fixture.play", "audio": STANDARD.encode(pcm) }),
+        )
+        .await
+    }
+
+    /// Replaces the delegation settings (`session.update`). The mode itself is fixed: the
+    /// update keeps the session's delegation type. Returns the event ID
+    /// [`LiveEvent::Updated`] carries; Responses settings are validated after the update, so
+    /// a [`LiveEvent::Error`] with `responses_validation_failed` can follow, and Live keeps
+    /// the new settings regardless. Replacing MCP tools needs their credentials again.
+    ///
+    /// # Errors
+    ///
+    /// [`RealtimeError::ConfigError`] for another delegation type or an invalid setting.
+    pub async fn update_delegation(&self, delegation: &LiveDelegationMode) -> Result<String> {
+        if delegation.kind() != self.shape.delegation {
+            return Err(RealtimeError::config(format!(
+                "the session uses {} delegation, which is fixed; start a new session for {} delegation",
+                self.shape.delegation,
+                delegation.kind()
+            )));
+        }
+        self.command(
+            json!({ "type": "session.update", "session": { "delegation": delegation.to_wire()? } }),
+        )
+        .await
+    }
+
+    /// Sends a command with a generated event ID and returns the ID.
+    async fn command(&self, mut payload: Value) -> Result<String> {
+        let event_id = event_id_or_new(None)?;
+        payload["event_id"] = json!(event_id);
+        self.send(payload).await?;
         Ok(event_id)
     }
 
@@ -448,6 +566,21 @@ impl LiveSession {
             .map_err(|_| RealtimeError::Timeout("the GPT-Live outbound queue stalled".into()))?
             .map_err(|_| RealtimeError::SessionClosed)
     }
+}
+
+/// The caller's event ID, checked, or a new one.
+fn event_id_or_new(event_id: Option<&str>) -> Result<String> {
+    match event_id {
+        Some(id) => check_id("event ID", id).map(|()| id.to_string()),
+        None => Ok(format!("evt_{}", uuid::Uuid::new_v4().simple())),
+    }
+}
+
+fn check_id(what: &str, id: &str) -> Result<()> {
+    if id.trim().is_empty() || id.chars().count() > ID_LIMIT {
+        return Err(RealtimeError::config(format!("a {what} is 1 to {ID_LIMIT} characters")));
+    }
+    Ok(())
 }
 
 impl Drop for LiveSession {
@@ -635,6 +768,93 @@ pub(crate) mod tests {
         server.await.unwrap();
         let empty = LiveSessions::new(" ").connect(LiveConfig::new("hi")).await;
         assert!(matches!(empty, Err(RealtimeError::AuthError(_))));
+    }
+
+    #[tokio::test]
+    async fn session_controls_carry_their_event_ids() {
+        let (url, server) = mock(|mut peer, start| async move {
+            assert_eq!(start["session"]["audio"]["format"], json!({"type": "audio/pcmu", "rate": 8000}));
+            started(&mut peer).await;
+            assert_eq!(receive(&mut peer).await["audio"], "AQ==");
+            let own = receive(&mut peer).await;
+            assert_eq!((own["event_id"].as_str(), own["delegation_id"].as_str()), (Some("mine-1"), Some("del_9")));
+            let mute = receive(&mut peer).await;
+            assert_eq!(mute["type"], "session.input_audio.mute");
+            reply(&mut peer, json!({"type": "session.input_audio.muted", "client_event_id": mute["event_id"]})).await;
+            assert_eq!(receive(&mut peer).await["type"], "session.input_audio.unmute");
+            let fixture = receive(&mut peer).await;
+            assert_eq!((fixture["type"].as_str(), fixture["audio"].as_str()), (Some("session.output_audio.fixture.play"), Some("AAAAAA==")));
+            let update = receive(&mut peer).await;
+            assert_eq!(update["session"], json!({"delegation": {"type": "client", "acknowledgement_delay_ms": 600}}));
+            reply(&mut peer, json!({"type": "session.updated", "client_event_id": update["event_id"], "session": {"id": "live_test1"}})).await;
+        })
+        .await;
+        let config = LiveConfig::new("hi").with_audio_format(LiveAudioFormat::Pcmu);
+        let live = client(&url).connect(config).await.unwrap();
+        // G.711 is one byte per sample, 8,000 per second.
+        live.append_audio(&[1]).await.unwrap();
+        assert!(live.append_audio(&[0; 8_001]).await.is_err());
+        let own = live
+            .append_context_with_event_id(
+                LiveContext::Commentary,
+                "Ready.",
+                Some("del_9"),
+                Some("mine-1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(own, "mine-1");
+        assert!(
+            live.append_context_with_event_id(
+                LiveContext::Commentary,
+                "x",
+                None,
+                Some(&"e".repeat(513))
+            )
+            .await
+            .is_err()
+        );
+        let mute = live.mute_input().await.unwrap();
+        live.unmute_input().await.unwrap();
+        assert!(live.play_fixture(&[0; FIXTURE_LIMIT + 2]).await.is_err());
+        live.play_fixture(&[0; 4]).await.unwrap();
+        let other =
+            LiveDelegationMode::Responses(crate::openai::live::ResponsesBackend::new("gpt-6-luna"));
+        assert!(live.update_delegation(&other).await.is_err());
+        let update = live
+            .update_delegation(&LiveDelegationMode::Client { ack_delay_ms: Some(600) })
+            .await
+            .unwrap();
+        assert_eq!(
+            live.next_event().await.unwrap(),
+            LiveEvent::InputMuted { client_event_id: Some(mute) }
+        );
+        assert!(
+            matches!(live.next_event().await.unwrap(), LiveEvent::Updated { client_event_id: Some(id), .. } if id == update)
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn responses_delegation_refuses_a_delegation_id() {
+        let (url, server) = mock(|mut peer, start| async move {
+            assert_eq!(start["session"]["delegation"]["type"], "responses");
+            started(&mut peer).await;
+            assert!(receive(&mut peer).await["delegation_id"].is_null());
+        })
+        .await;
+        let backend = crate::openai::live::ResponsesBackend::new("gpt-6-luna");
+        let live = client(&url)
+            .connect(LiveConfig::new("hi").with_delegation(LiveDelegationMode::Responses(backend)))
+            .await
+            .unwrap();
+        let refused =
+            live.append_context(LiveContext::Thinking, "The page changed.", Some("del_1")).await;
+        assert!(
+            matches!(refused, Err(RealtimeError::ConfigError(message)) if message.contains("Responses"))
+        );
+        live.append_context(LiveContext::Thinking, "The page changed.", None).await.unwrap();
+        server.await.unwrap();
     }
 
     #[test]

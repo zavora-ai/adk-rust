@@ -273,6 +273,36 @@ pub enum LiveEvent {
         /// `connect` as an `Err`.
         fatal: bool,
     },
+    /// A delegation-settings update took effect (`session.updated`).
+    Updated {
+        /// The session after the update.
+        session: LiveSessionInfo,
+        /// The update's event ID.
+        client_event_id: Option<String>,
+    },
+    /// Input is muted: Live hears silence until unmuted, and keeps talking
+    /// (`session.input_audio.muted`). A muted session is still billed as active.
+    InputMuted {
+        /// The mute's event ID.
+        client_event_id: Option<String>,
+    },
+    /// Input is live again (`session.input_audio.unmuted`).
+    InputUnmuted {
+        /// The unmute's event ID.
+        client_event_id: Option<String>,
+    },
+    /// A fixture clip started playing and input is muted while it plays
+    /// (`session.output_audio.fixture.playing`).
+    FixturePlaying {
+        /// The fixture's event ID.
+        client_event_id: Option<String>,
+    },
+    /// A fixture clip finished playing (`session.output_audio.fixture.played`). Not sent when
+    /// the clip was cancelled or failed.
+    FixturePlayed {
+        /// The fixture's event ID.
+        client_event_id: Option<String>,
+    },
     /// An informational notice (`info`), such as `data_channel_permissions`.
     Info {
         /// The notice's code.
@@ -352,6 +382,14 @@ struct ClosedWire {
 struct SessionWire {
     #[serde(default)]
     session: LiveSessionInfo,
+    #[serde(default)]
+    client_event_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AckWire {
+    #[serde(default)]
+    client_event_id: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -491,6 +529,24 @@ pub(crate) fn parse(text: &str, started: bool) -> Result<LiveEvent> {
                 fatal: !started,
             }
         }
+        "session.updated" => {
+            let wire = wire!(SessionWire);
+            LiveEvent::Updated { session: wire.session, client_event_id: wire.client_event_id }
+        }
+        kind @ ("session.input_audio.muted"
+        | "session.input_audio.unmuted"
+        | "session.output_audio.fixture.playing"
+        | "session.output_audio.fixture.played") => {
+            let client_event_id = wire!(AckWire).client_event_id;
+            match kind {
+                "session.input_audio.muted" => LiveEvent::InputMuted { client_event_id },
+                "session.input_audio.unmuted" => LiveEvent::InputUnmuted { client_event_id },
+                "session.output_audio.fixture.playing" => {
+                    LiveEvent::FixturePlaying { client_event_id }
+                }
+                _ => LiveEvent::FixturePlayed { client_event_id },
+            }
+        }
         "info" => {
             let wire = wire!(InfoWire);
             LiveEvent::Info {
@@ -587,6 +643,20 @@ mod tests {
                 end_ms: Some(9),
             }
         );
+        assert_eq!(
+            event(
+                json!({"type": "session.input_audio.muted", "event_id": "e", "client_event_id": "m1"})
+            ),
+            LiveEvent::InputMuted { client_event_id: Some("m1".to_string()) }
+        );
+        assert_eq!(
+            event(json!({"type": "session.output_audio.fixture.played", "event_id": "e"})),
+            LiveEvent::FixturePlayed { client_event_id: None }
+        );
+        assert!(matches!(
+            event(json!({"type": "session.updated", "client_event_id": "u1", "session": {"id": "live_1"}})),
+            LiveEvent::Updated { client_event_id: Some(id), .. } if id == "u1"
+        ));
         assert_eq!(
             event(json!({"type": "future.event", "secret": "abc"})),
             LiveEvent::Other { event_type: "future.event".to_string() }
