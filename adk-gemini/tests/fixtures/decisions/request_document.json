@@ -1,0 +1,22 @@
+{
+  "model": "gemini-decision-2",
+  "input": [
+    { "type": "document", "data": "<BASE64_PDF_DATA>", "mime_type": "application/pdf" }
+  ],
+  "questions": {
+    "has_po_number": {
+      "type": "noul",
+      "instructions": "Does the invoice include a purchase order (PO) number?"
+    },
+    "expense_category": {
+      "type": "choice",
+      "instructions": "Which expense category fits this invoice?",
+      "criteria": {
+        "cloud_infrastructure": "Servers, GPU compute, hosting, or storage.",
+        "software_licenses": "SaaS subscriptions or seat licenses.",
+        "travel": "Flights, hotels, meals, or ground transport.",
+        "other": "Anything outside these categories."
+      }
+    }
+  }
+}

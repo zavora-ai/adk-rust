@@ -1770,6 +1770,7 @@ are in the [adk-playground](https://github.com/zavora-ai/adk-playground) reposit
 - [OpenAI Responses API](./openai-responses.md) - The dedicated Responses client
 - [Anthropic](./anthropic.md) - The `adk-anthropic` client
 - [Gemini Interactions API](./gemini-interactions.md) - Stateful Gemini transport
+- [Gemini Decisions](./gemini-decisions.md) - Calibrated decision questions on AI Studio and Google Cloud
 - [OpenCode Go and Zen](./opencode.md) - Per-model routing for OpenCode services
 - [Model Fallback](./fallback.md) - An ordered chain of models across providers
 - [Ollama (Local)](./ollama.md) - Run models locally with Ollama
