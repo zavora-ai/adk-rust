@@ -1,0 +1,66 @@
+//! OpenAI GPT-Live (`/v1/live/sessions`), behind the Experimental `openai-live` feature.
+//!
+//! GPT-Live is a full-duplex voice model: it decides when to speak several times a second,
+//! has no turn or commit API, and runs no tools itself. Work it cannot do in conversation it
+//! *delegates*: under client delegation the application receives
+//! [`LiveEvent::DelegationCreated`], does the work, and answers with context appends.
+//!
+//! | Piece | What it does |
+//! |-------|--------------|
+//! | [`LiveSessions`] | Opens sessions for one API key, on the default or a residency endpoint |
+//! | [`LiveConfig`] | The startup configuration, sent once as `session.start` |
+//! | [`LiveSession`] | Streams input audio, sends context appends and reads [`LiveEvent`]s |
+//! | [`estimate_tokens`] | The conservative estimate the 500-token append limit is checked against |
+//!
+//! No tool runs inside this transport. A delegated task needs an application decision and the
+//! same authorization as any other tool call.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use adk_realtime::openai::live::{LiveConfig, LiveContext, LiveEvent, LiveSessions};
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let sessions = LiveSessions::new(std::env::var("OPENAI_API_KEY")?);
+//! let live = sessions.connect(LiveConfig::new("You help callers track orders.")).await?;
+//! loop {
+//!     match live.next_event().await? {
+//!         LiveEvent::OutputAudio { delta } => { /* play in order */ let _ = delta; }
+//!         LiveEvent::DelegationCreated { delegation, .. } => {
+//!             let status = "Order 1042 left the depot at 9:10.";
+//!             live.append_context(LiveContext::Commentary, status, Some(&delegation.id)).await?;
+//!         }
+//!         LiveEvent::Closed { usage, .. } => {
+//!             println!("billed seconds: {:?}", usage.map(|u| u.seconds));
+//!             break;
+//!         }
+//!         _ => {}
+//!     }
+//! }
+//! live.close().await?;
+//! # Ok(()) }
+//! ```
+
+mod config;
+mod events;
+mod session;
+mod tokens;
+
+pub use config::{DEFAULT_MODEL, DEFAULT_VOICE, LiveConfig, LiveDelegationMode};
+pub use events::{CloseReason, LiveContext, LiveDelegation, LiveEvent, LiveSessionInfo, LiveUsage};
+pub use session::{LiveSession, LiveSessions};
+pub use tokens::{
+    APPEND_TOKEN_LIMIT, INPUT_TOKEN_LIMIT, INSTRUCTIONS_TOKEN_LIMIT, estimate_tokens,
+};
+
+/// The GPT-Live sessions endpoint.
+pub const OPENAI_LIVE_URL: &str = "wss://api.openai.com/v1/live/sessions";
+
+/// The sessions endpoint for US data residency.
+pub const OPENAI_LIVE_US_URL: &str = "wss://us.api.openai.com/v1/live/sessions";
+
+/// The sessions endpoint for EU data residency.
+pub const OPENAI_LIVE_EU_URL: &str = "wss://eu.api.openai.com/v1/live/sessions";
+
+/// Samples per second of the default PCM16 format, in and out.
+pub const SAMPLE_RATE: usize = 24_000;

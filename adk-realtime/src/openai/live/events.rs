@@ -1,0 +1,600 @@
+//! Server events of a GPT-Live session.
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
+
+use crate::error::{RealtimeError, Result};
+
+/// How the model should use an application update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LiveContext {
+    /// A verified result for the model to say aloud, in its own words
+    /// (`session.commentary.append`).
+    Commentary,
+    /// Silent context such as progress or a missing detail (`session.thinking.append`).
+    Thinking,
+    /// Trusted guidance on behaviour (`session.instructions.append`). It survives compaction
+    /// and reaches later backend delegations.
+    Instructions,
+}
+
+impl LiveContext {
+    pub(crate) fn append_type(self) -> &'static str {
+        match self {
+            Self::Commentary => "session.commentary.append",
+            Self::Thinking => "session.thinking.append",
+            Self::Instructions => "session.instructions.append",
+        }
+    }
+}
+
+/// Why a session closed, from `session.closed`.
+///
+/// # Example
+///
+/// ```
+/// use adk_realtime::openai::live::CloseReason;
+///
+/// assert_eq!(CloseReason::from_wire("remote_hangup"), Some(CloseReason::RemoteHangup));
+/// assert_eq!(CloseReason::Requested.as_str(), "close_requested");
+/// assert_eq!(CloseReason::from_wire("a_future_reason"), None);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CloseReason {
+    /// The client sent `session.close`, or the call was hung up from this side.
+    Requested,
+    /// The session reached its two-hour limit.
+    Expired,
+    /// Moderation ended the session.
+    Content,
+    /// The remote party hung up.
+    RemoteHangup,
+    /// The provider lost the session's transport.
+    ConnectionLost,
+}
+
+impl CloseReason {
+    /// The reason's wire value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Requested => "close_requested",
+            Self::Expired => "expired",
+            Self::Content => "content",
+            Self::RemoteHangup => "remote_hangup",
+            Self::ConnectionLost => "connection_lost",
+        }
+    }
+
+    /// The reason a wire value names, or `None` for one this version does not know.
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "close_requested" => Some(Self::Requested),
+            "expired" => Some(Self::Expired),
+            "content" => Some(Self::Content),
+            "remote_hangup" => Some(Self::RemoteHangup),
+            "connection_lost" => Some(Self::ConnectionLost),
+            _ => None,
+        }
+    }
+}
+
+/// Cumulative session time from `session.usage.updated` or `session.closed`.
+///
+/// Every report is a running total, so a later report replaces an earlier one; never add
+/// them. Only the usage on `session.closed` is final.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct LiveUsage {
+    /// Connected seconds.
+    #[serde(default, deserialize_with = "whole_seconds")]
+    pub seconds: u64,
+    /// Seconds billed at the active rate, when reported.
+    #[serde(default, deserialize_with = "optional_seconds")]
+    pub active_seconds: Option<u64>,
+    /// Seconds billed at the standby rate, when reported.
+    #[serde(default, deserialize_with = "optional_seconds")]
+    pub paused_seconds: Option<u64>,
+}
+
+impl LiveUsage {
+    /// Usage of `seconds` connected seconds, with no active or standby split.
+    pub fn new(seconds: u64) -> Self {
+        Self { seconds, active_seconds: None, paused_seconds: None }
+    }
+
+    /// Sets the active and standby split.
+    #[must_use]
+    pub fn with_split(mut self, active_seconds: u64, paused_seconds: u64) -> Self {
+        self.active_seconds = Some(active_seconds);
+        self.paused_seconds = Some(paused_seconds);
+        self
+    }
+}
+
+// The reference types usage as integers; a fractional report is rounded rather than dropped.
+fn whole_seconds<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<u64, D::Error> {
+    Ok(optional_seconds(deserializer)?.unwrap_or(0))
+}
+
+fn optional_seconds<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    Ok(Option::<Value>::deserialize(deserializer)?.and_then(|value| match value {
+        Value::Number(number) => number.as_u64().or_else(|| {
+            number.as_f64().filter(|n| n.is_finite() && *n >= 0.0).map(|n| n.round() as u64)
+        }),
+        _ => None,
+    }))
+}
+
+/// A task Live handed over, from `session.delegation.created`. The task text is not in the
+/// event: build it from the transcripts and the application's own records.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct LiveDelegation {
+    /// The delegation's ID; appends about this task carry it.
+    pub id: String,
+    /// Who runs the task: `client`, `responses` or `decisions`.
+    pub target: String,
+    /// The backend response, under Responses delegation.
+    #[serde(default)]
+    pub response_id: Option<String>,
+    /// How many camera frames follow for a client delegation, when Live sends any.
+    #[serde(default)]
+    pub video_frame_count: Option<u32>,
+}
+
+impl LiveDelegation {
+    /// A client delegation with `id`.
+    pub fn client(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            target: "client".to_string(),
+            response_id: None,
+            video_frame_count: None,
+        }
+    }
+}
+
+/// What `session.started`, `session.updated` and `session.closed` report about the session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct LiveSessionInfo {
+    /// The session's ID, `live_` followed by up to 128 characters.
+    #[serde(default)]
+    pub id: String,
+    /// The model serving the session.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// When the session expires, in Unix seconds.
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    /// Whether the session is stored for forking and recording download.
+    #[serde(default)]
+    pub store: Option<bool>,
+}
+
+/// One server event of a GPT-Live session.
+///
+/// An event this version does not model arrives as [`LiveEvent::Other`] with its type name
+/// only; no provider payload is kept. Transcript and acknowledgement times are milliseconds on
+/// the session timeline.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum LiveEvent {
+    /// The session is ready (`session.started`). [`LiveSessions::connect`](super::LiveSessions::connect)
+    /// consumes this event, so a reader sees it only on a replay.
+    Started {
+        /// The session the provider started.
+        session: LiveSessionInfo,
+    },
+    /// Output audio in the session's format (`session.output_audio.delta`), silence included.
+    OutputAudio {
+        /// Decoded audio bytes.
+        delta: Bytes,
+    },
+    /// Words the model spoke, with approximate timing (`session.output_transcript.delta`).
+    /// There is no done event and no turn boundary.
+    OutputTranscript {
+        /// The provider's event ID.
+        event_id: Option<String>,
+        /// Text fragment, original spacing kept.
+        delta: String,
+        /// Start, inclusive.
+        start_ms: u64,
+        /// End, exclusive.
+        end_ms: u64,
+    },
+    /// Words the caller spoke, with approximate timing (`session.input_transcript.delta`).
+    InputTranscript {
+        /// The provider's event ID.
+        event_id: Option<String>,
+        /// Text fragment, original spacing kept.
+        delta: String,
+        /// Start, inclusive.
+        start_ms: u64,
+        /// End, exclusive.
+        end_ms: u64,
+    },
+    /// A context append reached the model (`session.{commentary,thinking,instructions}.appended`).
+    /// The times are an estimated injection position, not playback.
+    Appended {
+        /// Which append.
+        kind: LiveContext,
+        /// The append's event ID.
+        client_event_id: Option<String>,
+        /// Estimated start of the injection.
+        start_ms: Option<u64>,
+        /// Estimated end of the injection.
+        end_ms: Option<u64>,
+    },
+    /// Live handed a task to the application (`session.delegation.created`).
+    DelegationCreated {
+        /// The task.
+        delegation: LiveDelegation,
+        /// When Live decided to delegate.
+        offset_ms: Option<u64>,
+    },
+    /// Interim session time (`session.usage.updated`).
+    UsageUpdated {
+        /// Running totals.
+        usage: LiveUsage,
+        /// Share of the context window in use, `0.0` to `1.0`. Live compacts above 0.9.
+        context_window_usage_ratio: Option<f64>,
+    },
+    /// The session ended (`session.closed`). Its usage is the final, billed total.
+    Closed {
+        /// Why it ended, or `None` for a reason this version does not know.
+        reason: Option<CloseReason>,
+        /// Final usage, when the event carried it.
+        usage: Option<LiveUsage>,
+        /// The session's final configuration snapshot.
+        session: Option<LiveSessionInfo>,
+    },
+    /// A command failed (`error`). The provider's message is not kept, since it can echo
+    /// conversation content.
+    Error {
+        /// The provider's code, such as `immutable_field_update`.
+        code: String,
+        /// The provider's error type.
+        kind: String,
+        /// The field the error concerns.
+        param: Option<String>,
+        /// The event ID of the command that failed.
+        client_event_id: Option<String>,
+        /// Whether the session cannot continue. The API marks no error fatal: an error after
+        /// `session.started`, such as a moderation cut or `responses_validation_failed`,
+        /// leaves the session open, and the session ends only with [`LiveEvent::Closed`] or
+        /// a closed socket. An error before `session.started` is fatal and is returned by
+        /// `connect` as an `Err`.
+        fatal: bool,
+    },
+    /// An informational notice (`info`), such as `data_channel_permissions`.
+    Info {
+        /// The notice's code.
+        code: String,
+    },
+    /// An event this version does not model.
+    Other {
+        /// The event's type, at most 128 characters.
+        event_type: String,
+    },
+}
+
+#[derive(Deserialize)]
+struct Envelope<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: std::borrow::Cow<'a, str>,
+}
+
+#[derive(Deserialize)]
+struct AudioWire {
+    delta: String,
+}
+
+#[derive(Deserialize)]
+struct TranscriptWire {
+    #[serde(default)]
+    event_id: Option<String>,
+    delta: String,
+    #[serde(default)]
+    start_ms: u64,
+    #[serde(default)]
+    end_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct AppendedWire {
+    #[serde(default)]
+    client_event_id: Option<String>,
+    #[serde(default)]
+    start_ms: Option<u64>,
+    #[serde(default)]
+    end_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct DelegationWire {
+    delegation: LiveDelegation,
+    #[serde(default)]
+    offset_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ContextWindowWire {
+    #[serde(default)]
+    usage_ratio: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct UsageWire {
+    #[serde(default)]
+    usage: LiveUsage,
+    #[serde(default)]
+    context_window: Option<ContextWindowWire>,
+}
+
+#[derive(Deserialize)]
+struct ClosedWire {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    usage: Option<LiveUsage>,
+    #[serde(default)]
+    session: Option<LiveSessionInfo>,
+}
+
+#[derive(Deserialize)]
+struct SessionWire {
+    #[serde(default)]
+    session: LiveSessionInfo,
+}
+
+#[derive(Default, Deserialize)]
+struct ErrorBody {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    param: Option<String>,
+    #[serde(default)]
+    client_event_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ErrorWire {
+    #[serde(default)]
+    error: ErrorBody,
+    #[serde(default)]
+    client_event_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct InfoWire {
+    #[serde(default)]
+    code: Option<String>,
+}
+
+/// Keeps an identifier-like provider string printable and bounded.
+pub(crate) fn sanitize(value: &str, max: usize) -> String {
+    value
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'))
+        .take(max)
+        .collect()
+}
+
+pub(crate) fn decode_audio(data: &str) -> Result<Bytes> {
+    STANDARD
+        .decode(data)
+        .map(Bytes::from)
+        .map_err(|_| RealtimeError::protocol("GPT-Live audio was not valid base64"))
+}
+
+/// Parses one server frame. `started` says whether `session.started` has arrived, which
+/// decides whether an error is fatal.
+pub(crate) fn parse(text: &str, started: bool) -> Result<LiveEvent> {
+    let envelope: Envelope<'_> = serde_json::from_str(text)
+        .map_err(|_| RealtimeError::protocol("GPT-Live frame was not a typed JSON event"))?;
+    let kind = envelope.kind.as_ref();
+    let drifted = || {
+        // A frame of a modelled type that no longer matches its schema is skipped, like an
+        // unknown one, rather than ending the reader; its payload is never logged.
+        tracing::warn!(event.type = %sanitize(kind, 128), "gpt-live event did not match its schema; skipped");
+        LiveEvent::Other { event_type: sanitize(kind, 128) }
+    };
+    macro_rules! wire {
+        ($ty:ty) => {
+            match serde_json::from_str::<$ty>(text) {
+                Ok(wire) => wire,
+                Err(_) => return Ok(drifted()),
+            }
+        };
+    }
+    let event = match kind {
+        "session.started" => {
+            let wire = wire!(SessionWire);
+            LiveEvent::Started { session: wire.session }
+        }
+        "session.output_audio.delta" => {
+            let wire = wire!(AudioWire);
+            match decode_audio(&wire.delta) {
+                Ok(delta) => LiveEvent::OutputAudio { delta },
+                Err(_) => drifted(),
+            }
+        }
+        kind @ ("session.output_transcript.delta" | "session.input_transcript.delta") => {
+            let wire = wire!(TranscriptWire);
+            let TranscriptWire { event_id, delta, start_ms, end_ms } = wire;
+            if kind == "session.output_transcript.delta" {
+                LiveEvent::OutputTranscript { event_id, delta, start_ms, end_ms }
+            } else {
+                LiveEvent::InputTranscript { event_id, delta, start_ms, end_ms }
+            }
+        }
+        kind @ ("session.commentary.appended"
+        | "session.thinking.appended"
+        | "session.instructions.appended") => {
+            let wire = wire!(AppendedWire);
+            let kind = match kind {
+                "session.commentary.appended" => LiveContext::Commentary,
+                "session.thinking.appended" => LiveContext::Thinking,
+                _ => LiveContext::Instructions,
+            };
+            LiveEvent::Appended {
+                kind,
+                client_event_id: wire.client_event_id,
+                start_ms: wire.start_ms,
+                end_ms: wire.end_ms,
+            }
+        }
+        "session.delegation.created" => {
+            let wire = wire!(DelegationWire);
+            LiveEvent::DelegationCreated { delegation: wire.delegation, offset_ms: wire.offset_ms }
+        }
+        "session.usage.updated" => {
+            let wire = wire!(UsageWire);
+            LiveEvent::UsageUpdated {
+                usage: wire.usage,
+                context_window_usage_ratio: wire.context_window.and_then(|c| c.usage_ratio),
+            }
+        }
+        "session.closed" => {
+            // A close the client cannot read is still a close.
+            let wire = serde_json::from_str::<ClosedWire>(text).unwrap_or(ClosedWire {
+                reason: None,
+                usage: None,
+                session: None,
+            });
+            LiveEvent::Closed {
+                reason: wire.reason.as_deref().and_then(CloseReason::from_wire),
+                usage: wire.usage,
+                session: wire.session,
+            }
+        }
+        "error" => {
+            let wire = wire!(ErrorWire);
+            LiveEvent::Error {
+                code: wire
+                    .error
+                    .code
+                    .as_deref()
+                    .map_or_else(|| "live_error".to_string(), |c| sanitize(c, 80)),
+                kind: wire.error.kind.as_deref().map(|k| sanitize(k, 80)).unwrap_or_default(),
+                param: wire.error.param.as_deref().map(|p| sanitize(p, 128)),
+                client_event_id: wire.error.client_event_id.or(wire.client_event_id),
+                fatal: !started,
+            }
+        }
+        "info" => {
+            let wire = wire!(InfoWire);
+            LiveEvent::Info {
+                code: wire.code.as_deref().map(|c| sanitize(c, 80)).unwrap_or_default(),
+            }
+        }
+        other => LiveEvent::Other { event_type: sanitize(other, 128) },
+    };
+    Ok(event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn event(value: Value) -> LiveEvent {
+        parse(&value.to_string(), true).unwrap()
+    }
+
+    #[test]
+    fn errors_are_events_without_the_provider_message() {
+        let frame = json!({"type": "error", "event_id": "event_9", "error": {
+            "code": "responses_validation_failed", "type": "invalid_request_error",
+            "message": "the caller said 4111 1111 1111 1111", "param": "delegation.responses.tools[0]",
+            "client_event_id": "evt_update_1"
+        }});
+        let parsed = event(frame.clone());
+        assert_eq!(
+            parsed,
+            LiveEvent::Error {
+                code: "responses_validation_failed".to_string(),
+                kind: "invalid_request_error".to_string(),
+                param: Some("delegation.responses.tools[0]".to_string()),
+                client_event_id: Some("evt_update_1".to_string()),
+                fatal: false,
+            }
+        );
+        assert!(!format!("{parsed:?}").contains("4111"));
+        assert!(matches!(
+            parse(&frame.to_string(), false),
+            Ok(LiveEvent::Error { fatal: true, .. })
+        ));
+    }
+
+    #[test]
+    fn closed_carries_the_reason_usage_and_snapshot() {
+        let closed = event(json!({"type": "session.closed", "event_id": "e", "reason": "expired",
+            "usage": {"seconds": 7200, "active_seconds": 7000, "paused_seconds": 200},
+            "session": {"id": "live_1", "model": "gpt-live-1.2", "expires_at": 1788307200, "status": "active"}}));
+        let LiveEvent::Closed { reason, usage, session } = closed else { panic!("{closed:?}") };
+        assert_eq!(reason, Some(CloseReason::Expired));
+        assert_eq!(usage, Some(LiveUsage::new(7200).with_split(7000, 200)));
+        assert_eq!(session.map(|s| s.id), Some("live_1".to_string()));
+        assert_eq!(
+            event(json!({"type": "session.closed", "reason": "something_new", "usage": "bad"})),
+            LiveEvent::Closed { reason: None, usage: None, session: None }
+        );
+    }
+
+    #[test]
+    fn usage_is_whole_seconds_and_context_pressure() {
+        assert_eq!(
+            event(json!({"type": "session.usage.updated", "usage": {"seconds": 1.6},
+                "context_window": {"usage_ratio": 0.42}})),
+            LiveEvent::UsageUpdated {
+                usage: LiveUsage::new(2),
+                context_window_usage_ratio: Some(0.42)
+            }
+        );
+    }
+
+    #[test]
+    fn delegations_appends_and_unknown_events() {
+        assert_eq!(
+            event(json!({"type": "session.delegation.created", "offset_ms": 1200,
+                "delegation": {"id": "del_1", "type": "delegation", "target": "client", "video_frame_count": 2}})),
+            LiveEvent::DelegationCreated {
+                delegation: LiveDelegation {
+                    video_frame_count: Some(2),
+                    ..LiveDelegation::client("del_1")
+                },
+                offset_ms: Some(1200),
+            }
+        );
+        assert_eq!(
+            event(
+                json!({"type": "session.thinking.appended", "client_event_id": "c1", "start_ms": 5, "end_ms": 9})
+            ),
+            LiveEvent::Appended {
+                kind: LiveContext::Thinking,
+                client_event_id: Some("c1".to_string()),
+                start_ms: Some(5),
+                end_ms: Some(9),
+            }
+        );
+        assert_eq!(
+            event(json!({"type": "future.event", "secret": "abc"})),
+            LiveEvent::Other { event_type: "future.event".to_string() }
+        );
+        assert_eq!(
+            event(json!({"type": "session.output_audio.delta", "delta": "not base64!"})),
+            LiveEvent::Other { event_type: "session.output_audio.delta".to_string() }
+        );
+        assert!(parse("[]", true).is_err());
+    }
+}

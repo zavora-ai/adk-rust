@@ -398,6 +398,7 @@ provider's reason.
 | `openai` | OpenAI Realtime API over WebSocket | |
 | `gemini` | Gemini Live API over WebSocket | |
 | `vertex-live` | Vertex AI Live API with ADC (implies `gemini`) | GCP credentials |
+| `openai-live` | OpenAI GPT-Live (`openai::live`): `LiveSessions`, `LiveSession`, client delegation and context appends (implies `openai`); Experimental | |
 | `openai-webrtc` | OpenAI WebRTC transport with Opus (implies `openai`) | cmake |
 | `livekit` | LiveKit WebRTC bridge | a LiveKit server |
 | `telephony` | Provider-neutral call control (`CallControl`, `CallAnswerer`, `OutboundDialer`), `hang_up_on_freeze`, and the call-control tools | |
