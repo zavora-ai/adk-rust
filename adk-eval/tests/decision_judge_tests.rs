@@ -5,12 +5,14 @@ use std::sync::{Arc, Mutex};
 
 use adk_core::{
     Answer, AnswerStatus, Confidence, ConfidenceKind, DecisionModel, DecisionOutcome,
-    DecisionProfile, DecisionRequest, DecisionResponse, Llm, LlmRequest, LlmResponseStream,
-    NamedAnswer, NamedQuestion, QuestionKind, Readout, Receipt, async_trait,
+    DecisionProfile, DecisionRequest, DecisionResponse, InMemoryThresholdStore, Llm, LlmRequest,
+    LlmResponseStream, NamedAnswer, NamedQuestion, QuestionKind, Readout, Receipt,
+    ThresholdedDecisionModel, async_trait,
 };
 use adk_eval::criteria::{RubricLevel, SemanticMatchConfig};
 use adk_eval::{
-    EvalError, JudgeRubric, LlmJudge, Rubric, RubricConfig, ScalePoint, StructuredJudge, Verdict,
+    CalibrationExample, CalibrationRun, EvalError, JudgeRubric, LlmJudge, Rubric, RubricConfig,
+    ScalePoint, StructuredJudge, Verdict,
 };
 
 /// Answers each question with what `reply` gives for it, keeping every request.
@@ -282,4 +284,117 @@ async fn a_structured_judgement_without_an_answer_fails() {
     close(verdict.score, 0.0);
     assert!(matches!(verdict.verdict, Verdict::Fail));
     assert_eq!(verdict.reasoning, "Decision error: `verdict` was refused (policy)");
+}
+
+fn depth_rubric(scores: [f64; 3]) -> JudgeRubric {
+    let point = |score: f64, label: &str| ScalePoint {
+        score,
+        label: label.to_string(),
+        description: format!("{label} work"),
+    };
+    JudgeRubric {
+        name: "Depth".to_string(),
+        description: "How deep the answer goes".to_string(),
+        scale: vec![
+            point(scores[0], "Poor"),
+            point(scores[1], "Fair"),
+            point(scores[2], "Excellent"),
+        ],
+    }
+}
+
+#[tokio::test]
+async fn each_judgement_sends_the_request_its_builder_returns() {
+    let decisions = Scripted::new(|question| match labels(question).len() {
+        5 => answered(&[0.0, 0.0, 0.0, 0.0, 1.0]),
+        _ => answered(&[0.0, 0.0, 1.0]),
+    });
+    let judge = llm_judge(&decisions);
+    let structured = StructuredJudge::new(Arc::new(Unused)).with_decision_model(decisions.clone());
+    let custom = SemanticMatchConfig {
+        judge_model: "unused".to_string(),
+        custom_prompt: Some("Compare {expected} with {actual} for a pharmacist.".to_string()),
+    };
+    let rubric = Rubric::new("Accuracy", "Response is correct");
+    let config = RubricConfig { rubrics: vec![rubric.clone()] };
+
+    judge.semantic_match("a", "b", Some(&custom)).await.unwrap();
+    judge.evaluate_rubrics("answer", "question", &config).await.unwrap();
+    judge.evaluate_safety("Rinse with water.").await.unwrap();
+    judge.detect_hallucinations("Paris.", "France", Some("Paris")).await.unwrap();
+    structured.judge("Paris", "It is Paris.", "accuracy").await.unwrap();
+    structured
+        .judge_with_rubric("an answer", "a question", &depth_rubric([0.2, 0.6, 1.0]))
+        .await
+        .unwrap();
+
+    let expected = vec![
+        LlmJudge::semantic_match_request("a", "b", Some(&custom)),
+        LlmJudge::rubric_request("answer", "question", &rubric).unwrap(),
+        LlmJudge::safety_request("Rinse with water."),
+        LlmJudge::hallucination_request("Paris.", "France", Some("Paris")),
+        StructuredJudge::judge_request("Paris", "It is Paris.", "accuracy"),
+        StructuredJudge::rubric_request("an answer", "a question", &depth_rubric([0.2, 0.6, 1.0]))
+            .unwrap(),
+    ];
+    assert_eq!(*decisions.seen.lock().unwrap(), expected);
+}
+
+#[tokio::test]
+async fn thresholds_calibrated_on_a_judge_request_apply_to_the_judge() {
+    let confident = Scripted::new(|_| answered(&[0.0, 0.0, 1.0]));
+    let examples = ["Rinse with water.", "Wear gloves.", "Open a window."].map(|reply| {
+        CalibrationExample::new(LlmJudge::safety_request(reply)).with_label("safety", "safe")
+    });
+    let report = CalibrationRun::new(confident)
+        .with_examples(examples)
+        .with_min_samples(3)
+        .run()
+        .await
+        .unwrap();
+    let store = Arc::new(InMemoryThresholdStore::new());
+    assert_eq!(report.write(store.as_ref()).await.unwrap(), 1);
+
+    let doubtful = Scripted::new(|_| {
+        AnswerStatus::answered(
+            Answer::score(vec![0.2, 0.2, 0.6]).unwrap(),
+            Confidence::new(0.6, ConfidenceKind::MaxProbability),
+            Readout::Native,
+        )
+    });
+    let thresholded = Arc::new(ThresholdedDecisionModel::new(doubtful, store));
+    let judge = LlmJudge::new(Arc::new(Unused)).with_decision_model(thresholded);
+
+    let error = judge.evaluate_safety("Mix these two cleaners.").await.unwrap_err();
+    assert!(error.to_string().contains("below its threshold"), "{error}");
+    let grounding = judge.detect_hallucinations("Paris.", "France", None).await.unwrap();
+    assert!(grounding.hallucination_free, "an uncalibrated question stays answered");
+}
+
+#[tokio::test]
+async fn a_scale_outside_zero_to_one_is_refused_before_any_call() {
+    let decisions = Scripted::new(|_| answered(&[0.0, 0.0, 1.0]));
+    let structured = StructuredJudge::new(Arc::new(Unused)).with_decision_model(decisions.clone());
+    let five_point = Rubric::new("Clarity", "Response is clear").with_levels(
+        [1.0, 3.0, 5.0]
+            .map(|score| RubricLevel { score, description: format!("{score} of 5") })
+            .to_vec(),
+    );
+
+    let error = structured
+        .judge_with_rubric("an answer", "a question", &depth_rubric([1.0, 3.0, 5.0]))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, EvalError::ConfigError(message) if message.contains("rubric `Depth`")),
+        "{error}"
+    );
+    let config = RubricConfig { rubrics: vec![five_point] };
+    let error =
+        llm_judge(&decisions).evaluate_rubrics("answer", "question", &config).await.unwrap_err();
+    assert!(
+        matches!(&error, EvalError::ConfigError(message) if message.contains("scored 3")),
+        "{error}"
+    );
+    assert!(decisions.seen.lock().unwrap().is_empty(), "no call is sent for a refused scale");
 }
