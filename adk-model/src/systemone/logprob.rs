@@ -2,6 +2,7 @@
 //! returns `top_logprobs`.
 
 use std::fmt;
+use std::time::Duration;
 
 use adk_core::{
     AdkError, Answer, AnswerStatus, Confidence, ConfidenceKind, DecisionModel, DecisionOutcome,
@@ -14,7 +15,10 @@ use futures::StreamExt as _;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{post_json, response_error, split_parts};
+use super::{Posted, post_json, response_error, split_parts};
+use crate::decision_answers::with_receipt;
+use crate::http_timeouts::DECISION_REQUEST_TIMEOUT;
+use crate::pricing::{PriceContext, PricingCatalog, REQUEST_OVERHEAD_TOKENS};
 use crate::retry::{RetryConfig, execute_with_retry, is_retryable_model_error};
 
 /// The error code of a question whose answer labels cannot be told apart by their first token,
@@ -39,9 +43,10 @@ pub enum LabelStyle {
     /// common tokenizer. Limits a choice to 26 options and a score to 10 levels.
     #[default]
     Letters,
-    /// Options and levels are labelled by their own keys and labels. Each label is one word,
-    /// and no two labels of a question start with the same character, so their first tokens
-    /// differ in any tokenizer.
+    /// Options and levels are labelled by their own keys and labels. Each label is one word
+    /// starting with an ASCII character, and no two labels of a question start with the same
+    /// character, ignoring case. The backend has no tokenizer: distinct first characters are
+    /// how it keeps first tokens apart, which holds for ASCII in common tokenizers.
     Names,
 }
 
@@ -60,12 +65,22 @@ pub enum LabelStyle {
 /// | Score | `0`, `1`, … or the level labels | one probability per level |
 /// | Extension | — | `Unavailable`, not sent |
 ///
-/// The confidence is [`ConfidenceKind::MaxProbability`]: the most likely label's share times
-/// the label mass, the total probability the model put on any label, so an answer the model
-/// would rather not give in labels reports a low confidence. A label that is not among the top
-/// log probabilities counts as 0; a call that returns no label at all leaves its question
-/// `Unavailable`. A request whose labels cannot be told apart by their first token fails with
-/// [`LOGPROB_LABEL_TOKENS_CODE`] before anything is sent.
+/// The confidence is [`ConfidenceKind::ProviderDefined`], vLLM's label-token measure: the most
+/// likely label's share times the label mass, the total probability the model put on any
+/// label, so an answer the model would rather not give in labels reports a low confidence. It
+/// is not the answer's top probability, which is the share alone. A label that is not among
+/// the top log probabilities counts as 0; a call that returns no label at all leaves its
+/// question `Unavailable`. A request whose labels cannot be told apart by their first
+/// character, ignoring case, fails with [`LOGPROB_LABEL_TOKENS_CODE`] before anything is sent;
+/// the backend has no tokenizer, so the first character stands in for the first token. A
+/// returned token's leading whitespace, `▁` or `Ġ` is ignored, so raw tokenizer pieces match.
+///
+/// | Rule | Behaviour |
+/// |---|---|
+/// | Questions | at most 64 per request unless [`with_max_questions`](Self::with_max_questions) sets another, since each is one call |
+/// | Metering | the spend hold covers every call: input tokens bounded by the prompts' bytes, one output token and one request per call; priced through the rate card of the provider and model when one exists |
+/// | Failures | an authentication, permission, quota or policy-stop error fails the whole request, with the receipt of the calls already made; any other failed call leaves its question `Unavailable` |
+/// | Timeouts | each attempt is bounded from sending to the last byte of the reply, 60 seconds unless [`with_request_timeout`](Self::with_request_timeout) sets another |
 ///
 /// Reasoning models spend their one token on thinking and return no label; use a model that
 /// answers directly.
@@ -103,6 +118,8 @@ pub struct LogprobDecisionModel {
     top_logprobs: u8,
     concurrency: usize,
     retry_config: RetryConfig,
+    request_timeout: Duration,
+    max_questions: u32,
 }
 
 impl fmt::Debug for LogprobDecisionModel {
@@ -115,6 +132,8 @@ impl fmt::Debug for LogprobDecisionModel {
             .field("label_style", &self.label_style)
             .field("top_logprobs", &self.top_logprobs)
             .field("concurrency", &self.concurrency)
+            .field("request_timeout", &self.request_timeout)
+            .field("max_questions", &self.max_questions)
             .finish_non_exhaustive()
     }
 }
@@ -153,6 +172,8 @@ impl LogprobDecisionModel {
             top_logprobs: 20,
             concurrency: 4,
             retry_config: RetryConfig::default(),
+            request_timeout: DECISION_REQUEST_TIMEOUT,
+            max_questions: DEFAULT_MAX_QUESTIONS,
         })
     }
 
@@ -162,8 +183,9 @@ impl LogprobDecisionModel {
         self
     }
 
-    /// Names the provider in receipts and spend keys, such as `vllm` or `fireworks`. Unset, it
-    /// is the vendor of the model id ([`adk_core::vendor_for_model`]).
+    /// Names the provider in receipts and spend keys, such as `vllm`, `fireworks` or `openai`;
+    /// `logprob` when unset. A provider and model with a rate card in the standard pricing
+    /// catalog are priced from it.
     pub fn with_provider(mut self, provider: impl Into<String>) -> Self {
         self.provider = Some(provider.into());
         self
@@ -191,6 +213,45 @@ impl LogprobDecisionModel {
     /// Replaces the retry policy for transient HTTP failures.
     pub fn with_retry_config(mut self, retry_config: RetryConfig) -> Self {
         self.retry_config = retry_config;
+        self
+    }
+
+    /// Bounds each attempt, from sending the request to reading the last byte of the reply;
+    /// 60 seconds by default. An attempt that runs out fails with [`ErrorCategory::Timeout`]
+    /// and is retried under the retry policy.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::time::Duration;
+    ///
+    /// use adk_model::LogprobDecisionModel;
+    ///
+    /// let model = LogprobDecisionModel::new("http://localhost:8000/v1", "Qwen/Qwen3.5-9B")?
+    ///     .with_request_timeout(Duration::from_secs(5));
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// ```
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// Accepts at most `questions` questions per request, each one call; 64 by default, at
+    /// least one.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::DecisionModel;
+    /// use adk_model::LogprobDecisionModel;
+    ///
+    /// let model = LogprobDecisionModel::new("http://localhost:8000/v1", "Qwen/Qwen3.5-9B")?
+    ///     .with_max_questions(8);
+    /// assert_eq!(model.profile().max_questions, 8);
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// ```
+    pub fn with_max_questions(mut self, questions: u32) -> Self {
+        self.max_questions = questions.max(1);
         self
     }
 
@@ -233,6 +294,14 @@ impl LogprobDecisionModel {
             let Some(first) = trimmed.chars().next() else {
                 return Err(refuse(format!("question `{name}` has an empty label")));
             };
+            // Byte-level tokenizers can merge a multi-byte first character with its
+            // neighbours, so a distinct first character no longer means a distinct token.
+            if !first.is_ascii() {
+                return Err(refuse(format!(
+                    "question `{name}` has the label `{trimmed}`, whose first character is not \
+                     ASCII"
+                )));
+            }
             if trimmed.chars().any(char::is_whitespace) {
                 return Err(refuse(format!(
                     "question `{name}` has the label `{trimmed}`, which is not a single token"
@@ -315,8 +384,14 @@ impl LogprobDecisionModel {
         sections.join("\n\n")
     }
 
-    /// One call for one question: the readout and the call's usage, id and served model.
-    async fn ask(&self, model: &str, prompt: String, labels: &[String]) -> Result<Called> {
+    /// One call for one question: the readout and the call's usage, id and served model. A
+    /// reply that cannot be read is the inner error, since the call may be billed.
+    async fn ask(
+        &self,
+        model: &str,
+        prompt: String,
+        labels: &[String],
+    ) -> Result<std::result::Result<Called, AdkError>> {
         let body = json!({
             "model": model,
             "messages": [{ "role": "user", "content": prompt }],
@@ -324,19 +399,26 @@ impl LogprobDecisionModel {
             "logprobs": true,
             "top_logprobs": self.top_logprobs,
         });
-        let posted = execute_with_retry(&self.retry_config, is_retryable_model_error, || {
-            post_json(
-                &self.client,
-                &self.url,
-                self.api_key.as_deref(),
-                &body,
-                LOGPROB,
-                "x-request-id",
-            )
-        })
-        .await?;
-        let response: ChatResponse = serde_json::from_str(&posted.text)
-            .map_err(|error| response_error(LOGPROB, adk_core::json_error_summary(&error)))?;
+        let Posted { body, request_id } =
+            execute_with_retry(&self.retry_config, is_retryable_model_error, || {
+                post_json(
+                    &self.client,
+                    &self.url,
+                    self.api_key.as_deref(),
+                    &body,
+                    LOGPROB,
+                    "x-request-id",
+                    self.request_timeout,
+                )
+            })
+            .await?;
+        let response = match body.and_then(|text| {
+            serde_json::from_str::<ChatResponse>(&text)
+                .map_err(|error| response_error(LOGPROB, adk_core::json_error_summary(&error)))
+        }) {
+            Ok(response) => response,
+            Err(error) => return Ok(Err(error)),
+        };
         let first = response
             .choices
             .first()
@@ -350,18 +432,20 @@ impl LogprobDecisionModel {
                 .to_string()),
         };
         let usage = response.usage.unwrap_or_default();
-        Ok(Called {
+        Ok(Ok(Called {
             readout,
             input_tokens: usage.prompt_tokens.unwrap_or(0),
             output_tokens: usage.completion_tokens.unwrap_or(0),
-            id: response.id.or(posted.request_id),
+            id: response.id.or(request_id),
             model: response.model,
-        })
+        }))
     }
 }
 
-/// The name of the backend, and the provider of its transport errors.
+/// The name of the backend, the provider of its transport errors, and its default provider in
+/// receipts and spend keys.
 const LOGPROB: &str = "logprob";
+const DEFAULT_MAX_QUESTIONS: u32 = 64;
 
 /// The probability mass on each label, from the first generated token and its alternatives.
 fn label_weights(first: &TokenLogprob, labels: &[String]) -> std::result::Result<Vec<f64>, String> {
@@ -375,7 +459,11 @@ fn label_weights(first: &TokenLogprob, labels: &[String]) -> std::result::Result
             continue;
         }
         seen.push(token);
-        let text = token.trim_start().to_lowercase();
+        // A server that returns raw tokenizer pieces marks a leading space as `▁`
+        // (SentencePiece) or `Ġ` (byte-level BPE); no label starts with either.
+        let text = token
+            .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{2581}' || c == '\u{0120}')
+            .to_lowercase();
         if text.is_empty() {
             continue;
         }
@@ -415,7 +503,8 @@ impl DecisionModel for LogprobDecisionModel {
     }
 
     fn profile(&self) -> DecisionProfile {
-        let profile = DecisionProfile::new(Readout::LogprobReadout);
+        let profile =
+            DecisionProfile::new(Readout::LogprobReadout).with_max_questions(self.max_questions);
         match self.label_style {
             LabelStyle::Letters => profile.with_max_choices(26).with_max_score_levels(10),
             LabelStyle::Names => profile,
@@ -435,8 +524,7 @@ impl DecisionModel for LogprobDecisionModel {
                     .map(|labels| (self.prompt(&shared, &state, question, &labels), labels)),
             );
         }
-        let provider =
-            self.provider.clone().unwrap_or_else(|| adk_core::vendor_for_model(&model).to_string());
+        let provider = self.provider.clone().unwrap_or_else(|| LOGPROB.to_string());
         let digest = request.input_digest();
         let unasked = |question: &NamedQuestion| {
             AnswerStatus::unavailable(format!(
@@ -454,9 +542,29 @@ impl DecisionModel for LogprobDecisionModel {
             let receipt = Receipt::new(&model, digest).with_provider(provider);
             return Ok(DecisionResponse::new(DecisionOutcome::Answered, answers, receipt));
         }
-        let call = UsageCall::new(provider.clone(), model.clone());
+        // Every call is held: one token per prompt byte bounds its input, and it writes one
+        // token.
+        let sent: Vec<&(String, Vec<String>)> = asked.iter().flatten().collect();
+        let calls = sent.len() as u64;
+        let input_bound = sent.iter().fold(0_u64, |bound, (prompt, _)| {
+            bound.saturating_add(REQUEST_OVERHEAD_TOKENS).saturating_add(prompt.len() as u64)
+        });
+        let card = PricingCatalog::standard().rate_card(Some(&provider), &model);
+        let mut call = UsageCall::new(provider.clone(), model.clone()).with_units(
+            UsageVector::new()
+                .with(UsageUnit::InputTokens, input_bound)
+                .with(UsageUnit::OutputTokens, calls)
+                .with(UsageUnit::Requests, calls),
+        );
+        if let Some(bound) = card
+            .and_then(|card| card.max_cost_usd(input_bound, calls, &PriceContext::new()))
+            .and_then(adk_core::usd_to_micro_usd)
+        {
+            // One micro-USD over the bound absorbs rounding between the bound and the cost.
+            call = call.with_max_cost_micro_usd(bound.saturating_add(1));
+        }
         adk_core::meter_usage(call, async {
-            let calls: Vec<Option<Result<Called>>> = futures::stream::iter(asked)
+            let mut replies = futures::stream::iter(asked)
                 .map(|asked| {
                     let model = model.as_str();
                     async move {
@@ -466,10 +574,31 @@ impl DecisionModel for LogprobDecisionModel {
                         }
                     }
                 })
-                .buffered(self.concurrency)
-                .collect()
-                .await;
-            if calls.iter().flatten().all(Result::is_err) {
+                .buffered(self.concurrency);
+            let mut calls: Vec<Option<Result<std::result::Result<Called, AdkError>>>> =
+                Vec::with_capacity(request.questions.len());
+            let mut fatal = None;
+            while let Some(reply) = replies.next().await {
+                match reply {
+                    // An authentication, permission, quota or policy failure holds for every
+                    // question; dropping the stream cancels the calls still in flight.
+                    Some(Err(error))
+                        if error.is_policy_stop()
+                            || matches!(
+                                error.category,
+                                ErrorCategory::Unauthorized
+                                    | ErrorCategory::Forbidden
+                                    | ErrorCategory::ResourceExhausted
+                            ) =>
+                    {
+                        fatal = Some(error);
+                        break;
+                    }
+                    reply => calls.push(reply),
+                }
+            }
+            drop(replies);
+            if fatal.is_none() && calls.iter().flatten().all(Result::is_err) {
                 if let Some(Some(Err(error))) = calls.into_iter().find(Option::is_some) {
                     return Err(error);
                 }
@@ -478,6 +607,7 @@ impl DecisionModel for LogprobDecisionModel {
             let mut usage = ModalityUsage::default();
             let mut ids = Vec::new();
             let mut served = None;
+            let mut requests = 0_u64;
             let mut answers = Vec::with_capacity(request.questions.len());
             for (question, call) in request.questions.iter().zip(calls) {
                 let status = match call {
@@ -486,7 +616,15 @@ impl DecisionModel for LogprobDecisionModel {
                         "the call for question `{}` failed: {error}",
                         question.name
                     )),
-                    Some(Ok(called)) => {
+                    Some(Ok(Err(error))) => {
+                        requests += 1;
+                        AnswerStatus::unavailable(format!(
+                            "the reply for question `{}` could not be read: {error}",
+                            question.name
+                        ))
+                    }
+                    Some(Ok(Ok(called))) => {
+                        requests += 1;
                         usage.input_text += called.input_tokens;
                         usage.output_text += called.output_tokens;
                         ids.extend(called.id);
@@ -506,13 +644,30 @@ impl DecisionModel for LogprobDecisionModel {
             if !ids.is_empty() {
                 receipt = receipt.with_request_id(ids.join(","));
             }
+            let cost =
+                card.and_then(|_| PricingCatalog::standard().receipt_cost_micro_usd(&receipt));
+            if let Some(cost) = cost {
+                receipt = receipt.with_cost_micro_usd(cost);
+            }
             let units = UsageVector::new()
                 .with(UsageUnit::InputTokens, receipt.usage.input_text)
-                .with(UsageUnit::OutputTokens, receipt.usage.output_text);
-            let metered = MeteredUsage::new(units).with_receipt(receipt.clone());
-            Ok((DecisionResponse::new(DecisionOutcome::Answered, answers, receipt), metered))
+                .with(UsageUnit::OutputTokens, receipt.usage.output_text)
+                .with(UsageUnit::Requests, requests);
+            let mut metered = MeteredUsage::new(units).with_receipt(receipt.clone());
+            if let Some(cost) = cost {
+                metered = metered.with_cost_micro_usd(cost);
+            }
+            match fatal {
+                // The calls already answered are committed with the error.
+                Some(error) if requests > 0 => Ok((Err(with_receipt(error, &receipt)), metered)),
+                Some(error) => Err(error),
+                None => Ok((
+                    Ok(DecisionResponse::new(DecisionOutcome::Answered, answers, receipt)),
+                    metered,
+                )),
+            }
         })
-        .await
+        .await?
     }
 }
 
@@ -529,8 +684,10 @@ fn read(question: &NamedQuestion, readout: std::result::Result<Vec<f64>, String>
     });
     match answer {
         Ok((answer, mass)) => {
+            // vLLM's label-token confidence, not the top probability: the share is scaled by
+            // the mass the model put on any label.
             let share = answer.max_probability().unwrap_or(0.0);
-            let confidence = Confidence::new(share * mass, ConfidenceKind::MaxProbability);
+            let confidence = Confidence::new(share * mass, ConfidenceKind::ProviderDefined);
             AnswerStatus::answered(answer, confidence, Readout::LogprobReadout)
         }
         Err(reason) => {
@@ -628,14 +785,24 @@ mod tests {
     }
 
     #[test]
+    fn raw_tokenizer_pieces_match_their_labels() {
+        let labels = ["yes".to_string(), "no".to_string()];
+        let first = token("\u{2581}yes", 0.5_f64.ln(), &[("\u{0120}no", 0.25_f64.ln())]);
+        let weights = label_weights(&first, &labels).unwrap();
+        assert!((weights[0] - 0.5).abs() < 1e-9 && (weights[1] - 0.25).abs() < 1e-9, "{weights:?}");
+    }
+
+    #[test]
     fn confidence_is_the_top_share_times_the_label_mass() {
         let question = NamedQuestion::new("rain", "Is it raining?", QuestionKind::binary());
         // Half the mass is on labels; three quarters of that on `yes`.
         let status = read(&question, Ok(vec![0.375, 0.125]));
         let expected = Answer::binary(0.75).unwrap();
         assert_eq!(status.answer(), Some(&expected));
-        let confidence = status.confidence().unwrap();
-        assert_eq!(confidence.kind, ConfidenceKind::MaxProbability);
-        assert_eq!(confidence.value, 0.375);
+        // Not the answer's top probability, 0.75, so not `MaxProbability`.
+        assert_eq!(
+            status.confidence(),
+            Some(Confidence::new(0.375, ConfidenceKind::ProviderDefined))
+        );
     }
 }

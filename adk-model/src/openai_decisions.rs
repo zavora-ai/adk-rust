@@ -16,7 +16,8 @@
 //! | `options.cache_key`, `options.end_user` | `prompt_cache_key` (at most 64 characters), `safety_identifier` (at most 128) |
 //! | `options.extensions["openai"]`, `["openai-decisions"]` | merged into the request body, the second last; they may not set `model`, `input` or `questions` |
 //! | `predicate` answer | [`Answer::Binary`], confidence `max(p, 1 - p)` ([`ConfidenceKind::MaxProbability`]) |
-//! | `choice` and `score` answers | [`Answer::Choice`] and [`Answer::Score`] in request order, a choice's matched by `value` and a score's by `label`, else by `value` as the level index; the provider's `confidence` as [`ConfidenceKind::ProviderDefined`] |
+//! | `choice` and `score` answers | [`Answer::Choice`] and [`Answer::Score`] in request order, a choice's matched by `value` and a score's by `label`, else by `value` as the level index; the provider's `confidence` as [`ConfidenceKind::ProviderDefined`], and [`AnswerStatus::Unavailable`] without one |
+//! | extension answer | [`Answer::Extension`] as given; its `confidence`, else 0, as [`ConfidenceKind::ProviderDefined`] — 0 means the provider reported none |
 //! | `refusal` answer | [`AnswerStatus::Refused`]; the other questions keep their answers |
 //! | `model`, `usage`, the `x-request-id` header | the [`Receipt`]'s served model, usage and request id; its cost comes from the `openai-decisions` rate card |
 //!
@@ -25,8 +26,11 @@
 //! | Limits | 400 questions, 255 options, 10 score levels, text and images; checked before sending, with audio, video, documents, files and tool calls refused under `decision.profile` |
 //! | Images | inline bytes as a base64 data URL; a `FileData` image by its `http`, `https` or `data` URL; the API takes no file ids |
 //! | Priority | the API documents no priority tier, so `options.priority` is not sent |
+//! | Probabilities | a choice or score answer gives every option or level one probability, summing to 1 within 0.01; one with a missing, unknown or repeated entry, or a sum further off, is [`AnswerStatus::Unavailable`], never renormalised |
 //! | Metering | every call runs under the current [`ModelCallScope`] ([`adk_core::meter_usage`]): the spend hold covers the request's input-token bound at the rate card's highest input rate, and the call's cost and receipt are committed |
-//! | Rejected responses | a billed response whose answers cannot be read fails with its usage attached ([`AdkError::with_usage_metadata`]), and its cost is still committed |
+//! | Rejected responses | a billed response whose answers cannot be read fails with its usage and its receipt attached ([`AdkError::with_usage_metadata`], `details.metadata["receipts"]`), and its cost is still committed; a successful HTTP answer whose body cannot be read commits the spend hold's bound as its cost |
+//! | Policy stops | an HTTP error whose `code` or `type` is `misalignment_policy_violation` or `cyber_policy` is a policy stop ([`AdkError::is_policy_stop`]), never retried and never failed over |
+//! | Timeouts | each attempt is bounded from sending to the last byte of the reply, 60 seconds unless [`with_request_timeout`](OpenAIDecisionModel::with_request_timeout) sets another |
 //! | Other providers' questions | an extension question for another provider, or a kind this backend does not know, is not sent and is answered [`AnswerStatus::Unavailable`] |
 //!
 //! # Example
@@ -58,6 +62,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::time::Duration;
 
 use adk_core::{
     AdkError, Answer, AnswerStatus, ChoiceKey, Confidence, ConfidenceKind, DECISION_PROFILE_CODE,
@@ -72,12 +77,14 @@ use reqwest::Client;
 use serde_json::{Map, Value, json};
 
 use crate::catalog::OPENAI_DECISION_DEFAULT;
+use crate::decision_answers::{ReportedProbabilities, with_receipt};
+use crate::http_timeouts::DECISION_REQUEST_TIMEOUT;
 use crate::pricing::{
     MEDIA_PART_MIN_TOKENS, PriceContext, PricingCatalog, REQUEST_OVERHEAD_TOKENS,
 };
 use crate::retry::{
-    RetryConfig, category_for_status_code, execute_with_retry, is_retryable_model_error,
-    parse_retry_after, with_retry_after,
+    POLICY_STOP_CODES, RetryConfig, category_for_status_code, execute_with_retry,
+    is_retryable_model_error, parse_retry_after, with_retry_after,
 };
 
 /// The provider key of OpenAI's Decisions endpoint: the backend's name, and its key in the
@@ -136,6 +143,7 @@ pub struct OpenAIDecisionModel {
     organization: Option<String>,
     project: Option<String>,
     retry_config: RetryConfig,
+    request_timeout: Duration,
 }
 
 impl fmt::Debug for OpenAIDecisionModel {
@@ -146,6 +154,7 @@ impl fmt::Debug for OpenAIDecisionModel {
             .field("base_url", &self.base_url)
             .field("organization", &self.organization)
             .field("project", &self.project)
+            .field("request_timeout", &self.request_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -175,6 +184,7 @@ impl OpenAIDecisionModel {
             organization: None,
             project: None,
             retry_config: RetryConfig::default(),
+            request_timeout: DECISION_REQUEST_TIMEOUT,
         })
     }
 
@@ -209,6 +219,25 @@ impl OpenAIDecisionModel {
         self
     }
 
+    /// Bounds each attempt, from sending the request to reading the last byte of the reply;
+    /// 60 seconds by default. An attempt that runs out fails with
+    /// [`ErrorCategory::Timeout`] and is retried under the retry configuration.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::time::Duration;
+    ///
+    /// use adk_model::OpenAIDecisionModel;
+    ///
+    /// let model = OpenAIDecisionModel::new("sk-...")?.with_request_timeout(Duration::from_secs(5));
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// ```
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
     /// The model asked when a request names none.
     pub fn model(&self) -> &str {
         &self.model
@@ -223,6 +252,7 @@ impl OpenAIDecisionModel {
         let mut builder = self
             .client
             .post(format!("{}/decisions", self.base_url))
+            .timeout(self.request_timeout)
             .bearer_auth(&self.api_key)
             .json(body);
         if let Some(organization) = &self.organization {
@@ -249,25 +279,26 @@ impl OpenAIDecisionModel {
         if !response.status().is_success() {
             return Err(api_error(response, status, request_id).await);
         }
-        // The API answered, so the call may be billed: neither failure below is retried.
-        let text = response.text().await.map_err(|error| {
-            response_error(
+        // The API answered, so the call may be billed: an unreadable body is settled, not
+        // retried.
+        let body = match response.text().await {
+            Ok(text) => serde_json::from_str(&text).map_err(|error| {
+                response_error(
+                    format!(
+                        "the OpenAI Decisions response is not JSON: {}",
+                        adk_core::json_error_summary(&error)
+                    ),
+                    request_id.as_deref(),
+                )
+            }),
+            Err(error) => Err(response_error(
                 format!(
                     "reading the OpenAI Decisions response failed after HTTP {status}: {error}; \
                      the request may have been billed"
                 ),
                 request_id.as_deref(),
-            )
-        })?;
-        let body = serde_json::from_str(&text).map_err(|error| {
-            response_error(
-                format!(
-                    "the OpenAI Decisions response is not JSON: {}",
-                    adk_core::json_error_summary(&error)
-                ),
-                request_id.as_deref(),
-            )
-        })?;
+            )),
+        };
         Ok(Reply { body, request_id })
     }
 }
@@ -441,9 +472,10 @@ enum WireQuestion {
     Skipped(String),
 }
 
-/// The API's answer to one call: its JSON body and the `x-request-id` header.
+/// The API's answer to one call: its JSON body, or why a successful HTTP answer could not be
+/// read, and the `x-request-id` header.
 struct Reply {
-    body: Value,
+    body: Result<Value>,
     request_id: Option<String>,
 }
 
@@ -673,15 +705,23 @@ fn settle(
     reply: Reply,
     mut receipt: Receipt,
 ) -> (Result<DecisionResponse>, MeteredUsage) {
-    let usage = usage_metadata(&reply.body);
+    if let Some(request_id) = &reply.request_id {
+        receipt = receipt.with_request_id(request_id.clone());
+    }
+    let body = match reply.body {
+        Ok(body) => body,
+        Err(error) => {
+            // The cost is unknown, so the spend hold commits its bound.
+            let metered = MeteredUsage::new(UsageVector::new()).with_receipt(receipt.clone());
+            return (Err(with_receipt(error, &receipt)), metered);
+        }
+    };
+    let usage = usage_metadata(&body);
     if let Some(usage) = &usage {
         receipt = receipt.with_usage(ModalityUsage::from(usage));
     }
-    if let Some(model) = reply.body.get("model").and_then(Value::as_str) {
+    if let Some(model) = body.get("model").and_then(Value::as_str) {
         receipt = receipt.with_served_model(model);
-    }
-    if let Some(request_id) = &reply.request_id {
-        receipt = receipt.with_request_id(request_id.clone());
     }
     // Without usage the cost is unknown, and the spend hold commits its bound.
     let cost =
@@ -699,7 +739,7 @@ fn settle(
     if let Some(cost) = cost {
         metered = metered.with_cost_micro_usd(cost);
     }
-    let decoded = match reply.body.get("answers").and_then(Value::as_array) {
+    let decoded = match body.get("answers").and_then(Value::as_array) {
         Some(answers) => {
             let mut by_name = HashMap::with_capacity(answers.len());
             for (index, answer) in answers.iter().enumerate() {
@@ -717,9 +757,12 @@ fn settle(
             Ok(DecisionResponse::new(DecisionOutcome::Answered, answers, receipt))
         }
         None => {
-            let error = response_error(
-                "the OpenAI Decisions response has no `answers` list".to_string(),
-                reply.request_id.as_deref(),
+            let error = with_receipt(
+                response_error(
+                    "the OpenAI Decisions response has no `answers` list".to_string(),
+                    reply.request_id.as_deref(),
+                ),
+                &receipt,
             );
             Err(match usage {
                 Some(mut usage) => {
@@ -797,24 +840,22 @@ fn read_predicate(answer: &Value) -> Read {
 }
 
 fn read_choice(options: &[ChoiceKey], answer: &Value) -> Read {
-    let mut weights = vec![0.0; options.len()];
+    let mut reported = ReportedProbabilities::new(options.len());
     for entry in reported_probabilities(answer)? {
         let value = entry.get("value");
-        let index =
-            options.iter().position(|option| matches_choice(option, value)).ok_or_else(|| {
-                format!(
-                    "the choice answer gives a probability for `{}`, which is not an option",
-                    value.map_or_else(|| "null".to_string(), Value::to_string)
-                )
-            })?;
-        weights[index] = probability_of(entry)?;
+        let key = value.map_or_else(|| "null".to_string(), Value::to_string);
+        let index = options
+            .iter()
+            .position(|option| matches_choice(option, value))
+            .unwrap_or(options.len());
+        reported.set(index, probability_of(entry)?, &key)?;
     }
-    with_confidence(Answer::choice(weights), answer)
+    with_confidence(Answer::choice(reported.finish()?), answer)
 }
 
 /// Each probability goes to the level of its `label`, else of its `value`, the level's index.
 fn read_score(levels: &[ScoreLevel], answer: &Value) -> Read {
-    let mut weights = vec![0.0; levels.len()];
+    let mut reported = ReportedProbabilities::new(levels.len());
     for entry in reported_probabilities(answer)? {
         let by_label = entry
             .get("label")
@@ -827,15 +868,13 @@ fn read_score(levels: &[ScoreLevel], answer: &Value) -> Read {
                 .and_then(|index| usize::try_from(index).ok())
                 .filter(|index| *index < levels.len())
         };
-        let index = by_label.or_else(by_index).ok_or_else(|| {
-            format!("the score answer gives a probability for {entry}, which is not a level")
-        })?;
-        weights[index] = probability_of(entry)?;
+        let index = by_label.or_else(by_index).unwrap_or(levels.len());
+        reported.set(index, probability_of(entry)?, &entry.to_string())?;
     }
-    with_confidence(Answer::score(weights), answer)
+    with_confidence(Answer::score(reported.finish()?), answer)
 }
 
-/// An extension answer as the API gave it, with its `confidence` when it reports one.
+/// An extension answer as the API gave it, with its `confidence`; 0 when it reports none.
 fn read_extension(answer: &Value) -> (Answer, Confidence) {
     let confidence = answer.get("confidence").and_then(Value::as_f64).unwrap_or_default();
     (
@@ -858,18 +897,16 @@ fn probability_of(entry: &Value) -> std::result::Result<f64, String> {
         .ok_or_else(|| format!("the probability entry {entry} has no numeric `probability`"))
 }
 
-/// The answer with the provider's `confidence`, or the most likely outcome's probability when
-/// the answer reports none.
+/// The answer with the provider's `confidence`, which the API documents on every choice and
+/// score answer; one kind per question kind, so a threshold never compares two measures.
 fn with_confidence(answer: Result<Answer>, reported: &Value) -> Read {
     let answer = answer.map_err(|error| error.message)?;
-    let confidence = match reported.get("confidence").and_then(Value::as_f64) {
-        Some(value) => Confidence::new(value, ConfidenceKind::ProviderDefined),
-        None => Confidence::new(
-            answer.max_probability().unwrap_or_default(),
-            ConfidenceKind::MaxProbability,
-        ),
-    };
-    Ok((answer, confidence))
+    let value = reported.get("confidence").and_then(Value::as_f64).ok_or_else(|| {
+        "the answer has no numeric `confidence`, which OpenAI Decisions documents on every \
+         choice and score answer"
+            .to_string()
+    })?;
+    Ok((answer, Confidence::new(value, ConfidenceKind::ProviderDefined)))
 }
 
 /// The spend hold: the request's input-token bound, priced at the rate card's highest input
@@ -904,10 +941,33 @@ async fn api_error(
         .and_then(|value| value.to_str().ok())
         .and_then(parse_retry_after);
     let body = response.text().await.unwrap_or_default();
+    let parsed = serde_json::from_str::<Value>(&body).ok();
+    // A safety stop (`misalignment_policy_violation`, `cyber_policy`) is final: never retried,
+    // never failed over.
+    if let Some(policy) = ["/error/code", "/error/type"]
+        .into_iter()
+        .filter_map(|pointer| parsed.as_ref()?.pointer(pointer)?.as_str())
+        .find(|code| POLICY_STOP_CODES.contains(code))
+    {
+        let error = AdkError::policy_stop(
+            OPENAI_DECISIONS_PROVIDER,
+            policy,
+            format!(
+                "OpenAI Decisions stopped the request under its {policy} safety policy; a policy \
+                 stop is final, so review the request with an operator before sending it again"
+            ),
+        )
+        .with_upstream_status(status);
+        let error = match request_id {
+            Some(request_id) => error.with_request_id(request_id),
+            None => error,
+        };
+        return crate::error_metadata::with_code(error, Some(policy));
+    }
     // OpenAI answers HTTP 429 both for a rate limit and for an account with no credit.
     let quota_exhausted = crate::error_metadata::body_reports_exhausted_quota(&body);
-    let message = serde_json::from_str::<Value>(&body)
-        .ok()
+    let message = parsed
+        .as_ref()
         .and_then(|body| body.pointer("/error/message").and_then(Value::as_str).map(str::to_owned))
         .unwrap_or_else(|| adk_core::upstream_excerpt(&body).to_string());
     let mut error = AdkError::new(
@@ -1017,24 +1077,54 @@ mod tests {
                 (0..weights.len()).map(|index| format!("option-{index}")).collect();
             let names: Vec<&str> = options.iter().map(String::as_str).collect();
             let question = choice_question(&names);
+            let total: f64 = weights.iter().sum();
             let mut reported: Vec<Value> = options
                 .iter()
                 .zip(&weights)
-                .map(|(value, probability)| json!({ "value": value, "probability": probability }))
+                .map(|(value, weight)| json!({ "value": value, "probability": weight / total }))
                 .collect();
             reported.rotate_left(rotation % weights.len());
             let status = read_answer(
                 &question,
-                &json!({ "type": "choice", "name": "route", "probabilities": reported }),
+                &json!({
+                    "type": "choice",
+                    "name": "route",
+                    "confidence": 0.5,
+                    "probabilities": reported
+                }),
             );
             let Some(Answer::Choice { probabilities, .. }) = status.answer() else {
                 panic!("expected a choice answer, got {status:?}");
             };
-            let total: f64 = weights.iter().sum();
             prop_assert!((probabilities.iter().sum::<f64>() - 1.0).abs() < 1e-6);
             for (probability, weight) in probabilities.iter().zip(&weights) {
                 prop_assert!((probability - weight / total).abs() < 1e-6);
             }
+        }
+
+        /// A choice answer that leaves an option out is never renormalised into certainty.
+        #[test]
+        fn a_choice_missing_an_option_is_unavailable(
+            weights in proptest::collection::vec(0.001f64..1.0, 3..12),
+            dropped in 0usize..12,
+        ) {
+            let options: Vec<String> =
+                (0..weights.len()).map(|index| format!("option-{index}")).collect();
+            let names: Vec<&str> = options.iter().map(String::as_str).collect();
+            let total: f64 = weights.iter().sum();
+            let dropped = dropped % weights.len();
+            let reported: Vec<Value> = options
+                .iter()
+                .zip(&weights)
+                .enumerate()
+                .filter(|(index, _)| *index != dropped)
+                .map(|(_, (value, weight))| json!({ "value": value, "probability": weight / total }))
+                .collect();
+            let status = read_answer(
+                &choice_question(&names),
+                &json!({ "type": "choice", "confidence": 0.9, "probabilities": reported }),
+            );
+            prop_assert!(matches!(status, AnswerStatus::Unavailable { .. }), "{status:?}");
         }
     }
 
@@ -1070,6 +1160,74 @@ mod tests {
             &choice_question(&["a", "b"]),
             &json!({ "type": "choice", "probabilities": [{ "value": "c", "probability": 1.0 }] }),
         );
+        assert!(matches!(status, AnswerStatus::Unavailable { .. }), "{status:?}");
+    }
+
+    #[test]
+    fn partial_inflated_and_repeated_distributions_are_unavailable() {
+        let question = choice_question(&["billing", "technical", "other"]);
+        for probabilities in [
+            json!([{ "value": "billing", "probability": 0.3 }, { "value": "technical", "probability": 0.2 }]),
+            json!([
+                { "value": "billing", "probability": 0.6 },
+                { "value": "technical", "probability": 0.6 },
+                { "value": "other", "probability": 0.6 }
+            ]),
+            json!([
+                { "value": "billing", "probability": 0.5 },
+                { "value": "billing", "probability": 0.5 },
+                { "value": "other", "probability": 0.0 }
+            ]),
+        ] {
+            let status = read_answer(
+                &question,
+                &json!({ "type": "choice", "confidence": 0.9, "probabilities": probabilities }),
+            );
+            assert!(matches!(status, AnswerStatus::Unavailable { .. }), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_score_missing_a_level_is_unavailable() {
+        let question = NamedQuestion::new(
+            "frustration",
+            "How frustrated?",
+            QuestionKind::score(["calm", "annoyed", "angry"]),
+        );
+        let status = read_answer(
+            &question,
+            &json!({
+                "type": "score",
+                "confidence": 0.6,
+                "probabilities": [
+                    { "label": "calm", "value": 0, "probability": 0.26 },
+                    { "label": "annoyed", "value": 1, "probability": 0.74 }
+                ]
+            }),
+        );
+        assert!(matches!(status, AnswerStatus::Unavailable { .. }), "{status:?}");
+    }
+
+    #[test]
+    fn choice_and_score_confidence_is_always_provider_defined() {
+        let question = choice_question(&["a", "b"]);
+        let probabilities =
+            json!([{ "value": "a", "probability": 0.93 }, { "value": "b", "probability": 0.07 }]);
+        let status = read_answer(
+            &question,
+            &json!({ "type": "choice", "confidence": 0.91, "probabilities": probabilities }),
+        );
+        assert_eq!(
+            status,
+            AnswerStatus::answered(
+                Answer::choice(vec![0.93, 0.07]).unwrap(),
+                Confidence::new(0.91, ConfidenceKind::ProviderDefined),
+                Readout::Native,
+            )
+        );
+        // Without the documented `confidence` there is no measure of the same kind to report.
+        let status =
+            read_answer(&question, &json!({ "type": "choice", "probabilities": probabilities }));
         assert!(matches!(status, AnswerStatus::Unavailable { .. }), "{status:?}");
     }
 

@@ -6,6 +6,7 @@
   normalised entropy. `LogprobDecisionModel` reads answers from the first token's
   `top_logprobs` over any OpenAI-compatible chat endpoint, one call per question, as a softmax
   over the option labels (`LabelStyle::Letters` or `Names`, `Readout::LogprobReadout`), and
-  refuses labels that cannot be told apart by their first token with
-  `model.logprob.label_tokens` before sending. All three pass the decision-model conformance
+  refuses labels that cannot be told apart by their first character with
+  `model.logprob.label_tokens` before sending; its confidence is provider-defined, the top
+  label's share times the label mass. All three pass the decision-model conformance
   suite and are metered with receipts.

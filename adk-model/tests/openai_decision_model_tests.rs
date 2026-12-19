@@ -251,6 +251,7 @@ async fn described_binary_outcomes_and_boolean_choices_are_sent() {
                 {
                     "type": "choice",
                     "name": "eligible",
+                    "confidence": 0.7,
                     "probabilities": [
                         { "value": false, "probability": 0.3 },
                         { "value": true, "probability": 0.7 }
@@ -523,6 +524,8 @@ async fn a_billed_response_without_answers_fails_with_its_usage_and_is_committed
 
     assert_eq!(error.code, "model.openai_decisions.parse");
     assert_eq!(error.details.request_id.as_deref(), Some(REQUEST_ID));
+    assert_eq!(error.details.metadata["receipts"][0]["requestId"], json!(REQUEST_ID));
+    assert_eq!(error.details.metadata["receipts"][0]["costMicroUsd"], json!(5));
     let usage = error.usage_metadata().expect("the billed usage is attached");
     assert_eq!((usage.prompt_token_count, usage.total_token_count), (42, 42));
     // 42 input tokens at $0.10 per million, rounded up to a whole micro-USD.
@@ -532,6 +535,88 @@ async fn a_billed_response_without_answers_fails_with_its_usage_and_is_committed
         .await
         .unwrap();
     assert_eq!(spent, 5);
+}
+
+#[tokio::test]
+async fn an_unreadable_billed_response_commits_its_hold_and_is_not_retried() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/decisions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-request-id", REQUEST_ID)
+                .set_body_string("<html>gateway</html>"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let key = SpendKey::org("studio").per(SpendPeriod::Day);
+    let ledger = Arc::new(InMemorySpendLedger::new(SpendLimits::new().limit(key, 1_000_000)));
+    let scope = ModelCallScope::new().with_spend_ledger(ledger.clone(), "studio");
+    let model = OpenAIDecisionModel::new("test-key").unwrap().with_base_url(server.uri());
+
+    let error = scope.within(model.decide(support_ticket())).await.unwrap_err();
+
+    assert_eq!(error.code, "model.openai_decisions.parse");
+    assert_eq!(error.details.metadata["receipts"][0]["requestId"], json!(REQUEST_ID));
+    // The cost is unknown, so the hold's bound is committed rather than released.
+    let spent = ledger
+        .spent(&SpendKey::org("studio").with_vendor("openai"), SpendPeriod::Day)
+        .await
+        .unwrap();
+    assert!(spent > 0, "the spend hold was released");
+}
+
+#[tokio::test]
+async fn a_policy_stop_is_final_and_never_retried() {
+    for (code, kind) in
+        [("misalignment_policy_violation", "invalid_request_error"), ("other", "cyber_policy")]
+    {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/decisions"))
+            .respond_with(
+                ResponseTemplate::new(403).insert_header("x-request-id", REQUEST_ID).set_body_json(
+                    json!({ "error": { "message": "stopped", "type": kind, "code": code } }),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let model = OpenAIDecisionModel::new("test-key").unwrap().with_base_url(server.uri());
+
+        let error = model.decide(support_ticket()).await.unwrap_err();
+
+        assert!(error.is_policy_stop(), "{error:?}");
+        assert_eq!(
+            (
+                error.details.upstream_status_code,
+                error.details.request_id.as_deref(),
+                error.details.provider.as_deref(),
+            ),
+            (Some(403), Some(REQUEST_ID), Some("openai-decisions"))
+        );
+        assert!(!error.is_retryable());
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_reply_times_out() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/decisions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(ANSWERED)
+                .set_delay(std::time::Duration::from_secs(5)),
+        )
+        .mount(&server)
+        .await;
+    let model = model(&server).with_request_timeout(std::time::Duration::from_millis(100));
+
+    let error = model.decide(support_ticket()).await.unwrap_err();
+
+    assert_eq!(error.category, ErrorCategory::Timeout, "{error:?}");
 }
 
 #[tokio::test]

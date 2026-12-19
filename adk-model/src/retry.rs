@@ -1,6 +1,11 @@
 use adk_core::{AdkError, ErrorCategory, Result};
 use std::{future::Future, time::Duration};
 
+/// Error codes of OpenAI's safety stops (`misalignment_policy_violation`, `cyber_policy`),
+/// which are final: never retried, never failed over.
+#[cfg(any(feature = "openai", feature = "systemone"))]
+pub(crate) const POLICY_STOP_CODES: &[&str] = &["misalignment_policy_violation", "cyber_policy"];
+
 /// Configuration for automatic retry with exponential backoff.
 #[derive(Clone, Debug)]
 pub struct RetryConfig {

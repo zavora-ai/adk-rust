@@ -14,13 +14,14 @@
 //! | [`QuestionKind::Binary`] | `noul`, with the true and false descriptions as `criteria` |
 //! | [`QuestionKind::Choice`] | `choice`, each text option an id with its description (empty when it has none) |
 //! | [`QuestionKind::Score`] | `score`, each level's description, else its label, low to high |
-//! | [`QuestionKind::Extension`] for `gemini` or `gemini-decisions` | its body as an [`adk_gemini::decisions::DecisionQuestion`] |
+//! | [`QuestionKind::Extension`] for `gemini` or `gemini-decisions` | its body as an [`adk_gemini::decisions::DecisionQuestion`], sent as given: the request instructions do not open it |
 //! | `options.priority` | Priority PayGo on Google Cloud; not sent to AI Studio, which has no priority tier |
 //! | `options.extensions["gemini"]`, `["gemini-decisions"]` | Google Cloud call options: `user_project` (a string) and `api_version` (`"v1"` or `"v1beta1"`) |
 //! | `noul` answer | [`Answer::Binary`], confidence `max(p, 1 - p)` ([`ConfidenceKind::MaxProbability`]) |
 //! | `choice` answer | [`Answer::Choice`] in request option order, confidence the top probability ([`ConfidenceKind::MaxProbability`]) |
-//! | `score` answer | [`Answer::Score`] in request level order; Decision 2's spread-aware confidence ([`ConfidenceKind::SpreadAware`]), Decision 1's top probability ([`ConfidenceKind::MaxProbability`]) |
-//! | AI Studio HTTP 400 with a string `error.code`, Google Cloud HTTP 200 with `prompt_feedback` | [`DecisionOutcome::Blocked`] with the block code as its reason, every question [`AnswerStatus::Refused`] |
+//! | `score` answer | [`Answer::Score`] in request level order; Decision 1's top probability ([`ConfidenceKind::MaxProbability`]), any later model's spread-aware confidence ([`ConfidenceKind::SpreadAware`]), and [`AnswerStatus::Unavailable`] when a later model reports none |
+//! | extension answer | [`Answer::Extension`] as given; its `confidence`, else 0, as [`ConfidenceKind::ProviderDefined`] — 0 means the provider reported none |
+//! | AI Studio HTTP 400 with a string `error.code`, Google Cloud HTTP 200 with `prompt_feedback` | [`DecisionOutcome::Blocked`] with the block code as its reason, every question [`AnswerStatus::Refused`]; a block that reports no usage costs 0 |
 //! | `usage` | the [`Receipt`]'s usage by modality; its cost comes from the `gemini-decisions` rate card |
 //!
 //! | Rule | Behaviour |
@@ -30,7 +31,10 @@
 //! | Batch shape | Decision 2 answers shift when sibling questions change, so the profile is batch-shape sensitive: calibrate thresholds on the batch you send |
 //! | Receipt | the API reports neither a served model nor a request id; on Google Cloud a priority call records `priority` as the tier served and a `us` or `eu` call is priced with the regional uplift |
 //! | Caching and end users | the API has neither, so `options.cache_key` and `options.end_user` are not sent |
-//! | Metering | every call runs under the current [`ModelCallScope`] ([`adk_core::meter_usage`]): the spend hold covers the request's input-token bound, and the call's cost and receipt are committed |
+//! | Probabilities | a choice or score answer gives every option or level one probability, summing to 1 within 0.01; one with a missing or unknown key, or a sum further off, is [`AnswerStatus::Unavailable`], never renormalised |
+//! | Metering | every call runs under the current [`ModelCallScope`] ([`adk_core::meter_usage`]): the spend hold covers the request's input-token bound, and the call's cost and receipt are committed; a successful HTTP answer whose body cannot be read fails with its receipt attached (`details.metadata["receipts"]`) and commits the hold's bound |
+//! | Timeouts | each attempt is bounded from sending to the last byte of the reply, 60 seconds unless [`with_request_timeout`](GeminiDecisionModel::with_request_timeout) sets another |
+//! | Google Cloud | [`from_google_cloud_client`](GeminiDecisionModel::from_google_cloud_client) takes the location from the client and refuses an AI Studio client or another location |
 //! | Other providers' questions | an extension question for another provider, or a kind this backend does not know, is not sent and is answered [`AnswerStatus::Unavailable`] |
 //!
 //! # Example
@@ -63,6 +67,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use adk_core::{
     AdkError, Answer, AnswerStatus, ChoiceKey, Confidence, ConfidenceKind, DECISION_PROFILE_CODE,
@@ -83,6 +88,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::catalog::GEMINI_DECISION_DEFAULT;
+use crate::decision_answers::{ReportedProbabilities, with_receipt};
+use crate::http_timeouts::DECISION_REQUEST_TIMEOUT;
 use crate::pricing::{
     MEDIA_PART_MIN_TOKENS, PriceContext, PriceTier, PricingCatalog, REQUEST_OVERHEAD_TOKENS,
 };
@@ -134,6 +141,7 @@ pub struct GeminiDecisionModel {
     cloud_location: Option<String>,
     user_project: Option<String>,
     retry_config: RetryConfig,
+    request_timeout: Duration,
 }
 
 impl fmt::Debug for GeminiDecisionModel {
@@ -142,6 +150,7 @@ impl fmt::Debug for GeminiDecisionModel {
             .field("model", &self.model)
             .field("cloud_location", &self.cloud_location)
             .field("user_project", &self.user_project)
+            .field("request_timeout", &self.request_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -203,6 +212,7 @@ impl GeminiDecisionModel {
             cloud_location: None,
             user_project: None,
             retry_config: RetryConfig::default(),
+            request_timeout: DECISION_REQUEST_TIMEOUT,
         }
     }
 
@@ -210,24 +220,31 @@ impl GeminiDecisionModel {
     /// is `location`. Decisions on Google Cloud is a Preview API and an Experimental surface of
     /// this crate.
     ///
+    /// The location is checked against the client's own, so priority and regional pricing
+    /// follow the host the calls reach.
+    ///
     /// # Errors
     ///
-    /// Returns `model.gemini_decisions.location` (`InvalidInput`) for a location other than
-    /// `global`, `us` or `eu`, the only ones that serve Decisions.
+    /// Returns `model.gemini_decisions.location` (`InvalidInput`) for an AI Studio client, for a
+    /// `location` other than the client's (compared trimmed and ignoring ASCII case), and for a
+    /// location other than `global`, `us` or `eu`, the only ones that serve Decisions.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_gemini::Gemini;
+    /// use adk_model::GeminiDecisionModel;
+    ///
+    /// // An AI Studio client has no Google Cloud location.
+    /// let error = GeminiDecisionModel::from_google_cloud_client(Gemini::new("api-key")?, "us")
+    ///     .unwrap_err();
+    /// assert_eq!(error.code, "model.gemini_decisions.location");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn from_google_cloud_client(client: Gemini, location: &str) -> Result<Self> {
-        adk_gemini::decisions::decisions_endpoint(location, DecisionApiVersion::V1).map_err(
-            |error| {
-                AdkError::new(
-                    ErrorComponent::Model,
-                    ErrorCategory::InvalidInput,
-                    "model.gemini_decisions.location",
-                    error.to_string(),
-                )
-                .with_provider(GEMINI_DECISIONS_PROVIDER)
-            },
-        )?;
+        let location = cloud_location(client.google_cloud_location().as_deref(), location)?;
         let mut model = Self::from_client(client);
-        model.cloud_location = Some(location.to_string());
+        model.cloud_location = Some(location);
         Ok(model)
     }
 
@@ -251,6 +268,26 @@ impl GeminiDecisionModel {
         self
     }
 
+    /// Bounds each attempt, from sending the request to reading the last byte of the reply;
+    /// 60 seconds by default. An attempt that runs out fails with
+    /// [`ErrorCategory::Timeout`] (`model.gemini_decisions.timeout`) and is retried under the
+    /// retry configuration.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::time::Duration;
+    ///
+    /// use adk_model::GeminiDecisionModel;
+    ///
+    /// let model = GeminiDecisionModel::new("api-key")?.with_request_timeout(Duration::from_secs(5));
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// ```
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
     /// The model asked when a request names none.
     pub fn model(&self) -> &str {
         &self.model
@@ -261,17 +298,36 @@ impl GeminiDecisionModel {
         self.cloud_location.as_deref()
     }
 
-    /// Sends the request, retrying only failures the API did not answer.
+    /// Sends the request, retrying only failures the API did not answer. A successful HTTP
+    /// answer whose body cannot be read is the inner error: it may be billed, so it is settled,
+    /// not retried.
     async fn send(
         &self,
         request: &CreateDecisionRequest,
         options: &WireOptions,
-    ) -> Result<WireResponse> {
+    ) -> Result<Result<WireResponse>> {
         execute_with_retry(&self.retry_config, is_retryable_model_error, || async {
-            self.client
-                .create_decision_with_options(request.clone(), options.clone())
-                .await
-                .map_err(|error| client_error(&error))
+            let attempt =
+                self.client.create_decision_with_options(request.clone(), options.clone());
+            match tokio::time::timeout(self.request_timeout, attempt).await {
+                Ok(Ok(reply)) => Ok(Ok(reply)),
+                Ok(Err(
+                    error @ (adk_gemini::ClientError::Deserialize { .. }
+                    | adk_gemini::ClientError::DecodeResponse { .. }),
+                )) => Ok(Err(client_error(&error))),
+                Ok(Err(error)) => Err(client_error(&error)),
+                Err(_) => Err(AdkError::new(
+                    ErrorComponent::Model,
+                    ErrorCategory::Timeout,
+                    "model.gemini_decisions.timeout",
+                    format!(
+                        "the Gemini Decisions call did not finish within {:?}; raise the bound \
+                         with `with_request_timeout`",
+                        self.request_timeout
+                    ),
+                )
+                .with_provider(GEMINI_DECISIONS_PROVIDER)),
+            }
         })
         .await
     }
@@ -341,10 +397,21 @@ impl DecisionModel for GeminiDecisionModel {
         let context = self.price_context(&plan.options);
         let call = usage_call(&model, plan.prompt_bound, &context);
         let response = adk_core::meter_usage(call, async {
-            let reply = self.send(wire, &plan.options).await?;
-            Ok(settle(&request, &plan, &model, reply, receipt, &context))
+            match self.send(wire, &plan.options).await? {
+                Ok(reply) => {
+                    let (response, metered) =
+                        settle(&request, &plan, &model, reply, receipt, &context);
+                    Ok((Ok(response), metered))
+                }
+                Err(error) => {
+                    // The cost is unknown, so the spend hold commits its bound.
+                    let metered =
+                        MeteredUsage::new(UsageVector::new()).with_receipt(receipt.clone());
+                    Ok((Err(with_receipt(error, &receipt)), metered))
+                }
+            }
         })
-        .await?;
+        .await??;
         tracing::debug!(
             gen_ai.request.model = %model,
             decision.questions = request.questions.len(),
@@ -769,13 +836,18 @@ fn settle(
     context: &PriceContext,
 ) -> (DecisionResponse, MeteredUsage) {
     let usage = reply.usage.as_ref().map(modality_usage);
-    // Without usage the cost is unknown, and the spend hold commits its bound.
-    let cost = usage.as_ref().and_then(|usage| {
-        PricingCatalog::standard()
-            .rate_card(Some(GEMINI_DECISIONS_PROVIDER), model)?
-            .cost_usd(usage, &context.priced_at(receipt.at))
-            .and_then(adk_core::usd_to_micro_usd)
-    });
+    let block = reply.block();
+    let cost = match &usage {
+        Some(usage) => PricingCatalog::standard()
+            .rate_card(Some(GEMINI_DECISIONS_PROVIDER), model)
+            .and_then(|card| card.cost_usd(usage, &context.priced_at(receipt.at)))
+            .and_then(adk_core::usd_to_micro_usd),
+        // A block reports no usage: AI Studio's is an HTTP 400 error. It is committed at 0
+        // rather than at the hold's bound, which repeated blocks would add up to.
+        None if block.is_some() => Some(0),
+        // Without usage the cost is unknown, and the spend hold commits its bound.
+        None => None,
+    };
     if let Some(usage) = usage {
         receipt = receipt.with_usage(usage);
     }
@@ -791,7 +863,7 @@ fn settle(
     if let Some(cost) = cost {
         metered = metered.with_cost_micro_usd(cost);
     }
-    let response = match reply.block() {
+    let response = match block {
         Some(block) => {
             tracing::debug!(
                 decision.block_reason = block.reason.as_str(),
@@ -886,52 +958,53 @@ fn read_choice(
     probabilities: &BTreeMap<String, f64>,
     reported: Option<f64>,
 ) -> Read {
-    let mut weights = vec![0.0; options.len()];
+    let mut weights = ReportedProbabilities::new(options.len());
     for (id, probability) in probabilities {
         let index = options
             .iter()
             .position(|option| matches!(option, ChoiceKey::Text(text) if text == id))
-            .ok_or_else(|| {
-                format!("the choice answer gives a probability for `{id}`, which is not an option")
-            })?;
-        weights[index] = *probability;
+            .unwrap_or(options.len());
+        weights.set(index, *probability, id)?;
     }
-    let answer = Answer::choice(weights).map_err(|error| error.message)?;
+    let answer = Answer::choice(weights.finish()?).map_err(|error| error.message)?;
     let value = reported.unwrap_or_else(|| answer.max_probability().unwrap_or_default());
     Ok((answer, Confidence::new(value, ConfidenceKind::MaxProbability)))
 }
 
-/// Each probability goes to the level whose index its key names.
+/// Each probability goes to the level whose zero-based index its key names.
 fn read_score(
     levels: &[ScoreLevel],
     probabilities: &BTreeMap<String, f64>,
     reported: Option<f64>,
     model: &str,
 ) -> Read {
-    let mut weights = vec![0.0; levels.len()];
+    let mut weights = ReportedProbabilities::new(levels.len());
     for (key, probability) in probabilities {
-        let index =
-            key.parse::<usize>().ok().filter(|index| *index < levels.len()).ok_or_else(|| {
-                format!("the score answer gives a probability for `{key}`, which is not a level")
-            })?;
-        weights[index] = *probability;
+        let index = key.parse::<usize>().unwrap_or(levels.len());
+        weights.set(index, *probability, key)?;
     }
-    let answer = Answer::score(weights).map_err(|error| error.message)?;
+    let answer = Answer::score(weights.finish()?).map_err(|error| error.message)?;
+    // Decision 1 reports the top level's probability; later models a spread-aware value, which
+    // the probabilities alone cannot give, so its absence leaves the answer unread.
+    let decision_1 =
+        model.strip_prefix("models/").unwrap_or(model).starts_with("gemini-decision-1");
     let confidence = match reported {
-        // Decision 1 reports the top level's probability; later models a spread-aware value.
-        Some(value) if model.starts_with("gemini-decision-1") => {
-            Confidence::new(value, ConfidenceKind::MaxProbability)
-        }
-        Some(value) => Confidence::new(value, ConfidenceKind::SpreadAware),
-        None => Confidence::new(
+        Some(value) if decision_1 => Confidence::new(value, ConfidenceKind::MaxProbability),
+        None if decision_1 => Confidence::new(
             answer.max_probability().unwrap_or_default(),
             ConfidenceKind::MaxProbability,
         ),
+        Some(value) => Confidence::new(value, ConfidenceKind::SpreadAware),
+        None => {
+            return Err("the score answer has no `confidence`, which Decision 2 reports on every \
+                        score answer"
+                .to_string());
+        }
     };
     Ok((answer, confidence))
 }
 
-/// An extension answer as the API gave it, with its `confidence` when it reports one.
+/// An extension answer as the API gave it, with its `confidence`; 0 when it reports none.
 fn read_extension(answer: &DecisionAnswer) -> (Answer, Confidence) {
     let value = serde_json::to_value(answer).unwrap_or(Value::Null);
     (
@@ -968,6 +1041,36 @@ fn client_error(error: &adk_gemini::ClientError) -> AdkError {
         _ => crate::gemini::client::gemini_error_to_adk(error)
             .with_provider(GEMINI_DECISIONS_PROVIDER),
     }
+}
+
+/// The Google Cloud location to price and send by: the client's, which `location` must name.
+fn cloud_location(client_location: Option<&str>, location: &str) -> Result<String> {
+    let refuse = |message: String| {
+        AdkError::new(
+            ErrorComponent::Model,
+            ErrorCategory::InvalidInput,
+            "model.gemini_decisions.location",
+            message,
+        )
+        .with_provider(GEMINI_DECISIONS_PROVIDER)
+    };
+    let Some(client_location) = client_location else {
+        return Err(refuse(
+            "the client is an AI Studio client; build it with `adk-gemini`'s `vertex` feature \
+             and `GeminiBuilder::with_google_cloud`, or wrap it with `from_client`"
+                .to_string(),
+        ));
+    };
+    if !client_location.trim().eq_ignore_ascii_case(location.trim()) {
+        return Err(refuse(format!(
+            "the client serves the `{client_location}` location, not `{location}`; pass the \
+             client's location"
+        )));
+    }
+    let location = client_location.trim().to_ascii_lowercase();
+    adk_gemini::decisions::decisions_endpoint(&location, DecisionApiVersion::V1)
+        .map_err(|error| refuse(error.to_string()))?;
+    Ok(location)
 }
 
 fn client_init(error: &adk_gemini::ClientError) -> AdkError {
@@ -1027,8 +1130,12 @@ mod tests {
             let options: Vec<String> =
                 (0..weights.len()).map(|index| format!("{}-option", weights.len() - index)).collect();
             let names: Vec<&str> = options.iter().map(String::as_str).collect();
-            let probabilities: serde_json::Map<String, Value> =
-                options.iter().zip(&weights).map(|(id, weight)| (id.clone(), json!(weight))).collect();
+            let total: f64 = weights.iter().sum();
+            let probabilities: serde_json::Map<String, Value> = options
+                .iter()
+                .zip(&weights)
+                .map(|(id, weight)| (id.clone(), json!(weight / total)))
+                .collect();
             let status = read_answer(
                 &choice(&names),
                 &decode(json!({ "type": "choice", "choice": options[0], "probabilities": probabilities })),
@@ -1037,11 +1144,36 @@ mod tests {
             let Some(Answer::Choice { probabilities, .. }) = status.answer() else {
                 panic!("expected a choice answer, got {status:?}");
             };
-            let total: f64 = weights.iter().sum();
             prop_assert!((probabilities.iter().sum::<f64>() - 1.0).abs() < 1e-6);
             for (probability, weight) in probabilities.iter().zip(&weights) {
                 prop_assert!((probability - weight / total).abs() < 1e-6);
             }
+        }
+
+        /// A choice answer that leaves an option out is never renormalised into certainty.
+        #[test]
+        fn a_choice_missing_an_option_is_unavailable(
+            weights in proptest::collection::vec(0.001f64..1.0, 3..12),
+            dropped in 0usize..12,
+        ) {
+            let options: Vec<String> =
+                (0..weights.len()).map(|index| format!("option-{index}")).collect();
+            let names: Vec<&str> = options.iter().map(String::as_str).collect();
+            let total: f64 = weights.iter().sum();
+            let dropped = dropped % weights.len();
+            let probabilities: serde_json::Map<String, Value> = options
+                .iter()
+                .zip(&weights)
+                .enumerate()
+                .filter(|(index, _)| *index != dropped)
+                .map(|(_, (id, weight))| (id.clone(), json!(weight / total)))
+                .collect();
+            let status = read_answer(
+                &choice(&names),
+                &decode(json!({ "type": "choice", "choice": options[0], "probabilities": probabilities })),
+                GEMINI_DECISION_DEFAULT,
+            );
+            prop_assert!(matches!(status, AnswerStatus::Unavailable { .. }), "{status:?}");
         }
     }
 
@@ -1074,6 +1206,52 @@ mod tests {
         let kind = |model| read_answer(&question, &answer, model).confidence().map(|c| c.kind);
         assert_eq!(kind("gemini-decision-2"), Some(ConfidenceKind::SpreadAware));
         assert_eq!(kind("gemini-decision-1"), Some(ConfidenceKind::MaxProbability));
+        assert_eq!(kind("models/gemini-decision-1"), Some(ConfidenceKind::MaxProbability));
+    }
+
+    #[test]
+    fn a_decision_2_score_without_confidence_is_unavailable() {
+        let question =
+            NamedQuestion::new("urgency", "How urgent?", QuestionKind::score(["a", "b"]));
+        let answer = decode(json!({
+            "type": "score", "score": 0.8, "probabilities": { "0": 0.2, "1": 0.8 }
+        }));
+        let status = read_answer(&question, &answer, "gemini-decision-2");
+        assert!(matches!(status, AnswerStatus::Unavailable { .. }), "{status:?}");
+        // Decision 1's confidence is the top probability, which the answer itself gives.
+        assert_eq!(
+            read_answer(&question, &answer, "gemini-decision-1").confidence(),
+            Some(Confidence::new(0.8, ConfidenceKind::MaxProbability))
+        );
+    }
+
+    #[test]
+    fn partial_and_shifted_score_distributions_are_unavailable() {
+        let question =
+            NamedQuestion::new("urgency", "How urgent?", QuestionKind::score(["a", "b", "c"]));
+        for probabilities in [
+            json!({ "0": 0.5 }),
+            // A one-based server: level 3 is unknown and level 0 is missing.
+            json!({ "1": 0.2, "2": 0.3, "3": 0.5 }),
+            json!({ "0": 0.6, "1": 0.6, "2": 0.6 }),
+        ] {
+            let answer = decode(json!({
+                "type": "score", "score": 1.0, "confidence": 0.7, "probabilities": probabilities
+            }));
+            let status = read_answer(&question, &answer, "gemini-decision-2");
+            assert!(matches!(status, AnswerStatus::Unavailable { .. }), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn the_google_cloud_location_is_the_clients() {
+        assert_eq!(cloud_location(Some("us"), " US ").unwrap(), "us");
+        for (client, asked) in
+            [(None, "us"), (Some("global"), "us"), (Some("us-central1"), "us-central1")]
+        {
+            let error = cloud_location(client, asked).unwrap_err();
+            assert_eq!(error.code, "model.gemini_decisions.location", "{client:?} {asked}");
+        }
     }
 
     #[test]

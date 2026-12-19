@@ -1323,15 +1323,16 @@ impl GeminiBuilder {
         Ok(self)
     }
 
-    /// Set the Google Cloud project and location for Vertex AI.
+    /// Set the Google Cloud project and location for Vertex AI. The location is trimmed and
+    /// lowercased, so `" US "` selects the `us` multi-region host.
     #[cfg(feature = "vertex")]
     pub fn with_google_cloud<P: Into<String>, L: Into<String>>(
         mut self,
         project_id: P,
         location: L,
     ) -> Self {
-        self.google_cloud =
-            Some(GoogleCloudConfig { project_id: project_id.into(), location: location.into() });
+        let location = location.into().trim().to_ascii_lowercase();
+        self.google_cloud = Some(GoogleCloudConfig { project_id: project_id.into(), location });
         self
     }
 
@@ -1604,6 +1605,22 @@ impl Gemini {
     /// ```
     pub fn endpoint(&self) -> Option<&str> {
         self.client.backend.endpoint()
+    }
+
+    /// The Google Cloud location of a client built with `with_google_cloud`, lowercase, such
+    /// as `global`, `us` or `us-central1`; `None` for an AI Studio client.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_gemini::Gemini;
+    ///
+    /// let client = Gemini::new("api-key")?;
+    /// assert_eq!(client.google_cloud_location(), None);
+    /// # Ok::<(), adk_gemini::ClientError>(())
+    /// ```
+    pub fn google_cloud_location(&self) -> Option<String> {
+        self.client.backend.google_cloud_location()
     }
 
     /// Start building a content generation request
@@ -2218,6 +2235,21 @@ mod client_tests {
             let endpoint = config.endpoint();
             assert_eq!(endpoint, format!("https://aiplatform.{location}.rep.googleapis.com"));
             assert!(!endpoint.contains(&format!("{location}-aiplatform")));
+        }
+    }
+
+    #[test]
+    fn a_google_cloud_location_is_trimmed_and_lowercased() {
+        for (location, endpoint) in [
+            (" US ", "https://aiplatform.us.rep.googleapis.com"),
+            ("Eu", "https://aiplatform.eu.rep.googleapis.com"),
+            ("US-Central1", "https://us-central1-aiplatform.googleapis.com"),
+        ] {
+            let config = super::GeminiBuilder::new("api-key")
+                .with_google_cloud("my-project", location)
+                .google_cloud
+                .unwrap();
+            assert_eq!(config.endpoint(), endpoint, "{location:?}");
         }
     }
 }

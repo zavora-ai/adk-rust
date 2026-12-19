@@ -140,6 +140,8 @@ pub mod azure_ai;
 pub mod bedrock;
 /// Curated provider model catalog, lifecycle metadata, and recommended defaults.
 pub mod catalog;
+#[cfg(any(feature = "openai", feature = "gemini-decisions", feature = "systemone"))]
+mod decision_answers;
 #[cfg(feature = "deepseek")]
 pub mod deepseek;
 #[cfg(any(
