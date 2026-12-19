@@ -897,6 +897,29 @@ messages. Neither model accepts images in an assistant message.
 Both errors carry the usage DeepSeek reported for the call (`AdkError::usage_metadata`), priced
 from the catalog, so the run budget and the spend ledger count it.
 
+### Structured output
+
+`GenerateContentConfig::response_schema` turns on DeepSeek's JSON Output on Chat Completions:
+`response_format: {"type": "json_object"}`, with the schema in a system message when the prompt
+does not mention JSON. Chat Completions guarantees valid JSON, not the schema; when DeepSeek
+cannot complete valid JSON it returns spaces with `finish_reason: "stop"`, and
+`DeepSeekClient` fails that reply with `model.deepseek.blank_json_output`, a retryable
+`Unavailable` that carries the billed usage.
+
+DeepSeek's Responses endpoint enforces the schema itself. `OpenAIResponsesClient` (feature
+`openai`) sends `response_schema` there as `text.format: {"type": "json_schema", "strict": true}`:
+
+```rust
+use adk_rust::model::openai::{OpenAIResponsesClient, OpenAIResponsesConfig};
+
+fn build() -> anyhow::Result<OpenAIResponsesClient> {
+    let api_key = std::env::var("DEEPSEEK_API_KEY")?;
+    Ok(OpenAIResponsesClient::new(
+        OpenAIResponsesConfig::new(api_key, "deepseek-flash").with_base_url("https://api.deepseek.com"),
+    )?)
+}
+```
+
 ### Request options
 
 | Option | Set with | Sent |

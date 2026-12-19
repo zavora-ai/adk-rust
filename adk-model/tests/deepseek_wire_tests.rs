@@ -628,3 +628,85 @@ async fn a_requested_title_returns_in_provider_metadata() {
     assert_eq!(title, Some(&json!("Paris weather")));
     assert_eq!(text(&responses), "Sunny.");
 }
+
+fn json_request() -> LlmRequest {
+    let mut request = ask("deepseek-flash");
+    request.config = Some(adk_core::GenerateContentConfig {
+        response_schema: Some(json!({
+            "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]
+        })),
+        ..Default::default()
+    });
+    request
+}
+
+/// DeepSeek replaces JSON Output it cannot complete with spaces and `finish_reason: "stop"`;
+/// the client fails that reply as retryable, with the billed usage.
+#[tokio::test]
+async fn a_blank_json_output_reply_fails_retryably_with_its_usage() {
+    let server =
+        server_answering(ResponseTemplate::new(200).set_body_json(completion("   \n ", "stop")))
+            .await;
+    let client = client(&server, DeepSeekConfig::v4_flash("key"));
+    let (responses, error) = collect(&client, json_request(), false).await;
+    let error = error.expect("a blank reply fails");
+    assert!(responses.is_empty());
+    assert_eq!(error.code, "model.deepseek.blank_json_output");
+    assert!(error.is_retryable());
+    assert_eq!(billed(&error), (40, 12, 52, true));
+
+    // Streamed, the usage trailer after the finish chunk is kept.
+    let usage = json!({"prompt_tokens": 40, "completion_tokens": 12, "total_tokens": 52});
+    let body = sse(&[
+        chunk(json!({"role": "assistant", "content": "  "}), Value::Null),
+        chunk(json!({"content": " "}), json!("stop")),
+        json!({"id": "c1", "object": "chat.completion.chunk", "created": 0,
+               "model": "deepseek-flash", "choices": [], "usage": usage}),
+    ]);
+    let server = server_answering(event_stream(body)).await;
+    let client = self::client(&server, DeepSeekConfig::v4_flash("key"));
+    let (_, error) = collect(&client, json_request(), true).await;
+    let error = error.expect("a blank streamed reply fails");
+    assert_eq!(error.code, "model.deepseek.blank_json_output");
+    assert_eq!(billed(&error), (40, 12, 52, true));
+
+    // Without JSON Output, an empty reply is the model's answer.
+    let server =
+        server_answering(ResponseTemplate::new(200).set_body_json(completion("", "stop"))).await;
+    let client = self::client(&server, DeepSeekConfig::v4_flash("key"));
+    let (_, error) = collect(&client, ask("deepseek-flash"), false).await;
+    assert!(error.is_none(), "{error:?}");
+}
+
+/// `OpenAIResponsesClient` on DeepSeek's Responses endpoint sends a response schema as
+/// `text.format` `json_schema`, the path that enforces it.
+#[cfg(feature = "openai")]
+#[tokio::test]
+async fn the_responses_endpoint_receives_the_schema_as_json_schema() {
+    use adk_model::openai::{OpenAIResponsesClient, OpenAIResponsesConfig};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "resp_1", "object": "response", "created_at": 0, "status": "completed",
+            "model": "deepseek-flash",
+            "output": [{
+                "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": "{\"city\":\"Paris\"}", "annotations": []}]
+            }],
+            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+        })))
+        .mount(&server)
+        .await;
+    let client = OpenAIResponsesClient::new(
+        OpenAIResponsesConfig::new("key", "deepseek-flash").with_base_url(server.uri()),
+    )
+    .expect("client builds");
+    let mut stream = client.generate_content(json_request(), false).await.expect("sent");
+    while stream.next().await.is_some() {}
+
+    let body = sent_body(&server).await;
+    assert_eq!(body["text"]["format"]["type"], "json_schema");
+    assert_eq!(body["text"]["format"]["schema"]["properties"], json!({"city": {"type": "string"}}));
+}

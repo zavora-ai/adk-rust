@@ -24,9 +24,12 @@
 //!   `extensions["deepseek"]["title"]`, returned in `provider_metadata["deepseek"]["title"]`
 //! - **Prefix Caching**: Automatic disk-based KV cache (server-side, zero config)
 //! - **JSON Output**: `GenerateContentConfig::response_schema` turns on DeepSeek's
-//!   JSON Output (`response_format: {"type": "json_object"}`), which guarantees
-//!   syntactically valid JSON. DeepSeek has no `json_schema` mode, so the schema
-//!   itself is enforced by the agent's validation rather than by the provider
+//!   JSON Output (`response_format: {"type": "json_object"}`). Chat Completions has no
+//!   `json_schema` mode, so the schema itself is enforced by the agent's validation; a reply
+//!   DeepSeek blanked, which it sends in place of invalid JSON, fails with the retryable
+//!   `model.deepseek.blank_json_output`. For schema enforcement by the provider, use
+//!   `OpenAIResponsesClient` (feature `openai`) on `https://api.deepseek.com`, which sends the
+//!   schema as `text.format: {"type": "json_schema"}`
 //! - **Anthropic API**: Compatible endpoint at `https://api.deepseek.com/anthropic`
 //!
 //! # V4 Quick Start

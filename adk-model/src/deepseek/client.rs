@@ -35,6 +35,8 @@ const EFFORT_UNSUPPORTED: &str = "model.deepseek.effort_unsupported";
 const TOOL_CHOICE_IN_THINKING: &str = "model.deepseek.tool_choice_in_thinking_mode";
 /// A `tool_choice` DeepSeek cannot express, or one naming an undeclared tool.
 const TOOL_CHOICE_UNSUPPORTED: &str = "model.deepseek.tool_choice_unsupported";
+/// A JSON Output reply DeepSeek blanked: it replaces invalid JSON with spaces.
+const BLANK_JSON_OUTPUT: &str = "model.deepseek.blank_json_output";
 /// An end-user identifier DeepSeek's `user_id` does not accept.
 const INVALID_USER_ID: &str = "model.deepseek.invalid_user_id";
 /// The longest `user_id` DeepSeek accepts, in bytes.
@@ -76,6 +78,22 @@ fn insufficient_resources(usage: Option<&Value>, model: &str) -> AdkError {
     .with_provider("deepseek");
     let error =
         crate::error_metadata::with_code(error, Some(convert::INSUFFICIENT_SYSTEM_RESOURCE));
+    with_billed_usage(error, usage, model)
+}
+
+/// A JSON Output reply that came back blank, with `finish_reason: "stop"`. DeepSeek replaces
+/// JSON it could not complete with spaces, so the call is retryable; the error carries the
+/// usage DeepSeek billed for it.
+fn blank_json_output(usage: Option<&Value>, model: &str) -> AdkError {
+    let error = AdkError::new(
+        ErrorComponent::Model,
+        ErrorCategory::Unavailable,
+        BLANK_JSON_OUTPUT,
+        "DeepSeek returned blank content for a JSON Output request (response_format \
+         json_object), which it sends in place of invalid JSON; retry the request, or use \
+         OpenAIResponsesClient on https://api.deepseek.com for json_schema enforcement",
+    )
+    .with_provider("deepseek");
     with_billed_usage(error, usage, model)
 }
 
@@ -301,11 +319,10 @@ impl DeepSeekClient {
             .flat_map(|content| convert::content_to_messages(content, images_beyond_user))
             .collect();
 
-        // DeepSeek's structured-output contract is JSON Output: `response_format`
-        // accepts only `{"type": "json_object"}` — there is no `json_schema` mode —
-        // and the API requires the word "json" to appear in the system or user
-        // prompt, otherwise it can return empty content.
-        // https://api-docs.deepseek.com/guides/json_mode
+        // Chat Completions' structured-output contract is JSON Output: `response_format`
+        // accepts only `{"type": "json_object"}` (`json_schema` is on the Responses endpoint),
+        // and the API requires the word "json" in the system or user prompt, otherwise it can
+        // return empty content. https://api-docs.deepseek.com/guides/json_mode
         let response_format = match request.config.as_ref().and_then(|c| c.response_schema.as_ref())
         {
             Some(schema) => {
@@ -586,6 +603,7 @@ impl Llm for DeepSeekClient {
         let client = self.client.clone();
         let retry_config = self.retry_config.clone();
         let model = self.config.model.clone();
+        let json_output = chat_request.response_format.is_some();
         // The API thinks unless the request turns thinking off, so reasoning streams as it
         // arrives; reasoning sent despite `disabled` is held for the final chunk.
         let thinking_enabled = chat_request
@@ -656,6 +674,8 @@ impl Llm for DeepSeekClient {
                 let mut reasoning_buffer = String::new();
                 // What the safety check blocked, reported on the final chunk.
                 let mut refusal = String::new();
+                // Whether any answer text arrived, for a JSON Output reply DeepSeek blanked.
+                let mut answered = false;
                 // A finished generation that fails the call, raised once its usage is read.
                 let mut rejected: Option<AdkError> = None;
 
@@ -705,6 +725,10 @@ impl Llm for DeepSeekClient {
                                             if let Some(blocked) = &delta.refusal {
                                                 refusal.push_str(blocked);
                                             }
+                                            answered |= delta
+                                                .content
+                                                .as_deref()
+                                                .is_some_and(|text| !text.trim().is_empty());
                                             // Accumulate reasoning content
                                             if let Some(reasoning) = &delta.reasoning_content
                                                 && !reasoning.is_empty() {
@@ -761,6 +785,15 @@ impl Llm for DeepSeekClient {
                                             if choice.finish_reason.as_deref() == Some(convert::INSUFFICIENT_SYSTEM_RESOURCE) {
                                                 // A usage trailer may still follow; the error carries it.
                                                 rejected = Some(insufficient_resources(chunk_response.usage.as_ref(), &model));
+                                                continue;
+                                            }
+                                            if json_output
+                                                && !answered
+                                                && tool_call_accumulators.is_empty()
+                                                && choice.finish_reason.as_deref() == Some("stop")
+                                            {
+                                                // A usage trailer may still follow; the error carries it.
+                                                rejected = Some(blank_json_output(chunk_response.usage.as_ref(), &model));
                                                 continue;
                                             }
                                             let interrupted = choice.finish_reason.as_deref() == Some(convert::ABORTED);
@@ -889,8 +922,20 @@ impl Llm for DeepSeekClient {
                 {
                     Err(insufficient_resources(chat_response.usage.as_ref(), &model))?;
                 }
+                let response = convert::from_response(&chat_response);
+                let blank = response.content.as_ref().is_none_or(|content| {
+                    !content.has_function_calls()
+                        && content.parts.iter().filter_map(Part::text).all(|text| text.trim().is_empty())
+                });
+                if json_output
+                    && blank
+                    && chat_response.choices.first().and_then(|choice| choice.finish_reason.as_deref())
+                        == Some("stop")
+                {
+                    Err(blank_json_output(chat_response.usage.as_ref(), &model))?;
+                }
 
-                yield convert::from_response(&chat_response);
+                yield response;
             }
         };
 
