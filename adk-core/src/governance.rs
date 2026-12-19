@@ -3183,6 +3183,7 @@ impl AuditedCall<'_, '_> {
             origin: self.origin,
             function_call_id: Some(self.function_call_id),
             durable_run_id: self.gate.run_config.durable_run_id.as_deref(),
+            ..PolicyCall::default()
         };
         evaluate_policy(self.gate, self.tool_name, args, self.effect, call).await
     }
@@ -4316,6 +4317,7 @@ impl BuiltinToolGovernor {
             origin: Some(&origin),
             function_call_id: None,
             durable_run_id: gate.run_config.durable_run_id.as_deref(),
+            ..PolicyCall::default()
         };
         let approval_reason = match evaluate_policy(gate, name, &args, effect, call).await {
             PolicyDecision::Allow => return Ok(None),

@@ -555,13 +555,8 @@ fn with_transport(
                             .map_err(|error| OpenAIError::JSONDeserialize(error, body_text))?;
                         // Placeholders become the JSON they carry before an adapter sees the body.
                         let spliced = wire::splice_raw(&mut value);
-                        let customized = spliced || uses_max_reasoning || adapter.is_some();
-                        customize_body(
-                            &mut value,
-                            uses_max_reasoning,
-                            adapter.as_ref(),
-                            request.headers_mut(),
-                        )?;
+                        let customized = spliced || adapter.is_some();
+                        customize_body(&mut value, adapter.as_ref(), request.headers_mut())?;
                         streaming.store(
                             value.get("stream").and_then(serde_json::Value::as_bool) == Some(true),
                             std::sync::atomic::Ordering::Relaxed,
@@ -974,40 +969,20 @@ fn add_open_responses_defaults(value: &mut serde_json::Value, message_status: &s
     }
 }
 
-/// Edits a generation body as every transport sends it: `max` effort restored from the SDK's
-/// `xhigh`, then the request adapter. HTTP runs it on each attempt, the WebSocket once.
+/// Edits a generation body as every transport sends it: the request adapter. The body already
+/// names the reasoning effort sent, `max` included ([`responses_convert::request_body`]).
+/// HTTP runs it on each attempt, the WebSocket once.
 fn customize_body(
     value: &mut serde_json::Value,
-    uses_max_reasoning: bool,
     adapter: Option<&super::RequestAdapter>,
     headers: &mut reqwest::header::HeaderMap,
 ) -> Result<(), async_openai::error::OpenAIError> {
-    if uses_max_reasoning {
-        set_max_reasoning_effort(value)?;
-    }
     if let Some(adapter) = adapter {
         adapter(value, headers).map_err(|_| {
             async_openai::error::OpenAIError::InvalidArgument(
                 "Responses request customization failed".into(),
             )
         })?;
-    }
-    Ok(())
-}
-
-pub(super) fn set_max_reasoning_effort(
-    value: &mut serde_json::Value,
-) -> Result<(), async_openai::error::OpenAIError> {
-    let reasoning =
-        value.get_mut("reasoning").and_then(serde_json::Value::as_object_mut).ok_or_else(|| {
-            async_openai::error::OpenAIError::InvalidArgument(
-                "max reasoning requires a Responses reasoning object".to_string(),
-            )
-        })?;
-    // `max` travels as `xhigh` through the SDK's types; a request that chose its own level
-    // (spec 3.1 §7.23) keeps it.
-    if reasoning.get("effort").and_then(serde_json::Value::as_str) == Some("xhigh") {
-        reasoning.insert("effort".to_string(), serde_json::Value::String("max".to_string()));
     }
     Ok(())
 }
@@ -1137,18 +1112,46 @@ impl Llm for OpenAIResponsesClient {
         request: LlmRequest,
         stream: bool,
     ) -> Result<LlmResponseStream, AdkError> {
-        let responses = self.generate(request, stream).await;
-        let Some(provider) = self.provider_name.clone() else {
-            return responses;
-        };
-        let responses = responses.map_err(|error| error.with_provider(provider.clone()))?;
+        // The API bills audio by duration inside `input_tokens`; the rate card states how many
+        // of them the request's audio is, so the receipt can count them as audio.
+        let audio_millis = responses_convert::request_audio_millis(&request);
+        let audio_tokens = (audio_millis > 0)
+            .then(|| {
+                crate::pricing::PricingCatalog::standard()
+                    .rate_card(
+                        Some(self.provider_name.as_deref().unwrap_or("openai")),
+                        &self.model,
+                    )?
+                    .audio_input_tokens(audio_millis)
+            })
+            .flatten()
+            .and_then(|tokens| i32::try_from(tokens).ok());
+        let provider = self.provider_name.clone();
+        if provider.is_none() && audio_tokens.is_none() {
+            return self.generate(request, stream).await;
+        }
+        let responses = self.generate(request, stream).await.map_err(|error| match &provider {
+            Some(provider) => error.with_provider(provider.clone()),
+            None => error,
+        })?;
         Ok(Box::pin(responses.map(move |item| match item {
-            // Opaque items replay only to the provider that decoded them.
             Ok(mut response) => {
-                responses_convert::own_opaque_items(&mut response, &provider);
+                // Opaque items replay only to the provider that decoded them.
+                if let Some(provider) = &provider {
+                    responses_convert::own_opaque_items(&mut response, provider);
+                }
+                if let (Some(tokens), Some(usage)) =
+                    (audio_tokens, response.usage_metadata.as_mut())
+                    && usage.audio_input_token_count.is_none()
+                {
+                    usage.audio_input_token_count = Some(tokens.min(usage.prompt_token_count));
+                }
                 Ok(response)
             }
-            Err(error) => Err(error.with_provider(provider.clone())),
+            Err(error) => Err(match &provider {
+                Some(provider) => error.with_provider(provider.clone()),
+                None => error,
+            }),
         })))
     }
 }
@@ -1172,13 +1175,9 @@ impl OpenAIResponsesClient {
         // Responses are priced under the provider that bills them.
         let billed_by = self.provider_name.as_deref().unwrap_or("openai");
 
-        let create_request = responses_convert::build_create_response_with(
-            &self.model,
-            &request,
-            &self.request_defaults(),
-        )?;
-        let background = create_request.background == Some(true);
-        let mut body = responses_convert::request_body(&create_request, &request)?;
+        let mut body =
+            responses_convert::request_body(&self.model, &request, &self.request_defaults())?;
+        let background = body.get("background") == Some(&serde_json::Value::Bool(true));
 
         let native_tools = responses_convert::request_uses_native_tools(&request);
 
@@ -1190,13 +1189,8 @@ impl OpenAIResponsesClient {
             // The WebSocket frame carries the body HTTP would send; its headers were fixed at
             // the handshake, so header edits by the adapter do not apply.
             let mut frame = body.clone();
-            customize_body(
-                &mut frame,
-                matches!(self.reasoning_effort, Some(OpenAIReasoningEffort::Max)),
-                self.adapter.as_ref(),
-                &mut self.default_headers.clone(),
-            )
-            .map_err(map_openai_error)?;
+            customize_body(&mut frame, self.adapter.as_ref(), &mut self.default_headers.clone())
+                .map_err(map_openai_error)?;
             match websocket.send_body(frame).await {
                 Ok(response_stream) => {
                     return Ok(crate::usage_tracking::with_priced_usage_tracking(
@@ -1671,15 +1665,24 @@ mod tests {
     }
 
     #[test]
-    fn max_reasoning_rewrites_the_responses_wire_value() {
-        let mut body = serde_json::json!({
-            "model": "gpt-5.6-terra",
-            "reasoning": {"effort": "xhigh"}
-        });
+    fn max_reasoning_is_the_wire_value_and_a_requested_xhigh_stays_xhigh() {
+        let client = OpenAIResponsesClient::new_with_reasoning_effort(
+            OpenAIResponsesConfig::new("key", "gpt-5.6-terra"),
+            OpenAIReasoningEffort::Max,
+        )
+        .unwrap();
+        let mut request =
+            adk_core::LlmRequest::new("gpt-5.6-terra", vec![adk_core::Content::new("user")]);
+        let body = |request: &adk_core::LlmRequest| {
+            responses_convert::request_body("gpt-5.6-terra", request, &client.request_defaults())
+                .unwrap()
+        };
+        assert_eq!(body(&request)["reasoning"]["effort"], "max");
 
-        set_max_reasoning_effort(&mut body).expect("max reasoning should be applied");
-
-        assert_eq!(body["reasoning"]["effort"], "max");
+        adk_core::RequestOptions::new()
+            .with_effort(adk_core::EffortLevel::XHigh)
+            .apply_to_request(&mut request);
+        assert_eq!(body(&request)["reasoning"]["effort"], "xhigh");
     }
 
     #[test]

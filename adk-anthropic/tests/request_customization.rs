@@ -199,6 +199,120 @@ async fn fallback_stream_decodes_handoff_markers() {
     assert!(request.to_ascii_lowercase().contains("accept: text/event-stream\r\n"));
 }
 
+#[tokio::test]
+async fn budget_thinking_sends_temperature_one_only_before_2026_10_21() {
+    for (version, temperature) in
+        [("2023-06-01", Some(serde_json::json!(1.0))), ("2026-10-21", None)]
+    {
+        let (base_url, server) = serve_once("application/json", STANDARD_RESPONSE).await;
+        let client = Anthropic::new(Some("test-key".to_string()))
+            .unwrap()
+            .with_api_version(version)
+            .unwrap()
+            .with_base_url(base_url)
+            .unwrap();
+        let params = MessageCreateParams::simple("hello", KnownModel::ClaudeHaiku45)
+            .with_thinking(adk_anthropic::ThinkingConfig::enabled(1024));
+        client.send(params).await.unwrap();
+
+        let body = request_body(&server.await.unwrap());
+        assert_eq!(body.get("temperature").cloned(), temperature, "{version}");
+    }
+}
+
+#[tokio::test]
+async fn a_raw_body_reaches_the_wire_unchanged_and_returns_the_typed_message() {
+    let (base_url, server) = serve_once("application/json", STANDARD_RESPONSE).await;
+    let client =
+        Anthropic::new(Some("test-key".to_string())).unwrap().with_base_url(base_url).unwrap();
+    let body = serde_json::json!({
+        "model": "claude-sonnet-5-5",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hello"}],
+        "tools": [{"type": "future_tool_20270101", "name": "future", "knob": {"level": 3}}],
+        "unmodelled_field": {"kept": true},
+        "stream": true
+    });
+
+    let message = client.send_raw(body.clone()).await.unwrap();
+    assert_eq!(message.id, "msg_test");
+
+    let request = server.await.unwrap();
+    let mut expected = body;
+    expected["stream"] = serde_json::Value::Bool(false);
+    assert_eq!(request_body(&request), expected);
+    assert_eq!(request_header(&request, "x-api-key"), Some("test-key"));
+    assert_eq!(request_header(&request, "anthropic-beta"), None);
+}
+
+#[tokio::test]
+async fn a_raw_stream_sets_stream_and_accept_and_decodes_events() {
+    const RESPONSE: &str = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_raw\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+    let (base_url, server) = serve_once("text/event-stream", RESPONSE).await;
+    let client =
+        Anthropic::new(Some("test-key".to_string())).unwrap().with_base_url(base_url).unwrap();
+    let body = serde_json::json!({
+        "model": "claude-sonnet-5-5",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hello"}],
+        "tools": [{"type": "future_tool_20270101", "name": "future"}]
+    });
+
+    let events: Vec<_> = client.stream_raw(body.clone()).await.unwrap().collect().await;
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(Result::is_ok));
+
+    let request = server.await.unwrap();
+    let mut expected = body;
+    expected["stream"] = serde_json::Value::Bool(true);
+    assert_eq!(request_body(&request), expected);
+    assert_eq!(request_header(&request, "accept"), Some("text/event-stream"));
+}
+
+#[tokio::test]
+async fn raw_replacement_headers_are_sent_exactly() {
+    let (base_url, server) = serve_once("application/json", STANDARD_RESPONSE).await;
+    let client =
+        Anthropic::new(Some("test-key".to_string())).unwrap().with_base_url(base_url).unwrap();
+    let mut headers = client.default_headers_for_request();
+    headers.insert("anthropic-beta", HeaderValue::from_static("custom-beta"));
+    let body = serde_json::json!({
+        "model": "claude-sonnet-5-5",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hello"}]
+    });
+
+    client.send_raw_with_headers(body, headers).await.unwrap();
+
+    let request = server.await.unwrap();
+    assert_eq!(request_header(&request, "anthropic-beta"), Some("custom-beta"));
+}
+
+#[tokio::test]
+async fn a_raw_body_that_is_not_an_object_or_is_over_the_limit_is_refused_before_sending() {
+    let client = Anthropic::new(Some("test-key".to_string()))
+        .unwrap()
+        .with_base_url("http://127.0.0.1:9".to_string())
+        .unwrap();
+
+    let error = client.send_raw(serde_json::json!(["not", "an", "object"])).await.unwrap_err();
+    assert!(matches!(error, adk_anthropic::Error::Validation { .. }), "{error:?}");
+
+    // Any base URL other than the first-party API is held to the 32 MB platform limit.
+    let body = serde_json::json!({
+        "model": "claude-sonnet-5-5",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "x".repeat(33 * 1024 * 1024)}]
+    });
+    let error = client.stream_raw(body).await.err().expect("an oversized body is refused");
+    assert!(error.to_string().contains("request limit of 33554432"), "{error}");
+}
+
 fn request_header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
     request.lines().find_map(|line| {
         let (key, value) = line.split_once(':')?;

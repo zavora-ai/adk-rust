@@ -191,3 +191,37 @@ impl adk_core::conformance::ConsentStoreHarness for FileDatabase {
 mod consent_store {
     adk_core::consent_store_conformance_tests!(harness = super::FileDatabase::new());
 }
+
+#[async_trait]
+impl adk_core::conformance::TurnJournalHarness for FileDatabase {
+    async fn open(&self) -> Arc<dyn adk_core::TurnJournal> {
+        let journal = adk_session::SqliteTurnJournal::new(&self.url()).await.expect("SQLite opens");
+        journal.migrate().await.expect("turn journal schema migrates");
+        Arc::new(journal)
+    }
+}
+
+mod turn_journal {
+    adk_core::turn_journal_conformance_tests!(harness = super::FileDatabase::new());
+}
+
+#[async_trait]
+impl adk_core::conformance::BudgetLedgerHarness for FileDatabase {
+    async fn open(
+        &self,
+        setup: adk_core::conformance::BudgetLedgerSetup,
+    ) -> Arc<dyn adk_core::BudgetLedger> {
+        let ledger = adk_session::SqliteBudgetLedger::new(&self.url())
+            .await
+            .expect("SQLite opens")
+            .with_ceilings(setup.ceilings)
+            .with_reservation_ttl(setup.reservation_ttl)
+            .with_clock(setup.clock);
+        ledger.migrate().await.expect("budget schema migrates");
+        Arc::new(ledger)
+    }
+}
+
+mod budget_ledger {
+    adk_core::budget_ledger_conformance_tests!(harness = super::FileDatabase::new());
+}

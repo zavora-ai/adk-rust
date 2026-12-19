@@ -36,15 +36,17 @@ This project is an **unofficial** community-maintained library. It is not affili
 - **Fast mode** — `speed: "fast"` (`SpeedMode::Fast`) on Claude Opus 5.5, Fable 5.2 and Mythos 5.2; research preview on Opus 5. Opus 4.8 has had no fast mode since 2026-11-30
 - **Refusals** — `Message::stop_details` carries the category and explanation of a `refusal` stop, streamed and unary
 - **Request customization** — caller-selected beta headers, bearer auth, API-version overrides, and exact per-request headers
+- **Raw requests** — `send_raw` and `stream_raw` send a `serde_json::Value` body, for fields and tools `MessageCreateParams` does not model yet, and return the typed `Message` and stream events
 - **Advisor tool** — `AdvisorTool20260301` (`ToolUnionParam::Advisor20260301`) declares `advisor_20260301` (beta); the client sends `advisor-tool-2026-03-01` while a request declares it or replays an `advisor_tool_result` block
 - **Server-side fallback** — typed default or explicit safety-refusal routing with fallback-aware responses and SSE events
 - **Batches API** — create, get, results, cancel, delete, list
-- **Files API** — upload, get, delete, list on `Anthropic`; `FilesClient` (`files` feature) adds `upload_file_from_path` and `download_file`, which returns files created by skills or the code execution tool
-- **Skills API** — create, get, update, delete, list
+- **Files API** — upload, get, delete, list on `Anthropic`; the generally available shapes through `list_files_page` (`FilePage`, by page token or up to 100 IDs), `get_file_metadata` and `upload_file_with_expiry` (`expires_in_seconds`, `FileMetadata::expires_at`); `FilesClient` (`files` feature) adds `upload_file_from_path` and `download_file`, which returns files created by skills or the code execution tool, and still sends the `files-api-2025-04-14` beta header
+- **Skills API** — the generally available `Skill` and `SkillVersion`: `create_skill_files` (multipart `files[]`), `create_skill_version`, `retrieve_skill`, `list_skills_page`, `list_skill_versions`, `retrieve_skill_version`, `delete_skill_version`, `delete_skill`; `create_skill`, `get_skill`, `update_skill` and `list_skills` send the beta shapes and are deprecated
 - **Models API** — list and get model metadata with capabilities
 - **Forward compatibility** — a content block, delta, stream event, or stop reason newer than the client parses as an `Unknown` variant holding the raw value instead of failing the response
 - **Token pricing** — per-model cost calculation from `Usage` data
-- **Managed Agents** — client for Claude Managed Agents (agents, environments, sessions, SSE streaming, custom tools, vaults, memory stores, dreams, webhooks, multiagent orchestration), behind the `managed-agents` feature
+- **Managed Agents** — client for Claude Managed Agents (agents with updates and versions, environments, sessions, SSE streaming, custom tools, vaults, memory stores, dreams, deployments and their runs, the self-hosted work queue, webhooks, multiagent orchestration), behind the `managed-agents` feature
+- **Tool versions** — `adk_anthropic::tools` returns the JSON definitions of `web_search_20260318`, `web_fetch_20260318`, `wait_20261101`, `code_execution_20260521` and `memory_20250818` for the raw request path
 
 ## Installation
 
@@ -142,6 +144,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+`send_raw` and `stream_raw` send a JSON body as given, `stream` aside, and return the typed
+response; `send_raw_with_headers` and `stream_raw_with_headers` take an exact header map:
+
+```rust
+use adk_anthropic::Anthropic;
+use serde_json::json;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = Anthropic::new(None)?;
+    let message = client
+        .send_raw(json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": "What changed in Rust 1.95?"}],
+            "tools": [{"type": "web_search_20260318", "name": "web_search"}],
+        }))
+        .await?;
+    println!("{:?}", message.stop_reason);
+    Ok(())
+}
+```
+
 `send_with_betas` and `stream_with_betas` add beta names to one request. For OAuth or an
 Anthropic-compatible gateway, `Anthropic::new_with_auth_token` sends
 `Authorization: Bearer ...` and omits `x-api-key`. `default_headers_for_request` returns the
@@ -204,6 +229,9 @@ fn main() -> Result<(), adk_anthropic::Error> {
 | Unknown SSE event type | Logged at `debug` and surfaced as `MessageStreamEvent::Unknown` with its JSON payload |
 | Unknown content block, delta, or stop reason | Deserialized to `ContentBlock::Unknown`, `ContentBlockDelta::Unknown`, or `StopReason::Unknown` with the raw value; the message still parses |
 | Request validation | Text is capped at 1 MB per message and 100 KB for the system prompt; base64 images at 5 MB and PDFs at 32 MB each; base64 media plus text at 128 MB per request on `api.anthropic.com` and 32 MB on any other base URL |
+| Retries | Up to `with_max_retries` (default 3) for 408, 409, 429, 5xx, timeouts and connection failures; an error response's `x-should-retry: true` or `false` overrides the status |
+| Long server delays | A `retry-after` longer than `with_max_retry_after` (default 60 seconds) returns the error, with `Error::retry_after()`, instead of waiting |
+| API version `2026-10-21` and later | Budget thinking (`ThinkingConfig::Enabled`) is sent without the `temperature: 1.0` earlier versions take, since these versions reject sampling parameters on every model |
 
 ```rust
 use std::time::Duration;

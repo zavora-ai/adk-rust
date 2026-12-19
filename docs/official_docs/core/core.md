@@ -820,6 +820,85 @@ must not quote the value or the input.
 A `TurnJournal` or another store outside `adk-core` builds a `Receipted<T>` with
 `Receipted::new(value, receipts)`, `with_repaired` and `with_replayed`.
 
+### Exactly-once turns
+
+`DecisionTurn::with_journal(journal, scope, turn)` records the turn in a `TurnJournal` (module
+`turn_journal`) under a `TurnKey` — the scope, the turn name and `input_digest` — so a paid turn
+is made once across retries, crashes and restarts. The turn claims its key before the first
+call; `claim` is create-only, so of concurrent runs exactly one gets `TurnClaim::Fresh`.
+
+| Journal answer | The run |
+|----------------|---------|
+| `Fresh` | Calls the model and records the outcome |
+| `Completed` | Returns the recorded value, or the recorded error, with `replayed: true` and no call |
+| `DigestMismatch` | Fails with `decision_turn.digest_mismatch` (`Conflict`): the turn was recorded for other input |
+| `InFlight` | Fails with `decision_turn.in_flight`: `Unavailable` within `DEFAULT_TURN_LEASE` (15 minutes), `Conflict` past it |
+| `Uncertain` | Fails with `decision_turn.uncertain` (`Conflict`) |
+
+| Outcome of a claimed run | Recorded as |
+|--------------------------|-------------|
+| A value | `TurnOutcome::Answered`, with the receipts and repairs |
+| `model.refusal`, `decision_turn.truncated`, `decision_turn.rejected`, `model.policy_stop` | `TurnOutcome::Failed`: repeating the turn would not change it |
+| A request the provider refused before any response — invalid, unauthorized, forbidden, rate-limited, out of budget | Nothing: the claim is released, since the turn did not happen |
+| Any other error | Uncertain: the provider may have answered |
+
+A turn whose process stops between the claim and the record stays in flight. A turn is never
+sent again silently: once the provider's records show what happened, the caller records the
+turn with `TurnJournal::complete` or frees it with `TurnJournal::release`, which never removes a
+completed record. The journal records model turns only — never an approval, a tool call or an
+action-ledger entry. `InMemoryTurnJournal` is process-local; `adk_session::SqliteTurnJournal`
+and `adk_session::PostgresTurnJournal` survive restarts, and every backend passes
+`adk_core::turn_journal_conformance_tests!`.
+
+```rust
+use std::sync::Arc;
+
+use adk_core::{
+    Content, DecisionTurn, InMemoryTurnJournal, Llm, LlmRequest, LlmResponse, LlmResponseStream,
+    Part, Result, TurnJournal, async_trait,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+struct Artwork {
+    title: String,
+}
+
+/// Titles every artwork the same.
+struct Titler;
+
+#[async_trait]
+impl Llm for Titler {
+    fn name(&self) -> &str {
+        "claude-sonnet-5-5"
+    }
+
+    async fn generate_content(&self, _req: LlmRequest, _stream: bool) -> Result<LlmResponseStream> {
+        let response = LlmResponse {
+            content: Some(Content::new("model").with_text(r#"{"title": "Harbour at Dusk"}"#)),
+            turn_complete: true,
+            ..Default::default()
+        };
+        Ok(Box::pin(futures::stream::iter(vec![Ok(response)])))
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let journal: Arc<dyn TurnJournal> = Arc::new(InMemoryTurnJournal::new());
+    let turn = DecisionTurn::<Artwork>::new(Arc::new(Titler), schemars::schema_for!(Artwork))
+        .with_instruction("Title the artwork.")
+        .with_journal(journal, "suave/series-1", "slot-03/title");
+    let input = vec![Part::text_part("A harbour at dusk.")];
+
+    let made = turn.run(input.clone()).await?;
+    let replayed = turn.run(input).await?;
+    assert!(!made.replayed && replayed.replayed);
+    println!("{} (replayed without a call)", replayed.value.title);
+    Ok(())
+}
+```
+
 ```rust
 use std::sync::Arc;
 

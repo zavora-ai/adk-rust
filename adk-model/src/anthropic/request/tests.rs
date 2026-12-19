@@ -295,26 +295,81 @@ async fn invalid_body_prevents_dispatch() {
 }
 
 #[tokio::test]
-async fn unmodeled_field_prevents_dispatch() {
+async fn an_unmodelled_field_is_sent_through_the_raw_path() {
     for streaming in [false, true] {
         let server = MockServer::start().await;
-        let adapter: RequestAdapter = Arc::new(|body, _| {
+        mount(&server, streaming, 1).await;
+        let adapter: RequestAdapter = Arc::new(|body, headers| {
             body["gateway_route"] = json!("fixture");
+            body["messages"][0]["content"][0]["x_trace"] = json!("kept");
             body["temperature"] = Value::Null;
+            headers.insert("x-fixture", HeaderValue::from_static("adapted"));
             Ok(())
         });
-        let error = client(&server)
+        let replies = client(&server)
             .with_request_adapter(adapter)
             .generate_content(request(), streaming)
             .await
             .unwrap()
             .try_collect::<Vec<_>>()
             .await
-            .unwrap_err();
-        assert_eq!(error.code, "model.anthropic.request_adapter");
-        assert_eq!(error.category, ErrorCategory::InvalidInput);
-        assert!(error.message.contains("would be dropped: gateway_route."), "{}", error.message);
-        assert!(server.received_requests().await.unwrap().is_empty());
+            .unwrap();
+        assert!(replies.last().unwrap().turn_complete);
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].headers["x-fixture"], "adapted");
+        assert_eq!(
+            received[0].headers["anthropic-beta"],
+            "fixture-beta,structured-outputs-2025-11-13,context-management-2025-06-27,fast-mode-2026-02-01"
+        );
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(body["gateway_route"], "fixture");
+        assert_eq!(body["messages"][0]["content"][0]["x_trace"], "kept");
+        assert!(body.get("temperature").is_none());
+        assert_eq!(body["stream"], streaming);
+        assert_eq!(body["tools"][0]["name"], "fixture");
+    }
+}
+
+#[tokio::test]
+async fn a_tool_the_typed_parameters_cannot_hold_reaches_the_wire_unchanged() {
+    let future_tool = json!({
+        "type": "future_tool_20270101",
+        "name": "future",
+        "knob": {"level": 3, "modes": ["a", "b"]}
+    });
+    for streaming in [false, true] {
+        let server = MockServer::start().await;
+        mount(&server, streaming, 1).await;
+        let mut request = request();
+        request.config.as_mut().unwrap().extensions.insert(
+            "anthropic".into(),
+            json!({"built_in_tools": [
+                future_tool.clone(),
+                {"type": "web_search_20260209", "name": "web_search", "max_uses": 2}
+            ]}),
+        );
+        client(&server)
+            .generate_content(request, streaming)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        // The modelled tool keeps its place among the typed tools; the other follows them.
+        assert_eq!(tools[0]["type"], "web_search_20260209");
+        assert_eq!(tools[1], future_tool);
+        assert_eq!(body["stream"], streaming);
+        assert_eq!(received[0].headers["x-fixture"], "original");
+        assert_eq!(
+            received[0].headers["accept"],
+            if streaming { "text/event-stream" } else { "application/json" }
+        );
     }
 }
 
@@ -447,7 +502,11 @@ async fn beta_header_can_be_removed() {
         headers.remove("anthropic-beta");
         Ok(())
     });
-    let (_, headers) = prepare(client.inner(), params, &adapter).unwrap();
+    let Outgoing::Typed(_, headers) =
+        prepare(client.inner(), &params, &[], Some(&adapter)).unwrap()
+    else {
+        panic!("a header change keeps the typed parameters");
+    };
     assert!(!headers.contains_key("anthropic-beta"));
 }
 

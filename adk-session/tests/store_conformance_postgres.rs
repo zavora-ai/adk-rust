@@ -210,3 +210,41 @@ mod consent_store {
         harness = super::Postgres,
     );
 }
+
+#[async_trait]
+impl adk_core::conformance::TurnJournalHarness for Postgres {
+    async fn open(&self) -> Arc<dyn adk_core::TurnJournal> {
+        let journal = adk_session::PostgresTurnJournal::from_pool(self.pool().await);
+        journal.migrate().await.expect("turn journal schema migrates");
+        Arc::new(journal)
+    }
+}
+
+mod turn_journal {
+    adk_core::turn_journal_conformance_tests!(
+        #[ignore = "requires a PostgreSQL server at DATABASE_URL"]
+        harness = super::Postgres,
+    );
+}
+
+#[async_trait]
+impl adk_core::conformance::BudgetLedgerHarness for Postgres {
+    async fn open(
+        &self,
+        setup: adk_core::conformance::BudgetLedgerSetup,
+    ) -> Arc<dyn adk_core::BudgetLedger> {
+        let ledger = adk_session::PostgresBudgetLedger::from_pool(self.pool().await)
+            .with_ceilings(setup.ceilings)
+            .with_reservation_ttl(setup.reservation_ttl)
+            .with_clock(setup.clock);
+        ledger.migrate().await.expect("budget schema migrates");
+        Arc::new(ledger)
+    }
+}
+
+mod budget_ledger {
+    adk_core::budget_ledger_conformance_tests!(
+        #[ignore = "requires a PostgreSQL server at DATABASE_URL"]
+        harness = super::Postgres,
+    );
+}

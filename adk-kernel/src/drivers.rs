@@ -48,13 +48,9 @@
 //!    and the decision — after any restart — dispatches the call again, which re-issues it
 //!    with the answers (spec 3.2 §13 Q9).
 
-use std::fmt;
-use std::str::FromStr;
-
-use adk_core::ToolEffect;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{KernelError, Result};
+use crate::error::KernelError;
 
 #[cfg(feature = "drivers")]
 mod launch;
@@ -112,10 +108,12 @@ pub const DRIVER_SOURCE_PREFIX: &str = "driver:";
 
 /// What a driver tool does to the world, as its manifest declares it (spec 3.2 §7.7).
 ///
-/// The manifest's class is the source of truth for the harness policy: a server's own
-/// `readOnlyHint` never grants anything (spec 3.1 I12). A tool the manifest does not list
-/// is [`Other`](Self::Other). [`PublishPublic`](Self::PublishPublic) and
-/// [`Financial`](Self::Financial) are never auto-allowed on any path (K-I9).
+/// This is [`adk_core::EffectClass`], re-exported: the manifest's class is the source of
+/// truth for the harness policy, and a server's own `readOnlyHint` never grants anything
+/// (spec 3.1 I12). A tool the manifest does not list is [`Other`](EffectClass::Other).
+/// [`PublishPublic`](EffectClass::PublishPublic) and [`Financial`](EffectClass::Financial)
+/// are never auto-allowed on any path (K-I9). A class name no class has fails to parse with
+/// [`adk_core::UnknownEffectClass`], which converts into [`KernelError::Config`].
 ///
 /// # Example
 ///
@@ -128,102 +126,11 @@ pub const DRIVER_SOURCE_PREFIX: &str = "driver:";
 /// assert!(EffectClass::Financial.is_never_auto_allowed());
 /// assert_eq!(EffectClass::Read.tool_effect(), adk_core::ToolEffect::ReadOnly);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum EffectClass {
-    /// Reads without changing anything.
-    Read,
-    /// Changes the user's own data on the host or in the service, such as a draft.
-    WriteLocal,
-    /// Schedules something that involves other people, such as a meeting.
-    ScheduleWithOthers,
-    /// Sends something to someone outside, such as an email.
-    SendExternal,
-    /// Publishes something anyone can see.
-    PublishPublic,
-    /// Moves money.
-    Financial,
-    /// Deletes something.
-    Delete,
-    /// Anything else, and every tool the manifest does not list.
-    Other,
-}
+pub use adk_core::EffectClass;
 
-impl EffectClass {
-    /// Every class, in declaration order.
-    pub const ALL: [EffectClass; 8] = [
-        Self::Read,
-        Self::WriteLocal,
-        Self::ScheduleWithOthers,
-        Self::SendExternal,
-        Self::PublishPublic,
-        Self::Financial,
-        Self::Delete,
-        Self::Other,
-    ];
-
-    /// The class's name as a manifest writes it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::WriteLocal => "write_local",
-            Self::ScheduleWithOthers => "schedule_with_others",
-            Self::SendExternal => "send_external",
-            Self::PublishPublic => "publish_public",
-            Self::Financial => "financial",
-            Self::Delete => "delete",
-            Self::Other => "other",
-        }
-    }
-
-    /// The [`ToolEffect`] a driver tool of this class reports: `ReadOnly` for
-    /// [`Read`](Self::Read), `NonIdempotent` for every other class, so a call that changes
-    /// something is never retried and is recorded in the action ledger.
-    pub fn tool_effect(self) -> ToolEffect {
-        match self {
-            Self::Read => ToolEffect::ReadOnly,
-            _ => ToolEffect::NonIdempotent,
-        }
-    }
-
-    /// Whether no mode, standing rule or run-wide approval may allow a call of this class
-    /// without a person deciding it (spec 3.2 K-I9).
-    pub fn is_never_auto_allowed(self) -> bool {
-        matches!(self, Self::PublishPublic | Self::Financial)
-    }
-
-    /// How strictly the harness treats the class: 0 for reads, 1 for changes a standing
-    /// rule may allow, 2 for the classes never auto-allowed. A project manifest may only
-    /// keep or raise a tool's strictness.
-    pub fn strictness(self) -> u8 {
-        match self {
-            Self::Read => 0,
-            Self::PublishPublic | Self::Financial => 2,
-            _ => 1,
-        }
-    }
-}
-
-impl fmt::Display for EffectClass {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for EffectClass {
-    type Err = KernelError;
-
-    fn from_str(text: &str) -> Result<Self> {
-        let normalized = text.trim().to_ascii_lowercase().replace('-', "_");
-        Self::ALL.into_iter().find(|class| class.as_str() == normalized).ok_or_else(|| {
-            KernelError::Config {
-                reason: format!(
-                    "unknown effect class `{text}`; use one of {}",
-                    Self::ALL.map(Self::as_str).join(", ")
-                ),
-            }
-        })
+impl From<adk_core::UnknownEffectClass> for KernelError {
+    fn from(error: adk_core::UnknownEffectClass) -> Self {
+        KernelError::Config { reason: error.to_string() }
     }
 }
 

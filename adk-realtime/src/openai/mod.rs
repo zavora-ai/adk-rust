@@ -28,6 +28,8 @@
 //! }
 //! ```
 
+#[cfg(feature = "openai-live")]
+pub mod live;
 mod model;
 pub mod protocol;
 mod session;

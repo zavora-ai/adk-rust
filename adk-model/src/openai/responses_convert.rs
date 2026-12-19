@@ -5,8 +5,10 @@
 
 use crate::attachment;
 use adk_core::{
-    AdkError, CitationMetadata, CitationSource, Content, ErrorCategory, ErrorComponent,
-    FinishReason, LlmRequest, LlmResponse, OpaqueItem, Part, UsageMetadata,
+    AdkError, CacheTtl, CitationMetadata, CitationSource, CompactionPolicy, ConfigChange, Content,
+    EffortLevel, EffortPolicy, ErrorCategory, ErrorComponent, FinishReason, LlmRequest,
+    LlmResponse, OpaqueItem, Part, ProviderEcho, RequestOptions, ToolChoice, ToolSetChange,
+    UsageMetadata,
 };
 use async_openai::types::responses::{
     Annotation, ApplyPatchToolCallItemParam, ApplyPatchToolCallOutputItemParam, ConversationParam,
@@ -21,12 +23,29 @@ use async_openai::types::responses::{
     Truncation,
 };
 use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 
 use super::config::{OpenAIReasoningEffort, PromptCacheRetention, ReasoningSummary, ServiceTier};
 use super::file_input::SUPPORTED_FILE_MIME_TYPES;
 use super::responses_client::wire::{self, ProjectedItem, Response as Projection};
-use crate::catalog::{CapabilitySupport, RequestParameter};
+use crate::catalog::{CapabilitySupport, ModelCapabilities, RequestParameter};
+
+/// The longest `prompt_cache_key` the Responses API takes.
+const MAX_PROMPT_CACHE_KEY_CHARS: usize = 64;
+/// The longest `safety_identifier` the Responses API takes.
+const MAX_SAFETY_IDENTIFIER_CHARS: usize = 128;
+
+/// The longest audio data URL the Responses API takes, prefix included.
+const MAX_AUDIO_URL_CHARS: usize = 52_428_800;
+/// The most decoded audio one Responses request may carry, history and tool results included.
+const MAX_REQUEST_AUDIO_BYTES: usize = 64 * 1024 * 1024;
+
+/// An `InvalidInput` error of the Responses client, for a request refused before sending.
+fn refuse(code: &'static str, message: String) -> AdkError {
+    AdkError::new(ErrorComponent::Model, ErrorCategory::InvalidInput, code, message)
+        .with_provider("openai-responses")
+}
 
 /// The client settings a request is built under.
 #[derive(Debug, Clone, Copy, Default)]
@@ -48,12 +67,84 @@ pub(super) struct RequestDefaults<'a> {
 ///
 /// Returns an `InvalidInput` error for an audio, video or other unsupported media part, or
 /// for a file URI OpenAI cannot fetch.
+#[cfg(test)]
 pub fn contents_to_input_items(contents: &[Content]) -> Result<Vec<InputItem>, AdkError> {
+    input_items_by_content(contents).map(|(items, _)| items)
+}
+
+/// Converts `contents` to input items, with the number of items converted up to and including
+/// each content, so a cache breakpoint can be placed after any of them.
+fn input_items_by_content(contents: &[Content]) -> Result<(Vec<InputItem>, Vec<usize>), AdkError> {
+    let expanded = crate::tool_result::with_images(contents);
+    // `with_images` keeps every content in order, taking images out of tool results, and
+    // inserts user turns holding those images, which carry no function response.
+    let inserted_turns = matches!(expanded, std::borrow::Cow::Owned(_));
     let mut items = Vec::new();
-    for content in crate::tool_result::with_images(contents).iter() {
+    let mut ends = Vec::with_capacity(contents.len());
+    for content in expanded.iter() {
         items.extend(content_to_input_items(content)?);
+        let original = !inserted_turns
+            || contents.get(ends.len()).is_some_and(|next| {
+                next == content
+                    || content
+                        .parts
+                        .iter()
+                        .any(|part| matches!(part, Part::FunctionResponse { .. }))
+            });
+        if original {
+            ends.push(items.len());
+        }
     }
-    Ok(items)
+    Ok((items, ends))
+}
+
+/// `item` with a `prompt_cache_breakpoint` on its last block that takes one, or `None` when it
+/// has none: an assistant message, a call, or an item carried verbatim.
+fn with_cache_breakpoint(item: &InputItem, breakpoint: &Value) -> Option<InputItem> {
+    // A verbatim item, such as a message carrying audio, is marked in the JSON it carries.
+    let mut placed = json!({"input": [serde_json::to_value(item).ok()?]});
+    wire::splice_raw(&mut placed);
+    let mut value = placed["input"][0].take();
+    let blocks = match value.get("type").and_then(Value::as_str)? {
+        "message" if value.get("role").and_then(Value::as_str) != Some("assistant") => {
+            value.get_mut("content")?
+        }
+        "function_call_output" => value.get_mut("output")?,
+        _ => return None,
+    };
+    if let Some(text) = blocks.as_str() {
+        *blocks =
+            json!([{"type": "input_text", "text": text, "prompt_cache_breakpoint": breakpoint}]);
+    } else {
+        let block = blocks.as_array_mut()?.iter_mut().rev().find(|block| {
+            block.get("type").and_then(Value::as_str).is_some_and(|kind| kind.starts_with("input_"))
+        })?;
+        block.as_object_mut()?.insert("prompt_cache_breakpoint".to_string(), breakpoint.clone());
+    }
+    Some(wire::raw_input_item(&value))
+}
+
+/// The Responses name of a cache TTL: 30 minutes short, 12 hours long.
+fn cache_ttl(ttl: CacheTtl) -> Option<&'static str> {
+    match ttl {
+        CacheTtl::Short => Some("30m"),
+        CacheTtl::Long => Some("12h"),
+        _ => None,
+    }
+}
+
+/// The Responses reasoning effort for a neutral level.
+fn openai_effort(level: EffortLevel) -> Option<OpenAIReasoningEffort> {
+    Some(match level {
+        EffortLevel::None => OpenAIReasoningEffort::None,
+        EffortLevel::Minimal => OpenAIReasoningEffort::Minimal,
+        EffortLevel::Low => OpenAIReasoningEffort::Low,
+        EffortLevel::Medium => OpenAIReasoningEffort::Medium,
+        EffortLevel::High => OpenAIReasoningEffort::High,
+        EffortLevel::XHigh => OpenAIReasoningEffort::XHigh,
+        EffortLevel::Max => OpenAIReasoningEffort::Max,
+        _ => return None,
+    })
 }
 
 /// Where a media part's bytes are.
@@ -64,6 +155,146 @@ enum Media<'a> {
     Reference(&'a str),
 }
 
+/// The `input_audio` block for an audio part: a data URL of inline bytes or of a `data:`
+/// reference, or a Files API ID (`file-...`), with its format. PCM needs its sample rate in
+/// the MIME type, as `audio/pcm;rate=16000`.
+///
+/// # Errors
+///
+/// Returns an `InvalidInput` error coded `model.openai_responses.unsupported_audio_format` for
+/// a format the API does not take or PCM without a rate from 8,000 to 48,000 Hz,
+/// `model.openai_responses.audio_too_large` for a data URL over 50 MiB, and
+/// `model.openai_responses.unsupported_file_uri` for any other reference, which the API does
+/// not fetch.
+fn input_audio(mime_type: &str, media: Media<'_>) -> Result<Value, AdkError> {
+    let mut parameters = mime_type.split(';').map(str::trim);
+    let base = parameters.next().unwrap_or_default().to_ascii_lowercase();
+    let unsupported =
+        |message: String| refuse("model.openai_responses.unsupported_audio_format", message);
+    let format = match base.as_str() {
+        "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => {
+            json!({"type": "audio/wav"})
+        }
+        "audio/mpeg" | "audio/mp3" => json!({"type": "audio/mpeg"}),
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => json!({"type": "audio/mp4"}),
+        "audio/webm" => json!({"type": "audio/webm"}),
+        "audio/ogg" => json!({"type": "audio/ogg"}),
+        "audio/pcm" | "audio/l16" => {
+            let rate = parameters
+                .find_map(|parameter| {
+                    parameter
+                        .strip_prefix("rate=")
+                        .or_else(|| parameter.strip_prefix("sample_rate="))
+                })
+                .and_then(|rate| rate.parse::<u32>().ok())
+                .filter(|rate| (8_000..=48_000).contains(rate))
+                .ok_or_else(|| {
+                    unsupported(format!(
+                        "PCM audio `{mime_type}` names no sample rate from 8,000 to 48,000 Hz; \
+                         give it as `audio/pcm;rate=16000`"
+                    ))
+                })?;
+            json!({"type": "audio/pcm", "sample_rate": rate})
+        }
+        _ => {
+            return Err(unsupported(format!(
+                "OpenAI Responses takes WAV, MP3, MP4, WebM, Ogg or PCM audio, not \
+                 `{mime_type}`; convert the audio first"
+            )));
+        }
+    };
+    let (key, source) = match media {
+        Media::Inline { data, .. } => {
+            ("audio_url", format!("data:{base};base64,{}", attachment::encode_base64(data)))
+        }
+        Media::Reference(reference) if reference.starts_with("file-") => {
+            ("file_id", reference.to_owned())
+        }
+        Media::Reference(reference) if reference.starts_with("data:") => {
+            ("audio_url", reference.to_owned())
+        }
+        Media::Reference(_) => {
+            return Err(refuse(
+                "model.openai_responses.unsupported_file_uri",
+                "OpenAI Responses fetches no audio URL; upload the audio to the Files API and \
+                 give its `file-...` ID, or send the bytes inline"
+                    .to_string(),
+            ));
+        }
+    };
+    if key == "audio_url" && source.len() > MAX_AUDIO_URL_CHARS {
+        return Err(refuse(
+            "model.openai_responses.audio_too_large",
+            "the audio's data URL is over 50 MiB; upload it to the Files API and give its \
+             `file-...` ID, or split it into shorter clips"
+                .to_string(),
+        ));
+    }
+    let mut block = json!({"type": "input_audio", "format": format});
+    block[key] = source.into();
+    Ok(block)
+}
+
+/// The duration in milliseconds of the inline PCM and WAV audio in `request`, tool results
+/// included: the audio whose length the bytes state. The API bills audio by duration but
+/// reports it only inside `input_tokens`.
+pub(super) fn request_audio_millis(request: &LlmRequest) -> u64 {
+    let millis = |mime_type: &str, data: &[u8]| -> Option<u64> {
+        let mut parameters = mime_type.split(';').map(str::trim);
+        let base = parameters.next()?.to_ascii_lowercase();
+        let bytes_per_second = match base.as_str() {
+            "audio/pcm" | "audio/l16" => {
+                let rate = parameters.find_map(|parameter| {
+                    parameter
+                        .strip_prefix("rate=")
+                        .or_else(|| parameter.strip_prefix("sample_rate="))
+                })?;
+                // Mono 16-bit samples.
+                rate.parse::<u64>().ok()? * 2
+            }
+            "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => {
+                if data.get(..4)? != b"RIFF" || data.get(8..12)? != b"WAVE" {
+                    return None;
+                }
+                let le =
+                    |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+                let (mut offset, mut byte_rate) = (12usize, None);
+                loop {
+                    let size = usize::try_from(le(offset + 4)?).ok()?;
+                    match data.get(offset..offset + 4)? {
+                        b"fmt " => byte_rate = le(offset + 16).map(u64::from),
+                        b"data" => {
+                            let rate = byte_rate.filter(|rate| *rate > 0)?;
+                            return Some(u64::try_from(size).ok()? * 1_000 / rate);
+                        }
+                        _ => {}
+                    }
+                    offset = offset.checked_add(8 + size + size % 2)?;
+                }
+            }
+            _ => return None,
+        };
+        (bytes_per_second > 0)
+            .then(|| u64::try_from(data.len()).ok().map(|bytes| bytes * 1_000 / bytes_per_second))
+            .flatten()
+    };
+    request
+        .contents
+        .iter()
+        .flat_map(|content| &content.parts)
+        .flat_map(|part| match part {
+            Part::InlineData { mime_type, data, .. } => vec![millis(mime_type, data)],
+            Part::FunctionResponse { function_response, .. } => function_response
+                .inline_data
+                .iter()
+                .map(|data| millis(&data.mime_type, &data.data))
+                .collect(),
+            _ => Vec::new(),
+        })
+        .flatten()
+        .sum()
+}
+
 /// The Responses input content for a media part (OA-D14).
 ///
 /// An image becomes `input_image` and a document of a
@@ -72,8 +303,8 @@ enum Media<'a> {
 ///
 /// # Errors
 ///
-/// Returns an `InvalidInput` error coded `model.openai_responses.unsupported_media` for audio
-/// or video, `model.openai_responses.unsupported_file_type` for another type, and
+/// Returns an `InvalidInput` error coded `model.openai_responses.unsupported_file_type` for a
+/// type other than an image or a supported document, and
 /// `model.openai_responses.unsupported_file_uri` for a reference OpenAI cannot fetch.
 fn media_content(mime_type: &str, media: Media<'_>) -> Result<InputContent, AdkError> {
     let refuse = |code: &'static str, message: String| {
@@ -82,24 +313,14 @@ fn media_content(mime_type: &str, media: Media<'_>) -> Result<InputContent, AdkE
     };
     let image = mime_type.starts_with("image/");
     if !image && !SUPPORTED_FILE_MIME_TYPES.contains(&mime_type) {
-        return Err(if mime_type.starts_with("audio/") || mime_type.starts_with("video/") {
-            refuse(
-                "model.openai_responses.unsupported_media",
-                format!(
-                    "OpenAI Responses input has no place for a `{mime_type}` part; send audio as \
-                     a transcript and video as frames in images"
-                ),
-            )
-        } else {
-            refuse(
-                "model.openai_responses.unsupported_file_type",
-                format!(
-                    "OpenAI Responses input has no place for a `{mime_type}` file; send an image \
-                     or one of: {}",
-                    SUPPORTED_FILE_MIME_TYPES.join(", ")
-                ),
-            )
-        });
+        return Err(refuse(
+            "model.openai_responses.unsupported_file_type",
+            format!(
+                "OpenAI Responses input has no place for a `{mime_type}` file; send an image, \
+                 audio, a video file ID or one of: {}",
+                SUPPORTED_FILE_MIME_TYPES.join(", ")
+            ),
+        ));
     }
     let (source, uri) = match media {
         Media::Inline { data, uri } => {
@@ -201,6 +422,39 @@ fn content_to_input_items(content: &Content) -> Result<Vec<InputItem>, AdkError>
             ..Default::default()
         })
     };
+    // The API takes audio and video only from the user, and audio also from tool results.
+    let user_media = |mime_type: &str, media: Media<'_>| {
+        if matches!(role, "model" | "assistant") {
+            return Err(refuse(
+                "model.openai_responses.unsupported_media",
+                format!(
+                    "OpenAI Responses takes audio and video only from the user, not a \
+                     `{mime_type}` part in a model turn"
+                ),
+            ));
+        }
+        let block = if mime_type.starts_with("video/") {
+            // The hosted `video_read` tool reads the video; `request_body` declares it.
+            match media {
+                Media::Reference(file_id) if file_id.starts_with("file-") => json!({
+                    "type": "input_video_reference", "execution": "server", "file_id": file_id,
+                }),
+                _ => {
+                    return Err(refuse(
+                        "model.openai_responses.video_upload_required",
+                        format!(
+                            "OpenAI Responses reads video only from the Files API; upload the \
+                             `{mime_type}` video with purpose `user_data` and give its \
+                             `file-...` ID"
+                        ),
+                    ));
+                }
+            }
+        } else {
+            input_audio(mime_type, media)?
+        };
+        Ok(wire::raw_input_item(&json!({"type": "message", "role": "user", "content": [block]})))
+    };
 
     for part in &content.parts {
         match part {
@@ -246,21 +500,60 @@ fn content_to_input_items(content: &Content) -> Result<Vec<InputItem>, AdkError>
                 let call_id = id.clone().unwrap_or_else(|| "unknown".to_string());
                 let output_text =
                     crate::tool_result::serialize_tool_result(&function_response.response);
-                items.push(InputItem::Item(Item::FunctionCallOutput(
-                    FunctionCallOutputItemParam {
-                        call_id,
-                        output: FunctionCallOutput::Text(output_text),
-                        id: None,
-                        status: None,
-                    },
-                )));
+                // Audio a tool returns goes back in its output, after the result's text.
+                let audio = function_response
+                    .inline_data
+                    .iter()
+                    .filter(|data| data.mime_type.starts_with("audio/"))
+                    .map(|data| {
+                        input_audio(
+                            &data.mime_type,
+                            Media::Inline { data: &data.data, uri: data.uri.as_deref() },
+                        )
+                    })
+                    .chain(
+                        function_response
+                            .file_data
+                            .iter()
+                            .filter(|file| file.mime_type.starts_with("audio/"))
+                            .map(|file| {
+                                input_audio(&file.mime_type, Media::Reference(&file.file_uri))
+                            }),
+                    )
+                    .collect::<Result<Vec<_>, _>>()?;
+                if audio.is_empty() {
+                    items.push(InputItem::Item(Item::FunctionCallOutput(
+                        FunctionCallOutputItemParam {
+                            call_id,
+                            output: FunctionCallOutput::Text(output_text),
+                            id: None,
+                            status: None,
+                        },
+                    )));
+                } else {
+                    let mut output = vec![json!({"type": "input_text", "text": output_text})];
+                    output.extend(audio);
+                    items.push(wire::raw_input_item(&json!({
+                        "type": "function_call_output", "call_id": call_id, "output": output,
+                    })));
+                }
             }
 
-            Part::InlineData { mime_type, data, uri, .. } => items.push(media_message(
-                media_content(mime_type, Media::Inline { data, uri: uri.as_deref() })?,
-            )),
+            Part::InlineData { mime_type, data, uri, .. } => {
+                let media = Media::Inline { data, uri: uri.as_deref() };
+                items.push(if mime_type.starts_with("audio/") || mime_type.starts_with("video/") {
+                    user_media(mime_type, media)?
+                } else {
+                    media_message(media_content(mime_type, media)?)
+                });
+            }
             Part::FileData { mime_type, file_uri, .. } => {
-                items.push(media_message(media_content(mime_type, Media::Reference(file_uri))?));
+                let media = Media::Reference(file_uri);
+                items.push(if mime_type.starts_with("audio/") || mime_type.starts_with("video/") {
+                    user_media(mime_type, media)?
+                } else {
+                    media_message(media_content(mime_type, media)?)
+                });
             }
 
             // Reasoning goes back only as the reasoning items the history keeps beside the
@@ -274,6 +567,11 @@ fn content_to_input_items(content: &Content) -> Result<Vec<InputItem>, AdkError>
             | Part::ServerToolResponse { server_tool_response: payload }
                 if matches!(role, "model" | "assistant") =>
             {
+                // `request_body` makes it a `configuration_update` for the model, or leaves it out.
+                if ConfigChange::from_part(part).is_some() {
+                    items.push(wire::raw_input_item(payload));
+                    continue;
+                }
                 // An opaque item goes back as it arrived, and an opaque message, like a native
                 // one, only as the assistant's.
                 if let Some(item) = OpaqueItem::from_part(part) {
@@ -426,20 +724,29 @@ pub fn build_create_response(
         reasoning_summary,
         ..Default::default()
     };
-    build_create_response_with(model, request, &defaults)
+    build_request(model, request, &defaults).map(|built| built.create)
 }
 
-/// Build a `CreateResponse` from an `LlmRequest`.
+/// A generation request in the SDK's types, with what its JSON body carries beyond them.
+struct BuiltRequest {
+    create: CreateResponse,
+    /// The reasoning effort sent; the SDK's types carry `max` as `xhigh`.
+    effort: Option<OpenAIReasoningEffort>,
+    options: RequestOptions,
+    capabilities: Option<ModelCapabilities>,
+}
+
+/// Builds the request in the SDK's types.
 ///
 /// Separates system content into `instructions`, or into a leading `developer` message for a
 /// model whose capability row bills `instructions` uncached; converts non-system content to
 /// input items, labelling assistant text `final_answer` for a model that takes message phases;
 /// maps tools; and forwards the generation config parameters the model's row does not reject.
-pub(super) fn build_create_response_with(
+fn build_request(
     model: &str,
     request: &LlmRequest,
     defaults: &RequestDefaults<'_>,
-) -> Result<CreateResponse, AdkError> {
+) -> Result<BuiltRequest, AdkError> {
     let config = request.config.as_ref();
     let capabilities = crate::catalog::capabilities(defaults.provider, model);
     {
@@ -448,12 +755,49 @@ pub(super) fn build_create_response_with(
             Supports { stop_sequences: false, seed: false, penalties: false, top_logprobs: true };
         reject_unsupported("openai-responses", config, supports)?;
     }
+    let options = RequestOptions::from_request(request)
+        .map_err(|error| error.with_provider("openai-responses"))?;
+    let audio_bytes = request
+        .contents
+        .iter()
+        .flat_map(|content| &content.parts)
+        .flat_map(|part| match part {
+            Part::InlineData { mime_type, data, .. } => vec![(mime_type.as_str(), data.len())],
+            Part::FunctionResponse { function_response, .. } => function_response
+                .inline_data
+                .iter()
+                .map(|data| (data.mime_type.as_str(), data.data.len()))
+                .collect(),
+            _ => Vec::new(),
+        })
+        .filter(|(mime_type, _)| mime_type.starts_with("audio/"))
+        .map(|(_, bytes)| bytes)
+        .sum::<usize>();
+    if audio_bytes > MAX_REQUEST_AUDIO_BYTES {
+        return Err(refuse(
+            "model.openai_responses.audio_too_large",
+            format!(
+                "the request carries {audio_bytes} bytes of audio, over the 64 MiB the API \
+                 takes in one request, history and tool results included; drop or shorten \
+                 earlier audio, or start a new conversation with notes"
+            ),
+        ));
+    }
+    if let Some(route) = &options.model {
+        tracing::debug!(
+            model.name = model,
+            request.model_override = %route,
+            "a provider client serves its own model; the per-request model override is ignored"
+        );
+    }
 
-    // 1. Separate system content from non-system content
+    // 1. Separate system content from non-system content, remembering where each
+    // non-system content sits in the request for cache breakpoints.
     let mut system_texts = Vec::new();
     let mut non_system_contents = Vec::new();
+    let mut non_system_positions = Vec::new();
 
-    for content in &request.contents {
+    for (position, content) in request.contents.iter().enumerate() {
         if content.role == "system" {
             for part in &content.parts {
                 if let Part::Text { text } = part {
@@ -462,6 +806,7 @@ pub(super) fn build_create_response_with(
             }
         } else {
             non_system_contents.push(content.clone());
+            non_system_positions.push(position);
         }
     }
 
@@ -471,7 +816,7 @@ pub(super) fn build_create_response_with(
     // 3. Convert non-system contents to input items. The model labels every assistant message;
     // commentary stays a native item with its phase, so the remaining assistant text is the
     // final answer.
-    let mut input_items = contents_to_input_items(&non_system_contents)?;
+    let (mut input_items, content_ends) = input_items_by_content(&non_system_contents)?;
     if capabilities.is_some_and(|row| row.message_phases == CapabilitySupport::Supported) {
         for item in &mut input_items {
             if let InputItem::EasyMessage(message) = item
@@ -566,10 +911,29 @@ pub(super) fn build_create_response_with(
     }
     let max_output_tokens = config.and_then(|c| c.max_output_tokens).map(|v| v as u32);
 
-    // 6. Build reasoning field; the request's effort wins over the client's (spec 3.1 §7.23).
+    // 6. Build reasoning field; the request's effort wins over the client's (spec 3.1 §7.23),
+    // and the neutral effort over the request's, clamped or refused per the model's row.
     let mut effective_effort =
         super::config::request_reasoning_effort(model, defaults.reasoning_effort, request);
     let mut effective_summary = defaults.reasoning_summary;
+    if let Some(level) = options.effort {
+        if defaults.reasoning_effort.is_some() || super::config::takes_reasoning_effort(model) {
+            let sent = crate::catalog::validate_effort(
+                defaults.provider,
+                model,
+                level,
+                options.effort_policy,
+            )
+            .map_err(|error| error.with_provider("openai-responses"))?;
+            effective_effort = openai_effort(sent).or(effective_effort);
+        } else {
+            tracing::debug!(
+                model.name = model,
+                effort = %level,
+                "model takes no reasoning effort; the request option's effort is ignored"
+            );
+        }
+    }
 
     // 8. Read extensions["openai"]["reasoning"] → override config-level reasoning
     if let Some(reasoning_ext) = openai_ext.and_then(|o| o.get("reasoning")) {
@@ -581,6 +945,7 @@ pub(super) fn build_create_response_with(
                 "medium" => Some(OpenAIReasoningEffort::Medium),
                 "high" => Some(OpenAIReasoningEffort::High),
                 "xhigh" => Some(OpenAIReasoningEffort::XHigh),
+                "max" => Some(OpenAIReasoningEffort::Max),
                 _ => effective_effort,
             };
         }
@@ -651,6 +1016,45 @@ pub(super) fn build_create_response_with(
         }
         system_text => system_text,
     };
+    if let Some(cache) = options.cache.as_ref().filter(|cache| !cache.breakpoints.is_empty()) {
+        let mut breakpoint = json!({"mode": "explicit"});
+        if let Some(ttl) = cache.ttl.and_then(cache_ttl) {
+            breakpoint["ttl"] = ttl.into();
+        }
+        let developer = usize::from(instructions.is_none() && !system_texts.is_empty());
+        for &position in &cache.breakpoints {
+            let items = match non_system_positions.binary_search(&position) {
+                Ok(index) => {
+                    let end = |index: usize| content_ends.get(index).copied();
+                    let start = index.checked_sub(1).and_then(end).unwrap_or(0);
+                    start + developer..end(index).unwrap_or(start) + developer
+                }
+                // System text is the leading developer message, or `instructions`, which
+                // take no breakpoint.
+                Err(_) if request.contents.get(position).is_some() => 0..developer,
+                Err(_) => {
+                    return Err(refuse(
+                        "model.openai_responses.invalid_cache_breakpoint",
+                        format!(
+                            "cache breakpoint {position} is past the request's {} contents; \
+                             give the index of a content in LlmRequest::contents",
+                            request.contents.len()
+                        ),
+                    ));
+                }
+            };
+            let marked = items.rev().find_map(|index| {
+                with_cache_breakpoint(&input_items[index], &breakpoint).map(|item| (index, item))
+            });
+            match marked {
+                Some((index, item)) => input_items[index] = item,
+                None => tracing::debug!(
+                    content.index = position,
+                    "no block of the content takes a cache breakpoint; none placed"
+                ),
+            }
+        }
+    }
     let input = InputParam::Items(input_items);
 
     // 13. Read extensions["openai"]["prompt_id"] → set prompt parameter
@@ -776,7 +1180,7 @@ pub(super) fn build_create_response_with(
         builder.service_tier(st);
     }
 
-    builder.build().map_err(|e| {
+    let create = builder.build().map_err(|e| {
         AdkError::new(
             ErrorComponent::Model,
             ErrorCategory::InvalidInput,
@@ -784,23 +1188,40 @@ pub(super) fn build_create_response_with(
             format!("failed to build CreateResponse: {e}"),
         )
         .with_provider("openai-responses")
-    })
+    })?;
+    Ok(BuiltRequest { create, effort: effective_effort, options, capabilities })
 }
 
-/// The JSON body of a generation request: `create`, its verbatim items and tools in place, plus
-/// the request fields the SDK's types lack, read from the request's `openai` extension.
+/// The JSON body of a generation request for `model`: the request in the SDK's types, its
+/// verbatim items and tools in place, plus the request fields the SDK's types lack, read from
+/// the request's `openai` extension and its [`RequestOptions`].
 ///
 /// `auto_compaction: true`, or a `compact_threshold` of at least 1,000 tokens, turns on
 /// server-side compaction as `context_management`.
+///
+/// | `RequestOptions` | Responses field | Precedence and checks |
+/// |------------------|-----------------|-----------------------|
+/// | `effort` | `reasoning.effort`, `max` included | over `GenerateContentConfig::effort`; clamped or refused per the model's capability row; `extensions["openai"]["reasoning"]["effort"]` wins |
+/// | `tool_choice` | `tool_choice`: `auto`, `none`, `required`, or `allowed_tools` (mode `auto`) naming each declared tool | `extensions["openai"]["tool_choice"]` wins; a choice the model's row rejects, or an undeclared tool, is refused |
+/// | `service_tier` | `service_tier`: `auto`, `default`, `priority`, `ultrafast`, `flex`, `scale` | `extensions["openai"]["service_tier"]` wins; a tier the model's row does not list, and `batch`, are refused |
+/// | `cache.key` | `prompt_cache_key`, at most 64 characters | `extensions["openai"]["prompt_cache_key"]` wins |
+/// | `cache.ttl` | `prompt_cache_options: {mode: "implicit", ttl: "30m" or "12h"}` | `extensions["openai"]["prompt_cache_options"]` wins |
+/// | `cache.diagnostics` | `prompt_cache_options.comparison_response_id`: the request's `previous_response_id`; the response's `prompt_cache_diagnostics` is in `provider_metadata["openai"]` | without a previous response, nothing is asked |
+/// | `cache.breakpoints` | `prompt_cache_breakpoint: {mode: "explicit", ttl?}` on the content's last input block | a content with no input block, or system text sent as `instructions`, takes none |
+/// | `end_user` | `safety_identifier`, at most 128 characters | `extensions["openai"]["safety_identifier"]` wins |
+/// | `compaction` | `Auto`: `context_management`; `OnDemand`: a trailing `compaction_trigger` item; `Standalone`: nothing | `auto_compaction` and `compact_threshold` win; refused when the model's row lists no compaction |
+/// | `model` | — | ignored, with a debug log |
+///
+/// A [`ConfigChange`] in a model turn becomes a `configuration_update` item
+/// ([`apply_config_changes`]).
 pub(super) fn request_body(
-    create: &CreateResponse,
+    model: &str,
     request: &LlmRequest,
-) -> Result<serde_json::Value, AdkError> {
-    let invalid = |code: &'static str, message: String| {
-        AdkError::new(ErrorComponent::Model, ErrorCategory::InvalidInput, code, message)
-            .with_provider("openai-responses")
-    };
-    let mut body = serde_json::to_value(create).map_err(|error| {
+    defaults: &RequestDefaults<'_>,
+) -> Result<Value, AdkError> {
+    let invalid = refuse;
+    let built = build_request(model, request, defaults)?;
+    let mut body = serde_json::to_value(&built.create).map_err(|error| {
         invalid(
             "model.openai_responses.build_request",
             format!("failed to serialize the Responses request: {error}"),
@@ -808,10 +1229,62 @@ pub(super) fn request_body(
     })?;
     // Placeholders become the JSON they carry, so every transport sends the same body.
     wire::splice_raw(&mut body);
+    apply_request_options(&mut body, model, request, &built)?;
+    apply_config_changes(&mut body, model, request, defaults, &built)?;
+    apply_persistent_reasoning(&mut body, model, request, &built)?;
+    let references_video =
+        body.get("input").and_then(Value::as_array).is_some_and(|items| {
+            items.iter().filter_map(|item| item.get("content")?.as_array()).flatten().any(|block| {
+                block.get("type").and_then(Value::as_str) == Some("input_video_reference")
+            })
+        });
+    if references_video && let Some(fields) = body.as_object_mut() {
+        let tools = fields.entry("tools").or_insert_with(|| json!([]));
+        if let Some(tools) = tools.as_array_mut()
+            && !tools
+                .iter()
+                .any(|tool| tool.get("type").and_then(Value::as_str) == Some("video_read"))
+        {
+            tools.push(json!({"type": "video_read", "execution": "server"}));
+        }
+    }
+
+    let policy = built.options.compaction.as_ref();
+    if policy.is_some()
+        && built.capabilities.is_some_and(|row| row.compaction == CapabilitySupport::Unsupported)
+    {
+        return Err(invalid(
+            "model.openai_responses.compaction_unsupported",
+            format!(
+                "{model} offers no compaction; leave RequestOptions::compaction unset and \
+                 shorten the history on the client"
+            ),
+        ));
+    }
+    let mut trigger = false;
+    let (policy_auto, policy_threshold) = match policy {
+        Some(CompactionPolicy::Auto { threshold_tokens }) => {
+            (true, threshold_tokens.map(Value::from))
+        }
+        Some(CompactionPolicy::OnDemand) => {
+            trigger = true;
+            (false, None)
+        }
+        Some(other) => {
+            tracing::debug!(
+                compaction = ?other,
+                "compaction policy sends nothing with the request; call compact_history"
+            );
+            (false, None)
+        }
+        None => (false, None),
+    };
     let openai = request.config.as_ref().and_then(|config| config.extensions.get("openai"));
-    let auto_compaction =
-        openai.and_then(|o| o.get("auto_compaction")).and_then(serde_json::Value::as_bool);
-    let threshold = openai.and_then(|o| o.get("compact_threshold"));
+    let auto_compaction = openai
+        .and_then(|o| o.get("auto_compaction"))
+        .and_then(serde_json::Value::as_bool)
+        .or(policy_auto.then_some(true));
+    let threshold = openai.and_then(|o| o.get("compact_threshold")).cloned().or(policy_threshold);
     if auto_compaction == Some(true) || (auto_compaction.is_none() && threshold.is_some()) {
         let mut compaction = serde_json::json!({"type": "compaction"});
         if let Some(threshold) = threshold {
@@ -828,7 +1301,408 @@ pub(super) fn request_body(
         }
         body["context_management"] = serde_json::json!([compaction]);
     }
+    // The trigger is the last input item, or the API refuses it.
+    if trigger && let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        input.push(json!({"type": "compaction_trigger"}));
+    }
     Ok(body)
+}
+
+/// Turns on persistent reasoning for a request whose `openai` extension sets
+/// `persistent_reasoning: true`: `reasoning.experimental.persistent.deadline: "24h"` with no
+/// effort, and the hosted `clock` tool. `renew_reasoning_deadline: true` does the same and
+/// appends the `configuration_update` that renews the deadline, after the request's tool
+/// results.
+///
+/// # Errors
+///
+/// `model.openai_responses.persistent_reasoning_unsupported` when the model's capability row
+/// lists no persistent reasoning, or the request uses a stored conversation or
+/// `truncation: "auto"`, which the API does not combine with it.
+fn apply_persistent_reasoning(
+    body: &mut Value,
+    model: &str,
+    request: &LlmRequest,
+    built: &BuiltRequest,
+) -> Result<(), AdkError> {
+    let openai = request.config.as_ref().and_then(|config| config.extensions.get("openai"));
+    let flag = |key: &str| openai.and_then(|o| o.get(key)).and_then(Value::as_bool) == Some(true);
+    let renew = flag("renew_reasoning_deadline");
+    if !renew && !flag("persistent_reasoning") {
+        return Ok(());
+    }
+    let unsupported = |reason: &str| {
+        refuse(
+            "model.openai_responses.persistent_reasoning_unsupported",
+            format!(
+                "persistent reasoning is not available {reason}; leave it off or use a model whose capability row lists it, such as gpt-6.3-astra"
+            ),
+        )
+    };
+    if built.capabilities.is_some_and(|row| {
+        !matches!(row.persistent_reasoning, CapabilitySupport::Supported | CapabilitySupport::Beta)
+    }) {
+        return Err(unsupported(&format!("on {model}")));
+    }
+    if body.get("conversation").is_some_and(|conversation| !conversation.is_null()) {
+        return Err(unsupported("with a stored conversation"));
+    }
+    if body.get("truncation").and_then(Value::as_str) == Some("auto") {
+        return Err(unsupported("with `truncation: auto`"));
+    }
+    let Some(fields) = body.as_object_mut() else { return Ok(()) };
+    let persistent = json!({"persistent": {"deadline": "24h"}});
+    let reasoning = fields.entry("reasoning").or_insert_with(|| json!({}));
+    if let Some(reasoning) = reasoning.as_object_mut() {
+        if reasoning.remove("effort").is_some() {
+            tracing::debug!(model.name = model, "persistent reasoning sends no effort");
+        }
+        reasoning.insert("experimental".to_string(), persistent.clone());
+    }
+    let tools = fields.entry("tools").or_insert_with(|| json!([]));
+    if let Some(tools) = tools.as_array_mut()
+        && !tools.iter().any(|tool| tool.get("type").and_then(Value::as_str) == Some("clock"))
+    {
+        tools.push(json!({"type": "clock"}));
+    }
+    if renew && let Some(input) = fields.get_mut("input").and_then(Value::as_array_mut) {
+        input.push(json!({
+            "type": "configuration_update",
+            "reasoning": {"experimental": persistent},
+        }));
+    }
+    Ok(())
+}
+
+/// Replaces each [`ConfigChange`] in `body`'s input with the `configuration_update` item that
+/// carries it to `model`, or leaves them all out, with a debug log, when the model's
+/// capability row takes none or the request truncates (`truncation: "auto"`), which the API
+/// does not combine with updates.
+///
+/// | `ConfigChange` | `configuration_update` |
+/// |----------------|------------------------|
+/// | `effort` | `reasoning.effort`, clamped to the model's row; left out for a model that takes no effort |
+/// | `output_format` | `text.format`, a strict `json_schema` as `response_schema` sends |
+/// | `tools: Replace` | `tools.replace`, each declaration a `definition` |
+/// | `tools: Incremental` | `tools.add` definitions and `tools.remove` references: a tool the request declares by its type, any other as a function |
+fn apply_config_changes(
+    body: &mut Value,
+    model: &str,
+    request: &LlmRequest,
+    defaults: &RequestDefaults<'_>,
+    built: &BuiltRequest,
+) -> Result<(), AdkError> {
+    let truncating = body.get("truncation").and_then(Value::as_str) == Some("auto");
+    let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else { return Ok(()) };
+    if !input.iter().any(|item| item.get(ConfigChange::MARKER).is_some()) {
+        return Ok(());
+    }
+    if truncating
+        || built.capabilities.is_some_and(|row| row.config_change == CapabilitySupport::Unsupported)
+    {
+        tracing::debug!(
+            model.name = model,
+            truncation.auto = truncating,
+            "configuration changes left out: the model takes none with this request"
+        );
+        input.retain(|item| item.get(ConfigChange::MARKER).is_none());
+        return Ok(());
+    }
+    let takes_effort =
+        defaults.reasoning_effort.is_some() || super::config::takes_reasoning_effort(model);
+    let definition = |declaration: &Value| -> Result<Value, AdkError> {
+        if let Some(native) = declaration.get("x-adk-openai-tool") {
+            return Ok(json!({"definition": native}));
+        }
+        let Some(name) = declaration.get("name").and_then(Value::as_str) else {
+            return Err(refuse(
+                "model.openai_responses.invalid_config_change",
+                "a tool a configuration change adds has no `name`; record the tool's \
+                 declaration as LlmRequest::tools holds it"
+                    .to_string(),
+            ));
+        };
+        let mut tool = json!({"type": "function", "name": name, "strict": false});
+        for field in ["description", "parameters"] {
+            if let Some(value) = declaration.get(field) {
+                tool[field] = value.clone();
+            }
+        }
+        Ok(json!({"definition": tool}))
+    };
+
+    let mut sent = Vec::with_capacity(input.len());
+    for item in input.drain(..) {
+        let Some(change) = item
+            .get(ConfigChange::MARKER)
+            .and_then(|change| serde_json::from_value::<ConfigChange>(change.clone()).ok())
+        else {
+            sent.push(item);
+            continue;
+        };
+        let mut update = serde_json::Map::new();
+        if let Some(level) = change.effort {
+            if takes_effort {
+                let level = crate::catalog::validate_effort(
+                    defaults.provider,
+                    model,
+                    level,
+                    EffortPolicy::Clamp,
+                )?;
+                update.insert("reasoning".to_string(), json!({"effort": level}));
+            } else {
+                tracing::debug!(model.name = model, "model takes no effort; change left out");
+            }
+        }
+        if let Some(schema) = &change.output_format {
+            let format = TextResponseFormatConfiguration::JsonSchema(
+                super::convert::json_schema_format(model, schema),
+            );
+            update.insert("text".to_string(), json!({"format": format}));
+        }
+        let tools = match &change.tools {
+            Some(ToolSetChange::Replace(declarations)) => Some(json!({
+                "replace": declarations.iter().map(definition).collect::<Result<Vec<_>, _>>()?,
+            })),
+            Some(ToolSetChange::Incremental { add, remove }) => {
+                let mut tools = serde_json::Map::new();
+                if !add.is_empty() {
+                    let add = add.iter().map(definition).collect::<Result<Vec<_>, _>>()?;
+                    tools.insert("add".to_string(), Value::Array(add));
+                }
+                if !remove.is_empty() {
+                    let remove = remove
+                        .iter()
+                        .map(|name| {
+                            if request.tools.contains_key(name) {
+                                allowed_tool(request, name)
+                            } else {
+                                Ok(json!({"type": "function", "name": name}))
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    tools.insert("remove".to_string(), Value::Array(remove));
+                }
+                (!tools.is_empty()).then_some(Value::Object(tools))
+            }
+            Some(other) => {
+                tracing::debug!(tools = ?other, "tool change not mapped; left out");
+                None
+            }
+            None => None,
+        };
+        if let Some(tools) = tools {
+            update.insert("tools".to_string(), tools);
+        }
+        if !update.is_empty() {
+            update.insert("type".to_string(), json!("configuration_update"));
+            sent.push(Value::Object(update));
+        }
+    }
+    *input = sent;
+    Ok(())
+}
+
+/// Writes the fields of `built`'s [`RequestOptions`] into `body`, as [`request_body`] lists.
+fn apply_request_options(
+    body: &mut Value,
+    model: &str,
+    request: &LlmRequest,
+    built: &BuiltRequest,
+) -> Result<(), AdkError> {
+    let openai = request
+        .config
+        .as_ref()
+        .and_then(|config| config.extensions.get("openai"))
+        .and_then(Value::as_object);
+    let own = |key: &str| openai.and_then(|openai| openai.get(key));
+    let options = &built.options;
+    let rejects =
+        |parameter| built.capabilities.is_some_and(|row| row.rejects.contains(&parameter));
+    let Some(fields) = body.as_object_mut() else { return Ok(()) };
+
+    // The SDK's types carry `max` as `xhigh`; the body names the level sent.
+    if let Some(effort) = built.effort
+        && let Some(reasoning) = fields.get_mut("reasoning").and_then(Value::as_object_mut)
+        && reasoning.contains_key("effort")
+    {
+        reasoning.insert("effort".to_string(), json!(effort));
+    }
+
+    let tool_choice = match (own("tool_choice"), &options.tool_choice) {
+        (Some(choice), _) => Some(choice.clone()),
+        (None, Some(choice)) => {
+            let mode = |mode: &str, parameter| {
+                if rejects(parameter) {
+                    return Err(refuse(
+                        "model.openai_responses.tool_choice_unsupported",
+                        format!(
+                            "{model} refuses the tool choice `{mode}`; leave the tool choice \
+                             unset or set it to auto"
+                        ),
+                    ));
+                }
+                Ok(json!(mode))
+            };
+            match choice {
+                ToolChoice::Auto => Some(json!("auto")),
+                ToolChoice::None => Some(mode("none", RequestParameter::ToolChoiceNone)?),
+                ToolChoice::Only(names) if names.is_empty() => {
+                    Some(mode("none", RequestParameter::ToolChoiceNone)?)
+                }
+                ToolChoice::Required => Some(mode("required", RequestParameter::ForcedToolChoice)?),
+                ToolChoice::Only(names) => {
+                    let tools = names
+                        .iter()
+                        .map(|name| allowed_tool(request, name))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Some(json!({"type": "allowed_tools", "mode": "auto", "tools": tools}))
+                }
+                other => {
+                    tracing::debug!(tool_choice = ?other, "tool choice not mapped; left unset");
+                    None
+                }
+            }
+        }
+        (None, None) => None,
+    };
+    if let Some(tool_choice) = tool_choice {
+        fields.insert("tool_choice".to_string(), tool_choice);
+    }
+
+    match (own("service_tier").filter(|tier| tier.is_string()), options.service_tier) {
+        (Some(tier), _) => {
+            fields.insert("service_tier".to_string(), tier.clone());
+        }
+        (None, Some(tier)) => {
+            fields.insert("service_tier".to_string(), json!(service_tier(model, tier, built)?));
+        }
+        (None, None) => {}
+    }
+
+    let cache = options.cache.as_ref();
+    match (own("prompt_cache_key"), cache.and_then(|cache| cache.key.as_ref())) {
+        (Some(key), _) => {
+            fields.insert("prompt_cache_key".to_string(), key.clone());
+        }
+        (None, Some(key)) => {
+            if key.chars().count() > MAX_PROMPT_CACHE_KEY_CHARS {
+                return Err(refuse(
+                    "model.openai_responses.invalid_prompt_cache_key",
+                    format!(
+                        "the prompt cache key has more than {MAX_PROMPT_CACHE_KEY_CHARS} \
+                         characters; use a shorter key, such as a hash of it"
+                    ),
+                ));
+            }
+            fields.insert("prompt_cache_key".to_string(), json!(key));
+        }
+        (None, None) => {}
+    }
+    let mut cache_options = serde_json::Map::new();
+    if let Some(ttl) = cache.and_then(|cache| cache.ttl).and_then(cache_ttl) {
+        cache_options.insert("mode".to_string(), json!("implicit"));
+        cache_options.insert("ttl".to_string(), json!(ttl));
+    }
+    // Diagnostics compare this request's cache use with the response it continues.
+    if cache.is_some_and(|cache| cache.diagnostics) {
+        match fields.get("previous_response_id").and_then(Value::as_str) {
+            Some(previous) => {
+                cache_options.insert("comparison_response_id".to_string(), json!(previous));
+            }
+            None => tracing::debug!(
+                "cache diagnostics need a previous response to compare with; none asked for"
+            ),
+        }
+    }
+    match own("prompt_cache_options") {
+        Some(own) => {
+            fields.insert("prompt_cache_options".to_string(), own.clone());
+        }
+        None if !cache_options.is_empty() => {
+            fields.insert("prompt_cache_options".to_string(), Value::Object(cache_options));
+        }
+        None => {}
+    }
+
+    match (own("safety_identifier"), &options.end_user) {
+        (Some(identifier), _) => {
+            fields.insert("safety_identifier".to_string(), identifier.clone());
+        }
+        (None, Some(user)) => {
+            if user.id.chars().count() > MAX_SAFETY_IDENTIFIER_CHARS {
+                return Err(refuse(
+                    "model.openai_responses.invalid_safety_identifier",
+                    format!(
+                        "the end user's identifier has more than {MAX_SAFETY_IDENTIFIER_CHARS} \
+                         characters; derive it with EndUser::hashed"
+                    ),
+                ));
+            }
+            fields.insert("safety_identifier".to_string(), json!(user.id));
+        }
+        (None, None) => {}
+    }
+    Ok(())
+}
+
+/// The `allowed_tools` reference to the declared tool `name`.
+fn allowed_tool(request: &LlmRequest, name: &str) -> Result<Value, AdkError> {
+    let Some(declaration) = request.tools.get(name) else {
+        return Err(refuse(
+            "model.openai_responses.unknown_tool_choice",
+            format!(
+                "the tool choice names `{name}`, which the request does not declare; name a \
+                 tool in LlmRequest::tools"
+            ),
+        ));
+    };
+    let Some(native) = declaration.get("x-adk-openai-tool") else {
+        return Ok(json!({"type": "function", "name": name}));
+    };
+    let kind = native.get("type").and_then(Value::as_str).unwrap_or("function");
+    Ok(match kind {
+        "function" | "custom" => {
+            json!({"type": kind, "name": native.get("name").and_then(Value::as_str).unwrap_or(name)})
+        }
+        "mcp" => json!({"type": "mcp", "server_label": native.get("server_label")}),
+        hosted => json!({"type": hosted}),
+    })
+}
+
+/// The Responses `service_tier` for `tier`, refused when the model is not served at it.
+fn service_tier(
+    model: &str,
+    tier: adk_core::ServiceTier,
+    built: &BuiltRequest,
+) -> Result<&'static str, AdkError> {
+    use adk_core::ServiceTier as Tier;
+    let unsupported =
+        |message: String| refuse("model.openai_responses.service_tier_unsupported", message);
+    let wire = match tier {
+        Tier::Auto => return Ok("auto"),
+        Tier::Standard => "default",
+        Tier::Priority => "priority",
+        Tier::Ultrafast => "ultrafast",
+        Tier::Flex => "flex",
+        Tier::Scale => "scale",
+        Tier::Batch => {
+            return Err(unsupported(
+                "a Responses request is not served at the batch tier; submit batch work \
+                 through OpenAI's Batch API"
+                    .to_string(),
+            ));
+        }
+        other => return Err(unsupported(format!("OpenAI has no service tier for {other:?}"))),
+    };
+    let tiers = built.capabilities.map_or(&[][..], |row| row.tiers);
+    if !tiers.is_empty() && !tiers.contains(&tier) {
+        return Err(unsupported(format!(
+            "{model} is not served at the {wire} tier; ask for auto or a tier its capability \
+             row lists ({tiers:?})"
+        )));
+    }
+    Ok(wire)
 }
 
 /// Convert a Responses API `Response` to an ADK `LlmResponse`.
@@ -860,7 +1734,16 @@ pub(super) fn from_projection(response: &Projection) -> LlmResponse {
         UsageMetadata { builtin_tool_uses: builtin_tool_uses(&response.output), ..usage }
     });
     let finish_reason = terminal_error.is_none().then(|| map_finish_reason(response)).flatten();
-    let provider_metadata = projection_metadata(response);
+    let mut provider_metadata = projection_metadata(response);
+    // The receipt takes the served model and tier from the echo alone.
+    let mut echo = ProviderEcho::new().with_request_id(response.id.clone());
+    if let Some(model) = &response.model {
+        echo = echo.with_model(model.clone());
+    }
+    if let Some(tier) = response.service_tier.as_ref().and_then(Value::as_str) {
+        echo = echo.with_service_tier(tier);
+    }
+    echo.attach(&mut provider_metadata);
     let mut citation_sources = Vec::new();
     let mut offset = 0usize;
     for item in response.output.iter().filter_map(ProjectedItem::known) {
@@ -919,17 +1802,38 @@ pub(super) fn from_projection(response: &Projection) -> LlmResponse {
         error_message: terminal_error.map(|error| error.message),
         provider_metadata,
         interaction_id: None,
-        model: None,
+        model: response.model.clone(),
         provider: None,
     }
 }
 
+/// The items persistent reasoning interleaves with reasoning; the API takes them back in order.
+const TIMING_ITEMS: &[&str] =
+    &["reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output"];
+
+/// Whether `output` carries timing items, so its reasoning items replay in place as opaque
+/// items rather than from the history parts appended after the turn.
+pub(super) fn replays_reasoning_in_place(output: &[ProjectedItem]) -> bool {
+    output.iter().any(|item| {
+        matches!(item, ProjectedItem::Opaque(item) if TIMING_ITEMS.contains(&item.item_type.as_str()))
+    })
+}
+
 /// Converts output items to model content, or `None` when they carry no parts. An opaque item
-/// becomes its [`OpaqueItem::to_part`] envelope.
+/// becomes its [`OpaqueItem::to_part`] envelope; beside timing items, a reasoning item also
+/// becomes one, after its thinking text, so it replays where it was produced.
 pub(super) fn output_parts(output: &[ProjectedItem]) -> Option<Content> {
+    let in_place = replays_reasoning_in_place(output);
     let parts = output
         .iter()
         .flat_map(|item| match item {
+            ProjectedItem::Known(item @ OutputItem::Reasoning(_)) if in_place => {
+                let mut parts = output_item_to_parts(item);
+                parts.extend(serde_json::to_value(item).ok().map(|payload| {
+                    OpaqueItem::new(wire::PROVIDER, "reasoning", payload).to_part()
+                }));
+                parts
+            }
             ProjectedItem::Known(item) => output_item_to_parts(item),
             ProjectedItem::Opaque(item) => vec![item.to_part()],
         })
@@ -1112,6 +2016,9 @@ where
 }
 
 fn reasoning_history_parts(response: &Projection) -> Vec<serde_json::Value> {
+    if replays_reasoning_in_place(&response.output) {
+        return Vec::new();
+    }
     response
         .output
         .iter()
@@ -1393,6 +2300,20 @@ fn projection_metadata(response: &Projection) -> Option<serde_json::Value> {
         openai.insert("logprobs".to_string(), serde_json::Value::Array(logprobs));
     }
 
+    if let Some(diagnostics) = &response.prompt_cache_diagnostics {
+        openai.insert("prompt_cache_diagnostics".to_string(), diagnostics.clone());
+    }
+
+    // The latest deadline is the one in force: a renewal or a new turn moves it.
+    if let Some(deadline) = response.output.iter().rev().find_map(|item| match item {
+        ProjectedItem::Opaque(item) if item.item_type == "reasoning_deadline" => {
+            item.payload.get("deadline")
+        }
+        _ => None,
+    }) {
+        openai.insert("reasoning_deadline".to_string(), deadline.clone());
+    }
+
     let history_parts = reasoning_history_parts(response);
     if !history_parts.is_empty() {
         openai.insert(
@@ -1584,12 +2505,16 @@ mod tests {
 
         for (part, code) in [
             (
-                Part::inline_data("audio/wav", vec![0; 4]),
-                "model.openai_responses.unsupported_media",
+                Part::inline_data("audio/flac", vec![0; 4]),
+                "model.openai_responses.unsupported_audio_format",
+            ),
+            (
+                file("audio/wav", "https://example.com/call.wav"),
+                "model.openai_responses.unsupported_file_uri",
             ),
             (
                 file("video/mp4", "https://example.com/clip.mp4"),
-                "model.openai_responses.unsupported_media",
+                "model.openai_responses.video_upload_required",
             ),
             (
                 Part::inline_data("application/zip", vec![0; 4]),
@@ -1951,9 +2876,8 @@ mod tests {
                 tools: adk_core::ToolDeclarations::new(),
                 previous_response_id: None,
             };
-            let built = build_create_response("gpt-6.3-astra", &request, None, None)
-                .expect("request should build");
-            request_body(&built, &request)
+            let defaults = RequestDefaults { provider: "openai", ..Default::default() };
+            request_body("gpt-6.3-astra", &request, &defaults)
         };
 
         for (openai, context_management) in [

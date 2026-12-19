@@ -45,6 +45,11 @@ pub(crate) struct Response {
     pub usage: Option<Value>,
     pub incomplete_details: Option<IncompleteDetails>,
     pub service_tier: Option<Value>,
+    /// The model that served the response, which can be a dated snapshot of the one asked for.
+    pub model: Option<String>,
+    /// The cache comparison a request with `prompt_cache_options.comparison_response_id` asked
+    /// for, as received.
+    pub prompt_cache_diagnostics: Option<Value>,
 }
 
 impl From<&SdkResponse> for Response {
@@ -57,6 +62,8 @@ impl From<&SdkResponse> for Response {
             usage: response.usage.as_ref().and_then(|usage| serde_json::to_value(usage).ok()),
             incomplete_details: response.incomplete_details.clone(),
             service_tier: response.service_tier.and_then(|tier| serde_json::to_value(tier).ok()),
+            model: Some(response.model.clone()),
+            prompt_cache_diagnostics: None,
         }
     }
 }
@@ -288,6 +295,10 @@ struct Envelope {
     usage: Option<Value>,
     incomplete_details: Option<IncompleteDetails>,
     service_tier: Option<Value>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    prompt_cache_diagnostics: Option<Value>,
 }
 
 pub(in crate::openai) fn event(value: Value) -> Result<Event, AdkError> {
@@ -396,6 +407,10 @@ pub(in crate::openai) fn project(
         usage: envelope.usage,
         incomplete_details: envelope.incomplete_details,
         service_tier: envelope.service_tier,
+        model: envelope.model.filter(|model| !model.is_empty()),
+        prompt_cache_diagnostics: envelope
+            .prompt_cache_diagnostics
+            .filter(|value| !value.is_null()),
     })
 }
 

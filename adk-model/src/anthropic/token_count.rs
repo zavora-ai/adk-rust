@@ -34,7 +34,9 @@ impl AnthropicClient {
     ///
     /// Calls `POST /v1/messages/count_tokens` using the same request
     /// construction as `generate_content`, so system prompt extraction,
-    /// multimodal mapping, and tool conversion all apply.
+    /// multimodal mapping, and tool conversion all apply. A built-in tool
+    /// `adk_anthropic::ToolUnionParam` does not model, which generation sends as raw JSON,
+    /// is left out of the count.
     ///
     /// # Errors
     ///
@@ -60,8 +62,11 @@ impl AnthropicClient {
             count_params = count_params.with_thinking(thinking);
         }
 
-        let result =
-            self.client.count_tokens(count_params).await.map_err(convert_anthropic_error)?;
+        let result = super::credentials::authorize(&self.client, self.token_provider.as_deref())
+            .await?
+            .count_tokens(count_params)
+            .await
+            .map_err(convert_anthropic_error)?;
 
         Ok(TokenCount { input_tokens: result.input_tokens })
     }

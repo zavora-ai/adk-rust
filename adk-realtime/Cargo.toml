@@ -16,7 +16,7 @@ homepage.workspace = true
 
 [package.metadata.docs.rs]
 # openai-webrtc builds the Opus C library with cmake and is left out.
-features = ["full", "heygen-avatar", "did-avatar", "integration", "openai-sip", "livekit-sip", "guardrails", "scripted"]
+features = ["full", "openai-live", "heygen-avatar", "did-avatar", "integration", "openai-sip", "livekit-sip", "guardrails", "scripted"]
 
 [dependencies]
 # Core ADK dependencies
@@ -69,6 +69,9 @@ chrono = { workspace = true, optional = true }
 
 # Output guardrails (optional, behind "guardrails")
 adk-guardrail = { workspace = true, optional = true }
+
+# GPT-Live's delegation bridge runs delegated tasks on a Runner (behind "openai-live")
+adk-runner = { workspace = true, optional = true }
 
 # Vertex AI Live (optional)
 google-cloud-auth = { version = "1.4", optional = true, default-features = false, features = ["default-rustls-provider"] }
@@ -191,6 +194,11 @@ guardrails = ["dep:adk-guardrail"]
 scripted = []
 # Enable OpenAI Realtime API support
 openai = ["dep:tokio-tungstenite", "dep:getrandom"]
+# OpenAI GPT-Live (`openai::live`): the Live sessions protocol over the primary WebSocket,
+# context appends, duration metering, forks and recordings (reqwest), and the delegation
+# bridge into a governed Runner run (adk-runner). Experimental (STABILITY.md, Feature
+# Carve-Outs).
+openai-live = ["openai", "dep:reqwest", "dep:adk-runner"]
 # Enable Gemini Live API support
 gemini = ["dep:tokio-tungstenite", "dep:adk-gemini"]
 # Enable Vertex AI Live API support (requires gemini + OAuth2/ADC auth)

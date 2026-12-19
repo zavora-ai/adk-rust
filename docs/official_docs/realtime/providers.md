@@ -1,7 +1,7 @@
 # Realtime Providers
 
-ADK-Rust speaks two realtime backends behind the same `RealtimeModel` interface, so an
-application can offer both and switch per session. This page covers the models, voices,
+ADK-Rust speaks OpenAI Realtime, OpenAI GPT-Live and Gemini Live behind the same
+`RealtimeModel` interface, so an application can offer several and switch per session. This page covers the models, voices,
 endpoints, and auth.
 
 ## OpenAI Realtime
@@ -30,6 +30,77 @@ fn openai_model() -> anyhow::Result<BoxedModel> {
 - **Voices**: `marin`, `alloy`, and the other OpenAI voices; set with
   `RealtimeConfig::with_voice("marin")`.
 - **Auth**: `OPENAI_API_KEY`. The key stays on your server.
+
+## OpenAI GPT-Live
+
+> **Note:** GPT-Live is Experimental behind the `openai-live` feature (`STABILITY.md`,
+> Feature Carve-Outs); its API is weeks old and its event names have changed once.
+
+GPT-Live listens and talks at the same time and decides on its own when to speak. It runs no
+tools in the session: it delegates tasks, and the application answers with context appends.
+
+```rust
+use std::sync::Arc;
+
+use adk_core::{SessionId, UserId};
+use adk_realtime::openai::live::{DelegationBridge, LiveConfig, LiveSessions};
+use adk_runner::Runner;
+
+async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
+    let live = Arc::new(
+        LiveSessions::new(std::env::var("OPENAI_API_KEY")?)
+            .connect(LiveConfig::new("You track orders. Delegate every order lookup.").with_store(true))
+            .await?,
+    );
+    let bridge = Arc::new(DelegationBridge::new(
+        runner,
+        UserId::try_from("caller-42")?,
+        SessionId::try_from("call-7")?,
+    )?);
+    let delegations = bridge.attach(live.clone());
+    while let Ok(event) = live.next_event().await {
+        // Play LiveEvent::OutputAudio; the bridge follows the same events.
+        let _ = event;
+    }
+    delegations.await?;
+    Ok(())
+}
+```
+
+| Model | Use |
+|-------|-----|
+| `gpt-live-1.2` | The default (`adk_model::catalog::OPENAI_LIVE_DEFAULT`) |
+| `gpt-live-1.1` | Data-residency deployments: OpenAI documents US and EU residency for `gpt-live-1` and `gpt-live-1.1` only |
+
+| Piece | What it does |
+|-------|--------------|
+| `LiveSessions` | Opens sessions on `wss://api.openai.com/v1/live/sessions`, or the `us.` and `eu.` residency hosts (`OPENAI_LIVE_US_URL`, `OPENAI_LIVE_EU_URL`) |
+| `LiveConfig` | `session.start`: model, instructions (at most 16,384 estimated tokens), voice (`Voice::Named` or `Voice::Custom`), audio format (`LiveAudioFormat`: PCM16 at 24 or 16 kHz, G.711 μ-law or A-law), startup history (`LiveMessage`, at most 128 messages and 8,192 estimated tokens), `safety_identifier` (`with_end_user`), `store`, and client or Responses delegation (`ResponsesBackend`) |
+| `LiveSession` | Input audio, context appends (`append_context`, at most 500 estimated tokens each), `mute_input`, `play_fixture`, `update_delegation`, `request_close`, and `LiveEvent`s; `subscribe` taps every event but output audio |
+| `OpenAILiveModel` | GPT-Live as a `RealtimeModel`, so `LiveSession` serves as a `RealtimeSession` |
+| `LiveMeter` | Meters active and standby time in the run's spend ledger and budget |
+| `LiveSessions::fork`, `reconnect`, `download_recording` | Continue a stored session, or seed a new one from a `TranscriptBuffer`; fetch a stored session's stereo WAV |
+| `DelegationBridge` | Runs each client delegation as a governed `Runner` run and speaks its result |
+
+- **Behind the realtime traits**: `send_text` becomes a session-wide thinking append and an
+  instruction-only `mutate_context` an instructions append. `commit_audio`, `clear_audio`,
+  `create_response`, `interrupt`, `send_tool_response` and `send_video_frame` return
+  `RealtimeError::ProviderError`, and a `RealtimeConfig` that declares tools is refused.
+- **Delegation**: a client delegation carries no task text, so the bridge sends the run the
+  conversation so far. `authorize_tool_call` decides every tool of the run; a held call is
+  reported to Live as waiting for approval. The caller's next utterance is steered into the
+  run (`Runner::steer`), a newer delegation or `DelegationBridge::stop` discards the older
+  run's result, and the result goes back as one commentary append of at most 500 estimated
+  tokens.
+- **Reconnect**: GPT-Live has no resume handle. `LiveSessions::reconnect` forks a stored
+  session and otherwise starts a new one seeded with the transcript; a late result of the
+  earlier session's delegation goes to the new session without a delegation ID
+  (`LiveSession::append_result`).
+- **Metering**: $0.05 per active minute and $0.02 per standby minute, per second
+  (`DurationPricing::gpt_live`). `LiveMeter` reserves each next minute before it is used,
+  commits about once a minute with an `openai-live` receipt, and closes the session when a
+  minute is refused. `OpenAILiveModel` attaches one inside a metered `ModelCallScope`.
+- **Auth**: `OPENAI_API_KEY`, sent as a bearer header; the first frame is `session.start`.
 
 ## Gemini Live
 

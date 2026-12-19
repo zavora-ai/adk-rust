@@ -84,9 +84,11 @@
 //! ```
 
 mod advisor;
+mod async_tools;
 mod client;
 mod config;
 mod convert;
+mod credentials;
 mod error;
 mod history;
 mod models;
@@ -101,6 +103,7 @@ mod toolsets;
 
 pub use client::AnthropicClient;
 pub use config::{AnthropicConfig, Effort, ThinkingMode};
+pub use credentials::AnthropicTokenProvider;
 pub use error::{AnthropicApiError, ConversionError};
 pub use models::ModelInfo;
 pub use rate_limit::RateLimitInfo;
