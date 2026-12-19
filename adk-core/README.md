@@ -453,6 +453,8 @@ let ledger = InMemorySpendLedger::new(
 );
 ```
 
+`BudgetLedger` caps a programme → batch → slot tree (`BudgetPath`) across processes: `reserve` holds a call's worst case (`worst_case_micro_usd`, retries included) against every node's ceiling under a create-only claim, `charge` settles it with `Charge::Known` or keeps it with `Charge::Uncertain` until `reconcile` matches it to a provider `Statement`. Ceilings take lifetime, day or month windows in an IANA time zone. `InMemoryBudgetLedger` is process-local, `SpendMirroredBudgetLedger` also holds in a `SpendLedger`, and `adk-session` provides SQLite and PostgreSQL ledgers.
+
 `ModelCallScope` applies the run budget and the spend ledger to model calls made outside an agent's own loop — compaction summaries, LLM routing, MCP sampling. `generate_metered` and `MeteredLlm` meter against the scope made current with `ModelCallScope::within`. `LlmResponse` carries `model` and `provider` so usage and cost are attributable.
 
 Calls billed in units rather than tokens — images, audio, characters — go through `ModelCallScope::meter` or `meter_usage`: the spend hold covers `UsageCall::max_cost_micro_usd` before the call is sent, and `MeteredUsage` commits the cost in micro-USD and counts its `UsageVector` (`UsageUnit::Images`, `AudioMillis`, `Characters`, …) in `BudgetTracker::units`. A unit call with no known price is refused under a cost cap. A call that declares its units (`UsageCall::with_units`) is held against `RunBudget::max_units` before it is sent and refused with `budget.units`, naming the unit and the cap, when it would pass one. Agents make the run's scope current around every tool call (`ModelCallScope::within_tool`), so media calls in tools count against the run. `UnitRate` prices a unit in integer micro-USD, with an optional per-request minimum (`with_minimum_per_request`); `UsageUnit::Frames` counts video frames.
@@ -611,6 +613,7 @@ Backend-neutral traits for running agents durably across replicas, each with an 
 | `ApprovalStore` | `InMemoryApprovalStore` | Pending approvals, decisions, and delegations |
 | `SpendLedger` | `InMemorySpendLedger` | Spend reservations and committed spend |
 | `TurnJournal` | `InMemoryTurnJournal` | Claimed, uncertain, and recorded model turns |
+| `BudgetLedger` | `InMemoryBudgetLedger` | Budget-tree holds, charges, and reconciliation |
 | `AuditLogStore` | `InMemoryAuditLogStore` | Append-only audit logs and checkpoints |
 
 A retryable `RunOutcome::Failed` with attempts left requeues the run, claimable once its `backoff` has passed; `RetryBackoff` computes a jittered, doubling wait that honours an error's `Retry-After`. `NewRun::with_service_subject` marks a scheduled, webhook, or queue run as acting for a service. `schedule::plan_fires` computes fire times; cron specs need the `cron` feature. `GovernanceControl::mirrored` mirrors a shared `GovernanceStateStore`, so a freeze on one replica reaches every replica.

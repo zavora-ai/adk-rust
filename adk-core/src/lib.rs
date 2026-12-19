@@ -22,6 +22,8 @@
 //! - [`ToolPolicy`] / [`DeclarativePolicy`] / [`authorize_tool_call`] - The governed tool execution path
 //! - [`GovernanceControl`] - Organisation-wide kill switch
 //! - [`RunBudget`] / [`SpendLedger`] / [`ActionLedger`] - Run limits, spend caps, and at-most-once tool calls
+//! - [`BudgetLedger`] / [`BudgetPath`] - Programme → batch → slot ceilings across processes, with
+//!   worst-case holds, create-only claims, held uncertain charges and reconciliation
 //! - [`Receipt`] / [`ReceiptSink`] - A record of every metered model call: models, tier, usage, cost
 //! - [`DecisionModel`] / [`DecisionRequest`] / [`DecisionResponse`] / [`DecisionProfile`] -
 //!   Named, bounded questions answered with probabilities, a typed confidence, a readout
@@ -154,6 +156,9 @@ pub mod approval;
 pub mod audit_log;
 /// Run budgets: limits on model calls, tokens, cost, wall time, and tool calls.
 pub mod budget;
+/// The budget tree: programme → batch → slot ceilings with create-only claims, held uncertain
+/// charges and reconciliation.
+pub mod budget_tree;
 /// Callback type aliases for agent, model, and tool lifecycle hooks.
 pub mod callbacks;
 /// Time sources for stores whose behaviour depends on the current time.
@@ -298,6 +303,12 @@ pub use approval::{
 pub use budget::{
     BUDGET_LIMIT_KEY, BUDGET_RECORDED_KEY, BudgetExceeded, BudgetLimit, BudgetTracker, BudgetUsage,
     ModelCallMeter, RunBudget, budget_exceeded_event, generate_with_budget, meter_stream,
+};
+pub use budget_tree::{
+    BUDGET_CEILING_EXCEEDED_CODE, BudgetCeiling, BudgetCeilings, BudgetError, BudgetHold,
+    BudgetHoldState, BudgetLedger, BudgetPath, BudgetWindow, Charge, InMemoryBudgetLedger,
+    NodeUsage, ReconcileReport, SettledHold, SpendMirroredBudgetLedger, Statement, StatementLine,
+    UnexplainedLine, next_hold_state, reconcile_holds, worst_case_micro_usd,
 };
 pub use callbacks::{
     AfterAgentCallback, AfterModelCallback, AfterToolCallback, AfterToolCallbackFull,

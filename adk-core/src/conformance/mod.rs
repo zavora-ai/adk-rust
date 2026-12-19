@@ -20,6 +20,7 @@
 //! | [`SubjectRegistry`](crate::subject::SubjectRegistry) | [`SubjectRegistryHarness`](crate::conformance::SubjectRegistryHarness) | [`subject_registry_conformance_tests!`](crate::subject_registry_conformance_tests) | [`subject_registry`](crate::conformance::subject_registry) |
 //! | [`ConsentStore`](crate::subject::ConsentStore) | [`ConsentStoreHarness`](crate::conformance::ConsentStoreHarness) | [`consent_store_conformance_tests!`](crate::consent_store_conformance_tests) | [`consent_store`](crate::conformance::consent_store) |
 //! | [`SubjectDataStore`](crate::subject::SubjectDataStore) adapters | [`SubjectDataStoreHarness`](crate::conformance::SubjectDataStoreHarness) | [`subject_data_store_conformance_tests!`](crate::subject_data_store_conformance_tests) | [`subject_data_store`](crate::conformance::subject_data_store) |
+//! | [`BudgetLedger`](crate::BudgetLedger) | [`BudgetLedgerHarness`](crate::conformance::BudgetLedgerHarness) | [`budget_ledger_conformance_tests!`](crate::budget_ledger_conformance_tests) | [`budget_ledger`](crate::conformance::budget_ledger) |
 //! | [`TurnJournal`](crate::TurnJournal) | [`TurnJournalHarness`](crate::conformance::TurnJournalHarness) | [`turn_journal_conformance_tests!`](crate::turn_journal_conformance_tests) | [`turn_journal`](crate::conformance::turn_journal) |
 //! | [`DecisionModel`](crate::DecisionModel) backends | [`DecisionModelHarness`](crate::conformance::DecisionModelHarness) | [`decision_model_conformance_tests!`](crate::decision_model_conformance_tests) | [`decision_model`](crate::conformance::decision_model) |
 //!
@@ -75,6 +76,7 @@ pub mod action_ledger;
 pub mod approval_service;
 pub mod approval_store;
 pub mod audit_log_store;
+pub mod budget_ledger;
 pub mod consent_store;
 pub mod decision_model;
 pub mod governance_state_store;
@@ -90,6 +92,7 @@ pub mod turn_journal;
 pub use action_ledger::ActionLedgerHarness;
 pub use approval_store::ApprovalStoreHarness;
 pub use audit_log_store::AuditLogStoreHarness;
+pub use budget_ledger::{BudgetLedgerHarness, BudgetLedgerSetup};
 pub use consent_store::ConsentStoreHarness;
 pub use decision_model::DecisionModelHarness;
 pub use governance_state_store::GovernanceStateStoreHarness;
@@ -882,6 +885,50 @@ macro_rules! turn_journal_conformance_tests {
         async fn turn_survives_a_crash_at_each_kill_point() {
             $crate::conformance::turn_journal::survives_a_crash_at_each_kill_point(&$harness)
                 .await;
+        }
+    };
+}
+
+/// Generates one test per [`budget_ledger`] case for a [`BudgetLedgerHarness`].
+///
+/// See the [module documentation](crate::conformance) for an example.
+#[macro_export]
+macro_rules! budget_ledger_conformance_tests {
+    ($(#[$attr:meta])* harness = $harness:expr $(,)?) => {
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn budget_ceilings_apply_at_every_node() {
+            $crate::conformance::budget_ledger::ceilings_apply_at_every_node(&$harness).await;
+        }
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn budget_claims_are_create_only() {
+            $crate::conformance::budget_ledger::claims_are_create_only(&$harness).await;
+        }
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn budget_uncertain_charges_hold_past_the_ttl() {
+            $crate::conformance::budget_ledger::uncertain_charges_hold_past_the_ttl(&$harness).await;
+        }
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn budget_reconciliation_settles_and_reports() {
+            $crate::conformance::budget_ledger::reconciliation_settles_and_reports(&$harness).await;
+        }
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn budget_windows_roll_over_at_their_boundary() {
+            $crate::conformance::budget_ledger::windows_roll_over_at_their_boundary(&$harness).await;
+        }
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn budget_concurrent_reservations_never_exceed_a_ceiling() {
+            $crate::conformance::budget_ledger::concurrent_reservations_never_exceed_a_ceiling(&$harness).await;
+        }
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn budget_survives_a_restart_at_each_kill_point() {
+            $crate::conformance::budget_ledger::survives_a_restart_at_each_kill_point(&$harness).await;
         }
     };
 }
