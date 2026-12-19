@@ -45,7 +45,8 @@ This project is an **unofficial** community-maintained library. It is not affili
 - **Models API** — list and get model metadata with capabilities
 - **Forward compatibility** — a content block, delta, stream event, or stop reason newer than the client parses as an `Unknown` variant holding the raw value instead of failing the response
 - **Token pricing** — per-model cost calculation from `Usage` data
-- **Managed Agents** — client for Claude Managed Agents (agents, environments, sessions, SSE streaming, custom tools, vaults, memory stores, dreams, webhooks, multiagent orchestration), behind the `managed-agents` feature
+- **Managed Agents** — client for Claude Managed Agents (agents with updates and versions, environments, sessions, SSE streaming, custom tools, vaults, memory stores, dreams, deployments and their runs, the self-hosted work queue, webhooks, multiagent orchestration), behind the `managed-agents` feature
+- **Tool versions** — `adk_anthropic::tools` returns the JSON definitions of `web_search_20260318`, `web_fetch_20260318`, `wait_20261101`, `code_execution_20260521` and `memory_20250818` for the raw request path
 
 ## Installation
 

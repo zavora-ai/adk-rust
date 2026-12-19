@@ -27,9 +27,14 @@
 //!
 //! # Capabilities
 //!
-//! - **Agent CRUD**: Create, list, get, and delete managed agent configurations
-//! - **Environment CRUD**: Create, get, and delete sandbox environments (cloud or self-hosted)
-//! - **Session CRUD**: Create, get, list, archive, and delete sessions
+//! - **Agent CRUD**: Create, list, get, update, and delete managed agent configurations, and
+//!   list an agent's versions
+//! - **Environment CRUD**: Create, get, list, update, and delete sandbox environments (cloud or
+//!   self-hosted)
+//! - **Session CRUD**: Create, get, list, update, archive, and delete sessions
+//! - **Deployments**: Create, update, pause, unpause, archive, and run deployments; list and get
+//!   their runs
+//! - **Work queue**: Poll, acknowledge, and heartbeat the work items of a self-hosted environment
 //! - **Event dispatch**: Send user events (messages, interrupts, tool results, confirmations, outcomes)
 //! - **SSE streaming**: Receive real-time agent events (messages, tool use, status changes)
 //! - **Custom tool flow**: Handle agent tool requests and return results
@@ -87,19 +92,25 @@
 //! [api]: https://docs.anthropic.com/en/docs/agents-and-tools/managed-agents
 
 mod client;
+mod deployments;
 mod dreams;
 mod events;
 mod memory;
 mod stream;
 mod types;
+mod updates;
 mod vaults;
 mod webhooks;
+mod work;
 
 pub use client::*;
+pub use deployments::*;
 pub use dreams::*;
 pub use events::*;
 pub use memory::*;
 pub use stream::*;
 pub use types::*;
+pub use updates::{UpdateAgentParams, UpdateEnvironmentParams, UpdateSessionParams};
 pub use vaults::*;
 pub use webhooks::*;
+pub use work::*;

@@ -301,6 +301,17 @@ Through `adk-model`, an entry of `extensions["anthropic"]["built_in_tools"]` tha
 path; an entry with neither a string `type` nor a string `name` still fails with
 `model.anthropic.invalid_tool`. Token counting leaves such a tool out.
 
+`adk_anthropic::tools` returns the JSON definitions of the tool versions `ToolUnionParam` does
+not model; set options as keys on the returned value.
+
+| Function | Type | Name |
+|----------|------|------|
+| `tools::web_search_20260318()` | `web_search_20260318` | `web_search` |
+| `tools::web_fetch_20260318()` | `web_fetch_20260318` | `web_fetch` |
+| `tools::wait_20261101()` | `wait_20261101` | `wait` |
+| `tools::code_execution_20260521()` | `code_execution_20260521` | `code_execution` |
+| `tools::memory_20250818()` | `memory_20250818` | `memory` |
+
 ## Retries and Streaming
 
 | Behaviour | Rule |
@@ -745,6 +756,46 @@ async fn tour(client: &Anthropic) -> adk_anthropic::Result<()> {
 are deprecated in 3.1. `list_files` and `get_file` keep `FileObject`, which also reads the
 generally available shape. `FilesClient` (`files` feature) still sends the
 `files-api-2025-04-14` beta header, under which the API keeps the beta shapes.
+
+### Managed Agents: updates, deployments and the work queue
+
+With the `managed-agents` feature, `ManagedAgentsClient` updates agents, sessions and
+environments, runs deployments, and serves a self-hosted environment's work queue. Update
+bodies send only the fields set; `with_field(key, Value::Null)` clears a nullable field.
+
+| Area | Methods |
+|------|---------|
+| Agents | `update_agent(id, UpdateAgentParams)` (`if_version` refuses a stale update), `list_agent_versions(id, page, limit)` |
+| Sessions | `update_session(id, UpdateSessionParams)`: title, metadata patch, budget, the agent's tools and MCP servers |
+| Environments | `list_environments(page, limit, include_archived)`, `update_environment(id, UpdateEnvironmentParams)` |
+| Deployments | `create_deployment`, `update_deployment` (`DeploymentParams`), `get_deployment`, `list_deployments`, `pause_deployment`, `unpause_deployment`, `archive_deployment`, `run_deployment` |
+| Deployment runs | `list_deployment_runs(ListDeploymentRunsParams)`, `get_deployment_run(id)`; a run carries `session_id` or `error` |
+| Work queue | `poll_work` (`None` when the queue is empty), `ack_work`, `heartbeat_work` (`NO_HEARTBEAT` claims the lease), `get_work` |
+
+`ManagedAgentsClient::from_bearer_token` authenticates with `Authorization: Bearer`, as a worker
+holding the environment key does.
+
+```rust
+use adk_anthropic::managed_agents::{DeploymentParams, DeploymentSchedule, ManagedAgentsClient};
+
+async fn schedule(client: &ManagedAgentsClient) -> adk_anthropic::Result<()> {
+    let deployment = client
+        .create_deployment(
+            &DeploymentParams::new(
+                "Daily order report",
+                "agent_011CZkYpogX7uDKUyvBTophP",
+                "env_011CZkZ9X2dpNyB7HsEFoRfW",
+                "Compile yesterday's orders into report.md.",
+            )
+            .with_schedule(DeploymentSchedule::cron("0 9 * * 1-5", "America/Los_Angeles"))
+            .with_budget_usd_cents(2_500),
+        )
+        .await?;
+    let run = client.run_deployment(&deployment.id).await?;
+    println!("{:?} {:?}", run.session_id, run.error);
+    Ok(())
+}
+```
 
 ### Token Pricing
 
