@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use walkdir::WalkDir;
 
 use crate::error::DevToolError;
+use crate::tools::bound;
 use crate::tools::read::require_str;
 use crate::workspace::Workspace;
 
@@ -17,6 +18,11 @@ const MAX_RESULTS: usize = 1000;
 /// Lists files matching a glob pattern (e.g. `src/**/*.rs`), relative to the
 /// workspace root or an optional sub-directory. Files matching the workspace's
 /// exclusion patterns ([`Workspace::exclude_globs`]) are not listed.
+///
+/// The result carries at most 1,000 paths and [`INLINE_RESULT_BYTES`](crate::INLINE_RESULT_BYTES)
+/// bytes as JSON, or [`Workspace::max_output_bytes`] when that is smaller. A cut result keeps
+/// whole paths from the start, never part of one, and adds `truncated: true`,
+/// `total_matches` and a `hint` to narrow the pattern.
 pub struct GlobTool {
     workspace: Workspace,
 }
@@ -103,7 +109,7 @@ impl Tool for GlobTool {
         let start = base.join(literal);
 
         let mut matches = Vec::new();
-        let mut truncated = false;
+        let mut total = 0;
         if start.exists() {
             // Symlinked directories are listed but not descended: one that points outside
             // the workspace would otherwise be walked before containment is checked.
@@ -122,19 +128,31 @@ impl Tool for GlobTool {
                 if !contained {
                     continue;
                 }
-                if matches.len() >= MAX_RESULTS {
-                    truncated = true;
-                    break;
+                total += 1;
+                if matches.len() < MAX_RESULTS {
+                    matches.push(self.workspace.display(path));
                 }
-                matches.push(self.workspace.display(path));
             }
         }
 
-        Ok(json!({
-            "pattern": pattern,
-            "matches": matches,
-            "count": matches.len(),
-            "truncated": truncated,
+        let max_bytes = bound::result_limit(&self.workspace);
+        if total == matches.len() {
+            let result = json!({
+                "pattern": pattern,
+                "matches": matches,
+                "count": matches.len(),
+                "truncated": false,
+            });
+            if bound::json_len(&result) <= max_bytes {
+                return Ok(result);
+            }
+        }
+        Ok(bound::cut_list(&pattern, matches, total, max_bytes, |shown| {
+            format!(
+                "Showing {shown} of {total} matching paths: a glob result holds at most \
+                 {MAX_RESULTS} paths and {max_bytes} bytes. Narrow the pattern, or pass `path` \
+                 to list a smaller directory."
+            )
         }))
     }
 }

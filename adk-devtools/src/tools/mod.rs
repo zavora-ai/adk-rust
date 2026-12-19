@@ -2,6 +2,7 @@
 
 pub mod apply_patch;
 pub mod bash;
+mod bound;
 pub mod edit;
 pub mod glob;
 pub mod grep;
@@ -11,6 +12,7 @@ pub mod write;
 
 pub use apply_patch::ApplyPatchTool;
 pub use bash::{BashTool, RunningCommand};
+pub use bound::INLINE_RESULT_BYTES;
 pub use edit::EditFileTool;
 pub use glob::GlobTool;
 pub use grep::GrepTool;
