@@ -783,6 +783,84 @@ fn main() -> Result<()> {
 }
 ```
 
+## Typed Decision Turns
+
+A `DecisionTurn<T>` (module `decision_turn`) asks any `Llm` for one structured value of type
+`T` — a plan, a review, a verdict with a payload — and returns it as a `Receipted<T>`: the
+value, one `Receipt` per call, how many repairs it took, and whether it was replayed.
+`DecisionTurn::new` takes the model and the JSON Schema of `T`: `schemars::schema_for!(T)` for
+a type that derives `schemars::JsonSchema`, or a `serde_json::Value` written by hand.
+
+| Step | Behaviour |
+|------|-----------|
+| Request | The instruction (`with_instruction`) as a `system` content, the input parts as one `user` content, and the schema as `GenerateContentConfig::response_schema`; `with_config` sets the rest of the generation settings |
+| Images | Input parts may be `Part::InlineData` images and documents; they reach the model unchanged and count in every receipt's `input_digest` |
+| Tools | None are declared and `tool_choice` is never forced, which Claude 5.x models reject |
+| Reading | The reply's text, or the JSON inside one Markdown code fence around it, deserialized into `T` |
+| Validation | `with_validator` takes `Fn(&T) -> Result<(), String>`: `Ok(())` accepts the value, `Err(message)` rejects it |
+| Repair | A reply that does not deserialize, or that the validator rejects, is followed by a `user` message carrying the reason, and the model is asked again — at most `with_repair_budget` times (`DEFAULT_REPAIR_BUDGET` is 1; 0 makes one call) |
+| Metering | Every call runs in `with_scope` or the current `ModelCallScope`, so run budgets, the spend ledger and receipt sinks apply |
+| Receipts | One per call, in call order: the scope's receipt when the call was metered, otherwise one built from the call's responses; `input_digest` is `Receipt::digest_request` of that call's request |
+
+`DecisionTurn::input_digest` is the digest of the first request for an input — the model,
+instruction, schema, settings and every part, images included — and equals the first
+receipt's `input_digest`. An empty input is refused with `decision_turn.invalid_input` before
+any call. A reply still rejected when the budget is spent fails with `decision_turn.rejected`,
+naming the last reason, with every call's receipt under `details.metadata["receipts"]`.
+
+```rust
+use std::sync::Arc;
+
+use adk_core::{
+    Content, DecisionTurn, Llm, LlmRequest, LlmResponse, LlmResponseStream, Part, Result,
+    async_trait,
+};
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct Review {
+    finished: bool,
+    notes: String,
+}
+
+/// Replies with one fixed review.
+struct Critic;
+
+#[async_trait]
+impl Llm for Critic {
+    fn name(&self) -> &str {
+        "claude-sonnet-5-5"
+    }
+
+    async fn generate_content(&self, _req: LlmRequest, _stream: bool) -> Result<LlmResponseStream> {
+        let reply = r#"{"finished": true, "notes": "The horizon is level."}"#;
+        let response = LlmResponse {
+            content: Some(Content::new("model").with_text(reply)),
+            turn_complete: true,
+            ..Default::default()
+        };
+        Ok(Box::pin(futures::stream::iter(vec![Ok(response)])))
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let review = DecisionTurn::<Review>::new(Arc::new(Critic), schemars::schema_for!(Review))
+        .with_instruction("Review the painting. Say whether it is finished.")
+        .with_validator(|review: &Review| {
+            if review.notes.is_empty() { Err("notes must not be empty".to_string()) } else { Ok(()) }
+        })
+        .with_repair_budget(2)
+        .run(vec![
+            Part::text_part("The third pass of the harbour study."),
+            Part::inline_data("image/png", vec![0x89, 0x50, 0x4e, 0x47]),
+        ])
+        .await?;
+    println!("{:?} after {} repairs, {} receipts", review.value, review.repaired, review.receipts.len());
+    Ok(())
+}
+```
+
 ## Decision Models
 
 A `DecisionModel` (module `decision_model`) answers named, bounded questions about a state:
