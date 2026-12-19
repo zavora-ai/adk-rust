@@ -705,6 +705,47 @@ budget and the ledger through the cost. To read the advice yourself, or to consu
 another provider, use the provider-neutral `AdvisorTool`
 ([Advisor tool](../tools/advisor.md)).
 
+### Files and Skills
+
+The generally available Files and Skills endpoints answer lists as `{data, next_page}`: pass
+`next_page` back as the next request's page token. `Page<T>` holds a page; `FilePage`,
+`SkillPage` and `SkillVersionPage` name its uses.
+
+| Method | Endpoint | Returns |
+|--------|----------|---------|
+| `list_files_page(&FileListParams)` | `GET /v1/files` with `page` and `limit`, or up to 100 `ids[]` | `FilePage` |
+| `get_file_metadata(id)` | `GET /v1/files/{id}` | `FileMetadata`, with `expires_at` |
+| `upload_file_with_expiry(data, mime_type, filename, expires_in_seconds)` | `POST /v1/files`, expiry 3,600 to 7,776,000 seconds | `FileMetadata` |
+| `create_skill_files(files, display_name)` | `POST /v1/skills`, multipart `files[]` | `Skill` |
+| `create_skill_version(skill_id, files)` | `POST /v1/skills/{id}/versions` | `SkillVersion` |
+| `retrieve_skill`, `list_skills_page`, `list_skill_versions`, `retrieve_skill_version`, `delete_skill_version` | The matching `GET` and `DELETE` endpoints | `Skill`, `SkillPage`, `SkillVersionPage`, `SkillVersion`, `()` |
+
+```rust
+use adk_anthropic::{Anthropic, FileListParams, SkillFile};
+
+async fn tour(client: &Anthropic) -> adk_anthropic::Result<()> {
+    let page = client.list_files_page(&FileListParams::new().with_limit(100)).await?;
+    println!("{} files, more: {}", page.data.len(), page.next_page.is_some());
+
+    let skill = client
+        .create_skill_files(
+            vec![SkillFile::new(
+                "report-writer/SKILL.md",
+                "---\nname: report-writer\ndescription: Writes weekly reports\n---\n",
+            )],
+            Some("Report writer"),
+        )
+        .await?;
+    println!("{} at version {}", skill.id, skill.latest_version_id);
+    Ok(())
+}
+```
+
+`create_skill`, `get_skill`, `update_skill` and `list_skills` send the beta Skills shapes and
+are deprecated in 3.1. `list_files` and `get_file` keep `FileObject`, which also reads the
+generally available shape. `FilesClient` (`files` feature) still sends the
+`files-api-2025-04-14` beta header, under which the API keeps the beta shapes.
+
 ### Token Pricing
 
 ```rust

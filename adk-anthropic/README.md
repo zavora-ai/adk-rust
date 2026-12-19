@@ -40,8 +40,8 @@ This project is an **unofficial** community-maintained library. It is not affili
 - **Advisor tool** — `AdvisorTool20260301` (`ToolUnionParam::Advisor20260301`) declares `advisor_20260301` (beta); the client sends `advisor-tool-2026-03-01` while a request declares it or replays an `advisor_tool_result` block
 - **Server-side fallback** — typed default or explicit safety-refusal routing with fallback-aware responses and SSE events
 - **Batches API** — create, get, results, cancel, delete, list
-- **Files API** — upload, get, delete, list on `Anthropic`; `FilesClient` (`files` feature) adds `upload_file_from_path` and `download_file`, which returns files created by skills or the code execution tool
-- **Skills API** — create, get, update, delete, list
+- **Files API** — upload, get, delete, list on `Anthropic`; the generally available shapes through `list_files_page` (`FilePage`, by page token or up to 100 IDs), `get_file_metadata` and `upload_file_with_expiry` (`expires_in_seconds`, `FileMetadata::expires_at`); `FilesClient` (`files` feature) adds `upload_file_from_path` and `download_file`, which returns files created by skills or the code execution tool, and still sends the `files-api-2025-04-14` beta header
+- **Skills API** — the generally available `Skill` and `SkillVersion`: `create_skill_files` (multipart `files[]`), `create_skill_version`, `retrieve_skill`, `list_skills_page`, `list_skill_versions`, `retrieve_skill_version`, `delete_skill_version`, `delete_skill`; `create_skill`, `get_skill`, `update_skill` and `list_skills` send the beta shapes and are deprecated
 - **Models API** — list and get model metadata with capabilities
 - **Forward compatibility** — a content block, delta, stream event, or stop reason newer than the client parses as an `Unknown` variant holding the raw value instead of failing the response
 - **Token pricing** — per-model cost calculation from `Usage` data

@@ -22,10 +22,11 @@ use crate::observability::{
 };
 use crate::sse::{process_json_sse, process_sse_with_timeout};
 use crate::types::{
-    BatchRequest, BatchResultItem, FileObject, Message, MessageBatch, MessageCountTokensParams,
-    MessageCreateParams, MessageStreamEvent, MessageTokensCount, ModelInfo, ModelListParams,
-    ModelListResponse, PaginatedList, ServerFallbackMessage, ServerFallbackRequest,
-    ServerFallbackStreamEvent, SkillObject, ThinkingConfig,
+    BatchRequest, BatchResultItem, FileListParams, FileMetadata, FileObject, FilePage, Message,
+    MessageBatch, MessageCountTokensParams, MessageCreateParams, MessageStreamEvent,
+    MessageTokensCount, ModelInfo, ModelListParams, ModelListResponse, PaginatedList,
+    ServerFallbackMessage, ServerFallbackRequest, ServerFallbackStreamEvent, Skill, SkillFile,
+    SkillObject, SkillPage, SkillVersion, SkillVersionPage, ThinkingConfig,
 };
 
 use base64::Engine as _;
@@ -2189,6 +2190,10 @@ impl Anthropic {
     // --- Skills API (Req 22) ---
 
     /// Create a new skill.
+    #[deprecated(
+        since = "3.1.0",
+        note = "posts the beta base64 JSON body the Skills API no longer takes; use create_skill_files"
+    )]
     pub async fn create_skill(
         &self,
         name: &str,
@@ -2216,6 +2221,10 @@ impl Anthropic {
     }
 
     /// Get a skill by ID.
+    #[deprecated(
+        since = "3.1.0",
+        note = "reads the beta SkillObject shape; use retrieve_skill, which returns the GA Skill"
+    )]
     pub async fn get_skill(&self, skill_id: &str) -> Result<SkillObject> {
         let start = Instant::now();
         CLIENT_REQUESTS.click();
@@ -2233,6 +2242,10 @@ impl Anthropic {
     }
 
     /// Update a skill's content.
+    #[deprecated(
+        since = "3.1.0",
+        note = "posts the beta base64 JSON body; a new upload is a version, use create_skill_version"
+    )]
     pub async fn update_skill(&self, skill_id: &str, content: Vec<u8>) -> Result<SkillObject> {
         let start = Instant::now();
         CLIENT_REQUESTS.click();
@@ -2270,6 +2283,10 @@ impl Anthropic {
     }
 
     /// List skills with pagination.
+    #[deprecated(
+        since = "3.1.0",
+        note = "uses the beta before_id/after_id pagination and SkillObject shape; use list_skills_page"
+    )]
     pub async fn list_skills(
         &self,
         before_id: Option<&str>,
@@ -2285,6 +2302,447 @@ impl Anthropic {
                 self.execute_get_request(&url, query.as_deref()).await
             })
             .await;
+        CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
+        if result.is_err() {
+            CLIENT_REQUEST_ERRORS.click();
+        }
+        result
+    }
+
+    // --- Generally available Files and Skills ---
+
+    /// Sends `GET /v1/{endpoint}` with `query`, retried, and records the request metrics.
+    async fn get_with_metrics<T: serde::de::DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        query: &[(String, String)],
+    ) -> Result<T> {
+        let start = Instant::now();
+        CLIENT_REQUESTS.click();
+        let url = self.build_url(endpoint);
+        let query = (!query.is_empty()).then_some(query);
+        let result = self.retry_with_backoff(|| self.execute_get_request(&url, query)).await;
+        CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
+        if result.is_err() {
+            CLIENT_REQUEST_ERRORS.click();
+        }
+        result
+    }
+
+    /// Posts the multipart form `form` builds to `/v1/{endpoint}`, retried with a new form
+    /// each attempt, and records the request metrics.
+    async fn post_multipart<T: serde::de::DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        form: impl Fn() -> Result<reqwest::multipart::Form>,
+    ) -> Result<T> {
+        let start = Instant::now();
+        CLIENT_REQUESTS.click();
+        let url = self.build_url(endpoint);
+        let result = self
+            .retry_with_backoff(|| async {
+                let mut headers = self.default_headers();
+                // reqwest sets the multipart content type with its boundary.
+                headers.remove(header::CONTENT_TYPE);
+                let response = self
+                    .client
+                    .post(&url)
+                    .headers(headers)
+                    .multipart(form()?)
+                    .send()
+                    .await
+                    .map_err(|e| self.map_request_error(e))?;
+                if !response.status().is_success() {
+                    return Err(self.process_error_response(response).await);
+                }
+                response.json::<T>().await.map_err(|e| {
+                    if e.is_timeout() || e.is_body() {
+                        self.map_request_error(e)
+                    } else {
+                        Error::serialization(
+                            format!("Failed to parse response: {e}"),
+                            Some(Box::new(e)),
+                        )
+                    }
+                })
+            })
+            .await;
+        CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
+        if result.is_err() {
+            CLIENT_REQUEST_ERRORS.click();
+        }
+        result
+    }
+
+    /// Lists files a page at a time, in the generally available shape: `{data, next_page}`.
+    ///
+    /// Pass a page's `next_page` back with [`FileListParams::with_page`], or ask for up to
+    /// 100 files by ID with [`FileListParams::ids`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when `params` combines IDs with a page or limit, or holds
+    /// more than 100 IDs, and the API's error when the request fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::{Anthropic, FileListParams};
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let mut params = FileListParams::new().with_limit(100);
+    /// loop {
+    ///     let page = client.list_files_page(&params).await?;
+    ///     for file in &page.data {
+    ///         println!("{} {} bytes", file.filename, file.size_bytes);
+    ///     }
+    ///     let Some(next) = page.next_page else { break };
+    ///     params = FileListParams::new().with_limit(100).with_page(next);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_files_page(&self, params: &FileListParams) -> Result<FilePage> {
+        if !params.ids.is_empty() && (params.page.is_some() || params.limit.is_some()) {
+            return Err(Error::validation(
+                "File IDs return one page and take no page token or limit; list by IDs or by page",
+                Some("ids".to_string()),
+            ));
+        }
+        if params.ids.len() > 100 {
+            return Err(Error::validation(
+                format!("At most 100 file IDs per request, got {}", params.ids.len()),
+                Some("ids".to_string()),
+            ));
+        }
+        let mut query = Vec::new();
+        if let Some(page) = &params.page {
+            query.push(("page".to_string(), page.clone()));
+        }
+        if let Some(limit) = params.limit {
+            query.push(("limit".to_string(), limit.to_string()));
+        }
+        query.extend(params.ids.iter().map(|id| ("ids[]".to_string(), id.clone())));
+        self.get_with_metrics("files", &query).await
+    }
+
+    /// Returns a file's metadata in the generally available shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns the API's error when the request fails, such as `not_found_error`.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::Anthropic;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let file = client.get_file_metadata("file_011CNha8iCJcU1wXNR6q4V8w").await?;
+    /// println!("{} expires {:?}", file.filename, file.expires_at);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get_file_metadata(&self, file_id: &str) -> Result<FileMetadata> {
+        self.get_with_metrics(&format!("files/{file_id}"), &[]).await
+    }
+
+    /// Uploads a file and returns its metadata in the generally available shape, deleted
+    /// after `expires_in_seconds` when given.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when `expires_in_seconds` is outside 3,600 to 7,776,000
+    /// (one hour to 90 days) or `mime_type` is not a MIME type, and the API's error when the
+    /// upload fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::Anthropic;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let file = client
+    ///     .upload_file_with_expiry(b"hello".to_vec(), "text/plain", "hello.txt", Some(86_400))
+    ///     .await?;
+    /// println!("{} expires {:?}", file.id, file.expires_at);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn upload_file_with_expiry(
+        &self,
+        data: Vec<u8>,
+        mime_type: &str,
+        filename: &str,
+        expires_in_seconds: Option<u64>,
+    ) -> Result<FileMetadata> {
+        if let Some(seconds) = expires_in_seconds
+            && !(3_600..=7_776_000).contains(&seconds)
+        {
+            return Err(Error::validation(
+                format!(
+                    "expires_in_seconds must be between 3600 (one hour) and 7776000 (90 days), \
+                     got {seconds}"
+                ),
+                Some("expires_in_seconds".to_string()),
+            ));
+        }
+        self.post_multipart("files", || {
+            let part = reqwest::multipart::Part::bytes(data.clone())
+                .file_name(filename.to_string())
+                .mime_str(mime_type)
+                .map_err(|e| {
+                    Error::validation(
+                        format!("Invalid MIME type: {e}"),
+                        Some("mime_type".to_string()),
+                    )
+                })?;
+            let form = reqwest::multipart::Form::new().part("file", part);
+            Ok(match expires_in_seconds {
+                Some(seconds) => form.text("expires_in_seconds", seconds.to_string()),
+                None => form,
+            })
+        })
+        .await
+    }
+
+    /// The `files[]` form of a Skill upload.
+    fn skill_form(files: &[SkillFile]) -> Result<reqwest::multipart::Form> {
+        if files.is_empty() {
+            return Err(Error::validation(
+                "A Skill upload needs at least its SKILL.md file",
+                Some("files".to_string()),
+            ));
+        }
+        Ok(files.iter().fold(reqwest::multipart::Form::new(), |form, file| {
+            form.part(
+                "files[]",
+                reqwest::multipart::Part::bytes(file.data.clone()).file_name(file.path.clone()),
+            )
+        }))
+    }
+
+    /// Creates a Skill from its files, sent as multipart `files[]` parts.
+    ///
+    /// Every file sits under one top-level directory that holds `SKILL.md`. Without
+    /// `display_name`, the API takes the label from the SKILL.md frontmatter `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when `files` is empty, and the API's error when the upload
+    /// fails, such as a missing SKILL.md.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::{Anthropic, SkillFile};
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let skill = client
+    ///     .create_skill_files(
+    ///         vec![SkillFile::new(
+    ///             "report-writer/SKILL.md",
+    ///             "---\nname: report-writer\ndescription: Writes weekly reports\n---\n",
+    ///         )],
+    ///         Some("Report writer"),
+    ///     )
+    ///     .await?;
+    /// println!("{} at {}", skill.id, skill.latest_version_id);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn create_skill_files(
+        &self,
+        files: Vec<SkillFile>,
+        display_name: Option<&str>,
+    ) -> Result<Skill> {
+        self.post_multipart("skills", || {
+            let form = Self::skill_form(&files)?;
+            Ok(match display_name {
+                Some(name) => form.text("display_name", name.to_string()),
+                None => form,
+            })
+        })
+        .await
+    }
+
+    /// Uploads a new version of a Skill: a full snapshot of its files.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when `files` is empty, and the API's error when the upload
+    /// fails, such as a SKILL.md whose `name` differs from the Skill's.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::{Anthropic, SkillFile};
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let files = vec![SkillFile::new("report-writer/SKILL.md", "---\nname: report-writer\n---\n")];
+    /// let version = client.create_skill_version("skill_01JAbcdefghijklmnopqrstuvw", files).await?;
+    /// println!("{}", version.id);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn create_skill_version(
+        &self,
+        skill_id: &str,
+        files: Vec<SkillFile>,
+    ) -> Result<SkillVersion> {
+        self.post_multipart(&format!("skills/{skill_id}/versions"), || Self::skill_form(&files))
+            .await
+    }
+
+    /// Returns a Skill in the generally available shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns the API's error when the request fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::Anthropic;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let skill = client.retrieve_skill("skill_01JAbcdefghijklmnopqrstuvw").await?;
+    /// println!("{}", skill.display_name);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn retrieve_skill(&self, skill_id: &str) -> Result<Skill> {
+        self.get_with_metrics(&format!("skills/{skill_id}"), &[]).await
+    }
+
+    /// Lists Skills a page at a time; `source` keeps only `custom` or `anthropic` Skills.
+    ///
+    /// # Errors
+    ///
+    /// Returns the API's error when the request fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::Anthropic;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let page = client.list_skills_page(None, Some(50), Some("custom")).await?;
+    /// for skill in &page.data {
+    ///     println!("{} {}", skill.id, skill.display_name);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_skills_page(
+        &self,
+        page: Option<&str>,
+        limit: Option<u32>,
+        source: Option<&str>,
+    ) -> Result<SkillPage> {
+        let mut query = Vec::new();
+        if let Some(page) = page {
+            query.push(("page".to_string(), page.to_string()));
+        }
+        if let Some(limit) = limit {
+            query.push(("limit".to_string(), limit.to_string()));
+        }
+        if let Some(source) = source {
+            query.push(("source".to_string(), source.to_string()));
+        }
+        self.get_with_metrics("skills", &query).await
+    }
+
+    /// Lists the versions of a Skill a page at a time.
+    ///
+    /// # Errors
+    ///
+    /// Returns the API's error when the request fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::Anthropic;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let page = client.list_skill_versions("skill_01JAbcdefghijklmnopqrstuvw", None, None).await?;
+    /// println!("{} versions", page.data.len());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_skill_versions(
+        &self,
+        skill_id: &str,
+        page: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<SkillVersionPage> {
+        let mut query = Vec::new();
+        if let Some(page) = page {
+            query.push(("page".to_string(), page.to_string()));
+        }
+        if let Some(limit) = limit {
+            query.push(("limit".to_string(), limit.to_string()));
+        }
+        self.get_with_metrics(&format!("skills/{skill_id}/versions"), &query).await
+    }
+
+    /// Returns one version of a Skill.
+    ///
+    /// # Errors
+    ///
+    /// Returns the API's error when the request fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::Anthropic;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let version =
+    ///     client.retrieve_skill_version("skill_01JAbcdefghijklmnopqrstuvw", "skillver_01").await?;
+    /// println!("{}", version.description);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn retrieve_skill_version(
+        &self,
+        skill_id: &str,
+        version_id: &str,
+    ) -> Result<SkillVersion> {
+        self.get_with_metrics(&format!("skills/{skill_id}/versions/{version_id}"), &[]).await
+    }
+
+    /// Deletes one version of a Skill.
+    ///
+    /// # Errors
+    ///
+    /// Returns the API's error when the request fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::Anthropic;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// client.delete_skill_version("skill_01JAbcdefghijklmnopqrstuvw", "skillver_01").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn delete_skill_version(&self, skill_id: &str, version_id: &str) -> Result<()> {
+        let start = Instant::now();
+        CLIENT_REQUESTS.click();
+        let url = self.build_url(&format!("skills/{skill_id}/versions/{version_id}"));
+        let result = self.retry_with_backoff(|| self.execute_delete_request(&url)).await;
         CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
         if result.is_err() {
             CLIENT_REQUEST_ERRORS.click();
