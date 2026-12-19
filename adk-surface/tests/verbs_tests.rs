@@ -507,7 +507,9 @@ mod policy {
         let snooze = tool(&registry, "verb_snooze");
         assert_eq!(snooze.origin(), "verbs:adk-rust");
         assert!(!snooze.is_read_only());
+        assert_eq!(snooze.effect_class(), EffectClass::WriteLocal);
         assert!(tool(&registry, "verb_coming_up").is_read_only());
+        assert_eq!(tool(&registry, "verb_coming_up").effect_class(), EffectClass::Read);
     }
 }
 

@@ -156,9 +156,12 @@ impl ToolPolicy for BlockUntrustedServer {
 `Tool::effect_class()` reports a tool's class. The default derives it from `Tool::effect()`:
 `read` for a read-only tool, `other` for every other, so a tool that declares nothing is never
 treated as lighter than it may be. MCP tools report `read` for `readOnlyHint`, `delete` for
-`destructiveHint: true` and `other` otherwise; wrapper toolsets forward their inner tool's
-class. `adk_kernel::drivers::EffectClass` is the same type, so a driver manifest's classes and a
-tool's class compare directly.
+`destructiveHint: true` and `other` otherwise; the code-execution tools (`CodeTool`,
+`JavaScriptCodeTool`, `PythonCodeTool`, `MontyPythonCodeTool`, `FrontendCodeTool`) report
+`execute`; and every tool that wraps another, such as `ProtectedTool`, `ScopedTool` and the
+prefixed tools of `PrefixedToolset`, forwards its inner tool's class.
+`adk_kernel::drivers::EffectClass` is the same type, so a driver manifest's classes and a tool's
+class compare directly, and a driver's tools report their manifest's class.
 
 A model's declared effect only raises the class. `PolicyCall::effective_effect()` is the graver
 of `effect_class` and `declared_effect`, and `PolicyCall::is_never_auto_allowed()` holds when
@@ -177,6 +180,51 @@ assert_eq!(
     call.with_declared_effect(EffectClass::Read).effective_effect(),
     EffectClass::WriteLocal
 );
+```
+
+### Intent and Hidden Arguments
+
+`adk_tool::IntentTool` asks the model why it makes a call and what the call does, and keeps
+arguments reserved for a person out of its reach:
+
+| Builder | The model sees | What happens to a call |
+|---------|----------------|------------------------|
+| `with_intent()` | Two required arguments: `why`, a sentence, and `effect`, an `EffectClass` | The policy and any approval request see `why` and `effect` in the call's arguments; the wrapped tool runs without them |
+| `hide(["force"])` | The tool's parameters without `force` | A call that sets `force` is returned unmade: the tool does not run, and the model reads a `not_run` result with a note, not an error. A `null` value counts as not set |
+
+With an audit trail on the run, each call with intent and each call returned unmade adds a
+record of kind `tool_intent` (`adk_tool::INTENT_AUDIT_KIND`) with the tool's class, the declared
+class, the effective class and a digest of `why`; like every record, it carries digests, not
+arguments. The governed path does not set `PolicyCall::declared_effect` yet, so a policy reads
+the declaration from the arguments with `DeclaredIntent::from_args`:
+
+```rust
+use adk_core::{EffectClass, PolicyCall, PolicyDecision, ToolPolicy, ToolPolicyRequest, async_trait};
+use adk_tool::DeclaredIntent;
+
+/// Holds every call the model declares as sending, publishing or paying.
+#[derive(Debug)]
+struct HoldDeclaredOutbound;
+
+#[async_trait]
+impl ToolPolicy for HoldDeclaredOutbound {
+    async fn evaluate(&self, _request: &ToolPolicyRequest) -> PolicyDecision {
+        PolicyDecision::Allow
+    }
+
+    async fn evaluate_call(
+        &self,
+        request: &ToolPolicyRequest,
+        _call: &PolicyCall<'_>,
+    ) -> PolicyDecision {
+        match DeclaredIntent::from_args(&request.args).effect {
+            Some(
+                EffectClass::SendExternal | EffectClass::PublishPublic | EffectClass::Financial,
+            ) => PolicyDecision::require_approval("the model declared an outbound effect"),
+            _ => self.evaluate(request).await,
+        }
+    }
+}
 ```
 
 ### Composing Policies

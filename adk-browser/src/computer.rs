@@ -10,8 +10,9 @@ use std::sync::Arc;
 ///
 /// Screenshots are the viewport, resized when needed to fit Claude's image limits, and every
 /// coordinate is in their pixel space; the actuator maps it to CSS pixels, device pixel ratio
-/// included. It supports every action, `zoom` included. Run the browser headless, in an
-/// isolated profile, behind the network controls the task needs.
+/// included. It supports every 3.0 action, `zoom` included; the kinds added in 3.1 (paths,
+/// pixel scrolling, side buttons, modified moves and targeted clicks) are not offered. Run the
+/// browser headless, in an isolated profile, behind the network controls the task needs.
 ///
 /// # Example
 ///
@@ -49,8 +50,15 @@ impl ComputerActuator for WebDriverComputer {
         Some(self.display)
     }
 
-    fn supports(&self, _kind: ComputerActionKind) -> bool {
-        true
+    fn supports(&self, kind: ComputerActionKind) -> bool {
+        !matches!(
+            kind,
+            ComputerActionKind::DragPath
+                | ComputerActionKind::ScrollBy
+                | ComputerActionKind::ExtraButton
+                | ComputerActionKind::MoveWith
+                | ComputerActionKind::ClickTarget
+        )
     }
 
     async fn perform(&self, action: ComputerAction) -> Result<ActuationOutput> {

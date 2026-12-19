@@ -4,9 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use adk_computer_use::{ComputerUseMember, ComputerUseToolset, McpComputerActuator};
+use adk_core::conformance::ComputerActuatorHarness;
 use adk_core::{
     ActuationOutput, AdkError, ComputerAction, ComputerActionKind, ComputerActuator, ErrorCategory,
-    MouseButton, ScreenPoint, ScrollDirection,
+    MouseButton, ScreenPoint, ScreenTarget, ScrollDirection,
 };
 use adk_tool::McpToolset;
 use base64::Engine;
@@ -24,6 +25,10 @@ const DESKTOP: &[&str] =
 
 /// The tools the `ax` profile adds.
 const AX: &[&str] = &["mouse_drag", "left_click_drag", "left_mouse_down", "left_mouse_up"];
+
+/// The tools that click a control rather than a pixel: `observe`, whose refs `click` takes
+/// (computer-use-mcp 8.0 and later), and `click_text`.
+const TARGETS: &[&str] = &["observe", "click_text"];
 
 /// A 2560×1600-point display captured at 1280×800, as computer-use-mcp states it.
 const MAPPING: &str = "1280x800 | screen: display 1 at 0,0 sized 2560x1600 (ScreenCaptureKit)\n\
@@ -376,6 +381,188 @@ async fn invalid_actions_are_refused_before_reaching_the_server() {
         ]
     );
     assert_eq!(calls(&desktop), []);
+}
+
+#[tokio::test]
+async fn paths_modified_moves_and_targets_use_the_servers_tools() {
+    let desktop = FakeDesktop::new(&[DESKTOP, AX, TARGETS].concat());
+    let actuator = connect(&desktop).await;
+
+    let path = [(10, 20), (30, 40), (50, 60)].map(|(x, y)| ScreenPoint::new(x, y));
+    let actions = [
+        ComputerAction::DragPath { path: path.to_vec(), modifiers: vec!["shift".into()] },
+        ComputerAction::MoveWith { at: ScreenPoint::new(640, 400), modifiers: vec!["ctrl".into()] },
+        ComputerAction::ClickTarget {
+            target: ScreenTarget::Element { reference: "e12".into() },
+            button: MouseButton::Right,
+            count: 1,
+        },
+        ComputerAction::ClickTarget {
+            target: ScreenTarget::Text { label: "Save".into() },
+            button: MouseButton::Left,
+            count: 2,
+        },
+        ComputerAction::ClickTarget {
+            target: ScreenTarget::Point(ScreenPoint::new(100, 50)),
+            button: MouseButton::Left,
+            count: 1,
+        },
+    ];
+    for action in actions {
+        assert_eq!(actuator.perform(action).await.unwrap(), ActuationOutput::Done);
+    }
+
+    assert_eq!(
+        calls(&desktop),
+        [
+            call(
+                "mouse_drag",
+                json!({
+                    "path": [[20.0, 40.0], [60.0, 80.0], [100.0, 120.0]],
+                    "button": "left",
+                    "modifiers": ["shift"],
+                })
+            ),
+            call("mouse_move", json!({ "coordinate": [1280.0, 800.0], "modifiers": ["ctrl"] })),
+            call("click", json!({ "ref": "e12", "button": "right", "count": 1 })),
+            call(
+                "click_text",
+                json!({ "text": "Save", "match": "exact", "button": "left", "click_count": 2 })
+            ),
+            call("click", json!({ "coordinate": [200.0, 100.0], "button": "left", "count": 1 })),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn targets_follow_the_tools_the_server_lists() {
+    let desktop = FakeDesktop::new(DESKTOP);
+    let actuator = connect(&desktop).await;
+    let full = connect(&FakeDesktop::new(&[DESKTOP, AX, TARGETS].concat())).await;
+    let targets = [
+        ScreenTarget::Point(ScreenPoint::new(1, 1)),
+        ScreenTarget::Element { reference: "e12".into() },
+        ScreenTarget::Text { label: "Save".into() },
+    ];
+
+    let supported = |actuator: &McpComputerActuator| {
+        targets.iter().map(|target| actuator.supports_target(target)).collect::<Vec<_>>()
+    };
+
+    assert_eq!(supported(&actuator), [true, false, false]);
+    assert_eq!(supported(&full), [true, true, true]);
+    for kind in [ComputerActionKind::ExtraButton, ComputerActionKind::ScrollBy] {
+        assert!(!full.supports(kind), "{kind:?} has no computer-use-mcp tool");
+    }
+    let element = ComputerAction::ClickTarget {
+        target: targets[1].clone(),
+        button: MouseButton::Left,
+        count: 1,
+    };
+    let error = actuator.perform(element).await.unwrap_err();
+    assert_eq!(
+        (error.code, error.category),
+        ("computer_use.mcp.unsupported_action", ErrorCategory::Unsupported)
+    );
+    assert_eq!(calls(&desktop), []);
+}
+
+#[tokio::test]
+async fn invalid_paths_and_buttons_are_refused_before_reaching_the_server() {
+    let desktop = FakeDesktop::new(&[DESKTOP, AX, TARGETS].concat());
+    let actuator = connect(&desktop).await;
+
+    let short =
+        ComputerAction::DragPath { path: vec![ScreenPoint::new(1, 1)], modifiers: Vec::new() };
+    let short = actuator.perform(short).await.unwrap_err();
+    let middle = ComputerAction::ClickTarget {
+        target: ScreenTarget::Text { label: "Save".into() },
+        button: MouseButton::Middle,
+        count: 1,
+    };
+    let middle = actuator.perform(middle).await.unwrap_err();
+
+    assert_eq!(
+        [summary(&short), summary(&middle)],
+        [
+            (
+                "computer_use.mcp.invalid_action",
+                ErrorCategory::InvalidInput,
+                "a drag path has 1 points; computer-use-mcp takes 2 to 64",
+            ),
+            (
+                "computer_use.mcp.unsupported_action",
+                ErrorCategory::Unsupported,
+                "`click_text` clicks with the left or right button",
+            ),
+        ]
+    );
+    assert_eq!(calls(&desktop), []);
+}
+
+#[tokio::test]
+async fn a_batch_stops_at_the_servers_refusal() {
+    let desktop = FakeDesktop { refuse: Some("click"), ..FakeDesktop::new(DESKTOP) };
+    let actuator = connect(&desktop).await;
+
+    let batch = actuator
+        .perform_batch(vec![
+            ComputerAction::MoveTo { at: ScreenPoint::new(10, 10) },
+            ComputerAction::ClickTarget {
+                target: ScreenTarget::Point(ScreenPoint::new(10, 10)),
+                button: MouseButton::Left,
+                count: 1,
+            },
+            ComputerAction::Type { text: "never typed".into() },
+        ])
+        .await;
+
+    assert_eq!(batch.outputs, [ActuationOutput::Done]);
+    assert_eq!(batch.failure.map(|error| error.code), Some("computer_use.mcp.action_failed"));
+    assert_eq!(
+        calls(&desktop),
+        [
+            call("mouse_move", json!({ "coordinate": [20.0, 20.0] })),
+            call("click", json!({ "coordinate": [20.0, 20.0], "button": "left", "count": 1 })),
+        ]
+    );
+}
+
+/// Opens actuators over one fake desktop and counts the calls that change it.
+struct Desktop(FakeDesktop);
+
+#[async_trait::async_trait]
+impl ComputerActuatorHarness for Desktop {
+    async fn open(&self) -> Arc<dyn ComputerActuator> {
+        Arc::new(connect(&self.0).await)
+    }
+
+    async fn effects(&self) -> usize {
+        calls(&self.0)
+            .iter()
+            .filter(|(tool, _)| {
+                !["screenshot", "cursor_position", "observe"].contains(&tool.as_str())
+            })
+            .count()
+    }
+}
+
+/// The `desktop` profile: clicks on points only, no paths.
+mod desktop_profile {
+    use super::*;
+
+    adk_core::computer_actuator_conformance_tests! {
+        harness = Desktop(FakeDesktop::new(DESKTOP)),
+    }
+}
+
+/// The `ax` profile with `observe` and `click_text`: paths and every target.
+mod ax_profile {
+    use super::*;
+
+    adk_core::computer_actuator_conformance_tests! {
+        harness = Desktop(FakeDesktop::new(&[DESKTOP, AX, TARGETS].concat())),
+    }
 }
 
 #[tokio::test]

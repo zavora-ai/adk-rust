@@ -23,6 +23,8 @@
 //! - [`BasicToolset`], [`FilteredToolset`], [`MergedToolset`], [`PrefixedToolset`] -
 //!   Group, filter, combine, and namespace toolsets
 //! - [`ToolArgumentValidator`] - Check hand-written tools' arguments against a JSON Schema
+//! - [`IntentTool`] - Ask the model why it calls a tool and what the call does, and keep
+//!   arguments reserved for a person out of its reach
 //! - [`ExitLoopTool`] - Control flow for loop agents
 //! - [`LoadArtifactsTool`] - Inject binary artifacts into context
 //!
@@ -96,6 +98,7 @@ mod arguments;
 /// Built-in tool wrappers for Gemini, OpenAI, and Anthropic hosted tools.
 pub mod builtin;
 mod function_tool;
+mod intent;
 #[cfg(feature = "mcp")]
 /// Model Context Protocol (MCP) clients, server SDK re-export, catalog APIs,
 /// elicitation, tasks, HTTP transport, and dynamic local-server management.
@@ -164,6 +167,7 @@ pub use builtin::{
 #[cfg(feature = "example-store")]
 pub use example_store::{ExampleStoreClient, ExampleStoreConfig, ExampleStoreProvider};
 pub use function_tool::FunctionTool;
+pub use intent::{DeclaredIntent, INTENT_AUDIT_KIND, IntentTool};
 #[cfg(feature = "mcp")]
 pub use mcp::{
     AutoDeclineElicitationHandler, ElicitationHandler, McpAuth, McpDiscoveryLimits,

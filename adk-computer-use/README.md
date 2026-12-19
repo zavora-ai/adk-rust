@@ -19,7 +19,9 @@ an action that is refused or fails stops the rest of the model's batch. See
 `McpComputerActuator` is that actuator for a desktop: it performs each action with a plain
 tool of a running [`computer-use-mcp`](https://github.com/zavora-ai/computer-use-mcp) server
 (`screenshot`, `click`, `scroll`, `type`, `key`, ...) and converts the model's screenshot
-pixels to the server's screen points.
+pixels to the server's screen points. It drags along paths (`mouse_drag`), moves with modifiers
+held, and clicks an accessibility element by its `observe` ref or a text by `click_text`
+(`ComputerAction::ClickTarget`), and passes the `adk-core` actuator conformance suite.
 
 > **Note:** No released `computer-use-mcp` serves the governed tools `ComputerUseMcpRuntime`
 > calls (`preview_action`, `execute_action`, control leases, target reservations,

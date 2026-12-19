@@ -30,6 +30,7 @@ Tool system for Rust Agent Development Kit (ADK-Rust) agents (FunctionTool, MCP,
 - **ExitLoopTool** - Control flow for loop agents
 - **LoadArtifactsTool** - Inject binary artifacts into context
 - **ToolArgumentValidator** - Check hand-written tools' arguments against a JSON Schema
+- **IntentTool** - Ask the model why it makes each call and what the call does (`why`, `effect`), and hide arguments reserved for a person; a call that sets a hidden argument is returned unmade ([Intent and hidden arguments](#intent-and-hidden-arguments))
 - **LoadMemoryTool / PreloadMemoryTool** - On-demand and turn-start memory search (feature: `memory-tools`)
 - **GraphMemoryToolset** - Knowledge-graph memory curation tools (feature: `graph-memory-tools`)
 - **CodeTool / PythonCodeTool / JavaScriptCodeTool / MontyPythonCodeTool** - Code execution over `adk-code` (feature: `code`)
@@ -259,6 +260,47 @@ fn tools() -> (FunctionTool, FunctionTool) {
     .with_effect(ToolEffect::Idempotent); // retried under a RetryBudget
 
     (lookup, set_status)
+}
+```
+
+### Intent and Hidden Arguments
+
+`IntentTool` wraps a tool for governance. `with_intent()` adds two required arguments: `why`, a
+sentence, and `effect`, an `EffectClass` the model declares for the call. The policy and any
+approval request see them with the call's arguments; the wrapped tool runs without them.
+`hide([...])` takes arguments out of the schema the model sees, and a call that sets one anyway
+is returned unmade: the tool does not run, and the model reads a `not_run` result with a note
+instead of an error. With an audit trail on the run, each such call adds a `tool_intent` record
+with the declared and effective classes and a digest of `why`.
+
+| Item | Behaviour |
+|------|-----------|
+| `DeclaredIntent::from_args(&args)` | Reads `why` and `effect` from a call's arguments; an `effect` that names no class reads as `other` |
+| Declared effect | Only raises the tool's own `effect_class()`: `EffectClass::raised_by` |
+| Hidden argument set to `null` | Counts as not set; removed before the tool runs |
+| A tool that already names `why` or `effect` | Left unchanged, with a warning |
+
+```rust
+use std::sync::Arc;
+
+use adk_tool::{FunctionTool, IntentTool};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct DeleteArgs {
+    path: String,
+    #[serde(default)]
+    force: bool,
+}
+
+fn delete_file() -> IntentTool {
+    let delete = FunctionTool::new("delete_file", "Deletes a file", |_ctx, args| async move {
+        Ok(json!({ "deleted": args["path"] }))
+    })
+    .with_parameters_schema::<DeleteArgs>();
+    IntentTool::wrap(Arc::new(delete)).with_intent().hide(["force"])
 }
 ```
 

@@ -237,6 +237,7 @@ fn in_process_toolsets_name_and_class_their_tools_as_the_manifests_do() {
         for tool in &tools {
             let spec = class.tool(tool.name()).unwrap();
             assert_eq!(tool.effect(), spec.class.tool_effect(), "`{}`", tool.name());
+            assert_eq!(tool.effect_class(), spec.class, "`{}`", tool.name());
             assert_eq!(
                 tool.effect() == ToolEffect::ReadOnly,
                 tool.is_read_only(),
