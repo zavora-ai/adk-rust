@@ -70,6 +70,7 @@ services:
     volumes:
       - wordpress:/var/www/html
       - ./seed.sh:/seed.sh:ro
+      - ./php/memory.ini:/usr/local/etc/php/conf.d/fixture-memory.ini:ro
       # The uploads the recordings hold, shared with adk-site's migration tests.
       - ../../../../adk-site/tests/fixtures/migrate/site/wp-content/uploads/2026/10:/fixture-uploads:ro
     entrypoint: ["sh", "/seed.sh"]

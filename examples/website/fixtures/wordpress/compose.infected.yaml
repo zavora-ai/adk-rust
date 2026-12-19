@@ -24,5 +24,6 @@ services:
     volumes:
       - wordpress:/var/www/html
       - ./infected/infect.sh:/infect.sh:ro
+      - ./php/memory.ini:/usr/local/etc/php/conf.d/fixture-memory.ini:ro
     entrypoint: ["sh", "/infect.sh"]
     networks: [fixture]
