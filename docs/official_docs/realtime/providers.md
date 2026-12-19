@@ -81,6 +81,7 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
 | `LiveMeter` | Meters active and standby time in the run's spend ledger and budget |
 | `LiveSessions::fork`, `reconnect`, `download_recording` | Continue a stored session, or seed a new one from a `TranscriptBuffer`; fetch a stored session's stereo WAV |
 | `DelegationBridge` | Runs each client delegation as a governed `Runner` run and speaks its result |
+| `LiveResponsesDriver`, `LiveResponsesModel` | Under Responses delegation, runs the calls the backend leaves to the client as governed `Runner` runs and sends each result back as its output item |
 | `LiveSessions::create_webrtc` | Creates a browser's WebRTC session from its SDP offer (`WebRtcOffer`), forwarded unchanged; returns the SDP answer and the session |
 | `DataChannelPolicy` | What the browser may send and receive on the `oai-events` data channel; by default it sends only mute, unmute and close |
 | `LiveDecision`, `ForceDelegation` | Each `decision.event` read against the session's questions as an `adk_core::DecisionResponse` with `Readout::Native`; `ForceDelegation` sends `response.create` once per utterance when a predicate passes the application's threshold |
@@ -100,6 +101,17 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
   the bridge waits up to two seconds for them (`FrameAssembler` puts the chunks back
   together) and passes them to the run as image parts. GPT-Live 1.2's guide says client
   delegations receive no frames, so nothing depends on their arriving.
+- **Responses delegation**: the backend runs hosted tools itself and leaves function calls,
+  custom tool calls, MCP approval requests, computer, shell and apply-patch calls and client
+  tool search to the application, inside `LiveEvent::ResponseEvent`. `LiveResponsesDriver`
+  collects each finished item from the inner `response.output_item.done` and, when the
+  backend's response is done, runs its calls as one `Runner` run of an `LlmAgent` on
+  `LiveResponsesModel`, whose turn is those calls: `authorize_tool_call` decides each one as
+  in any run, and an MCP approval request is approved only when its call is authorized. Each
+  result or refusal goes back with `response.item.create` as the matching output item, and
+  `response.create` follows the response's last answer. A held call stays open and reaches the
+  backend when it is resumed; Live hears that the task waits for approval. Runs go one at a
+  time. Images to the backend are not sent: the item that carries one is not documented.
 - **Decisions**: `LiveDelegationMode::Decisions` has OpenAI Decisions answer fixed
   questions for each delegation, and `LiveConfig::with_triggers` asks questions of the
   caller's or Live's transcript (at most two triggers, one per transcript;

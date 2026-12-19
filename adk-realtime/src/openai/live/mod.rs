@@ -18,6 +18,7 @@
 //! | [`incoming_live_call`], [`LiveSessions::accept_call`], [`LiveSessions::create_sip`] | SIP calls: inbound from the `live.transport.incoming` webhook, accept, decline, transfer and hang up; outbound through a [`SipTrunk`]; [`LiveSipCall`], [`LiveSipDialer`] and [`OpenAILiveModel`] implement the `telephony` traits, with DTMF and call progress on the sideband |
 //! | [`LiveSideband`] | The server's connection to a session a browser or a call carries: the same events and controls, the attach replay deduplicated, and [`LiveEvent::ReflectedAudio`] |
 //! | [`DelegationBridge`] | Runs each client delegation as a governed [`Runner`](adk_runner::Runner) run, with the camera frames Live sent ([`FrameAssembler`]) as image parts, and speaks its verified result; [`DelegationHandler`] for a handler of your own |
+//! | [`LiveResponsesDriver`], [`LiveResponsesModel`] | Under Responses delegation, runs the calls the backend leaves to the client (functions, custom tools, MCP approvals, computer, shell, apply-patch, client tool search) as governed [`Runner`](adk_runner::Runner) runs, and sends each result back as its output item |
 //! | [`LiveMeter`] | Meters a session's active and standby time in the run's spend ledger and budget, with a receipt per commit |
 //! | [`estimate_tokens`] | The conservative estimate the 500-token append limit is checked against |
 //!
@@ -58,6 +59,7 @@ mod events;
 mod frames;
 mod meter;
 mod realtime;
+mod responses;
 mod rest;
 mod session;
 mod sideband;
@@ -81,6 +83,7 @@ pub use events::{
 pub use frames::{DelegationFrame, FrameAssembler};
 pub use meter::LiveMeter;
 pub use realtime::{OPENAI_LIVE_VOICES, OpenAILiveModel};
+pub use responses::{LiveResponsesDriver, LiveResponsesModel};
 pub use session::{LiveSession, LiveSessions};
 pub use sideband::LiveSideband;
 pub use sip::{

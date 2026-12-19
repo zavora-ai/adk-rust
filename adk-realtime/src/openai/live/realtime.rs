@@ -278,7 +278,8 @@ fn server_event(event: LiveEvent) -> Option<ServerEvent> {
         | LiveEvent::ReflectedAudio { .. }
         | LiveEvent::VideoChunk { .. }
         | LiveEvent::Decision(_)
-        | LiveEvent::CallProgress(_) => ServerEvent::Unknown,
+        | LiveEvent::CallProgress(_)
+        | LiveEvent::ResponseEvent { .. } => ServerEvent::Unknown,
     })
 }
 

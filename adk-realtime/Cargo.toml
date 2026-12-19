@@ -106,6 +106,8 @@ parking_lot = "0.12.5"
 
 [dev-dependencies]
 rustls = { workspace = true }
+# GPT-Live's Responses driver tests run backend calls through an LlmAgent.
+adk-agent = { path = "../adk-agent" }
 adk-runner = { path = "../adk-runner" }
 adk-session = { path = "../adk-session", features = ["sqlite"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "test-util"] }

@@ -404,6 +404,16 @@ pub enum LiveEvent {
         /// The decoded chunk.
         data: Bytes,
     },
+    /// One event of the Responses backend's stream under Responses delegation
+    /// (`response.event`), such as `response.output_item.done` or `response.done`.
+    /// [`LiveResponsesDriver`](super::LiveResponsesDriver) runs the items the backend leaves to
+    /// the client. Lifecycle snapshots omit the request's input, tools and output.
+    ResponseEvent {
+        /// The delegation the backend works on.
+        delegation_id: Option<String>,
+        /// The nested Responses stream event, as sent; it carries the backend's output.
+        event: Value,
+    },
 }
 
 /// Whose audio a [`LiveEvent::ReflectedAudio`] carries.
@@ -451,6 +461,13 @@ struct VideoWire {
     chunk_index: u32,
     chunk_count: u32,
     delta: String,
+}
+
+#[derive(Deserialize)]
+struct ResponseEventWire {
+    event: Value,
+    #[serde(default)]
+    delegation_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -670,6 +687,14 @@ pub(crate) fn parse_frame(text: &str, context: ParseContext<'_>) -> Result<Frame
                     data,
                 },
                 _ => drifted(),
+            }
+        }
+        "response.event" => {
+            let wire = wire!(ResponseEventWire);
+            if wire.event.get("type").and_then(Value::as_str).is_some() {
+                LiveEvent::ResponseEvent { delegation_id: wire.delegation_id, event: wire.event }
+            } else {
+                drifted()
             }
         }
         "decision.event" => {
@@ -925,6 +950,22 @@ mod tests {
             event(json!({"type": "session.delegation.video.delta", "delegation_id": "del_1",
                 "frame_index": 0, "mime_type": "text/html", "chunk_index": 0, "chunk_count": 1, "delta": "AAE="})),
             LiveEvent::Other { event_type: "session.delegation.video.delta".to_string() }
+        );
+    }
+
+    #[test]
+    fn backend_events_keep_the_nested_event() {
+        let nested = json!({"type": "response.output_item.done", "output_index": 0,
+            "item": {"type": "function_call", "call_id": "call_1", "name": "find_order", "arguments": "{}"}});
+        assert_eq!(
+            event(
+                json!({"type": "response.event", "event_id": "e", "delegation_id": "del_1", "event": nested})
+            ),
+            LiveEvent::ResponseEvent { delegation_id: Some("del_1".to_string()), event: nested }
+        );
+        assert_eq!(
+            event(json!({"type": "response.event", "event": {"no": "type"}})),
+            LiveEvent::Other { event_type: "response.event".to_string() }
         );
     }
 

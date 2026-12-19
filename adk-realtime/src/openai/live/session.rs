@@ -606,8 +606,34 @@ impl LiveSession {
         Ok(sent)
     }
 
+    /// Queues an input item for the Responses backend (`response.item.create`), such as the
+    /// `function_call_output` answering a call the backend left to the client, and returns its
+    /// event ID. The backend reads it on the next `response.create`
+    /// ([`force_delegation`](Self::force_delegation)).
+    ///
+    /// # Errors
+    ///
+    /// [`RealtimeError::ConfigError`] when the item is not an object with a `type`, or when
+    /// the session uses another delegation type; [`RealtimeError::SessionClosed`] once the
+    /// session is closing.
+    pub async fn create_response_item(&self, item: Value) -> Result<String> {
+        if !matches!(self.shape.delegation, "responses" | UNKNOWN_DELEGATION) {
+            return Err(RealtimeError::config(format!(
+                "the session uses {} delegation; response.item.create needs Responses delegation",
+                self.shape.delegation
+            )));
+        }
+        if item.get("type").and_then(Value::as_str).is_none() {
+            return Err(RealtimeError::config("a Responses input item is an object with a type"));
+        }
+        // The notes document the event and its item types, not the field that carries the
+        // item; `item` follows every other `*.item.create` event of OpenAI's realtime APIs.
+        self.command(json!({ "type": "response.item.create", "item": item })).await
+    }
+
     /// Asks Live to delegate now (`response.create`), as when a trigger says the caller wants
-    /// something done that Live would otherwise answer itself. Returns the event ID.
+    /// something done that Live would otherwise answer itself, or lets a waiting Responses
+    /// delegation continue once every output it needs is queued. Returns the event ID.
     /// [`ForceDelegation`](super::ForceDelegation) decides when, at most once per utterance.
     ///
     /// # Errors
