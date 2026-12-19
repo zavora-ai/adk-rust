@@ -247,6 +247,21 @@ async fn move_to(world: &World, to: DateTime<Utc>) {
     tokio::time::sleep(Duration::from_millis(400)).await;
 }
 
+/// Waits until `area` spent at least `micro_usd` today, as the home reports it. A run's
+/// spend is recorded as it finishes, after the run store already shows it finished.
+async fn spent(person: &ControlClient, area: &str, micro_usd: u64) {
+    eventually(&format!("{area} to have spent {micro_usd}"), || async move {
+        let areas = person.settings().await.ok()?;
+        areas
+            .iter()
+            .any(|settings| {
+                settings.partition.as_str() == area && settings.spent_today >= micro_usd
+            })
+            .then_some(())
+    })
+    .await;
+}
+
 /// The admission label `pid` carries once admission held it (spec 3.2 §7.9).
 async fn held_for(kernel: &Kernel, pid: &str) -> String {
     eventually(&format!("{pid} to be held"), || async {
@@ -435,7 +450,8 @@ async fn scenario(stores: Stores, clock: ManualClock) {
     assert_eq!(held_for(&kernel, &home_errand).await, "budget", "Home's own limit holds it");
     assert_eq!(home_model.requests().len(), 2, "the held errand made no model call");
 
-    // Spending per agent sums to the day's total.
+    // Spending per agent sums to the day's total, once the routine's spend is on record.
+    spent(&person, "work", 4 * CALL).await;
     let processes =
         person.processes(&adk_kernel::control::api::ProcessesQuery::default()).await.unwrap();
     let mut per_agent: BTreeMap<String, u64> = BTreeMap::new();
@@ -482,7 +498,9 @@ async fn scenario(stores: Stores, clock: ManualClock) {
     .await;
     assert!(work_dir.join("standup-monday.md").exists());
 
-    // Work's own limit, once below what it spent today, holds Work's next errand.
+    // Work's own limit, once below what it spent today, holds Work's next errand: admission
+    // reads the spend on record, so the routine's spend is recorded before the errand is due.
+    spent(&person, "work", 2 * CALL).await;
     person.set_spending_limit("work", Some(CALL)).await.unwrap();
     let work_errand = kernel
         .processes()
