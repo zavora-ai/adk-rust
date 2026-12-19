@@ -584,6 +584,28 @@ impl LiveSession {
         Ok(event_id)
     }
 
+    /// Sends DTMF tones on the SIP call this sideband is attached to, one
+    /// `transport.dtmf.send` per tone, and returns their event IDs.
+    /// [`LiveEvent::CallProgress`] reports each tone as sent.
+    ///
+    /// # Errors
+    ///
+    /// [`RealtimeError::ConfigError`] on a session that is not a sideband, since Live takes
+    /// DTMF only on a SIP call's sideband; [`RealtimeError::SessionClosed`] once it is closing.
+    pub async fn send_dtmf(&self, tones: &crate::telephony::DtmfTones) -> Result<Vec<String>> {
+        if !self.is_sideband() {
+            return Err(RealtimeError::config(
+                "GPT-Live takes DTMF on a SIP call's sideband; attach a LiveSideband to the call",
+            ));
+        }
+        let mut sent = Vec::with_capacity(tones.as_str().len());
+        for tone in tones.as_str().chars() {
+            let event = json!({ "type": "transport.dtmf.send", "event": tone.to_string() });
+            sent.push(self.command(event).await?);
+        }
+        Ok(sent)
+    }
+
     /// Asks Live to delegate now (`response.create`), as when a trigger says the caller wants
     /// something done that Live would otherwise answer itself. Returns the event ID.
     /// [`ForceDelegation`](super::ForceDelegation) decides when, at most once per utterance.

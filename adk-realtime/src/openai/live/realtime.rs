@@ -122,6 +122,11 @@ impl OpenAILiveModel {
         self
     }
 
+    /// The client sessions open through.
+    pub(crate) fn sessions(&self) -> &LiveSessions {
+        &self.sessions
+    }
+
     /// The Live configuration a [`RealtimeConfig`] produces.
     ///
     /// # Errors
@@ -272,7 +277,8 @@ fn server_event(event: LiveEvent) -> Option<ServerEvent> {
         | LiveEvent::Resumed
         | LiveEvent::ReflectedAudio { .. }
         | LiveEvent::VideoChunk { .. }
-        | LiveEvent::Decision(_) => ServerEvent::Unknown,
+        | LiveEvent::Decision(_)
+        | LiveEvent::CallProgress(_) => ServerEvent::Unknown,
     })
 }
 

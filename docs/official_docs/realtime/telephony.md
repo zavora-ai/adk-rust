@@ -7,6 +7,7 @@ path.
 | Provider | Feature | Inbound | Transfer | Hang up | DTMF | Outbound |
 |----------|---------|---------|----------|---------|------|----------|
 | OpenAI Realtime SIP | `openai-sip` | `realtime.call.incoming` webhook, accept / reject | SIP REFER | yes | not documented by OpenAI | not in this API |
+| OpenAI GPT-Live SIP | `openai-live` | `live.transport.incoming` webhook, accept / reject | SIP REFER | yes | send and receive, on the call's sideband | through your SIP trunk |
 | LiveKit SIP | `livekit-sip` | inbound trunk + dispatch rule; `participant_joined` webhook | `TransferSIPParticipant` | `RemoveParticipant` | while dialling (extension tones) | `CreateSIPParticipant` |
 
 With LiveKit, the caller is a participant in a LiveKit room, and the LiveKit bridge (feature
@@ -219,9 +220,75 @@ redelivery reaching another replica is refused too.
 ### What this API does not cover
 
 OpenAI's Realtime SIP flow documents no outbound calling and no DTMF. OpenAI's GPT-Live API
-(`/v1/live/sessions`, `gpt-live-1.2` and `gpt-live-1.1`) has both: outbound SIP calls, and
-DTMF sent and received over its sideband. `adk-realtime` implements the GPT-Live session
-behind `openai-live`; its SIP call control is not implemented yet.
+has both; see [OpenAI GPT-Live SIP](#openai-gpt-live-sip).
+
+## OpenAI GPT-Live SIP
+
+```toml
+[dependencies]
+adk-realtime = { version = "3.0.0", features = ["openai-live"] }
+serde_json = "1"
+tracing = "0.1"
+```
+
+GPT-Live (`/v1/live/sessions`) carries the call's audio itself, like Realtime SIP. The
+server follows and steers the call over a `LiveSideband`, which also carries DTMF and call
+progress. A call's ID is its Live session ID.
+
+| Step | API | Request |
+|------|-----|---------|
+| A call arrives | `incoming_live_call(event_type, &data)` on a verified webhook | `live.transport.incoming`, or the deprecated `live.call.incoming`; the `IncomingCall` carries `sip_media_security` (`rtp` or `srtp`) |
+| Answer | `LiveSessions::accept_call(id, &LiveConfig)`, or `OpenAILiveModel` as a `CallAnswerer` | `POST /v1/live/sessions/{id}/accept` with `{"session": {"type": "live", ...}}`, no audio format |
+| Decline | `reject_call(id, Some(486))` | `POST .../reject` with `{"status_code": 486}` |
+| Transfer | `refer_call(id, &CallTarget)`, `LiveSipCall::transfer` | `POST .../refer` with `{"target_uri": "tel:+14155550123"}` |
+| Hang up | `hang_up_call(id)`, `LiveSipCall::hang_up` | `POST .../hangup` |
+| Place a call | `create_sip(&to, &SipTrunk, &LiveConfig)`, or `LiveSipDialer` as an `OutboundDialer` | `POST /v1/live/sessions` with `transport: {type: "sip", destination, trunk}`; returns once the callee's phone rings |
+| DTMF | `LiveSession::send_dtmf` on the sideband, or `LiveSipCall::with_sideband(..).send_dtmf` | one `transport.dtmf.send` per tone |
+| Progress | `LiveEvent::CallProgress` on the sideband | `transport.ringing`, `answered`, `failed`, `dtmf.received`, `dtmf.sent` as `telephony::CallProgress` |
+
+```rust
+use std::sync::Arc;
+
+use adk_realtime::openai::live::{
+    LiveConfig, LiveEvent, LiveSessions, LiveSideband, LiveSipCall, incoming_live_call,
+};
+use adk_realtime::telephony::{CallControl, CallProgress, DtmfTones};
+use serde_json::Value;
+
+/// Answers a verified `live.transport.incoming` delivery and presses 1 when the far end asks.
+async fn on_webhook(event_type: &str, data: &Value) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(call) = incoming_live_call(event_type, data)? else {
+        return Ok(());
+    };
+    let sessions = LiveSessions::new(std::env::var("OPENAI_API_KEY")?);
+    let config = LiveConfig::new("You answer the clinic's booking line.");
+    sessions.accept_call(&call.call_id, &config).await?;
+    let sideband = LiveSideband::new(sessions.clone(), &call.call_id).with_config(&config);
+    let live = Arc::new(sideband.attach().await?);
+    let control = LiveSipCall::new(sessions, &call.call_id).with_sideband(Arc::clone(&live));
+    while let Ok(event) = live.next_event().await {
+        if let LiveEvent::CallProgress(CallProgress::DtmfReceived { tones }) = event {
+            tracing::info!(tones = tones.as_str(), "caller pressed keys");
+            control.send_dtmf(&DtmfTones::parse("1")?).await?;
+        }
+    }
+    Ok(())
+}
+```
+
+- **Outbound calls** go through your carrier: `SipTrunk::new(provider_url, caller_number,
+  username, password)` takes a `sips:` URL (TLS, port 5061 by default), an E.164 caller
+  number, and digest credentials (a password of at most 4,096 bytes, never logged);
+  `with_codecs` orders `opus`, `PCMU`, `PCMA` and `AMR-WB`. A call goes only to a `tel:`
+  E.164 number.
+- **No retries**: a `502` or `504` from `create_sip` can still have placed the call, so a
+  retry can ring the callee twice; `adk-realtime` never retries and logs a warning.
+- **One accept wins**: OpenAI also sends `realtime.call.incoming` for the same call, and a
+  later accept is refused with `decision_already_made`.
+- **DTMF needs the sideband**: a `LiveSipCall` without one reports DTMF unsupported, and so
+  does the call `LiveSipDialer` returns until you build a `LiveSipCall` with a sideband for it.
+- **Limits**: a call rings for at most 3 minutes and lasts at most 2 hours; neither is
+  configurable.
 
 ## LiveKit SIP
 
@@ -374,6 +441,13 @@ cargo nextest run -p adk-realtime --features livekit-sip,scripted --test telepho
 | `trunks_and_dispatch_rules_are_provisioned` | The inbound trunk and an individual dispatch rule with a room prefix |
 | `an_inbound_sip_participant_is_an_incoming_call`, `a_tampered_or_foreign_webhook_is_rejected` | Signed `participant_joined` webhooks, and refusals |
 | `an_approved_transfer_refers_the_livekit_caller_once`, `a_freeze_removes_the_livekit_caller`, `place_call_dials_through_the_livekit_trunk` | The governed path on a LiveKit call |
+
+| Test (GPT-Live) | Proves |
+|-----------------|--------|
+| `inbound_webhooks_become_incoming_calls` | `live.transport.incoming` and `live.call.incoming` become an `IncomingCall`; other events and malformed data do not |
+| `answering_declining_and_controlling_an_inbound_call` | Accept, reject, refer and hangup send the documented bodies; a second accept's `decision_already_made` keeps no provider text |
+| `an_outbound_call_carries_the_trunk_and_is_never_retried` | The outbound body carries the trunk and destination; a `502` is one request; invalid trunks are refused before sending |
+| `dtmf_and_call_progress_travel_on_the_sideband` | One `transport.dtmf.send` per tone, and the five `transport.*` events as `CallProgress` |
 
 ## See also
 

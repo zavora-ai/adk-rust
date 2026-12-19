@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use super::decisions::{DecisionEventWire, DecisionSets, read_decision_event};
 use crate::error::{RealtimeError, Result};
+use crate::telephony::{CallProgress, DtmfTones};
 
 /// How the model should use an application update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -380,6 +381,10 @@ pub enum LiveEvent {
     /// the session does not know, such as on a fork or a sideband given no configuration,
     /// reads as [`Other`](Self::Other).
     Decision(Box<super::LiveDecision>),
+    /// A step of a SIP call's progress (`transport.ringing`, `transport.answered`,
+    /// `transport.failed`, `transport.dtmf.received`, `transport.dtmf.sent`), read on the
+    /// call's sideband.
+    CallProgress(CallProgress),
     /// One chunk of a camera frame for a client delegation
     /// (`session.delegation.video.delta`). [`FrameAssembler`](super::FrameAssembler) puts
     /// the frames back together; Live may send none.
@@ -417,6 +422,23 @@ struct Envelope<'a> {
     kind: std::borrow::Cow<'a, str>,
     #[serde(default, borrow)]
     event_id: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct TransportFailedWire {
+    #[serde(default)]
+    error: Option<CodeWire>,
+}
+
+#[derive(Deserialize)]
+struct CodeWire {
+    #[serde(default)]
+    code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DtmfWire {
+    event: String,
 }
 
 #[derive(Deserialize)]
@@ -660,6 +682,23 @@ pub(crate) fn parse_frame(text: &str, context: ParseContext<'_>) -> Result<Frame
                     );
                     LiveEvent::Other { event_type: "decision.event".to_string() }
                 }
+            }
+        }
+        "transport.ringing" => LiveEvent::CallProgress(CallProgress::Ringing),
+        "transport.answered" => LiveEvent::CallProgress(CallProgress::Answered),
+        "transport.failed" => {
+            let wire = wire!(TransportFailedWire);
+            let code = wire.error.and_then(|error| error.code).map(|code| sanitize(&code, 128));
+            LiveEvent::CallProgress(CallProgress::Failed { code })
+        }
+        kind @ ("transport.dtmf.received" | "transport.dtmf.sent") => {
+            let wire = wire!(DtmfWire);
+            match DtmfTones::parse(&wire.event) {
+                Ok(tones) if kind == "transport.dtmf.received" => {
+                    LiveEvent::CallProgress(CallProgress::DtmfReceived { tones })
+                }
+                Ok(tones) => LiveEvent::CallProgress(CallProgress::DtmfSent { tones }),
+                Err(_) => drifted(),
             }
         }
         "session.paused" => LiveEvent::Paused,

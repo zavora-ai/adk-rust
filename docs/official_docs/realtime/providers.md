@@ -84,6 +84,7 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
 | `LiveSessions::create_webrtc` | Creates a browser's WebRTC session from its SDP offer (`WebRtcOffer`), forwarded unchanged; returns the SDP answer and the session |
 | `DataChannelPolicy` | What the browser may send and receive on the `oai-events` data channel; by default it sends only mute, unmute and close |
 | `LiveDecision`, `ForceDelegation` | Each `decision.event` read against the session's questions as an `adk_core::DecisionResponse` with `Readout::Native`; `ForceDelegation` sends `response.create` once per utterance when a predicate passes the application's threshold |
+| `incoming_live_call`, `LiveSipCall`, `LiveSipDialer`, `SipTrunk` | SIP calls: inbound accept, decline, transfer and hang up; outbound dialling through your trunk; DTMF and call progress on the sideband ([Telephony](telephony.md#openai-gpt-live-sip)) |
 | `LiveSideband` | The server's connection to a session a browser or a call carries (`/attach`): the same `LiveEvent`s and controls, the replay of each attach deduplicated by event ID, and `LiveEvent::ReflectedAudio` |
 
 - **Behind the realtime traits**: `send_text` becomes a session-wide thinking append and an
