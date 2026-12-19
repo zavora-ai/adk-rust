@@ -783,6 +783,78 @@ fn main() -> Result<()> {
 }
 ```
 
+## Decision Models
+
+A `DecisionModel` (module `decision_model`) answers named, bounded questions about a state:
+binary, choice and score questions, each answered with a probability vector, a `Confidence`
+that names its kind, and a `Readout` that says how the probabilities were produced. Native
+decision APIs, logprob readouts over generative models and prompted models implement the same
+trait, so a router or a gate reads the readout before applying a threshold.
+
+| Type | Holds |
+|------|-------|
+| `DecisionRequest` | `model`, `state` and `instructions` as `Part`s (text, images, documents), `questions` in order, and `DecisionOptions` (cache key, `EndUser`, priority, provider `extensions`) |
+| `NamedQuestion` | A `name` unique in the request, the whole question as `text`, and a `QuestionKind` |
+| `QuestionKind` | `Binary` (optional true and false descriptions), `Choice` (two or more `ChoiceKey`s, text or boolean, with optional descriptions), `Score` (two or more `ScoreLevel`s, lowest first), or `Extension` sent verbatim to one provider |
+| `DecisionResponse` | A `DecisionOutcome` (`Answered` or `Blocked`), one `NamedAnswer` per question in request order, and the call's `Receipt` |
+| `AnswerStatus` | `Answered` or `Unsure` with an `Answer`, a `Confidence` and a `Readout`; `Refused` or `Unavailable` with a reason |
+| `Answer` | `Binary { p_true }`, `Choice` or `Score` with one probability per option or level in request order, or `Extension` |
+| `ConfidenceKind` | `MaxProbability`, `SpreadAware`, `NormalizedEntropy`, `Prompted`, `ProviderDefined` |
+| `Readout` | `Native`, `LogprobReadout`, `Recalibrated`, `Sampled`, `Prompted` |
+| `DecisionProfile` | Most questions, options and score levels, whether images are accepted, per-question refusal, batch-shape sensitivity, the readout, and caching |
+
+| Rule | Behaviour |
+|------|-----------|
+| Checked before sending | `DecisionProfile::check` fails with `InvalidInput` and `decision.invalid_request` for a malformed request (no questions, a repeated or empty name, a choice with fewer than two distinct options, a score with fewer than two levels), and `decision.profile` naming the first limit the request breaks |
+| Probabilities | `Answer::choice` and `Answer::score` normalise non-negative weights to sum to 1 within `PROBABILITY_TOLERANCE` (1e-6); `Answer::binary` refuses a probability outside 0..=1; both fail with `decision.invalid_probabilities` (`normalize_probabilities` is the same rule on its own) |
+| Block and refusal | A whole-request block is `DecisionOutcome::Blocked` with every question `Refused` (`DecisionResponse::blocked`); a refusal of one question is that answer's status |
+| Receipt | `requested_model`, `input_digest` from `DecisionRequest::input_digest` (SHA-256 over the canonical request, media included), and the served model and request id the provider reports |
+| Metering | A backend calls its provider inside the current `ModelCallScope` (`meter_usage`), so run budgets and the spend ledger apply |
+| No authority | A probability or confidence authorizes nothing; thresholds belong to the caller and policy decides |
+
+```rust
+use adk_core::{
+    DECISION_PROFILE_CODE, DecisionOptions, DecisionProfile, DecisionRequest, NamedQuestion, Part,
+    QuestionKind, Readout,
+};
+
+fn main() {
+    let request = DecisionRequest::new("gemini-decision-2")
+        .with_state(Part::text_part("Customer: I was charged twice this month."))
+        .with_question(NamedQuestion::new(
+            "refund",
+            "Does the customer ask for a refund?",
+            QuestionKind::described_binary("Asks for money back", "Anything else"),
+        ))
+        .with_question(NamedQuestion::new(
+            "team",
+            "Which team should answer?",
+            QuestionKind::described_choice([("billing", "Charges and refunds"), ("support", "")]),
+        ))
+        .with_question(NamedQuestion::new(
+            "urgency",
+            "How urgent is the ticket?",
+            QuestionKind::score(["low", "medium", "high"]),
+        ))
+        .with_options(DecisionOptions::new().with_priority());
+
+    let gemini =
+        DecisionProfile::new(Readout::Native).with_max_questions(1_000).with_image_state(true);
+    assert!(gemini.check(&request).is_ok());
+
+    let live = DecisionProfile::new(Readout::Native).with_max_questions(2);
+    assert_eq!(live.check(&request).unwrap_err().code, DECISION_PROFILE_CODE);
+}
+```
+
+A backend proves the contract with the conformance suite: enable `adk-core`'s `conformance`
+feature in `[dev-dependencies]`, implement `conformance::DecisionModelHarness` (open the backend,
+return a request it answers, and optionally a blocked and a refused request and a count of
+requests sent), and invoke `adk_core::decision_model_conformance_tests!(harness = ...)`. The
+suite checks answer order, normalisation, refusal before sending, blocks against refusals, and
+the receipt; `conformance::decision_model::assert_response_conforms` runs the per-response
+checks on a recorded response.
+
 Clients for each provider are in `adk-model`; see [Model Providers](../models/providers.md).
 
 ---

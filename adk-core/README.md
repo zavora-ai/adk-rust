@@ -484,6 +484,36 @@ async fn triage(model: Arc<dyn Llm>, ticket: &str) -> adk_core::Result<String> {
 }
 ```
 
+## Decision Models
+
+`DecisionModel` answers named, bounded questions about a state — binary, choice and score
+questions over `Part`s — with one probability vector per question in request order, a
+`Confidence` that names its kind (`MaxProbability`, `SpreadAware`, `NormalizedEntropy`,
+`Prompted`, `ProviderDefined`), a `Readout` that says how the probabilities were produced
+(`Native`, `LogprobReadout`, `Recalibrated`, `Sampled`, `Prompted`), and a `Receipt`. A
+whole-request block is `DecisionOutcome::Blocked` with every question refused; a single refusal
+is `AnswerStatus::Refused`. `DecisionProfile::check` refuses a request before it is sent, with
+`decision.invalid_request` when it is malformed and `decision.profile` naming the first limit it
+breaks. `Answer::choice` and `Answer::score` normalise weights to sum to 1 within
+`PROBABILITY_TOLERANCE`. The `conformance` feature adds `decision_model_conformance_tests!`,
+which every backend runs.
+
+```rust
+use adk_core::{DecisionProfile, DecisionRequest, NamedQuestion, Part, QuestionKind, Readout};
+
+fn main() {
+    let request = DecisionRequest::new("gpt-6-luna")
+        .with_state(Part::text_part("The export button does nothing since the update."))
+        .with_question(NamedQuestion::new(
+            "severity",
+            "How severe is the problem?",
+            QuestionKind::score(["cosmetic", "degraded", "blocking"]),
+        ));
+    let profile = DecisionProfile::new(Readout::Native).with_max_questions(400);
+    assert!(profile.check(&request).is_ok());
+}
+```
+
 ## Audit Records
 
 `AuditRecorder` (module `audit_log`) receives a record for every governed tool decision, approval decision, kill-switch change, and `outcome_unknown` answer; `InMemoryAuditRecorder` keeps them in memory and `FileAuditRecorder` appends them to a JSON Lines file that survives a restart. Each record names the acting agent and the subject it acts for and carries an argument digest, never the arguments. Under `AuditFailureMode::Block` (the default) an action whose record cannot be written does not happen. `AuditLogStore` and `InMemoryAuditLogStore` hold append-only logs with a compare-and-swap on the log size; `adk-auth`'s `signed_audit::AuditLog` signs them. `AuditLogStore::redact` drops chosen record bodies and keeps their hashes; `subject::PseudonymousRecorder` names visitors (or every subject) by registry pseudonym, and `subject::AuditLogSubjectData` redacts the records that name a subject being erased.
