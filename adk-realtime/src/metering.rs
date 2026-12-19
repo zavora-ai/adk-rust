@@ -226,6 +226,134 @@ impl RealtimePricing {
     }
 }
 
+/// Time a duration-billed session used: active and standby time from the session's usage
+/// reports, video time measured on the client, since no provider reports it.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_realtime::metering::DurationUsage;
+///
+/// let usage = DurationUsage::new(120_000, 30_000).with_video_ms(60_000);
+/// assert_eq!(usage.billed_ms(), 150_000);
+/// assert_eq!(usage.saturating_sub(&DurationUsage::new(60_000, 0)), DurationUsage::new(60_000, 30_000).with_video_ms(60_000));
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct DurationUsage {
+    /// Milliseconds the session was active: listening, thinking or speaking.
+    pub active_ms: u64,
+    /// Milliseconds the session was in standby.
+    pub standby_ms: u64,
+    /// Milliseconds video was shared into the session.
+    pub video_ms: u64,
+}
+
+impl DurationUsage {
+    /// `active_ms` of active and `standby_ms` of standby time, without video.
+    pub fn new(active_ms: u64, standby_ms: u64) -> Self {
+        Self { active_ms, standby_ms, video_ms: 0 }
+    }
+
+    /// Sets the video time.
+    #[must_use]
+    pub fn with_video_ms(mut self, video_ms: u64) -> Self {
+        self.video_ms = video_ms;
+        self
+    }
+
+    /// Active and standby time together: the session time billed.
+    pub fn billed_ms(&self) -> u64 {
+        self.active_ms.saturating_add(self.standby_ms)
+    }
+
+    /// Each kind of time less `earlier`'s, never below zero.
+    #[must_use]
+    pub fn saturating_sub(&self, earlier: &Self) -> Self {
+        Self {
+            active_ms: self.active_ms.saturating_sub(earlier.active_ms),
+            standby_ms: self.standby_ms.saturating_sub(earlier.standby_ms),
+            video_ms: self.video_ms.saturating_sub(earlier.video_ms),
+        }
+    }
+
+    /// Each kind of time, the larger of the two.
+    #[must_use]
+    pub fn max(&self, other: &Self) -> Self {
+        Self {
+            active_ms: self.active_ms.max(other.active_ms),
+            standby_ms: self.standby_ms.max(other.standby_ms),
+            video_ms: self.video_ms.max(other.video_ms),
+        }
+    }
+}
+
+/// Per-minute prices of a duration-billed session, charged per second of each kind of time.
+/// Video is charged on top of active or standby time while it is shared.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_realtime::metering::{DurationPricing, DurationUsage};
+///
+/// // 120 s active with video shared for 60 s of it: $0.10 + $0.02.
+/// let usage = DurationUsage::new(120_000, 0).with_video_ms(60_000);
+/// assert_eq!(DurationPricing::gpt_live().cost_micro_usd(&usage), 120_000);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct DurationPricing {
+    /// USD per minute of active time.
+    pub active_per_minute_usd: f64,
+    /// USD per minute of standby time.
+    pub standby_per_minute_usd: f64,
+    /// USD per minute of shared video, on top of the session time.
+    pub video_per_minute_usd: f64,
+}
+
+impl DurationPricing {
+    /// Prices per minute of active and standby time, with free video.
+    pub fn per_minute(active_usd: f64, standby_usd: f64) -> Self {
+        Self {
+            active_per_minute_usd: active_usd,
+            standby_per_minute_usd: standby_usd,
+            video_per_minute_usd: 0.0,
+        }
+    }
+
+    /// Sets the per-minute price of shared video.
+    #[must_use]
+    pub fn with_video_per_minute(mut self, usd: f64) -> Self {
+        self.video_per_minute_usd = usd;
+        self
+    }
+
+    /// OpenAI GPT-Live's published prices: $0.05 per active minute, $0.02 per standby
+    /// minute, and $0.02 more per minute while video is shared. The rate card in
+    /// `adk-model`'s catalog holds the same session prices under provider `openai-live`.
+    pub fn gpt_live() -> Self {
+        Self::per_minute(0.05, 0.02).with_video_per_minute(0.02)
+    }
+
+    /// The cost of `usage` in micro-USD: every kind of time priced per millisecond, summed,
+    /// and rounded up once, so the cost of a total equals the sum of the costs committed on
+    /// the way to it when each is taken as a difference of totals.
+    pub fn cost_micro_usd(&self, usage: &DurationUsage) -> u64 {
+        let per_minute = |usd: f64| (usd.max(0.0) * 1_000_000.0).round() as u128;
+        let total = u128::from(usage.active_ms) * per_minute(self.active_per_minute_usd)
+            + u128::from(usage.standby_ms) * per_minute(self.standby_per_minute_usd)
+            + u128::from(usage.video_ms) * per_minute(self.video_per_minute_usd);
+        u64::try_from(total.div_ceil(60_000)).unwrap_or(u64::MAX)
+    }
+
+    /// The cost of `usage` in USD.
+    pub fn cost_usd(&self, usage: &DurationUsage) -> f64 {
+        self.cost_micro_usd(usage) as f64 / 1_000_000.0
+    }
+}
+
 /// Meters the responses of one session in the run's spend ledger.
 pub(crate) struct ResponseMeter {
     ledger: Arc<dyn SpendLedger>,
@@ -327,6 +455,33 @@ impl ResponseMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duration_cost_is_exact_in_micro_dollars() {
+        let live = DurationPricing::gpt_live();
+        let worked = DurationUsage::new(120_000, 0).with_video_ms(60_000);
+        assert_eq!(live.cost_micro_usd(&worked), 120_000);
+        assert_eq!(live.cost_micro_usd(&DurationUsage::new(60_000, 60_000)), 70_000);
+        // One active second is 833.3 micro-dollars, rounded up once.
+        assert_eq!(live.cost_micro_usd(&DurationUsage::new(1_000, 0)), 834);
+        assert_eq!(live.cost_micro_usd(&DurationUsage::default()), 0);
+        // Costs committed as differences of totals sum to the cost of the total.
+        let steps = [
+            DurationUsage::new(7_000, 0),
+            DurationUsage::new(61_000, 3_000),
+            DurationUsage::new(125_000, 9_000),
+        ];
+        let mut committed = 0;
+        for total in steps {
+            committed += live.cost_micro_usd(&total) - committed;
+        }
+        assert_eq!(committed, live.cost_micro_usd(&steps[2]));
+        assert_eq!(
+            DurationPricing::per_minute(0.02, 0.02)
+                .cost_micro_usd(&DurationUsage::new(30_000, 30_000)),
+            20_000
+        );
+    }
     use adk_core::{InMemorySpendLedger, SpendLimits, SpendPeriod};
     use serde_json::json;
 

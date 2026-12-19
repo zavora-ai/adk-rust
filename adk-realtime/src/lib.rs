@@ -139,7 +139,7 @@ pub use integration::{
 };
 
 pub mod metering;
-pub use metering::{RealtimePricing, RealtimeUsage};
+pub use metering::{DurationPricing, DurationUsage, RealtimePricing, RealtimeUsage};
 
 #[cfg(feature = "scripted")]
 pub mod scripted;

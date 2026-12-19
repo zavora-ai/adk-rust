@@ -113,6 +113,27 @@ impl LiveUsage {
         self.paused_seconds = Some(paused_seconds);
         self
     }
+
+    /// The billed time: paused seconds as standby, the rest as active. A report without
+    /// the split counts every second as active, the dearer rate.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_realtime::metering::DurationUsage;
+    /// use adk_realtime::openai::live::LiveUsage;
+    ///
+    /// assert_eq!(LiveUsage::new(90).with_split(60, 30).duration(), DurationUsage::new(60_000, 30_000));
+    /// assert_eq!(LiveUsage::new(90).duration(), DurationUsage::new(90_000, 0));
+    /// ```
+    pub fn duration(&self) -> crate::metering::DurationUsage {
+        let standby = self.paused_seconds.unwrap_or(0);
+        let active = self.active_seconds.unwrap_or_else(|| self.seconds.saturating_sub(standby));
+        crate::metering::DurationUsage::new(
+            active.saturating_mul(1_000),
+            standby.saturating_mul(1_000),
+        )
+    }
 }
 
 // The reference types usage as integers; a fractional report is rounded rather than dropped.

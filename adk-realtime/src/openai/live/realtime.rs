@@ -9,13 +9,16 @@ use serde_json::json;
 
 use super::config::{LiveAudioFormat, LiveConfig, Voice};
 use super::events::{LiveContext, LiveEvent, LiveSessionInfo};
+use super::meter::LiveMeter;
 use super::session::{LiveSession, LiveSessions};
 use crate::audio::{AudioChunk, AudioEncoding, AudioFormat};
 use crate::config::RealtimeConfig;
 use crate::error::{RealtimeError, Result};
 use crate::events::{ClientEvent, ErrorInfo, ServerEvent, ToolResponse};
+use crate::metering::DurationPricing;
 use crate::model::RealtimeModel;
 use crate::session::{BoxedSession, ContextMutationOutcome, DisconnectReason, RealtimeSession};
+use adk_core::ModelCallScope;
 
 /// GPT-Live's built-in voices: the 48 names of the API reference on 2026-12-19. The API also
 /// takes names outside this list, so [`Voice::Named`] stays an open string.
@@ -80,7 +83,9 @@ const CLOSE_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 /// the [`RealtimeConfig`]'s model, instruction, voice and audio format. Live runs no tools in
 /// the session, so a configuration that declares tools is refused: delegated work reaches the
 /// application through [`LiveSession::subscribe`] instead. VAD, temperature, modalities and
-/// transcription settings have no Live equivalent and are ignored.
+/// transcription settings have no Live equivalent and are ignored. A session connected
+/// inside a metered [`ModelCallScope`] (`ModelCallScope::within`) gets a [`LiveMeter`] at the
+/// model's prices ([`with_pricing`](Self::with_pricing)).
 ///
 /// # Example
 ///
@@ -101,12 +106,20 @@ const CLOSE_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 pub struct OpenAILiveModel {
     sessions: LiveSessions,
     config: LiveConfig,
+    pricing: DurationPricing,
 }
 
 impl OpenAILiveModel {
     /// A model that opens sessions with `sessions`, starting from `config`.
     pub fn new(sessions: LiveSessions, config: LiveConfig) -> Self {
-        Self { sessions, config }
+        Self { sessions, config, pricing: DurationPricing::gpt_live() }
+    }
+
+    /// Replaces the prices sessions are metered at, such as a negotiated rate.
+    #[must_use]
+    pub fn with_pricing(mut self, pricing: DurationPricing) -> Self {
+        self.pricing = pricing;
+        self
     }
 
     /// The Live configuration a [`RealtimeConfig`] produces.
@@ -187,7 +200,12 @@ impl RealtimeModel for OpenAILiveModel {
 
     async fn connect(&self, config: RealtimeConfig) -> Result<BoxedSession> {
         let live = self.live_config(&config)?;
-        Ok(Box::new(self.sessions.connect(live).await?))
+        let model = live.model().to_string();
+        let session = self.sessions.connect(live).await?;
+        if let Some(scope) = ModelCallScope::current().filter(|scope| !scope.is_unmetered()) {
+            session.attach_meter(LiveMeter::new(scope, model).with_pricing(self.pricing)).await?;
+        }
+        Ok(Box::new(session))
     }
 }
 

@@ -20,6 +20,7 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use super::OPENAI_LIVE_URL;
 use super::config::{LiveAudioFormat, LiveConfig, LiveDelegationMode};
 use super::events::{CloseReason, LiveContext, LiveEvent, LiveSessionInfo, LiveUsage, parse};
+use super::meter::LiveMeter;
 use super::tokens::{APPEND_TOKEN_LIMIT, estimate_tokens};
 use crate::error::{RealtimeError, Result};
 use crate::openai::session::{
@@ -190,6 +191,7 @@ impl LiveSessions {
             closing: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             ending: std::sync::Mutex::new(Ending::default()),
+            meter: std::sync::OnceLock::new(),
         })
     }
 }
@@ -265,6 +267,7 @@ pub struct LiveSession {
     closing: AtomicBool,
     ended: AtomicBool,
     ending: std::sync::Mutex<Ending>,
+    meter: std::sync::OnceLock<Arc<LiveMeter>>,
 }
 
 impl std::fmt::Debug for LiveSession {
@@ -491,8 +494,45 @@ impl LiveSession {
     ///
     /// [`RealtimeError::SessionClosed`] once the session ended;
     /// [`RealtimeError::ConnectionError`] when the socket fails;
-    /// [`RealtimeError::MessageError`] for a frame that is not a typed JSON event.
+    /// [`RealtimeError::MessageError`] for a frame that is not a typed JSON event;
+    /// [`RealtimeError::SpendRefused`] when an attached [`LiveMeter`] could not reserve the
+    /// next minute, after which the session is closing and reads continue until it ends.
     pub async fn next_event(&self) -> Result<LiveEvent> {
+        let event = self.read_event().await;
+        if let Some(meter) = self.meter.get() {
+            if self.ended.load(Ordering::SeqCst) {
+                meter.finish(self.final_usage()).await;
+            } else if let Ok(LiveEvent::UsageUpdated { usage, .. }) = &event
+                && let Err(refused) = meter.observe(usage).await
+            {
+                tracing::warn!(session.id = %self.info.id, "gpt-live spend refused; closing the session");
+                let _ = self.request_close().await;
+                return Err(refused);
+            }
+        }
+        event
+    }
+
+    /// Meters the session's time with `meter` from now on ([`LiveMeter`]).
+    ///
+    /// # Errors
+    ///
+    /// [`RealtimeError::SpendRefused`] when the first minute is refused, after which the
+    /// session is closing; [`RealtimeError::ConfigError`] when a meter is already attached.
+    pub async fn attach_meter(&self, meter: LiveMeter) -> Result<()> {
+        if self.meter.get().is_some() {
+            return Err(RealtimeError::config("the GPT-Live session already has a meter"));
+        }
+        if let Err(refused) = meter.start(&self.info.id, self.info.model.as_deref()).await {
+            let _ = self.request_close().await;
+            return Err(refused);
+        }
+        self.meter
+            .set(Arc::new(meter))
+            .map_err(|_| RealtimeError::config("the GPT-Live session already has a meter"))
+    }
+
+    async fn read_event(&self) -> Result<LiveEvent> {
         if self.ended.load(Ordering::SeqCst) {
             return Err(RealtimeError::SessionClosed);
         }
@@ -569,6 +609,9 @@ impl LiveSession {
     ///
     /// [`RealtimeError::ConnectionError`] when the writer had to be abandoned.
     pub async fn close(&self) -> Result<()> {
+        if let Some(meter) = self.meter.get() {
+            meter.finish(self.final_usage()).await;
+        }
         shutdown_writer(&self.close, &self.writer, CLOSE_GRACE).await
     }
 
@@ -608,6 +651,13 @@ fn check_id(what: &str, id: &str) -> Result<()> {
 impl Drop for LiveSession {
     fn drop(&mut self) {
         self.abort.abort();
+        // A session dropped unclosed still commits the time it was billed.
+        if let Some(meter) = self.meter.get().cloned()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let usage = self.final_usage();
+            runtime.spawn(async move { meter.finish(usage).await });
+        }
     }
 }
 
