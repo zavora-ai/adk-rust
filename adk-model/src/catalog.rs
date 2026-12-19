@@ -25,7 +25,7 @@ pub use capability_table::{
 };
 
 /// Date on which the bundled catalog was verified against provider documentation.
-pub const CATALOG_AS_OF: &str = "2026-11-17";
+pub const CATALOG_AS_OF: &str = "2026-12-19";
 
 /// Recommended Google Gemini model for general agent workloads.
 pub const GEMINI_DEFAULT: &str = "gemini-3.8-flash";
@@ -88,6 +88,15 @@ pub const COHERE_DEFAULT: &str = "command-a-plus-05-2026";
 
 /// Recommended OpenAI Realtime model.
 pub const OPENAI_REALTIME_DEFAULT: &str = "gpt-realtime-2.1";
+/// Recommended OpenAI GPT-Live model, served on the Live API (`v1/live/sessions`).
+///
+/// OpenAI documents US and EU data residency for `gpt-live-1` and `gpt-live-1.1` only, so a
+/// deployment that needs residency selects `gpt-live-1.1`.
+pub const OPENAI_LIVE_DEFAULT: &str = "gpt-live-1.2";
+/// Recommended model on OpenAI's Decisions endpoint (`POST /v1/decisions`), its only model.
+pub const OPENAI_DECISION_DEFAULT: &str = "gpt-6-luna";
+/// Recommended Gemini Decisions model.
+pub const GEMINI_DECISION_DEFAULT: &str = "gemini-decision-2";
 /// Recommended Gemini Live model.
 pub const GEMINI_LIVE_DEFAULT: &str = "gemini-3.1-flash-live-preview";
 /// Recommended OpenAI live transcription model.
@@ -153,7 +162,8 @@ pub struct ModelCatalogEntry {
     pub role: ModelRole,
     /// Current lifecycle state.
     pub lifecycle: ModelLifecycle,
-    /// Recommended replacement for deprecated or retired entries.
+    /// Recommended replacement: the model to migrate to from a deprecated or retired entry,
+    /// or the successor the provider names for an entry it still serves.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replacement: Option<&'static str>,
     /// Known shutdown date in ISO 8601 form.
@@ -194,6 +204,11 @@ impl ModelCatalogEntry {
 
     const fn default_preview(provider: &'static str, model: &'static str, role: ModelRole) -> Self {
         Self { recommended_default: true, ..Self::preview(provider, model, role) }
+    }
+
+    /// A served entry whose provider names `replacement` as its successor.
+    const fn superseded_by(self, replacement: &'static str) -> Self {
+        Self { replacement: Some(replacement), ..self }
     }
 
     const fn obsolete(
@@ -242,7 +257,10 @@ pub const KNOWN_PROVIDERS: &[&str] = &[
     "bedrock",
     "bytedance",
     "openai-realtime",
+    "openai-live",
     "gemini-live",
+    "openai-decisions",
+    "gemini-decisions",
     "openai-transcription",
     "gemini-transcription",
     "deepgram",
@@ -254,22 +272,28 @@ pub const KNOWN_PROVIDERS: &[&str] = &[
 
 /// Curated model entries bundled with ADK-Rust.
 pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
-    // Gemini: https://aistudio.google.com/docs/models and /docs/deprecations, 2026-11-29.
+    // Gemini: https://aistudio.google.com/docs/models and /docs/deprecations, 2026-12-18.
+    // Google calls 3.8 Flash previous-generation Flash and still serves it with no shutdown date.
     ModelCatalogEntry::default("gemini", GEMINI_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::active("gemini", "gemini-4-hydrogen", ModelRole::Balanced),
     ModelCatalogEntry::active("gemini", "gemini-4-neon", ModelRole::Flagship),
     ModelCatalogEntry::active("gemini", "gemini-4-carbon", ModelRole::Flagship),
-    ModelCatalogEntry::active("gemini", "gemini-4-argon", ModelRole::Flagship),
-    ModelCatalogEntry::active("gemini", "gemini-3.6-flash", ModelRole::Balanced),
+    // Still served; the replacements are the ones Google's upgrade table names.
+    ModelCatalogEntry::active("gemini", "gemini-3.6-flash", ModelRole::Balanced)
+        .superseded_by("gemini-4-hydrogen"),
     ModelCatalogEntry::active("gemini", "gemini-3.5-flash-lite", ModelRole::Economy),
     ModelCatalogEntry::active("gemini", "gemini-2.5-flash-lite", ModelRole::Economy),
-    ModelCatalogEntry::preview("gemini", "gemini-3.1-pro-preview", ModelRole::Flagship),
+    ModelCatalogEntry::preview("gemini", "gemini-3.1-pro-preview", ModelRole::Flagship)
+        .superseded_by("gemini-4-neon"),
     ModelCatalogEntry::active("gemini", "gemini-nano-banana-2.1", ModelRole::Image),
     ModelCatalogEntry::active("gemini", "gemini-3.1-flash-lite-image", ModelRole::Image),
     ModelCatalogEntry::active("gemini", "gemini-3-pro-image", ModelRole::Image),
     ModelCatalogEntry::default("gemini-embedding", GEMINI_EMBEDDING_DEFAULT, ModelRole::Embedding),
-    // OpenAI: https://developers.openai.com/api/docs/models and /docs/deprecations, 2026-11-17.
+    // OpenAI: https://developers.openai.com/api/docs/models and /docs/deprecations, 2026-12-18.
     ModelCatalogEntry::default("openai", OPENAI_DEFAULT, ModelRole::Balanced),
+    ModelCatalogEntry::active("openai", "gpt-6.3-astra", ModelRole::Flagship),
+    ModelCatalogEntry::active("openai", "gpt-6.2-astra", ModelRole::Flagship),
+    ModelCatalogEntry::active("openai", "gpt-6.2-sol", ModelRole::Balanced),
     ModelCatalogEntry::active("openai", "gpt-6-astra", ModelRole::Flagship),
     ModelCatalogEntry::active("openai", "gpt-6.1-terra", ModelRole::Balanced),
     ModelCatalogEntry::active("openai", "gpt-6-luna", ModelRole::Economy),
@@ -296,7 +320,7 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ModelCatalogEntry::active("anthropic", "claude-opus-4-6", ModelRole::Flagship),
     ModelCatalogEntry::active("anthropic", "claude-sonnet-4-6", ModelRole::Balanced),
     ModelCatalogEntry::active("anthropic", "claude-haiku-4-5", ModelRole::Economy),
-    // DeepSeek: https://api-docs.deepseek.com/quick_start/pricing, 2026-11-17.
+    // DeepSeek: https://api-docs.deepseek.com/quick_start/pricing, 2026-12-18.
     ModelCatalogEntry::default("deepseek", DEEPSEEK_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::active("deepseek", "deepseek-v4-pro", ModelRole::Flagship),
     // Groq: https://console.groq.com/docs/models, 2026-11-17.
@@ -339,13 +363,20 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ModelCatalogEntry::default("baidu", BAIDU_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::default("cohere", COHERE_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::default("openai-realtime", OPENAI_REALTIME_DEFAULT, ModelRole::Realtime),
+    ModelCatalogEntry::active("openai-realtime", "gpt-realtime-2.1-mini", ModelRole::Realtime),
+    // GPT-Live: https://developers.openai.com/api/docs/models/gpt-live-1.2 and
+    // /docs/deprecations, 2026-12-19. `gpt-live-1.1` is not deprecated.
+    ModelCatalogEntry::default("openai-live", OPENAI_LIVE_DEFAULT, ModelRole::Realtime),
+    ModelCatalogEntry::active("openai-live", "gpt-live-1.1", ModelRole::Realtime),
+    // Gemini Live: `gemini-live-1` is GA since 2026-12-16 and `gemini-4-live` since 2026-12-02.
     ModelCatalogEntry::default_preview("gemini-live", GEMINI_LIVE_DEFAULT, ModelRole::Realtime),
-    ModelCatalogEntry::active("gemini-live", "gemini-3.8-live", ModelRole::Realtime),
-    ModelCatalogEntry::active(
-        "gemini-live",
-        "gemini-3.8-live-extended-thinking",
-        ModelRole::Realtime,
-    ),
+    ModelCatalogEntry::active("gemini-live", "gemini-live-1", ModelRole::Realtime),
+    ModelCatalogEntry::active("gemini-live", "gemini-4-live", ModelRole::Realtime),
+    // Decision models answer typed questions and bill input tokens only. `ModelRole` gains a
+    // decision role in 4.0; until then the provider key names the endpoint.
+    ModelCatalogEntry::default("openai-decisions", OPENAI_DECISION_DEFAULT, ModelRole::Economy),
+    ModelCatalogEntry::default("gemini-decisions", GEMINI_DECISION_DEFAULT, ModelRole::Economy),
+    ModelCatalogEntry::active("gemini-decisions", "gemini-decision-1", ModelRole::Economy),
     ModelCatalogEntry::default(
         "openai-transcription",
         OPENAI_LIVE_TRANSCRIPTION_DEFAULT,
@@ -362,6 +393,15 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ModelCatalogEntry::active("gemini-tts", "gemini-3.8-flash-lite-tts", ModelRole::Speech),
     ModelCatalogEntry::default("openai-embedding", OPENAI_EMBEDDING_DEFAULT, ModelRole::Embedding),
     // ── Deprecated: still served, migration recommended ──
+    // Since 2026-12-15 existing projects calling Argon are routed to Carbon at Carbon's rates,
+    // and new projects cannot call it.
+    ModelCatalogEntry::obsolete(
+        "gemini",
+        "gemini-4-argon",
+        ModelLifecycle::Deprecated,
+        "gemini-4-carbon",
+        None,
+    ),
     // Gemini 3.7 Flash and 3.5 Flash are routed to their successors on the Gemini API;
     // Vertex AI retires Gemini 3.7 Flash on 2027-01-28.
     ModelCatalogEntry::obsolete(
@@ -392,11 +432,13 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         "gemini-3.6-flash",
         None,
     ),
+    // Since 2026-12-01 the Gemini API routes 2.5 Pro to 3.8 Flash and 2.5 Flash to
+    // 3.5 Flash-Lite; Google's upgrade table names Hydrogen as 2.5 Pro's successor.
     ModelCatalogEntry::obsolete(
         "gemini",
         "gemini-2.5-pro",
         ModelLifecycle::Deprecated,
-        GEMINI_DEFAULT,
+        "gemini-4-hydrogen",
         Some("2026-12-01"),
     ),
     ModelCatalogEntry::obsolete(
@@ -421,67 +463,11 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         Some("2027-03-15"),
     ),
     ModelCatalogEntry::obsolete(
-        "gemini-tts",
-        "gemini-3.1-flash-tts-preview",
-        ModelLifecycle::Deprecated,
-        GEMINI_TTS_DEFAULT,
-        Some("2026-12-18"),
-    ),
-    ModelCatalogEntry::obsolete(
-        "gemini-tts",
-        "gemini-2.5-flash-preview-tts",
-        ModelLifecycle::Deprecated,
-        "gemini-3.8-flash-tts",
-        Some("2026-12-18"),
-    ),
-    ModelCatalogEntry::obsolete(
-        "gemini-tts",
-        "gemini-2.5-pro-preview-tts",
-        ModelLifecycle::Deprecated,
-        "gemini-3.8-flash-tts",
-        Some("2026-12-18"),
-    ),
-    ModelCatalogEntry::obsolete(
         "gemini-embedding",
         "gemini-embedding-001",
         ModelLifecycle::Deprecated,
         GEMINI_EMBEDDING_DEFAULT,
         Some("2028-05-14"),
-    ),
-    ModelCatalogEntry::obsolete(
-        "openai",
-        "gpt-5",
-        ModelLifecycle::Deprecated,
-        OPENAI_DEFAULT,
-        Some("2026-12-11"),
-    ),
-    ModelCatalogEntry::obsolete(
-        "openai",
-        "gpt-5-mini",
-        ModelLifecycle::Deprecated,
-        "gpt-6.1-terra",
-        Some("2026-12-11"),
-    ),
-    ModelCatalogEntry::obsolete(
-        "openai",
-        "gpt-5-nano",
-        ModelLifecycle::Deprecated,
-        "gpt-6-luna",
-        Some("2026-12-11"),
-    ),
-    ModelCatalogEntry::obsolete(
-        "openai",
-        "gpt-5-pro",
-        ModelLifecycle::Deprecated,
-        OPENAI_DEFAULT,
-        Some("2026-12-11"),
-    ),
-    ModelCatalogEntry::obsolete(
-        "openai",
-        "o3",
-        ModelLifecycle::Deprecated,
-        OPENAI_DEFAULT,
-        Some("2026-12-11"),
     ),
     ModelCatalogEntry::obsolete(
         "openai",
@@ -515,14 +501,14 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         "openai",
         "gpt-5.1",
         ModelLifecycle::Deprecated,
-        "gpt-6-sol",
+        "gpt-6.2-sol",
         Some("2027-04-01"),
     ),
     ModelCatalogEntry::obsolete(
         "openai",
         "gpt-5.3-codex",
         ModelLifecycle::Deprecated,
-        "gpt-6-sol",
+        "gpt-6.2-sol",
         Some("2027-04-01"),
     ),
     ModelCatalogEntry::obsolete(
@@ -553,12 +539,21 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         "claude-mythos-5-2",
         None,
     ),
+    // DeepSeek retired both models on 2026-09-10; the API still accepts their names, serves
+    // them with `deepseek-flash` and bills them at its price.
     ModelCatalogEntry::obsolete(
         "deepseek",
         "deepseek-v4-flash",
         ModelLifecycle::Deprecated,
         DEEPSEEK_DEFAULT,
-        None,
+        Some("2026-09-10"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "deepseek",
+        "deepseek-v4-flash-vision-exp",
+        ModelLifecycle::Deprecated,
+        DEEPSEEK_DEFAULT,
+        Some("2026-09-10"),
     ),
     // Groq shut these down for free and developer tiers on 2026-08-16; enterprise
     // contracts still run them.
@@ -641,6 +636,51 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         CARTESIA_DEFAULT,
         None,
     ),
+    // OpenAI deprecated these on 2026-12-01 and shuts them down on 2027-06-01.
+    ModelCatalogEntry::obsolete(
+        "openai-live",
+        "gpt-live-1",
+        ModelLifecycle::Deprecated,
+        "gpt-live-1.1",
+        Some("2027-06-01"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "openai-realtime",
+        "gpt-realtime-2",
+        ModelLifecycle::Deprecated,
+        OPENAI_REALTIME_DEFAULT,
+        Some("2027-06-01"),
+    ),
+    // Deprecated on 2026-07-20.
+    ModelCatalogEntry::obsolete(
+        "openai-realtime",
+        "gpt-realtime",
+        ModelLifecycle::Deprecated,
+        OPENAI_REALTIME_DEFAULT,
+        Some("2027-01-20"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "openai-realtime",
+        "gpt-realtime-mini",
+        ModelLifecycle::Deprecated,
+        "gpt-realtime-2.1-mini",
+        Some("2027-01-20"),
+    ),
+    // Google lists `gemini-live-1` as the replacement of both and gives no shutdown date.
+    ModelCatalogEntry::obsolete(
+        "gemini-live",
+        "gemini-3.8-live",
+        ModelLifecycle::Deprecated,
+        "gemini-live-1",
+        None,
+    ),
+    ModelCatalogEntry::obsolete(
+        "gemini-live",
+        "gemini-3.8-live-extended-thinking",
+        ModelLifecycle::Deprecated,
+        "gemini-live-1",
+        None,
+    ),
     // Google names `gemini-3.8-live` as the replacement of each of these.
     ModelCatalogEntry::obsolete(
         "gemini-live",
@@ -649,15 +689,36 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         "gemini-3.8-live",
         Some("2027-03-31"),
     ),
-    // Vertex AI's name; AI Studio answers it with an error.
+    // ── Retired: requests fail ──
+    // Vertex AI's name, shut down on 2026-12-13; AI Studio answers it with an error.
     ModelCatalogEntry::obsolete(
         "gemini-live",
         "gemini-live-2.5-flash-native-audio",
-        ModelLifecycle::Deprecated,
+        ModelLifecycle::Retired,
         "gemini-3.8-live",
         Some("2026-12-13"),
     ),
-    // ── Retired: requests fail ──
+    ModelCatalogEntry::obsolete(
+        "gemini-tts",
+        "gemini-3.1-flash-tts-preview",
+        ModelLifecycle::Retired,
+        GEMINI_TTS_DEFAULT,
+        Some("2026-12-18"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "gemini-tts",
+        "gemini-2.5-flash-preview-tts",
+        ModelLifecycle::Retired,
+        "gemini-3.8-flash-tts",
+        Some("2026-12-18"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "gemini-tts",
+        "gemini-2.5-pro-preview-tts",
+        ModelLifecycle::Retired,
+        "gemini-3.8-flash-tts",
+        Some("2026-12-18"),
+    ),
     ModelCatalogEntry::obsolete(
         "gemini",
         "gemini-3.1-flash-lite-preview",
@@ -741,6 +802,50 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         ModelLifecycle::Retired,
         "gemini-nano-banana-2.1",
         Some("2026-01-15"),
+    ),
+    // OpenAI shut these down on 2026-12-11; `gpt-5-pro` and `o3-pro` map to `gpt-6.2-sol`
+    // with `reasoning.mode: "pro"`.
+    ModelCatalogEntry::obsolete(
+        "openai",
+        "gpt-5",
+        ModelLifecycle::Retired,
+        "gpt-6.2-sol",
+        Some("2026-12-11"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "openai",
+        "gpt-5-mini",
+        ModelLifecycle::Retired,
+        "gpt-6.1-terra",
+        Some("2026-12-11"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "openai",
+        "gpt-5-nano",
+        ModelLifecycle::Retired,
+        "gpt-6-luna",
+        Some("2026-12-11"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "openai",
+        "gpt-5-pro",
+        ModelLifecycle::Retired,
+        "gpt-6.2-sol",
+        Some("2026-12-11"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "openai",
+        "o3",
+        ModelLifecycle::Retired,
+        "gpt-6.2-sol",
+        Some("2026-12-11"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "openai",
+        "o3-pro",
+        ModelLifecycle::Retired,
+        "gpt-6.2-sol",
+        Some("2026-12-11"),
     ),
     ModelCatalogEntry::obsolete(
         "openai",
@@ -947,7 +1052,10 @@ pub fn recommended_model(provider: &str) -> Option<&'static str> {
         "baidu" => Some(BAIDU_DEFAULT),
         "cohere" => Some(COHERE_DEFAULT),
         "openai-realtime" => Some(OPENAI_REALTIME_DEFAULT),
+        "openai-live" => Some(OPENAI_LIVE_DEFAULT),
         "gemini-live" => Some(GEMINI_LIVE_DEFAULT),
+        "openai-decisions" => Some(OPENAI_DECISION_DEFAULT),
+        "gemini-decisions" => Some(GEMINI_DECISION_DEFAULT),
         "openai-transcription" => Some(OPENAI_LIVE_TRANSCRIPTION_DEFAULT),
         "gemini-transcription" => Some(GEMINI_TRANSCRIPTION_DEFAULT),
         "deepgram" => Some(DEEPGRAM_DEFAULT),
@@ -1041,7 +1149,7 @@ pub fn requires_explicit_model(provider: &str) -> bool {
 ///
 /// Gemini's optional `models/` resource prefix is ignored for catalog lookup.
 pub fn lookup_model(provider: &str, model: &str) -> Option<&'static ModelCatalogEntry> {
-    let normalized = if provider == "gemini" || provider == "gemini-live" {
+    let normalized = if matches!(provider, "gemini" | "gemini-live" | "gemini-decisions") {
         model.strip_prefix("models/").unwrap_or(model)
     } else {
         model
@@ -1167,7 +1275,7 @@ mod tests {
     fn superseded_models_name_a_current_replacement() {
         for (provider, model, lifecycle, replacement) in [
             ("gemini", "gemini-3.7-flash", ModelLifecycle::Deprecated, "gemini-3.8-flash"),
-            ("openai", "gpt-5", ModelLifecycle::Deprecated, "gpt-6.1-sol"),
+            ("openai", "gpt-5", ModelLifecycle::Retired, "gpt-6.2-sol"),
             ("openai", "o4-mini", ModelLifecycle::Retired, "gpt-5.6-terra"),
             ("anthropic", "claude-sonnet-4-5", ModelLifecycle::Retired, "claude-sonnet-5-5"),
             (
@@ -1306,8 +1414,10 @@ mod tests {
         }
     }
 
+    /// Vertex AI shut its 2.5 native-audio name down on 2026-12-13, and AI Studio never served
+    /// it, so both 2.5 Live names are rejected.
     #[test]
-    fn live_catalog_dates_the_vertex_model_and_rejects_the_retired_studio_model() {
+    fn live_catalog_rejects_the_retired_2_5_models() {
         let vertex = lookup_model("gemini-live", "models/gemini-live-2.5-flash-native-audio")
             .expect("Vertex Live model should be catalogued");
         assert_eq!(
@@ -1315,21 +1425,23 @@ mod tests {
             &ModelCatalogEntry::obsolete(
                 "gemini-live",
                 "gemini-live-2.5-flash-native-audio",
-                ModelLifecycle::Deprecated,
+                ModelLifecycle::Retired,
                 "gemini-3.8-live",
                 Some("2026-12-13"),
             )
         );
 
-        let error = validate_model_selection("gemini-live", "gemini-live-2.5-flash-preview")
-            .expect_err("retired AI Studio Live model must be rejected");
-        assert!(error.to_string().contains("gemini-3.8-live"));
+        for model in ["gemini-live-2.5-flash-native-audio", "gemini-live-2.5-flash-preview"] {
+            let error = validate_model_selection("gemini-live", model)
+                .expect_err("a retired Live model must be rejected");
+            assert!(error.to_string().contains("gemini-3.8-live"), "{model}: {error}");
+        }
     }
 
-    /// The default stays the 3.1 preview, which Google gives no shutdown date; both 3.8 Live
-    /// models are catalogued as generally available.
+    /// The default stays the 3.1 preview until a Gemini Live price is published; Google lists
+    /// `gemini-live-1` as the replacement of both 3.8 Live models.
     #[test]
-    fn live_catalog_lists_the_default_and_both_3_8_models() {
+    fn live_catalog_lists_the_default_the_ga_models_and_the_deprecated_3_8_models() {
         for (model, entry) in [
             (
                 GEMINI_LIVE_DEFAULT,
@@ -1340,20 +1452,315 @@ mod tests {
                 ),
             ),
             (
+                "models/gemini-live-1",
+                ModelCatalogEntry::active("gemini-live", "gemini-live-1", ModelRole::Realtime),
+            ),
+            (
+                "gemini-4-live",
+                ModelCatalogEntry::active("gemini-live", "gemini-4-live", ModelRole::Realtime),
+            ),
+            (
                 "models/gemini-3.8-live",
-                ModelCatalogEntry::active("gemini-live", "gemini-3.8-live", ModelRole::Realtime),
+                ModelCatalogEntry::obsolete(
+                    "gemini-live",
+                    "gemini-3.8-live",
+                    ModelLifecycle::Deprecated,
+                    "gemini-live-1",
+                    None,
+                ),
             ),
             (
                 "gemini-3.8-live-extended-thinking",
-                ModelCatalogEntry::active(
+                ModelCatalogEntry::obsolete(
                     "gemini-live",
                     "gemini-3.8-live-extended-thinking",
-                    ModelRole::Realtime,
+                    ModelLifecycle::Deprecated,
+                    "gemini-live-1",
+                    None,
                 ),
             ),
         ] {
             assert_eq!(lookup_model("gemini-live", model), Some(&entry), "{model}");
             assert!(validate_model_selection("gemini-live", model).is_ok(), "{model}");
+        }
+    }
+
+    #[test]
+    fn every_entry_names_a_known_provider_and_each_provider_one_default() {
+        for entry in MODEL_CATALOG {
+            assert!(KNOWN_PROVIDERS.contains(&entry.provider), "unknown provider: {entry:?}");
+        }
+        for provider in KNOWN_PROVIDERS {
+            let defaults: Vec<&str> = MODEL_CATALOG
+                .iter()
+                .filter(|entry| entry.provider == *provider && entry.recommended_default)
+                .map(|entry| entry.model)
+                .collect();
+            let expected: Vec<&str> = recommended_model(provider).into_iter().collect();
+            assert_eq!(defaults, expected, "{provider}");
+        }
+    }
+
+    /// A deprecated entry whose shutdown date has passed is retired, unless the provider still
+    /// answers the ID on some surface; each exception names that surface.
+    #[test]
+    fn lifecycles_agree_with_their_shutdown_dates() {
+        let date = |value: &str| {
+            chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                .unwrap_or_else(|error| panic!("{value} is not an ISO 8601 date: {error}"))
+        };
+        let as_of = date(CATALOG_AS_OF);
+        let still_answered = [
+            // The Gemini API routes both to a current model.
+            ("gemini", "gemini-2.5-pro"),
+            ("gemini", "gemini-2.5-flash"),
+            // The API accepts both names and serves them with `deepseek-flash`.
+            ("deepseek", "deepseek-v4-flash"),
+            ("deepseek", "deepseek-v4-flash-vision-exp"),
+            // Enterprise contracts still run them.
+            ("groq", "llama-3.3-70b-versatile"),
+            ("groq", "llama-3.1-8b-instant"),
+            // xAI lists it with Grok Build's prices.
+            ("xai", "grok-code-fast-1"),
+            // On-demand deployments still run it.
+            ("fireworks", "accounts/fireworks/models/kimi-k2p6"),
+        ];
+        for entry in MODEL_CATALOG {
+            let shutdown = entry.shutdown_date.map(date);
+            match entry.lifecycle {
+                ModelLifecycle::Active | ModelLifecycle::Preview => {
+                    assert_eq!(shutdown, None, "a served entry has no shutdown date: {entry:?}");
+                }
+                ModelLifecycle::Deprecated => {
+                    assert!(entry.replacement.is_some(), "{entry:?}");
+                    let answered = still_answered.contains(&(entry.provider, entry.model));
+                    assert!(
+                        shutdown.is_none_or(|shutdown| shutdown > as_of) || answered,
+                        "past its shutdown date on {CATALOG_AS_OF}; mark it retired: {entry:?}"
+                    );
+                }
+                ModelLifecycle::Retired => {
+                    assert!(entry.replacement.is_some(), "{entry:?}");
+                    assert!(
+                        shutdown.is_none_or(|shutdown| shutdown <= as_of),
+                        "retired before its shutdown date: {entry:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every default of a provider whose list prices the pricing catalog carries resolves to a
+    /// price, so a cost cap admits it. `GEMINI_LIVE_DEFAULT` has no published price yet.
+    #[test]
+    fn priced_provider_defaults_resolve_in_the_pricing_catalog() {
+        let pricing = crate::pricing::PricingCatalog::standard();
+        for (provider, model) in [
+            ("gemini", GEMINI_DEFAULT),
+            ("openai", OPENAI_DEFAULT),
+            ("anthropic", ANTHROPIC_DEFAULT),
+            ("deepseek", DEEPSEEK_DEFAULT),
+            ("groq", GROQ_DEFAULT),
+            ("muse", MUSE_DEFAULT),
+            ("mistral", MISTRAL_DEFAULT),
+            ("xai", XAI_DEFAULT),
+            ("openai-live", OPENAI_LIVE_DEFAULT),
+            ("openai-decisions", OPENAI_DECISION_DEFAULT),
+            ("gemini-decisions", GEMINI_DECISION_DEFAULT),
+        ] {
+            assert_eq!(recommended_model(provider), Some(model), "{provider}");
+            let entry = lookup_model(provider, model).expect("defaults are catalogued");
+            assert_eq!(entry.lifecycle, ModelLifecycle::Active, "{provider}/{model}");
+            assert!(
+                pricing.lookup(Some(provider), model).is_some()
+                    || pricing.rate_card(Some(provider), model).is_some(),
+                "{provider}/{model} has no price"
+            );
+        }
+        // The Decisions endpoints bill input only, on cards of their own.
+        for (provider, model) in
+            [("openai-decisions", "gpt-6-luna"), ("gemini-decisions", "gemini-decision-1")]
+        {
+            let card = pricing.rate_card(Some(provider), model).expect("decision card");
+            assert_eq!(card.standard().rates.output, 0.0, "{provider}/{model}");
+        }
+        // Every Live model in the catalog bills session time.
+        for entry in MODEL_CATALOG.iter().filter(|entry| entry.provider == "openai-live") {
+            let card = pricing.rate_card(Some("openai-live"), entry.model).expect("Live card");
+            assert!(card.duration_rates().is_some(), "{}", entry.model);
+        }
+    }
+
+    #[test]
+    fn openai_catalog_lists_6_x_live_and_decision_models() {
+        for (provider, model, entry) in [
+            (
+                "openai",
+                "gpt-6.3-astra",
+                ModelCatalogEntry::active("openai", "gpt-6.3-astra", ModelRole::Flagship),
+            ),
+            (
+                "openai",
+                "gpt-6.2-astra",
+                ModelCatalogEntry::active("openai", "gpt-6.2-astra", ModelRole::Flagship),
+            ),
+            (
+                "openai",
+                "gpt-6.2-sol",
+                ModelCatalogEntry::active("openai", "gpt-6.2-sol", ModelRole::Balanced),
+            ),
+            (
+                "openai-live",
+                OPENAI_LIVE_DEFAULT,
+                ModelCatalogEntry::default("openai-live", "gpt-live-1.2", ModelRole::Realtime),
+            ),
+            (
+                "openai-live",
+                "gpt-live-1.1",
+                ModelCatalogEntry::active("openai-live", "gpt-live-1.1", ModelRole::Realtime),
+            ),
+            (
+                "openai-live",
+                "gpt-live-1",
+                ModelCatalogEntry::obsolete(
+                    "openai-live",
+                    "gpt-live-1",
+                    ModelLifecycle::Deprecated,
+                    "gpt-live-1.1",
+                    Some("2027-06-01"),
+                ),
+            ),
+            (
+                "openai-decisions",
+                OPENAI_DECISION_DEFAULT,
+                ModelCatalogEntry::default("openai-decisions", "gpt-6-luna", ModelRole::Economy),
+            ),
+            (
+                "openai-realtime",
+                "gpt-realtime-2",
+                ModelCatalogEntry::obsolete(
+                    "openai-realtime",
+                    "gpt-realtime-2",
+                    ModelLifecycle::Deprecated,
+                    "gpt-realtime-2.1",
+                    Some("2027-06-01"),
+                ),
+            ),
+        ] {
+            assert_eq!(lookup_model(provider, model), Some(&entry), "{provider}/{model}");
+            assert!(validate_model_selection(provider, model).is_ok(), "{provider}/{model}");
+        }
+    }
+
+    /// OpenAI shut the GPT-5 generation and o3 down on 2026-12-11.
+    #[test]
+    fn retired_gpt_5_models_are_rejected_with_their_successor() {
+        for (model, replacement) in [
+            ("gpt-5", "gpt-6.2-sol"),
+            ("gpt-5-mini", "gpt-6.1-terra"),
+            ("gpt-5-nano", "gpt-6-luna"),
+            ("gpt-5-pro", "gpt-6.2-sol"),
+            ("o3", "gpt-6.2-sol"),
+            ("o3-pro", "gpt-6.2-sol"),
+        ] {
+            assert_eq!(
+                lookup_model("openai", model),
+                Some(&ModelCatalogEntry::obsolete(
+                    "openai",
+                    model,
+                    ModelLifecycle::Retired,
+                    replacement,
+                    Some("2026-12-11"),
+                )),
+                "{model}"
+            );
+            let error = validate_model_selection("openai", model)
+                .expect_err("a retired OpenAI model is rejected by explicit validation");
+            assert_eq!(error.code, "model.catalog.retired_model");
+            assert!(error.message.contains(replacement), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn gemini_catalog_follows_the_december_changes() {
+        for (provider, model, entry) in [
+            (
+                "gemini",
+                "gemini-4-argon",
+                ModelCatalogEntry::obsolete(
+                    "gemini",
+                    "gemini-4-argon",
+                    ModelLifecycle::Deprecated,
+                    "gemini-4-carbon",
+                    None,
+                ),
+            ),
+            (
+                "gemini",
+                "models/gemini-3.6-flash",
+                ModelCatalogEntry::active("gemini", "gemini-3.6-flash", ModelRole::Balanced)
+                    .superseded_by("gemini-4-hydrogen"),
+            ),
+            (
+                "gemini",
+                "gemini-3.1-pro-preview",
+                ModelCatalogEntry::preview("gemini", "gemini-3.1-pro-preview", ModelRole::Flagship)
+                    .superseded_by("gemini-4-neon"),
+            ),
+            (
+                "gemini-decisions",
+                GEMINI_DECISION_DEFAULT,
+                ModelCatalogEntry::default(
+                    "gemini-decisions",
+                    "gemini-decision-2",
+                    ModelRole::Economy,
+                ),
+            ),
+            (
+                "gemini-decisions",
+                "models/gemini-decision-1",
+                ModelCatalogEntry::active(
+                    "gemini-decisions",
+                    "gemini-decision-1",
+                    ModelRole::Economy,
+                ),
+            ),
+        ] {
+            assert_eq!(lookup_model(provider, model), Some(&entry), "{provider}/{model}");
+            assert!(validate_model_selection(provider, model).is_ok(), "{provider}/{model}");
+        }
+        for model in [
+            "gemini-3.1-flash-tts-preview",
+            "gemini-2.5-flash-preview-tts",
+            "gemini-2.5-pro-preview-tts",
+        ] {
+            let entry = lookup_model("gemini-tts", model).expect("TTS preview is catalogued");
+            assert_eq!(
+                (entry.lifecycle, entry.shutdown_date),
+                (ModelLifecycle::Retired, Some("2026-12-18")),
+                "{model}"
+            );
+            assert!(validate_model_selection("gemini-tts", model).is_err(), "{model}");
+        }
+    }
+
+    /// DeepSeek retired V4 Flash and its vision experiment on 2026-09-10 and still answers
+    /// both names with `deepseek-flash`.
+    #[test]
+    fn retired_deepseek_models_stay_usable_under_their_names() {
+        for model in ["deepseek-v4-flash", "deepseek-v4-flash-vision-exp"] {
+            assert_eq!(
+                lookup_model("deepseek", model),
+                Some(&ModelCatalogEntry::obsolete(
+                    "deepseek",
+                    model,
+                    ModelLifecycle::Deprecated,
+                    DEEPSEEK_DEFAULT,
+                    Some("2026-09-10"),
+                )),
+                "{model}"
+            );
+            assert!(validate_model_selection("deepseek", model).is_ok(), "{model}");
         }
     }
 

@@ -44,7 +44,7 @@
 //! | `gpt-6-sol` | priority 2×, batch and flex 0.5× | regional 1.1× |
 //! | `gpt-6.1-terra`, `gpt-6-luna` | priority 2×, batch and flex 0.5× | background `2h` 0.7×, `8h` 0.6×; regional 1.1× |
 //! | `gpt-6-luna` on `openai-decisions` | — | input only: $0.10, cached $0.01, output free; regional 1.1× |
-//! | `gpt-live-1.1`, `gpt-live-1` | — | $0.05 per active minute, $0.02 per standby minute |
+//! | `gpt-live-1.2`, `gpt-live-1.1`, `gpt-live-1` | — | $0.05 per active minute, $0.02 per standby minute; `gpt-live-1.2`'s $0.02 per minute of shared video is not modelled |
 //! | `gemini-decision-2` | priority 1.8× | input only: $0.10, output free; regional (`us`, `eu`) 1.1× |
 //! | `gemini-decision-1` | — | input only: $0.10, output free |
 //! | `gemini-4-hydrogen`, `-neon`, `-carbon`, `-argon` | priority 1.8×, flex and batch 0.5× | cache writes at 1.25× input from 2027-01-12 |
@@ -2428,7 +2428,9 @@ fn standard_rate_cards(prices: &[ModelPrice]) -> Vec<RateCard> {
         .with_regional_uplift(1.1),
         // GPT-Live sessions (https://developers.openai.com/api/docs/guides/live): $0.05 per
         // active minute and $0.02 per standby minute, billed per second; the Responses calls a
-        // session makes are billed separately.
+        // session makes are billed separately. gpt-live-1.2 adds $0.02 per minute while video
+        // is shared, which `DurationRates` does not yet carry.
+        RateCard::session(OpenAI, "gpt-live-1.2", DurationRates::per_minute(0.05, 0.02)),
         RateCard::session(OpenAI, "gpt-live-1.1", DurationRates::per_minute(0.05, 0.02)),
         RateCard::session(OpenAI, "gpt-live-1", DurationRates::per_minute(0.05, 0.02)),
         // Gemini Decisions (https://aistudio.google.com/docs/pricing and
@@ -3327,7 +3329,7 @@ mod tests {
         let mut usage = ModalityUsage::default();
         usage.duration_active_ms = 90_500;
         usage.duration_standby_ms = 45_000;
-        for model in ["gpt-live-1.1", "gpt-live-1"] {
+        for model in ["gpt-live-1.2", "gpt-live-1.1", "gpt-live-1"] {
             let receipt = Receipt::new(model, "sha256:00")
                 .with_provider("openai-live")
                 .with_usage(usage.clone());

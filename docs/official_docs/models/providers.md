@@ -204,15 +204,16 @@ async fn main() -> anyhow::Result<()> {
 | `gemini-4-hydrogen` | Balanced |
 | `gemini-4-neon` | Flagship |
 | `gemini-4-carbon` | Flagship |
-| `gemini-4-argon` | Flagship |
-| `gemini-3.6-flash` | Balanced |
+| `gemini-3.6-flash` | Balanced; Google names `gemini-4-hydrogen` as its successor |
 | `gemini-3.5-flash-lite` | Economy |
-| `gemini-3.1-pro-preview` | Flagship (preview) |
+| `gemini-3.1-pro-preview` | Flagship (preview); Google names `gemini-4-neon` as its successor |
 
-`gemini-3.7-flash` and `gemini-3.5-flash` are deprecated (the Gemini API routes them to
-`gemini-3.8-flash` and `gemini-3.6-flash`), and from 2026-12-01 the Gemini API routes
-`gemini-2.5-pro` to `gemini-3.8-flash` and `gemini-2.5-flash` to `gemini-3.5-flash-lite`, billed
-at those models' rates ([deprecations](https://aistudio.google.com/docs/deprecations)).
+`gemini-4-argon` is deprecated: since 2026-12-15 the Gemini API routes it to `gemini-4-carbon`,
+billed at Carbon's rates, and new projects cannot call it. `gemini-3.7-flash` and
+`gemini-3.5-flash` are deprecated (the Gemini API routes them to `gemini-3.8-flash` and
+`gemini-3.6-flash`), and from 2026-12-01 the Gemini API routes `gemini-2.5-pro` to
+`gemini-3.8-flash` and `gemini-2.5-flash` to `gemini-3.5-flash-lite`, billed at those models'
+rates ([deprecations](https://aistudio.google.com/docs/deprecations)).
 
 Gemini 4 Neon sits between Hydrogen and Carbon for frequent complex tasks. The four Gemini 4
 models share these rules, which `GeminiModel` applies before anything is sent:
@@ -541,6 +542,9 @@ fn build() -> anyhow::Result<OpenAICompatible> {
 | Model | Catalog role |
 |-------|--------------|
 | `gpt-6.1-sol` | Default, balanced |
+| `gpt-6.3-astra` | Flagship |
+| `gpt-6.2-astra` | Flagship |
+| `gpt-6.2-sol` | Balanced |
 | `gpt-6-astra` | Flagship |
 | `gpt-6.1-terra` | Balanced |
 | `gpt-6-sol` | Balanced |
@@ -549,10 +553,18 @@ fn build() -> anyhow::Result<OpenAICompatible> {
 | `gpt-5.6-sol` | Flagship |
 | `gpt-5.6-luna` | Economy |
 
-`gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5-pro` and `o3` shut down on 2026-12-11, and
-`gpt-4.1`, `gpt-4.1-mini`, `gpt-4o` and `gpt-4o-mini` on 2027-01-14; `gpt-4.1-nano`, `o4-mini`,
-`o3-mini` and `o1` were retired on 2026-10-23. `adk_model::catalog` lists the replacement for
-each.
+`gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5-pro`, `o3` and `o3-pro` shut down on 2026-12-11 and
+are retired; `gpt-4.1`, `gpt-4.1-mini`, `gpt-4o` and `gpt-4o-mini` shut down on 2027-01-14;
+`gpt-4.1-nano`, `o4-mini`, `o3-mini` and `o1` were retired on 2026-10-23. `adk_model::catalog`
+lists the replacement for each.
+
+The catalog keys OpenAI's other endpoints as providers of their own:
+
+| Provider | Default | Other entries |
+|----------|---------|---------------|
+| `openai-realtime` | `gpt-realtime-2.1` | `gpt-realtime-2.1-mini`; `gpt-realtime-2` deprecated to 2027-06-01, `gpt-realtime` and `gpt-realtime-mini` to 2027-01-20 |
+| `openai-live` | `gpt-live-1.2` | `gpt-live-1.1`, the model with documented US and EU data residency; `gpt-live-1` deprecated to 2027-06-01 |
+| `openai-decisions` | `gpt-6-luna` | — |
 
 ---
 
@@ -1117,7 +1129,7 @@ uplift a card does not list leaves the cost `None`.
 | `gpt-6-sol` | priority 2×, batch and flex 0.5× | regional 1.1× |
 | `gpt-6.1-terra`, `gpt-6-luna` | priority 2×, batch and flex 0.5× | background `2h` 0.7×, `8h` 0.6×; regional 1.1× |
 | `gpt-6-luna` on `openai-decisions` | — | input $0.10, cached $0.01, output free; regional 1.1× |
-| `gpt-live-1.1`, `gpt-live-1` | — | $0.05 per active minute, $0.02 per standby minute |
+| `gpt-live-1.2`, `gpt-live-1.1`, `gpt-live-1` | — | $0.05 per active minute, $0.02 per standby minute; `gpt-live-1.2`'s $0.02 per minute of shared video is not modelled |
 | `gemini-decision-2` | priority 1.8× | input $0.10, output free; regional (`us`, `eu`) 1.1× |
 | `gemini-decision-1` | — | input $0.10, output free |
 | `gemini-4-hydrogen`, `-neon`, `-carbon`, `-argon` | priority 1.8×, flex and batch 0.5× | cache writes at 1.25× input from 2027-01-12 |
