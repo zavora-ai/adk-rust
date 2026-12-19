@@ -39,7 +39,7 @@ takes one agent from a scaffold to running on its own.
 
 | Provider | Feature | Catalog default model |
 |----------|---------|-----------------------|
-| Gemini | `gemini` (in every tier) | `gemini-4-hydrogen` |
+| Gemini | `gemini` (in every tier) | `gemini-helium` |
 | OpenAI | `openai` | `gpt-6.2-sol` |
 | Anthropic | `anthropic` | `claude-sonnet-5-5` |
 | DeepSeek | `deepseek` | `deepseek-flash` |

@@ -477,6 +477,21 @@ static ROWS: &[CapabilityRow] = &[
     },
     // Gemini: https://aistudio.google.com/docs/thinking, /docs/flex-inference and
     // /docs/priority-inference, and the Gemini 4 model pages.
+    // Gemini Helium (/docs/models/gemini-helium, 2026-12-19): every level from `minimal`, no
+    // explicit cache, in-range `temperature` and `top_p` ignored, `top_k` refused by the
+    // Interactions API whatever its value, and text output only.
+    CapabilityRow {
+        provider: "gemini",
+        models: &["gemini-helium"],
+        capabilities: ModelCapabilities {
+            effort_levels: MINIMAL_TO_XHIGH,
+            default_effort: Some(EffortLevel::High),
+            rejects: &[RequestParameter::TopK, RequestParameter::ExplicitCache],
+            ignores: TEMPERATURE_AND_TOP_P,
+            tiers: STANDARD_PRIORITY_FLEX_BATCH,
+            ..GEMINI
+        },
+    },
     CapabilityRow {
         provider: "gemini",
         models: &["gemini-4-hydrogen", "gemini-4-neon"],
@@ -914,6 +929,48 @@ mod tests {
         );
     }
 
+    /// Gemini Helium (<https://aistudio.google.com/docs/models/gemini-helium>): `minimal` to
+    /// `xhigh` at `high` by default, `top_k` and explicit caches refused, in-range
+    /// `temperature` and `top_p` ignored, every tier its rate card prices, and the shared
+    /// 1,048,576-token window with 65,536 output tokens.
+    #[test]
+    fn gemini_helium_row_follows_its_model_page() {
+        use RequestParameter::{ExplicitCache, Temperature, TopK, TopP};
+        use ServiceTier::{Batch, Flex, Priority, Standard};
+
+        let expected = Some(ModelCapabilities {
+            effort_levels: &[
+                EffortLevel::Minimal,
+                EffortLevel::Low,
+                EffortLevel::Medium,
+                EffortLevel::High,
+                EffortLevel::XHigh,
+            ],
+            default_effort: Some(EffortLevel::High),
+            rejects: &[TopK, ExplicitCache],
+            ignores: &[Temperature, TopP],
+            tiers: &[Standard, Priority, Flex, Batch],
+            async_tools: CapabilitySupport::Unknown,
+            persistent_reasoning: CapabilitySupport::Unknown,
+            config_change: CapabilitySupport::Unknown,
+            compaction: CapabilitySupport::Unsupported,
+            context_window_tokens: Some(1_048_576),
+            max_output_tokens: Some(65_536),
+        });
+        assert_eq!(capabilities("gemini", "gemini-helium"), expected);
+        assert_eq!(capabilities("gemini", "models/gemini-helium"), expected);
+        for level in [EffortLevel::Minimal, EffortLevel::XHigh] {
+            assert_eq!(
+                validate_effort("gemini", "gemini-helium", level, EffortPolicy::Refuse).unwrap(),
+                level
+            );
+        }
+        let refused =
+            validate_effort("gemini", "gemini-helium", EffortLevel::Max, EffortPolicy::Refuse)
+                .unwrap_err();
+        assert_eq!(refused.code, "model.gemini.effort_unsupported");
+    }
+
     #[test]
     fn clamping_sends_the_nearest_level_the_model_accepts() {
         use EffortLevel::{High, Low, Max, Medium, Minimal, XHigh};
@@ -926,6 +983,9 @@ mod tests {
             ("anthropic", "claude-haiku-5-5", EffortLevel::None, Low),
             ("gemini", "gemini-4-carbon", XHigh, High),
             ("gemini", "gemini-4-hydrogen", Max, XHigh),
+            ("gemini", "gemini-4-hydrogen", Minimal, Low),
+            ("gemini", "gemini-helium", Max, XHigh),
+            ("gemini", "gemini-helium", EffortLevel::None, Minimal),
             ("gemini", "gemini-3.5-flash-lite", EffortLevel::None, Minimal),
             // DeepSeek's own mapping: ties go toward its default, `high`.
             ("deepseek", "deepseek-flash", Minimal, Low),

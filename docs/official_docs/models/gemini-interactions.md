@@ -414,10 +414,12 @@ A **model** target sets the request `model` field; an **agent** target sets the
 **Model targets** — Google's
 [supported models](https://aistudio.google.com/docs/interactions-overview#supported-models-agents),
 plus the deprecated `gemini-3.7-flash` and `gemini-3.5-flash`, whose endpoints route to
-`gemini-3.8-flash` and `gemini-3.6-flash`:
+`gemini-3.8-flash` and `gemini-3.6-flash`, and `gemini-helium`, whose
+[model page](https://aistudio.google.com/docs/models/gemini-helium) lists the Interactions API:
 
 | Family | Model IDs |
 |--------|-----------|
+| Gemini Helium | `gemini-helium` |
 | Gemini 4 | `gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`, `gemini-4-hydrogen` |
 | Gemini 3 | `gemini-3.8-flash`, `gemini-3.7-flash`, `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-3.1-pro-preview`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-3-flash-preview` |
 | Gemini 2.5 | `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.5-flash-lite` |
@@ -426,7 +428,7 @@ plus the deprecated `gemini-3.7-flash` and `gemini-3.5-flash`, whose endpoints r
 | Lyria | `lyria-3.5`, `lyria-3-clip-preview`, `lyria-3-pro-preview` |
 
 This is the transport's compatibility allowlist, not a recommendation list.
-New applications should start with `gemini-4-hydrogen`, the catalog default. From 2026-12-01
+New applications should start with `gemini-helium`, the catalog default. From 2026-12-01
 the Gemini API routes `gemini-2.5-pro` to `gemini-3.8-flash` and `gemini-2.5-flash` to
 `gemini-3.5-flash-lite`, from 2026-12-15 it routes `gemini-4-argon` to `gemini-4-carbon`, and
 `gemini-3.1-flash-tts-preview` shut down on 2026-12-18

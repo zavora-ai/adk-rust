@@ -29,11 +29,12 @@ pub const CATALOG_AS_OF: &str = "2026-12-19";
 
 /// Recommended Google Gemini model for general agent workloads.
 ///
-/// Gemini 4 Hydrogen, which Google's upgrade table names as the successor of Gemini 3.8 Flash.
-/// As for every Gemini 4 model, `GeminiModel` refuses the `minimal` thinking level, explicit
-/// context caching and sampling parameters before sending; the model thinks at `high` unless a
-/// request sets a level.
-pub const GEMINI_DEFAULT: &str = "gemini-4-hydrogen";
+/// Gemini Helium, generally available since 2026-12-18, which Google says succeeds Gemini 4
+/// Hydrogen. `GeminiModel` refuses explicit context caching and sampling parameters on it
+/// before sending and accepts every thinking level from `minimal` to `xhigh`; the model thinks
+/// at `high` unless a request sets a level. Gemini 4 Hydrogen stays in the catalog for coding
+/// and agentic work.
+pub const GEMINI_DEFAULT: &str = "gemini-helium";
 /// Recommended Gemini model for the hardest reasoning work.
 pub const GEMINI_FLAGSHIP: &str = "gemini-4-carbon";
 /// Recommended Gemini model for high-volume, cost-sensitive work.
@@ -296,8 +297,12 @@ pub const KNOWN_PROVIDERS: &[&str] = &[
 
 /// Curated model entries bundled with ADK-Rust.
 pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
-    // Gemini: https://aistudio.google.com/docs/models and /docs/deprecations, 2026-12-18.
+    // Gemini: https://aistudio.google.com/docs/models and /docs/deprecations, 2026-12-18;
+    // Helium from /docs/models/gemini-helium, 2026-12-19.
     ModelCatalogEntry::default("gemini", GEMINI_DEFAULT, ModelRole::Balanced),
+    // Google says Helium succeeds Hydrogen and states no deprecation of it.
+    ModelCatalogEntry::active("gemini", "gemini-4-hydrogen", ModelRole::Balanced)
+        .superseded_by("gemini-helium"),
     // Google calls 3.8 Flash previous-generation Flash and still serves it with no shutdown date;
     // its upgrade table names Hydrogen as the successor.
     ModelCatalogEntry::active("gemini", "gemini-3.8-flash", ModelRole::Balanced)
@@ -1646,17 +1651,23 @@ mod tests {
         }
     }
 
-    /// Gemini 4 Hydrogen and GPT-6.2 Sol are the defaults; the previous defaults stay active,
-    /// and the deprecated 3.7 Flash still names 3.8 Flash, the model Google routes it to.
+    /// Gemini Helium and GPT-6.2 Sol are the defaults; the previous defaults and Gemini 4
+    /// Hydrogen stay active, and the deprecated 3.7 Flash still names 3.8 Flash, the model
+    /// Google routes it to.
     #[test]
-    fn defaults_are_hydrogen_and_gpt_6_2_sol() {
+    fn defaults_are_helium_and_gpt_6_2_sol() {
         assert_eq!(
             (GEMINI_DEFAULT, OPENAI_DEFAULT, GEMINI_TRANSCRIPTION_DEFAULT),
-            ("gemini-4-hydrogen", "gpt-6.2-sol", GEMINI_DEFAULT)
+            ("gemini-helium", "gpt-6.2-sol", GEMINI_DEFAULT)
         );
+        assert_eq!(recommended_model("gemini"), Some("gemini-helium"));
         let flash_3_7 = lookup_model("gemini", "gemini-3.7-flash").expect("3.7 Flash");
         assert_eq!(flash_3_7.replacement, Some("gemini-3.8-flash"));
-        for (provider, model) in [("gemini", "gemini-3.8-flash"), ("openai", "gpt-6.1-sol")] {
+        for (provider, model) in [
+            ("gemini", "gemini-3.8-flash"),
+            ("gemini", "gemini-4-hydrogen"),
+            ("openai", "gpt-6.1-sol"),
+        ] {
             let entry = lookup_model(provider, model).expect("previous default is catalogued");
             assert_eq!(
                 (entry.lifecycle, entry.recommended_default),
@@ -1768,7 +1779,13 @@ mod tests {
             (
                 "gemini",
                 GEMINI_DEFAULT,
-                ModelCatalogEntry::default("gemini", "gemini-4-hydrogen", ModelRole::Balanced),
+                ModelCatalogEntry::default("gemini", "gemini-helium", ModelRole::Balanced),
+            ),
+            (
+                "gemini",
+                "models/gemini-4-hydrogen",
+                ModelCatalogEntry::active("gemini", "gemini-4-hydrogen", ModelRole::Balanced)
+                    .superseded_by("gemini-helium"),
             ),
             (
                 "gemini",

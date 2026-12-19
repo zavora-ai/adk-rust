@@ -7,7 +7,7 @@ set -euo pipefail
 checks=(
   "OpenAI|https://developers.openai.com/api/docs/models|gpt-6.2-sol"
   "Anthropic|https://platform.claude.com/docs/en/about-claude/models/overview|claude-sonnet-5-5"
-  "Gemini|https://aistudio.google.com/docs/models|gemini-4-hydrogen"
+  "Gemini|https://aistudio.google.com/docs/models|gemini-helium"
   "Groq|https://console.groq.com/docs/models|openai/gpt-oss-120b"
 )
 

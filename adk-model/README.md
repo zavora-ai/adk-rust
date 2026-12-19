@@ -14,7 +14,7 @@ Every client implements the `adk_core::Llm` trait, so agents and runners accept 
 
 | Provider | Client | Feature | Catalog default model |
 |----------|--------|---------|-----------------------|
-| Google Gemini (AI Studio, Vertex AI) | `GeminiModel` | `gemini` (default) | `gemini-4-hydrogen` |
+| Google Gemini (AI Studio, Vertex AI) | `GeminiModel` | `gemini` (default) | `gemini-helium` |
 | OpenAI Chat Completions | `openai::OpenAIClient` | `openai` | `gpt-6.2-sol` |
 | OpenAI Responses API | `openai::OpenAIResponsesClient` | `openai` | `gpt-6.2-sol` |
 | Azure OpenAI | `openai::AzureOpenAIClient` | `openai` | deployment-specific |
@@ -36,7 +36,7 @@ constants name the other picks for Gemini, OpenAI and Anthropic:
 
 | Role | Gemini | OpenAI | Anthropic |
 |------|--------|--------|-----------|
-| Default (`*_DEFAULT`) | `gemini-4-hydrogen` | `gpt-6.2-sol` | `claude-sonnet-5-5` |
+| Default (`*_DEFAULT`) | `gemini-helium` | `gpt-6.2-sol` | `claude-sonnet-5-5` |
 | Flagship (`*_FLAGSHIP`) | `gemini-4-carbon` | `gpt-6.3-astra` | `claude-fable-5-2` |
 | Fast (`OPENAI_FAST`) | — | `gpt-6.1-terra` | — |
 | Reasoning (`ANTHROPIC_REASONING`) | — | — | `claude-opus-5-5` |
@@ -62,7 +62,7 @@ its key variable, and its default model. `adk-rust --provider` takes the same id
 
 | Identifier | Variant | Feature | Key variable | `default_model()` |
 |------------|---------|---------|--------------|-------------------|
-| `gemini` | `Gemini` | `gemini` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` | `gemini-4-hydrogen` |
+| `gemini` | `Gemini` | `gemini` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` | `gemini-helium` |
 | `openai` | `Openai` | `openai` | `OPENAI_API_KEY` | `gpt-6.2-sol` |
 | `anthropic` | `Anthropic` | `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-5-5` |
 | `deepseek` | `Deepseek` | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` |
@@ -190,8 +190,10 @@ with `FinishReason::Safety`, instead of reading as an empty answer. `MALFORMED_F
 The Gemini 4 models (`gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`, `gemini-4-hydrogen`)
 refuse the `minimal` thinking level, explicit caching and sampling parameters, Carbon and Argon
 also refuse `xhigh` and, on a non-streaming `generateContent` call, a `max_output_tokens` above
-32,768. `GeminiModel` fails such a request before sending it, and `supports_explicit_cache()`
-tells whether the model takes a cache (see [Gemini](../docs/official_docs/models/providers.md#gemini)).
+32,768. `gemini-helium`, the default, takes every thinking level from `minimal` to `xhigh` and
+has no such cap, and refuses explicit caching and sampling parameters. `GeminiModel` fails such
+a request before sending it, and `supports_explicit_cache()` tells whether the model takes a
+cache (see [Gemini](../docs/official_docs/models/providers.md#gemini)).
 
 Every adapter reports a model that declined — an Anthropic `refusal` stop reason, an OpenAI or
 OpenRouter `refusal` — as `FinishReason::Refusal`, with the refusal as the response's text, and a
@@ -594,7 +596,7 @@ feature.
 | Baidu ERNIE (Qianfan) | `OpenAICompatibleConfig::baidu` | `ernie-5.1` |
 | Cohere | `OpenAICompatibleConfig::cohere` | `command-a-plus-05-2026` |
 | ByteDance Doubao (Volcano Engine Ark) | `OpenAICompatibleConfig::bytedance` | none; deployment-specific |
-| Gemini (OpenAI-compatible endpoint) | `OpenAICompatibleConfig::gemini` | `gemini-4-hydrogen` |
+| Gemini (OpenAI-compatible endpoint) | `OpenAICompatibleConfig::gemini` | `gemini-helium` |
 
 ```rust
 use adk_core::{Content, Llm, LlmRequest};
@@ -708,9 +710,9 @@ with a spend cap refuses a model call that has no bound.
 `pricing::RateCard` prices the current-generation models beyond their standard rates: OpenAI's
 GPT-6 family by service tier (Fast, Ultrafast, Flex, Batch), cache-write TTL (30 minutes and 12
 hours), background window and regional uplift; the OpenAI and Gemini decision endpoints (input
-only); GPT-Live sessions per active and standby minute; Gemini 4 priority, flex and batch; and
-Claude 5 fast mode and batches. A response is priced at the tier its provider reports serving, and
-`PricingCatalog::receipt_cost_micro_usd` prices an `adk_core::Receipt`. See
+only); GPT-Live sessions per active and standby minute; Gemini Helium and Gemini 4 priority, flex
+and batch; and Claude 5 fast mode and batches. A response is priced at the tier its provider
+reports serving, and `PricingCatalog::receipt_cost_micro_usd` prices an `adk_core::Receipt`. See
 [Rate cards](../docs/official_docs/models/providers.md#rate-cards).
 
 ## Behaviour shared by all clients
