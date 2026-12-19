@@ -64,6 +64,22 @@ mod decisions {
     }
 }
 
+#[cfg(feature = "openai-live")]
+mod openai_live {
+    /// `openai-live` forwards `adk-realtime/openai-live`, so GPT-Live's session configuration,
+    /// delegation driver and model are reachable under `adk_rust::realtime`.
+    #[test]
+    fn gpt_live_is_reachable() {
+        use adk_rust::realtime::openai::live::{
+            LiveConfig, LiveResponsesModel, OPENAI_LIVE_VOICES, SpeechEagerness,
+        };
+        let config = LiveConfig::new("hi").with_speech_eagerness(SpeechEagerness::Low);
+        assert_eq!(config.speech_eagerness(), Some(SpeechEagerness::Low));
+        assert_eq!(adk_rust::Llm::name(&LiveResponsesModel::new("gpt-6-luna")), "gpt-6-luna");
+        assert!(OPENAI_LIVE_VOICES.contains(&"marin"));
+    }
+}
+
 #[cfg(feature = "code-tools")]
 mod code_tools {
     use adk_rust::Tool;

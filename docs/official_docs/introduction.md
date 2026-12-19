@@ -332,6 +332,7 @@ Available features:
 - `decisions`: Decision model backends under `adk_rust::model` — `GeminiDecisionModel`, `SystemOneDecisionModel` (System One and vLLM) and `LogprobDecisionModel` (full preset)
 - `vision-local`: `vision` plus the on-device backends on ONNX Runtime and Candle (in no tier)
 - `surface`: Agent surfaces, `adk_rust::surface`: the engine and the web home (in no tier)
+- `openai-live`: OpenAI GPT-Live, `adk_rust::realtime::openai::live`: sessions, delegation into governed runs, browser video and SIP (Experimental, in no tier)
 
 `adk-rust/Cargo.toml` lists every feature.
 

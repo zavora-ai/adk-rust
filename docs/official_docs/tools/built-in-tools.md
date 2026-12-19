@@ -18,6 +18,7 @@ Provider-native tools are declared through the normal `Tool` API, so you can mix
 | `WebSearchTool` | Anthropic native web search | Claude server-side web search; `with_dynamic_filtering()` declares `web_search_20260209`, and `with_allowed_callers(["direct"])` turns its dynamic filtering off |
 | `OpenAIWebSearchTool` | OpenAI Responses web search | OpenAI-hosted retrieval |
 | `DeepSeekWebSearchTool` | DeepSeek Responses web search | DeepSeek server-side search with `deepseek-v4-pro` on `OpenAIResponsesClient` at `https://api.deepseek.com` |
+| `DeepSeekHostedWebTool` | DeepSeek hosted `deepseek_web_search` and `deepseek_read_url` | Search and URL reading on `deepseek-flash` with `DeepSeekClient`; steps replayed with their signatures, citations returned |
 | `AgentTool` | Wrap agents as callable tools | Agent composition and delegation |
 | `ExitLoopTool` | Loop termination | Controlling LoopAgent iterations |
 | `LoadArtifactsTool` | Artifact loading | Accessing stored binary data |

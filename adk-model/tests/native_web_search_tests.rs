@@ -90,7 +90,11 @@ fn deepseek_chat_completions_serve_no_web_search() {
         "deepseek-v4-pro",
     ))
     .unwrap();
-    assert_eq!(client.native_web_search(), None, "Chat Completions accept function tools only");
+    assert_eq!(
+        client.native_web_search(),
+        None,
+        "the hosted web tools are declared with adk_tool::DeepSeekHostedWebTool, not attached"
+    );
 }
 
 #[cfg(feature = "ollama")]

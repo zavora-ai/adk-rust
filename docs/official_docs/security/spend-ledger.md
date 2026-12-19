@@ -225,7 +225,8 @@ per character, not per token. They go through `ModelCallScope::meter`, or
 
 | Call | Unit | Price | Vendor key |
 |------|------|-------|------------|
-| `MuseImagesClient::generate`, `edit` | `images` returned | $0.01 per image (`muse-image-1.0`); the hold covers the requested `n` | `muse` |
+| `MuseImagesClient::generate`, `edit`, `generate_image`, `edit_images` | `images` returned | $0.01 per image (`muse-image-1.0`, `muse-image-2.0`); the hold covers the requested `n`, which is committed when a successful answer cannot be read | `muse` |
+| `MuseVideosClient::create`, `generate` | `videoMillis` requested | $0.08 per second (`muse-video-2.0`); 10 seconds when unset, 30 for `auto`; committed when the job is accepted | `muse` |
 | `MuseAsrClient::transcribe` | `audioMillis` reported | $0.18 per hour, whole seconds rounded down; the hold covers the WAV file's duration, or the 10-minute file limit when the header cannot be read | `muse` |
 | `TranscribeTool` | `audioMillis` sent | The provider's `AudioBilling` rate; none for the bundled cloud providers | The provider's |
 | `SpeakTool` | `characters` sent | The provider's `AudioBilling` rate; none for the bundled cloud providers | The provider's |

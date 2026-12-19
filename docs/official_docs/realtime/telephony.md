@@ -235,6 +235,12 @@ GPT-Live (`/v1/live/sessions`) carries the call's audio itself, like Realtime SI
 server follows and steers the call over a `LiveSideband`, which also carries DTMF and call
 progress. A call's ID is its Live session ID.
 
+Calls run on `gpt-live-1.2` unless the `LiveConfig` names another model; a deployment that
+needs US or EU data residency sets `gpt-live-1.1`, the newest model OpenAI documents there.
+SIP negotiates audio only, so a call carries no video, and a call negotiates its codec:
+`accept_call` and `create_sip` refuse a `LiveConfig` with an audio format other than the
+default.
+
 | Step | API | Request |
 |------|-----|---------|
 | A call arrives | `incoming_live_call(event_type, &data)` on a verified webhook | `live.transport.incoming`, or the deprecated `live.call.incoming`; the `IncomingCall` carries `sip_media_security` (`rtp` or `srtp`) |
