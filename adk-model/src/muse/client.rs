@@ -36,13 +36,19 @@ fn fit_strict_mode(value: &mut Value) -> bool {
                 }
                 _ => true,
             };
-            // The child is walked first, so every object is closed even after an optional one.
-            object
-                .values_mut()
-                .fold(lists_every_property, |strict, child| fit_strict_mode(child) && strict)
+            // `&=` does not short-circuit, so every object is closed even after an optional one.
+            let mut strict = lists_every_property;
+            for child in object.values_mut() {
+                strict &= fit_strict_mode(child);
+            }
+            strict
         }
         Value::Array(items) => {
-            items.iter_mut().fold(true, |strict, item| fit_strict_mode(item) && strict)
+            let mut strict = true;
+            for item in items {
+                strict &= fit_strict_mode(item);
+            }
+            strict
         }
         _ => true,
     }
