@@ -557,7 +557,26 @@ impl GeminiModel {
     /// logged and ignored.
     fn request_thinking_config(&self, req: &LlmRequest) -> Option<adk_gemini::ThinkingConfig> {
         let configured = self.thinking_config.clone();
-        let Some(level) = req.config.as_ref().and_then(|config| config.effort) else {
+        // `generate_content` has already checked a `RequestOptions::effort` against the
+        // model's capability row; it wins over `GenerateContentConfig::effort`.
+        let requested = adk_core::RequestOptions::from_request(req)
+            .ok()
+            .and_then(|options| options.effort)
+            .map(|level| match level {
+                adk_core::EffortLevel::None | adk_core::EffortLevel::Minimal => {
+                    adk_gemini::ThinkingLevel::Minimal
+                }
+                adk_core::EffortLevel::Low => adk_gemini::ThinkingLevel::Low,
+                adk_core::EffortLevel::Medium => adk_gemini::ThinkingLevel::Medium,
+                adk_core::EffortLevel::High => adk_gemini::ThinkingLevel::High,
+                adk_core::EffortLevel::XHigh | adk_core::EffortLevel::Max => {
+                    adk_gemini::ThinkingLevel::XHigh
+                }
+                _ => adk_gemini::ThinkingLevel::High,
+            });
+        let Some(level) = requested
+            .or_else(|| req.config.as_ref().and_then(|config| config.effort).map(Into::into))
+        else {
             return configured;
         };
         let configured_level =
@@ -575,14 +594,14 @@ impl GeminiModel {
         if !configured_level && !helium && generation.is_none_or(|major| major < 3) {
             tracing::debug!(
                 model.name = %self.model_name,
-                effort = %level,
+                effort = ?level,
                 "model takes no thinking level; the request's effort is ignored"
             );
             return configured;
         }
         let mut config = configured.unwrap_or_default();
         config.thinking_budget = None;
-        config.thinking_level = Some(level.into());
+        config.thinking_level = Some(level);
         Some(config)
     }
 
@@ -1652,6 +1671,7 @@ impl GeminiModel {
     ) -> Result<LlmResponseStream> {
         let mut builder = self.client.generate_content();
         let thinking_config = self.request_thinking_config(&req);
+        let tool_choice = adk_core::RequestOptions::from_request(&req)?.tool_choice;
 
         // Build a map of function_name → thought_signature from FunctionCall parts
         // in model content. Gemini 3.x requires thought_signature on FunctionResponse
@@ -1923,8 +1943,47 @@ impl GeminiModel {
             static SCHEMA_CACHE: LazyLock<SchemaCache> = LazyLock::new(|| {
                 SchemaCache::for_adapter(std::sync::Arc::new(GeminiSchemaAdapter::new()))
             });
-            let (gemini_tools, tool_config) =
+            let (gemini_tools, mut tool_config) =
                 Self::build_gemini_tools(&req.tools, adapter, &SCHEMA_CACHE)?;
+            // A function-calling config the tools declare wins over the request's tool choice.
+            if tool_config.function_calling_config.is_none()
+                && let Some(choice) = tool_choice
+            {
+                use adk_gemini::{FunctionCallingConfig, FunctionCallingMode};
+                let (mode, allowed_function_names) = match choice {
+                    adk_core::ToolChoice::Auto => (FunctionCallingMode::Auto, None),
+                    adk_core::ToolChoice::None => (FunctionCallingMode::None, None),
+                    adk_core::ToolChoice::Required => (FunctionCallingMode::Any, None),
+                    adk_core::ToolChoice::Only(names) => {
+                        if let Some(unknown) =
+                            names.iter().find(|name| !req.tools.contains_key(name))
+                        {
+                            return Err(adk_core::AdkError::new(
+                                ErrorComponent::Model,
+                                ErrorCategory::InvalidInput,
+                                "model.gemini.unknown_tool_choice",
+                                format!(
+                                    "ToolChoice::Only names `{unknown}`, which the request does \
+                                     not declare; name declared tools only"
+                                ),
+                            )
+                            .with_provider("gemini"));
+                        }
+                        (FunctionCallingMode::Any, Some(names))
+                    }
+                    other => {
+                        return Err(adk_core::AdkError::new(
+                            ErrorComponent::Model,
+                            ErrorCategory::InvalidInput,
+                            "model.gemini.tool_choice_unsupported",
+                            format!("Gemini has no function-calling mode for {other:?}"),
+                        )
+                        .with_provider("gemini"));
+                    }
+                };
+                tool_config.function_calling_config =
+                    Some(FunctionCallingConfig { mode, allowed_function_names });
+            }
             for tool in gemini_tools {
                 builder = builder.with_tool(tool);
             }
@@ -2556,6 +2615,24 @@ impl Llm for GeminiModel {
             &adk_core::history::ProviderOrigin::new("gemini", &self.model_name),
         );
         adk_telemetry::info!("Generating content");
+        // `RequestOptions::effort` wins over `GenerateContentConfig::effort`, checked against
+        // the model's capability row under the request's `EffortPolicy`.
+        let options = adk_core::RequestOptions::from_request(&req)?;
+        if let Some(level) = options.effort {
+            let level = crate::catalog::validate_effort(
+                "gemini",
+                &self.model_name,
+                level,
+                options.effort_policy,
+            )?;
+            options.clone().with_effort(level).apply_to_request(&mut req);
+        }
+        if options.end_user.is_some() {
+            tracing::debug!(
+                model.name = %self.model_name,
+                "gemini has no end-user field; RequestOptions::end_user is not sent"
+            );
+        }
         self.validate_request_contract(&req, stream)?;
         #[cfg(feature = "gemini-vertex")]
         let provider = if self.vertex_backend { "gemini-vertex" } else { "gemini" };

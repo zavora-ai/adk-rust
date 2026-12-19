@@ -281,6 +281,19 @@ fn build(api_key: &str) -> adk_core::Result<GeminiModel> {
 | `gemini-3.6-flash`, `gemini-3.7-flash`, `gemini-3.8-flash` | A request with `temperature`, `top_p`, or `top_k` fails with `model.gemini.sampling_unsupported`, and a `thinking_budget` with `model.gemini.thinking_budget_unsupported` (`InvalidInput`), before anything is sent |
 | `ThinkingLevel::XHigh` | The deepest level, for `gemini-helium`, `gemini-4-neon` and `gemini-4-hydrogen`; `adk_core::Effort` has no level above `High`, so it is set through `ThinkingConfig::with_thinking_level` |
 
+### Request options
+
+`GeminiModel` reads `RequestOptions` from `extensions["adk"]` on the `generateContent` and
+Interactions transports. A `function_calling_config` that a tool declares through
+`x-adk-gemini-tool-config` wins over the request's tool choice.
+
+| `RequestOptions` | `generateContent` | Interactions |
+|------------------|-------------------|--------------|
+| `effort` | `thinkingLevel`, in place of `GenerateContentConfig::effort`; checked against the model's [capability row](#model-capabilities): the nearest level under `EffortPolicy::Clamp`, `model.gemini.effort_unsupported` under `EffortPolicy::Refuse` | `thinking_level`, under the same rule |
+| `tool_choice` | `toolConfig.function_calling_config.mode`: `Auto` → `AUTO`, `None` → `NONE`, `Required` → `ANY`, `Only(names)` → `ANY` with `allowed_function_names`; an undeclared name fails with `model.gemini.unknown_tool_choice` | `generation_config.tool_choice`: `Auto`, `None`, `Required` → `any`; `Only` fails with `model.gemini.tool_choice_unsupported` |
+| `service_tier` | Not sent | `service_tier`: `Standard`, `Flex` or `Priority`; `Auto` sends none; any other tier fails with `model.gemini.service_tier_unsupported` |
+| `cache`, `end_user` | Not sent; Gemini has no end-user field | Not sent |
+
 ### Failed, Blocked, and Unfinished Responses
 
 `GeminiModel` reports every Gemini response that does not end normally, on the
@@ -551,9 +564,36 @@ and `text` chunks become the reply text, in the order they arrive. Every compati
 reads list-shaped `content` this way; a provider that returns a string is read as before.
 
 Mistral Large 4 (`mistral-large-4`, `mistral-large-4-0`, `mistral-large-latest`,
-`mistral-large`) always reasons and takes reasoning effort `low`, `medium` or `high`. A request's
-`effort` reaches it without a client-level setting, and `none`, `minimal`, `xhigh` and `max`
-fail before sending with `model.mistral.reasoning_effort_unsupported`.
+`mistral-large`) always reasons and takes reasoning effort `low`, `medium` or `high`;
+`none`, `minimal`, `xhigh` and `max` fail before sending with
+`model.mistral.reasoning_effort_unsupported`. Mistral Small 4 (`mistral-small-2603`,
+`mistral-small-latest`) and Medium 3.5 take `none` and `high`. A request's effort
+(`RequestOptions::effort`, else `GenerateContentConfig::effort`) reaches each of them without a
+client-level setting, checked against the model's [capability row](#model-capabilities) under the
+request's `EffortPolicy`. Mistral 5 documents no levels, so a request's effort is not sent to it.
+
+The neutral request options map onto Mistral's fields; `extensions["openai"]` is merged last
+and still wins:
+
+| Request option | Mistral field |
+|----------------|---------------|
+| `ServiceTier::Auto`, `Standard`, `Priority` | `service_tier`: `auto`, `standard_only`, `priority`; other tiers fail with `model.mistral.service_tier_unsupported` |
+| `CachePolicy::key` | `prompt_cache_key` |
+| Tier served, `usage.service_tier` | The response's `ProviderEcho`, so the receipt's `tier_served` and the price follow it: Priority Tier at 1.75× on the Mistral rate card |
+
+Priority Tier needs an account entitlement. Mistral's other request fields, such as
+`watermarking: true`, `guardrails` and `safe_prompt`, are sent through
+`extensions["openai"]`. Mistral's Responses endpoint (Public Preview) is reachable through
+`OpenAIResponsesClient` with `with_base_url("https://api.mistral.ai/v1")` and
+`with_open_responses_mode(true)`; no Mistral key was available to test that path.
+
+| Model | Catalog | Price per million tokens (cached) |
+|-------|---------|-----------------------------------|
+| `mistral-large-latest` (`MISTRAL_DEFAULT`), `mistral-large-4`, `mistral-large-4-0`, `mistral-large` | Active, flagship | $0.70 / $2.10 ($0.07) |
+| `mistral-small-latest`, `mistral-small-2603` | Active, economy | $0.15 / $0.60 ($0.015) |
+| `mistral-5-flash`, `mistral-5-0-flash` | Preview, balanced; 1M context, 256K output | $0.21 / $0.60 ($0.025) |
+| `mistral-5-nano`, `mistral-5-0-nano` | Preview, economy; 1M context, 256K output | $0.105 / $0.30 ($0.0125) |
+| `codestral-2508`, `codestral-latest` | Deprecated, retiring 2026-12-31; replacement `mistral-small-latest` | $0.30 / $0.90 ($0.03) |
 
 ```rust
 use adk_model::{OpenAICompatible, OpenAICompatibleConfig};
@@ -578,6 +618,7 @@ fn build() -> anyhow::Result<OpenAICompatible> {
 | `gpt-6.1-terra` | Balanced |
 | `gpt-6-sol` | Balanced |
 | `gpt-6-luna` | Economy |
+| `gpt-6-cyber` | Flagship; Daybreak programme only, with `access_programs.cyber` |
 | `gpt-5.6-terra` | Balanced |
 | `gpt-5.6-sol` | Flagship |
 | `gpt-5.6-luna` | Economy |
@@ -877,6 +918,97 @@ fn build() -> anyhow::Result<LlmAgent> {
 stay in its `tool` message. `deepseek-v4-pro` receives them in a user message after the tool
 messages. Neither model accepts images in an assistant message.
 
+### Files
+
+`DeepSeekFiles` uploads, lists, retrieves and deletes files through `/files`. A
+`Part::FileData` whose `file_uri` is a file ID (`file-…`) is sent by reference in the messages
+that take images; any other `file_uri` is described in text, as before.
+
+| Part | Sent as |
+|------|---------|
+| `mime_type` `image/*` | `{"type": "file", "file": {"file_id": …}}`, read by `deepseek-flash` only |
+| Any other `mime_type` | `{"type": "file", "file_id": …}`, a document DeepSeek parsed on upload |
+
+| Upload setting | Behaviour |
+|----------------|-----------|
+| `DeepSeekFilePurpose` | `user_data`, `text_recognition` or `rich_layout_recognition`, sent before the file as DeepSeek requires |
+| `expires_after` | `expires_after[anchor]=created_at` and `expires_after[seconds]`; a lifetime outside one hour to thirty days fails with `model.deepseek.invalid_file_expiry` before sending |
+| Timeouts | 600 seconds in total for an upload, 60 seconds for a list, retrieve or delete |
+
+```rust
+use std::time::Duration;
+
+use adk_core::Content;
+use adk_model::deepseek::{DeepSeekConfig, DeepSeekFilePurpose, DeepSeekFiles};
+
+async fn ask_about(pdf: Vec<u8>, api_key: &str) -> adk_core::Result<Content> {
+    let files = DeepSeekFiles::new(DeepSeekConfig::v4_flash(api_key))?;
+    let stored = files
+        .upload(
+            pdf,
+            "report.pdf",
+            "application/pdf",
+            DeepSeekFilePurpose::UserData,
+            Some(Duration::from_secs(86_400)),
+        )
+        .await?;
+    Ok(Content::new("user")
+        .with_text("Summarise the report.")
+        .with_file_uri("application/pdf", stored.id))
+}
+```
+
+Documents are billed per page on upload, at most 20 document references and 8 MiB of parsed
+text go in one request, and neither originals nor parsed output can be downloaded.
+
+### Discovery and balance
+
+| Method | Endpoint | Returns |
+|--------|----------|---------|
+| `DeepSeekClient::list_models` | `GET /models` | `DeepSeekModelInfo` per model: `context_window`, `max_output_tokens`, input and output modalities, `effort.supported_levels` and `default_level`, and `api_capabilities.anthropic_messages` (`system_prompt_update`, `tool_update`) |
+| `DeepSeekClient::balance` | `GET /user/balance` | `DeepSeekBalance`: `is_available` and `balance_infos` (`currency`, `total_balance`, `granted_balance`, `topped_up_balance`, kept as decimal text) |
+
+Both use the configured base URL, else `https://api.deepseek.com` in beta mode too, with a
+60-second total timeout. `adk-model/tests/deepseek_discovery_tests.rs` checks the catalog's
+limits and effort rows against a recorded `/models` answer.
+
+### Computer use
+
+DeepSeek has no computer-use tool in its API: `deepseek-flash` (V4.1-Flash-1214 and later)
+operates a desktop through function tools whose actions the client carries out, and
+`deepseek-v4-pro` is not trained for it. DeepSeek's `dsh_cua` MCP server, started as
+`dsh --profile cua-mcp`, provides those tools on macOS 14 and later and Windows 11 x64 (not WSL).
+
+```rust
+use std::sync::Arc;
+
+use adk_agent::{LlmAgent, LlmAgentBuilder};
+use adk_model::deepseek::{DeepSeekClient, DeepSeekConfig};
+use adk_tool::McpToolset;
+use adk_tool::mcp::rmcp::{ServiceExt, transport::TokioChildProcess};
+use tokio::process::Command;
+
+async fn desktop_agent(api_key: &str) -> Result<LlmAgent, Box<dyn std::error::Error>> {
+    let mut command = Command::new("dsh");
+    // The application approves each action, so the server asks for no consent of its own.
+    command.args(["--profile", "cua-mcp"]).env("DSH_CUA_CONSENT", "allow");
+    let client = ().serve(TokioChildProcess::new(command)?).await?;
+    let agent = LlmAgentBuilder::new("desktop")
+        .model(Arc::new(DeepSeekClient::new(DeepSeekConfig::v4_flash(api_key))?))
+        .toolset(Arc::new(McpToolset::new(client).with_name("dsh_cua")))
+        .require_tool_confirmation_for_all()
+        .build()?;
+    Ok(agent)
+}
+```
+
+| Concern | Behaviour |
+|---------|-----------|
+| Consent | `DSH_CUA_CONSENT=elicit`, the server's default, asks per application through MCP elicitation, which needs an `AdkClientHandler` with an elicitation handler that answers it; `allow` runs unattended, so `require_tool_confirmation_for_all` (a `ToolConfirmationPolicy`) puts every action behind the application's approval |
+| Screenshots | A tool result's images stay in its `tool` message, which `deepseek-flash` reads ([Images](#images)) |
+| Parallel calls | `deepseek-flash` may return several calls in one turn; no API setting turns that off |
+| Coordinates and actions | DeepSeek publishes no action schema, coordinate system or screenshot format; the MCP server's tool schemas define them |
+
 ### Failures after HTTP 200
 
 | DeepSeek sends | `DeepSeekClient` returns |
@@ -887,6 +1019,59 @@ messages. Neither model accepts images in an assistant message.
 
 Both errors carry the usage DeepSeek reported for the call (`AdkError::usage_metadata`), priced
 from the catalog, so the run budget and the spend ledger count it.
+
+### Structured output
+
+`GenerateContentConfig::response_schema` turns on DeepSeek's JSON Output on Chat Completions:
+`response_format: {"type": "json_object"}`, with the schema in a system message when the prompt
+does not mention JSON. Chat Completions guarantees valid JSON, not the schema; when DeepSeek
+cannot complete valid JSON it returns spaces with `finish_reason: "stop"`, and
+`DeepSeekClient` fails that reply with `model.deepseek.blank_json_output`, a retryable
+`Unavailable` that carries the billed usage.
+
+DeepSeek's Responses endpoint enforces the schema itself. `OpenAIResponsesClient` (feature
+`openai`) sends `response_schema` there as `text.format: {"type": "json_schema", "strict": true}`:
+
+```rust
+use adk_rust::model::openai::{OpenAIResponsesClient, OpenAIResponsesConfig};
+
+fn build() -> anyhow::Result<OpenAIResponsesClient> {
+    let api_key = std::env::var("DEEPSEEK_API_KEY")?;
+    Ok(OpenAIResponsesClient::new(
+        OpenAIResponsesConfig::new(api_key, "deepseek-flash").with_base_url("https://api.deepseek.com"),
+    )?)
+}
+```
+
+### Request options
+
+| Option | Set with | Sent |
+|--------|----------|------|
+| Safety check | `DeepSeekClient::with_safety_check(DeepSeekSafety::High)`, or `extensions["deepseek"]["safety_check"]` (`"low"`, `"high"` or the wire object) for one call | `safety_check: {"level": "high"}` |
+| End user | `RequestOptions::end_user`, which the runner fills only when the application opts in | `user_id`, 1 to 512 ASCII bytes; another identifier fails with `model.deepseek.invalid_user_id` |
+| Tool choice | `RequestOptions::tool_choice`, or the wire form in `extensions["deepseek"]["tool_choice"]` | `auto`, `none`, `required`; `ToolChoice::Only` declares only the named tools and sends `auto`, since DeepSeek has no allowed-tools list |
+| Title | `extensions["deepseek"]["title"] = true` | `title: {"enabled": true}`; the title returns in `provider_metadata["deepseek"]["title"]` on non-streaming calls |
+
+DeepSeek answers a forced tool choice — `required` or a named function — with HTTP 400 in
+thinking mode, so the client refuses one before sending with
+`model.deepseek.tool_choice_in_thinking_mode` unless the call turns thinking off (effort `none`).
+A reply the safety check blocks finishes with `FinishReason::Safety`, its `refusal` text in
+`LlmResponse::error_message`; `completion_tokens_details.safety_tokens` stays in
+`UsageMetadata::provider_usage`. With a safety check or a title, DeepSeek ignores `temperature`
+and `top_p`, and a title adds up to five seconds.
+
+```rust
+use adk_rust::model::deepseek::{DeepSeekClient, DeepSeekConfig, DeepSeekSafety};
+use adk_rust::prelude::*;
+use std::sync::Arc;
+
+fn build() -> anyhow::Result<LlmAgent> {
+    let api_key = std::env::var("DEEPSEEK_API_KEY")?;
+    let model = DeepSeekClient::new(DeepSeekConfig::v4_flash(api_key))?
+        .with_safety_check(DeepSeekSafety::High);
+    Ok(LlmAgentBuilder::new("public_assistant").model(Arc::new(model)).build()?)
+}
+```
 
 ### Web search
 
@@ -997,12 +1182,16 @@ async fn main() -> anyhow::Result<()> {
 | `muse-spark-1.3` (default, recommended for new work) | `MuseConfig::spark_1_3(key)` |
 | `muse-spark-1.2` (previous version) | `MuseConfig::spark_1_2(key)` |
 | `muse-spark-1.1` (original version) | `MuseConfig::spark_1_1(key)` |
+| `muse-ember-1.1` (`MUSE_ECONOMY`, $0.07 / $0.35 per million tokens, 524,288 output tokens) | `MuseConfig::ember_1_1(key)` |
 | Any model the API serves | `MuseConfig::new(key, model)` |
 
-The `-contributor` checkpoints (`muse-spark-1.3-contributor`,
-`muse-spark-1.2-contributor`) work through `MuseConfig::new`. Contributor pricing
-is discounted in exchange for permission to train on request content, so no preset
-selects one. Rate limits are 3,000 requests and 4,000,000 tokens per minute per team.
+The catalog also lists `muse-image-2.0` ($0.01 per image), `muse-video-2.0`
+(`MUSE_VIDEO_DEFAULT`, $0.08 per second of video generated or read) and
+`muse-realtime-voice-1.0` (`MUSE_REALTIME_DEFAULT`, $0.02 per session minute), so a cost cap
+prices them. Meta removed the `-contributor` checkpoints (`muse-spark-1.3-contributor`,
+`muse-spark-1.2-contributor`) on 2026-12-16: the catalog marks them retired, so
+`validate_model_selection` names `muse-spark-1.3` and `muse-spark-1.2` instead, and they carry
+no price. Rate limits are 3,000 requests and 4,000,000 tokens per minute per team.
 Spark reasoning counts toward `max_tokens`, so the client raises smaller output caps
 to 1,024 (`MUSE_MIN_MAX_TOKENS`) instead of returning empty `length` responses, and
 maps `GenerateContentConfig::effort` to the API's `reasoning_effort`.
@@ -1104,6 +1293,21 @@ fn responses_client(api_key: &str) -> adk_core::Result<(MuseClient, GenerateCont
 | `reasoning` | `effort` and `summary` |
 | `include` | Extra output, such as `reasoning.encrypted_content` |
 | `background` | Runs the response asynchronously (not streamed) |
+| `prompt_cache_key`, `prompt_cache_retention` | Prompt-cache routing key, and retention `in_memory` or `24h` |
+| `max_tool_calls`, `parallel_tool_calls` | Tool-call budget, and whether calls run in parallel |
+| `safety_identifier` | A stable end-user identifier, at most 64 characters |
+
+The neutral request options fill what `extensions["muse"]` leaves unset, on Chat Completions and
+Responses alike:
+
+| `RequestOptions` | Sent as |
+|------------------|---------|
+| `end_user` | `safety_identifier`; an identifier that is empty or over 64 characters fails with `model.muse.invalid_safety_identifier` before sending, and `EndUser::hashed` gives 64 hex characters |
+| `cache.key` | `prompt_cache_key` |
+| `cache.ttl` | `prompt_cache_retention`: `CacheTtl::Short` → `in_memory`, `CacheTtl::Long` → `24h` |
+| `effort` | `reasoning_effort` on Chat Completions, `reasoning.effort` on Responses, checked against the model's capability row |
+| `tool_choice` | `Auto` sends nothing; any other choice fails with `model.unsupported_config` before sending |
+| `service_tier`, `compaction` | Not sent; Meta has no tier field and no compaction endpoint |
 
 Settings the Meta Responses API rejects fail with `model.unsupported_config` before any request
 is sent: `background` with streaming, `top_logprobs`, reasoning effort `none`,
@@ -1112,6 +1316,13 @@ a `tool_choice` other than `"auto"`. A `response_schema` reaches `text.format` u
 strict rule as on Chat Completions.
 Output caps under 1,024 tokens are raised to `MUSE_MIN_MAX_TOKENS`, as on Chat Completions. An
 `extensions["openai"]` namespace is not sent to Meta.
+
+A request's effort — `extensions["muse"]["reasoning"]["effort"]`, else `RequestOptions::effort`,
+else `GenerateContentConfig::effort` — is checked against the model's
+[capability row](#model-capabilities) under the request's `EffortPolicy`, on Chat Completions
+and Responses alike. `max` reaches the Responses wire as `reasoning.effort: "max"` on Wonder,
+Spark 1.3 and Ember; on Spark 1.2 and 1.1 it runs as `xhigh`, or fails with
+`model.muse.effort_unsupported` under `EffortPolicy::Refuse`.
 
 `muse-wonder-1.0` (preview flagship, $4/$20/$0.20 cached per 1M) works through
 `MuseConfig::wonder`. `sam-3.1` is catalogued for Responses-based segmentation;
@@ -1206,7 +1417,7 @@ returns that verification date (`PRICING_EFFECTIVE_DATE`).
 | DeepSeek | `deepseek-flash` (and the legacy `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` names, billed at the Flash price) and `deepseek-v4-pro` at peak rates during 01:00–04:00 and 06:00–10:00 UTC on weekdays, half price otherwise; Chinese public holidays bill at peak; `deepseek-chat` and `deepseek-reasoner` are unpriced |
 | Groq | GPT-OSS and Qwen models at Groq's published rates; models Groq prices only on request (Llama, MiniMax) stay unpriced |
 | xAI | Grok models, with the whole request at the long-context rate once the prompt reaches 200K tokens |
-| Mistral | Current models and their `-latest` aliases, with `mistral-large-latest` at the Mistral Large 4 rate; retired dated ids stay unpriced |
+| Mistral | Current models, Mistral 5 Flash and Nano in Public Preview, and the aliases the model pages list, with `mistral-large-latest` and `mistral-large` at the Mistral Large 4 rate; the GLM and DeepSeek models Mistral hosts at Mistral's rates; retired dated ids stay unpriced |
 | Ollama | Local models cost zero; `*cloud*` models stay unpriced |
 | OpenCode | Responses are attributed to `opencode` / `opencode-go` and stay unpriced |
 | Unknown models | `cost` stays `None`, which means unknown, never free |
@@ -1255,6 +1466,8 @@ uplift a card does not list leaves the cost `None`.
 | `gemini-4-hydrogen`, `-neon`, `-carbon`, `-argon` | priority 1.8×, flex and batch 0.5× | cache writes at 1.25× input from 2027-01-12 |
 | `claude-opus-5-5`, `claude-fable-5-2` | priority (`speed: "fast"`) 2×, batch 0.5× | — |
 | `claude-sonnet-5-5`, `claude-haiku-5-5` | batch 0.5× | — |
+| Mistral Large 4, Small 4, Medium 3.5 and Mistral 5 IDs | priority 1.75×, batch 0.5× | regional 1.1× |
+| `muse-realtime-voice-1.0` | — | $0.02 per session minute, active or standby |
 
 `gpt-6.3-astra` resolves to this card, published table included:
 
@@ -1574,8 +1787,10 @@ fn main() -> Result<()> {
 }
 ```
 
-Mistral Large 4 requests sent through `OpenAICompatible` refuse a level outside the Large 4 row
-before sending, whatever the policy, with code `model.mistral.reasoning_effort_unsupported`.
+`OpenAICompatible` with provider `mistral` checks a request's effort against these rows under
+its policy, so `mistral-small-latest` runs `medium` as `high`. Mistral Large 4 refuses a level
+outside its row before sending, whatever the policy, with code
+`model.mistral.reasoning_effort_unsupported`, since it always reasons.
 
 ### Stream Termination
 

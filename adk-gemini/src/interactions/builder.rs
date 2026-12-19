@@ -27,7 +27,7 @@ use crate::{
 /// ```rust,ignore
 /// let interaction = gemini
 ///     .create_interaction()
-///     .model(Model::Gemini35Flash)
+///     .model(Model::gemini_helium())
 ///     .system_instruction("You are concise.")
 ///     .input_text("What is the capital of France?")
 ///     .thinking_level(ThinkingLevel::Low)

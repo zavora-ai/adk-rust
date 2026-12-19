@@ -82,6 +82,18 @@ pub const DEEPSEEK_DEFAULT: &str = "deepseek-flash";
 pub const GROQ_DEFAULT: &str = "openai/gpt-oss-120b";
 /// Recommended Meta Muse model for general agent workloads.
 pub const MUSE_DEFAULT: &str = "muse-spark-1.3";
+/// Recommended Meta Muse model for high-volume, cost-sensitive work.
+///
+/// Muse Ember 1.1, released 2026-12-07, at $0.07 / $0.35 per million tokens with no
+/// long-context premium. Ember reasons at `max` unless a request sets a lower effort, and its
+/// reasoning counts toward the output cap.
+pub const MUSE_ECONOMY: &str = "muse-ember-1.1";
+/// Recommended Meta Muse video model: `muse-video-2.0`, 4 to 30 seconds of 720p video with
+/// audio at $0.08 per second.
+pub const MUSE_VIDEO_DEFAULT: &str = "muse-video-2.0";
+/// Recommended Meta Muse speech-to-speech model: `muse-realtime-voice-1.0`, at $0.02 per minute
+/// of session time.
+pub const MUSE_REALTIME_DEFAULT: &str = "muse-realtime-voice-1.0";
 /// Suggested local Ollama model. The model must already be installed locally.
 pub const OLLAMA_DEFAULT: &str = "qwen3.5";
 /// Recommended OpenRouter model. Callers should use model discovery for user-facing pickers.
@@ -326,6 +338,9 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ModelCatalogEntry::active("openai", "gpt-6.2-astra", ModelRole::Flagship),
     ModelCatalogEntry::active("openai", "gpt-6.1-sol", ModelRole::Balanced),
     ModelCatalogEntry::active("openai", "gpt-6-astra", ModelRole::Flagship),
+    // Released 2026-11-05 for authorised vulnerability work; requests need an organisation
+    // in the Daybreak programme and `access_programs.cyber`.
+    ModelCatalogEntry::active("openai", "gpt-6-cyber", ModelRole::Flagship),
     ModelCatalogEntry::active("openai", "gpt-6.1-terra", ModelRole::Balanced),
     ModelCatalogEntry::active("openai", "gpt-6-luna", ModelRole::Economy),
     ModelCatalogEntry::active("openai", "gpt-6-sol", ModelRole::Balanced),
@@ -359,15 +374,18 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ModelCatalogEntry::active("groq", "openai/gpt-oss-20b", ModelRole::Economy),
     ModelCatalogEntry::preview("groq", "openai/gpt-oss-safeguard-20b", ModelRole::Economy),
     ModelCatalogEntry::preview("groq", "qwen/qwen3.8-27b", ModelRole::Balanced),
-    // Meta Muse: https://dev.meta.ai/docs/pricing-rate-limits, 2026-11-17.
+    // Meta Muse: https://dev.meta.ai/docs/models and /docs/pricing-rate-limits, 2026-12-19.
     ModelCatalogEntry::default("muse", MUSE_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::active("muse", "muse-spark-1.2", ModelRole::Balanced),
     ModelCatalogEntry::active("muse", "muse-spark-1.1", ModelRole::Balanced),
+    ModelCatalogEntry::active("muse", MUSE_ECONOMY, ModelRole::Economy),
     ModelCatalogEntry::active("muse", "muse-ember-1.0", ModelRole::Economy),
-    ModelCatalogEntry::active("muse", "muse-spark-1.3-contributor", ModelRole::Economy),
-    ModelCatalogEntry::active("muse", "muse-spark-1.2-contributor", ModelRole::Economy),
     ModelCatalogEntry::preview("muse", "muse-wonder-1.0", ModelRole::Flagship),
+    ModelCatalogEntry::active("muse", "muse-image-2.0", ModelRole::Image),
     ModelCatalogEntry::active("muse", "muse-image-1.0", ModelRole::Image),
+    // `ModelRole` gains a video role in 4.0; until then Video 2 is listed as an image model.
+    ModelCatalogEntry::active("muse", MUSE_VIDEO_DEFAULT, ModelRole::Image),
+    ModelCatalogEntry::active("muse", MUSE_REALTIME_DEFAULT, ModelRole::Realtime),
     ModelCatalogEntry::active("muse", "muse-voice-transcribe-1.0", ModelRole::Transcription),
     ModelCatalogEntry::active("muse", "sam-3.1", ModelRole::Image),
     ModelCatalogEntry::default("ollama", OLLAMA_DEFAULT, ModelRole::Balanced),
@@ -376,10 +394,17 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ModelCatalogEntry::default("opencode-go", OPENCODE_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::default("fireworks", FIREWORKS_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::default("together", TOGETHER_DEFAULT, ModelRole::Balanced),
-    // Mistral: https://docs.mistral.ai/models/, 2026-11-17.
+    // Mistral: https://docs.mistral.ai/models/ and /getting-started/models/models_overview/,
+    // 2026-12-19. Mistral 5 Flash and Nano entered Public Preview on 2026-12-17.
     ModelCatalogEntry::default("mistral", MISTRAL_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::active("mistral", "mistral-large-4", ModelRole::Flagship),
+    ModelCatalogEntry::active("mistral", "mistral-large-4-0", ModelRole::Flagship),
     ModelCatalogEntry::active("mistral", "mistral-small-latest", ModelRole::Economy),
+    ModelCatalogEntry::active("mistral", "mistral-small-2603", ModelRole::Economy),
+    ModelCatalogEntry::preview("mistral", "mistral-5-flash", ModelRole::Balanced),
+    ModelCatalogEntry::preview("mistral", "mistral-5-0-flash", ModelRole::Balanced),
+    ModelCatalogEntry::preview("mistral", "mistral-5-nano", ModelRole::Economy),
+    ModelCatalogEntry::preview("mistral", "mistral-5-0-nano", ModelRole::Economy),
     ModelCatalogEntry::default("perplexity", PERPLEXITY_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::default("cerebras", CEREBRAS_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::default("sambanova", SAMBANOVA_DEFAULT, ModelRole::Balanced),
@@ -403,6 +428,9 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ModelCatalogEntry::default_preview("gemini-live", GEMINI_LIVE_DEFAULT, ModelRole::Realtime),
     ModelCatalogEntry::active("gemini-live", "gemini-live-1", ModelRole::Realtime),
     ModelCatalogEntry::active("gemini-live", "gemini-4-live", ModelRole::Realtime),
+    // Full-duplex audio with continuous 1 FPS video, v1beta since 2026-12-16, served only on
+    // the Live Interactions API.
+    ModelCatalogEntry::preview("gemini-live", "gemini-live-duplex-1", ModelRole::Realtime),
     // Decision models answer typed questions and bill input tokens only. `ModelRole` gains a
     // decision role in 4.0; until then the provider key names the endpoint.
     ModelCatalogEntry::default("openai-decisions", OPENAI_DECISION_DEFAULT, ModelRole::Economy),
@@ -629,6 +657,22 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         ModelLifecycle::Deprecated,
         MISTRAL_DEFAULT,
         Some("2027-04-30"),
+    ),
+    // Codestral 25.08 retires on 2026-12-31 and Mistral names no replacement; Mistral Small 4
+    // unifies Devstral, so the catalog points there.
+    ModelCatalogEntry::obsolete(
+        "mistral",
+        "codestral-2508",
+        ModelLifecycle::Deprecated,
+        "mistral-small-latest",
+        Some("2026-12-31"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "mistral",
+        "codestral-latest",
+        ModelLifecycle::Deprecated,
+        "mistral-small-latest",
+        Some("2026-12-31"),
     ),
     ModelCatalogEntry::obsolete(
         "xai",
@@ -1017,6 +1061,21 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         ModelLifecycle::Retired,
         "deepseek-v4-pro",
         Some("2026-07-24"),
+    ),
+    // Meta removed the Contributor checkpoints from the Model API on 2026-12-16.
+    ModelCatalogEntry::obsolete(
+        "muse",
+        "muse-spark-1.3-contributor",
+        ModelLifecycle::Retired,
+        "muse-spark-1.3",
+        Some("2026-12-16"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "muse",
+        "muse-spark-1.2-contributor",
+        ModelLifecycle::Retired,
+        "muse-spark-1.2",
+        Some("2026-12-16"),
     ),
     ModelCatalogEntry::obsolete(
         "mistral",
@@ -1635,6 +1694,7 @@ mod tests {
             ("anthropic", ANTHROPIC_FLAGSHIP),
             ("anthropic", ANTHROPIC_REASONING),
             ("anthropic", ANTHROPIC_ECONOMY),
+            ("muse", MUSE_ECONOMY),
         ] {
             let entry = lookup_model(provider, model)
                 .unwrap_or_else(|| panic!("{provider}/{model} is missing from the catalog"));
@@ -1676,6 +1736,29 @@ mod tests {
             );
             assert!(validate_model_selection(provider, model).is_ok(), "{provider}/{model}");
         }
+    }
+
+    /// `gpt-6-cyber` and `gemini-live-duplex-1` are listed, so a selection of either names
+    /// its lifecycle instead of an unknown model.
+    #[test]
+    fn specialised_and_duplex_models_are_listed() {
+        assert_eq!(
+            lookup_model("openai", "gpt-6-cyber"),
+            Some(&ModelCatalogEntry::active("openai", "gpt-6-cyber", ModelRole::Flagship))
+        );
+        assert_eq!(
+            lookup_model("gemini-live", "models/gemini-live-duplex-1"),
+            Some(&ModelCatalogEntry::preview(
+                "gemini-live",
+                "gemini-live-duplex-1",
+                ModelRole::Realtime
+            ))
+        );
+        assert!(
+            crate::pricing::PricingCatalog::standard()
+                .lookup(Some("openai"), "gpt-6-cyber")
+                .is_some()
+        );
     }
 
     #[test]
@@ -1870,6 +1953,114 @@ mod tests {
                 "{model}"
             );
             assert!(validate_model_selection("deepseek", model).is_ok(), "{model}");
+        }
+    }
+
+    /// Meta's December models are active and priced, and the Contributor checkpoints Meta
+    /// removed on 2026-12-16 are rejected with their standard model.
+    #[test]
+    fn muse_catalog_follows_the_december_models() {
+        use adk_core::{ModalityUsage, UsageUnit, UsageVector};
+
+        for (model, role) in [
+            (MUSE_ECONOMY, ModelRole::Economy),
+            ("muse-image-2.0", ModelRole::Image),
+            (MUSE_VIDEO_DEFAULT, ModelRole::Image),
+            (MUSE_REALTIME_DEFAULT, ModelRole::Realtime),
+        ] {
+            assert_eq!(
+                lookup_model("muse", model),
+                Some(&ModelCatalogEntry::active("muse", model, role)),
+                "{model}"
+            );
+        }
+        let pricing = crate::pricing::PricingCatalog::standard();
+        let one = |unit| UsageVector::new().with(unit, 1_000);
+        assert_eq!(
+            pricing.unit_cost_micro_usd(Some("muse"), "muse-image-2.0", &one(UsageUnit::Images)),
+            Some(10_000_000)
+        );
+        assert_eq!(
+            pricing.unit_cost_micro_usd(
+                Some("muse"),
+                MUSE_VIDEO_DEFAULT,
+                &one(UsageUnit::VideoMillis)
+            ),
+            Some(80_000)
+        );
+        let voice = pricing.rate_card(Some("muse"), MUSE_REALTIME_DEFAULT).expect("voice card");
+        let mut minute = ModalityUsage::default();
+        minute.duration_active_ms = 60_000;
+        let cost = voice.cost_usd(&minute, &crate::pricing::PriceContext::new()).unwrap();
+        assert!((cost - 0.02).abs() < 1e-12, "{cost}");
+
+        for (model, replacement) in [
+            ("muse-spark-1.3-contributor", "muse-spark-1.3"),
+            ("muse-spark-1.2-contributor", "muse-spark-1.2"),
+        ] {
+            assert_eq!(
+                lookup_model("muse", model),
+                Some(&ModelCatalogEntry::obsolete(
+                    "muse",
+                    model,
+                    ModelLifecycle::Retired,
+                    replacement,
+                    Some("2026-12-16"),
+                )),
+                "{model}"
+            );
+            let error = validate_model_selection("muse", model).expect_err("retired");
+            assert!(error.message.contains(replacement), "{}", error.message);
+            assert!(pricing.lookup(Some("muse"), model).is_none(), "{model} stays unpriced");
+        }
+    }
+
+    /// Mistral 5 is in Public Preview, Large 4 and Small 4 are listed under their dated IDs,
+    /// and Codestral 25.08 names Small 4 until it retires on 2026-12-31.
+    #[test]
+    fn mistral_catalog_follows_the_december_models() {
+        let pricing = crate::pricing::PricingCatalog::standard();
+        for (model, entry) in [
+            (
+                "mistral-5-flash",
+                ModelCatalogEntry::preview("mistral", "mistral-5-flash", ModelRole::Balanced),
+            ),
+            (
+                "mistral-5-0-nano",
+                ModelCatalogEntry::preview("mistral", "mistral-5-0-nano", ModelRole::Economy),
+            ),
+            (
+                "mistral-large-4-0",
+                ModelCatalogEntry::active("mistral", "mistral-large-4-0", ModelRole::Flagship),
+            ),
+            (
+                "mistral-small-2603",
+                ModelCatalogEntry::active("mistral", "mistral-small-2603", ModelRole::Economy),
+            ),
+            (
+                "codestral-2508",
+                ModelCatalogEntry::obsolete(
+                    "mistral",
+                    "codestral-2508",
+                    ModelLifecycle::Deprecated,
+                    "mistral-small-latest",
+                    Some("2026-12-31"),
+                ),
+            ),
+        ] {
+            assert_eq!(lookup_model("mistral", model), Some(&entry), "{model}");
+            assert!(validate_model_selection("mistral", model).is_ok(), "{model}");
+        }
+        for model in [
+            "mistral-5-flash",
+            "mistral-5-0-flash",
+            "mistral-5-nano",
+            "mistral-5-0-nano",
+            "mistral-large",
+            "mistral-large-4-0",
+            "mistral-small-2603",
+        ] {
+            assert!(pricing.lookup(Some("mistral"), model).is_some(), "{model} is priced");
         }
     }
 

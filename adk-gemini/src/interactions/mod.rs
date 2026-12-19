@@ -29,7 +29,7 @@
 //!
 //! let interaction = gemini
 //!     .create_interaction()
-//!     .model(Model::Gemini35Flash)
+//!     .model(Model::gemini_helium())
 //!     .input_text("Explain agentic workflows in one sentence.")
 //!     .send()
 //!     .await?;

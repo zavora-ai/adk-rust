@@ -343,7 +343,10 @@ fn status_label(status: InteractionStatus) -> &'static str {
 /// built-in tools, or no tools) builds successfully.
 ///
 /// Returns `model.unsupported_config` when the config sets `frequency_penalty`,
-/// `presence_penalty`, or `top_logprobs`.
+/// `presence_penalty`, or `top_logprobs`, `model.gemini.tool_choice_unsupported` for a
+/// `RequestOptions::tool_choice` the Interactions API has no mode for, and
+/// `model.gemini.service_tier_unsupported` for a `RequestOptions::service_tier` other than
+/// `Auto`, `Standard`, `Flex` or `Priority`.
 pub fn build_request(
     request: &LlmRequest,
     target: &InteractionTarget,
@@ -414,7 +417,56 @@ pub fn build_request(
         },
     )
     .map_err(|error| error.with_provider("gemini"))?;
-    let generation_config = build_generation_config(request.config.as_ref(), thinking_level);
+    let mut generation_config = build_generation_config(request.config.as_ref(), thinking_level);
+
+    // The neutral request options: tool choice in `generation_config`, and the tier.
+    let options = adk_core::RequestOptions::from_request(request)?;
+    let unsupported = |code: &'static str, message: String| {
+        adk_core::AdkError::new(
+            adk_core::ErrorComponent::Model,
+            adk_core::ErrorCategory::InvalidInput,
+            code,
+            message,
+        )
+        .with_provider("gemini")
+    };
+    if let Some(choice) = options.tool_choice {
+        let mode = match choice {
+            adk_core::ToolChoice::Auto => adk_gemini::interactions::ToolChoice::Auto,
+            adk_core::ToolChoice::None => adk_gemini::interactions::ToolChoice::None,
+            adk_core::ToolChoice::Required => adk_gemini::interactions::ToolChoice::Any,
+            other => {
+                return Err(unsupported(
+                    "model.gemini.tool_choice_unsupported",
+                    format!(
+                        "the Interactions API has no tool choice for {other:?}; use \
+                         ToolChoice::Required, or the generateContent transport, which \
+                         takes allowed function names"
+                    ),
+                ));
+            }
+        };
+        generation_config.get_or_insert_with(Default::default).tool_choice = Some(mode);
+    }
+    let service_tier = match options.service_tier {
+        None | Some(adk_core::ServiceTier::Auto) => None,
+        Some(adk_core::ServiceTier::Standard) => {
+            Some(adk_gemini::interactions::ServiceTier::Standard)
+        }
+        Some(adk_core::ServiceTier::Flex) => Some(adk_gemini::interactions::ServiceTier::Flex),
+        Some(adk_core::ServiceTier::Priority) => {
+            Some(adk_gemini::interactions::ServiceTier::Priority)
+        }
+        Some(other) => {
+            return Err(unsupported(
+                "model.gemini.service_tier_unsupported",
+                format!(
+                    "Gemini serves the standard, flex and priority tiers, not {other:?}; use \
+                     the Batch API for batch work"
+                ),
+            ));
+        }
+    };
 
     // 7. Resolve the model/agent target field.
     let (model, agent) = match target {
@@ -432,6 +484,7 @@ pub fn build_request(
         store: Some(store),
         generation_config,
         previous_interaction_id: continuation_id,
+        service_tier,
         // `background` is the client transport's responsibility (task 7).
         ..Default::default()
     })
@@ -574,7 +627,7 @@ fn uri_content(mime_type: &str, uri: &str) -> IxContent {
             channels: None,
         })
     } else if mime_type.starts_with("video/") {
-        IxContent::video_uri(uri)
+        IxContent::video_uri_with_mime(uri, mime_type)
     } else {
         IxContent::Document(DocumentContent {
             data: None,
@@ -1079,6 +1132,49 @@ mod tests {
 
     fn model_target() -> InteractionTarget {
         InteractionTarget::Model("gemini-3.7-flash".to_string())
+    }
+
+    /// Spec 3.8 §7.2: tool choice and tier from `RequestOptions` reach the interaction, and
+    /// a choice or tier the API has no value for is refused before sending.
+    #[test]
+    fn request_options_map_to_tool_choice_and_service_tier() {
+        let with_options = |options: adk_core::RequestOptions| {
+            let mut request = request_with(vec![Content::new("user").with_text("Hi")]);
+            let mut config = adk_core::GenerateContentConfig::default();
+            options.apply(&mut config);
+            request.config = Some(config);
+            build_request(&request, &model_target(), None, true, true)
+        };
+
+        let built = with_options(
+            adk_core::RequestOptions::default()
+                .with_tool_choice(adk_core::ToolChoice::Required)
+                .with_service_tier(adk_core::ServiceTier::Flex),
+        )
+        .unwrap();
+        let wire = serde_json::to_value(&built).unwrap();
+        assert_eq!(
+            (&wire["generation_config"]["tool_choice"], &wire["service_tier"]),
+            (&serde_json::json!("any"), &serde_json::json!("flex"))
+        );
+
+        let auto = with_options(
+            adk_core::RequestOptions::default().with_service_tier(adk_core::ServiceTier::Auto),
+        )
+        .unwrap();
+        assert_eq!(auto.service_tier, None);
+
+        let only = with_options(
+            adk_core::RequestOptions::default()
+                .with_tool_choice(adk_core::ToolChoice::Only(vec!["lookup".to_string()])),
+        )
+        .unwrap_err();
+        assert_eq!(only.code, "model.gemini.tool_choice_unsupported");
+        let batch = with_options(
+            adk_core::RequestOptions::default().with_service_tier(adk_core::ServiceTier::Batch),
+        )
+        .unwrap_err();
+        assert_eq!(batch.code, "model.gemini.service_tier_unsupported");
     }
 
     #[test]

@@ -112,6 +112,41 @@ impl From<ReasoningEffort> for DeepSeekEffort {
     }
 }
 
+/// Level of DeepSeek's `safety_check` risk control.
+///
+/// `High` reviews the input, the output and images. A blocked reply finishes with
+/// `FinishReason::Safety` and DeepSeek's `refusal` text in `LlmResponse::error_message`; a
+/// blocked input fails with HTTP 400 `Content Exists Risk`. DeepSeek asks public-facing
+/// applications to turn it on. With a safety check, `temperature` and `top_p` are ignored.
+///
+/// # Example
+///
+/// ```
+/// use adk_model::deepseek::DeepSeekSafety;
+///
+/// assert_eq!(DeepSeekSafety::High.as_str(), "high");
+/// assert_eq!(serde_json::to_value(DeepSeekSafety::Low).unwrap(), "low");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum DeepSeekSafety {
+    /// The lighter review.
+    Low,
+    /// Review of the input, the output and images.
+    High,
+}
+
+impl DeepSeekSafety {
+    /// The level's name as the API spells it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::High => "high",
+        }
+    }
+}
+
 /// Configuration for DeepSeek API.
 ///
 /// # V4 Models

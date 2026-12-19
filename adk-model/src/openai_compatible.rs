@@ -778,39 +778,14 @@ pub(crate) fn build_request_json(
         request_builder.parallel_tool_calls(capabilities.parallel_tool_calls);
     }
 
-    // Mistral Large 4 always reasons and takes only the effort levels of its capability row.
-    let mistral_large_4 = capabilities.dialect == ChatDialect::Mistral
-        && crate::catalog::capability_table::MISTRAL_LARGE_4_MODELS.contains(&bare_model);
-    let reasoning_effort = match request.config.as_ref().and_then(|config| config.effort) {
-        Some(level) if mistral_large_4 => Some(OpenAIReasoningEffort::from(level)),
-        _ => crate::openai::request_reasoning_effort(model, *reasoning_effort, request),
+    // Mistral reads the neutral request options; other dialects keep their own paths.
+    let mistral_options = (capabilities.dialect == ChatDialect::Mistral)
+        .then(|| adk_core::RequestOptions::from_request(request))
+        .transpose()?;
+    let reasoning_effort = match &mistral_options {
+        Some(options) => mistral_reasoning_effort(bare_model, *reasoning_effort, request, options)?,
+        None => crate::openai::request_reasoning_effort(model, *reasoning_effort, request),
     };
-    if mistral_large_4 {
-        let refused = reasoning_effort
-            .map(|effort| match effort {
-                OpenAIReasoningEffort::None => EffortLevel::None,
-                OpenAIReasoningEffort::Minimal => EffortLevel::Minimal,
-                OpenAIReasoningEffort::Low => EffortLevel::Low,
-                OpenAIReasoningEffort::Medium => EffortLevel::Medium,
-                OpenAIReasoningEffort::High => EffortLevel::High,
-                OpenAIReasoningEffort::XHigh => EffortLevel::XHigh,
-                OpenAIReasoningEffort::Max => EffortLevel::Max,
-            })
-            .filter(|level| {
-                !crate::catalog::capability_table::MISTRAL_LARGE_4.accepts_effort(*level)
-            });
-        if let Some(refused) = refused {
-            return Err(AdkError::new(
-                ErrorComponent::Model,
-                ErrorCategory::InvalidInput,
-                "model.mistral.reasoning_effort_unsupported",
-                format!(
-                    "{bare_model} takes reasoning effort low, medium or high, not {refused}; it always reasons, so use low for the least reasoning"
-                ),
-            )
-            .with_provider("mistral"));
-        }
-    }
     if let Some(effort) = reasoning_effort.and_then(to_oai_reasoning_effort) {
         request_builder.reasoning_effort(effort);
     }
@@ -888,6 +863,12 @@ pub(crate) fn build_request_json(
         }
     }
 
+    if let Some(options) = &mistral_options
+        && let Some(fields) = body.as_object_mut()
+    {
+        mistral_service_options(options, fields)?;
+    }
+
     inject_assistant_reasoning(&mut body, &contents, &owners, reasoning_replay_field);
 
     // Merge provider-specific extensions from config.extensions["openai"] into
@@ -904,6 +885,127 @@ pub(crate) fn build_request_json(
     }
 
     Ok(body)
+}
+
+/// The `reasoning_effort` a Mistral request sends.
+///
+/// The request's level (`RequestOptions::effort`, else `GenerateContentConfig::effort`) reaches
+/// a model with a capability row, checked against it under the request's `EffortPolicy`; a
+/// model without a row ignores it. The client's configured effort applies when the request
+/// sets none. Mistral Large 4 always reasons, so a level outside its row is refused whatever
+/// the policy or its source.
+fn mistral_reasoning_effort(
+    model: &str,
+    configured: Option<OpenAIReasoningEffort>,
+    request: &LlmRequest,
+    options: &adk_core::RequestOptions,
+) -> Result<Option<OpenAIReasoningEffort>, AdkError> {
+    use crate::catalog::capability_table::{MISTRAL_LARGE_4, MISTRAL_LARGE_4_MODELS};
+    let requested = options.effective_effort(request.config.as_ref().and_then(|c| c.effort));
+    let level = requested.or(configured.map(|effort| match effort {
+        OpenAIReasoningEffort::None => EffortLevel::None,
+        OpenAIReasoningEffort::Minimal => EffortLevel::Minimal,
+        OpenAIReasoningEffort::Low => EffortLevel::Low,
+        OpenAIReasoningEffort::Medium => EffortLevel::Medium,
+        OpenAIReasoningEffort::High => EffortLevel::High,
+        OpenAIReasoningEffort::XHigh => EffortLevel::XHigh,
+        OpenAIReasoningEffort::Max => EffortLevel::Max,
+    }));
+    let Some(level) = level else {
+        return Ok(None);
+    };
+    if MISTRAL_LARGE_4_MODELS.contains(&model) && !MISTRAL_LARGE_4.accepts_effort(level) {
+        return Err(AdkError::new(
+            ErrorComponent::Model,
+            ErrorCategory::InvalidInput,
+            "model.mistral.reasoning_effort_unsupported",
+            format!(
+                "{model} takes reasoning effort low, medium or high, not {level}; it always reasons, so use low for the least reasoning"
+            ),
+        )
+        .with_provider("mistral"));
+    }
+    let level = match requested {
+        None => level,
+        Some(_) if crate::catalog::capabilities("mistral", model).is_none() => {
+            tracing::debug!(
+                model.name = model,
+                effort = %level,
+                "mistral model has no capability row; the request's effort is ignored"
+            );
+            return Ok(configured);
+        }
+        Some(_) => crate::catalog::validate_effort("mistral", model, level, options.effort_policy)?,
+    };
+    Ok(Some(match level {
+        EffortLevel::None => OpenAIReasoningEffort::None,
+        EffortLevel::Minimal => OpenAIReasoningEffort::Minimal,
+        EffortLevel::Low => OpenAIReasoningEffort::Low,
+        EffortLevel::Medium => OpenAIReasoningEffort::Medium,
+        EffortLevel::High => OpenAIReasoningEffort::High,
+        EffortLevel::XHigh => OpenAIReasoningEffort::XHigh,
+        EffortLevel::Max => OpenAIReasoningEffort::Max,
+        // A level added after this client: the model's own default.
+        _ => return Ok(configured),
+    }))
+}
+
+/// Writes the Mistral fields of the neutral request options into `fields`: the service tier
+/// (<https://docs.mistral.ai/inference/priority-tier>) and the prompt cache key
+/// (<https://docs.mistral.ai/inference/conversations/advanced/prompt-caching>).
+///
+/// # Errors
+///
+/// Returns `model.mistral.service_tier_unsupported` for a tier Mistral's Chat Completions does
+/// not serve.
+fn mistral_service_options(
+    options: &adk_core::RequestOptions,
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<(), AdkError> {
+    use adk_core::ServiceTier;
+    if let Some(tier) = options.service_tier {
+        let wire = match tier {
+            ServiceTier::Auto => "auto",
+            ServiceTier::Standard => "standard_only",
+            ServiceTier::Priority => "priority",
+            other => {
+                return Err(AdkError::new(
+                    ErrorComponent::Model,
+                    ErrorCategory::InvalidInput,
+                    "model.mistral.service_tier_unsupported",
+                    format!(
+                        "Mistral Chat Completions serves the auto, standard and priority tiers, \
+                         not {other:?}; batch work runs through Mistral's Batch API"
+                    ),
+                )
+                .with_provider("mistral"));
+            }
+        };
+        fields.insert("service_tier".to_string(), serde_json::Value::from(wire));
+    }
+    if let Some(key) = options.cache.as_ref().and_then(|cache| cache.key.as_deref()) {
+        fields.insert("prompt_cache_key".to_string(), serde_json::Value::from(key));
+    }
+    Ok(())
+}
+
+/// Records the tier Mistral reports serving, `usage.service_tier`, as the response's
+/// [`adk_core::ProviderEcho`], so the receipt and the price follow the tier served.
+fn echo_mistral_tier(mut response: LlmResponse) -> LlmResponse {
+    let served = response
+        .usage_metadata
+        .as_ref()
+        .and_then(|usage| usage.provider_usage.as_ref())
+        .and_then(|usage| usage.get("service_tier"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    if let Some(served) = served {
+        adk_core::ProviderEcho::of_response(response.provider_metadata.as_ref())
+            .unwrap_or_default()
+            .with_service_tier(served)
+            .attach(&mut response.provider_metadata);
+    }
+    response
 }
 
 fn to_oai_reasoning_effort(effort: OpenAIReasoningEffort) -> Option<OaiReasoningEffort> {
@@ -1541,8 +1643,15 @@ impl Llm for OpenAICompatible {
                 }
             };
 
+            let response_stream =
+                crate::usage_tracking::with_terminal_usage(Box::pin(response_stream));
+            let response_stream: LlmResponseStream = if dialect == ChatDialect::Mistral {
+                Box::pin(response_stream.map(|item| item.map(echo_mistral_tier)))
+            } else {
+                response_stream
+            };
             Ok(crate::usage_tracking::with_priced_usage_tracking(
-                crate::usage_tracking::with_terminal_usage(Box::pin(response_stream)),
+                response_stream,
                 usage_span,
                 attribution.0,
                 attribution.1,
@@ -1605,11 +1714,12 @@ impl Llm for OpenAICompatible {
                     Err(crate::stream_error::reported(&provider_name, error_codes.stream_error, error))?;
                 }
 
-                yield convert::from_raw_openai_response(
+                let response = convert::from_raw_openai_response(
                     &provider_name,
                     &response,
                     &declared_tools,
                 );
+                yield if dialect == ChatDialect::Mistral { echo_mistral_tier(response) } else { response };
             };
 
             Ok(crate::usage_tracking::with_priced_usage_tracking(
@@ -2173,9 +2283,117 @@ mod tests {
             let body = body_in(ChatDialect::Mistral, model, config.clone()).unwrap();
             assert_eq!(body["reasoning_effort"], "medium", "{model}");
         }
-        // Other models keep the rule every compatible provider follows.
-        let body = body_in(ChatDialect::Mistral, "mistral-small-latest", config).unwrap();
+        // Small 4 takes none and high, so medium is clamped to the nearest, high.
+        let body = body_in(ChatDialect::Mistral, "mistral-small-latest", config.clone()).unwrap();
+        assert_eq!(body["reasoning_effort"], "high");
+        // Mistral 5 documents no levels and has no row, so the request's effort is not sent.
+        let body = body_in(ChatDialect::Mistral, "mistral-5-nano", config).unwrap();
         assert!(body.get("reasoning_effort").is_none());
+    }
+
+    fn mistral_body(
+        model: &str,
+        options: adk_core::RequestOptions,
+    ) -> Result<serde_json::Value, AdkError> {
+        let mut config = adk_core::GenerateContentConfig::default();
+        options.apply(&mut config);
+        body_in(ChatDialect::Mistral, model, config)
+    }
+
+    /// Spec 3.8 §7.14 item 4: `RequestOptions::effort` reaches every Mistral model with a
+    /// capability row, under the request's `EffortPolicy`.
+    #[test]
+    fn mistral_request_options_effort_follows_the_capability_rows() {
+        use adk_core::{EffortLevel, EffortPolicy, RequestOptions};
+        let body = mistral_body(
+            "mistral-small-2603",
+            RequestOptions::default().with_effort(EffortLevel::None),
+        )
+        .unwrap();
+        assert_eq!(body["reasoning_effort"], "none");
+        let body = mistral_body(
+            "mistral-large-latest",
+            RequestOptions::default().with_effort(EffortLevel::Low),
+        )
+        .unwrap();
+        assert_eq!(body["reasoning_effort"], "low");
+
+        let refused = mistral_body(
+            "mistral-medium-3-5",
+            RequestOptions::default()
+                .with_effort(EffortLevel::Low)
+                .with_effort_policy(EffortPolicy::Refuse),
+        )
+        .expect_err("low is not in the row");
+        assert_eq!(refused.code, "model.mistral.effort_unsupported");
+        // Large 4 always reasons, so none is refused under either policy.
+        let refused = mistral_body(
+            "mistral-large-4",
+            RequestOptions::default().with_effort(EffortLevel::None),
+        )
+        .expect_err("Large 4 always reasons");
+        assert_eq!(refused.code, "model.mistral.reasoning_effort_unsupported");
+    }
+
+    /// Spec 3.8 §7.14 item 6: `ServiceTier` becomes `service_tier` and `CachePolicy::key`
+    /// becomes `prompt_cache_key`; `extensions["openai"]` still wins.
+    #[test]
+    fn mistral_maps_service_tiers_and_cache_keys() {
+        use adk_core::{CachePolicy, RequestOptions, ServiceTier};
+        for (tier, wire) in [
+            (ServiceTier::Auto, "auto"),
+            (ServiceTier::Standard, "standard_only"),
+            (ServiceTier::Priority, "priority"),
+        ] {
+            let body = mistral_body(
+                "mistral-small-latest",
+                RequestOptions::default().with_service_tier(tier),
+            )
+            .unwrap();
+            assert_eq!(body["service_tier"], wire, "{tier:?}");
+        }
+        for tier in [ServiceTier::Flex, ServiceTier::Batch, ServiceTier::Ultrafast] {
+            let error = mistral_body(
+                "mistral-small-latest",
+                RequestOptions::default().with_service_tier(tier),
+            )
+            .expect_err("not served on Chat Completions");
+            assert_eq!(error.code, "model.mistral.service_tier_unsupported", "{tier:?}");
+        }
+
+        let cache = CachePolicy::new().with_key("tenant-42");
+        let mut config = adk_core::GenerateContentConfig::default();
+        RequestOptions::default()
+            .with_service_tier(ServiceTier::Priority)
+            .with_cache(cache)
+            .apply(&mut config);
+        let body = body_in(ChatDialect::Mistral, "mistral-large-latest", config.clone()).unwrap();
+        assert_eq!(body["prompt_cache_key"], "tenant-42");
+        config.extensions.insert("openai".to_string(), serde_json::json!({"service_tier": "auto"}));
+        let body = body_in(ChatDialect::Mistral, "mistral-large-latest", config.clone()).unwrap();
+        assert_eq!(body["service_tier"], "auto");
+
+        // Other dialects do not read the neutral options here.
+        let body = body_in(ChatDialect::OpenAi, "gpt-oss-120b", config).unwrap();
+        assert!(body.get("prompt_cache_key").is_none());
+    }
+
+    /// The tier Mistral reports serving, `usage.service_tier`, becomes the response's echo.
+    #[test]
+    fn mistral_served_tier_is_echoed() {
+        let usage = serde_json::json!({
+            "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
+            "service_tier": "priority"
+        });
+        let response = LlmResponse {
+            usage_metadata: convert::usage_metadata_from_raw(&usage),
+            ..Default::default()
+        };
+        let echoed = echo_mistral_tier(response);
+        let echo = adk_core::ProviderEcho::of_response(echoed.provider_metadata.as_ref())
+            .expect("an echo");
+        assert_eq!(echo.service_tier.as_deref(), Some("priority"));
+        assert!(echo_mistral_tier(LlmResponse::default()).provider_metadata.is_none());
     }
 
     #[test]

@@ -2015,21 +2015,22 @@ fn standard_catalog() -> PricingCatalog {
         cached(Groq, "gpt-oss-safeguard-20b", 0.075, 0.30, 0.037),
         ModelPrice::new(Groq, "qwen3.8-27b", ModelRates::new(0.80, 4.00)),
         // ── Meta Muse ──
-        // Source: https://dev.meta.ai/docs/pricing-rate-limits, retrieved 2026-11-17.
-        // Standard rates cover muse-spark-1.3/1.2/1.1; Contributor checkpoints are
-        // discounted in exchange for training consent.
+        // Source: https://dev.meta.ai/docs/pricing-rate-limits, retrieved 2026-12-19.
+        // Standard rates cover muse-spark-1.3/1.2/1.1. The Contributor checkpoints Meta removed
+        // on 2026-12-16 stay unpriced, as retired models do.
         cached(Meta, "muse-spark-1.3", 1.25, 4.25, 0.15),
         cached(Meta, "muse-spark-1.2", 1.25, 4.25, 0.15),
         cached(Meta, "muse-spark-1.1", 1.25, 4.25, 0.15),
-        cached(Meta, "muse-spark-1.3-contributor", 0.10, 0.20, 0.002),
-        cached(Meta, "muse-spark-1.2-contributor", 0.10, 0.20, 0.002),
         cached(Meta, "muse-wonder-1.0", 4.00, 20.00, 0.20),
+        // Muse Ember 1.1 has no long-context rate (https://dev.meta.ai/docs/muse-ember).
+        cached(Meta, "muse-ember-1.1", 0.07, 0.35, 0.002),
         // Muse Ember bills the whole request at its long-context rate once the input,
         // cached tokens included, exceeds 200K tokens.
         cached(Meta, "muse-ember-1.0", 0.10, 0.50, 0.004)
             .with_long_context(200_001, ModelRates::new(0.30, 1.50).with_cache_read(0.012)),
-        // muse-image-1.0, muse-voice-transcribe-1.0 and sam-3.1 bill per unit, not per
-        // token; their rates are in `standard_unit_prices`.
+        // The image, video, transcription and segmentation models bill per unit, not per
+        // token; their rates are in `standard_unit_prices`. muse-realtime-voice-1.0 bills
+        // session time on its rate card.
         // ── xAI ──
         // Source: https://docs.x.ai/docs/models, retrieved 2026-11-17. Aliases are the ones
         // the page lists for each model; `-latest` and dated suffixes resolve automatically.
@@ -2049,14 +2050,19 @@ fn standard_catalog() -> PricingCatalog {
         grok("grok-code-fast-1", grok_build.0, grok_build.1),
         grok("grok-code-fast", grok_build.0, grok_build.1),
         // ── Mistral ──
-        // Source: https://docs.mistral.ai/inference/pricing, with API ids from the model
-        // pages under https://docs.mistral.ai/models/, retrieved 2026-11-17. Only the
-        // `-latest` aliases the pages list are priced, so a retired dated id never
-        // resolves to a current model's rate. `mistral-large-latest` names Mistral Large 4;
+        // Source: https://docs.mistral.ai/inference/pricing, with API ids and aliases from the
+        // model pages under https://docs.mistral.ai/models/, retrieved 2026-12-19. Only the
+        // aliases the pages list are priced, so a retired dated id never resolves to a current
+        // model's rate. `mistral-large-latest` and `mistral-large` name Mistral Large 4;
         // Medium 3.5 and Large 3 are deprecated and keep the rates they were listed at.
         cached(Mistral, "mistral-large-4", 0.7, 2.1, 0.07),
         cached(Mistral, "mistral-large-4-0", 0.7, 2.1, 0.07),
         cached(Mistral, "mistral-large-latest", 0.7, 2.1, 0.07),
+        cached(Mistral, "mistral-large", 0.7, 2.1, 0.07),
+        cached(Mistral, "mistral-5-flash", 0.21, 0.60, 0.025),
+        cached(Mistral, "mistral-5-0-flash", 0.21, 0.60, 0.025),
+        cached(Mistral, "mistral-5-nano", 0.105, 0.30, 0.0125),
+        cached(Mistral, "mistral-5-0-nano", 0.105, 0.30, 0.0125),
         cached(Mistral, "mistral-medium-3-5", 1.5, 7.5, 0.15),
         cached(Mistral, "mistral-medium-3", 1.5, 7.5, 0.15),
         cached(Mistral, "mistral-medium-latest", 1.5, 7.5, 0.15),
@@ -2069,8 +2075,17 @@ fn standard_catalog() -> PricingCatalog {
         cached(Mistral, "ministral-8b-latest", 0.15, 0.15, 0.015),
         cached(Mistral, "ministral-3b-2512", 0.1, 0.1, 0.01),
         cached(Mistral, "ministral-3b-latest", 0.1, 0.1, 0.01),
+        // Codestral 25.08 retires on 2026-12-31; its rows go when it does.
         cached(Mistral, "codestral-2508", 0.3, 0.9, 0.03),
         cached(Mistral, "codestral-latest", 0.3, 0.9, 0.03),
+        // Third-party models Mistral hosts (https://docs.mistral.ai/models/zai-glm-5-4,
+        // /zai-glm-5-3, /zai-glm-5-3-flash and /deepseek-v4-flash-1017), priced so a cost cap
+        // admits them; no role constant recommends them. The DeepSeek id is the one its model
+        // card lists; Mistral's pricing page spells it `deepseek-v4-flash-1017`.
+        cached(Mistral, "zai-glm-5-4", 1.40, 4.40, 0.18),
+        cached(Mistral, "zai-glm-5-3", 1.40, 4.40, 0.14),
+        cached(Mistral, "zai-glm-5-3-flash", 0.15, 0.50, 0.03),
+        cached(Mistral, "deepseek-v4-1-flash-1017", 0.30, 1.20, 0.007),
     ];
 
     // Maximum output tokens per request, reasoning included, used to bound requests that
@@ -2173,6 +2188,7 @@ fn standard_catalog() -> PricingCatalog {
         ("gpt-oss-safeguard-20b", 65_536),
         ("qwen3.8-27b", 16_384),
         ("chat-latest", 128_000),
+        ("muse-ember-1.1", 524_288),
         ("muse-ember-1.0", 524_288),
         ("mistral-large-4", 1_000_000),
         ("mistral-large-4-0", 1_000_000),
@@ -2181,6 +2197,15 @@ fn standard_catalog() -> PricingCatalog {
         ("mistral-medium-latest", 262_144),
         ("mistral-large-2512", 262_144),
         ("mistral-large-latest", 1_000_000),
+        ("mistral-large", 1_000_000),
+        ("mistral-5-flash", 262_144),
+        ("mistral-5-0-flash", 262_144),
+        ("mistral-5-nano", 262_144),
+        ("mistral-5-0-nano", 262_144),
+        ("zai-glm-5-4", 131_072),
+        ("zai-glm-5-3", 131_072),
+        ("zai-glm-5-3-flash", 131_072),
+        ("deepseek-v4-1-flash-1017", 131_072),
         ("mistral-small-2603", 262_144),
         ("mistral-small-latest", 262_144),
         ("ministral-14b-2512", 262_144),
@@ -2281,10 +2306,11 @@ fn standard_catalog() -> PricingCatalog {
         ("gpt-4o-mini", 128_000),
         ("o3", 200_000),
         ("o4-mini", 200_000),
-        ("deepseek-flash", 1_000_000),
+        // As `GET /models` reports them; the pricing page rounds to 1M.
+        ("deepseek-flash", 1_048_576),
         ("deepseek-v4-flash", 1_000_000),
         ("deepseek-v4-flash-vision-exp", 1_000_000),
-        ("deepseek-v4-pro", 1_000_000),
+        ("deepseek-v4-pro", 1_048_576),
         ("gpt-oss-120b", 131_072),
         ("gpt-oss-20b", 131_072),
         ("gpt-oss-safeguard-20b", 131_072),
@@ -2307,6 +2333,15 @@ fn standard_catalog() -> PricingCatalog {
         ("mistral-large-4", 1_000_000),
         ("mistral-large-4-0", 1_000_000),
         ("mistral-large-latest", 1_000_000),
+        ("mistral-large", 1_000_000),
+        ("mistral-5-flash", 1_000_000),
+        ("mistral-5-0-flash", 1_000_000),
+        ("mistral-5-nano", 1_000_000),
+        ("mistral-5-0-nano", 1_000_000),
+        ("zai-glm-5-4", 1_000_000),
+        ("zai-glm-5-3", 1_000_000),
+        ("zai-glm-5-3-flash", 1_000_000),
+        ("deepseek-v4-1-flash-1017", 1_000_000),
         ("mistral-medium-3-5", 256_000),
         ("mistral-large-2512", 256_000),
         ("mistral-small-2603", 256_000),
@@ -2316,6 +2351,7 @@ fn standard_catalog() -> PricingCatalog {
         ("muse-spark-1.2", 1_048_576),
         ("muse-spark-1.1", 1_048_576),
         ("muse-wonder-1.0", 1_048_576),
+        ("muse-ember-1.1", 1_048_576),
         ("muse-ember-1.0", 1_048_576),
     ];
     let prices = prices
@@ -2421,6 +2457,29 @@ fn standard_rate_cards(prices: &[ModelPrice]) -> Vec<RateCard> {
     .into_iter()
     .flatten()
     .collect();
+    // https://docs.mistral.ai/inference/priority-tier, /inference/batch-processing and
+    // /inference/pricing, retrieved 2026-12-19: Priority Tier bills 1.75x on input, output and
+    // cached tokens, after the cache discount; batch bills 50%; regional inference adds 10%.
+    let mistral = |card: RateCard| {
+        card.with_tier(Priority, 1.75).with_tier(Batch, 0.5).with_regional_uplift(1.1)
+    };
+    cards.extend(
+        [
+            "mistral-large-4",
+            "mistral-large-4-0",
+            "mistral-large-latest",
+            "mistral-large",
+            "mistral-small-2603",
+            "mistral-small-latest",
+            "mistral-medium-3-5",
+            "mistral-5-flash",
+            "mistral-5-0-flash",
+            "mistral-5-nano",
+            "mistral-5-0-nano",
+        ]
+        .into_iter()
+        .filter_map(|model| card(model, &mistral)),
+    );
     cards.extend([
         // OpenAI Decisions (OpenAI blog, 2026-10-22): input $0.10, cached $0.01, cache writes
         // charged, no output charge; the regional premium and long-context multipliers apply.
@@ -2452,6 +2511,14 @@ fn standard_rate_cards(prices: &[ModelPrice]) -> Vec<RateCard> {
             .with_tier(Priority, 1.8)
             .with_regional_uplift(1.1),
         RateCard::new(ModelPrice::new(Google, "gemini-decision-1", ModelRates::new(0.10, 0.0))),
+        // Muse Realtime Voice (https://dev.meta.ai/docs/pricing-rate-limits, retrieved
+        // 2026-12-19): $0.02 per minute of session time, metered per second, silence included;
+        // the delegated model bills its own tokens.
+        RateCard::session(
+            PriceVendor::Meta,
+            "muse-realtime-voice-1.0",
+            DurationRates::per_minute(0.02, 0.02),
+        ),
     ]);
     cards
 }
@@ -2475,6 +2542,15 @@ fn standard_unit_prices() -> Vec<UnitPrice> {
         // https://dev.meta.ai/docs/pricing-rate-limits (fetched 2026-10-31): muse-image-1.0
         // "$0.01 per image", billed only for images generated and returned.
         UnitPrice::new(Meta, "muse-image-1.0", UnitRate::new(UsageUnit::Images, 10_000, 1)),
+        // Retrieved 2026-12-19: muse-image-2.0 "$0.01 per image" returned; muse-video-2.0
+        // "$0.08 per second" of video generated and of input video, billed on the requested
+        // duration.
+        UnitPrice::new(Meta, "muse-image-2.0", UnitRate::new(UsageUnit::Images, 10_000, 1)),
+        UnitPrice::new(
+            Meta,
+            "muse-video-2.0",
+            UnitRate::new(UsageUnit::VideoMillis, 80_000, 1_000),
+        ),
         // muse-voice-transcribe-1.0 "$0.18 per hour of audio processed", "metered in whole
         // seconds, rounded down"; streaming and file transcription are priced the same.
         UnitPrice::new(
@@ -2558,6 +2634,35 @@ mod tests {
         assert_eq!(transcribe(90_000), Some(4_500));
         assert_eq!(transcribe(3_600_000), Some(180_000));
         assert_eq!(transcribe(999), Some(0));
+        assert_eq!(
+            catalog.unit_cost_micro_usd(Some("muse"), "muse-image-2.0", &images(10)),
+            Some(100_000)
+        );
+        // Ten seconds of generated video and four of input video.
+        let video = UsageVector::new().with(UsageUnit::VideoMillis, 14_000);
+        assert_eq!(
+            catalog.unit_cost_micro_usd(Some("muse"), "muse-video-2.0", &video),
+            Some(1_120_000)
+        );
+    }
+
+    #[test]
+    fn muse_ember_1_1_has_one_rate_at_every_context_size() {
+        let price = PricingCatalog::standard().lookup(Some("muse"), "muse-ember-1.1").unwrap();
+        assert_eq!(
+            (price.max_output_tokens, price.context_window_tokens),
+            (Some(524_288), Some(1_048_576))
+        );
+        for prompt in [1_000, 900_000] {
+            let usage = UsageMetadata {
+                prompt_token_count: prompt,
+                candidates_token_count: 1_000_000,
+                ..Default::default()
+            };
+            let cost = price.cost_usd(&usage, today());
+            let expected = 0.07 * f64::from(prompt) / 1e6 + 0.35;
+            assert!((cost - expected).abs() < 1e-9, "{prompt}: {cost}");
+        }
     }
 
     #[test]
@@ -2566,7 +2671,7 @@ mod tests {
         let images = UsageVector::new().with(UsageUnit::Images, 1);
         assert_eq!(catalog.unit_cost_micro_usd(Some("openai"), "muse-image-1.0", &images), None);
         assert_eq!(catalog.unit_cost_micro_usd(None, "muse-image-1.0", &images), Some(10_000));
-        assert_eq!(catalog.unit_cost_micro_usd(Some("muse"), "muse-image-2.0", &images), None);
+        assert_eq!(catalog.unit_cost_micro_usd(Some("openai"), "muse-image-2.0", &images), None);
         // A token price is not a unit price.
         assert!(catalog.lookup(Some("muse"), "muse-image-1.0").is_none());
         assert_eq!(catalog.unit_cost_micro_usd(Some("muse"), "muse-spark-1.3", &images), None);
@@ -2677,7 +2782,7 @@ mod tests {
         // Every model with a recorded window is priced, so none is silently dropped.
         let recorded =
             catalog.prices().iter().filter(|p| p.context_window_tokens.is_some()).count();
-        assert_eq!(recorded, 108);
+        assert_eq!(recorded, 118);
     }
 
     #[test]
@@ -3146,6 +3251,31 @@ mod tests {
         // The catalog's standard price is the card's standard tier.
         let catalog = PricingCatalog::standard();
         assert_eq!(catalog.lookup(Some("openai"), "gpt-6.3-astra"), Some(astra.standard()));
+    }
+
+    /// Mistral's tiers: Priority 1.75× on input, cached and output tokens, batch 0.5×, and no
+    /// flex tier.
+    #[test]
+    fn mistral_rate_card_prices_priority_and_batch() {
+        let now = on(2026, 12, 19);
+        for (model, standard) in [
+            ("mistral-large-latest", [0.70, 0.07, 2.10]),
+            ("mistral-large", [0.70, 0.07, 2.10]),
+            ("mistral-5-nano", [0.105, 0.0125, 0.30]),
+        ] {
+            let card = card("mistral", model);
+            for (tier_asked, factor) in
+                [(PriceTier::Standard, 1.0), (PriceTier::Priority, 1.75), (PriceTier::Batch, 0.5)]
+            {
+                let rates = card.rates_for(1, &tier(tier_asked, now)).unwrap();
+                let got = [rates.input, rates.cache_read, rates.output];
+                for (got, want) in got.iter().zip(standard) {
+                    assert!((got - want * factor).abs() < 1e-9, "{model} {tier_asked:?}: {got}");
+                }
+            }
+            assert!(card.rates_for(1, &tier(PriceTier::Flex, now)).is_none(), "{model}");
+        }
+        assert!(PricingCatalog::standard().rate_card(Some("mistral"), "codestral-2508").is_none());
     }
 
     /// The GPT-6 family table: Fast 2×, Ultrafast 3× (6× from 2027-03-01) on 6.2 Astra and

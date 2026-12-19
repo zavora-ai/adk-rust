@@ -306,3 +306,131 @@ fn chat_completions_stays_the_default() {
     let client = MuseClient::new(MuseConfig::spark_1_3("muse-key")).unwrap();
     assert_eq!(client.api(), MuseApi::ChatCompletions);
 }
+
+/// The `reasoning.effort` of every request `server` received, in order.
+async fn sent_efforts(server: &MockServer) -> Vec<Value> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            body["reasoning"]["effort"].clone()
+        })
+        .collect()
+}
+
+/// Spec 3.8 §7.13 item 1 (MU-5): `max` reaches the Responses wire per request, from
+/// `extensions["muse"]` or from `RequestOptions::effort`, while another request on the same
+/// client keeps its own level.
+#[tokio::test]
+async fn max_effort_reaches_the_responses_wire_per_request() {
+    use adk_core::{EffortLevel, RequestOptions};
+
+    // Meta echoes the level in the response; `max` is not a level the OpenAI SDK knows.
+    let mut events = meta_stream();
+    if let Some(completed) = events.last_mut() {
+        completed["response"]["reasoning"] = json!({"effort": "max"});
+    }
+    let server = server_streaming(&events).await;
+    let client = client(&server);
+    collect(&client, request(muse_options(json!({"reasoning": {"effort": "max"}}))), true)
+        .await
+        .unwrap();
+    let mut config = GenerateContentConfig::default();
+    RequestOptions::default().with_effort(EffortLevel::Max).apply(&mut config);
+    collect(&client, request(config), true).await.unwrap();
+    collect(&client, request(muse_options(json!({"reasoning": {"effort": "xhigh"}}))), true)
+        .await
+        .unwrap();
+    collect(&client, request(GenerateContentConfig::default()), true).await.unwrap();
+
+    assert_eq!(
+        sent_efforts(&server).await,
+        vec![json!("max"), json!("max"), json!("xhigh"), Value::Null]
+    );
+}
+
+/// Spark 1.2 takes `minimal` to `xhigh`: `max` runs as `xhigh` under the default policy and is
+/// refused before sending under `EffortPolicy::Refuse`.
+#[tokio::test]
+async fn max_effort_follows_the_capability_row() {
+    use adk_core::{EffortLevel, EffortPolicy, RequestOptions};
+
+    let server = server_streaming(&meta_stream()).await;
+    let client = MuseClient::new(
+        MuseConfig::new("muse-key", "muse-spark-1.2")
+            .with_base_url(server.uri())
+            .with_api(MuseApi::Responses),
+    )
+    .unwrap();
+    collect(&client, request(muse_options(json!({"reasoning": {"effort": "max"}}))), true)
+        .await
+        .unwrap();
+    assert_eq!(sent_efforts(&server).await, vec![json!("xhigh")]);
+
+    let mut config = GenerateContentConfig::default();
+    RequestOptions::default()
+        .with_effort(EffortLevel::Max)
+        .with_effort_policy(EffortPolicy::Refuse)
+        .apply(&mut config);
+    let error = collect(&client, request(config), true).await.unwrap_err();
+    assert_eq!(error.code, "model.muse.effort_unsupported");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+/// Spec 3.8 §7.13 item 3: Responses mode forwards the cache, tool and safety fields from
+/// `extensions["muse"]`, and the neutral `RequestOptions` fill what the extension leaves unset.
+#[tokio::test]
+async fn request_options_and_muse_keys_reach_the_responses_wire() {
+    use adk_core::{CachePolicy, CacheTtl, EndUser, RequestOptions};
+
+    let server = server_streaming(&meta_stream()).await;
+    let client = client(&server);
+    let mut config = muse_options(json!({
+        "prompt_cache_key": "ideate",
+        "max_tool_calls": 3,
+        "parallel_tool_calls": false,
+    }));
+    RequestOptions::default()
+        .with_cache(CachePolicy::new().with_key("tenant-7").with_ttl(CacheTtl::Long))
+        .with_end_user(EndUser::opaque("user-42"))
+        .apply(&mut config);
+    collect(&client, request(config), true).await.unwrap();
+
+    let body = sent_body(&server).await;
+    let fields = [
+        "prompt_cache_key",
+        "prompt_cache_retention",
+        "max_tool_calls",
+        "parallel_tool_calls",
+        "safety_identifier",
+    ]
+    .map(|key| body[key].clone());
+    assert_eq!(fields, [json!("ideate"), json!("24h"), json!(3), json!(false), json!("user-42")]);
+    // The engine's OpenAI mapping of the neutral options does not reach Meta.
+    assert_eq!(body.get("prompt_cache_options"), None);
+}
+
+/// Meta's `safety_identifier` takes at most 64 characters, so a longer end user is refused
+/// before sending; `EndUser::hashed` always fits.
+#[tokio::test]
+async fn a_long_end_user_is_refused_before_sending() {
+    use adk_core::{EndUser, RequestOptions};
+
+    let server = server_streaming(&meta_stream()).await;
+    let client = client(&server);
+    let mut config = GenerateContentConfig::default();
+    RequestOptions::default().with_end_user(EndUser::opaque("u".repeat(65))).apply(&mut config);
+    let error = collect(&client, request(config), true).await.unwrap_err();
+    assert_eq!(error.code, "model.muse.invalid_safety_identifier");
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let mut config = GenerateContentConfig::default();
+    RequestOptions::default()
+        .with_end_user(EndUser::hashed(b"application salt", "user-42"))
+        .apply(&mut config);
+    collect(&client, request(config), true).await.unwrap();
+    assert_eq!(sent_body(&server).await["safety_identifier"].as_str().map(str::len), Some(64));
+}

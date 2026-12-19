@@ -408,11 +408,12 @@ fn build(model: Arc<dyn Llm>) -> anyhow::Result<LlmAgent> {
 ```
 
 The `openai` extension also takes `previous_response_id`, `store`, `include`,
-`max_tool_calls`, `background`, `conversation_id`, `prompt_id`, `prompt_cache_retention`,
-`service_tier`, `built_in_tools`, `webhook_url` (sent as `metadata.webhook_url`, a tag the
-response echoes), and the [server-side compaction](#compaction) keys `auto_compaction` and
-`compact_threshold`. `tool_choice`, `prompt_cache_key`, `prompt_cache_options` and
-`safety_identifier` are sent as given.
+`max_tool_calls`, `background`, `conversation_id`, `prompt_id`, `prompt_cache_key`,
+`prompt_cache_retention`, `parallel_tool_calls`, `safety_identifier`, `service_tier`,
+`built_in_tools`, `webhook_url` (sent as `metadata.webhook_url`, a tag the response echoes),
+and the [server-side compaction](#compaction) keys `auto_compaction` and `compact_threshold`.
+`tool_choice`, `prompt_cache_key`, `prompt_cache_options` and `safety_identifier` are sent as
+given.
 
 ### Request Options
 

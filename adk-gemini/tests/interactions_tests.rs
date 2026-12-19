@@ -405,3 +405,47 @@ fn null_usage_counts_read_as_zero_and_keep_the_raw_object() {
     };
     assert_eq!(interaction.usage.unwrap().raw, Some(usage));
 }
+
+/// GM-2: Vertex AI rejects a video block without a MIME type, so `video_uri` infers one.
+#[test]
+fn video_uri_infers_the_mime_type() {
+    let mime = |uri: &str| match Content::video_uri(uri) {
+        Content::Video(video) => video.mime_type,
+        other => panic!("not a video block: {other:?}"),
+    };
+    assert_eq!(
+        [
+            mime("https://storage.googleapis.com/videos/ForBiggerBlazes.mp4"),
+            mime("https://www.youtube.com/watch?v=9hE5-98ZeCg"),
+            mime("gs://bucket/clip.MOV?generation=3"),
+            mime("https://example.com/talk.webm#t=10"),
+            mime("https://example.com/v1.2/clip"),
+        ],
+        ["video/mp4", "video/mp4", "video/mov", "video/webm", "video/mp4"]
+            .map(|m| Some(m.to_string()))
+    );
+    assert_eq!(
+        serde_json::to_value(Content::video_uri_with_mime("gs://bucket/clip", "video/mpeg"))
+            .unwrap(),
+        json!({"type": "video", "uri": "gs://bucket/clip", "mime_type": "video/mpeg"})
+    );
+}
+
+/// GM-3: a modality this version does not know is skipped, not fatal, and kept in `raw`.
+#[test]
+fn an_unknown_usage_modality_is_kept_in_raw() {
+    let raw = json!({
+        "total_input_tokens": 12,
+        "input_tokens_by_modality": [
+            { "modality": "text", "tokens": 10 },
+            { "modality": "hologram", "tokens": 2 }
+        ]
+    });
+    let usage: adk_gemini::interactions::Usage = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(usage.input_tokens_by_modality.len(), 1);
+    assert_eq!(usage.input_tokens_by_modality[0].tokens, 10);
+    assert_eq!(usage.raw, Some(raw));
+
+    let malformed = json!({ "input_tokens_by_modality": [{ "tokens": 2 }] });
+    assert!(serde_json::from_value::<adk_gemini::interactions::Usage>(malformed).is_err());
+}
