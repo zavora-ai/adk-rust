@@ -426,6 +426,52 @@ async fn mistral_large_4_takes_the_request_effort() {
     run(&server, &mistral(&server), question(Some(config)), false).await;
 }
 
+/// Spec 3.8 §7.14 item 6: `ServiceTier::Priority` and a cache key reach the wire as
+/// `service_tier` and `prompt_cache_key`, and the tier Mistral reports serving in
+/// `usage.service_tier` is the response's echo, priced on the Mistral rate card at 1.75×.
+#[tokio::test]
+async fn mistral_priority_tier_is_sent_echoed_and_priced() {
+    use adk_core::{CachePolicy, ProviderEcho, RequestOptions, ServiceTier};
+
+    let server = MockServer::start().await;
+    let usage = json!({
+        "prompt_tokens": 1_000_000, "completion_tokens": 0, "total_tokens": 1_000_000,
+        "service_tier": "priority"
+    });
+    expect_body(
+        &server,
+        json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "What is 17 * 23?"}],
+            "service_tier": "priority",
+            "prompt_cache_key": "tenant-42"
+        }),
+        ResponseTemplate::new(200).set_body_json(json!({
+            "id": "c1", "object": "chat.completion", "created": 0, "model": MODEL,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "391"},
+                "finish_reason": "stop"
+            }],
+            "usage": usage
+        })),
+    )
+    .await;
+    let mut config = GenerateContentConfig::default();
+    RequestOptions::default()
+        .with_service_tier(ServiceTier::Priority)
+        .with_cache(CachePolicy::new().with_key("tenant-42"))
+        .apply(&mut config);
+
+    let responses = run(&server, &mistral(&server), question(Some(config)), false).await;
+    let response = responses.last().expect("a response");
+    let echo = ProviderEcho::of_response(response.provider_metadata.as_ref()).expect("an echo");
+    assert_eq!(echo.service_tier.as_deref(), Some("priority"));
+    // 1M input tokens of Large 4 at $0.70, times 1.75 at Priority.
+    let cost = response.usage_metadata.as_ref().and_then(|usage| usage.cost).expect("priced");
+    assert!((cost - 1.225).abs() < 1e-9, "{cost}");
+}
+
 #[tokio::test]
 async fn mistral_large_4_refuses_effort_levels_it_does_not_take_before_sending() {
     let server = MockServer::start().await;

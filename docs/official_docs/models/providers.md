@@ -551,9 +551,28 @@ and `text` chunks become the reply text, in the order they arrive. Every compati
 reads list-shaped `content` this way; a provider that returns a string is read as before.
 
 Mistral Large 4 (`mistral-large-4`, `mistral-large-4-0`, `mistral-large-latest`,
-`mistral-large`) always reasons and takes reasoning effort `low`, `medium` or `high`. A request's
-`effort` reaches it without a client-level setting, and `none`, `minimal`, `xhigh` and `max`
-fail before sending with `model.mistral.reasoning_effort_unsupported`.
+`mistral-large`) always reasons and takes reasoning effort `low`, `medium` or `high`;
+`none`, `minimal`, `xhigh` and `max` fail before sending with
+`model.mistral.reasoning_effort_unsupported`. Mistral Small 4 (`mistral-small-2603`,
+`mistral-small-latest`) and Medium 3.5 take `none` and `high`. A request's effort
+(`RequestOptions::effort`, else `GenerateContentConfig::effort`) reaches each of them without a
+client-level setting, checked against the model's [capability row](#model-capabilities) under the
+request's `EffortPolicy`. Mistral 5 documents no levels, so a request's effort is not sent to it.
+
+The neutral request options map onto Mistral's fields; `extensions["openai"]` is merged last
+and still wins:
+
+| Request option | Mistral field |
+|----------------|---------------|
+| `ServiceTier::Auto`, `Standard`, `Priority` | `service_tier`: `auto`, `standard_only`, `priority`; other tiers fail with `model.mistral.service_tier_unsupported` |
+| `CachePolicy::key` | `prompt_cache_key` |
+| Tier served, `usage.service_tier` | The response's `ProviderEcho`, so the receipt's `tier_served` and the price follow it: Priority Tier at 1.75× on the Mistral rate card |
+
+Priority Tier needs an account entitlement. Mistral's other request fields, such as
+`watermarking: true`, `guardrails` and `safe_prompt`, are sent through
+`extensions["openai"]`. Mistral's Responses endpoint (Public Preview) is reachable through
+`OpenAIResponsesClient` with `with_base_url("https://api.mistral.ai/v1")` and
+`with_open_responses_mode(true)`; no Mistral key was available to test that path.
 
 | Model | Catalog | Price per million tokens (cached) |
 |-------|---------|-----------------------------------|
@@ -1642,8 +1661,10 @@ fn main() -> Result<()> {
 }
 ```
 
-Mistral Large 4 requests sent through `OpenAICompatible` refuse a level outside the Large 4 row
-before sending, whatever the policy, with code `model.mistral.reasoning_effort_unsupported`.
+`OpenAICompatible` with provider `mistral` checks a request's effort against these rows under
+its policy, so `mistral-small-latest` runs `medium` as `high`. Mistral Large 4 refuses a level
+outside its row before sending, whatever the policy, with code
+`model.mistral.reasoning_effort_unsupported`, since it always reasons.
 
 ### Stream Termination
 
