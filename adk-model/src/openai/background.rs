@@ -10,7 +10,7 @@
 //! `status` in `provider_metadata["openai"]` and no content. Pass the ID to
 //! [`OpenAIResponsesClient::poll_response`] until the status is terminal.
 
-use super::responses_client::{OpenAIResponsesClient, map_openai_error};
+use super::responses_client::{OpenAIResponsesClient, map_openai_error, parse, wire};
 use super::responses_convert;
 use adk_core::{AdkError, LlmResponse};
 use async_openai::types::responses::Status;
@@ -43,17 +43,20 @@ impl OpenAIResponsesClient {
     /// }
     /// ```
     pub async fn poll_response(&self, response_id: &str) -> Result<LlmResponse, AdkError> {
-        let response = self
+        // Read as JSON and projected item by item, so an output item the SDK does not know
+        // is kept opaque instead of failing the poll.
+        let body = self
             .openai_client()
             .responses()
-            .retrieve(response_id)
+            .retrieve_byot::<_, serde_json::Value>(response_id)
             .await
             .map_err(map_openai_error)?;
+        let response = wire::project(body.clone(), &body, parse::Layer::ResponseBody)?;
 
         match &response.status {
             Status::Completed | Status::Incomplete => {
                 // Use existing conversion logic for completed/incomplete responses
-                let mut llm_response = responses_convert::from_response(&response);
+                let mut llm_response = responses_convert::from_projection(&response);
                 // Ensure status is in provider_metadata
                 inject_status_metadata(&mut llm_response, response_id, &response.status);
                 Ok(llm_response)
@@ -76,11 +79,16 @@ impl OpenAIResponsesClient {
             }
             Status::Failed => {
                 // Extract error details from the response
-                let (error_code, error_message) = if let Some(err) = &response.error {
-                    (Some(err.code.clone()), Some(err.message.clone()))
-                } else {
-                    (Some("unknown".to_string()), Some("Background response failed".to_string()))
+                let error = |field: &str, default: &str| {
+                    body.pointer(&format!("/error/{field}"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(default)
+                        .to_string()
                 };
+                let (error_code, error_message) = (
+                    Some(error("code", "unknown")),
+                    Some(error("message", "Background response failed")),
+                );
 
                 let provider_metadata = serde_json::json!({
                     "openai": {

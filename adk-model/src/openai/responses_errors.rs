@@ -4,6 +4,7 @@ use adk_core::{AdkError, ErrorCategory, ErrorComponent};
 use async_openai::error::{ApiError, ApiErrorResponse, OpenAIError, WrappedError};
 use std::{fmt, time::Duration};
 
+use super::responses_client::wire;
 use crate::retry::{parse_retry_after, with_retry_after};
 
 struct HttpError {
@@ -123,6 +124,14 @@ pub(super) fn mapped_http_error(error: &OpenAIError) -> Option<AdkError> {
 
 pub(super) fn map_api_error(api_err: &ApiErrorResponse) -> AdkError {
     let status_code = api_err.status_code.as_u16();
+    // A safety stop (HTTP 403 `misalignment_policy_violation`, `cyber_policy`) is final.
+    if let Some(policy) = [api_err.api_error.code.as_deref(), api_err.api_error.r#type.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|code| wire::POLICY_STOP_CODES.contains(code))
+    {
+        return wire::policy_stop(policy).with_upstream_status(status_code);
+    }
     // OpenAI answers HTTP 429 both for a rate limit and for an account with no credit.
     let quota_exhausted = status_code == 402
         || [api_err.api_error.code.as_deref(), api_err.api_error.r#type.as_deref()]

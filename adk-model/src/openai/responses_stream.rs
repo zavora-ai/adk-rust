@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use adk_core::{Content, LlmResponse, Part};
+use adk_core::{Content, LlmResponse, OpaqueItem, Part};
 use async_openai::types::responses::{
     MessagePhase, OutputContent, OutputItem, OutputMessageContent, ReasoningItemContent,
     ResponseStreamEvent, SummaryPart,
@@ -39,7 +39,7 @@ impl TextKey {
 pub(super) struct StreamState {
     emitted: BTreeMap<TextKey, String>,
     finalized: BTreeMap<TextKey, String>,
-    finalized_items: BTreeMap<u32, OutputItem>,
+    finalized_items: BTreeMap<u32, wire::ProjectedItem>,
     pending_calls: BTreeMap<u32, Option<String>>,
     commentary: HashSet<(u32, String)>,
     native_tools: bool,
@@ -193,7 +193,8 @@ impl StreamState {
                 for (key, text) in Self::item_texts(event.output_index, &event.item) {
                     self.done(key, text, &mut parts);
                 }
-                self.finalized_items.insert(event.output_index, event.item);
+                self.finalized_items
+                    .insert(event.output_index, wire::ProjectedItem::Known(event.item));
             }
             _ => return None,
         }
@@ -202,6 +203,12 @@ impl StreamState {
             partial: true,
             ..Default::default()
         })
+    }
+
+    /// Records a finished item the stream carries opaque, so a terminal response without
+    /// output still recovers it.
+    pub(super) fn opaque_done(&mut self, output_index: u32, item: OpaqueItem) {
+        self.finalized_items.insert(output_index, wire::ProjectedItem::Opaque(item));
     }
 
     #[cfg(test)]
@@ -226,8 +233,8 @@ impl StreamState {
         }
         wire::validate(&response)?;
         for (index, expected) in &self.pending_calls {
-            fn call_id(item: &OutputItem) -> Option<&str> {
-                match item {
+            fn call_id(item: &wire::ProjectedItem) -> Option<&str> {
+                match item.known()? {
                     OutputItem::FunctionCall(call) => Some(call.call_id.as_str()),
                     OutputItem::CustomToolCall(call) => Some(call.call_id.as_str()),
                     _ => None,
@@ -247,6 +254,10 @@ impl StreamState {
         let mut full = responses_convert::from_projection(&response);
         let mut final_keys = BTreeSet::new();
         for (output_index, item) in response.output.iter_mut().enumerate() {
+            // An opaque item has no streamed text, so it stays whole in the final response.
+            let wire::ProjectedItem::Known(item) = item else {
+                continue;
+            };
             final_keys.extend(Self::item_texts(output_index as u32, item).map(|(key, _)| key));
             self.record_phase(output_index as u32, item);
             self.trim_item(output_index as u32, item);

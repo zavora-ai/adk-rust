@@ -404,11 +404,9 @@ impl WsTransport {
         &self,
         request: CreateResponse,
     ) -> Result<LlmResponseStream, AdkError> {
-        let native_tools = request
-            .tools
-            .iter()
-            .flatten()
-            .any(|tool| !matches!(tool, Tool::Function(_) | Tool::Custom(_)));
+        let native_tools = request.tools.iter().flatten().any(|tool| {
+            wire::is_raw_tool(tool) || !matches!(tool, Tool::Function(_) | Tool::Custom(_))
+        });
         let frame = create_event(&request)?;
 
         let permit = tokio::time::timeout(
@@ -482,6 +480,9 @@ impl WsTransport {
                             yield response;
                         }
                     }
+                    wire::Event::OpaqueItemDone { output_index, item } => {
+                        state.opaque_done(output_index, *item);
+                    }
                     // An event type this version does not know that carries a terminal
                     // response still ends the response.
                     wire::Event::Activity if lease.is_none() => {
@@ -531,6 +532,7 @@ fn create_event(request: &CreateResponse) -> Result<String, AdkError> {
     };
     let mut event = serde_json::to_value(request)
         .map_err(|e| serialize_error(format!("Failed to serialize WebSocket request: {e}")))?;
+    wire::splice_raw(&mut event);
     let Some(fields) = event.as_object_mut() else {
         return Err(serialize_error("WebSocket request is not a JSON object".into()));
     };
@@ -637,6 +639,19 @@ fn read_error(error: &tungstenite::Error) -> AdkError {
 /// leave this boundary, because the message is provider text that can echo the request.
 fn error_event(value: &Value) -> AdkError {
     let status = value.get("status").and_then(Value::as_u64).and_then(|s| u16::try_from(s).ok());
+    if let Some(policy) =
+        [value.pointer("/error/code"), value.get("code"), value.pointer("/error/type")]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find(|code| wire::POLICY_STOP_CODES.contains(code))
+    {
+        let error = wire::policy_stop(policy);
+        return match status {
+            Some(status) => error.with_upstream_status(status),
+            None => error,
+        };
+    }
     let code =
         value.pointer("/error/code").or_else(|| value.get("code")).and_then(Value::as_str).filter(
             |code| {
@@ -844,6 +859,52 @@ mod tests {
             );
             assert!(!error.message.contains("secret"), "{}", error.message);
         }
+    }
+
+    #[test]
+    fn policy_stops_are_final_without_provider_text() {
+        for (event, policy) in [
+            (
+                serde_json::json!({"type": "error", "status": 403, "error": {
+                    "type": "invalid_request_error", "code": "misalignment_policy_violation",
+                    "message": "secret", "misalignment": {"detailed_explanation": "secret"}}}),
+                "misalignment_policy_violation",
+            ),
+            (
+                serde_json::json!({"type": "error", "code": "cyber_policy", "message": "secret"}),
+                "cyber_policy",
+            ),
+        ] {
+            let error = error_event(&event);
+            assert_eq!(
+                (
+                    error.code,
+                    error.category,
+                    error.is_retryable(),
+                    error
+                        .details
+                        .metadata
+                        .get(AdkError::POLICY_METADATA_KEY)
+                        .and_then(Value::as_str)
+                ),
+                (AdkError::POLICY_STOP_CODE, ErrorCategory::Forbidden, false, Some(policy)),
+                "{event}"
+            );
+            assert!(!error.message.contains("secret"), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn verbatim_tools_reach_the_websocket_request() {
+        let raw = serde_json::json!({"type": "web_search_preview", "future": true});
+        let request = CreateResponseArgs::default()
+            .model("gpt-6.3-astra")
+            .input(InputParam::Text("hi".into()))
+            .tools(vec![wire::raw_tool(&raw)])
+            .build()
+            .unwrap();
+        let event: Value = serde_json::from_str(&create_event(&request).unwrap()).unwrap();
+        assert_eq!(event["tools"], serde_json::json!([raw]));
     }
 
     #[test]

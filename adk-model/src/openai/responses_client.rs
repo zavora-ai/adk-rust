@@ -532,7 +532,9 @@ fn with_transport(
                         let body_text = String::from_utf8_lossy(body).into_owned();
                         let mut value: serde_json::Value = serde_json::from_slice(body)
                             .map_err(|error| OpenAIError::JSONDeserialize(error, body_text))?;
-                        let customized = uses_max_reasoning || adapter.is_some();
+                        // Placeholders become the JSON they carry before an adapter sees the body.
+                        let spliced = wire::splice_raw(&mut value);
+                        let customized = spliced || uses_max_reasoning || adapter.is_some();
                         if uses_max_reasoning {
                             set_max_reasoning_effort(&mut value)?;
                         }
@@ -1102,9 +1104,14 @@ impl Llm for OpenAIResponsesClient {
             return responses;
         };
         let responses = responses.map_err(|error| error.with_provider(provider.clone()))?;
-        Ok(Box::pin(
-            responses.map(move |item| item.map_err(|error| error.with_provider(provider.clone()))),
-        ))
+        Ok(Box::pin(responses.map(move |item| match item {
+            // Opaque items replay only to the provider that decoded them.
+            Ok(mut response) => {
+                responses_convert::own_opaque_items(&mut response, &provider);
+                Ok(response)
+            }
+            Err(error) => Err(error.with_provider(provider.clone())),
+        })))
     }
 }
 
@@ -1215,6 +1222,9 @@ impl OpenAIResponsesClient {
                             if let Some(response) = state.partial(*event) {
                                 yield response;
                             }
+                        }
+                        wire::Event::OpaqueItemDone { output_index, item } => {
+                            state.opaque_done(output_index, *item);
                         }
                         wire::Event::Activity => {}
                     }
