@@ -532,15 +532,103 @@ async fn a_request_naming_no_model_asks_the_configured_one() {
     assert_eq!(response.receipt.input_digest, request.input_digest());
 }
 
+#[tokio::test]
+async fn a_studio_block_without_usage_costs_nothing() {
+    let server = recorded_server().await;
+    let key = SpendKey::org("studio").per(SpendPeriod::Day);
+    let ledger = Arc::new(InMemorySpendLedger::new(SpendLimits::new().limit(key, 1_000_000)));
+    let scope = ModelCallScope::new().with_spend_ledger(ledger.clone(), "studio");
+
+    let response =
+        scope.within(model(&server).decide(ticket().with_question(weapon()))).await.unwrap();
+
+    assert_eq!(response.outcome, DecisionOutcome::blocked("safety"));
+    assert_eq!(response.receipt.cost_micro_usd, Some(0));
+    let spent = ledger
+        .spent(&SpendKey::org("studio").with_vendor("gemini"), SpendPeriod::Day)
+        .await
+        .unwrap();
+    assert_eq!(spent, 0);
+}
+
+#[tokio::test]
+async fn an_unreadable_answer_commits_its_hold_and_is_not_retried() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/decisions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("<html>", "application/json"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let key = SpendKey::org("studio").per(SpendPeriod::Day);
+    let ledger = Arc::new(InMemorySpendLedger::new(SpendLimits::new().limit(key, 1_000_000)));
+    let scope = ModelCallScope::new().with_spend_ledger(ledger.clone(), "studio");
+    let model =
+        GeminiDecisionModel::new_with_base_url("test-key", format!("{}/v1beta/", server.uri()))
+            .unwrap();
+
+    let error = scope.within(model.decide(ticket())).await.unwrap_err();
+
+    assert_eq!(error.details.metadata["receipts"][0]["provider"], json!("gemini-decisions"));
+    // The cost is unknown, so the hold's bound is committed rather than released.
+    let spent = ledger
+        .spent(&SpendKey::org("studio").with_vendor("gemini"), SpendPeriod::Day)
+        .await
+        .unwrap();
+    assert!(spent > 0, "the spend hold was released");
+}
+
+#[tokio::test]
+async fn a_stalled_reply_times_out() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/decisions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(ANSWERS, "application/json")
+                .set_delay(std::time::Duration::from_secs(5)),
+        )
+        .mount(&server)
+        .await;
+    let model = model(&server).with_request_timeout(std::time::Duration::from_millis(100));
+
+    let error = model.decide(ticket()).await.unwrap_err();
+
+    assert_eq!(
+        (error.code, error.category),
+        ("model.gemini_decisions.timeout", ErrorCategory::Timeout)
+    );
+}
+
 #[test]
-fn google_cloud_serves_three_locations() {
-    let client = || adk_gemini::Gemini::new("api-key").unwrap();
+fn an_ai_studio_client_is_not_a_google_cloud_client() {
+    let error = GeminiDecisionModel::from_google_cloud_client(
+        adk_gemini::Gemini::new("api-key").unwrap(),
+        "us",
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "model.gemini_decisions.location");
+}
+
+#[cfg(feature = "gemini-vertex")]
+#[tokio::test]
+async fn google_cloud_serves_three_locations_named_by_the_client() {
+    let client = |location: &str| {
+        adk_gemini::GeminiBuilder::new("api-key")
+            .with_google_cloud("my-project", location)
+            .build()
+            .expect("an API-key Vertex AI client builds offline")
+    };
     for location in ["global", "us", "eu"] {
-        let model = GeminiDecisionModel::from_google_cloud_client(client(), location).unwrap();
+        let model =
+            GeminiDecisionModel::from_google_cloud_client(client(location), location).unwrap();
         assert_eq!(model.google_cloud_location(), Some(location));
     }
-    let error = GeminiDecisionModel::from_google_cloud_client(client(), "us-central1").unwrap_err();
-    assert_eq!(error.code, "model.gemini_decisions.location");
+    for (built, asked) in [("us", "global"), ("us-central1", "us-central1")] {
+        let error =
+            GeminiDecisionModel::from_google_cloud_client(client(built), asked).unwrap_err();
+        assert_eq!(error.code, "model.gemini_decisions.location", "{built} {asked}");
+    }
 }
 
 /// The spec's live check on AI Studio `gemini-decision-2`: a mixed batch with an image.
