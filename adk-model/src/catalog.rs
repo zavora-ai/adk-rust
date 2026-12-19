@@ -82,6 +82,18 @@ pub const DEEPSEEK_DEFAULT: &str = "deepseek-flash";
 pub const GROQ_DEFAULT: &str = "openai/gpt-oss-120b";
 /// Recommended Meta Muse model for general agent workloads.
 pub const MUSE_DEFAULT: &str = "muse-spark-1.3";
+/// Recommended Meta Muse model for high-volume, cost-sensitive work.
+///
+/// Muse Ember 1.1, released 2026-12-07, at $0.07 / $0.35 per million tokens with no
+/// long-context premium. Ember reasons at `max` unless a request sets a lower effort, and its
+/// reasoning counts toward the output cap.
+pub const MUSE_ECONOMY: &str = "muse-ember-1.1";
+/// Recommended Meta Muse video model: `muse-video-2.0`, 4 to 30 seconds of 720p video with
+/// audio at $0.08 per second.
+pub const MUSE_VIDEO_DEFAULT: &str = "muse-video-2.0";
+/// Recommended Meta Muse speech-to-speech model: `muse-realtime-voice-1.0`, at $0.02 per minute
+/// of session time.
+pub const MUSE_REALTIME_DEFAULT: &str = "muse-realtime-voice-1.0";
 /// Suggested local Ollama model. The model must already be installed locally.
 pub const OLLAMA_DEFAULT: &str = "qwen3.5";
 /// Recommended OpenRouter model. Callers should use model discovery for user-facing pickers.
@@ -359,15 +371,18 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ModelCatalogEntry::active("groq", "openai/gpt-oss-20b", ModelRole::Economy),
     ModelCatalogEntry::preview("groq", "openai/gpt-oss-safeguard-20b", ModelRole::Economy),
     ModelCatalogEntry::preview("groq", "qwen/qwen3.8-27b", ModelRole::Balanced),
-    // Meta Muse: https://dev.meta.ai/docs/pricing-rate-limits, 2026-11-17.
+    // Meta Muse: https://dev.meta.ai/docs/models and /docs/pricing-rate-limits, 2026-12-19.
     ModelCatalogEntry::default("muse", MUSE_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::active("muse", "muse-spark-1.2", ModelRole::Balanced),
     ModelCatalogEntry::active("muse", "muse-spark-1.1", ModelRole::Balanced),
+    ModelCatalogEntry::active("muse", MUSE_ECONOMY, ModelRole::Economy),
     ModelCatalogEntry::active("muse", "muse-ember-1.0", ModelRole::Economy),
-    ModelCatalogEntry::active("muse", "muse-spark-1.3-contributor", ModelRole::Economy),
-    ModelCatalogEntry::active("muse", "muse-spark-1.2-contributor", ModelRole::Economy),
     ModelCatalogEntry::preview("muse", "muse-wonder-1.0", ModelRole::Flagship),
+    ModelCatalogEntry::active("muse", "muse-image-2.0", ModelRole::Image),
     ModelCatalogEntry::active("muse", "muse-image-1.0", ModelRole::Image),
+    // `ModelRole` gains a video role in 4.0; until then Video 2 is listed as an image model.
+    ModelCatalogEntry::active("muse", MUSE_VIDEO_DEFAULT, ModelRole::Image),
+    ModelCatalogEntry::active("muse", MUSE_REALTIME_DEFAULT, ModelRole::Realtime),
     ModelCatalogEntry::active("muse", "muse-voice-transcribe-1.0", ModelRole::Transcription),
     ModelCatalogEntry::active("muse", "sam-3.1", ModelRole::Image),
     ModelCatalogEntry::default("ollama", OLLAMA_DEFAULT, ModelRole::Balanced),
@@ -1018,6 +1033,21 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         "deepseek-v4-pro",
         Some("2026-07-24"),
     ),
+    // Meta removed the Contributor checkpoints from the Model API on 2026-12-16.
+    ModelCatalogEntry::obsolete(
+        "muse",
+        "muse-spark-1.3-contributor",
+        ModelLifecycle::Retired,
+        "muse-spark-1.3",
+        Some("2026-12-16"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "muse",
+        "muse-spark-1.2-contributor",
+        ModelLifecycle::Retired,
+        "muse-spark-1.2",
+        Some("2026-12-16"),
+    ),
     ModelCatalogEntry::obsolete(
         "mistral",
         "mistral-medium-2508",
@@ -1635,6 +1665,7 @@ mod tests {
             ("anthropic", ANTHROPIC_FLAGSHIP),
             ("anthropic", ANTHROPIC_REASONING),
             ("anthropic", ANTHROPIC_ECONOMY),
+            ("muse", MUSE_ECONOMY),
         ] {
             let entry = lookup_model(provider, model)
                 .unwrap_or_else(|| panic!("{provider}/{model} is missing from the catalog"));
@@ -1870,6 +1901,65 @@ mod tests {
                 "{model}"
             );
             assert!(validate_model_selection("deepseek", model).is_ok(), "{model}");
+        }
+    }
+
+    /// Meta's December models are active and priced, and the Contributor checkpoints Meta
+    /// removed on 2026-12-16 are rejected with their standard model.
+    #[test]
+    fn muse_catalog_follows_the_december_models() {
+        use adk_core::{ModalityUsage, UsageUnit, UsageVector};
+
+        for (model, role) in [
+            (MUSE_ECONOMY, ModelRole::Economy),
+            ("muse-image-2.0", ModelRole::Image),
+            (MUSE_VIDEO_DEFAULT, ModelRole::Image),
+            (MUSE_REALTIME_DEFAULT, ModelRole::Realtime),
+        ] {
+            assert_eq!(
+                lookup_model("muse", model),
+                Some(&ModelCatalogEntry::active("muse", model, role)),
+                "{model}"
+            );
+        }
+        let pricing = crate::pricing::PricingCatalog::standard();
+        let one = |unit| UsageVector::new().with(unit, 1_000);
+        assert_eq!(
+            pricing.unit_cost_micro_usd(Some("muse"), "muse-image-2.0", &one(UsageUnit::Images)),
+            Some(10_000_000)
+        );
+        assert_eq!(
+            pricing.unit_cost_micro_usd(
+                Some("muse"),
+                MUSE_VIDEO_DEFAULT,
+                &one(UsageUnit::VideoMillis)
+            ),
+            Some(80_000)
+        );
+        let voice = pricing.rate_card(Some("muse"), MUSE_REALTIME_DEFAULT).expect("voice card");
+        let mut minute = ModalityUsage::default();
+        minute.duration_active_ms = 60_000;
+        let cost = voice.cost_usd(&minute, &crate::pricing::PriceContext::new()).unwrap();
+        assert!((cost - 0.02).abs() < 1e-12, "{cost}");
+
+        for (model, replacement) in [
+            ("muse-spark-1.3-contributor", "muse-spark-1.3"),
+            ("muse-spark-1.2-contributor", "muse-spark-1.2"),
+        ] {
+            assert_eq!(
+                lookup_model("muse", model),
+                Some(&ModelCatalogEntry::obsolete(
+                    "muse",
+                    model,
+                    ModelLifecycle::Retired,
+                    replacement,
+                    Some("2026-12-16"),
+                )),
+                "{model}"
+            );
+            let error = validate_model_selection("muse", model).expect_err("retired");
+            assert!(error.message.contains(replacement), "{}", error.message);
+            assert!(pricing.lookup(Some("muse"), model).is_none(), "{model} stays unpriced");
         }
     }
 

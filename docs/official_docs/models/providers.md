@@ -997,12 +997,16 @@ async fn main() -> anyhow::Result<()> {
 | `muse-spark-1.3` (default, recommended for new work) | `MuseConfig::spark_1_3(key)` |
 | `muse-spark-1.2` (previous version) | `MuseConfig::spark_1_2(key)` |
 | `muse-spark-1.1` (original version) | `MuseConfig::spark_1_1(key)` |
+| `muse-ember-1.1` (`MUSE_ECONOMY`, $0.07 / $0.35 per million tokens, 524,288 output tokens) | `MuseConfig::new(key, "muse-ember-1.1")` |
 | Any model the API serves | `MuseConfig::new(key, model)` |
 
-The `-contributor` checkpoints (`muse-spark-1.3-contributor`,
-`muse-spark-1.2-contributor`) work through `MuseConfig::new`. Contributor pricing
-is discounted in exchange for permission to train on request content, so no preset
-selects one. Rate limits are 3,000 requests and 4,000,000 tokens per minute per team.
+The catalog also lists `muse-image-2.0` ($0.01 per image), `muse-video-2.0`
+(`MUSE_VIDEO_DEFAULT`, $0.08 per second of video generated or read) and
+`muse-realtime-voice-1.0` (`MUSE_REALTIME_DEFAULT`, $0.02 per session minute), so a cost cap
+prices them. Meta removed the `-contributor` checkpoints (`muse-spark-1.3-contributor`,
+`muse-spark-1.2-contributor`) on 2026-12-16: the catalog marks them retired, so
+`validate_model_selection` names `muse-spark-1.3` and `muse-spark-1.2` instead, and they carry
+no price. Rate limits are 3,000 requests and 4,000,000 tokens per minute per team.
 Spark reasoning counts toward `max_tokens`, so the client raises smaller output caps
 to 1,024 (`MUSE_MIN_MAX_TOKENS`) instead of returning empty `length` responses, and
 maps `GenerateContentConfig::effort` to the API's `reasoning_effort`.

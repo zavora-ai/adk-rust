@@ -7,9 +7,9 @@
 //! - `muse-spark-1.2` ([`MuseConfig::spark_1_2`], the previous version)
 //! - `muse-spark-1.1` ([`MuseConfig::spark_1_1`], the original version)
 //!
-//! Any other model the API serves works through [`MuseConfig::new`], including
-//! the `-contributor` checkpoints. Contributor pricing is discounted in exchange
-//! for permission to train on request content, so no preset selects one.
+//! Any other model the API serves works through [`MuseConfig::new`]. Meta removed the
+//! `-contributor` checkpoints on 2026-12-16; the catalog lists them as retired, with
+//! `muse-spark-1.3` and `muse-spark-1.2` as their replacements.
 //!
 //! # Features
 //!

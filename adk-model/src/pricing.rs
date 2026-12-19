@@ -2015,21 +2015,22 @@ fn standard_catalog() -> PricingCatalog {
         cached(Groq, "gpt-oss-safeguard-20b", 0.075, 0.30, 0.037),
         ModelPrice::new(Groq, "qwen3.8-27b", ModelRates::new(0.80, 4.00)),
         // ── Meta Muse ──
-        // Source: https://dev.meta.ai/docs/pricing-rate-limits, retrieved 2026-11-17.
-        // Standard rates cover muse-spark-1.3/1.2/1.1; Contributor checkpoints are
-        // discounted in exchange for training consent.
+        // Source: https://dev.meta.ai/docs/pricing-rate-limits, retrieved 2026-12-19.
+        // Standard rates cover muse-spark-1.3/1.2/1.1. The Contributor checkpoints Meta removed
+        // on 2026-12-16 stay unpriced, as retired models do.
         cached(Meta, "muse-spark-1.3", 1.25, 4.25, 0.15),
         cached(Meta, "muse-spark-1.2", 1.25, 4.25, 0.15),
         cached(Meta, "muse-spark-1.1", 1.25, 4.25, 0.15),
-        cached(Meta, "muse-spark-1.3-contributor", 0.10, 0.20, 0.002),
-        cached(Meta, "muse-spark-1.2-contributor", 0.10, 0.20, 0.002),
         cached(Meta, "muse-wonder-1.0", 4.00, 20.00, 0.20),
+        // Muse Ember 1.1 has no long-context rate (https://dev.meta.ai/docs/muse-ember).
+        cached(Meta, "muse-ember-1.1", 0.07, 0.35, 0.002),
         // Muse Ember bills the whole request at its long-context rate once the input,
         // cached tokens included, exceeds 200K tokens.
         cached(Meta, "muse-ember-1.0", 0.10, 0.50, 0.004)
             .with_long_context(200_001, ModelRates::new(0.30, 1.50).with_cache_read(0.012)),
-        // muse-image-1.0, muse-voice-transcribe-1.0 and sam-3.1 bill per unit, not per
-        // token; their rates are in `standard_unit_prices`.
+        // The image, video, transcription and segmentation models bill per unit, not per
+        // token; their rates are in `standard_unit_prices`. muse-realtime-voice-1.0 bills
+        // session time on its rate card.
         // ── xAI ──
         // Source: https://docs.x.ai/docs/models, retrieved 2026-11-17. Aliases are the ones
         // the page lists for each model; `-latest` and dated suffixes resolve automatically.
@@ -2173,6 +2174,7 @@ fn standard_catalog() -> PricingCatalog {
         ("gpt-oss-safeguard-20b", 65_536),
         ("qwen3.8-27b", 16_384),
         ("chat-latest", 128_000),
+        ("muse-ember-1.1", 524_288),
         ("muse-ember-1.0", 524_288),
         ("mistral-large-4", 1_000_000),
         ("mistral-large-4-0", 1_000_000),
@@ -2316,6 +2318,7 @@ fn standard_catalog() -> PricingCatalog {
         ("muse-spark-1.2", 1_048_576),
         ("muse-spark-1.1", 1_048_576),
         ("muse-wonder-1.0", 1_048_576),
+        ("muse-ember-1.1", 1_048_576),
         ("muse-ember-1.0", 1_048_576),
     ];
     let prices = prices
@@ -2452,6 +2455,14 @@ fn standard_rate_cards(prices: &[ModelPrice]) -> Vec<RateCard> {
             .with_tier(Priority, 1.8)
             .with_regional_uplift(1.1),
         RateCard::new(ModelPrice::new(Google, "gemini-decision-1", ModelRates::new(0.10, 0.0))),
+        // Muse Realtime Voice (https://dev.meta.ai/docs/pricing-rate-limits, retrieved
+        // 2026-12-19): $0.02 per minute of session time, metered per second, silence included;
+        // the delegated model bills its own tokens.
+        RateCard::session(
+            PriceVendor::Meta,
+            "muse-realtime-voice-1.0",
+            DurationRates::per_minute(0.02, 0.02),
+        ),
     ]);
     cards
 }
@@ -2475,6 +2486,15 @@ fn standard_unit_prices() -> Vec<UnitPrice> {
         // https://dev.meta.ai/docs/pricing-rate-limits (fetched 2026-10-31): muse-image-1.0
         // "$0.01 per image", billed only for images generated and returned.
         UnitPrice::new(Meta, "muse-image-1.0", UnitRate::new(UsageUnit::Images, 10_000, 1)),
+        // Retrieved 2026-12-19: muse-image-2.0 "$0.01 per image" returned; muse-video-2.0
+        // "$0.08 per second" of video generated and of input video, billed on the requested
+        // duration.
+        UnitPrice::new(Meta, "muse-image-2.0", UnitRate::new(UsageUnit::Images, 10_000, 1)),
+        UnitPrice::new(
+            Meta,
+            "muse-video-2.0",
+            UnitRate::new(UsageUnit::VideoMillis, 80_000, 1_000),
+        ),
         // muse-voice-transcribe-1.0 "$0.18 per hour of audio processed", "metered in whole
         // seconds, rounded down"; streaming and file transcription are priced the same.
         UnitPrice::new(
@@ -2558,6 +2578,35 @@ mod tests {
         assert_eq!(transcribe(90_000), Some(4_500));
         assert_eq!(transcribe(3_600_000), Some(180_000));
         assert_eq!(transcribe(999), Some(0));
+        assert_eq!(
+            catalog.unit_cost_micro_usd(Some("muse"), "muse-image-2.0", &images(10)),
+            Some(100_000)
+        );
+        // Ten seconds of generated video and four of input video.
+        let video = UsageVector::new().with(UsageUnit::VideoMillis, 14_000);
+        assert_eq!(
+            catalog.unit_cost_micro_usd(Some("muse"), "muse-video-2.0", &video),
+            Some(1_120_000)
+        );
+    }
+
+    #[test]
+    fn muse_ember_1_1_has_one_rate_at_every_context_size() {
+        let price = PricingCatalog::standard().lookup(Some("muse"), "muse-ember-1.1").unwrap();
+        assert_eq!(
+            (price.max_output_tokens, price.context_window_tokens),
+            (Some(524_288), Some(1_048_576))
+        );
+        for prompt in [1_000, 900_000] {
+            let usage = UsageMetadata {
+                prompt_token_count: prompt,
+                candidates_token_count: 1_000_000,
+                ..Default::default()
+            };
+            let cost = price.cost_usd(&usage, today());
+            let expected = 0.07 * f64::from(prompt) / 1e6 + 0.35;
+            assert!((cost - expected).abs() < 1e-9, "{prompt}: {cost}");
+        }
     }
 
     #[test]
@@ -2566,7 +2615,7 @@ mod tests {
         let images = UsageVector::new().with(UsageUnit::Images, 1);
         assert_eq!(catalog.unit_cost_micro_usd(Some("openai"), "muse-image-1.0", &images), None);
         assert_eq!(catalog.unit_cost_micro_usd(None, "muse-image-1.0", &images), Some(10_000));
-        assert_eq!(catalog.unit_cost_micro_usd(Some("muse"), "muse-image-2.0", &images), None);
+        assert_eq!(catalog.unit_cost_micro_usd(Some("openai"), "muse-image-2.0", &images), None);
         // A token price is not a unit price.
         assert!(catalog.lookup(Some("muse"), "muse-image-1.0").is_none());
         assert_eq!(catalog.unit_cost_micro_usd(Some("muse"), "muse-spark-1.3", &images), None);
@@ -2677,7 +2726,7 @@ mod tests {
         // Every model with a recorded window is priced, so none is silently dropped.
         let recorded =
             catalog.prices().iter().filter(|p| p.context_window_tokens.is_some()).count();
-        assert_eq!(recorded, 108);
+        assert_eq!(recorded, 109);
     }
 
     #[test]
