@@ -1927,7 +1927,11 @@ async fn dispatch_tool(
             if let Some(held) = resumes {
                 call = call.resuming(held);
             }
-            match adk_core::authorize_tool_call(&gate, call).await? {
+            let facts = adk_core::CallFacts::of(tool.as_ref(), &call.args);
+            match adk_core::authorize_tool_call_outcome(&gate, call, facts)
+                .await?
+                .into_authorization()
+            {
                 adk_core::ToolAuthorization::Execute { args, confirmation: decision } => {
                     confirmation = decision;
                     let effect = tool.effect();

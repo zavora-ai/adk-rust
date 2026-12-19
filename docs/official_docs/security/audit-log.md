@@ -128,7 +128,9 @@ processes append to one file, cuts a line a crash left unfinished, and reads the
 | Tool call allowed | Governed path, before `execute` | `tool_call` | Tool name | `allowed` | `tool_policy[:<name>]`, `confirmation`, or absent with no policy |
 | Tool call denied | Governed path | `tool_call` | Tool name | `denied` / `not_run` | `tool_policy[:<name>]`, `guardrail`, `governance` (frozen, also while the call waited for a decision), `confirmation` |
 | Tool call held for approval | Governed path | `tool_call` | Tool name | `approval_required` / `not_run` | `tool_policy[:<name>]` or `confirmation` |
+| Tool call returned unmade or not made now | Governed path | `tool_call` | Tool name | `denied` / `not_run`, with `ext.verdict` `return_unmade` (and `note`) or `not_now` (and `reason`, `retryAfterMs`) | `tool_policy[:<name>]`, or `tool_intent` for a tool's own `call_intent` |
 | Approval decision applied | Governed path, before the call's decision | `approval` | Tool name | `approved` or `rejected` | — |
+| Approval window closed | Governed path, when the policy's `expires_at` passed before an approval applied | `approval` | Tool name | `denied`, with `ext.reason` `approval_expired`, `expiresAt`, `source` and `approver` | — |
 | Approver decision | `StoreApprovalService::with_audit`, before the decision is stored | `approval` | Tool name | `approved` (approve, edit) or `rejected` (reject, respond) | — |
 | Freeze, unfreeze | `GovernanceControl` | `governance` | `governance.freeze`, `governance.unfreeze` | — / `succeeded` | — |
 | Run resumed after a freeze | `DurableWorker`, before the claim adds the resume notice to a freeze-parked run's session | `governance` | `governance.run_resumed` | — / `succeeded` | — |

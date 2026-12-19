@@ -1451,7 +1451,9 @@ impl RealtimeRunner {
 
     /// Runs one call through the governed path: the
     /// [`tool_governance`](RealtimeRunnerBuilder::tool_governance) config, or the defaults,
-    /// with the runner's kill switch and confirmation policy.
+    /// with the runner's kill switch and confirmation policy, and the call's `facts`
+    /// ([`adk_core::authorize_tool_call_outcome`]). A call returned unmade or not made now is
+    /// refused with its note or reason.
     ///
     /// # Errors
     ///
@@ -1460,6 +1462,7 @@ impl RealtimeRunner {
     pub(crate) async fn authorize_tool_call(
         &self,
         mut call: adk_core::GovernedCall,
+        facts: adk_core::CallFacts,
     ) -> Result<adk_core::ToolAuthorization> {
         call.requires_confirmation |= self.confirmation.requires_confirmation(&call.tool_name);
         let governance = &self.governance;
@@ -1469,8 +1472,9 @@ impl RealtimeRunner {
             &governance.scope.session_id,
             governance.scope.clone(),
         );
-        adk_core::authorize_tool_call(&gate, call)
+        adk_core::authorize_tool_call_outcome(&gate, call, facts)
             .await
+            .map(adk_core::ToolGateOutcome::into_authorization)
             .map_err(|error| RealtimeError::ToolError(error.to_string()))
     }
 
@@ -1540,7 +1544,10 @@ impl RealtimeRunner {
                 // having side effects.
                 let mut call = adk_core::GovernedCall::new(name, call_id, args);
                 call.origin = Some(definition.handler_origin());
-                let result = match self.authorize_tool_call(call).await? {
+                let result = match self
+                    .authorize_tool_call(call, adk_core::CallFacts::default())
+                    .await?
+                {
                     adk_core::ToolAuthorization::Execute { args, .. } => {
                         let call = ToolCall {
                             call_id: call_id.to_string(),

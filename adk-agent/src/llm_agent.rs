@@ -5,9 +5,9 @@ use adk_core::{
     CallbackContext, Content, DecisionGate, Event, EventActions, FunctionResponseData,
     GlobalInstructionProvider, GovernedCall, InstructionProvider, InvocationContext, Llm,
     LlmRequest, LlmResponse, MemoryEntry, OnToolErrorCallback, Part, ReadonlyContext, Result,
-    RetryBudget, Tool, ToolAuthorization, ToolCallbackContext, ToolConfirmationPolicy,
-    ToolConfirmationRequest, ToolContext, ToolEffect, ToolExecutionStrategy, ToolGate, ToolOutcome,
-    ToolResultStatus, Toolset, authorize_tool_call,
+    RetryBudget, Tool, ToolCallbackContext, ToolConfirmationPolicy, ToolConfirmationRequest,
+    ToolContext, ToolEffect, ToolExecutionStrategy, ToolGate, ToolGateOutcome, ToolOutcome,
+    ToolResultStatus, Toolset, authorize_tool_call_outcome,
 };
 use async_stream::stream;
 use async_trait::async_trait;
@@ -3323,12 +3323,13 @@ impl ToolExecutor<'_> {
             // A call a person asked for is held for them however the agent is configured,
             // and runs only on their decision when it resumes (spec 3.3 §7.4 rule 5).
             call = call.requested(adk_core::RequestedCall::is_requested_id(&function_call_id));
-            match authorize_tool_call(&gate, call).await {
-                Ok(ToolAuthorization::Execute { args, confirmation }) => {
+            let facts = adk_core::CallFacts::of(tool.as_ref(), &final_args);
+            match authorize_tool_call_outcome(&gate, call, facts).await {
+                Ok(ToolGateOutcome::Execute { args, confirmation, .. }) => {
                     final_args = args;
                     tool_actions.tool_confirmation_decision = confirmation;
                 }
-                Ok(ToolAuthorization::Refuse { reason, confirmation }) => {
+                Ok(ToolGateOutcome::Refuse { reason, confirmation, .. }) => {
                     // A guardrail's reason can quote the arguments it refused.
                     tracing::debug!(
                         tool.name = %name,
@@ -3343,13 +3344,39 @@ impl ToolExecutor<'_> {
                     ));
                     run_after_tool_callbacks = false;
                 }
-                Ok(ToolAuthorization::Pending { request, reason }) => {
+                Ok(ToolGateOutcome::Pending { request, reason, .. }) => {
                     response_content = Some(answer(
                         adk_core::confirmation_pending_response(reason),
                         Some(ToolResultStatus::Held),
                         None,
                     ));
                     pending_confirmation = Some(request);
+                    run_after_tool_callbacks = false;
+                }
+                // The call is not made, and the model reads a note, not an error (spec 3.8
+                // §7.11).
+                Ok(ToolGateOutcome::ReturnUnmade { note, .. }) => {
+                    tracing::debug!(tool.name = %name, "tool call returned unmade");
+                    response_content = Some(answer(
+                        serde_json::json!({ "status": "not_run", "note": note }),
+                        Some(ToolResultStatus::Unmade),
+                        None,
+                    ));
+                    run_after_tool_callbacks = false;
+                }
+                Ok(ToolGateOutcome::NotNow { reason, .. }) => {
+                    tracing::debug!(tool.name = %name, "tool call not made now");
+                    response_content = Some(not_run(reason, None));
+                    run_after_tool_callbacks = false;
+                }
+                // An outcome this agent does not know is not an authorization to run.
+                Ok(_) => {
+                    response_content = Some(not_run(
+                        format!(
+                            "Tool '{name}' was not run: the governed path did not authorize it"
+                        ),
+                        None,
+                    ));
                     run_after_tool_callbacks = false;
                 }
                 // The kill switch refused the call mid-turn: it is answered `not run`, the

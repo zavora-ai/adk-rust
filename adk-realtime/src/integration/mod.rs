@@ -1268,7 +1268,8 @@ impl Inner {
     ) -> Result<GovernedOutcome> {
         let call_id = call.function_call_id.clone();
         let failed = |error: adk_core::AdkError| RealtimeError::ToolError(error.to_string());
-        Ok(match self.runner.authorize_tool_call(call).await? {
+        let facts = adk_core::CallFacts::of(tool.as_ref(), &call.args);
+        Ok(match self.runner.authorize_tool_call(call, facts).await? {
             adk_core::ToolAuthorization::Execute { args, .. } => {
                 // A non-idempotent call executes at most once per idempotency key, as under
                 // `LlmAgent` and `RealtimeAgent`; the run's tool-call budget counts it.

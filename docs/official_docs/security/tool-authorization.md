@@ -192,22 +192,33 @@ arguments reserved for a person out of its reach:
 | `with_intent()` | Two required arguments: `why`, a sentence, and `effect`, an `EffectClass` | The policy and any approval request see `why` and `effect` in the call's arguments; the wrapped tool runs without them |
 | `hide(["force"])` | The tool's parameters without `force` | A call that sets `force` is returned unmade: the tool does not run, and the model reads a `not_run` result with a note, not an error. A `null` value counts as not set |
 
-With an audit trail on the run, each call with intent and each call returned unmade adds a
+`LlmAgent`, `CodeActAgent` and the realtime runners read each call's facts with
+`adk_core::CallFacts::of(tool, &args)` and pass them to the governed path
+(`authorize_tool_call_outcome`):
+
+| Fact | Read from | Reaches |
+|------|-----------|---------|
+| Effect class | `Tool::effect_class()` | `PolicyCall::effect_class`, `GateCall::effect_class` |
+| Declared effect | `Tool::call_intent(&args).declared_effect` — `IntentTool` reads `effect` | `PolicyCall::declared_effect`, `GateCall::declared_effect` |
+| Returned unmade | `Tool::call_intent(&args).unmade` — `IntentTool` sets it for a hidden argument | The call is answered before the policy is asked, with status `unmade` |
+
+`Tool::call_intent` defaults to declaring nothing; every wrapper tool forwards its inner tool's.
+`authorize_tool_call`, which the other governed callers use, passes no facts, so their policies
+see neither class, as before. With an audit trail on the run, each call with intent adds a
 record of kind `tool_intent` (`adk_tool::INTENT_AUDIT_KIND`) with the tool's class, the declared
-class, the effective class and a digest of `why`; like every record, it carries digests, not
-arguments. The governed path does not set `PolicyCall::declared_effect` yet, so a policy reads
-the declaration from the arguments with `DeclaredIntent::from_args`:
+class, the effective class and a digest of `why`; a call returned unmade for a hidden argument is
+recorded by the governed path with `policy_ref` `tool_intent`. Like every record, these carry
+digests, not arguments.
 
 ```rust
 use adk_core::{EffectClass, PolicyCall, PolicyDecision, ToolPolicy, ToolPolicyRequest, async_trait};
-use adk_tool::DeclaredIntent;
 
-/// Holds every call the model declares as sending, publishing or paying.
+/// Holds every call the tool or the model classes as sending, publishing or paying.
 #[derive(Debug)]
-struct HoldDeclaredOutbound;
+struct HoldOutbound;
 
 #[async_trait]
-impl ToolPolicy for HoldDeclaredOutbound {
+impl ToolPolicy for HoldOutbound {
     async fn evaluate(&self, _request: &ToolPolicyRequest) -> PolicyDecision {
         PolicyDecision::Allow
     }
@@ -215,12 +226,12 @@ impl ToolPolicy for HoldDeclaredOutbound {
     async fn evaluate_call(
         &self,
         request: &ToolPolicyRequest,
-        _call: &PolicyCall<'_>,
+        call: &PolicyCall<'_>,
     ) -> PolicyDecision {
-        match DeclaredIntent::from_args(&request.args).effect {
-            Some(
-                EffectClass::SendExternal | EffectClass::PublishPublic | EffectClass::Financial,
-            ) => PolicyDecision::require_approval("the model declared an outbound effect"),
+        match call.effective_effect() {
+            EffectClass::SendExternal | EffectClass::PublishPublic | EffectClass::Financial => {
+                PolicyDecision::require_approval("the call has an outbound effect")
+            }
             _ => self.evaluate(request).await,
         }
     }
@@ -260,6 +271,76 @@ fn add_origin_guard(config: &mut RunConfig, layer: Arc<dyn ToolPolicy>) {
     } else {
         Arc::new(composed.layer(layer))
     });
+}
+```
+
+### Verdicts
+
+`ToolPolicy::evaluate_verdict` returns a `PolicyVerdict`, which adds three answers to
+`PolicyDecision`'s. Its default converts `evaluate_call`'s decision, so a policy that does not
+override it decides exactly as before; `StrictestPolicy` combines its layers' verdicts.
+
+| Verdict | The call | The model reads | Status |
+|---------|----------|-----------------|--------|
+| `Allow` | Runs | The tool's result | — |
+| `RequireApproval { reason, expires_at, anchor }` | Runs only after a person approves it | A held call; the reason names when the window closes | `held` |
+| `NotNow { retry_after, reason }` | Is asked about again after `retry_after`, without a model call, up to `NOT_NOW_RETRIES` (3) times and at most `NOT_NOW_WAIT_LIMIT` (60 s) each; then it is not made | `{"error": "Tool '…' was not run now: …"}` | `not_run` |
+| `ReturnUnmade { note }` | Is not made | `{"status": "not_run", "note": …}`, a result, not an error | `unmade` |
+| `Deny { reason }` | Is not made | `{"error": "Tool '…' denied by policy: …"}` | `refused` |
+
+`PolicyVerdict::stricter` orders them `Deny` over `ReturnUnmade` over `NotNow` over
+`RequireApproval` over `Allow`; of two approvals the earlier window wins, and the decision gate's
+advice is applied with `GateAdvice::apply_verdict`, which can only raise a verdict.
+
+**Approval windows.** `PolicyVerdict::require_approval(reason).expires_at(at)` closes the
+approval window at `at`. Silence never approves:
+
+| When | Outcome |
+|------|---------|
+| The `ToolConfirmationHandler` has not answered when the window closes | The wait ends at the close and the call is declined; it does not wait in the approval store |
+| An approval, from any source, is applied at or after `at` | The call is declined |
+| A held call resumes after `at` | The call is declined, and the decision recorded for it is spent |
+
+The window is the instant the policy returns each time the call is evaluated, so a policy keeps
+it stable across resumes, for example by deriving it from the call's `function_call_id`.
+`ToolGate::with_clock` reads the time from a `ManualClock` in tests.
+
+`adk_core::authorize_tool_call_outcome(gate, call, facts)` returns a `ToolGateOutcome`, which
+carries every verdict: `Execute`, `Refuse`, `Pending` (with `expires_at` and `anchor`),
+`ReturnUnmade` and `NotNow`. `authorize_tool_call` keeps its signature and returns
+`outcome.into_authorization()`: a call returned unmade or not made now is a `Refuse` with its note
+or reason.
+
+```rust
+use adk_core::{
+    PolicyCall, PolicyDecision, PolicyVerdict, ToolPolicy, ToolPolicyRequest, async_trait,
+};
+use std::time::Duration;
+
+/// Holds payments for ten minutes from the call, and waits out a busy speaker.
+#[derive(Debug)]
+struct Payments;
+
+#[async_trait]
+impl ToolPolicy for Payments {
+    async fn evaluate(&self, _request: &ToolPolicyRequest) -> PolicyDecision {
+        PolicyDecision::Allow
+    }
+
+    async fn evaluate_verdict(
+        &self,
+        request: &ToolPolicyRequest,
+        _call: &PolicyCall<'_>,
+    ) -> PolicyVerdict {
+        if request.args["speaking"] == true {
+            return PolicyVerdict::not_now(Duration::from_secs(2), "the user is speaking");
+        }
+        match request.args["placed_at"].as_str().and_then(|at| at.parse::<chrono::DateTime<chrono::Utc>>().ok()) {
+            Some(placed_at) => PolicyVerdict::require_approval("a payment")
+                .expires_at(placed_at + chrono::Duration::minutes(10)),
+            None => PolicyVerdict::return_unmade("say when the payment was placed, as placed_at"),
+        }
+    }
 }
 ```
 
@@ -1649,7 +1730,7 @@ Order of evaluation in `LlmAgent` and `CodeActAgent`:
 5. The governed path (`adk_core::authorize_tool_call`) on the final arguments:
    1. Kill switch — a frozen run's call is answered `not run` and the run ends with a
       `governance.frozen` error at its next model call (`CodeActAgent`: at once). The switch
-      is also watched during step 8's wait for the handler, and a freeze there refuses the
+      is also watched during step 9's wait for the handler, and a freeze there refuses the
       call the same way
    2. Consent gate (`RunConfig::consent_gate`) — a tool the gate names with
       `ConsentGate::with_tool` runs only when the subject the agent acts for has live consent
@@ -1662,13 +1743,17 @@ Order of evaluation in `LlmAgent` and `CodeActAgent`:
       `Tool::egress` declaration the policy does not admit, or that declares nothing, is
       answered as not run; no policy decision, confirmation, or approval admits it (see
       [Network Egress Policy](egress.md#tool-declarations))
-   5. `ToolPolicy` — a denial becomes the call's result
-   6. Tool guardrails (`ToolGuardrailSet`) — a denial becomes the call's result; a revision is
+   5. Returned unmade, when the tool's `call_intent` says so (an `IntentTool` hidden argument)
+      — the note becomes the call's result, and the policy is not asked
+   6. `ToolPolicy` (`evaluate_verdict`) — a denial, an unmade call's note, or, after the
+      retries, a not-now reason becomes the call's result
+   7. Tool guardrails (`ToolGuardrailSet`) — a denial becomes the call's result; a revision is
       checked against the policy again
-   7. Decision gate, for a call the policy allows and nothing else holds — its advice can turn
+   8. Decision gate, for a call the policy allows and nothing else holds — its advice can turn
       the call's `Allow` into `RequireApproval`, never the reverse (see
       [Decision Gate](#decision-gate))
-   8. Confirmation, when the agent, the policy or the decision gate requires it — a call-ID
+   9. Confirmation, when the agent, the policy or the decision gate requires it, within the
+      policy's approval window (see [Verdicts](#verdicts)) — a call-ID
       decision, a fingerprint approval, the `ApprovalStore`, the run's `ToolReviewer` for a call
       the policy holds (see [Model Reviewer](#model-reviewer)), the `ToolConfirmationHandler`,
       or a hold. The harness's handler answers the calls of a change set, and the steps of a
@@ -1707,7 +1792,7 @@ Order of evaluation in `LlmAgent` and `CodeActAgent`:
 ### Decisions for a Group of Calls
 
 Two harness mechanisms let a person decide several held calls at once. Both live in the
-`ToolConfirmationHandler` at step 5.8, so `LlmAgent`, `CodeActAgent` and the realtime runners
+`ToolConfirmationHandler` at step 5.9, so `LlmAgent`, `CodeActAgent` and the realtime runners
 reach them through the same governed path, and both answer each call with its own arguments
 plus a binding to what the person saw, which the governed path checks against the policy again.
 
@@ -1743,13 +1828,16 @@ provider flags.
 | 3. A before-tool callback answers with text | `not_run` | — |
 | 3. A before-tool callback answers with a function response, or an enhanced plugin with a result | The callback's own | — |
 | 4. Circuit breaker open | `not_run` | — |
-| 5.1 Kill switch, including a freeze that ends step 5.8's wait for the handler or refuses a resumed held call | `not_run` | `governance.frozen` or `governance.stale` |
+| 5.1 Kill switch, including a freeze that ends step 5.9's wait for the handler or refuses a resumed held call | `not_run` | `governance.frozen` or `governance.stale` |
 | 5.3 Resume binding mismatch | `refused` | — |
 | 5.4 Egress policy refusal | `refused` | — |
-| 5.5 `ToolPolicy` denial | `refused` | — |
-| 5.6 Tool guardrail denial | `refused` | — |
-| 5.8 A declined or timed-out confirmation | `refused` | — |
-| 5.8 Held for confirmation, including a call the decision gate holds | `held` | — |
+| 5.5 Returned unmade by the tool's `call_intent` | `unmade` | — |
+| 5.6 `ToolPolicy` denial | `refused` | — |
+| 5.6 `ToolPolicy` returns the call unmade | `unmade` | — |
+| 5.6 `ToolPolicy` answers not now, after the retries | `not_run` | — |
+| 5.7 Tool guardrail denial | `refused` | — |
+| 5.9 A declined or timed-out confirmation, or an approval past its window | `refused` | — |
+| 5.9 Held for confirmation, including a call the decision gate holds | `held` | — |
 | 6. Action ledger record: succeeded / failed / failed with a `not run` text / begun without an outcome | `succeeded` / `failed` / `not_run` / `outcome_unknown` | — |
 | 6. Action ledger cannot be read or written | `not_run` | The ledger's error |
 | 6. Kill switch after the ledger write | `not_run` | `governance.frozen` or `governance.stale` |

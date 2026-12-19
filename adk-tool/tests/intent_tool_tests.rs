@@ -238,3 +238,27 @@ fn a_tool_that_already_names_an_intent_argument_is_left_unchanged() {
     assert!(!tool.has_intent());
     assert_eq!(tool.parameters_schema(), Classify.parameters_schema());
 }
+
+/// The governed path reads the declared class and a hidden argument from the call's
+/// arguments before any policy is asked (spec 3.8 V-I2, V-I10).
+#[test]
+fn the_call_intent_declares_the_effect_and_returns_a_hidden_argument_unmade() {
+    let (_, tool) = wrapped();
+    let declared = tool.call_intent(&json!({ "path": "a", "why": "w", "effect": "financial" }));
+    assert_eq!(
+        declared,
+        adk_core::CallIntent::default().with_declared_effect(Some(EffectClass::Financial))
+    );
+
+    let forced = tool.call_intent(&json!({ "path": "a", "force": true }));
+    assert_eq!(forced.declared_effect, None);
+    let note = forced.unmade.expect("a hidden argument returns the call unmade");
+    assert!(note.contains("`force` of `delete_file` can be set only by a person"), "{note}");
+
+    // `null` counts as not set; without intent nothing is declared.
+    let plain = IntentTool::wrap(Arc::new(DeleteFile::default())).hide(["force"]);
+    assert_eq!(
+        plain.call_intent(&json!({ "path": "a", "force": null, "effect": "delete" })),
+        adk_core::CallIntent::default()
+    );
+}

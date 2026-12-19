@@ -33,9 +33,9 @@ use adk_core::{
     Event, EventActions, EventStream, GenerateContentConfig, GlobalInstructionProvider,
     GovernedCall, GroundingSource, IncludeContents, InstructionProvider, InvocationContext, Llm,
     LlmRequest, LlmResponse, MemoryEntry, OnToolErrorCallback, Part, ReadonlyContext, RetryBudget,
-    SharedState, Tool, ToolAuthorization, ToolCallbackContext, ToolConfirmationDecision,
-    ToolConfirmationPolicy, ToolConfirmationRequest, ToolContext, ToolEffect, ToolGate,
-    ToolOutcome, ToolResultStatus, Toolset, authorize_tool_call,
+    SharedState, Tool, ToolCallbackContext, ToolConfirmationDecision, ToolConfirmationPolicy,
+    ToolConfirmationRequest, ToolContext, ToolEffect, ToolGate, ToolGateOutcome, ToolOutcome,
+    ToolResultStatus, Toolset, authorize_tool_call_outcome,
 };
 use async_stream::stream;
 use async_trait::async_trait;
@@ -1298,16 +1298,35 @@ async fn run_authorized_tool(
     if let Some(decision_gate) = policy.decision_gate {
         gate = gate.with_decision_gate(decision_gate);
     }
-    let args = match authorize_tool_call(&gate, call).await {
-        Ok(ToolAuthorization::Execute { args, .. }) => args,
-        Ok(ToolAuthorization::Refuse { reason, confirmation }) => {
+    let facts = adk_core::CallFacts::of(tool.as_ref(), &call.args);
+    let args = match authorize_tool_call_outcome(&gate, call, facts).await {
+        Ok(ToolGateOutcome::Execute { args, .. }) => args,
+        Ok(ToolGateOutcome::Refuse { reason, confirmation, .. }) => {
             let message = match confirmation {
                 Some(ToolConfirmationDecision::Deny) => denied_message(&name),
                 _ => reason,
             };
             return Err((message, ToolResultStatus::Refused));
         }
-        Ok(ToolAuthorization::Pending { request, .. }) => return Ok(ToolRun::Held(request)),
+        Ok(ToolGateOutcome::Pending { request, .. }) => return Ok(ToolRun::Held(request)),
+        // The script reads the note as the call's value, not an error, as `LlmAgent`'s model
+        // does (spec 3.8 §7.11).
+        Ok(ToolGateOutcome::ReturnUnmade { note, .. }) => {
+            return Ok(ToolRun::Finished(
+                Ok(serde_json::json!({ "status": "not_run", "note": note })),
+                Some(ToolResultStatus::Unmade),
+            ));
+        }
+        Ok(ToolGateOutcome::NotNow { reason, .. }) => {
+            return Err((reason, ToolResultStatus::NotRun));
+        }
+        // An outcome this agent does not know is not an authorization to run.
+        Ok(_) => {
+            return Err((
+                format!("Tool '{name}' was not run: the governed path did not authorize it"),
+                ToolResultStatus::NotRun,
+            ));
+        }
         Err(error) => return Ok(ToolRun::Abort(error)),
     };
 
@@ -5475,6 +5494,134 @@ mod tests {
         assert!(raised.contains("denied by policy"), "{raised}");
         assert_eq!(rt.last_value(), None, "the tool must not run");
         assert_eq!(final_text(events.last().unwrap()).as_deref(), Some("after"));
+    }
+
+    /// Answers every call with one verdict and records the effect classes it saw.
+    #[derive(Debug)]
+    struct Verdict {
+        verdict: adk_core::PolicyVerdict,
+        classes: StdMutex<Vec<(Option<adk_core::EffectClass>, Option<adk_core::EffectClass>)>>,
+    }
+
+    impl Verdict {
+        fn new(verdict: adk_core::PolicyVerdict) -> Arc<Self> {
+            Arc::new(Self { verdict, classes: StdMutex::new(Vec::new()) })
+        }
+    }
+
+    #[async_trait]
+    impl adk_core::ToolPolicy for Verdict {
+        async fn evaluate(
+            &self,
+            _request: &adk_core::ToolPolicyRequest,
+        ) -> adk_core::PolicyDecision {
+            adk_core::PolicyDecision::deny("evaluate_verdict was not used")
+        }
+
+        async fn evaluate_verdict(
+            &self,
+            _request: &adk_core::ToolPolicyRequest,
+            call: &adk_core::PolicyCall<'_>,
+        ) -> adk_core::PolicyVerdict {
+            self.classes.lock().unwrap().push((call.effect_class, call.declared_effect));
+            self.verdict.clone()
+        }
+    }
+
+    /// A call the policy returns unmade does not run; the script reads the note as the call's
+    /// value, as `LlmAgent`'s model does, and the policy sees the tool's effect class.
+    #[tokio::test]
+    async fn a_call_the_policy_returns_unmade_reaches_the_script_as_a_note() {
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("echo", json!({"msg": "x"}), 1),
+            Planned::Complete(json!({"type": "final_result", "value": "after"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+        input.tools = vec![echo_tool()];
+        let policy = Verdict::new(adk_core::PolicyVerdict::return_unmade("never echo"));
+        input.invocation_ctx =
+            Arc::new(MockInvocationContext::new(user("go")).with_run_config(
+                adk_core::RunConfig::builder().tool_policy(policy.clone()).build(),
+            ));
+
+        let events = collect(input).await;
+
+        assert_eq!(rt.last_value(), Some(json!({ "status": "not_run", "note": "never echo" })));
+        assert_eq!(rt.last_raise(), None, "a note is not an error");
+        assert_eq!(
+            *policy.classes.lock().unwrap(),
+            vec![(Some(adk_core::EffectClass::Other), None)]
+        );
+        assert_eq!(final_text(events.last().unwrap()).as_deref(), Some("after"));
+    }
+
+    /// An `IntentTool` call that sets a hidden argument is returned unmade before the policy is
+    /// asked, and its declared effect reaches the policy (spec 3.8 V-I2, V-I10).
+    #[tokio::test]
+    async fn a_hidden_argument_returns_the_script_call_unmade_before_the_policy() {
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("echo", json!({"force": true, "why": "w", "effect": "delete"}), 1),
+            Planned::call("echo", json!({"msg": "x", "why": "w", "effect": "delete"}), 2),
+            Planned::Complete(json!({"type": "final_result", "value": "after"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+        let echo = adk_tool::IntentTool::wrap(echo_tool()).with_intent().hide(["force"]);
+        input.tools = vec![Arc::new(echo)];
+        let policy = Verdict::new(adk_core::PolicyVerdict::Allow);
+        input.invocation_ctx =
+            Arc::new(MockInvocationContext::new(user("go")).with_run_config(
+                adk_core::RunConfig::builder().tool_policy(policy.clone()).build(),
+            ));
+
+        collect(input).await;
+
+        assert_eq!(rt.last_value(), Some(json!({ "msg": "x" })), "the second call ran");
+        assert_eq!(
+            *policy.classes.lock().unwrap(),
+            vec![(Some(adk_core::EffectClass::Other), Some(adk_core::EffectClass::Delete))],
+            "the policy was asked about the second call only"
+        );
+    }
+
+    /// An approval given after the policy's window closed is a denial (spec 3.8 V-I3).
+    #[tokio::test]
+    async fn an_approval_after_the_window_closes_refuses_the_script_call() {
+        #[derive(Debug)]
+        struct Approves;
+
+        #[async_trait]
+        impl adk_core::ToolConfirmationHandler for Approves {
+            async fn decide(
+                &self,
+                _request: &ToolConfirmationRequest,
+            ) -> adk_core::Result<ToolConfirmationDecision> {
+                Ok(ToolConfirmationDecision::Approve)
+            }
+        }
+
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("echo", json!({"msg": "x"}), 1),
+            Planned::Complete(json!({"type": "final_result", "value": "after"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+        input.tools = vec![echo_tool()];
+        let closed = chrono::Utc::now() - chrono::Duration::minutes(1);
+        let policy =
+            Verdict::new(adk_core::PolicyVerdict::require_approval("money").expires_at(closed));
+        input.invocation_ctx = Arc::new(
+            MockInvocationContext::new(user("go")).with_run_config(
+                adk_core::RunConfig::builder()
+                    .tool_policy(policy)
+                    .tool_confirmation_handler(Arc::new(Approves))
+                    .build(),
+            ),
+        );
+
+        collect(input).await;
+
+        assert_eq!(rt.last_value(), None, "the tool must not run");
+        let raised = rt.last_raise().expect("the refusal is raised into the script");
+        assert!(raised.contains("its approval window closed at"), "{raised}");
     }
 
     /// Holds every call to `echo` and lets every other call proceed.
