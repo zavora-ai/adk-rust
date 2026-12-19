@@ -533,23 +533,25 @@ impl DecisionBlockReason {
 // ══════════════════════════════════════════════════════════════════════
 
 /// Decodes a successful (2xx) response body. An `error` object in it is a block when its
-/// `code` is a block code, and an [`Error::ErrorInResponse`] otherwise.
+/// `code` is one of the named block codes, and an [`Error::ErrorInResponse`] otherwise: no
+/// documented block arrives this way, so an unnamed code is not read as one.
 pub(crate) fn decode_decision_body(body: &str) -> Result<DecisionResponse, Error> {
     let value: serde_json::Value = serde_json::from_str(body).context(DeserializeSnafu)?;
     if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
-        return blocked_response(error)
+        return blocked_response(error, true)
             .ok_or_else(|| crate::backend::error_in_response(error, body));
     }
     serde_json::from_value(value).context(DeserializeSnafu)
 }
 
-/// Turns an HTTP 400 whose `error.code` is a block code into a blocked response; every
-/// other failure is returned unchanged.
+/// Turns an HTTP 400 whose `error.code` is a string into a blocked response, a code this
+/// version does not name as [`DecisionBlockReason::Other`]; every other failure is returned
+/// unchanged.
 pub(crate) fn recover_block(error: Error) -> Result<DecisionResponse, Error> {
     if let Error::BadResponse { code: 400, description: Some(body), .. } = &error
         && let Some(blocked) = serde_json::from_str::<serde_json::Value>(body)
             .ok()
-            .and_then(|value| value.get("error").and_then(blocked_response))
+            .and_then(|value| value.get("error").and_then(|error| blocked_response(error, false)))
     {
         return Ok(blocked);
     }
@@ -557,9 +559,9 @@ pub(crate) fn recover_block(error: Error) -> Result<DecisionResponse, Error> {
 }
 
 // A Decisions block carries a string `code`; Google RPC errors carry a number.
-fn blocked_response(error: &serde_json::Value) -> Option<DecisionResponse> {
-    let code = error.get("code")?.as_str()?;
-    if matches!(DecisionBlockReason::from_code(code), DecisionBlockReason::Other(_)) {
+fn blocked_response(error: &serde_json::Value, named_only: bool) -> Option<DecisionResponse> {
+    let code = error.get("code")?.as_str().filter(|code| !code.trim().is_empty())?;
+    if named_only && matches!(DecisionBlockReason::from_code(code), DecisionBlockReason::Other(_)) {
         return None;
     }
     Some(DecisionResponse {
@@ -655,10 +657,25 @@ mod tests {
     }
 
     #[test]
-    fn numeric_and_unknown_codes_stay_errors() {
+    fn an_unnamed_string_code_on_a_400_is_a_block() {
+        let body = r#"{"error":{"code":"other","message":"blocked"}}"#;
+        let error =
+            Error::BadResponse { code: 400, description: Some(body.into()), retry_after: None };
+        let response = recover_block(error).expect("a string code is a block");
+        assert_eq!(
+            response.block(),
+            Some(DecisionBlock {
+                reason: DecisionBlockReason::Other("other".into()),
+                message: Some("blocked".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn numeric_and_empty_codes_stay_errors() {
         for body in [
             r#"{"error":{"code":400,"message":"bad key","status":"INVALID_ARGUMENT"}}"#,
-            r#"{"error":{"code":"not_a_block_code","message":"?"}}"#,
+            r#"{"error":{"code":" ","message":"?"}}"#,
             "not json",
         ] {
             let error =
@@ -686,6 +703,10 @@ mod tests {
         )
         .expect_err("a numeric code is an error");
         assert!(matches!(error, Error::ErrorInResponse { code: Some(503), .. }));
+
+        let error = decode_decision_body(r#"{"error":{"code":"internal","message":"?"}}"#)
+            .expect_err("an unnamed code in a success body is an error");
+        assert!(matches!(error, Error::ErrorInResponse { .. }), "{error:?}");
     }
 
     #[test]
