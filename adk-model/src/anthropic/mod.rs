@@ -12,7 +12,7 @@
 //!
 //! let client = AnthropicClient::new(AnthropicConfig::new(
 //!     std::env::var("ANTHROPIC_API_KEY").unwrap(),
-//!     "claude-sonnet-4-5-20250929",
+//!     "claude-sonnet-5-5",
 //! ))?;
 //! ```
 //!
@@ -23,7 +23,7 @@
 //! ```rust,ignore
 //! use adk_model::anthropic::{AnthropicClient, AnthropicConfig};
 //!
-//! let config = AnthropicConfig::new("sk-ant-xxx", "claude-sonnet-4-5-20250929")
+//! let config = AnthropicConfig::new("sk-ant-xxx", "claude-haiku-4-5")
 //!     .with_thinking(8192);
 //! let client = AnthropicClient::new(config)?;
 //! ```
@@ -33,7 +33,7 @@
 //! Reduce latency and cost for repeated prefixes:
 //!
 //! ```rust,ignore
-//! let config = AnthropicConfig::new("sk-ant-xxx", "claude-sonnet-4-5-20250929")
+//! let config = AnthropicConfig::new("sk-ant-xxx", "claude-sonnet-5-5")
 //!     .with_prompt_caching(true);
 //! ```
 //!
@@ -52,7 +52,7 @@
 //!
 //! ```rust,ignore
 //! let models = client.list_models().await?;
-//! let info = client.get_model("claude-sonnet-4-5-20250929").await?;
+//! let info = client.get_model("claude-sonnet-5-5").await?;
 //! ```
 //!
 //! # Rate Limit Information

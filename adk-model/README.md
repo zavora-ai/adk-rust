@@ -609,6 +609,12 @@ any other endpoint, such as vLLM. Reasoning history is not replayed by default:
 `with_reasoning_replay_field(ReasoningReplayField::Reasoning)` uses the `reasoning` field that
 newer vLLM deployments read. Thinking stays separate from the visible message text either way.
 
+Provider `mistral` follows Mistral's native schema: it sends `max_tokens` and `random_seed`, no
+`stream_options`, and replays thinking as `thinking` chunks of the assistant `content`
+(`ReasoningReplayField::ContentChunks`) by default. Replies whose `content` is a list of
+`thinking` and `text` chunks, streamed or not, become `Part::Thinking` and the reply text. See
+[Mistral AI](../docs/official_docs/models/providers.md#mistral-ai).
+
 ### Amazon Bedrock
 
 The snippet needs the `bedrock` feature.
@@ -689,6 +695,7 @@ with a spend cap refuses a model call that has no bound.
 | Timeouts | `HttpTimeouts` bounds connecting (30 seconds) and every wait for data (10 minutes) on the OpenAI, OpenAI-compatible, Azure OpenAI, Responses, Azure AI Inference, Groq, DeepSeek, Muse, OpenRouter, OpenCode, Ollama, and Bedrock clients; `with_timeouts` changes both. `GeminiModel::new` applies the same defaults. Anthropic requests are bounded at 10 minutes (`AnthropicConfig::with_request_timeout`) |
 | Retry | Exponential backoff for 408, 429, 500, 502–504, 520–524, and 529 (`RetryConfig`); a `Retry-After` delay, or on Gemini a `google.rpc.RetryInfo` `retryDelay`, is honoured up to `RetryConfig::max_server_delay` |
 | Quota and credit | An account out of quota or credit fails with `ErrorCategory::ResourceExhausted` and is not retried: OpenAI `insufficient_quota` and spend-limit errors (sent as HTTP 429), Anthropic `billing_error`, and any HTTP 402 |
+| Policy stops | A provider's safety stop (`AdkError::policy_stop`, code `model.policy_stop`) is final: `RetryConfig` never retries it and `FallbackLlm` never sends the request to another model |
 | Credentials | Provider configs redact the API key in `Debug` output and omit it when serialized |
 | Error privacy | An error message quotes at most 512 bytes of an upstream error body, and clients log a failure's code, category, and status, never its message or a response body. See [Errors in spans and logs](../docs/official_docs/observability/telemetry.md#errors-in-spans-and-logs) |
 | Telemetry | Token usage is recorded on `gen_ai.usage.*` span fields through `adk-telemetry` |

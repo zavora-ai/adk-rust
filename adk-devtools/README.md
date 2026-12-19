@@ -35,6 +35,20 @@ names as `output_id`; memory holds only the start and end of each stream.
 `BashTool::spawn` starts a command and returns a `RunningCommand` at once, for a caller that
 keeps it running in the background (`adk-harness` background shells).
 
+A `read_file`, `grep` or `glob` result takes at most `INLINE_RESULT_BYTES` (120,000) bytes as
+JSON, or `Workspace::max_output_bytes` when that is smaller, so a search over long lines cannot
+produce a request the provider refuses. A result within the bound is unchanged. A longer one is
+cut on whole units and says so:
+
+| Tool | Count cap | A cut result keeps | Fields added when cut |
+|------|-----------|--------------------|-----------------------|
+| `grep` | 500 lines | Whole matches from the start, each line clipped to its first 2,000 bytes | `truncated: true`, `total_matches`, `hint` |
+| `glob` | 1,000 paths | Whole paths from the start | `truncated: true`, `total_matches`, `hint` |
+| `read_file` | the call's `limit` | Whole lines from the start; a first line too long to fit on its own is clipped | `truncated: true`, `hint` naming the `offset` to continue from |
+
+`count` and `returned_lines` give the items shown. A clipped line ends in a marker naming the
+bytes left out, as `bash` marks a cut stream, and no cut falls inside a UTF-8 character.
+
 ## Installation
 
 ```toml
@@ -85,6 +99,7 @@ edit approved in another process finds its read.
 | `bash` background processes | Killed when the shell exits | `bash_kill_group_on_exit` |
 | Output in a result | 30,000 characters, head and tail (`INLINE_OUTPUT_CHARS`) | — |
 | Output file of an `OutputStore` | 64 MiB (`DEFAULT_MAX_OUTPUT_BYTES`) | `max_output_bytes` |
+| `read_file`, `grep` and `glob` result | 120,000 bytes as JSON (`INLINE_RESULT_BYTES`), whole lines, matches or paths | `max_output_bytes`, when smaller |
 | Secret files | `DEFAULT_EXCLUDE_GLOBS` (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `*.p12`, `*.pfx`) skipped by `grep`/`glob`, refused by `read_file`; `exclude_globs([])` turns exclusion off | `exclude_globs` |
 | Read-before-edit record | Per session and agent; clones of a workspace keep sessions apart | — |
 

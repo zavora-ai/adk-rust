@@ -1907,6 +1907,8 @@ mod tests {
         budget: (u64, u64, u64),
         /// The micro-USD the spend ledger committed.
         spent: u64,
+        /// The cost of each receipt the call stored.
+        receipts: Vec<Option<u64>>,
     }
 
     /// A client for `server` that calls `api_mode`.
@@ -1950,19 +1952,22 @@ mod tests {
         }
     }
 
-    /// Calls `client` once under a budget and a spend ledger and reads the reply to its end.
+    /// Calls `client` once under a budget, a spend ledger and a receipt sink and reads the
+    /// reply to its end.
     async fn metered_call(client: &OpenRouterClient, stream: bool) -> Metered {
         use adk_core::{
-            BudgetTracker, InMemorySpendLedger, ModelCallScope, RunBudget, SpendKey, SpendLedger,
-            SpendPeriod,
+            BudgetTracker, InMemoryReceiptSink, InMemorySpendLedger, ModelCallScope, RunBudget,
+            SpendKey, SpendLedger, SpendPeriod,
         };
         use std::sync::Arc;
 
         let tracker = Arc::new(BudgetTracker::new(RunBudget::new()));
         let ledger = Arc::new(InMemorySpendLedger::default());
+        let sink = Arc::new(InMemoryReceiptSink::new());
         let scope = ModelCallScope::new()
             .with_budget(tracker.clone())
-            .with_spend_ledger(ledger.clone(), "acme");
+            .with_spend_ledger(ledger.clone(), "acme")
+            .with_receipt_sink(sink.clone());
         let mut request =
             LlmRequest::new("test/model", vec![adk_core::Content::new("user").with_text("read")]);
         request
@@ -1991,6 +1996,7 @@ mod tests {
             error,
             budget: (usage.model_calls, usage.total_tokens, usage.cost_micro_usd),
             spent: ledger.spent(&SpendKey::org("acme"), SpendPeriod::Day).await.unwrap(),
+            receipts: sink.receipts().await.iter().map(|receipt| receipt.cost_micro_usd).collect(),
         }
     }
 
@@ -2022,7 +2028,11 @@ mod tests {
 
             assert_eq!(call.error, Some("model.openrouter.invalid_tool_call"), "{payload}");
             assert!(call.received.is_empty(), "{payload}: {:?}", call.received);
-            assert_eq!((call.budget, call.spent), ((1, 10, 1_000), 1_000), "{payload}");
+            assert_eq!(
+                (call.budget, call.spent, call.receipts),
+                ((1, 10, 1_000), 1_000, vec![Some(1_000)]),
+                "{payload}"
+            );
         }
     }
 
@@ -2048,7 +2058,11 @@ mod tests {
 
             assert!(call.error.is_some(), "{payload}: {call:?}");
             assert!(call.received.is_empty(), "{payload}: {call:?}");
-            assert_eq!((call.budget, call.spent), ((1, 10, 1_000), 1_000), "{payload}");
+            assert_eq!(
+                (call.budget, call.spent, call.receipts),
+                ((1, 10, 1_000), 1_000, vec![Some(1_000)]),
+                "{payload}"
+            );
         }
     }
 
@@ -2072,7 +2086,10 @@ mod tests {
 
         assert_eq!(call.error, Some("model.openrouter.invalid_tool_call"));
         assert!(call.received.is_empty(), "{:?}", call.received);
-        assert_eq!((call.budget, call.spent), ((1, 10, 1_000), 1_000));
+        assert_eq!(
+            (call.budget, call.spent, call.receipts),
+            ((1, 10, 1_000), 1_000, vec![Some(1_000)])
+        );
     }
 
     #[tokio::test]
@@ -2107,7 +2124,11 @@ mod tests {
                 })
                 .collect();
             assert_eq!(calls, ["read"], "stream {stream}");
-            assert_eq!((call.budget, call.spent), ((1, 10, 1_000), 1_000), "stream {stream}");
+            assert_eq!(
+                (call.budget, call.spent, call.receipts),
+                ((1, 10, 1_000), 1_000, vec![Some(1_000)]),
+                "stream {stream}"
+            );
         }
     }
 }

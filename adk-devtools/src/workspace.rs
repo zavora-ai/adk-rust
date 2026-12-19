@@ -168,6 +168,9 @@ impl Workspace {
     /// most [`INLINE_OUTPUT_CHARS`](crate::INLINE_OUTPUT_CHARS) characters whatever this
     /// is, and memory holds only the start and end of each stream.
     ///
+    /// A `read_file`, `grep` or `glob` result takes at most this many bytes as JSON, or
+    /// [`INLINE_RESULT_BYTES`](crate::INLINE_RESULT_BYTES) when that is smaller.
+    ///
     /// # Example
     ///
     /// ```rust
@@ -366,7 +369,9 @@ impl Workspace {
         self.bash_timeout
     }
 
-    /// The most bytes of a command's output its output file keeps.
+    /// The most bytes of a command's output its output file keeps, and of a `read_file`,
+    /// `grep` or `glob` result when smaller than
+    /// [`INLINE_RESULT_BYTES`](crate::INLINE_RESULT_BYTES).
     pub fn max_output(&self) -> usize {
         self.max_output_bytes
     }

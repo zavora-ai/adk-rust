@@ -435,6 +435,58 @@ pub fn from_openai_response(resp: &CreateChatCompletionResponse) -> LlmResponse 
 // Shared with the other Chat Completions providers.
 pub(crate) use crate::usage_json::chat_completions as usage_metadata_from_raw;
 
+/// Reads a Chat Completions `content` value: a string, or the list of typed chunks Mistral
+/// returns while a model reasons (<https://docs.mistral.ai/inference/conversations/reasoning>).
+///
+/// Returns one `Part::Thinking` per `thinking` chunk, with its signature, and the text of every
+/// `text` chunk joined in order. A `thinking` chunk holds a list of text chunks; other chunk
+/// types carry no answer text and are skipped.
+pub(crate) fn content_chunks(content: Option<&serde_json::Value>) -> (Vec<Part>, String) {
+    let mut thinking = Vec::new();
+    let mut text = String::new();
+    let Some(serde_json::Value::Array(chunks)) = content else {
+        if let Some(content) = content.and_then(serde_json::Value::as_str) {
+            text.push_str(content);
+        }
+        return (thinking, text);
+    };
+    let text_of = |chunk: &serde_json::Value| {
+        chunk.get("text").and_then(serde_json::Value::as_str).unwrap_or_default().to_string()
+    };
+    for chunk in chunks {
+        match chunk.get("type").and_then(serde_json::Value::as_str) {
+            Some("text") => text.push_str(&text_of(chunk)),
+            Some("thinking") => {
+                // An inner text chunk may leave out its `type`, which defaults to `text`.
+                let trace: String = chunk
+                    .get("thinking")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|inner| {
+                        inner.get("type").and_then(serde_json::Value::as_str).unwrap_or("text")
+                            == "text"
+                    })
+                    .map(text_of)
+                    .collect();
+                let signature =
+                    chunk.get("signature").and_then(serde_json::Value::as_str).map(str::to_string);
+                // A closing chunk may hold only the signature of the block it ends.
+                if !trace.is_empty() || signature.is_some() {
+                    thinking.push(Part::Thinking { thinking: trace, signature });
+                }
+            }
+            other => {
+                tracing::debug!(
+                    chunk.kind = other.unwrap_or("untyped"),
+                    "content chunk without answer text skipped"
+                );
+            }
+        }
+    }
+    (thinking, text)
+}
+
 /// Convert a raw OpenAI JSON response to ADK LlmResponse.
 ///
 /// Unlike [`from_openai_response`], this parses the raw JSON directly so it can
@@ -472,17 +524,17 @@ pub(crate) fn from_raw_openai_response(
         }
 
         // Extract visible text content (skip empty strings)
-        if let Some(text) = message.get("content").and_then(|v| v.as_str())
-            && !text.is_empty()
-        {
+        let (thinking, text) = content_chunks(message.get("content"));
+        parts.extend(thinking);
+        if !text.is_empty() {
             // Check for text-based tool calls (Qwen, Llama, Mistral Nemo format)
             // to declared tools before adding as plain text
             if let Some(parsed_parts) =
-                crate::tool_call_parser::parse_declared_tool_calls(text, declared_tools)
+                crate::tool_call_parser::parse_declared_tool_calls(&text, declared_tools)
             {
                 parts.extend(parsed_parts);
             } else {
-                parts.push(Part::Text { text: text.to_string() });
+                parts.push(Part::Text { text });
             }
         }
 
@@ -1161,6 +1213,132 @@ mod tests {
         let usage = resp.usage_metadata.unwrap();
         assert_eq!(usage.prompt_token_count, 5);
         assert_eq!(usage.candidates_token_count, 3);
+    }
+
+    // The non-streamed reply shape of https://docs.mistral.ai/inference/conversations/reasoning.
+    #[test]
+    fn raw_response_reads_mistral_thinking_and_text_chunks() {
+        let json = serde_json::json!({
+            "id": "0d93cd053f4c4b3ca627ccd07cf2f18c",
+            "created": 1_773_842_038,
+            "model": "mistral-small-2603",
+            "usage": {
+                "prompt_tokens": 77,
+                "total_tokens": 1191,
+                "completion_tokens": 1114,
+                "prompt_tokens_details": {"cached_tokens": 0}
+            },
+            "object": "chat.completion",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": null,
+                    "content": [
+                        {
+                            "type": "thinking",
+                            "thinking": [{
+                                "type": "text",
+                                "text": "S2 is 9, so S3 is 11 and John is 22."
+                            }]
+                        },
+                        {"type": "text", "text": "John is 22 years old."}
+                    ]
+                }
+            }]
+        });
+
+        let resp = from_raw_openai_response("mistral", &json, &HashSet::new());
+
+        assert_eq!(
+            resp.content.unwrap().parts,
+            vec![
+                Part::Thinking {
+                    thinking: "S2 is 9, so S3 is 11 and John is 22.".to_string(),
+                    signature: None,
+                },
+                Part::Text { text: "John is 22 years old.".to_string() },
+            ]
+        );
+        assert_eq!(resp.finish_reason, Some(FinishReason::Stop));
+        assert!(resp.turn_complete);
+        assert_eq!(resp.usage_metadata.unwrap().total_token_count, 1191);
+    }
+
+    // Chunk shapes of the `ThinkChunk`, `TextChunk` and `ReferenceChunk` schemas in
+    // https://docs.mistral.ai/openapi.yaml.
+    #[test]
+    fn content_chunks_keep_signatures_and_skip_chunks_without_answer_text() {
+        let content = serde_json::json!([
+            {
+                "type": "thinking",
+                "thinking": [
+                    {"type": "text", "text": "First, "},
+                    {"text": "then."},
+                    {"type": "reference", "reference_ids": [1]}
+                ],
+                "signature": "sig-1",
+                "closed": true
+            },
+            {"type": "thinking", "thinking": [], "signature": "sig-2"},
+            {"type": "thinking", "thinking": []},
+            {"type": "text", "text": "The answer"},
+            {"type": "reference", "reference_ids": [1]},
+            {"type": "text", "text": " is 42."}
+        ]);
+
+        assert_eq!(
+            content_chunks(Some(&content)),
+            (
+                vec![
+                    Part::Thinking {
+                        thinking: "First, then.".to_string(),
+                        signature: Some("sig-1".to_string()),
+                    },
+                    Part::Thinking {
+                        thinking: String::new(),
+                        signature: Some("sig-2".to_string())
+                    },
+                ],
+                "The answer is 42.".to_string()
+            )
+        );
+        assert_eq!(
+            content_chunks(Some(&serde_json::json!("plain"))),
+            (Vec::new(), "plain".to_string())
+        );
+        for absent in [None, Some(&serde_json::Value::Null)] {
+            assert_eq!(content_chunks(absent), (Vec::new(), String::new()));
+        }
+    }
+
+    #[test]
+    fn raw_response_parses_declared_tool_calls_in_text_chunks() {
+        let json = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": [{"type": "text", "text": "Look it up."}]},
+                        {"type": "text", "text": "[TOOL_CALLS][{\"name\":\"lookup\",\"arguments\":{\"q\":\"x\"}}]"}
+                    ]
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let declared = HashSet::from(["lookup".to_string()]);
+
+        let parts = from_raw_openai_response("mistral", &json, &declared).content.unwrap().parts;
+
+        assert!(
+            matches!(
+                &parts[..],
+                [Part::Thinking { thinking, .. }, Part::FunctionCall { name, args, .. }]
+                    if thinking == "Look it up." && name == "lookup" && args["q"] == "x"
+            ),
+            "{parts:?}"
+        );
     }
 
     #[test]

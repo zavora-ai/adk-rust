@@ -1280,6 +1280,8 @@ pub struct CitationSource {
 /// `LlmAgent` and `CodeActAgent` end the run with an error on [`Refusal`](Self::Refusal)
 /// (`model.refusal`) and [`MalformedToolCall`](Self::MalformedToolCall)
 /// (`model.malformed_tool_call`); the other reasons leave the outcome to the content.
+/// [`Steered`](Self::Steered) and [`DeadlineExceeded`](Self::DeadlineExceeded) are terminal
+/// states the provider ended the turn in, not errors.
 ///
 /// # Example
 ///
@@ -1320,9 +1322,18 @@ pub enum FinishReason {
     /// The provider reports a tool call the model generated as invalid: Gemini
     /// `MALFORMED_FUNCTION_CALL` or `UNEXPECTED_TOOL_CALL`, Bedrock `malformed_tool_use`.
     MalformedToolCall,
+    /// A steering input redirected the turn, and the provider continues it in a new response:
+    /// OpenAI Responses `incomplete_details.reason = "steered"`. The output up to the steer
+    /// stands; the response is not an error.
+    Steered = 7,
+    /// The turn's time limit ran out before it finished: OpenAI Responses
+    /// `incomplete_details.reason = "reasoning_deadline_exceeded"` under persistent
+    /// reasoning, or a GPT-Live session closed as `expired`. The response is not an error.
+    DeadlineExceeded = 8,
     /// Other/unknown reason, including a name a newer release wrote.
+    // Declared last for `#[serde(other)]`; pinned so variants added before it keep its 3.0 value.
     #[serde(other)]
-    Other,
+    Other = 6,
 }
 
 impl LlmRequest {
@@ -1766,6 +1777,8 @@ mod tests {
             (FinishReason::Recitation, "Recitation"),
             (FinishReason::Refusal, "Refusal"),
             (FinishReason::MalformedToolCall, "MalformedToolCall"),
+            (FinishReason::Steered, "Steered"),
+            (FinishReason::DeadlineExceeded, "DeadlineExceeded"),
             (FinishReason::Other, "Other"),
         ];
         for (reason, name) in names {

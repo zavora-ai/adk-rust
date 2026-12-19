@@ -27,8 +27,16 @@
 //! `GenerateContentConfig::extensions["muse"]`: `previous_response_id`, `store`, `reasoning`
 //! (`effort`, `summary`), `include` and `background`. Combinations the API rejects —
 //! `background` with streaming, `top_logprobs`, reasoning effort `none`,
-//! `reasoning.encrypted_content` with `previous_response_id`, stop sequences, penalties —
-//! fail with `model.unsupported_config` before any request is sent.
+//! `reasoning.encrypted_content` with `previous_response_id`, stop sequences, penalties, a
+//! `tool_choice` other than `auto` — fail with `model.unsupported_config` before any request
+//! is sent.
+//!
+//! # Request contract
+//!
+//! Chat Completions refuses stop sequences, penalties, `top_logprobs` and a `tool_choice`
+//! other than `auto` the same way. A `response_schema` is sent with `strict: true` only when
+//! every object in it lists all its properties in `required`, which Meta's strict mode demands;
+//! otherwise it is sent with `strict: false`, and `required` is never rewritten.
 //!
 //! # Beyond chat
 //!

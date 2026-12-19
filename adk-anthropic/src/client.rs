@@ -126,6 +126,8 @@ pub struct Anthropic {
     cached_headers: Arc<HeaderMap>,
     /// Whether `with_base_url` accepts `http://` to a non-loopback host.
     allow_insecure_http: bool,
+    /// Whether every HTTP error response is returned as `Error::Api`.
+    detailed_errors: bool,
 }
 
 impl std::fmt::Debug for Anthropic {
@@ -142,6 +144,7 @@ impl std::fmt::Debug for Anthropic {
             .field("reserve_capacity", &self.reserve_capacity)
             .field("cached_headers", &self.cached_headers)
             .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("detailed_errors", &self.detailed_errors)
             .finish()
     }
 }
@@ -351,6 +354,7 @@ impl Anthropic {
             reserve_capacity: 1.0 / 60.0,
             cached_headers,
             allow_insecure_http: false,
+            detailed_errors: false,
         })
     }
 
@@ -510,6 +514,22 @@ impl Anthropic {
         &self.base_url
     }
 
+    /// The Messages request body limit of this client's endpoint: 128 MB on the first-party
+    /// Claude API, 32 MB on any other base URL, since gateways and cloud platforms do not
+    /// share the first-party limit.
+    fn max_request_bytes(&self) -> usize {
+        let first_party = url::Url::parse(&self.base_url).ok().is_some_and(|url| {
+            url.host_str().is_some_and(|host| {
+                host.trim_end_matches('.').eq_ignore_ascii_case("api.anthropic.com")
+            })
+        });
+        if first_party {
+            crate::types::FIRST_PARTY_MAX_REQUEST_BYTES
+        } else {
+            crate::types::PLATFORM_MAX_REQUEST_BYTES
+        }
+    }
+
     /// Set a custom timeout for this client.
     ///
     /// The timeout bounds a whole non-streaming request, and the wait for the
@@ -596,6 +616,35 @@ impl Anthropic {
     /// This method allows you to specify how many times to retry failed requests.
     pub fn with_max_retries(mut self, max_retries: usize) -> Self {
         self.max_retries = max_retries;
+        self
+    }
+
+    /// Returns every HTTP error response as [`Error::Api`] when `detailed` is true.
+    ///
+    /// By default a response is mapped by status to `BadRequest`, `Authentication`,
+    /// `Permission`, `NotFound`, `Timeout`, `RateLimit`, `InternalServer` or
+    /// `ServiceUnavailable`, and all but `InternalServer` drop the request ID and the
+    /// API's `error.type`. With detailed errors every status keeps its status code,
+    /// `error_type`, message, request ID and `retry_after`. The request ID comes from the
+    /// `request-id` header, or from the body's `request_id` when the header is absent.
+    ///
+    /// The status predicates ([`Error::is_bad_request`], [`Error::is_rate_limit`], ...)
+    /// answer for `Error::Api` by status, and [`Error::is_retryable`] retries the same
+    /// statuses in both modes.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_anthropic::Anthropic;
+    ///
+    /// let client = Anthropic::new(Some("placeholder-api-key".to_string()))?
+    ///     .with_detailed_errors(true);
+    /// # let _ = client;
+    /// # Ok::<(), adk_anthropic::Error>(())
+    /// ```
+    #[must_use]
+    pub fn with_detailed_errors(mut self, detailed: bool) -> Self {
+        self.detailed_errors = detailed;
         self
     }
 
@@ -804,12 +853,12 @@ impl Anthropic {
     }
 
     /// Process API response errors and convert to our Error type
-    async fn process_error_response(response: Response) -> Error {
+    async fn process_error_response(&self, response: Response) -> Error {
         let status = response.status();
         let status_code = status.as_u16();
 
         // Get headers we might need for error processing
-        let request_id = response
+        let header_request_id = response
             .headers()
             .get("request-id")
             .or_else(|| response.headers().get("x-request-id"))
@@ -826,6 +875,7 @@ impl Anthropic {
         #[derive(Deserialize)]
         struct ErrorResponse {
             error: Option<ErrorDetail>,
+            request_id: Option<String>,
         }
 
         #[derive(Deserialize)]
@@ -861,6 +911,18 @@ impl Anthropic {
             .unwrap_or_else(|| error_body.clone());
         let error_param =
             parsed_error.as_ref().and_then(|e| e.error.as_ref()).and_then(|e| e.param.clone());
+        let request_id =
+            header_request_id.or_else(|| parsed_error.and_then(|error| error.request_id));
+
+        if self.detailed_errors {
+            return Error::Api {
+                status_code,
+                error_type,
+                message: error_message,
+                request_id,
+                retry_after,
+            };
+        }
 
         // Map HTTP status code to appropriate error type
         match status_code {
@@ -916,7 +978,7 @@ impl Anthropic {
             .map_err(|e| self.map_request_error(e))?;
 
         if !response.status().is_success() {
-            return Err(Self::process_error_response(response).await);
+            return Err(self.process_error_response(response).await);
         }
 
         response.json::<T>().await.map_err(|e| {
@@ -958,7 +1020,7 @@ impl Anthropic {
             .map_err(|e| self.map_request_error(e))?;
 
         if !response.status().is_success() {
-            return Err(Self::process_error_response(response).await);
+            return Err(self.process_error_response(response).await);
         }
         Ok(response)
     }
@@ -994,7 +1056,7 @@ impl Anthropic {
                 let response = request.send().await.map_err(|e| self.map_request_error(e))?;
                 let status = response.status().as_u16();
                 if status == 401 || status == 403 {
-                    return Err(Self::process_error_response(response).await);
+                    return Err(self.process_error_response(response).await);
                 }
                 // Reading the body returns the connection to the pool.
                 response.bytes().await.map_err(|e| self.map_request_error(e))?;
@@ -1022,7 +1084,7 @@ impl Anthropic {
         let response = request.send().await.map_err(|e| self.map_request_error(e))?;
 
         if !response.status().is_success() {
-            return Err(Self::process_error_response(response).await);
+            return Err(self.process_error_response(response).await);
         }
 
         response.json::<T>().await.map_err(|e| {
@@ -1099,7 +1161,7 @@ impl Anthropic {
         CLIENT_REQUESTS.click();
 
         // Validate parameters first
-        if let Err(err) = params.validate() {
+        if let Err(err) = params.validate_within(self.max_request_bytes()) {
             CLIENT_REQUEST_ERRORS.click();
             CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
             return Err(err);
@@ -1204,7 +1266,7 @@ impl Anthropic {
         CLIENT_REQUESTS.click();
 
         // Validate parameters first
-        if let Err(err) = params.validate() {
+        if let Err(err) = params.validate_within(self.max_request_bytes()) {
             CLIENT_REQUEST_ERRORS.click();
             CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
             return Err(err);
@@ -1307,7 +1369,7 @@ impl Anthropic {
     ) -> Result<ServerFallbackMessage> {
         let start = Instant::now();
         CLIENT_REQUESTS.click();
-        if let Err(error) = request.validate() {
+        if let Err(error) = request.validate_within(self.max_request_bytes()) {
             CLIENT_REQUEST_ERRORS.click();
             CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
             return Err(error);
@@ -1344,7 +1406,7 @@ impl Anthropic {
     ) -> Result<impl Stream<Item = Result<ServerFallbackStreamEvent>> + use<>> {
         let start = Instant::now();
         CLIENT_REQUESTS.click();
-        if let Err(error) = request.validate() {
+        if let Err(error) = request.validate_within(self.max_request_bytes()) {
             CLIENT_REQUEST_ERRORS.click();
             CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
             return Err(error);
@@ -1487,7 +1549,7 @@ impl Anthropic {
             .map_err(|e| self.map_request_error(e))?;
 
         if !response.status().is_success() {
-            return Err(Self::process_error_response(response).await);
+            return Err(self.process_error_response(response).await);
         }
 
         Ok(())
@@ -1565,7 +1627,7 @@ impl Anthropic {
                     .map_err(|e| self.map_request_error(e))?;
 
                 if !response.status().is_success() {
-                    return Err(Self::process_error_response(response).await);
+                    return Err(self.process_error_response(response).await);
                 }
 
                 let text = response.text().await.map_err(|e| {
@@ -1698,7 +1760,7 @@ impl Anthropic {
                         .map_err(|e| self.map_request_error(e))?;
 
                     if !response.status().is_success() {
-                        return Err(Self::process_error_response(response).await);
+                        return Err(self.process_error_response(response).await);
                     }
 
                     response.json::<FileObject>().await.map_err(|e| {
@@ -1921,6 +1983,7 @@ mod tests {
             reserve_capacity: 1.0 / 60.0,
             cached_headers: Arc::new(HeaderMap::new()),
             allow_insecure_http: false,
+            detailed_errors: false,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));
@@ -1959,6 +2022,7 @@ mod tests {
             reserve_capacity: 1.0 / 60.0,
             cached_headers: Arc::new(HeaderMap::new()),
             allow_insecure_http: false,
+            detailed_errors: false,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));
@@ -1995,6 +2059,7 @@ mod tests {
             reserve_capacity: 1.0 / 60.0,
             cached_headers: Arc::new(HeaderMap::new()),
             allow_insecure_http: false,
+            detailed_errors: false,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));
@@ -2032,6 +2097,7 @@ mod tests {
             reserve_capacity: 1.0 / 60.0,
             cached_headers: Arc::new(HeaderMap::new()),
             allow_insecure_http: false,
+            detailed_errors: false,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));
@@ -2240,6 +2306,58 @@ mod tests {
             .with_base_url("https://gateway.example.com/anthropic".to_string())
             .unwrap();
         assert_eq!(client.base_url, "https://gateway.example.com/anthropic");
+    }
+
+    #[test]
+    fn request_limit_is_128_mb_on_the_first_party_api_and_32_mb_elsewhere() {
+        for (base_url, limit) in [
+            ("https://api.anthropic.com", 128 * 1024 * 1024),
+            ("https://API.Anthropic.com./", 128 * 1024 * 1024),
+            ("https://gateway.example.com/anthropic", 32 * 1024 * 1024),
+            ("https://api.minimax.io/anthropic", 32 * 1024 * 1024),
+            ("https://api.anthropic.com.example.net", 32 * 1024 * 1024),
+            ("http://127.0.0.1:8080", 32 * 1024 * 1024),
+        ] {
+            let client = Anthropic::new_with_base_url("placeholder-api-key", base_url).unwrap();
+            assert_eq!(client.max_request_bytes(), limit, "{base_url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gateway_client_refuses_a_request_over_the_platform_limit_before_sending() {
+        use crate::types::{
+            Base64ImageSource, ContentBlock, ImageBlock, ImageMediaType, KnownModel, MessageParam,
+            MessageRole,
+        };
+
+        // Nothing serves this address, so any error other than validation means a send.
+        let client = Anthropic::new_with_base_url("placeholder-api-key", "http://127.0.0.1:9")
+            .unwrap()
+            .with_max_retries(0);
+        let image = ContentBlock::Image(ImageBlock::new_with_base64(Base64ImageSource::new(
+            "A".repeat(5 * 1024 * 1024),
+            ImageMediaType::Jpeg,
+        )));
+        let params = MessageCreateParams::simple(
+            MessageParam::new_with_blocks(vec![image; 8], MessageRole::User),
+            KnownModel::ClaudeSonnet46,
+        );
+        params.validate().expect("40 MB is within the first-party limit");
+
+        let error = client.send(params.clone()).await.expect_err("send exceeds 32 MB");
+        assert!(error.is_validation(), "{error}");
+        let Err(error) = client.stream(&params).await else {
+            panic!("stream exceeds 32 MB");
+        };
+        assert!(error.is_validation(), "{error}");
+        let request = ServerFallbackRequest::default_routing(params).unwrap();
+        let error =
+            client.send_with_server_fallbacks(request.clone()).await.expect_err("exceeds 32 MB");
+        assert!(error.is_validation(), "{error}");
+        let Err(error) = client.stream_with_server_fallbacks(&request).await else {
+            panic!("fallback stream exceeds 32 MB");
+        };
+        assert!(error.is_validation(), "{error}");
     }
 
     #[test]
@@ -2520,6 +2638,7 @@ mod tests {
             reserve_capacity: 1.0,
             cached_headers: Arc::new(HeaderMap::new()),
             allow_insecure_http: false,
+            detailed_errors: false,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));

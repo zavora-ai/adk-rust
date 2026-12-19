@@ -223,6 +223,8 @@ async fn settings_meta_rejects_fail_before_anything_is_sent() {
         ),
         (top_logprobs, true),
         (stop, false),
+        (muse_options(json!({ "tool_choice": "required" })), true),
+        (muse_options(json!({ "tool_choice": { "type": "function", "name": "lookup" } })), false),
     ];
     for (config, stream) in cases {
         let error = collect(&client, request(config.clone()), stream).await.unwrap_err();
@@ -249,6 +251,54 @@ async fn an_openai_namespace_is_not_sent_to_meta() {
     let body = sent_body(&server).await;
     assert!(body.get("tools").is_none(), "{body}");
     assert!(body.get("service_tier").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn text_format_is_strict_only_when_every_property_is_required() {
+    let schema = |required: Value| {
+        json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "card": {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]}
+            },
+            "required": required
+        })
+    };
+    // Every object is closed and `required` is sent as given; an optional `card` turns strict off.
+    let sent = |required: Value| {
+        json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "card": {
+                    "type": "object",
+                    "properties": {"x": {"type": "string"}},
+                    "required": ["x"],
+                    "additionalProperties": false
+                }
+            },
+            "required": required,
+            "additionalProperties": false
+        })
+    };
+    for (required, strict) in [(json!(["title", "card"]), true), (json!(["title"]), false)] {
+        let server = server_streaming(&meta_stream()).await;
+        let config = GenerateContentConfig {
+            response_schema: Some(schema(required.clone())),
+            ..Default::default()
+        };
+        collect(&client(&server), request(config), true).await.unwrap();
+        assert_eq!(
+            sent_body(&server).await["text"]["format"],
+            json!({
+                "type": "json_schema",
+                "name": "muse_spark_1_3",
+                "strict": strict,
+                "schema": sent(required)
+            })
+        );
+    }
 }
 
 #[test]
