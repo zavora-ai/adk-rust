@@ -2733,11 +2733,11 @@ mod tests {
         let sol = price("openai", "gpt-6.1-sol");
         assert_eq!(
             sol.rates_for(272_000, today()),
-            ModelRates::new(2.00, 10.00).with_cache_read(0.10)
+            ModelRates::new(2.00, 10.00).with_cache_read(0.10).with_cache_writes(2.50, 5.00)
         );
         assert_eq!(
             sol.rates_for(272_001, today()),
-            ModelRates::new(4.00, 15.00).with_cache_read(0.20)
+            ModelRates::new(4.00, 15.00).with_cache_read(0.20).with_cache_writes(5.00, 10.00)
         );
     }
 
