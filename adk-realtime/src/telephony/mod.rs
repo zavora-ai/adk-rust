@@ -9,6 +9,7 @@
 //! | [`CallAnswerer`] | Answers or declines an [`IncomingCall`] |
 //! | [`CallControl`] | Controls one live call: transfer, hang up, DTMF |
 //! | [`OutboundDialer`] | Places an outbound call |
+//! | [`CallProgress`] | A step of a call's progress a provider reports: ringing, answered, failed, DTMF |
 //! | [`hang_up_on_freeze`] | Hangs up a call when a governance kill switch freezes |
 //! | [`TransferCallTool`], [`EndCallTool`], [`SendDtmfTool`], [`PlaceCallTool`] | The call controls as `adk_core::Tool`s, so a model's request runs through the governed path |
 //!
@@ -18,8 +19,8 @@
 //! outbound calls reach only destinations the application configured: the model picks a
 //! destination by name and never supplies a number.
 //!
-//! Providers: `openai-sip` (OpenAI Realtime SIP, `openai::sip`) and `livekit-sip` (LiveKit
-//! SIP, [`livekit`] when enabled).
+//! Providers: `openai-sip` (OpenAI Realtime SIP, `openai::sip`), `openai-live` (GPT-Live SIP,
+//! `openai::live`), and `livekit-sip` (LiveKit SIP, `telephony::livekit`).
 
 #[cfg(feature = "livekit-sip")]
 pub mod livekit;
@@ -280,6 +281,42 @@ impl DtmfTones {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// A step of a call's progress, as a provider reports it, such as GPT-Live's `transport.*`
+/// events on a call's sideband.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_realtime::telephony::{CallProgress, DtmfTones};
+///
+/// let pressed = CallProgress::DtmfReceived { tones: DtmfTones::parse("5")? };
+/// assert_ne!(pressed, CallProgress::Answered);
+/// # Ok::<(), adk_realtime::RealtimeError>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CallProgress {
+    /// The callee's phone is ringing.
+    Ringing,
+    /// The callee answered.
+    Answered,
+    /// The call failed.
+    Failed {
+        /// The provider's code, such as `provider_invite_failed`.
+        code: Option<String>,
+    },
+    /// The far end pressed keys.
+    DtmfReceived {
+        /// The keys pressed.
+        tones: DtmfTones,
+    },
+    /// Tones the agent sent were played.
+    DtmfSent {
+        /// The tones played.
+        tones: DtmfTones,
+    },
 }
 
 /// What a provider can do on a live call.

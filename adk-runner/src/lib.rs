@@ -57,6 +57,7 @@
 //! - Run budgets, the spend ledger, tool policy, the kill switch, and audit records
 //! - Plugin hooks for every model and tool call (with the `plugins` feature)
 //! - Steering a running agent with [`Runner::steer`], screened like the run's own message
+//! - Delivering a long-running tool's late result with [`Runner::deliver_tool_result`]
 //!
 //! ## Feature flags
 //!
@@ -79,6 +80,7 @@ pub mod compaction;
 mod context;
 pub mod history;
 pub mod intra_compaction;
+mod late_results;
 mod launcher;
 pub mod prewarm;
 mod runner;
@@ -90,6 +92,7 @@ pub mod tool_concurrency;
 pub use builder::RunnerConfigBuilder;
 pub use context::{InvocationContext, MutableSession};
 pub use history::{ActivityGuard, HistoryControl, RewindTarget, SessionActivity};
+pub use late_results::DELIVER_NOT_PENDING_CODE;
 pub use launcher::Launcher;
 pub use prewarm::{Prewarm, PrewarmReport};
 pub use runner::{Runner, RunnerConfig, RunnerInvocation};

@@ -1127,7 +1127,9 @@ impl Llm for OpenAIResponsesClient {
             .flatten()
             .and_then(|tokens| i32::try_from(tokens).ok());
         let provider = self.provider_name.clone();
-        if provider.is_none() && audio_tokens.is_none() {
+        // Items the client runs become calls to the declared tools that run them (OA-D15).
+        let client_tools = super::client_calls::ClientTools::of(&request);
+        if provider.is_none() && audio_tokens.is_none() && client_tools.is_empty() {
             return self.generate(request, stream).await;
         }
         let responses = self.generate(request, stream).await.map_err(|error| match &provider {
@@ -1136,6 +1138,7 @@ impl Llm for OpenAIResponsesClient {
         })?;
         Ok(Box::pin(responses.map(move |item| match item {
             Ok(mut response) => {
+                client_tools.expose(&mut response);
                 // Opaque items replay only to the provider that decoded them.
                 if let Some(provider) = &provider {
                     responses_convert::own_opaque_items(&mut response, provider);

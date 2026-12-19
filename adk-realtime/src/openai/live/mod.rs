@@ -13,7 +13,11 @@
 //! | [`OpenAILiveModel`] | GPT-Live as a [`RealtimeModel`](crate::RealtimeModel); [`LiveSession`] implements [`RealtimeSession`](crate::RealtimeSession) |
 //! | [`LiveSessions::fork`], [`LiveSessions::reconnect`] | Continue a conversation: fork a stored session ([`ForkOptions`]), or seed a new one from a [`TranscriptBuffer`] ([`SessionContinuation`]); late delegation results go out with [`LiveSession::append_result`] |
 //! | [`LiveSessions::download_recording`] | A stored session's stereo WAV recording |
-//! | [`DelegationBridge`] | Runs each client delegation as a governed [`Runner`](adk_runner::Runner) run and speaks its verified result; [`DelegationHandler`] for a handler of your own |
+//! | [`LiveSessions::create_webrtc`] | Creates a WebRTC session for a browser from its SDP offer ([`WebRtcOffer`]), with what the browser may send limited by a [`DataChannelPolicy`], and standby after an idle timeout |
+//! | [`DecisionsBackend`], [`TranscriptTrigger`] | Decisions delegation and Decisions triggers on either transcript; each `decision.event` reads as a [`LiveDecision`] carrying an `adk_core::DecisionResponse`, and [`ForceDelegation`] forces a delegation once per utterance when a predicate passes a threshold |
+//! | [`incoming_live_call`], [`LiveSessions::accept_call`], [`LiveSessions::create_sip`] | SIP calls: inbound from the `live.transport.incoming` webhook, accept, decline, transfer and hang up; outbound through a [`SipTrunk`]; [`LiveSipCall`], [`LiveSipDialer`] and [`OpenAILiveModel`] implement the `telephony` traits, with DTMF and call progress on the sideband |
+//! | [`LiveSideband`] | The server's connection to a session a browser or a call carries: the same events and controls, the attach replay deduplicated, and [`LiveEvent::ReflectedAudio`] |
+//! | [`DelegationBridge`] | Runs each client delegation as a governed [`Runner`](adk_runner::Runner) run, with the camera frames Live sent ([`FrameAssembler`]) as image parts, and speaks its verified result; [`DelegationHandler`] for a handler of your own |
 //! | [`LiveMeter`] | Meters a session's active and standby time in the run's spend ledger and budget, with a receipt per commit |
 //! | [`estimate_tokens`] | The conservative estimate the 500-token append limit is checked against |
 //!
@@ -48,26 +52,44 @@
 
 mod config;
 mod continuation;
+mod decisions;
 mod delegation;
 mod events;
+mod frames;
 mod meter;
 mod realtime;
+mod rest;
 mod session;
+mod sideband;
+mod sip;
 mod tokens;
+mod webrtc;
 
 pub use config::{
     DEFAULT_MODEL, DEFAULT_VOICE, INPUT_MESSAGE_LIMIT, LiveAudioFormat, LiveConfig,
     LiveDelegationMode, LiveMessage, LiveRole, ResponsesBackend, Voice,
 };
 pub use continuation::{ForkOptions, SessionContinuation, TranscriptBuffer};
+pub use decisions::{
+    DEFAULT_DECISIONS_MODEL, DecisionsBackend, ForceDelegation, LiveDecision, TranscriptSource,
+    TranscriptTrigger,
+};
 pub use delegation::{DelegationBridge, DelegationContext, DelegationHandler};
-pub use events::{CloseReason, LiveContext, LiveDelegation, LiveEvent, LiveSessionInfo, LiveUsage};
+pub use events::{
+    AudioDirection, CloseReason, LiveContext, LiveDelegation, LiveEvent, LiveSessionInfo, LiveUsage,
+};
+pub use frames::{DelegationFrame, FrameAssembler};
 pub use meter::LiveMeter;
 pub use realtime::{OPENAI_LIVE_VOICES, OpenAILiveModel};
 pub use session::{LiveSession, LiveSessions};
+pub use sideband::LiveSideband;
+pub use sip::{
+    LIVE_SIP_PROVIDER, LiveSipCall, LiveSipDialer, SipCodec, SipTrunk, incoming_live_call,
+};
 pub use tokens::{
     APPEND_TOKEN_LIMIT, INPUT_TOKEN_LIMIT, INSTRUCTIONS_TOKEN_LIMIT, estimate_tokens,
 };
+pub use webrtc::{DATA_CHANNEL_LABEL, DataChannelPolicy, WebRtcAnswer, WebRtcOffer};
 
 /// The GPT-Live sessions endpoint.
 pub const OPENAI_LIVE_URL: &str = "wss://api.openai.com/v1/live/sessions";

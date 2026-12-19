@@ -29,6 +29,7 @@ Welcome to the official documentation for ADK-Rust (Agent Development Kit for Ru
 - [Model Providers](models/providers.md) - LLM integrations: Gemini, OpenAI, Anthropic, DeepSeek, Groq, Ollama
 - [Anthropic Client](models/anthropic.md) - `adk-anthropic`: the Messages API with streaming, thinking, prompt caching, and citations
 - [OpenAI Responses API](models/openai-responses.md) - The dedicated `/v1/responses` client
+- [OpenAI GPT-6](models/openai-gpt6.md) - Model selection, request shaping per model, and migration from GPT-5.6
 - [Gemini Interactions API](models/gemini-interactions.md) - The Beta Interactions client and its `GeminiModel` transport
 - [Gemini Decisions](models/gemini-decisions.md) - Calibrated answers to keyed yes-or-no, choice and score questions
 - [OpenCode Go and Zen](models/opencode.md) - Per-model routing across four wire APIs with conversation headers

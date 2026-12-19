@@ -297,6 +297,8 @@ HTTP only when the WebSocket failed before writing the request. `ResponsesTransp
 |---------------------|--------|
 | Output item the client does not model (a new type, `compaction`, `tool_search_*`, `*_output`) | An `adk_core::OpaqueItem` part, sent back unchanged when the model turn is replayed |
 | `x-adk-openai-tool` declaration | Sent as declared, never rewritten as a function tool |
+| `shell_call`, `apply_patch_call`, `computer_call`, `custom_tool_call`, client `tool_search_call`, `mcp_approval_request` | A `Part::FunctionCall` to the declared tool that runs it, after the item; its function response goes back as the matching `*_output` item or `mcp_approval_response` |
+| Long-running tool on a model with async tools | `async: true` on its declaration and its replayed `function_call`; its `adk_core::PendingToolResult` answer is left out until the late result goes on the same `call_id` |
 | `adk_core::ConfigChange` in a model turn | A `configuration_update` item in its place; left out for a model without updates or a truncating request |
 | `RequestOptions::compaction` | `context_management` (`Auto`), a trailing `compaction_trigger` (`OnDemand`), or nothing (`Standalone`, use `compact_history`) |
 | `persistent_reasoning` / `renew_reasoning_deadline` in the `openai` extension | `reasoning.experimental.persistent` with the `clock` tool and no effort; a renewing `configuration_update`; timing and reasoning items replay in order, and the latest deadline is in `provider_metadata` |

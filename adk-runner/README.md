@@ -19,6 +19,7 @@ Agent execution runtime for ADK-Rust.
 - **Services** — gives agents and tools the artifact service (scoped to the session), the memory service, and the request context
 - **Agent transfers** — runs transfer targets, enforcing each source agent's transfer restrictions
 - **Steering** — `Runner::steer` sends a screened message to a run in flight, which its agent takes at the next safe point
+- **Late tool results** — `Runner::deliver_tool_result` delivers a long-running tool's result under its call ID and runs the agent on it
 - **Prewarm** — `Runner::prewarm` opens the model's connection, starts the servers an agent starts on its first turn and reads the session before the first message, under the kill switch and a time budget
 - **Archived sessions** — a turn on a session archived with `SessionService::archive` fails with `session.archived` before anything is saved
 - **Governance** — the run's tool policy, kill switch, budgets, spend ledger, action ledger, approval store, and audit trail
@@ -155,6 +156,7 @@ In an ordinary agent tree, the runner checks every handoff — from a model's `t
 | Plugin `on_event` | Sees every event the run yields, including a `before_run` early exit, a cancelled run's answers to its calls in flight, and a budget stop event |
 | Cancellation | `Runner::interrupt(session_id)` stops a run; each call still in flight is answered `{"status": "outcome_unknown"}`, persisted, and yielded |
 | Steering | `Runner::steer(identity, content)` screens a message like the run's own and queues it on that run; an agent takes it after a tool step and the runner saves it as a user event, or its `SteerReceipt` returns it when the run ends first. `adk-surface`'s `send` and `steer` commands, `Kernel::steer` and the kernel's chat gateway call it for a message that arrives while a turn runs |
+| Late tool results | `Runner::deliver_tool_result(user_id, session_id, call_id, result)` finds the call's pending answer (`adk_core::PendingToolResult`), sends the result under the same call ID and tool name as the session's next message, and runs the agent on it; a call whose latest answer is not pending fails with `agent.deliver_tool_result.not_pending` |
 | Plugin `after_run` | Runs once for every run whose `before_run` ran, however it ends — including a consumer that drops the stream, whose calls in flight are answered outcome-unknown first. A durable attempt its worker drops writes nothing; the recovering worker finishes the run |
 | `Runner::close` | Closes every agent's toolsets through `Agent::close`, then the plugins |
 | `Runner::prewarm` | Calls `Agent::prewarm` on the root agent — `LlmAgent` opens its model's pooled connection with `Llm::prewarm`, a harness also starts its MCP servers — and with `Prewarm::session` reads the session, refusing an archived one; refused while frozen, stopped by `Prewarm::budget` (10 s by default); sends no prompt |
