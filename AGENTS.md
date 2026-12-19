@@ -361,22 +361,24 @@ Use current-generation models. Gemini 2.0 models were shut down on June 1, 2026.
 | Default / general | `gemini-3.8-flash` | Default in `adk-gemini` and `adk-model` |
 | Cost-efficient / high-volume | `gemini-3.5-flash-lite` | Fast routing and high-volume work |
 | Coding and agentic work | `gemini-4-hydrogen` | `gemini-4-neon` for harder tasks; both take `xhigh` thinking |
-| Advanced reasoning | `gemini-4-carbon` | Strongest reasoning model; `gemini-4-argon` is the efficient one |
+| Advanced reasoning | `gemini-4-carbon` | Strongest reasoning model |
 | Image generation | `gemini-nano-banana-2.1` | Native image output |
 | Live voice | `gemini-3.1-flash-live-preview` | Realtime audio and video; default in `adk-realtime` and `adk-model` |
-| Live voice, newer model | `gemini-3.8-live` | Built-in reasoning, no thinking level; tools declared `BLOCKING` |
-| Live voice with configurable reasoning | `gemini-3.8-live-extended-thinking` | `RealtimeConfig::with_thinking_level` (low, medium, high; ADK sends medium unless set); tools run non-blocking |
+| Live voice, 3.8 generation | `gemini-3.8-live` | Deprecated, `gemini-live-1` replaces it; built-in reasoning, no thinking level; tools declared `BLOCKING` |
+| Live voice with configurable reasoning | `gemini-3.8-live-extended-thinking` | Deprecated, `gemini-live-1` replaces it; `RealtimeConfig::with_thinking_level` (low, medium, high; ADK sends medium unless set); tools run non-blocking |
 
 **Avoid retired models:** `gemini-2.0-flash`, `gemini-2.0-flash-lite`,
-`gemini-3.1-flash-lite-preview`, `gemini-3-pro-preview`, and
-`gemini-2.5-computer-use-preview-10-2025`.
+`gemini-3.1-flash-lite-preview`, `gemini-3-pro-preview`,
+`gemini-2.5-computer-use-preview-10-2025`, and `gemini-3.1-flash-tts-preview` (shut down
+on December 18, 2026; `gemini-3.8-flash-tts` replaces it).
 
-**Avoid deprecated models:** `gemini-3.7-flash` (routed to `gemini-3.8-flash`),
-`gemini-3.5-flash` (routed to `gemini-3.6-flash`), `gemini-3.1-flash-image`,
-`gemini-3.1-flash-tts-preview` (shuts down on December 18, 2026; `gemini-3.8-flash-tts`
-replaces it), and `gemini-2.5-pro` / `gemini-2.5-flash` (from December 1, 2026 routed to
-`gemini-3.8-flash` and `gemini-3.5-flash-lite`). `adk-model/src/catalog.rs` lists every
-provider's deprecated and retired IDs.
+**Avoid deprecated models:** `gemini-4-argon` (routed to `gemini-4-carbon` since
+December 15, 2026), `gemini-3.7-flash` (routed to `gemini-3.8-flash`), `gemini-3.5-flash`
+(routed to `gemini-3.6-flash`), `gemini-3.1-flash-image`, `gemini-3.8-live` and
+`gemini-3.8-live-extended-thinking` (`gemini-live-1` replaces both), and `gemini-2.5-pro` /
+`gemini-2.5-flash` (from December 1, 2026 routed to `gemini-3.8-flash` and
+`gemini-3.5-flash-lite`). `adk-model/src/catalog.rs` lists every provider's deprecated and
+retired IDs.
 
 **Gemini 4 request rules:** all four models reject the `minimal` thinking level and
 explicit caching and take no `temperature`, `top_p` or `top_k`; `xhigh` runs on Neon and

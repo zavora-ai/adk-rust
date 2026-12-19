@@ -475,11 +475,15 @@ use adk_eval::CostTracker;
 
 fn main() {
     let tracker = CostTracker::new();
-    // gemini-3.8-flash: $0.00075 per 1K input tokens, $0.00375 per 1K output tokens.
-    let cost = tracker.compute_cost("gemini-3.8-flash", 2000, 800).unwrap();
-    assert!((cost - 0.0045).abs() < 1e-9);
+    // claude-sonnet-5-5: $0.002 per 1K input tokens, $0.01 per 1K output tokens.
+    let cost = tracker.compute_cost("claude-sonnet-5-5", 2000, 800).unwrap();
+    assert!((cost - 0.012).abs() < 1e-9);
 }
 ```
+
+`CostTracker::new()` prices with `adk_eval::pricing::default_pricing()`, which is
+`adk_model::pricing::PricingCatalog::standard()` at today's rates, less the models
+`adk_model::catalog` marks retired.
 
 `tracker.extract_metrics(&events, duration)` returns token counts, `cost_usd`, and latency from a
 run's events.

@@ -283,6 +283,9 @@ fn build(api_key: String) -> Result<OpenAIResponsesClient, adk_core::AdkError> {
 | Model | Catalog role |
 |-------|--------------|
 | `gpt-6.1-sol` | Default, balanced |
+| `gpt-6.3-astra` | Flagship |
+| `gpt-6.2-astra` | Flagship |
+| `gpt-6.2-sol` | Balanced |
 | `gpt-6-astra` | Flagship |
 | `gpt-6.1-terra` | Balanced |
 | `gpt-6-luna` | Economy |

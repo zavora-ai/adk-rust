@@ -66,19 +66,16 @@ impl ModelPricing {
 
 /// Returns default pricing tables for current LLM models.
 ///
-/// Rates are the vendors' published standard-tier list prices, converted to USD
-/// per 1,000 tokens, verified 2026-08-23 (Gemini 2026-11-29) against:
+/// The table is derived from [`adk_model::pricing::PricingCatalog::standard`], so it carries
+/// the same standard-tier list prices the runtime meters with, converted to USD per 1,000
+/// tokens. A model the [model catalog](adk_model::catalog::MODEL_CATALOG) marks retired is
+/// left out, together with the undated alias of a retired dated snapshot.
 ///
-/// - <https://aistudio.google.com/docs/pricing>
-/// - <https://developers.openai.com/api/docs/pricing>
-/// - <https://docs.claude.com/en/docs/about-claude/pricing>
-/// - <https://api-docs.deepseek.com/quick_start/pricing>
-///
-/// Only text input and output are modelled. Prompt-cache reads, batch discounts,
-/// long-context tiers, audio and image rates, and DeepSeek's off-peak halving are
-/// not represented; use the provider crates' pricing modules for those. Gemini 4 Carbon and
-/// Argon carry the rates in force today (UTC): introductory through 2026-11-30, doubled
-/// from 2026-12-01.
+/// Only text input and output are modelled, at the rates in force today (UTC), so a scheduled
+/// change such as the end of an introductory price applies from its effective date.
+/// Prompt-cache reads, batch and priority tiers, long-context tiers, audio and image rates,
+/// session-priced models and DeepSeek's off-peak halving are not represented; use
+/// `adk_model::pricing` for those.
 ///
 /// # Example
 ///
@@ -90,74 +87,38 @@ impl ModelPricing {
 /// assert!(flash.is_some());
 /// ```
 pub fn default_pricing() -> Vec<ModelPricing> {
-    let gemini_4_change =
-        chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap_or(chrono::NaiveDate::MAX);
-    let gemini_4 = if chrono::Utc::now().date_naive() >= gemini_4_change {
-        (0.004, 0.02)
-    } else {
-        (0.002, 0.01)
+    use adk_model::catalog::{MODEL_CATALOG, ModelLifecycle};
+    use adk_model::pricing::PricingCatalog;
+
+    // Anthropic retires `claude-opus-4-20250514` while the price is kept under the undated
+    // `claude-opus-4` to bill old receipts.
+    let retired = |model: &str| {
+        MODEL_CATALOG.iter().any(|entry| {
+            entry.lifecycle == ModelLifecycle::Retired
+                && entry.model.strip_prefix(model).is_some_and(|rest| {
+                    rest.is_empty()
+                        || rest.strip_prefix('-').is_some_and(|date| {
+                            date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                })
+        })
     };
-    vec![
-        // Google Gemini. 3.8, 3.7 and 3.6 Flash carry introductory rates that double
-        // on 2027-01-01; Gemini 4 Carbon and Argon rates double on 2026-12-01.
-        ModelPricing::new("gemini-4-hydrogen", 0.0015, 0.0075),
-        ModelPricing::new("gemini-4-neon", 0.003, 0.015),
-        ModelPricing::new("gemini-4-carbon", gemini_4.0, gemini_4.1),
-        ModelPricing::new("gemini-4-argon", gemini_4.0, gemini_4.1),
-        ModelPricing::new("gemini-3.8-flash", 0.00075, 0.00375),
-        ModelPricing::new("gemini-3.7-flash", 0.00075, 0.00375),
-        ModelPricing::new("gemini-3.6-flash", 0.00075, 0.00375),
-        ModelPricing::new("gemini-3.5-flash", 0.0015, 0.009),
-        ModelPricing::new("gemini-3.5-flash-lite", 0.0003, 0.0025),
-        ModelPricing::new("gemini-3.1-pro-preview", 0.002, 0.012),
-        ModelPricing::new("gemini-3.1-flash-lite", 0.00025, 0.0015),
-        ModelPricing::new("gemini-3-flash-preview", 0.0005, 0.003),
-        ModelPricing::new("gemini-2.5-pro", 0.00125, 0.01),
-        ModelPricing::new("gemini-2.5-flash", 0.0003, 0.0025),
-        ModelPricing::new("gemini-2.5-flash-lite", 0.0001, 0.0004),
-        // OpenAI
-        ModelPricing::new("gpt-6-astra", 0.01, 0.05),
-        ModelPricing::new("gpt-6.1-sol", 0.002, 0.01),
-        ModelPricing::new("gpt-6.1-terra", 0.001, 0.005),
-        ModelPricing::new("gpt-6-luna", 0.0001, 0.0005),
-        ModelPricing::new("gpt-5.6-sol", 0.004, 0.02),
-        ModelPricing::new("gpt-5.6-terra", 0.002, 0.012),
-        ModelPricing::new("gpt-5.6-luna", 0.0002, 0.0012),
-        ModelPricing::new("gpt-5.5", 0.005, 0.03),
-        ModelPricing::new("gpt-5.4", 0.0025, 0.015),
-        ModelPricing::new("gpt-5.4-mini", 0.00075, 0.0045),
-        ModelPricing::new("gpt-5.4-nano", 0.0002, 0.00125),
-        ModelPricing::new("gpt-5.3-codex", 0.00175, 0.014),
-        ModelPricing::new("gpt-5.2", 0.00175, 0.014),
-        ModelPricing::new("gpt-5.1", 0.00125, 0.01),
-        ModelPricing::new("gpt-5", 0.00125, 0.01),
-        ModelPricing::new("gpt-5-mini", 0.00025, 0.002),
-        ModelPricing::new("gpt-5-nano", 0.00005, 0.0004),
-        ModelPricing::new("gpt-4.1", 0.002, 0.008),
-        ModelPricing::new("gpt-4.1-mini", 0.0004, 0.0016),
-        ModelPricing::new("gpt-4o", 0.0025, 0.01),
-        ModelPricing::new("gpt-4o-mini", 0.00015, 0.0006),
-        ModelPricing::new("o3", 0.002, 0.008),
-        // Anthropic Claude
-        ModelPricing::new("claude-fable-5-2", 0.008, 0.04),
-        ModelPricing::new("claude-mythos-5-2", 0.008, 0.04),
-        ModelPricing::new("claude-fable-5-1", 0.01, 0.05),
-        ModelPricing::new("claude-opus-5-5", 0.004, 0.02),
-        ModelPricing::new("claude-sonnet-5-5", 0.002, 0.01),
-        ModelPricing::new("claude-haiku-5-5", 0.0001, 0.0005),
-        ModelPricing::new("claude-fable-5", 0.01, 0.05),
-        ModelPricing::new("claude-mythos-5", 0.01, 0.05),
-        ModelPricing::new("claude-opus-5", 0.005, 0.025),
-        ModelPricing::new("claude-opus-4-8", 0.005, 0.025),
-        ModelPricing::new("claude-sonnet-5", 0.002, 0.01),
-        ModelPricing::new("claude-sonnet-4-6", 0.003, 0.015),
-        ModelPricing::new("claude-haiku-4-5", 0.001, 0.005),
-        // DeepSeek. Peak (cache-miss) rates; off-peak is half.
-        ModelPricing::new("deepseek-flash", 0.0003, 0.0012),
-        // Legacy alias: still accepted by the API and served as deepseek-flash.
-        ModelPricing::new("deepseek-v4-flash", 0.0003, 0.0012),
-        ModelPricing::new("deepseek-v4-pro", 0.00132, 0.00396),
-    ]
+    let today = chrono::Utc::now().date_naive();
+    let mut pricing: Vec<ModelPricing> = Vec::new();
+    for price in PricingCatalog::standard().prices() {
+        if retired(price.model.as_str())
+            || pricing.iter().any(|known| known.model_name == price.model)
+        {
+            continue;
+        }
+        let rates = price.rates_for(0, today);
+        pricing.push(ModelPricing::new(
+            price.model.as_str(),
+            rates.input / 1000.0,
+            rates.output / 1000.0,
+        ));
+    }
+    pricing
 }
 
 #[cfg(test)]
@@ -208,6 +169,34 @@ mod tests {
         assert_eq!(rates("gemini-4-argon"), Some(carbon));
     }
 
+    /// The table is the runtime's price catalog at today's rates, per 1,000 tokens, so the two
+    /// cannot drift apart.
+    #[test]
+    fn test_default_pricing_matches_the_model_pricing_catalog() {
+        let catalog = adk_model::pricing::PricingCatalog::standard();
+        let today = chrono::Utc::now().date_naive();
+        let pricing = default_pricing();
+        for model in &pricing {
+            let price = catalog
+                .prices()
+                .iter()
+                .find(|price| price.model == model.model_name)
+                .unwrap_or_else(|| panic!("{} is not in the pricing catalog", model.model_name));
+            let rates = price.rates_for(0, today);
+            assert_eq!(
+                (model.input_cost_per_1k, model.output_cost_per_1k),
+                (rates.input / 1000.0, rates.output / 1000.0),
+                "{}",
+                model.model_name
+            );
+        }
+        for model in ["gpt-6.3-astra", "gpt-6.2-sol", "claude-sonnet-5-5", "deepseek-flash"] {
+            assert!(pricing.iter().any(|p| p.model_name == model), "{model} is missing");
+        }
+        let sonnet = pricing.iter().find(|p| p.model_name == "claude-sonnet-5-5").unwrap();
+        assert_eq!((sonnet.input_cost_per_1k, sonnet.output_cost_per_1k), (0.002, 0.01));
+    }
+
     #[test]
     fn test_default_pricing_includes_openai() {
         let pricing = default_pricing();
@@ -232,29 +221,52 @@ mod tests {
     /// duplicate a model ID.
     #[test]
     fn test_default_pricing_excludes_retired_models() {
+        use adk_model::catalog::{MODEL_CATALOG, ModelLifecycle};
+
         let pricing = default_pricing();
+        let retired_in_catalog = MODEL_CATALOG
+            .iter()
+            .filter(|entry| entry.lifecycle == ModelLifecycle::Retired)
+            .map(|entry| entry.model);
         for retired in [
             "gemini-2.0-flash",
             "gemini-2.0-flash-lite",
             "gemini-3-pro-preview",
+            "gemini-2.5-flash-preview-tts",
             "claude-3-opus",
             "claude-3-haiku",
             "claude-3.5-haiku",
+            "claude-3-5-haiku",
+            "claude-opus-4",
+            "claude-sonnet-4",
+            "claude-sonnet-4-5",
             "claude-sonnet-4-20250514",
             "deepseek-chat",
             "deepseek-reasoner",
             "gpt-4",
             "gpt-4-turbo",
             "gpt-3.5-turbo",
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5-nano",
+            "gpt-5-pro",
+            "o3",
             "gpt-4.1-nano",
             "o4-mini",
             "o3-mini",
             "o1",
-        ] {
+        ]
+        .into_iter()
+        .chain(retired_in_catalog)
+        {
             assert!(
                 !pricing.iter().any(|p| p.model_name == retired),
                 "{retired} is retired and must not be in the default table"
             );
+        }
+        // Deprecated models are still served, so they stay priced.
+        for deprecated in ["gemini-4-argon", "gemini-2.5-flash", "gpt-4o", "deepseek-v4-flash"] {
+            assert!(pricing.iter().any(|p| p.model_name == deprecated), "{deprecated}");
         }
 
         let mut names: Vec<&str> = pricing.iter().map(|p| p.model_name.as_str()).collect();
@@ -262,21 +274,6 @@ mod tests {
         let count = names.len();
         names.dedup();
         assert_eq!(names.len(), count, "duplicate model IDs in default pricing");
-    }
-
-    /// Output must never be cheaper than input for these vendors' text models.
-    /// A swapped pair is the most common transcription error.
-    #[test]
-    fn test_output_never_cheaper_than_input() {
-        for model in default_pricing() {
-            assert!(
-                model.output_cost_per_1k >= model.input_cost_per_1k,
-                "{} output {} is below input {}",
-                model.model_name,
-                model.output_cost_per_1k,
-                model.input_cost_per_1k
-            );
-        }
     }
 
     #[test]

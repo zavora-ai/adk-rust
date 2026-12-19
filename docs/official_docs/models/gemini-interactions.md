@@ -427,9 +427,9 @@ plus the deprecated `gemini-3.7-flash` and `gemini-3.5-flash`, whose endpoints r
 
 This is the transport's compatibility allowlist, not a recommendation list.
 New applications should start with `gemini-3.8-flash`. From 2026-12-01 the Gemini API routes
-`gemini-2.5-pro` to `gemini-3.8-flash` and `gemini-2.5-flash` to `gemini-3.5-flash-lite`, and
-`gemini-3.1-flash-tts-preview` shuts down on 2026-12-18
-([deprecations](https://aistudio.google.com/docs/deprecations)).
+`gemini-2.5-pro` to `gemini-3.8-flash` and `gemini-2.5-flash` to `gemini-3.5-flash-lite`, from
+2026-12-15 it routes `gemini-4-argon` to `gemini-4-carbon`, and `gemini-3.1-flash-tts-preview`
+shut down on 2026-12-18 ([deprecations](https://aistudio.google.com/docs/deprecations)).
 
 **Agent targets:**
 
