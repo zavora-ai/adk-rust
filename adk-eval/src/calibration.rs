@@ -15,10 +15,21 @@
 //! | `coverage` | The share of samples the threshold admits; 0.0 without a threshold |
 //!
 //! A binary answer is right when `p_true >= 0.5` matches its label; a choice or score answer
-//! when its most likely option or level is the label. Examples whose questions form different
-//! batches calibrate under different keys, so a threshold tuned on one batch shape never
-//! applies to another. [`CalibrationReport::write`] stores the thresholds found; nothing is
-//! stored until it is called, and a question without a threshold stays answered.
+//! when its most likely option or level is the label, and a boolean label names a boolean
+//! option. Every label is checked before the first request is sent, and an example whose
+//! request fails is listed in [`CalibrationReport::failed`] while the run goes on. Examples
+//! whose questions form different batches calibrate under different keys, so a threshold
+//! tuned on one batch shape never applies to another. [`CalibrationReport::write`] stores the
+//! thresholds found; nothing is stored until it is called, and a question without a threshold
+//! stays answered.
+//!
+//! The key holds the questions, not the instructions or the state: a threshold tuned under one
+//! set of instructions also applies under another. The model version is the receipt's served
+//! model, else the requested one; a provider that reports an alias, or no served model, keeps
+//! the key across a model update behind it, so pin dated model IDs and calibrate again when the
+//! model changes. The judges' requests come from
+//! [`LlmJudge::safety_request`](crate::LlmJudge::safety_request) and its siblings, so their
+//! questions can be calibrated too.
 //!
 //! # Example
 //!
@@ -66,6 +77,7 @@ use adk_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::error::is_refusal;
 use crate::{EvalError, Result};
 
 /// The accuracy a threshold must reach unless
@@ -266,13 +278,17 @@ impl CalibrationRun {
     /// Sends every example's request to the model, in order, and reports each labelled
     /// question.
     ///
+    /// Every label is checked before the first request is sent. A model error on one example
+    /// is recorded in [`CalibrationReport::failed`] and the run goes on, so the answers already
+    /// paid for are kept; a budget, spend-cap or kill-switch refusal ends the run.
+    ///
     /// # Errors
     ///
     /// Returns [`EvalError::ConfigError`] when the target accuracy is not above 0.0 and at most
     /// 1.0, the bin count is 0, or a label names no question of its request or does not fit the
     /// question's kind; [`EvalError::ScoringError`] when one question is answered with two
-    /// confidence kinds or readouts; and the model's error, as [`EvalError::Refused`] for a
-    /// budget, spend-cap or kill-switch refusal.
+    /// confidence kinds or readouts; [`EvalError::Refused`] for a budget, spend-cap or
+    /// kill-switch refusal; and the first example's error when every example sent fails.
     pub async fn run(&self) -> Result<CalibrationReport> {
         let reachable = self.target_accuracy > 0.0 && self.target_accuracy <= 1.0;
         if !reachable {
@@ -286,11 +302,9 @@ impl CalibrationRun {
                 "a calibration reliability curve needs at least one bin".to_string(),
             ));
         }
-        let mut gathered: Vec<Gathered> = Vec::new();
-        let mut positions: HashMap<ThresholdKey, usize> = HashMap::new();
         for (index, example) in self.examples.iter().enumerate() {
-            let questions = &example.request.questions;
             for (name, label) in &example.labels {
+                let questions = &example.request.questions;
                 let Some(question) = questions.iter().find(|question| &question.name == name)
                 else {
                     return Err(EvalError::ConfigError(format!(
@@ -307,10 +321,36 @@ impl CalibrationRun {
                     )));
                 }
             }
+        }
+        let mut gathered: Vec<Gathered> = Vec::new();
+        let mut positions: HashMap<ThresholdKey, usize> = HashMap::new();
+        let mut failed = Vec::new();
+        let mut first_error = None;
+        let mut answered = 0_usize;
+        for (index, example) in self.examples.iter().enumerate() {
             if example.labels.is_empty() {
                 continue;
             }
-            let response = self.model.decide(example.request.clone()).await?;
+            let questions = &example.request.questions;
+            let response = match self.model.decide(example.request.clone()).await {
+                Ok(response) => response,
+                Err(error) if is_refusal(&error) => return Err(EvalError::from(error)),
+                Err(error) => {
+                    tracing::warn!(
+                        calibration.example = index,
+                        error = %error,
+                        "calibration example failed; the run goes on"
+                    );
+                    failed.push(FailedExample {
+                        index,
+                        code: error.code.to_string(),
+                        message: error.to_string(),
+                    });
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            answered += 1;
             let keys = ThresholdKey::for_questions(questions, &response.receipt);
             for (question, key) in questions.iter().zip(keys) {
                 let Some(label) = example.labels.get(&question.name) else {
@@ -383,7 +423,12 @@ impl CalibrationRun {
                 }
             })
             .collect();
-        Ok(CalibrationReport { questions })
+        if answered == 0
+            && let Some(error) = first_error
+        {
+            return Err(EvalError::from(error));
+        }
+        Ok(CalibrationReport { questions, failed })
     }
 }
 
@@ -393,6 +438,9 @@ fn label_fits(kind: &QuestionKind, label: &CalibrationLabel) -> bool {
         (QuestionKind::Binary { .. }, CalibrationLabel::Binary(_)) => true,
         (QuestionKind::Choice { options, .. }, CalibrationLabel::Choice(label)) => {
             options.iter().any(|option| names_option(option, label))
+        }
+        (QuestionKind::Choice { options, .. }, CalibrationLabel::Binary(value)) => {
+            options.contains(&ChoiceKey::Bool(*value))
         }
         (QuestionKind::Score { levels, .. }, CalibrationLabel::Choice(label)) => {
             levels.iter().any(|level| level.label == *label)
@@ -418,6 +466,11 @@ fn is_correct(kind: &QuestionKind, answer: &Answer, label: &CalibrationLabel) ->
             let option = options.get(answer.most_likely()?)?;
             Some(names_option(option, label))
         }
+        (
+            QuestionKind::Choice { options, .. },
+            Answer::Choice { .. },
+            CalibrationLabel::Binary(expected),
+        ) => Some(*options.get(answer.most_likely()?)? == ChoiceKey::Bool(*expected)),
         (
             QuestionKind::Score { levels, .. },
             Answer::Score { .. },
@@ -496,6 +549,9 @@ fn choose_threshold(samples: &[Sample], target: f64, min_samples: u32) -> Option
 pub struct CalibrationReport {
     /// One entry per question key.
     pub questions: Vec<QuestionCalibration>,
+    /// The examples whose request failed, in run order; their labels count nowhere.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<FailedExample>,
 }
 
 impl CalibrationReport {
@@ -528,6 +584,23 @@ impl CalibrationReport {
     }
 }
 
+/// An example of a [`CalibrationRun`] whose request the model failed to answer.
+///
+/// # Example
+///
+/// See the [module documentation](self).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct FailedExample {
+    /// The example's position among the run's examples, from 0.
+    pub index: usize,
+    /// The error's code, such as `model.openai_decisions.api_error`.
+    pub code: String,
+    /// The error's message.
+    pub message: String,
+}
+
 /// The calibration of one question in one batch, answered by one model version.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -555,10 +628,12 @@ pub struct QuestionCalibration {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use adk_core::{
-        AnswerStatus, Confidence, DecisionOutcome, DecisionProfile, DecisionResponse,
-        InMemoryThresholdStore, NamedAnswer, NamedQuestion, Part, Receipt,
-        ThresholdedDecisionModel, async_trait,
+        AdkError, AnswerStatus, Confidence, DecisionOutcome, DecisionProfile, DecisionResponse,
+        ErrorCategory, ErrorComponent, InMemoryThresholdStore, NamedAnswer, NamedQuestion, Part,
+        Receipt, SPEND_LIMIT_EXCEEDED_CODE, ThresholdedDecisionModel, async_trait,
     };
 
     use super::*;
@@ -741,6 +816,163 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, EvalError::ConfigError(_)));
+    }
+
+    /// [`Stated`], except that the state `fail` fails the call and `refuse` is refused by a
+    /// spend cap; counts the calls it receives.
+    #[derive(Default)]
+    struct Flaky {
+        calls: AtomicUsize,
+    }
+
+    fn upstream_error() -> AdkError {
+        AdkError::model("upstream unavailable")
+    }
+
+    #[async_trait]
+    impl DecisionModel for Flaky {
+        fn name(&self) -> &str {
+            "flaky"
+        }
+
+        fn profile(&self) -> DecisionProfile {
+            DecisionProfile::new(Readout::Native)
+        }
+
+        async fn decide(&self, request: DecisionRequest) -> adk_core::Result<DecisionResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match request.state.iter().find_map(Part::text) {
+                Some("fail") => Err(upstream_error()),
+                Some("refuse") => Err(AdkError::new(
+                    ErrorComponent::Model,
+                    ErrorCategory::Forbidden,
+                    SPEND_LIMIT_EXCEEDED_CODE,
+                    "spend cap reached",
+                )),
+                _ => Stated.decide(request).await,
+            }
+        }
+    }
+
+    fn stated(text: &str) -> CalibrationExample {
+        let request = DecisionRequest::new("lab-1")
+            .with_state(Part::text_part(text))
+            .with_question(binary("command"));
+        CalibrationExample::new(request).with_label("command", true)
+    }
+
+    #[tokio::test]
+    async fn every_label_is_checked_before_the_first_call() {
+        let model = Arc::new(Flaky::default());
+        let mut examples = examples(&["command"]);
+        examples.push(CalibrationExample::new(request(0.9, &["command"])).with_label("cmd", true));
+
+        let error =
+            CalibrationRun::new(model.clone()).with_examples(examples).run().await.unwrap_err();
+
+        assert!(matches!(error, EvalError::ConfigError(_)), "{error}");
+        assert_eq!(model.calls.load(Ordering::SeqCst), 0, "no call is paid for before the check");
+    }
+
+    #[tokio::test]
+    async fn a_failed_example_is_recorded_and_the_run_goes_on() {
+        let model = Arc::new(Flaky::default());
+        let mut examples = examples(&["command"]);
+        examples.insert(3, stated("fail"));
+
+        let report = CalibrationRun::new(model.clone())
+            .with_examples(examples)
+            .with_min_samples(10)
+            .run()
+            .await
+            .unwrap();
+
+        assert_eq!(model.calls.load(Ordering::SeqCst), 26);
+        let error = upstream_error();
+        let failed =
+            FailedExample { index: 3, code: error.code.to_string(), message: error.to_string() };
+        assert_eq!(report.failed, vec![failed]);
+        let command = report.question("command").unwrap();
+        assert_eq!((command.samples, command.correct, command.unanswered), (25, 15, 0));
+        assert_eq!(command.threshold.as_ref().unwrap().min_confidence, 0.95);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_ends_the_run_and_a_run_with_no_answer_fails() {
+        let mut refused = examples(&["command"]);
+        refused.insert(2, stated("refuse"));
+        let model = Arc::new(Flaky::default());
+        let error =
+            CalibrationRun::new(model.clone()).with_examples(refused).run().await.unwrap_err();
+        assert!(error.is_refusal(), "{error}");
+        assert_eq!(model.calls.load(Ordering::SeqCst), 3, "nothing is sent after a refusal");
+
+        let error = CalibrationRun::new(Arc::new(Flaky::default()))
+            .with_examples([stated("fail"), stated("fail")])
+            .run()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, EvalError::AgentError(message) if message.contains("upstream unavailable")),
+            "{error}"
+        );
+    }
+
+    /// Answers every choice question with 0.9 on its first option.
+    struct First;
+
+    #[async_trait]
+    impl DecisionModel for First {
+        fn name(&self) -> &str {
+            "first"
+        }
+
+        fn profile(&self) -> DecisionProfile {
+            DecisionProfile::new(Readout::Native)
+        }
+
+        async fn decide(&self, request: DecisionRequest) -> adk_core::Result<DecisionResponse> {
+            let receipt = Receipt::new(&request.model, request.input_digest()).with_provider("lab");
+            let answers = request
+                .questions
+                .iter()
+                .map(|question| {
+                    let confidence = Confidence::new(0.9, ConfidenceKind::MaxProbability);
+                    let answer = Answer::choice(vec![0.9, 0.1]).unwrap();
+                    let status = AnswerStatus::answered(answer, confidence, Readout::Native);
+                    NamedAnswer::new(&question.name, status)
+                })
+                .collect();
+            Ok(DecisionResponse::new(DecisionOutcome::Answered, answers, receipt))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_boolean_label_names_a_boolean_option() {
+        let example = |label: serde_json::Value| {
+            let request = DecisionRequest::new("lab-1")
+                .with_state(Part::text_part("Send it now."))
+                .with_question(NamedQuestion::new(
+                    "act",
+                    "Should the assistant act?",
+                    QuestionKind::choice([true, false]),
+                ));
+            let label: CalibrationLabel = serde_json::from_value(label).unwrap();
+            CalibrationExample::new(request).with_label("act", label)
+        };
+
+        let report = CalibrationRun::new(Arc::new(First))
+            .with_examples([example(serde_json::json!(true)), example(serde_json::json!(false))])
+            .with_min_samples(1)
+            .run()
+            .await
+            .unwrap();
+
+        let act = report.question("act").unwrap();
+        assert_eq!((act.samples, act.correct, act.unanswered), (2, 1, 0));
+        let choice = QuestionKind::choice([true, false]);
+        assert!(!label_fits(&QuestionKind::choice(["yes", "no"]), &CalibrationLabel::Binary(true)));
+        assert!(label_fits(&choice, &CalibrationLabel::Binary(false)));
     }
 
     #[test]
