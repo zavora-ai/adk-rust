@@ -390,6 +390,9 @@ impl DecisionModel for SystemOneDecisionModel {
     }
 }
 
+/// A request body and, per question, why it was not sent (`None` when it was).
+type BodyAndSkips = (Map<String, Value>, Vec<Option<String>>);
+
 /// A System One request: `state`, `images` when any, and questions keyed by name. Returns the
 /// body and, per question, why it was not sent (`None` when it was).
 fn system_one_body(
@@ -398,7 +401,7 @@ fn system_one_body(
     shared: &str,
     state: String,
     images: Vec<String>,
-) -> Result<(Map<String, Value>, Vec<Option<String>>)> {
+) -> Result<BodyAndSkips> {
     let mut questions = Map::new();
     let mut skipped = Vec::with_capacity(request.questions.len());
     for question in &request.questions {
