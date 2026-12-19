@@ -5,7 +5,7 @@
 //! |---|---|---|---|
 //! | [`SystemOneDecisionModel::new`] | `POST {base}/systemone`: `state`, positional base64 `images`, questions keyed by name | `Native` unless set | [`ConfidenceKind::NormalizedEntropy`] |
 //! | [`SystemOneDecisionModel::vllm_decisions`] | vLLM's `POST {base}/decisions` in the OpenAI Decisions shape, text only, 1–64 questions | `LogprobReadout` unless set | [`ConfidenceKind::NormalizedEntropy`] |
-//! | [`LogprobDecisionModel`] | `POST {base}/chat/completions` with `logprobs` and `top_logprobs`, one call per question | `LogprobReadout` | [`ConfidenceKind::MaxProbability`] |
+//! | [`LogprobDecisionModel`] | `POST {base}/chat/completions` with `logprobs` and `top_logprobs`, one call per question | `LogprobReadout` | [`ConfidenceKind::ProviderDefined`]: the top label's share times the label mass |
 //!
 //! How [`SystemOneDecisionModel`] maps a [`DecisionRequest`]:
 //!
@@ -21,12 +21,24 @@
 //! | `DecisionOptions::extensions["systemone"]` or `["vllm"]` | top-level request fields, such as `keep_alive` | the same |
 //! | HTTP 501 | every question `Unavailable` | the same |
 //! | A question the response does not answer | `Unavailable` | the same |
-//! | A `refusal` answer | — | `Refused` |
+//! | A `refusal` answer | `Unavailable`, since System One signals refusal by omission and the profile declares none, unless [`with_profile`](SystemOneDecisionModel::with_profile) declares per-question refusal | `Refused` |
+//! | Choice probabilities | keyed by option | `[{value, probability}]` |
+//! | Score probabilities | keyed by zero-based level index, `"0"` lowest | `[{label, value, probability}]`, `value` the zero-based level index |
+//! | A successful response with no `answers` object or list, or not JSON | `model.systemone.response`, the call committed and its receipt attached | the same |
 //!
-//! A confidence is `1 - H(p) / ln(N)` over the answer's normalised probabilities, the System One
-//! definition, so the two endpoints report the same measure. Neither endpoint caches, takes an
-//! end-user identifier or offers priority processing, so `DecisionOptions::cache_key`,
-//! `end_user` and `priority` are not sent.
+//! A choice or score answer gives every option or level one probability, summing to 1 within
+//! 0.01; one with a missing, unknown or repeated entry, or a sum further off, is `Unavailable`,
+//! never renormalised, so a one-based server's scores are refused, not shifted.
+//!
+//! A binary, choice or score confidence is `1 - H(p) / ln(N)` over the answer's normalised
+//! probabilities ([`ConfidenceKind::NormalizedEntropy`]), the System One definition, so the two
+//! endpoints report the same measure. An extension answer keeps its `confidence`, else 0, as
+//! [`ConfidenceKind::ProviderDefined`]; 0 means the server reported none. Neither endpoint
+//! caches, takes an end-user identifier or offers priority processing, so
+//! `DecisionOptions::cache_key`, `end_user` and `priority` are not sent. Each attempt is bounded
+//! from sending to the last byte of the reply, 60 seconds unless `with_request_timeout` sets
+//! another, and an HTTP error whose `code` or `type` is `misalignment_policy_violation` or
+//! `cyber_policy` is a policy stop ([`AdkError::is_policy_stop`]).
 //!
 //! # Example
 //!
@@ -54,6 +66,7 @@ mod logprob;
 pub use logprob::{LOGPROB_LABEL_TOKENS_CODE, LabelStyle, LogprobDecisionModel};
 
 use std::fmt;
+use std::time::Duration;
 
 use adk_core::{
     AdkError, Answer, AnswerStatus, ChoiceKey, Confidence, ConfidenceKind, DECISION_PROFILE_CODE,
@@ -66,9 +79,11 @@ use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::decision_answers::{ReportedProbabilities, with_receipt};
+use crate::http_timeouts::DECISION_REQUEST_TIMEOUT;
 use crate::retry::{
-    RetryConfig, category_for_status_code, execute_with_retry, is_retryable_model_error,
-    parse_retry_after, with_retry_after,
+    POLICY_STOP_CODES, RetryConfig, category_for_status_code, execute_with_retry,
+    is_retryable_model_error, parse_retry_after, with_retry_after,
 };
 
 /// Provider key of System One extension questions and request fields.
@@ -139,6 +154,7 @@ pub struct SystemOneDecisionModel {
     api_key: Option<String>,
     profile: DecisionProfile,
     retry_config: RetryConfig,
+    request_timeout: Duration,
 }
 
 impl fmt::Debug for SystemOneDecisionModel {
@@ -149,6 +165,7 @@ impl fmt::Debug for SystemOneDecisionModel {
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("profile", &self.profile)
+            .field("request_timeout", &self.request_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -218,6 +235,7 @@ impl SystemOneDecisionModel {
             api_key: None,
             profile,
             retry_config: RetryConfig::default(),
+            request_timeout: DECISION_REQUEST_TIMEOUT,
         })
     }
 
@@ -244,6 +262,26 @@ impl SystemOneDecisionModel {
     /// Replaces the retry policy for transient HTTP failures.
     pub fn with_retry_config(mut self, retry_config: RetryConfig) -> Self {
         self.retry_config = retry_config;
+        self
+    }
+
+    /// Bounds each attempt, from sending the request to reading the last byte of the reply;
+    /// 60 seconds by default. An attempt that runs out fails with [`ErrorCategory::Timeout`]
+    /// and is retried under the retry policy.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::time::Duration;
+    ///
+    /// use adk_model::SystemOneDecisionModel;
+    ///
+    /// let model = SystemOneDecisionModel::new("http://localhost:8000/v1", "jev-1.16")?
+    ///     .with_request_timeout(Duration::from_secs(5));
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// ```
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
         self
     }
 }
@@ -277,17 +315,23 @@ impl DecisionModel for SystemOneDecisionModel {
         };
         if let Some(fields) = request.options.extensions.get(provider) {
             let Some(fields) = fields.as_object() else {
-                return Err(extension_error(format!(
-                    "the `{provider}` extension of the decision options is not a JSON object; \
-                     give its request fields as an object"
-                )));
+                return Err(extension_error(
+                    provider,
+                    format!(
+                        "the `{provider}` extension of the decision options is not a JSON \
+                         object; give its request fields as an object"
+                    ),
+                ));
             };
             for (key, value) in fields {
                 if body.contains_key(key) {
-                    return Err(extension_error(format!(
-                        "the `{provider}` extension sets `{key}`, which the decision backend \
+                    return Err(extension_error(
+                        provider,
+                        format!(
+                            "the `{provider}` extension sets `{key}`, which the decision backend \
                          builds from the request; set it through the request instead"
-                    )));
+                        ),
+                    ));
                 }
                 body.insert(key.clone(), value.clone());
             }
@@ -321,6 +365,16 @@ impl DecisionModel for SystemOneDecisionModel {
         };
         let body = Value::Object(body);
         let call = UsageCall::new(provider, model.clone());
+        let metered = |receipt: &Receipt| {
+            let units = UsageVector::new()
+                .with(UsageUnit::InputTokens, receipt.usage.input_text)
+                .with(UsageUnit::OutputTokens, receipt.usage.output_text);
+            let usage = MeteredUsage::new(units).with_receipt(receipt.clone());
+            match receipt.cost_micro_usd {
+                Some(cost) => usage.with_cost_micro_usd(cost),
+                None => usage,
+            }
+        };
         adk_core::meter_usage(call, async {
             let posted = execute_with_retry(&self.retry_config, is_retryable_model_error, || {
                 post_json(
@@ -330,16 +384,32 @@ impl DecisionModel for SystemOneDecisionModel {
                     &body,
                     provider,
                     request_id_header,
+                    self.request_timeout,
                 )
             })
             .await;
             let mut receipt = Receipt::new(&model, digest).with_provider(provider);
             let answers = match posted {
-                Ok(posted) => {
-                    let response: WireResponse =
-                        serde_json::from_str(&posted.text).map_err(|error| {
-                            response_error(provider, adk_core::json_error_summary(&error))
-                        })?;
+                // The server answered, so the call may be billed: a reply that cannot be read is
+                // committed with its receipt, not released.
+                Ok(Posted { body: Err(error), request_id }) => {
+                    if let Some(id) = request_id {
+                        receipt = receipt.with_request_id(id);
+                    }
+                    return Ok((Err(with_receipt(error, &receipt)), metered(&receipt)));
+                }
+                Ok(Posted { body: Ok(text), request_id }) => {
+                    if let Some(id) = request_id {
+                        receipt = receipt.with_request_id(id);
+                    }
+                    let response = match serde_json::from_str::<WireResponse>(&text) {
+                        Ok(response) => response,
+                        Err(error) => {
+                            let error =
+                                response_error(provider, adk_core::json_error_summary(&error));
+                            return Ok((Err(with_receipt(error, &receipt)), metered(&receipt)));
+                        }
+                    };
                     let mut usage = ModalityUsage::default();
                     if let Some(wire) = &response.usage {
                         usage.input_text = wire.input_tokens.unwrap_or(0);
@@ -354,10 +424,15 @@ impl DecisionModel for SystemOneDecisionModel {
                     if let Some(served) = response.model.filter(|served| !served.is_empty()) {
                         receipt = receipt.with_served_model(served);
                     }
-                    if let Some(id) = posted.request_id {
-                        receipt = receipt.with_request_id(id);
+                    if !(response.answers.is_object() || response.answers.is_array()) {
+                        let error = response_error(
+                            provider,
+                            "it has no `answers` object or list; the server may have answered \
+                             an error with a success status",
+                        );
+                        return Ok((Err(with_receipt(error, &receipt)), metered(&receipt)));
                     }
-                    read_answers(&request, &skipped, &response.answers, self.profile.readout)
+                    read_answers(&request, &skipped, &response.answers, &self.profile)
                 }
                 // vLLM answers 501 for a model it cannot read decisions from; nothing ran.
                 Err(error) if error.details.upstream_status_code == Some(501) => {
@@ -377,16 +452,10 @@ impl DecisionModel for SystemOneDecisionModel {
                 }
                 Err(error) => return Err(error),
             };
-            let units = UsageVector::new()
-                .with(UsageUnit::InputTokens, receipt.usage.input_text)
-                .with(UsageUnit::OutputTokens, receipt.usage.output_text);
-            let mut usage = MeteredUsage::new(units).with_receipt(receipt.clone());
-            if let Some(cost) = receipt.cost_micro_usd {
-                usage = usage.with_cost_micro_usd(cost);
-            }
-            Ok((DecisionResponse::new(DecisionOutcome::Answered, answers, receipt), usage))
+            let usage = metered(&receipt);
+            Ok((Ok(DecisionResponse::new(DecisionOutcome::Answered, answers, receipt)), usage))
         })
-        .await
+        .await?
     }
 }
 
@@ -584,7 +653,7 @@ fn read_answers(
     request: &DecisionRequest,
     skipped: &[Option<String>],
     answers: &Value,
-    readout: Readout,
+    profile: &DecisionProfile,
 ) -> Vec<NamedAnswer> {
     request
         .questions
@@ -604,18 +673,31 @@ fn read_answers(
                 (None, None) => {
                     AnswerStatus::unavailable(format!("the server returned no answer to `{name}`"))
                 }
-                (None, Some(answer)) => read_answer(question, answer, readout),
+                (None, Some(answer)) => read_answer(question, answer, profile),
             };
             NamedAnswer::new(name, status)
         })
         .collect()
 }
 
-/// Reads one answer by its question's kind. A probability the server leaves out counts as 0; an
-/// answer that makes no probability vector is `Unavailable`.
-fn read_answer(question: &NamedQuestion, answer: &Value, readout: Readout) -> AnswerStatus {
+/// Reads one answer by its question's kind. An answer whose probabilities leave out an option or
+/// level, name one the question does not have, or do not sum to 1 is `Unavailable`.
+fn read_answer(
+    question: &NamedQuestion,
+    answer: &Value,
+    profile: &DecisionProfile,
+) -> AnswerStatus {
+    let readout = profile.readout;
     if answer.get("type").and_then(Value::as_str) == Some("refusal") {
-        return AnswerStatus::refused("the model declined to answer this question");
+        // A refusal is only an answer status the profile declares; otherwise it is no answer.
+        return if profile.per_question_refusal {
+            AnswerStatus::refused("the model declined to answer this question")
+        } else {
+            AnswerStatus::unavailable(
+                "the server refused this question, and the backend's profile declares no \
+                 per-question refusal",
+            )
+        };
     }
     let probabilities = answer.get("probabilities");
     let read = match &question.kind {
@@ -626,48 +708,39 @@ fn read_answer(question: &NamedQuestion, answer: &Value, readout: Readout) -> An
             .ok_or_else(|| "the answer carries no probability".to_string())
             .and_then(|p_true| Answer::binary(p_true).map_err(|error| error.message)),
         QuestionKind::Choice { options, .. } => {
-            let weights = options
-                .iter()
-                .map(|option| {
-                    let probability = match probabilities {
-                        Some(Value::Object(map)) => map.get(&option.to_string()),
-                        Some(Value::Array(entries)) => {
-                            let value = serde_json::to_value(option).unwrap_or(Value::Null);
-                            entries
-                                .iter()
-                                .find(|entry| entry.get("value") == Some(&value))
-                                .and_then(|entry| entry.get("probability"))
-                        }
-                        _ => None,
-                    };
-                    probability.and_then(Value::as_f64).unwrap_or(0.0)
-                })
-                .collect();
-            Answer::choice(weights).map_err(|error| error.message)
+            // Each entry goes to the option its key (System One) or `value` (vLLM) names.
+            let index_of = |key: &Value| {
+                options
+                    .iter()
+                    .position(|option| {
+                        serde_json::to_value(option).is_ok_and(|value| &value == key)
+                            || key.as_str() == Some(option.to_string().as_str())
+                    })
+                    .unwrap_or(options.len())
+            };
+            reported(probabilities, options.len(), |key, entry| match entry {
+                Some(entry) => index_of(entry.get("value").unwrap_or(&Value::Null)),
+                None => index_of(&Value::String(key.to_string())),
+            })
+            .and_then(|weights| Answer::choice(weights).map_err(|error| error.message))
         }
         QuestionKind::Score { levels, .. } => {
-            let weights = levels
-                .iter()
-                .enumerate()
-                .map(|(index, level)| {
-                    let probability = match probabilities {
-                        Some(Value::Object(map)) => map.get(&index.to_string()),
-                        Some(Value::Array(entries)) => entries
-                            .iter()
-                            .find(|entry| match entry.get("value").and_then(Value::as_u64) {
-                                Some(value) => value == index as u64,
-                                None => {
-                                    entry.get("label").and_then(Value::as_str)
-                                        == Some(level.label.as_str())
-                                }
-                            })
-                            .and_then(|entry| entry.get("probability")),
-                        _ => None,
-                    };
-                    probability.and_then(Value::as_f64).unwrap_or(0.0)
-                })
-                .collect();
-            Answer::score(weights).map_err(|error| error.message)
+            // Each entry goes to the level its zero-based index key (System One), or its `value`
+            // index, else its `label` (vLLM), names.
+            reported(probabilities, levels.len(), |key, entry| {
+                let index = match entry {
+                    Some(entry) => match entry.get("value").and_then(Value::as_u64) {
+                        Some(value) => usize::try_from(value).ok(),
+                        None => entry
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .and_then(|label| levels.iter().position(|level| level.label == label)),
+                    },
+                    None => key.parse().ok(),
+                };
+                index.unwrap_or(levels.len())
+            })
+            .and_then(|weights| Answer::score(weights).map_err(|error| error.message))
         }
         QuestionKind::Extension { .. } => {
             let value = answer.get("confidence").and_then(Value::as_f64).unwrap_or(0.0);
@@ -700,6 +773,39 @@ fn read_answer(question: &NamedQuestion, answer: &Value, readout: Readout) -> An
             ))
         }
     }
+}
+
+/// The probabilities of a question with `len` options or levels, from a map keyed by option or
+/// level (System One) or a list of entries (vLLM). `index` places a map key, or a list entry,
+/// at its option or level; `len` for one the question does not have.
+fn reported(
+    probabilities: Option<&Value>,
+    len: usize,
+    index: impl Fn(&str, Option<&Value>) -> usize,
+) -> std::result::Result<Vec<f64>, String> {
+    let probability = |value: Option<&Value>, key: &str| {
+        value.and_then(Value::as_f64).ok_or_else(|| format!("`{key}` has no numeric probability"))
+    };
+    let mut weights = ReportedProbabilities::new(len);
+    match probabilities {
+        Some(Value::Object(map)) => {
+            for (key, value) in map {
+                weights.set(index(key, None), probability(Some(value), key)?, key)?;
+            }
+        }
+        Some(Value::Array(entries)) => {
+            for entry in entries {
+                let key = entry.to_string();
+                weights.set(
+                    index(&key, Some(entry)),
+                    probability(entry.get("probability"), &key)?,
+                    &key,
+                )?;
+            }
+        }
+        _ => return Err("the answer carries no probabilities".to_string()),
+    }
+    weights.finish()
 }
 
 /// `1 - H(p) / ln(N)`: 1 when one outcome holds all the probability, 0 when it is spread evenly.
@@ -755,7 +861,7 @@ fn split_parts(parts: &[Part], provider: &str, images: bool) -> Result<(String, 
         return Err(AdkError::new(
             ErrorComponent::Model,
             ErrorCategory::InvalidInput,
-            "model.systemone.unsupported_part",
+            DECISION_PROFILE_CODE,
             format!(
                 "the {provider} decision backend takes {accepted} as state and instructions, and \
                  the request carries {refused}; describe it in text"
@@ -766,16 +872,17 @@ fn split_parts(parts: &[Part], provider: &str, images: bool) -> Result<(String, 
     Ok((texts.join("\n\n"), encoded))
 }
 
-/// The body of a successful response and the request id the server reported in a header.
+/// The body of a successful response, or why it could not be read, and the request id the
+/// server reported in a header.
 struct Posted {
-    text: String,
+    body: Result<String>,
     request_id: Option<String>,
 }
 
-/// Posts `body` as JSON to `url`.
+/// Posts `body` as JSON to `url`, bounding the attempt by `timeout`.
 ///
 /// A status other than success is an error with the upstream status, the request id and any
-/// `Retry-After` delay, categorised for the retry policy.
+/// `Retry-After` delay, categorised for the retry policy; a safety stop is a policy stop.
 async fn post_json(
     client: &reqwest::Client,
     url: &str,
@@ -783,8 +890,9 @@ async fn post_json(
     body: &Value,
     provider: &str,
     request_id_header: &str,
+    timeout: Duration,
 ) -> Result<Posted> {
-    let mut builder = client.post(url).json(body);
+    let mut builder = client.post(url).timeout(timeout).json(body);
     if let Some(key) = api_key {
         builder = builder.bearer_auth(key);
     }
@@ -813,6 +921,29 @@ async fn post_json(
             .and_then(parse_retry_after);
         let text = response.text().await.unwrap_or_default();
         let status_code = status.as_u16();
+        let parsed = serde_json::from_str::<Value>(&text).ok();
+        // A safety stop (`misalignment_policy_violation`, `cyber_policy`) is final: never
+        // retried, never failed over.
+        if let Some(policy) = ["/error/code", "/error/type"]
+            .into_iter()
+            .filter_map(|pointer| parsed.as_ref()?.pointer(pointer)?.as_str())
+            .find(|code| POLICY_STOP_CODES.contains(code))
+        {
+            let error = AdkError::policy_stop(
+                provider,
+                policy,
+                format!(
+                    "the {provider} decision endpoint stopped the request under its {policy} \
+                     safety policy; a policy stop is final, so review the request with an \
+                     operator before sending it again"
+                ),
+            )
+            .with_upstream_status(status_code);
+            return Err(match request_id {
+                Some(id) => error.with_request_id(id),
+                None => error,
+            });
+        }
         let mut error = AdkError::new(
             ErrorComponent::Model,
             category_for_status_code(status_code),
@@ -829,8 +960,8 @@ async fn post_json(
         }
         return Err(with_retry_after(error, retry_after));
     }
-    let text = response.text().await.map_err(|error| response_error(provider, error))?;
-    Ok(Posted { text, request_id })
+    let body = response.text().await.map_err(|error| response_error(provider, error));
+    Ok(Posted { body, request_id })
 }
 
 /// A response that could not be read.
@@ -844,13 +975,14 @@ fn response_error(provider: &str, detail: impl fmt::Display) -> AdkError {
     .with_provider(provider)
 }
 
-fn extension_error(message: String) -> AdkError {
+fn extension_error(provider: &str, message: String) -> AdkError {
     AdkError::new(
         ErrorComponent::Model,
         ErrorCategory::InvalidInput,
         "model.systemone.extension_conflict",
         message,
     )
+    .with_provider(provider)
 }
 
 #[derive(Deserialize)]
@@ -908,7 +1040,7 @@ mod tests {
             let error = split_parts(&[refused], "systemone", false).unwrap_err();
             assert_eq!(
                 (error.code, error.category),
-                ("model.systemone.unsupported_part", ErrorCategory::InvalidInput)
+                (DECISION_PROFILE_CODE, ErrorCategory::InvalidInput)
             );
         }
     }
@@ -935,24 +1067,70 @@ mod tests {
             "How urgent?",
             QuestionKind::score([ScoreLevel::new("low"), "medium".into(), "high".into()]),
         );
-        let keyed = json!({ "type": "score", "probabilities": { "2": 0.5, "0": 0.5 } });
+        let keyed = json!({ "type": "score", "probabilities": { "2": 0.5, "0": 0.4, "1": 0.1 } });
         let listed = json!({
             "type": "score",
             "probabilities": [
                 { "label": "high", "value": 2, "probability": 0.5 },
-                { "label": "low", "value": 0, "probability": 0.5 }
+                { "label": "medium", "probability": 0.1 },
+                { "label": "low", "value": 0, "probability": 0.4 }
             ]
         });
-        let expected = Answer::score(vec![0.5, 0.0, 0.5]).unwrap();
+        let expected = Answer::score(vec![0.4, 0.1, 0.5]).unwrap();
+        let profile = DecisionProfile::new(Readout::Native);
         for answer in [keyed, listed] {
-            let status = read_answer(&question, &answer, Readout::Native);
+            let status = read_answer(&question, &answer, &profile);
             assert_eq!(status.answer(), Some(&expected));
             assert_eq!(
                 status.confidence().map(|c| c.kind),
                 Some(ConfidenceKind::NormalizedEntropy)
             );
         }
-        let empty = read_answer(&question, &json!({ "type": "score" }), Readout::Native);
+        let empty = read_answer(&question, &json!({ "type": "score" }), &profile);
         assert!(matches!(empty, AnswerStatus::Unavailable { .. }), "{empty:?}");
+    }
+
+    #[test]
+    fn missing_unknown_and_shifted_keys_are_unavailable() {
+        let profile = DecisionProfile::new(Readout::Native);
+        let choice =
+            NamedQuestion::new("team", "Which team?", QuestionKind::choice(["billing", "support"]));
+        let score =
+            NamedQuestion::new("urgency", "How urgent?", QuestionKind::score(["a", "b", "c"]));
+        for (question, probabilities) in [
+            (&choice, json!({ "billing": 0.3 })),
+            (&choice, json!({ "billing": 0.1, "support": 0.1, "refund": 0.8 })),
+            (
+                &choice,
+                json!([{ "value": "billing", "probability": 0.5 }, { "value": "billing", "probability": 0.5 }]),
+            ),
+            (&score, json!({ "0": 0.5, "2": 0.5 })),
+            // A one-based server: level 3 does not exist and level 0 is missing.
+            (&score, json!({ "1": 0.2, "2": 0.3, "3": 0.5 })),
+        ] {
+            let status = read_answer(
+                question,
+                &json!({ "type": "choice", "probabilities": probabilities }),
+                &profile,
+            );
+            assert!(
+                matches!(status, AnswerStatus::Unavailable { .. }),
+                "{probabilities} {status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_refused_only_where_the_profile_declares_it() {
+        let question = NamedQuestion::new("ok", "Is it fine?", QuestionKind::binary());
+        let refusal = json!({ "type": "refusal", "name": "ok" });
+        let status = read_answer(&question, &refusal, &DecisionProfile::new(Readout::Native));
+        assert!(matches!(status, AnswerStatus::Unavailable { .. }), "{status:?}");
+        let status = read_answer(
+            &question,
+            &refusal,
+            &DecisionProfile::new(Readout::LogprobReadout).with_per_question_refusal(true),
+        );
+        assert!(matches!(status, AnswerStatus::Refused { .. }), "{status:?}");
     }
 }

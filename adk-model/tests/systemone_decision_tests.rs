@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use adk_core::conformance::DecisionModelHarness;
 use adk_core::{
-    Answer, AnswerStatus, ConfidenceKind, DECISION_PROFILE_CODE, DecisionModel, DecisionOptions,
-    DecisionOutcome, DecisionRequest, InMemoryReceiptSink, ModelCallScope, NamedQuestion, Part,
-    QuestionKind, Readout,
+    Answer, AnswerStatus, BudgetTracker, ConfidenceKind, DECISION_PROFILE_CODE, DecisionModel,
+    DecisionOptions, DecisionOutcome, DecisionRequest, ErrorCategory, InMemoryReceiptSink,
+    ModelCallScope, NamedQuestion, Part, QuestionKind, Readout, RunBudget, UsageUnit,
 };
 use adk_model::retry::RetryConfig;
 use adk_model::{
@@ -18,7 +18,7 @@ use adk_model::{
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 const SYSTEM_ONE_MODEL: &str = "jev-1.16";
 const VLLM_MODEL: &str = "Qwen/Qwen3.5-9B";
@@ -561,8 +561,9 @@ async fn logprob_asks_one_question_per_call_and_softmaxes_label_tokens() {
     let (a, b) = ((-1.8_f64).exp(), (-0.2_f64).exp());
     assert_eq!(team.answer(), Some(&Answer::choice(vec![a, b]).unwrap()));
     let confidence = team.confidence().unwrap();
-    assert_eq!(confidence.kind, ConfidenceKind::MaxProbability);
-    // The top label's share times the label mass: the probability of ` B` itself.
+    // The top label's share times the label mass, the probability of ` B` itself: not the
+    // answer's top probability, so not `MaxProbability`.
+    assert_eq!(confidence.kind, ConfidenceKind::ProviderDefined);
     assert!((confidence.value - b).abs() < 1e-9, "{confidence:?}");
     assert_eq!(team.readout(), Some(Readout::LogprobReadout));
     assert_eq!(
@@ -573,6 +574,182 @@ async fn logprob_asks_one_question_per_call_and_softmaxes_label_tokens() {
         ),
         (Some(VLLM_MODEL), Some("chatcmpl-9"), 80)
     );
+    // An open model's vendor is unknown, so the provider is the backend's own name.
+    assert_eq!(response.receipt.provider.as_deref(), Some("logprob"));
+}
+
+#[tokio::test]
+async fn logprob_refuses_non_ascii_labels_and_too_many_questions_before_sending() {
+    let server = chat_server(completion("yes", &[("yes", -0.1)])).await;
+    let model = logprob_model(&server).with_label_style(LabelStyle::Names);
+    let request = DecisionRequest::new(VLLM_MODEL).with_question(NamedQuestion::new(
+        "q",
+        "Which season?",
+        QuestionKind::choice(["été", "hiver"]),
+    ));
+    assert_eq!(model.decide(request).await.unwrap_err().code, LOGPROB_LABEL_TOKENS_CODE);
+
+    let mut request = DecisionRequest::new(VLLM_MODEL);
+    for index in 0..65 {
+        request = request.with_question(NamedQuestion::new(
+            format!("q{index}"),
+            "Is it?",
+            QuestionKind::binary(),
+        ));
+    }
+    assert_eq!(model.decide(request).await.unwrap_err().code, DECISION_PROFILE_CODE);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn logprob_holds_every_call_against_the_budget() {
+    let server = chat_server(completion("yes", &[("yes", -0.1)])).await;
+    let tracker = Arc::new(BudgetTracker::new(RunBudget::new().max_units(UsageUnit::Requests, 2)));
+    let scope = ModelCallScope::new().with_budget(tracker);
+
+    // Three questions are three calls, over a two-request cap.
+    let error = scope.within(logprob_model(&server).decide(ticket_request(VLLM_MODEL))).await;
+
+    assert!(error.is_err(), "{error:?}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// Answers every chat completion with label tokens, except the one asking `forbidden`, which a
+/// safety stop or an authentication failure answers.
+struct OneForbidden {
+    forbidden: &'static str,
+    response: ResponseTemplate,
+}
+
+impl Respond for OneForbidden {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let prompt = body["messages"][0]["content"].as_str().unwrap_or_default();
+        if prompt.contains(self.forbidden) {
+            return self.response.clone();
+        }
+        ResponseTemplate::new(200).set_body_json(completion(
+            "yes",
+            &[("yes", -0.1), ("no", -2.5), ("A", -3.0), ("0", -4.0)],
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_policy_stop_or_auth_failure_on_one_call_fails_the_request() {
+    let cases = [
+        (
+            ResponseTemplate::new(403).set_body_json(json!({
+                "error": { "message": "stopped", "type": "invalid_request_error", "code": "cyber_policy" }
+            })),
+            None,
+        ),
+        (
+            ResponseTemplate::new(401)
+                .set_body_json(json!({ "error": { "message": "bad key", "code": "invalid_api_key" } })),
+            Some(ErrorCategory::Unauthorized),
+        ),
+    ];
+    for (response, category) in cases {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(OneForbidden { forbidden: "Which team", response })
+            .mount(&server)
+            .await;
+        let sink = Arc::new(InMemoryReceiptSink::new());
+
+        let error = ModelCallScope::new()
+            .with_receipt_sink(sink.clone())
+            .within(logprob_model(&server).with_concurrency(1).decide(ticket_request(VLLM_MODEL)))
+            .await
+            .unwrap_err();
+
+        match category {
+            None => assert!(error.is_policy_stop(), "{error:?}"),
+            Some(category) => assert_eq!(error.category, category, "{error:?}"),
+        }
+        // The question answered before the failure is committed, and its receipt attached.
+        assert_eq!(error.details.metadata["receipts"][0]["provider"], json!("logprob"));
+        assert_eq!(sink.receipts().await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_successful_reply_that_cannot_be_read_is_committed_with_its_receipt() {
+    for body in [
+        ResponseTemplate::new(200).set_body_string("<html>gateway</html>"),
+        ResponseTemplate::new(200).set_body_json(
+            json!({ "error": { "message": "upstream failed" }, "usage": { "input_tokens": 9 } }),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(body.insert_header("x-inference-id", "inf_9"))
+            .mount(&server)
+            .await;
+        let sink = Arc::new(InMemoryReceiptSink::new());
+
+        let error = ModelCallScope::new()
+            .with_receipt_sink(sink.clone())
+            .within(system_one_model(&server).decide(ticket_request(SYSTEM_ONE_MODEL)))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, "model.systemone.response");
+        assert_eq!(error.details.metadata["receipts"][0]["requestId"], json!("inf_9"));
+        assert_eq!(sink.receipts().await.len(), 1, "the call is committed, not released");
+    }
+}
+
+#[tokio::test]
+async fn a_system_one_refusal_is_unavailable_and_a_stalled_reply_times_out() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/systemone"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": SYSTEM_ONE_MODEL,
+            "answers": {
+                "bug": { "type": "refusal" },
+                "team": { "type": "choice", "probabilities": { "billing": 0.3, "support": 0.7 } },
+                "urgency": { "type": "score", "probabilities": { "1": 0.2, "2": 0.3, "3": 0.5 } }
+            }
+        })))
+        .mount(&server)
+        .await;
+    let request = ticket_request(SYSTEM_ONE_MODEL);
+    let model = system_one_model(&server);
+
+    let response = model.decide(request.clone()).await.unwrap();
+
+    adk_core::conformance::decision_model::assert_response_conforms(
+        &request,
+        &model.profile(),
+        &response,
+    );
+    let status = |name: &str| response.answer(name).unwrap().clone();
+    assert!(matches!(status("bug"), AnswerStatus::Unavailable { .. }), "{:?}", status("bug"));
+    assert!(matches!(status("team"), AnswerStatus::Answered { .. }));
+    // A one-based score is refused rather than shifted by one level.
+    assert!(matches!(status("urgency"), AnswerStatus::Unavailable { .. }));
+
+    let stalled = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/systemone"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(system_one_answers())
+                .set_delay(std::time::Duration::from_secs(5)),
+        )
+        .mount(&stalled)
+        .await;
+    let error = system_one_model(&stalled)
+        .with_request_timeout(std::time::Duration::from_millis(100))
+        .decide(ticket_request(SYSTEM_ONE_MODEL))
+        .await
+        .unwrap_err();
+    assert_eq!(error.category, ErrorCategory::Timeout, "{error:?}");
 }
 
 #[tokio::test]
