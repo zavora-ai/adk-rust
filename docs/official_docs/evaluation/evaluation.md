@@ -572,6 +572,62 @@ fn blurb_loop(model: Arc<dyn adk_core::Llm>) -> adk_core::Result<LoopAgent> {
 The harness grades goals with the same grader; see
 [Rubric-graded goals](../harness/plan-and-goals.md#rubric-graded-goals).
 
+### Decision Calibration
+
+A decision model's confidence means what its calibration says it means. `CalibrationRun` sends
+labelled examples to a `DecisionModel`, compares each labelled answer with its label, and
+chooses a threshold per question; `CalibrationReport::write` stores the thresholds in an
+`adk_core::ThresholdStore`, and `adk_core::ThresholdedDecisionModel` marks every answer below
+its stored threshold `Unsure`.
+
+| Step | Behaviour |
+|------|-----------|
+| Examples | `CalibrationExample::new(request).with_label(question, label)`: a boolean labels a binary question, an option or level label a choice or score question; a label that names no question, or does not fit its kind, fails the run with `EvalError::ConfigError` |
+| Right answers | A binary answer is right when `p_true >= 0.5` matches its label; a choice or score answer when its most likely option or level is the label |
+| Key | `adk_core::ThresholdKey`: the receipt's provider, the served model (or the requested one), the question fingerprint and the batch fingerprint — SHA-256 over the ordered question fingerprints |
+| Reliability curve | `with_bins` equal-width confidence bins (default 10), each with its count, correct answers and mean confidence |
+| Threshold | The lowest observed confidence at which the answers at or above it are right at least `with_target_accuracy` of the time (default 0.9); none with fewer than `with_min_samples` answers (default 20) or when no confidence reaches the target |
+| Provenance | A threshold records the confidence kind and readout it was tuned on, and applies only to answers of the same kind and readout; one question answered with two kinds fails the run with `EvalError::ScoringError` |
+| Storage | Nothing is stored until `CalibrationReport::write`; a question without a stored threshold stays `Answered`, never `Unsure` |
+
+```rust,no_run
+use std::sync::Arc;
+
+use adk_core::{
+    DecisionModel, DecisionRequest, InMemoryThresholdStore, NamedQuestion, Part, QuestionKind,
+    ThresholdedDecisionModel,
+};
+use adk_eval::{CalibrationExample, CalibrationRun};
+
+async fn calibrate(
+    model: Arc<dyn DecisionModel>,
+    transcripts: Vec<(String, bool)>,
+) -> adk_eval::Result<ThresholdedDecisionModel> {
+    let examples = transcripts.into_iter().map(|(text, is_command)| {
+        let request = DecisionRequest::new("gpt-6-luna")
+            .with_state(Part::text_part(text))
+            .with_question(NamedQuestion::new(
+                "is_command",
+                "Is the speaker asking the assistant to act now?",
+                QuestionKind::binary(),
+            ));
+        CalibrationExample::new(request).with_label("is_command", is_command)
+    });
+    let report = CalibrationRun::new(model.clone())
+        .with_examples(examples)
+        .with_target_accuracy(0.95)
+        .run()
+        .await?;
+    for question in &report.questions {
+        println!("{}: {:?} covering {:.0}%", question.name, question.threshold, question.coverage * 100.0);
+    }
+
+    let store = Arc::new(InMemoryThresholdStore::new());
+    report.write(store.as_ref()).await?;
+    Ok(ThresholdedDecisionModel::new(model, store))
+}
+```
+
 ### Cost and Latency Tracking
 
 Track token usage and compute estimated dollar costs per evaluation:

@@ -487,6 +487,42 @@ async fn triage(model: Arc<dyn Llm>, ticket: &str) -> adk_core::Result<String> {
 }
 ```
 
+## Typed Decision Turns
+
+`DecisionTurn<T>` asks any `Llm` for one structured value of type `T` matching a JSON Schema —
+`schemars::schema_for!(T)` for a type that derives `schemars::JsonSchema`, or one written by
+hand — and returns a `Receipted<T>`: the value, one `Receipt` per call, the repairs made and whether it was
+replayed. Input parts may carry images as `Part::InlineData`; they count in each receipt's input
+digest. The turn declares no tools and forces no `tool_choice`. A reply that does not
+deserialize, or that the caller's validator rejects with a message, is answered with that
+message and asked again, at most `with_repair_budget` times; when the budget is spent the turn
+fails with `decision_turn.rejected` and carries every call's receipt in the error's metadata.
+Every call is metered against `with_scope` or the current `ModelCallScope`.
+
+```rust,no_run
+use std::sync::Arc;
+
+use adk_core::{DecisionTurn, Llm, Part};
+use serde::Deserialize;
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct Pass {
+    strokes: Vec<String>,
+}
+
+async fn paint(model: Arc<dyn Llm>, canvas_png: Vec<u8>) -> adk_core::Result<Vec<String>> {
+    let pass = DecisionTurn::<Pass>::new(model, schemars::schema_for!(Pass))
+        .with_instruction("Plan the next pass over the canvas, at most twelve strokes.")
+        .with_validator(|pass: &Pass| match pass.strokes.len() {
+            1..=12 => Ok(()),
+            count => Err(format!("{count} strokes; plan between 1 and 12")),
+        })
+        .run(vec![Part::inline_data("image/png", canvas_png)])
+        .await?;
+    Ok(pass.value.strokes)
+}
+```
+
 ## Decision Models
 
 `DecisionModel` answers named, bounded questions about a state — binary, choice and score
@@ -519,6 +555,18 @@ fn main() {
     assert!(profile.check(&request).is_ok());
 }
 ```
+
+### Calibration Thresholds
+
+`ThresholdStore` keeps the caller's thresholds under a `ThresholdKey` — provider, model version
+(the served model, else the requested one), question fingerprint and batch fingerprint, each
+`sha256:<hex>` — so a threshold tuned on one model or one batch shape never applies to another.
+A `Threshold` holds the lowest admitted confidence, the `ConfidenceKind` and `Readout` it was
+tuned on, and its reliability curve (`ReliabilityBin`). `apply_thresholds` and
+`ThresholdedDecisionModel` turn each `Answered` answer below its threshold into `Unsure`; an
+answer with no stored threshold stays `Answered`, and a threshold of another kind or readout is
+not applied. `InMemoryThresholdStore` keeps thresholds in memory; `adk_eval::CalibrationRun`
+chooses them from labelled examples.
 
 ## Audit Records
 

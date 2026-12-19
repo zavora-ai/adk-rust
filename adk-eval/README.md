@@ -31,6 +31,7 @@ Agent evaluation framework for Rust Agent Development Kit (ADK-Rust).
 - **Repeated Runs**: `Evaluator::evaluate_test_file_runs` runs an eval set `num_runs` times and reports each case's pass rate, score mean and sample variance, and flakiness (`MultiRunReport`); baselines from it carry a `pass_rate` metric
 - **Metered Judging**: `Evaluator::set_run_config` puts every eval run and LLM-judge call under one budget, spend ledger and kill switch; a refusal stops the evaluation (`EvalError::Refused`) instead of failing cases
 - **Online Evaluation**: `online::OnlineEvaluator` judges a seeded sample of finished production runs (filters by agent, request metadata and outcome) on a background worker with rubric, safety, hallucination, trajectory-efficiency and thread-level criteria, under its own budget and the kill switch; verdicts go to an `OnlineEvalStore` (in-memory or JSONL) and to `gen_ai.evaluation.result` telemetry
+- **Decision Calibration**: `CalibrationRun` sends labelled examples to a `DecisionModel`, draws a reliability curve per question and chooses the lowest confidence that reaches a target accuracy; `CalibrationReport::write` stores the thresholds in an `adk_core::ThresholdStore`, keyed by model version and question-batch fingerprint
 - **Ledger Statistics**: Median/MAD baselines per dimension and day class, warm-up, windowed deviation test, and drift runs with cooldowns over a content-free activity ledger (`ledger`), also run as `cargo adk eval --ledger`
 - **JUnit XML Output**: CI-friendly report generation (feature: `ci-helpers`)
 - **Human Annotation**: JSONL export/import workflow for human review
@@ -556,6 +557,57 @@ in `expected_vision`; the scores come from the agent's `vision_detect`, `vision_
 | `grounding_hit_rate`, `count_accuracy` | Click targets and the region count |
 
 See [Vision Evals](../docs/official_docs/vision/evals.md).
+
+### Decision Calibration
+
+`CalibrationRun` sends each `CalibrationExample` — a `DecisionRequest` and the right answers to
+its questions — to a `DecisionModel` and reports each labelled question
+(`QuestionCalibration`): samples and correct answers, unanswered questions, a reliability curve
+of equal-width confidence bins, and the threshold — the lowest observed confidence at which the
+answers at or above it reach the target accuracy (`DEFAULT_TARGET_ACCURACY` is 0.9), chosen only
+with at least `DEFAULT_MIN_SAMPLES` answers. Each question is keyed by provider, model version,
+question fingerprint and batch fingerprint (`adk_core::ThresholdKey`), so a threshold tuned on
+one batch of questions never applies to another. Nothing is stored until
+`CalibrationReport::write`; `adk_core::ThresholdedDecisionModel` then marks answers below their
+threshold `Unsure`, and a question without a threshold stays answered.
+
+```rust,no_run
+use std::sync::Arc;
+
+use adk_core::{
+    DecisionModel, DecisionRequest, InMemoryThresholdStore, NamedQuestion, Part, QuestionKind,
+    ThresholdedDecisionModel,
+};
+use adk_eval::{CalibrationExample, CalibrationRun};
+
+async fn calibrate(
+    model: Arc<dyn DecisionModel>,
+    transcripts: Vec<(String, bool)>,
+) -> adk_eval::Result<ThresholdedDecisionModel> {
+    let examples = transcripts.into_iter().map(|(text, is_command)| {
+        let request = DecisionRequest::new("gpt-6-luna")
+            .with_state(Part::text_part(text))
+            .with_question(NamedQuestion::new(
+                "is_command",
+                "Is the speaker asking the assistant to act now?",
+                QuestionKind::binary(),
+            ));
+        CalibrationExample::new(request).with_label("is_command", is_command)
+    });
+    let report = CalibrationRun::new(model.clone())
+        .with_examples(examples)
+        .with_target_accuracy(0.95)
+        .run()
+        .await?;
+    for question in &report.questions {
+        println!("{}: {:?} covering {:.0}%", question.name, question.threshold, question.coverage * 100.0);
+    }
+
+    let store = Arc::new(InMemoryThresholdStore::new());
+    report.write(store.as_ref()).await?;
+    Ok(ThresholdedDecisionModel::new(model, store))
+}
+```
 
 ### Ledger Statistics
 

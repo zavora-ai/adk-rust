@@ -158,7 +158,87 @@ The API stores no thresholds. Decision 2 returns the full probability range (Dec
 removed: tune thresholds per question on labelled traffic, with the batch shape you send in
 production, and again when you change the model.
 
+## As a DecisionModel
+
+`adk-model`'s `GeminiDecisionModel` implements `adk_core::DecisionModel` over this client, so
+Gemini Decisions serves any code written against the neutral trait, beside `OpenAIDecisionModel`
+and the [System One backends](systemone.md), and passes the same conformance suite.
+
+```toml
+[dependencies]
+adk-model = { version = "3.0.0", features = ["gemini-decisions"] }
+adk-core = "3.0.0"
+```
+
+```rust
+use adk_core::{AnswerStatus, DecisionModel, DecisionOutcome, DecisionRequest, NamedQuestion, Part, QuestionKind};
+use adk_model::GeminiDecisionModel;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = GeminiDecisionModel::new(std::env::var("GEMINI_API_KEY")?)?;
+    let request = DecisionRequest::new("gemini-decision-2")
+        .with_instruction(Part::text_part("Answer about the caller's last sentence."))
+        .with_state(Part::text_part("Caller: can you move my three o'clock to Friday?"))
+        .with_question(NamedQuestion::new(
+            "is_command",
+            "Is the caller asking the assistant to do something now?",
+            QuestionKind::described_binary("A request to act now", "Thinking aloud"),
+        ))
+        .with_question(NamedQuestion::new(
+            "risk",
+            "How risky is the requested action?",
+            QuestionKind::score(["none", "low", "high"]),
+        ));
+
+    let response = model.decide(request).await?;
+    if let DecisionOutcome::Blocked { reason, .. } = &response.outcome {
+        println!("blocked: {reason}");
+    } else if let Some(AnswerStatus::Answered { answer, confidence, .. }) = response.answer("is_command") {
+        println!("is_command: {answer:?} ({confidence:?})");
+    }
+    println!("cost: {:?} micro-USD", response.receipt.cost_micro_usd);
+    Ok(())
+}
+```
+
+| `adk-core` | Gemini Decisions |
+|------------|------------------|
+| `state` | the shared input: text alone as a string, else content blocks chosen by MIME type (`image`, `audio`, `video`, otherwise `document`); adjacent text parts are joined with a blank line |
+| `instructions` | text only; the API takes no request-level instructions, so they open every question's instructions |
+| question name | the question key; when any name is not 1 to 64 characters of `[A-Za-z0-9_-]`, every question is keyed by position (`q0`, `q1`, …) and answered under its own name |
+| `QuestionKind::Binary` | `noul`, the true and false descriptions as `criteria` |
+| `QuestionKind::Choice` | `choice`; text options only, each with its description or `""` |
+| `QuestionKind::Score` | `score`; each level's description, else its label, low to high |
+| `QuestionKind::Extension` for `gemini` or `gemini-decisions` | its body, read as a `DecisionQuestion` |
+| `options.priority` | Priority PayGo on Google Cloud; not sent to AI Studio |
+| `options.extensions["gemini"]`, `["gemini-decisions"]` | Google Cloud only: `user_project` (string) and `api_version` (`"v1"` or `"v1beta1"`) |
+| `options.cache_key`, `options.end_user` | not sent: the API caches nothing and takes no end-user identifier |
+
+| Answer | Neutral answer | Confidence |
+|--------|----------------|------------|
+| `noul` | `Answer::Binary` | `MaxProbability` |
+| `choice` | `Answer::Choice`, probabilities in request option order | `MaxProbability` |
+| `score` | `Answer::Score`, probabilities in request level order | `SpreadAware` on Decision 2, `MaxProbability` on Decision 1 |
+| block (either shape) | `DecisionOutcome::Blocked` with the block code, every question `Refused` | — |
+
+The profile declares 1,000 questions, 255 options and levels, image state, `Readout::Native`, no
+per-question refusal and batch-shape sensitivity. Boolean options, non-text instructions, and
+thinking or tool parts in the state fail with `decision.profile` before anything is sent, as does
+any request the client's own limit checks refuse.
+
+The receipt carries usage by modality and the cost from the `gemini-decisions` rate card; the
+API reports no served model or request id. Calls run under the current `ModelCallScope`, held at
+the request's input-token bound and committed at their cost under the `gemini` spend vendor.
+
+For Google Cloud, build an `adk_gemini::Gemini` client with the `vertex` feature and wrap it with
+`GeminiDecisionModel::from_google_cloud_client(client, location)`, where `location` is `global`,
+`us` or `eu`. A priority call then records `priority` as the receipt's tier, the API reporting
+none, and a `us` or `eu` call is priced with the regional uplift. The Google Cloud path is
+Experimental, as the API is in Preview.
+
 ## Related
 
 - [Gemini Interactions API](gemini-interactions.md) — the content blocks the input uses
 - [Model Providers](providers.md)
+- [System One, vLLM and Logprob Decision Backends](systemone.md) — the other `DecisionModel` backends

@@ -27,6 +27,10 @@
 //!   Named, bounded questions answered with probabilities, a typed confidence, a readout
 //!   provenance and a receipt; [`PromptedDecisionModel`] answers them with any [`Llm`], and
 //!   [`Decider`] asks its typed decisions through it
+//! - [`ThresholdStore`] / [`ThresholdedDecisionModel`] - The caller's calibration thresholds,
+//!   keyed by model version and question-batch fingerprint, that mark low-confidence answers unsure
+//! - [`DecisionTurn`] / [`Receipted`] - One typed turn of structured output over any [`Llm`],
+//!   images in, repaired by the caller's validator within a budget, with a receipt per call
 //! - [`AgentId`] / [`AgentPrincipal`] / [`ActingContext`] / [`ActingConfig`] - Agent identity
 //! - [`LeaseStore`] / [`DurableRunStore`] / [`ScheduleStore`] / [`GovernanceStateStore`] -
 //!   Durable runtime contracts: fenced leases, the run queue, schedules, and freeze state
@@ -167,6 +171,12 @@ pub mod decision;
 /// Decision models: named, bounded questions answered with probability vectors, a typed
 /// confidence, a readout provenance, and a receipt.
 pub mod decision_model;
+/// Calibration thresholds for decision models: keys by model version and question batch,
+/// stores, and the wrapper that marks answers below a stored threshold unsure.
+pub mod decision_threshold;
+/// Typed decision turns: structured output over any model, images in, validator-driven
+/// repair, and a receipt for every call.
+pub mod decision_turn;
 pub mod egress;
 /// Unified structured error type and result alias.
 pub mod error;
@@ -312,6 +322,14 @@ pub use decision_model::{
     DecisionModel, DecisionOptions, DecisionOutcome, DecisionProfile, DecisionRequest,
     DecisionResponse, NamedAnswer, NamedQuestion, PROBABILITY_TOLERANCE, QuestionKind, Readout,
     ScoreLevel, normalize_probabilities,
+};
+pub use decision_threshold::{
+    InMemoryThresholdStore, ReliabilityBin, Threshold, ThresholdKey, ThresholdStore,
+    ThresholdedDecisionModel, apply_thresholds,
+};
+pub use decision_turn::{
+    DECISION_TURN_INVALID_INPUT_CODE, DECISION_TURN_RECEIPTS_KEY, DECISION_TURN_REJECTED_CODE,
+    DEFAULT_REPAIR_BUDGET, DecisionTurn, Receipted,
 };
 pub use error::{
     AdkError, ErrorCategory, ErrorComponent, ErrorDetails, ErrorDiagnostics, Result, RetryHint,

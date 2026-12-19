@@ -42,6 +42,8 @@
 //! The `systemone` feature adds decision backends ([`adk_core::DecisionModel`]):
 //! `SystemOneDecisionModel` for System One servers and vLLM's `/v1/decisions`, and
 //! `LogprobDecisionModel`, a label-token readout over any OpenAI-compatible chat endpoint.
+//! The `gemini-decisions` feature adds `GeminiDecisionModel`, over Gemini Decisions on AI Studio
+//! and Google Cloud; it implies `gemini`.
 //!
 //! [`catalog`] holds the recommended model per provider and the lifecycle of known model IDs;
 //! [`pricing::PricingCatalog`] prices usage for every provider.
@@ -267,6 +269,8 @@ pub use deepseek::{DeepSeekClient, DeepSeekConfig};
 pub use fallback::{FallbackLlm, FallbackLlmBuilder, FallbackTrigger};
 #[cfg(feature = "gemini")]
 pub use gemini::GeminiModel;
+#[cfg(feature = "gemini-decisions")]
+pub use gemini::{GEMINI_DECISIONS_PROVIDER, GeminiDecisionModel};
 #[cfg(feature = "groq")]
 pub use groq::{GroqClient, GroqConfig};
 pub use http_timeouts::HttpTimeouts;

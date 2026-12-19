@@ -18,6 +18,7 @@ Every client implements the `adk_core::Llm` trait, so agents and runners accept 
 | OpenAI Chat Completions | `openai::OpenAIClient` | `openai` | `gpt-6.2-sol` |
 | OpenAI Responses API | `openai::OpenAIResponsesClient` | `openai` | `gpt-6.2-sol` |
 | OpenAI Decisions (a `DecisionModel`, not an `Llm`) | `OpenAIDecisionModel` | `openai` | `gpt-6-luna` |
+| Gemini Decisions (a `DecisionModel`, not an `Llm`) | `GeminiDecisionModel` | `gemini-decisions` | `gemini-decision-2` |
 | Azure OpenAI | `openai::AzureOpenAIClient` | `openai` | deployment-specific |
 | OpenAI-compatible endpoints | `OpenAICompatible` | `openai` | per preset, see [OpenAI-compatible providers](#openai-compatible-providers) |
 | Anthropic Claude | `anthropic::AnthropicClient` | `anthropic` | `claude-sonnet-5-5` |
@@ -401,6 +402,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Answers | `Readout::Native`; a refused question is `AnswerStatus::Refused` and leaves the others answered |
 | Options | `cache_key` → `prompt_cache_key`, `end_user` → `safety_identifier`; `extensions["openai"]` and `["openai-decisions"]` merge into the body and win |
 | Receipt | served model, `x-request-id`, usage with cache reads and writes, cost from the `openai-decisions` rate card |
+| Metering | runs under the current `ModelCallScope`: held at the request's input-token bound, committed at its cost |
+
+### Gemini Decisions
+
+`GeminiDecisionModel` (feature `gemini-decisions`) implements `adk_core::DecisionModel` over
+Gemini Decisions on AI Studio, or on Google Cloud through `from_google_cloud_client`: up to 1,000
+yes-or-no, choice and score questions about one input of text, images, audio, video or documents.
+See [Gemini Decisions](../docs/official_docs/models/gemini-decisions.md#as-a-decisionmodel).
+
+```rust
+use adk_core::{AnswerStatus, DecisionModel, DecisionRequest, NamedQuestion, Part, QuestionKind};
+use adk_model::GeminiDecisionModel;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = GeminiDecisionModel::new(std::env::var("GEMINI_API_KEY")?)?;
+    let request = DecisionRequest::new("gemini-decision-2")
+        .with_state(Part::text_part("Ticket: checkout returns HTTP 500 for every customer."))
+        .with_question(NamedQuestion::new("is_outage", "Is a production service down?", QuestionKind::binary()))
+        .with_question(NamedQuestion::new(
+            "urgency",
+            "How urgent is the ticket?",
+            QuestionKind::score(["routine", "same day", "escalate now"]),
+        ));
+
+    let response = model.decide(request).await?;
+    println!("outcome: {:?}", response.outcome);
+    println!("urgency: {:?}", response.answer("urgency").and_then(AnswerStatus::answer));
+    println!("cost: {:?} micro-USD", response.receipt.cost_micro_usd);
+    Ok(())
+}
+```
+
+| Behaviour | Detail |
+|-----------|--------|
+| Limits | 1,000 questions, 255 options, 255 score levels; text, images, audio, video and documents; text option ids only; checked before sending |
+| Answers | `Readout::Native`; Decision 2 score confidence is `SpreadAware`; the API blocks whole requests, which is `DecisionOutcome::Blocked` with every question refused |
+| Instructions | the API takes none per request, so their text opens every question's instructions |
+| Options | `priority` → Priority PayGo on Google Cloud only; `extensions["gemini-decisions"]` sets `user_project` and `api_version` on Google Cloud |
+| Receipt | usage by modality, cost from the `gemini-decisions` rate card with the priority and `us`/`eu` regional rates; no served model or request id, which the API does not report |
 | Metering | runs under the current `ModelCallScope`: held at the request's input-token bound, committed at its cost |
 
 ### Anthropic
@@ -927,6 +968,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `bedrock` | `BedrockClient` |
 | `azure-ai` | `AzureAIClient` |
 | `systemone` | `SystemOneDecisionModel` (System One, vLLM `/v1/decisions`) and `LogprobDecisionModel`, decision backends |
+| `gemini-decisions` | `GeminiDecisionModel`, Gemini Decisions as a decision backend (implies `gemini`) |
 | `all-providers` | `gemini`, `openai`, `anthropic`, `deepseek`, `ollama`, `groq`, `muse`, `openrouter`, `opencode`, `bedrock`, `azure-ai` |
 
 The `openai` feature turns on `async-openai`'s `byot` feature. An application that also calls
