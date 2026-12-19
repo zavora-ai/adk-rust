@@ -855,6 +855,87 @@ suite checks answer order, normalisation, refusal before sending, blocks against
 the receipt; `conformance::decision_model::assert_response_conforms` runs the per-response
 checks on a recorded response.
 
+### Prompted decision model
+
+`PromptedDecisionModel` (module `decision`) answers decision requests with any `Llm`, the way
+`Decider` asks: each question is one call whose JSON response schema enumerates the options,
+with no tool declared and no `tool_choice` forced. The model states one answer, so the
+probability vector puts all probability on the option it names; a reply that names no option
+fails with `decision.invalid_choice`.
+
+| Question | Asked as | Answer |
+|----------|----------|--------|
+| `Binary` | A choice between `true` and `false`, described by the question's descriptions | `Answer::Binary`, `p_true` 1.0 or 0.0 |
+| `Choice` | A choice among the options and their descriptions | `Answer::Choice`, all probability on the option named |
+| `Score` | A choice among the levels and their descriptions | `Answer::Score`, all probability on the level named |
+| `Extension` | Not asked | `AnswerStatus::Unavailable` |
+
+| Request or answer | Behaviour |
+|-------------------|-----------|
+| Calls | One per question, in request order, metered against `with_scope` or the current `ModelCallScope` |
+| State and instructions | Text forms the prompt; images and documents follow it as parts. `with_image_state(false)` refuses a request carrying an image before sending, with `decision.profile` |
+| Options | The cache key, `EndUser` and priority reach the model as `RequestOptions` in `extensions["adk"]`; provider `extensions` keep their keys |
+| Confidence | The model's stated confidence, `ConfidenceKind::Prompted`; the readout is `Readout::Prompted` |
+| Rationale | `NamedAnswer::rationale` |
+| Receipt | The request's model, or the wrapped model's name when it names none, and `DecisionRequest::input_digest`; the served model, provider and request id of the last call; usage and cost added up over the calls |
+
+`Decider` asks one choice question, named `decision`, of a `PromptedDecisionModel` over its
+model, with the instruction as the question and the input as the state, and reads the
+`Decision` from the answer; its request and its behaviour are those of earlier releases.
+`Decider::with_decision_model` sends the same question to any `DecisionModel`, with the
+explicit scope current: the decision is the most probable option (the first on a tie), its
+confidence the answer's `Confidence` value and its rationale the answer's. A blocked or refused
+question fails with `decision.blocked` or `decision.refused` (`Forbidden`), and an unavailable
+one with `decision.unavailable`. A decision among one option makes no call to the backend.
+
+```rust
+use std::sync::Arc;
+
+use adk_core::{
+    Content, DecisionModel, DecisionRequest, Llm, LlmRequest, LlmResponse, LlmResponseStream,
+    NamedQuestion, Part, PromptedDecisionModel, QuestionKind, Result, async_trait,
+};
+
+/// Answers every decision with `billing`.
+struct Billing;
+
+#[async_trait]
+impl Llm for Billing {
+    fn name(&self) -> &str {
+        "claude-sonnet-5-5"
+    }
+
+    async fn generate_content(&self, _req: LlmRequest, _stream: bool) -> Result<LlmResponseStream> {
+        let reply = r#"{"choice": "billing", "rationale": "A double charge.", "confidence": 0.9}"#;
+        let response = LlmResponse {
+            content: Some(Content::new("model").with_text(reply)),
+            turn_complete: true,
+            ..Default::default()
+        };
+        Ok(Box::pin(futures::stream::iter(vec![Ok(response)])))
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let decisions = PromptedDecisionModel::new(Arc::new(Billing));
+    let request = DecisionRequest::new("")
+        .with_state(Part::text_part("I was charged twice this month."))
+        .with_question(NamedQuestion::new(
+            "team",
+            "Which team should answer?",
+            QuestionKind::described_choice([
+                ("billing", "Charges and refunds"),
+                ("support", "Product problems"),
+            ]),
+        ));
+    let response = decisions.decide(request).await?;
+    let team = &response.answers[0];
+    println!("{:?} because {:?}", team.status.answer(), team.rationale);
+    Ok(())
+}
+```
+
 Clients for each provider are in `adk-model`; see [Model Providers](../models/providers.md).
 
 ---
