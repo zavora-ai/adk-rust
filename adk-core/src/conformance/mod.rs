@@ -20,6 +20,7 @@
 //! | [`SubjectRegistry`](crate::subject::SubjectRegistry) | [`SubjectRegistryHarness`](crate::conformance::SubjectRegistryHarness) | [`subject_registry_conformance_tests!`](crate::subject_registry_conformance_tests) | [`subject_registry`](crate::conformance::subject_registry) |
 //! | [`ConsentStore`](crate::subject::ConsentStore) | [`ConsentStoreHarness`](crate::conformance::ConsentStoreHarness) | [`consent_store_conformance_tests!`](crate::consent_store_conformance_tests) | [`consent_store`](crate::conformance::consent_store) |
 //! | [`SubjectDataStore`](crate::subject::SubjectDataStore) adapters | [`SubjectDataStoreHarness`](crate::conformance::SubjectDataStoreHarness) | [`subject_data_store_conformance_tests!`](crate::subject_data_store_conformance_tests) | [`subject_data_store`](crate::conformance::subject_data_store) |
+//! | [`TurnJournal`](crate::TurnJournal) | [`TurnJournalHarness`](crate::conformance::TurnJournalHarness) | [`turn_journal_conformance_tests!`](crate::turn_journal_conformance_tests) | [`turn_journal`](crate::conformance::turn_journal) |
 //! | [`DecisionModel`](crate::DecisionModel) backends | [`DecisionModelHarness`](crate::conformance::DecisionModelHarness) | [`decision_model_conformance_tests!`](crate::decision_model_conformance_tests) | [`decision_model`](crate::conformance::decision_model) |
 //!
 //! The harnesses of time-dependent stores receive the [`Clock`](crate::Clock) to read,
@@ -84,6 +85,7 @@ pub mod schedule_store;
 pub mod spend_ledger;
 pub mod subject_data_store;
 pub mod subject_registry;
+pub mod turn_journal;
 
 pub use action_ledger::ActionLedgerHarness;
 pub use approval_store::ApprovalStoreHarness;
@@ -98,6 +100,7 @@ pub use schedule_store::ScheduleStoreHarness;
 pub use spend_ledger::{SpendLedgerHarness, SpendLedgerSetup};
 pub use subject_data_store::SubjectDataStoreHarness;
 pub use subject_registry::SubjectRegistryHarness;
+pub use turn_journal::TurnJournalHarness;
 
 /// Returns an identifier no other case or run uses. It contains `:` and `/` so a
 /// backend that builds keys or paths from identifiers is checked for escaping.
@@ -843,6 +846,42 @@ macro_rules! decision_model_conformance_tests {
         #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn decision_model_receipts_name_the_request() {
             $crate::conformance::decision_model::receipts_name_the_request(&$harness).await;
+        }
+    };
+}
+
+/// Generates one test per [`turn_journal`] case for a [`TurnJournalHarness`].
+///
+/// See the [module documentation](crate::conformance) for an example.
+#[macro_export]
+macro_rules! turn_journal_conformance_tests {
+    ($(#[$attr:meta])* harness = $harness:expr $(,)?) => {
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn turn_claim_states_round_trip() {
+            $crate::conformance::turn_journal::claim_states_round_trip(&$harness).await;
+        }
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn turn_concurrent_claims_have_one_winner() {
+            $crate::conformance::turn_journal::concurrent_claims_have_one_winner(&$harness).await;
+        }
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn turn_records_are_write_once() {
+            $crate::conformance::turn_journal::records_are_write_once(&$harness).await;
+        }
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn turn_release_frees_only_unfinished_claims() {
+            $crate::conformance::turn_journal::release_frees_only_unfinished_claims(&$harness)
+                .await;
+        }
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn turn_survives_a_crash_at_each_kill_point() {
+            $crate::conformance::turn_journal::survives_a_crash_at_each_kill_point(&$harness)
+                .await;
         }
     };
 }

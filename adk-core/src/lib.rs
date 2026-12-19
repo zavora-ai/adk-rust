@@ -31,6 +31,8 @@
 //!   keyed by model version and question-batch fingerprint, that mark low-confidence answers unsure
 //! - [`DecisionTurn`] / [`Receipted`] - One typed turn of structured output over any [`Llm`],
 //!   images in, repaired by the caller's validator within a budget, with a receipt per call
+//! - [`TurnJournal`] / [`TurnKey`] / [`TurnClaim`] - The model-turn journal: a journaled
+//!   [`DecisionTurn`] is claimed before its first call and replayed from its record, never re-sent
 //! - [`AgentId`] / [`AgentPrincipal`] / [`ActingContext`] / [`ActingConfig`] - Agent identity
 //! - [`LeaseStore`] / [`DurableRunStore`] / [`ScheduleStore`] / [`GovernanceStateStore`] -
 //!   Durable runtime contracts: fenced leases, the run queue, schedules, and freeze state
@@ -257,6 +259,8 @@ pub mod tool;
 pub mod tool_concurrency;
 /// Function responses for tool calls that fail, are withheld, or carry undecodable arguments.
 pub mod tool_response;
+/// The model-turn journal: a paid model turn happens once, across retries and restarts.
+pub mod turn_journal;
 /// Content, Part, and multimodal data types.
 pub mod types;
 /// Vendor-neutral usage units and per-unit prices.
@@ -335,8 +339,10 @@ pub use decision_threshold::{
     ThresholdedDecisionModel, apply_thresholds,
 };
 pub use decision_turn::{
+    DECISION_TURN_DIGEST_MISMATCH_CODE, DECISION_TURN_IN_FLIGHT_CODE,
     DECISION_TURN_INVALID_INPUT_CODE, DECISION_TURN_RECEIPTS_KEY, DECISION_TURN_REJECTED_CODE,
-    DECISION_TURN_TRUNCATED_CODE, DEFAULT_REPAIR_BUDGET, DecisionTurn, Receipted,
+    DECISION_TURN_REPLAY_UNREADABLE_CODE, DECISION_TURN_TRUNCATED_CODE,
+    DECISION_TURN_UNCERTAIN_CODE, DEFAULT_REPAIR_BUDGET, DecisionTurn, Receipted,
 };
 pub use error::{
     AdkError, ErrorCategory, ErrorComponent, ErrorDetails, ErrorDiagnostics, Result, RetryHint,
@@ -446,6 +452,10 @@ pub use tool_response::{
     TOOL_RESULT_ERROR_CODE_KEY, TOOL_RESULT_STATUS_KEY, ToolResultScreen, ToolResultStatus,
     invalid_tool_arguments, invalid_tool_arguments_reason, result_blocked_response,
     result_withheld_response, screen_tool_result, tool_error_response,
+};
+pub use turn_journal::{
+    DEFAULT_TURN_LEASE, InMemoryTurnJournal, TurnClaim, TurnJournal, TurnKey, TurnOutcome,
+    TurnRecord,
 };
 pub use types::{
     BlobResourceContents, Content, EmbeddedResource, FileDataPart, FunctionResponseData,

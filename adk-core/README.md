@@ -524,6 +524,13 @@ async fn paint(model: Arc<dyn Llm>, canvas_png: Vec<u8>) -> adk_core::Result<Vec
 }
 ```
 
+`with_journal(journal, scope, turn)` makes a turn exactly once: it is claimed in a
+`TurnJournal` under its input digest before the first call and its outcome recorded after. A
+later run with the same input returns the record with `replayed: true` and no call; other input
+fails with `decision_turn.digest_mismatch`, and a turn in flight or with an unknown outcome fails
+with `decision_turn.in_flight` or `decision_turn.uncertain` instead of being sent again.
+`InMemoryTurnJournal` is process-local; `adk-session` provides SQLite and PostgreSQL journals.
+
 ## Decision Models
 
 `DecisionModel` answers named, bounded questions about a state — binary, choice and score
@@ -603,6 +610,7 @@ Backend-neutral traits for running agents durably across replicas, each with an 
 | `ActionLedger` | `InMemoryActionLedger` | Begun and completed non-idempotent tool calls |
 | `ApprovalStore` | `InMemoryApprovalStore` | Pending approvals, decisions, and delegations |
 | `SpendLedger` | `InMemorySpendLedger` | Spend reservations and committed spend |
+| `TurnJournal` | `InMemoryTurnJournal` | Claimed, uncertain, and recorded model turns |
 | `AuditLogStore` | `InMemoryAuditLogStore` | Append-only audit logs and checkpoints |
 
 A retryable `RunOutcome::Failed` with attempts left requeues the run, claimable once its `backoff` has passed; `RetryBackoff` computes a jittered, doubling wait that honours an error's `Retry-After`. `NewRun::with_service_subject` marks a scheduled, webhook, or queue run as acting for a service. `schedule::plan_fires` computes fire times; cron specs need the `cron` feature. `GovernanceControl::mirrored` mirrors a shared `GovernanceStateStore`, so a freeze on one replica reaches every replica.
