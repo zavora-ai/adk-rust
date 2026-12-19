@@ -561,6 +561,46 @@ fn raise_effort_and_add_refunds(history: &mut Vec<Content>) {
 }
 ```
 
+### Persistent Reasoning
+
+On GPT-6.3 Astra (beta), `persistent_reasoning: true` in the `openai` extension lets the model
+manage its own time for up to 24 hours a turn instead of running at a fixed effort:
+
+| Request | Sent as |
+|---------|---------|
+| `persistent_reasoning: true` | `reasoning.experimental.persistent.deadline: "24h"` with no `reasoning.effort`, and the hosted `{"type": "clock"}` tool unless the request declares it |
+| `renew_reasoning_deadline: true` | The same, plus a trailing `configuration_update` carrying the persistent setting, after the request's tool results: the only way to renew the deadline |
+
+A model whose capability row lists no persistent reasoning, a stored conversation
+(`conversation_id`), and `truncation: "auto"` fail with
+`model.openai_responses.persistent_reasoning_unsupported` before sending. Send the setting on
+every request of the conversation.
+
+The response's `reasoning_deadline`, `current_time_reminder`, `clock_call` and
+`clock_call_output` items become [opaque items](#output-items-and-replay). Beside them, each
+reasoning item also becomes an opaque item after its thinking text, so a history replayed
+without storage sends every item in its original order; a streamed turn then ends with the
+complete content (`provider_metadata.content_complete`). The latest deadline, an RFC 3339 time,
+is in `provider_metadata["openai"]["reasoning_deadline"]`. A turn the deadline cuts off
+finishes with `FinishReason::DeadlineExceeded`.
+
+```rust
+use adk_core::{GenerateContentConfig, LlmRequest, LlmResponse};
+use serde_json::json;
+
+fn persistent(request: &mut LlmRequest, renew: bool) {
+    let config = request.config.get_or_insert_with(GenerateContentConfig::default);
+    config.extensions.insert(
+        "openai".to_string(),
+        json!({"persistent_reasoning": true, "renew_reasoning_deadline": renew}),
+    );
+}
+
+fn deadline(response: &LlmResponse) -> Option<&str> {
+    response.provider_metadata.as_ref()?["openai"]["reasoning_deadline"].as_str()
+}
+```
+
 ### Previous Response ID
 
 For server-side conversation state (bypassing local session history), pass `previous_response_id`:
@@ -613,6 +653,7 @@ fn response_id(response: &LlmResponse) -> Option<&str> {
 ```
 
 The `openai` object also carries `status`, `service_tier` when the response names one,
+`reasoning_deadline` under [persistent reasoning](#persistent-reasoning),
 `encrypted_content` from reasoning items, `built_in_tool_outputs`, and `logprobs` when the
 request set `top_logprobs`.
 

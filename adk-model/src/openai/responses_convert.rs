@@ -977,6 +977,7 @@ pub(super) fn request_body(
     wire::splice_raw(&mut body);
     apply_request_options(&mut body, model, request, &built)?;
     apply_config_changes(&mut body, model, request, defaults, &built)?;
+    apply_persistent_reasoning(&mut body, model, request, &built)?;
 
     let policy = built.options.compaction.as_ref();
     if policy.is_some()
@@ -1035,6 +1036,72 @@ pub(super) fn request_body(
         input.push(json!({"type": "compaction_trigger"}));
     }
     Ok(body)
+}
+
+/// Turns on persistent reasoning for a request whose `openai` extension sets
+/// `persistent_reasoning: true`: `reasoning.experimental.persistent.deadline: "24h"` with no
+/// effort, and the hosted `clock` tool. `renew_reasoning_deadline: true` does the same and
+/// appends the `configuration_update` that renews the deadline, after the request's tool
+/// results.
+///
+/// # Errors
+///
+/// `model.openai_responses.persistent_reasoning_unsupported` when the model's capability row
+/// lists no persistent reasoning, or the request uses a stored conversation or
+/// `truncation: "auto"`, which the API does not combine with it.
+fn apply_persistent_reasoning(
+    body: &mut Value,
+    model: &str,
+    request: &LlmRequest,
+    built: &BuiltRequest,
+) -> Result<(), AdkError> {
+    let openai = request.config.as_ref().and_then(|config| config.extensions.get("openai"));
+    let flag = |key: &str| openai.and_then(|o| o.get(key)).and_then(Value::as_bool) == Some(true);
+    let renew = flag("renew_reasoning_deadline");
+    if !renew && !flag("persistent_reasoning") {
+        return Ok(());
+    }
+    let unsupported = |reason: &str| {
+        refuse(
+            "model.openai_responses.persistent_reasoning_unsupported",
+            format!(
+                "persistent reasoning is not available {reason}; leave it off or use a model whose capability row lists it, such as gpt-6.3-astra"
+            ),
+        )
+    };
+    if built.capabilities.is_some_and(|row| {
+        !matches!(row.persistent_reasoning, CapabilitySupport::Supported | CapabilitySupport::Beta)
+    }) {
+        return Err(unsupported(&format!("on {model}")));
+    }
+    if body.get("conversation").is_some_and(|conversation| !conversation.is_null()) {
+        return Err(unsupported("with a stored conversation"));
+    }
+    if body.get("truncation").and_then(Value::as_str) == Some("auto") {
+        return Err(unsupported("with `truncation: auto`"));
+    }
+    let Some(fields) = body.as_object_mut() else { return Ok(()) };
+    let persistent = json!({"persistent": {"deadline": "24h"}});
+    let reasoning = fields.entry("reasoning").or_insert_with(|| json!({}));
+    if let Some(reasoning) = reasoning.as_object_mut() {
+        if reasoning.remove("effort").is_some() {
+            tracing::debug!(model.name = model, "persistent reasoning sends no effort");
+        }
+        reasoning.insert("experimental".to_string(), persistent.clone());
+    }
+    let tools = fields.entry("tools").or_insert_with(|| json!([]));
+    if let Some(tools) = tools.as_array_mut()
+        && !tools.iter().any(|tool| tool.get("type").and_then(Value::as_str) == Some("clock"))
+    {
+        tools.push(json!({"type": "clock"}));
+    }
+    if renew && let Some(input) = fields.get_mut("input").and_then(Value::as_array_mut) {
+        input.push(json!({
+            "type": "configuration_update",
+            "reasoning": {"experimental": persistent},
+        }));
+    }
+    Ok(())
 }
 
 /// Replaces each [`ConfigChange`] in `body`'s input with the `configuration_update` item that
@@ -1450,12 +1517,33 @@ pub(super) fn from_projection(response: &Projection) -> LlmResponse {
     }
 }
 
+/// The items persistent reasoning interleaves with reasoning; the API takes them back in order.
+const TIMING_ITEMS: &[&str] =
+    &["reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output"];
+
+/// Whether `output` carries timing items, so its reasoning items replay in place as opaque
+/// items rather than from the history parts appended after the turn.
+pub(super) fn replays_reasoning_in_place(output: &[ProjectedItem]) -> bool {
+    output.iter().any(|item| {
+        matches!(item, ProjectedItem::Opaque(item) if TIMING_ITEMS.contains(&item.item_type.as_str()))
+    })
+}
+
 /// Converts output items to model content, or `None` when they carry no parts. An opaque item
-/// becomes its [`OpaqueItem::to_part`] envelope.
+/// becomes its [`OpaqueItem::to_part`] envelope; beside timing items, a reasoning item also
+/// becomes one, after its thinking text, so it replays where it was produced.
 pub(super) fn output_parts(output: &[ProjectedItem]) -> Option<Content> {
+    let in_place = replays_reasoning_in_place(output);
     let parts = output
         .iter()
         .flat_map(|item| match item {
+            ProjectedItem::Known(item @ OutputItem::Reasoning(_)) if in_place => {
+                let mut parts = output_item_to_parts(item);
+                parts.extend(serde_json::to_value(item).ok().map(|payload| {
+                    OpaqueItem::new(wire::PROVIDER, "reasoning", payload).to_part()
+                }));
+                parts
+            }
             ProjectedItem::Known(item) => output_item_to_parts(item),
             ProjectedItem::Opaque(item) => vec![item.to_part()],
         })
@@ -1638,6 +1726,9 @@ where
 }
 
 fn reasoning_history_parts(response: &Projection) -> Vec<serde_json::Value> {
+    if replays_reasoning_in_place(&response.output) {
+        return Vec::new();
+    }
     response
         .output
         .iter()
@@ -1917,6 +2008,16 @@ fn projection_metadata(response: &Projection) -> Option<serde_json::Value> {
         .collect();
     if !logprobs.is_empty() {
         openai.insert("logprobs".to_string(), serde_json::Value::Array(logprobs));
+    }
+
+    // The latest deadline is the one in force: a renewal or a new turn moves it.
+    if let Some(deadline) = response.output.iter().rev().find_map(|item| match item {
+        ProjectedItem::Opaque(item) if item.item_type == "reasoning_deadline" => {
+            item.payload.get("deadline")
+        }
+        _ => None,
+    }) {
+        openai.insert("reasoning_deadline".to_string(), deadline.clone());
     }
 
     let history_parts = reasoning_history_parts(response);

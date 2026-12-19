@@ -650,3 +650,222 @@ mod configuration_updates {
         );
     }
 }
+
+mod persistent_reasoning {
+    use super::*;
+    use adk_core::{FinishReason, LlmResponse, OpaqueItem};
+
+    fn persistent(request: LlmRequest) -> LlmRequest {
+        with_openai(request, json!({"persistent_reasoning": true}))
+    }
+
+    #[tokio::test]
+    async fn the_request_sends_the_deadline_and_the_clock_without_effort() {
+        let request = with_options(
+            persistent(hello("gpt-6.3-astra")),
+            RequestOptions::new().with_effort(EffortLevel::High),
+        );
+        let body = sent_body("gpt-6.3-astra", request).await;
+        assert_eq!(
+            (&body["reasoning"], &body["tools"]),
+            (
+                &json!({"experimental": {"persistent": {"deadline": "24h"}}}),
+                &json!([{"type": "clock"}]),
+            )
+        );
+
+        // A declared clock is not repeated.
+        let mut request = persistent(hello("gpt-6.3-astra"));
+        request.tools.insert(
+            "clock".to_string(),
+            json!({"name": "clock", "x-adk-openai-tool": {"type": "clock"}}),
+        );
+        assert_eq!(sent_body("gpt-6.3-astra", request).await["tools"], json!([{"type": "clock"}]));
+    }
+
+    #[tokio::test]
+    async fn renewal_follows_the_tool_result() {
+        let request = LlmRequest::new(
+            "gpt-6.3-astra",
+            vec![
+                Content::new("user").with_text("Plan the season."),
+                Content {
+                    role: "model".to_string(),
+                    parts: vec![Part::FunctionCall {
+                        name: "lookup".to_string(),
+                        args: json!({}),
+                        id: Some("call_1".to_string()),
+                        thought_signature: None,
+                    }],
+                },
+                Content {
+                    role: "user".to_string(),
+                    parts: vec![Part::FunctionResponse {
+                        function_response: FunctionResponseData::new("lookup", json!("ok")),
+                        id: Some("call_1".to_string()),
+                        annotations: None,
+                    }],
+                },
+            ],
+        );
+        let request = with_openai(request, json!({"renew_reasoning_deadline": true}));
+        let body = sent_body("gpt-6.3-astra", request).await;
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(
+            &input[input.len() - 2..],
+            [
+                json!({"type": "function_call_output", "call_id": "call_1", "output": "ok"}),
+                json!({"type": "configuration_update",
+                       "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}}}),
+            ]
+        );
+        assert_eq!(body["reasoning"], json!({"experimental": {"persistent": {"deadline": "24h"}}}));
+    }
+
+    #[tokio::test]
+    async fn models_and_requests_without_it_are_refused() {
+        for request in [
+            persistent(hello("gpt-6.2-sol")),
+            with_openai(
+                hello("gpt-6.3-astra"),
+                json!({"persistent_reasoning": true,
+                "conversation_id": "conv_1"}),
+            ),
+        ] {
+            let model = request.model.clone();
+            let error = refused(&model, request).await;
+            assert_eq!(error.code, "model.openai_responses.persistent_reasoning_unsupported");
+        }
+    }
+
+    fn timed_output() -> Vec<Value> {
+        vec![
+            json!({"type": "reasoning_deadline", "id": "rd_1",
+                   "deadline": "2026-12-20T14:00:00Z", "reason": "activated"}),
+            json!({"type": "current_time_reminder", "id": "ctr_1",
+                   "current_time": "2026-12-19T14:00:00Z"}),
+            json!({"type": "reasoning", "id": "rs_1", "encrypted_content": "gA1",
+                   "summary": [{"type": "summary_text", "text": "Check the clock."}]}),
+            json!({"type": "clock_call", "id": "cc_1", "call_id": "call_9"}),
+            json!({"type": "clock_call_output", "id": "cco_1", "call_id": "call_9",
+                   "output": "2026-12-19T14:20:00Z"}),
+            json!({"type": "reasoning", "id": "rs_2", "encrypted_content": "gA2",
+                   "summary": [{"type": "summary_text", "text": "Done."}]}),
+            json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                   "phase": "final_answer",
+                   "content": [{"type": "output_text", "text": "Season planned.",
+                                "annotations": []}]}),
+        ]
+    }
+
+    fn timed_response() -> Value {
+        completed("gpt-6.3-astra", json!({"output": timed_output()}))
+    }
+
+    /// Replays `turn` after the first user message and returns the input items sent.
+    async fn replayed(turn: &LlmResponse) -> Vec<Value> {
+        let request = LlmRequest::new(
+            "gpt-6.3-astra",
+            vec![
+                Content::new("user").with_text("Plan the season."),
+                turn.content.clone().unwrap(),
+                Content::new("user").with_text("Thanks."),
+            ],
+        );
+        sent_body("gpt-6.3-astra", request).await["input"].as_array().unwrap().clone()
+    }
+
+    fn assert_replays_in_order(input: &[Value]) {
+        let output = timed_output();
+        assert_eq!(&input[1..7], &output[..6], "{input:#?}");
+        assert_eq!(
+            input[7],
+            json!({"type": "message", "role": "assistant", "content": "Season planned.",
+                   "phase": "final_answer"})
+        );
+    }
+
+    #[tokio::test]
+    async fn timing_items_and_reasoning_replay_in_order() {
+        let server = server_answering(timed_response()).await;
+        let responses = client(&server, "gpt-6.3-astra")
+            .generate_content(hello("gpt-6.3-astra"), false)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let turn = responses.last().unwrap();
+        let metadata = &turn.provider_metadata.as_ref().unwrap()["openai"];
+        assert_eq!(
+            (&metadata["reasoning_deadline"], metadata.get("conversation_history_parts")),
+            (&json!("2026-12-20T14:00:00Z"), None)
+        );
+        let opaque = turn
+            .content
+            .as_ref()
+            .unwrap()
+            .parts
+            .iter()
+            .filter_map(OpaqueItem::from_part)
+            .map(|item| item.item_type)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            opaque,
+            [
+                "reasoning_deadline",
+                "current_time_reminder",
+                "reasoning",
+                "clock_call",
+                "clock_call_output",
+                "reasoning",
+            ]
+        );
+        assert_replays_in_order(&replayed(turn).await);
+    }
+
+    #[tokio::test]
+    async fn a_streamed_turn_replays_whole_reasoning_in_order() {
+        let mut events = vec![json!({"type": "response.reasoning_summary_text.delta",
+            "sequence_number": 0, "item_id": "rs_1", "output_index": 2, "summary_index": 0,
+            "delta": "Check the "})];
+        events.push(json!({"type": "response.completed", "sequence_number": 1,
+            "response": timed_response()}));
+        let body: String = events.iter().map(|event| format!("data: {event}\n\n")).collect();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .mount(&server)
+            .await;
+        let responses = client(&server, "gpt-6.3-astra")
+            .generate_content(hello("gpt-6.3-astra"), true)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let turn = responses.last().unwrap();
+        assert_eq!(turn.provider_metadata.as_ref().unwrap()["content_complete"], json!(true));
+        assert_replays_in_order(&replayed(turn).await);
+    }
+
+    #[tokio::test]
+    async fn an_expired_deadline_finishes_the_turn() {
+        let response = completed(
+            "gpt-6.3-astra",
+            json!({"status": "incomplete",
+                   "incomplete_details": {"reason": "reasoning_deadline_exceeded"},
+                   "output": timed_output()[..2].to_vec()}),
+        );
+        let server = server_answering(response).await;
+        let responses = client(&server, "gpt-6.3-astra")
+            .generate_content(persistent(hello("gpt-6.3-astra")), false)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(responses.last().unwrap().finish_reason, Some(FinishReason::DeadlineExceeded));
+    }
+}
