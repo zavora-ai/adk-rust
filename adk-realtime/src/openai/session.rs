@@ -22,7 +22,7 @@ use tokio_tungstenite::{
 
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-type WsSource = futures::stream::SplitStream<WsStream>;
+pub(in crate::openai) type WsSource = futures::stream::SplitStream<WsStream>;
 
 /// Outbound queue depth, in frames.
 ///
@@ -30,7 +30,7 @@ type WsSource = futures::stream::SplitStream<WsStream>;
 /// pattern. Sized against realtime audio rather than throughput: at 20 ms frames this
 /// is ~1.3 s of buffered speech, past which a producer should feel backpressure rather
 /// than keep queueing audio that will be stale by the time it reaches the wire.
-const OUTBOUND_CAPACITY: usize = 64;
+pub(in crate::openai) const OUTBOUND_CAPACITY: usize = 64;
 
 /// How long [`OpenAITransportLink::close`] waits for the writer to finish before
 /// abandoning it.
@@ -38,7 +38,7 @@ const OUTBOUND_CAPACITY: usize = 64;
 /// Teardown has to terminate. A peer that has stopped reading stalls the in-flight
 /// write for as long as it likes, so an unbounded wait here would reintroduce the
 /// hang the writer task exists to remove.
-const CLOSE_GRACE: Duration = Duration::from_secs(5);
+pub(in crate::openai) const CLOSE_GRACE: Duration = Duration::from_secs(5);
 
 /// OpenAI Realtime session.
 ///
@@ -98,7 +98,7 @@ fn redacted_payload(text: &str) -> String {
 /// Stops on `close` (which preempts the queue), on a peer error, or when every sender
 /// has been dropped. Writes a Close frame on the way out and marks the session
 /// disconnected.
-async fn writer_loop<S>(
+pub(in crate::openai) async fn writer_loop<S>(
     mut sink: S,
     mut outbound: mpsc::Receiver<Message>,
     mut close: oneshot::Receiver<()>,
@@ -151,7 +151,7 @@ async fn writer_loop<S>(
 /// stream through a `BiLock`, and this session keeps the read half, so the socket stays
 /// open until the session itself is dropped. What the bound guarantees is only that
 /// teardown returns to its caller.
-async fn shutdown_writer(
+pub(in crate::openai) async fn shutdown_writer(
     close: &Mutex<Option<oneshot::Sender<()>>>,
     writer: &Mutex<Option<JoinHandle<()>>>,
     grace: Duration,

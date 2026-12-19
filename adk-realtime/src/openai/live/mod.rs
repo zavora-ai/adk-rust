@@ -1,0 +1,82 @@
+//! OpenAI GPT-Live (`/v1/live/sessions`), behind the Experimental `openai-live` feature.
+//!
+//! GPT-Live is a full-duplex voice model: it decides when to speak several times a second,
+//! has no turn or commit API, and runs no tools itself. Work it cannot do in conversation it
+//! *delegates*: under client delegation the application receives
+//! [`LiveEvent::DelegationCreated`], does the work, and answers with context appends.
+//!
+//! | Piece | What it does |
+//! |-------|--------------|
+//! | [`LiveSessions`] | Opens sessions for one API key, on the default or a residency endpoint |
+//! | [`LiveConfig`] | The startup configuration, sent once as `session.start`: model, voice ([`Voice`]), audio format ([`LiveAudioFormat`]), startup history ([`LiveMessage`]), safety identifier, storage and delegation mode ([`LiveDelegationMode`], [`ResponsesBackend`]) |
+//! | [`LiveSession`] | Streams input audio, sends context appends, mutes input, plays fixture clips, updates delegation settings and reads [`LiveEvent`]s |
+//! | [`OpenAILiveModel`] | GPT-Live as a [`RealtimeModel`](crate::RealtimeModel); [`LiveSession`] implements [`RealtimeSession`](crate::RealtimeSession) |
+//! | [`LiveSessions::fork`], [`LiveSessions::reconnect`] | Continue a conversation: fork a stored session ([`ForkOptions`]), or seed a new one from a [`TranscriptBuffer`] ([`SessionContinuation`]); late delegation results go out with [`LiveSession::append_result`] |
+//! | [`LiveSessions::download_recording`] | A stored session's stereo WAV recording |
+//! | [`DelegationBridge`] | Runs each client delegation as a governed [`Runner`](adk_runner::Runner) run and speaks its verified result; [`DelegationHandler`] for a handler of your own |
+//! | [`LiveMeter`] | Meters a session's active and standby time in the run's spend ledger and budget, with a receipt per commit |
+//! | [`estimate_tokens`] | The conservative estimate the 500-token append limit is checked against |
+//!
+//! No tool runs inside this transport. A delegated task needs an application decision and the
+//! same authorization as any other tool call.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use adk_realtime::openai::live::{LiveConfig, LiveContext, LiveEvent, LiveSessions};
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let sessions = LiveSessions::new(std::env::var("OPENAI_API_KEY")?);
+//! let live = sessions.connect(LiveConfig::new("You help callers track orders.")).await?;
+//! loop {
+//!     match live.next_event().await? {
+//!         LiveEvent::OutputAudio { delta } => { /* play in order */ let _ = delta; }
+//!         LiveEvent::DelegationCreated { delegation, .. } => {
+//!             let status = "Order 1042 left the depot at 9:10.";
+//!             live.append_context(LiveContext::Commentary, status, Some(&delegation.id)).await?;
+//!         }
+//!         LiveEvent::Closed { usage, .. } => {
+//!             println!("billed seconds: {:?}", usage.map(|u| u.seconds));
+//!             break;
+//!         }
+//!         _ => {}
+//!     }
+//! }
+//! live.close().await?;
+//! # Ok(()) }
+//! ```
+
+mod config;
+mod continuation;
+mod delegation;
+mod events;
+mod meter;
+mod realtime;
+mod session;
+mod tokens;
+
+pub use config::{
+    DEFAULT_MODEL, DEFAULT_VOICE, INPUT_MESSAGE_LIMIT, LiveAudioFormat, LiveConfig,
+    LiveDelegationMode, LiveMessage, LiveRole, ResponsesBackend, Voice,
+};
+pub use continuation::{ForkOptions, SessionContinuation, TranscriptBuffer};
+pub use delegation::{DelegationBridge, DelegationContext, DelegationHandler};
+pub use events::{CloseReason, LiveContext, LiveDelegation, LiveEvent, LiveSessionInfo, LiveUsage};
+pub use meter::LiveMeter;
+pub use realtime::{OPENAI_LIVE_VOICES, OpenAILiveModel};
+pub use session::{LiveSession, LiveSessions};
+pub use tokens::{
+    APPEND_TOKEN_LIMIT, INPUT_TOKEN_LIMIT, INSTRUCTIONS_TOKEN_LIMIT, estimate_tokens,
+};
+
+/// The GPT-Live sessions endpoint.
+pub const OPENAI_LIVE_URL: &str = "wss://api.openai.com/v1/live/sessions";
+
+/// The sessions endpoint for US data residency.
+pub const OPENAI_LIVE_US_URL: &str = "wss://us.api.openai.com/v1/live/sessions";
+
+/// The sessions endpoint for EU data residency.
+pub const OPENAI_LIVE_EU_URL: &str = "wss://eu.api.openai.com/v1/live/sessions";
+
+/// Samples per second of the default PCM16 format, in and out.
+pub const SAMPLE_RATE: usize = 24_000;

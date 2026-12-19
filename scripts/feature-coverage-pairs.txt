@@ -378,6 +378,8 @@
 # The OpenAI realtime session and its WebSocket transport: compiled by the nightly `full`
 # build but never tested anywhere else.
 1 adk-realtime openai
+# GPT-Live: the session against a local mock socket, the append guard, delegation and metering.
+1 adk-realtime openai-live
 # The Gemini Live session: setup, usage reports, the audio stream end on commit.
 1 adk-realtime gemini
 # Phone calls: the call-control tools alone, and OpenAI Realtime SIP's signed webhooks, call

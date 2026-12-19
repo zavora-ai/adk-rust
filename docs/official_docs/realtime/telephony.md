@@ -218,9 +218,10 @@ redelivery reaching another replica is refused too.
 
 ### What this API does not cover
 
-OpenAI's Realtime SIP flow documents no outbound calling and no DTMF. Outbound SIP calls and
-DTMF exist on OpenAI's GPT-Live API (`/v1/live/sessions`), whose session protocol
-(`gpt-live-1`, delegation) `adk-realtime` does not implement.
+OpenAI's Realtime SIP flow documents no outbound calling and no DTMF. OpenAI's GPT-Live API
+(`/v1/live/sessions`, `gpt-live-1.2` and `gpt-live-1.1`) has both: outbound SIP calls, and
+DTMF sent and received over its sideband. `adk-realtime` implements the GPT-Live session
+behind `openai-live`; its SIP call control is not implemented yet.
 
 ## LiveKit SIP
 

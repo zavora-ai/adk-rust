@@ -25,6 +25,7 @@
 //! | Feature | Provider |
 //! |---------|----------|
 //! | `openai` | OpenAI Realtime API over WebSocket |
+//! | `openai-live` | OpenAI GPT-Live over WebSocket (the `openai::live` module); Experimental |
 //! | `openai-webrtc` | OpenAI Realtime API over WebRTC with Opus |
 //! | `telephony` | Provider-neutral phone-call control and governed call tools (the `telephony` module) |
 //! | `openai-sip` | OpenAI Realtime SIP: incoming-call webhooks, accept, reject, transfer, hang up |
@@ -138,7 +139,7 @@ pub use integration::{
 };
 
 pub mod metering;
-pub use metering::{RealtimePricing, RealtimeUsage};
+pub use metering::{DurationPricing, DurationUsage, RealtimePricing, RealtimeUsage};
 
 #[cfg(feature = "scripted")]
 pub mod scripted;
