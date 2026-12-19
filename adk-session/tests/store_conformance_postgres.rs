@@ -226,3 +226,25 @@ mod turn_journal {
         harness = super::Postgres,
     );
 }
+
+#[async_trait]
+impl adk_core::conformance::BudgetLedgerHarness for Postgres {
+    async fn open(
+        &self,
+        setup: adk_core::conformance::BudgetLedgerSetup,
+    ) -> Arc<dyn adk_core::BudgetLedger> {
+        let ledger = adk_session::PostgresBudgetLedger::from_pool(self.pool().await)
+            .with_ceilings(setup.ceilings)
+            .with_reservation_ttl(setup.reservation_ttl)
+            .with_clock(setup.clock);
+        ledger.migrate().await.expect("budget schema migrates");
+        Arc::new(ledger)
+    }
+}
+
+mod budget_ledger {
+    adk_core::budget_ledger_conformance_tests!(
+        #[ignore = "requires a PostgreSQL server at DATABASE_URL"]
+        harness = super::Postgres,
+    );
+}

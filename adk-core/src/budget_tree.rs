@@ -686,6 +686,11 @@ pub struct NodeUsage {
 }
 
 impl NodeUsage {
+    /// Usage of `charged_micro_usd` charged and `held_micro_usd` held; ledgers build it.
+    pub fn new(charged_micro_usd: u64, held_micro_usd: u64) -> Self {
+        Self { charged_micro_usd, held_micro_usd }
+    }
+
     /// Charged plus held: what a ceiling is checked against.
     pub fn total(&self) -> u64 {
         self.charged_micro_usd.saturating_add(self.held_micro_usd)

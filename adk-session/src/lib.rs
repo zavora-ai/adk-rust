@@ -121,6 +121,9 @@ mod durable_transitions;
 #[cfg(any(feature = "redis", feature = "mongodb", feature = "neo4j", feature = "firestore"))]
 mod subject_common;
 
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+/// SQL-backed budget ledgers: a programme → batch → slot budget across processes.
+pub mod budget_ledger;
 #[cfg(feature = "encrypted-session")]
 /// AES-256-GCM encrypted session wrapper with key rotation.
 pub mod encrypted;
@@ -254,6 +257,10 @@ pub use approval::SqliteApprovalStore;
 pub use audit_log::PostgresAuditLogStore;
 #[cfg(feature = "sqlite")]
 pub use audit_log::SqliteAuditLogStore;
+#[cfg(feature = "postgres")]
+pub use budget_ledger::PostgresBudgetLedger;
+#[cfg(feature = "sqlite")]
+pub use budget_ledger::SqliteBudgetLedger;
 #[cfg(feature = "firestore")]
 pub use firestore_audit_log::FirestoreAuditLogStore;
 #[cfg(feature = "firestore")]
