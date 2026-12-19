@@ -76,7 +76,70 @@ ignore = [
     # intel-mkl-src releases on ocipkg >= 0.4.1.
     "RUSTSEC-2026-0450",
 
+    # --- Unsoundness and notices (reviewed 2026-12-18, 3.1.0) ---
+
+    # heapless 0.7.17: unsound SortedLinkedList, Deque, IndexMap, HistoryBuf,
+    # spsc, pool and vec::IntoIter APIs (0574 to 0582), fixed only in 0.9.4.
+    # Reached only as postcard 1.x -> heapless 0.7 through postcard's default
+    # `heapless-cas` feature, from wasmtime and cranelift (`adk-sandbox/wasm`)
+    # and monty (`adk-code/embedded-python`). postcard uses only `heapless::Vec`
+    # as an optional serializer output; those callers serialize into `Vec<u8>`.
+    # Remove when postcard's default feature leaves heapless 0.7.
+    "RUSTSEC-2026-0574",
+    "RUSTSEC-2026-0575",
+    "RUSTSEC-2026-0576",
+    "RUSTSEC-2026-0577",
+    "RUSTSEC-2026-0578",
+    "RUSTSEC-2026-0579",
+    "RUSTSEC-2026-0580",
+    "RUSTSEC-2026-0581",
+    "RUSTSEC-2026-0582",
+
+    # rand 0.7.3: `thread_rng` unsound when called from a custom `log` logger.
+    # Needs rand's `log` feature, which no crate in the graph enables. Reached
+    # only as adk-auth -> azure_core 0.22 -> typespec -> http-types
+    # (`adk-auth/azure-keyvault`). Remove when the Azure SDK drops http-types.
+    "RUSTSEC-2026-0097",
+
+    # http-types 2.12.0: `Authorization` and `WwwAuthenticate` values can break
+    # their ASCII invariant. Reached only through the Azure SDK's HTTP stack
+    # (`adk-auth/azure-keyvault`); ADK never constructs http-types headers.
+    # Mirrors deny.toml. Remove when the Azure SDK drops http-types.
+    "RUSTSEC-2026-0174",
+
     # --- Unmaintained crates (no security impact) ---
+
+    # Reviewed 2026-12-18 (3.1.0). No release addresses any of these notices.
+    # chrono and chrono-tz: declared across the workspace; `DateTime<Utc>` is in
+    # most crates' public API, so the move to jiff or time is a breaking change
+    # of its own. Mirrors deny.toml. Remove when the workspace moves off chrono.
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0555",
+    # chrono-tz-build: build script of chrono-tz 0.8 under neo4rs 0.8 (the
+    # `neo4j` features of adk-graph, adk-session and adk-memory). Remove when
+    # neo4rs 0.9 is released and adopted.
+    "RUSTSEC-2026-0559",
+    # humantime: lance and object_store, behind `adk-rag/lancedb`.
+    "RUSTSEC-2026-0542",
+    # ocipkg 0.2.9: intel-mkl-src's build script, behind `adk-mistralrs/mkl`;
+    # its path traversal (0450) is covered above.
+    "RUSTSEC-2026-0449",
+    # pin-utils: async-std under azure_security_keyvault_secrets 0.1, behind
+    # `adk-auth/azure-keyvault`; async-std itself is listed below.
+    "RUSTSEC-2026-0441",
+    # ttf-parser: font parsing in imageproc's text drawing, reached as oar-ocr ->
+    # imageproc -> ab_glyph behind `adk-vision/ocr`; ADK passes it no font data.
+    "RUSTSEC-2026-0192",
+    # unsafe-libyaml: serde_yaml_ng, which lindera uses to read a tokenizer
+    # config file, behind `adk-rag/lancedb`. ADK's own YAML uses serde-saphyr.
+    "RUSTSEC-2024-0449",
+    # zbus_names, zvariant, zvariant_derive: zbus 4 under keyring 3.6's Linux
+    # Secret Service backend (adk-cli, `adk-harness/encrypted`). keyring 3.6.3
+    # is the last 3.x release; remove with the move to keyring 4.
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0372",
+
 
     # async-std: Discontinued runtime, transitive shim only
     "RUSTSEC-2025-0052",
