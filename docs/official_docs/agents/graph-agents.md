@@ -976,10 +976,23 @@ fn triage_graph(model: Arc<dyn adk_core::Llm>) -> adk_graph::Result<CompiledGrap
 | `input_key(key)` | The state key decided about (default `input`); a non-string value is sent as JSON |
 | `output_key(key)` | The state key the option's name goes to (default `route`); `<key>_decision` holds `{option, rationale, confidence, followed}` |
 | `min_confidence(x)`, `fallback(route)` | Below `x` the node writes `fallback`, or fails without one |
+| `decision_model(model)` | Decides with an `Arc<dyn DecisionModel>` instead of a prompted call; `<key>_decision` also holds `readout` and `confidence_kind` |
 
 With a `RunConfig` (a graph agent under a runner, or `invoke_with_run_config`), the call runs in
 the run's `ModelCallScope` and counts against its budget and spend ledger. A model error, such
 as a refused budget, fails the node as `GraphError::AgentFailed` with the model's code.
+
+With `decision_model`, the route is the answer's most probable option and its confidence the
+answer's `Confidence` value, held to `min_confidence` as before:
+
+| Key in `<key>_decision` | Value |
+|---|---|
+| `readout` | The answer's `Readout`, such as `"native"` or `"prompted"`; `null` when a single option makes no call |
+| `confidence_kind` | The answer's `ConfidenceKind`, such as `"max_probability"`; `null` when a single option makes no call |
+
+A blocked, refused or unavailable answer fails the node with `decision.blocked`,
+`decision.refused` or `decision.unavailable`. Without `decision_model`, `<key>_decision` keeps
+its four keys.
 
 ## Parallel Execution
 

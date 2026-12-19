@@ -6,14 +6,16 @@
 //! [`Decider`]: the reply is constrained to one of the route names by the provider's
 //! structured outputs, carries the model's rationale and confidence, and is recorded in the
 //! session. A decision below [`min_confidence`](DecisionAgentBuilder::min_confidence) goes to
-//! the fallback route.
+//! the fallback route. [`decision_model`](DecisionAgentBuilder::decision_model) decides with any
+//! [`DecisionModel`] instead and records the answer's [`Readout`] and [`ConfidenceKind`].
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use adk_core::{
-    AdkError, Agent, Choice, ChoiceOption, Content, Decider, Event, EventStream, InvocationContext,
-    Llm, ModelCallScope, Part, Result, WorkflowPosition,
+    AdkError, Agent, AnswerStatus, Choice, ChoiceOption, ConfidenceKind, Content, Decider,
+    DecisionModel, DecisionProfile, DecisionRequest, DecisionResponse, Event, EventStream,
+    InvocationContext, Llm, ModelCallScope, Part, Readout, Result, WorkflowPosition,
 };
 use async_stream::stream;
 use async_trait::async_trait;
@@ -64,6 +66,7 @@ pub struct DecisionAgent {
     min_confidence: f64,
     output_key: Option<String>,
     all_agents: Vec<Arc<dyn Agent>>,
+    decision_model: Option<Arc<dyn DecisionModel>>,
 }
 
 impl std::fmt::Debug for DecisionAgent {
@@ -72,6 +75,7 @@ impl std::fmt::Debug for DecisionAgent {
             .field("name", &self.name)
             .field("options", &self.options)
             .field("min_confidence", &self.min_confidence)
+            .field("decision_model", &self.decision_model.as_ref().map(|model| model.name()))
             .finish_non_exhaustive()
     }
 }
@@ -88,6 +92,7 @@ pub struct DecisionAgentBuilder {
     min_confidence: f64,
     output_key: Option<String>,
     error: Option<AdkError>,
+    decision_model: Option<Arc<dyn DecisionModel>>,
 }
 
 impl DecisionAgentBuilder {
@@ -104,6 +109,7 @@ impl DecisionAgentBuilder {
             min_confidence: 0.0,
             output_key: None,
             error: None,
+            decision_model: None,
         }
     }
 
@@ -186,10 +192,55 @@ impl DecisionAgentBuilder {
     }
 
     /// The session-state key the decision is written to:
-    /// `{option, rationale, confidence, followed, route}`.
+    /// `{option, rationale, confidence, followed, route}`, and with a
+    /// [decision model](Self::decision_model) also `readout` and `confidence_kind`.
     #[must_use]
     pub fn output_key(mut self, key: impl Into<String>) -> Self {
         self.output_key = Some(key.into());
+        self
+    }
+
+    /// Decides with `decision_model` instead of a prompted call to the agent's model.
+    ///
+    /// The decision is the most probable route, and its confidence is the answer's
+    /// [`Confidence`](adk_core::Confidence) value, held to
+    /// [`min_confidence`](Self::min_confidence) as a prompted decision is. The call runs in the
+    /// run's metering scope. The [`output_key`](Self::output_key) record also says how the
+    /// answer was read:
+    ///
+    /// | Key | Value |
+    /// |-----|-------|
+    /// | `readout` | The answer's [`Readout`], such as `"native"`; `null` when a single route makes no call |
+    /// | `confidence_kind` | The answer's [`ConfidenceKind`], such as `"max_probability"`; `null` when a single route makes no call |
+    ///
+    /// A blocked, refused or unavailable answer, or one that is not a probability per route,
+    /// fails the run.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use std::sync::Arc;
+    ///
+    /// use adk_agent::DecisionAgent;
+    /// use adk_core::{Agent, DecisionModel, Llm};
+    ///
+    /// fn triage(
+    ///     model: Arc<dyn Llm>,
+    ///     decisions: Arc<dyn DecisionModel>,
+    ///     billing: Arc<dyn Agent>,
+    ///     technical: Arc<dyn Agent>,
+    /// ) -> adk_core::Result<DecisionAgent> {
+    ///     DecisionAgent::builder("triage", model)
+    ///         .decision_model(decisions)
+    ///         .route("billing", "Invoices, refunds and payment problems", billing)
+    ///         .route("technical", "Errors, outages and how-to questions", technical)
+    ///         .output_key("triage")
+    ///         .build()
+    /// }
+    /// ```
+    #[must_use]
+    pub fn decision_model(mut self, decision_model: Arc<dyn DecisionModel>) -> Self {
+        self.decision_model = Some(decision_model);
         self
     }
 
@@ -239,6 +290,7 @@ impl DecisionAgentBuilder {
             min_confidence: self.min_confidence,
             output_key: self.output_key,
             all_agents,
+            decision_model: self.decision_model,
         })
     }
 }
@@ -304,6 +356,10 @@ impl Agent for DecisionAgent {
                 if let Some(instruction) = &self.instruction {
                     decider = decider.with_instruction(instruction.clone());
                 }
+                let observed = self.decision_model.clone().map(Observed::new);
+                if let Some(observed) = &observed {
+                    decider = decider.with_decision_model(observed.clone());
+                }
                 let decision = decider.decide_among(&self.options, &input).await?;
                 let followed = decision.confidence >= self.min_confidence;
                 let agent = match (followed, &self.fallback) {
@@ -344,16 +400,19 @@ impl Agent for DecisionAgent {
                     decision.option, decision.confidence, decision.rationale
                 )));
                 if let Some(key) = &self.output_key {
-                    event.actions.state_delta.insert(
-                        key.clone(),
-                        json!({
-                            "option": decision.option,
-                            "rationale": decision.rationale,
-                            "confidence": decision.confidence,
-                            "followed": followed,
-                            "route": agent.name(),
-                        }),
-                    );
+                    let mut record = json!({
+                        "option": decision.option,
+                        "rationale": decision.rationale,
+                        "confidence": decision.confidence,
+                        "followed": followed,
+                        "route": agent.name(),
+                    });
+                    if let Some(observed) = &observed {
+                        let (readout, confidence_kind) = observed.read();
+                        record["readout"] = json!(readout);
+                        record["confidence_kind"] = json!(confidence_kind);
+                    }
+                    event.actions.state_delta.insert(key.clone(), record);
                 }
                 (agent, Some(event))
             }
@@ -383,5 +442,46 @@ impl Agent for DecisionAgent {
             }
         };
         Ok(Box::pin(s))
+    }
+}
+
+/// A decision model that records how it answered the [`Decider`]'s question, so the agent can
+/// record the provenance the [`Decision`](adk_core::Decision) does not carry.
+struct Observed {
+    inner: Arc<dyn DecisionModel>,
+    answered: OnceLock<(Option<Readout>, Option<ConfidenceKind>)>,
+}
+
+impl Observed {
+    fn new(inner: Arc<dyn DecisionModel>) -> Arc<Self> {
+        Arc::new(Self { inner, answered: OnceLock::new() })
+    }
+
+    /// The answer's readout and confidence kind; both `None` before any answer.
+    fn read(&self) -> (Option<Readout>, Option<ConfidenceKind>) {
+        self.answered.get().copied().unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl DecisionModel for Observed {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn profile(&self) -> DecisionProfile {
+        self.inner.profile()
+    }
+
+    async fn decide(&self, request: DecisionRequest) -> Result<DecisionResponse> {
+        let question = request.questions.first().map(|question| question.name.clone());
+        let response = self.inner.decide(request).await?;
+        let status = question
+            .and_then(|name| response.answers.iter().find(|answer| answer.name == name))
+            .map(|answer| &answer.status);
+        let readout = status.and_then(AnswerStatus::readout);
+        let kind = status.and_then(AnswerStatus::confidence).map(|confidence| confidence.kind);
+        let _ = self.answered.set((readout, kind));
+        Ok(response)
     }
 }

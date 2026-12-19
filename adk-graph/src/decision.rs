@@ -3,11 +3,15 @@
 //! The node reads its input from the state, asks a [`Decider`] to pick one of its options,
 //! and writes the option's name to its output key, where a conditional edge reads it with
 //! [`Router::by_field`](crate::edge::Router::by_field). It writes the rationale and the
-//! confidence beside it under `<output_key>_decision`.
+//! confidence beside it under `<output_key>_decision`, and, when it decides with a
+//! [`DecisionModel`], the answer's [`Readout`] and [`ConfidenceKind`].
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use adk_core::{Choice, ChoiceOption, Decider, Llm, ModelCallScope};
+use adk_core::{
+    AnswerStatus, Choice, ChoiceOption, ConfidenceKind, Decider, DecisionModel, DecisionProfile,
+    DecisionRequest, DecisionResponse, Llm, ModelCallScope, Readout,
+};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
@@ -65,6 +69,7 @@ pub struct DecisionNode {
     output_key: String,
     min_confidence: f64,
     fallback: Option<String>,
+    decision_model: Option<Arc<dyn DecisionModel>>,
 }
 
 impl std::fmt::Debug for DecisionNode {
@@ -74,6 +79,7 @@ impl std::fmt::Debug for DecisionNode {
             .field("options", &self.options)
             .field("input_key", &self.input_key)
             .field("output_key", &self.output_key)
+            .field("decision_model", &self.decision_model.as_ref().map(|model| model.name()))
             .finish_non_exhaustive()
     }
 }
@@ -91,6 +97,7 @@ impl DecisionNode {
             output_key: "route".to_string(),
             min_confidence: 0.0,
             fallback: None,
+            decision_model: None,
         }
     }
 
@@ -145,6 +152,45 @@ impl DecisionNode {
         self
     }
 
+    /// Decides with `decision_model` instead of a prompted call to the node's model.
+    ///
+    /// The decision is the most probable option, and its confidence is the answer's
+    /// [`Confidence`](adk_core::Confidence) value, held to
+    /// [`min_confidence`](Self::min_confidence) as a prompted decision is. The call runs in the
+    /// same metering scope. `<output_key>_decision` also records how the answer was read:
+    ///
+    /// | Key | Value |
+    /// |-----|-------|
+    /// | `readout` | The answer's [`Readout`], such as `"native"`; `null` when a single option makes no call |
+    /// | `confidence_kind` | The answer's [`ConfidenceKind`], such as `"max_probability"`; `null` when a single option makes no call |
+    ///
+    /// A blocked, refused or unavailable answer, or one that is not a probability per option,
+    /// fails the node.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use std::sync::Arc;
+    ///
+    /// use adk_core::{DecisionModel, Llm};
+    /// use adk_graph::DecisionNode;
+    ///
+    /// fn triage(model: Arc<dyn Llm>, decisions: Arc<dyn DecisionModel>) -> DecisionNode {
+    ///     DecisionNode::new("triage", model)
+    ///         .decision_model(decisions)
+    ///         .option("billing", "Invoices, refunds and payment problems")
+    ///         .option("technical", "Errors, outages and how-to questions")
+    ///         .input_key("ticket")
+    ///         .min_confidence(0.7)
+    ///         .fallback("technical")
+    /// }
+    /// ```
+    #[must_use]
+    pub fn decision_model(mut self, decision_model: Arc<dyn DecisionModel>) -> Self {
+        self.decision_model = Some(decision_model);
+        self
+    }
+
     fn failed(&self, message: String) -> GraphError {
         GraphError::NodeExecutionFailed { node: self.name.clone(), message }
     }
@@ -190,6 +236,10 @@ impl Node for DecisionNode {
         if let Some(instruction) = &self.instruction {
             decider = decider.with_instruction(instruction.clone());
         }
+        let observed = self.decision_model.clone().map(Observed::new);
+        if let Some(observed) = &observed {
+            decider = decider.with_decision_model(observed.clone());
+        }
         let decision = decider.decide_among(&self.options, &input).await.map_err(|error| {
             GraphError::AgentFailed { node: self.name.clone(), source: Box::new(error) }
         })?;
@@ -213,14 +263,60 @@ impl Node for DecisionNode {
             route = %route,
             "graph decision routed"
         );
-        Ok(NodeOutput::new().with_update(&self.output_key, json!(route)).with_update(
-            &format!("{}_decision", self.output_key),
-            json!({
-                "option": decision.option,
-                "rationale": decision.rationale,
-                "confidence": decision.confidence,
-                "followed": followed,
-            }),
-        ))
+        let mut record = json!({
+            "option": decision.option,
+            "rationale": decision.rationale,
+            "confidence": decision.confidence,
+            "followed": followed,
+        });
+        if let Some(observed) = &observed {
+            let (readout, confidence_kind) = observed.read();
+            record["readout"] = json!(readout);
+            record["confidence_kind"] = json!(confidence_kind);
+        }
+        Ok(NodeOutput::new()
+            .with_update(&self.output_key, json!(route))
+            .with_update(&format!("{}_decision", self.output_key), record))
+    }
+}
+
+/// A decision model that records how it answered the [`Decider`]'s question, so the node can
+/// write the provenance the [`Decision`](adk_core::Decision) does not carry.
+struct Observed {
+    inner: Arc<dyn DecisionModel>,
+    answered: OnceLock<(Option<Readout>, Option<ConfidenceKind>)>,
+}
+
+impl Observed {
+    fn new(inner: Arc<dyn DecisionModel>) -> Arc<Self> {
+        Arc::new(Self { inner, answered: OnceLock::new() })
+    }
+
+    /// The answer's readout and confidence kind; both `None` before any answer.
+    fn read(&self) -> (Option<Readout>, Option<ConfidenceKind>) {
+        self.answered.get().copied().unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl DecisionModel for Observed {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn profile(&self) -> DecisionProfile {
+        self.inner.profile()
+    }
+
+    async fn decide(&self, request: DecisionRequest) -> adk_core::Result<DecisionResponse> {
+        let question = request.questions.first().map(|question| question.name.clone());
+        let response = self.inner.decide(request).await?;
+        let status = question
+            .and_then(|name| response.answers.iter().find(|answer| answer.name == name))
+            .map(|answer| &answer.status);
+        let readout = status.and_then(AnswerStatus::readout);
+        let kind = status.and_then(AnswerStatus::confidence).map(|confidence| confidence.kind);
+        let _ = self.answered.set((readout, kind));
+        Ok(response)
     }
 }
