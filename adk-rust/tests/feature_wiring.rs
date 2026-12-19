@@ -45,6 +45,25 @@ mod vision_local {
     }
 }
 
+#[cfg(feature = "decisions")]
+mod decisions {
+    use adk_rust::prelude::*;
+
+    /// `decisions` forwards `adk-model`'s `systemone` and `gemini-decisions`, so every decision
+    /// backend constructs through the prelude and answers to `DecisionModel`.
+    #[test]
+    fn decision_backends_are_reachable() {
+        adk_rust::ensure_crypto_provider();
+        let gemini = GeminiDecisionModel::new("key").unwrap();
+        assert_eq!(gemini.name(), adk_rust::model::GEMINI_DECISIONS_PROVIDER);
+        let vllm =
+            SystemOneDecisionModel::vllm_decisions("http://localhost:8000/v1", "model").unwrap();
+        assert_eq!(vllm.name(), "vllm-decisions");
+        let logprob = LogprobDecisionModel::new("http://localhost:8000/v1", "model").unwrap();
+        assert_eq!(logprob.profile().readout, adk_rust::Readout::LogprobReadout);
+    }
+}
+
 #[cfg(feature = "code-tools")]
 mod code_tools {
     use adk_rust::Tool;

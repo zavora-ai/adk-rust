@@ -23,6 +23,14 @@ adk-model = { version = "3.0.0", features = ["systemone"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
+Through the umbrella crate, the `decisions` feature (in `full`) forwards `systemone`, and the
+backends are under `adk_rust::model`:
+
+```toml
+[dependencies]
+adk-rust = { version = "3.0.0", features = ["decisions"] }
+```
+
 ## System One
 
 `SystemOneDecisionModel::new` takes the server's base URL, `/v1` included, and the model that

@@ -1,7 +1,7 @@
 # The `adk-rust` feature surface
 
 `adk-rust` is both a re-export facade and a dependency menu. Every new capability
-arrives as a new top-level feature, so the menu has grown to **154 features**
+arrives as a new top-level feature, so the menu has grown to **155 features**
 across 44 crates. This records what the surface currently is, which parts of it
 are load-bearing, and the rule that keeps it from growing further.
 
@@ -24,9 +24,9 @@ everyone.
 
 | Bucket | Count | Disposition |
 |---|---:|---|
-| Features | 154 | What `--report` lists by axis. Unadvertised members of a bundle keep working and keep their feature key. |
+| Features | 155 | What `--report` lists by axis. Unadvertised members of a bundle keep working and keep their feature key. |
 | Deprecated no-ops | 0 | The 19 aliases were folded into their siblings in 3.0.0; see [below](#the-19-aliases-removed-in-300). |
-| **Total** | **154** | |
+| **Total** | **155** | |
 
 Nothing is removed in a minor release. `STABILITY.md` (Deprecation Policy)
 requires an `#[deprecated]` announcement and an N+2 minor grace period before a
@@ -60,6 +60,7 @@ achievable reduction is the advertised surface, not the feature count.
 | website | 1 | `website` | links `adk-website`, the AWP 2.0 website product, and `adk-site`, its pipeline (spec 3.5 §7.1, D-14); turns on the edge (`adk-server/awp`), AWP signing and the kernel, and with `cli` the `adk-rust site` and `awp` commands. In `full`. Hosts, generators and backends stay features of `adk-site` and `adk-kernel`, so the umbrella grows by this one key |
 | autonomy | 1 | `autonomy` | everything an agent needs to run unattended ([guide](official_docs/autonomy/index.md)): turns on `harness-kernel`, `server`, `sessions` and `auth`, and the member features `adk-server` `background`, `webhook-ingress` and `approvals`, `adk-core` `cron`, `adk-session` and `adk-harness` `sqlite`, and `adk-auth` `signed-audit`. Over `harness-kernel` it links the cron scheduler (`cron`, `chrono-tz`) and compiles in background runs, the approvals service and the harness's SQLite stores. In `enterprise` and `full`, so the umbrella grows by this one key |
 | vision | 2 | `vision` | `vision` links `adk-vision`, local-first perception (spec 3.7 §7.1), with the fetcher, the cloud describers, Meta `sam-3.1` and the image privacy guardrail, and turns on the harness's vision pack and with `cli` `adk-rust vision`; pure Rust, in `full`. It also forwards the streams of spec 3.7 §7.13 — `stream`, `track` (`trackforge`), `gemini-video`, and every frame source: `rtsp` (`retina`), `ffmpeg` (`ffmpeg-sidecar`, which spawns a user-installed binary and links nothing native), `screen`, `browser` and `surface-camera` (no dependency beyond `stream`) — because each is pure Rust with no native runtime, and a stream without a source is not usable; only the test fixtures (`stream-fixtures`) stay on `adk-vision`. With `harness-kernel` it turns on the kernel's `vision` feature, `VisionWakeSource` as a watch sink, adding no key. `adk-vision`'s `computer-use` (set-of-marks target evidence, and computer-use observations as a frame source) links `adk-computer-use` and stays an `adk-vision` feature. `vision-local` links the native runtimes the on-device backends need — `ort` for RF-DETR, EfficientSAM, SAM 2.1 and SigLIP 2, `oar-ocr` for PP-OCRv6 and `oar-ocr-vl` on Candle for PaddleOCR-VL-1.6 — and is in no tier (§13 Q11). Backends and providers stay features of `adk-vision` |
+| decisions | 1 | `decisions` | the `adk_core::DecisionModel` backends of `adk-model` (spec 3.8 §7.3): it forwards `systemone` (`SystemOneDecisionModel` for System One servers and vLLM `/v1/decisions`, `LogprobDecisionModel` over any OpenAI-compatible chat endpoint) and `gemini-decisions` (`GeminiDecisionModel`; on Google Cloud with `gemini-vertex`). It compiles modules, not crates: Gemini Decisions runs on the Gemini client and the rest on the reqwest stack `gemini` already links, so it is recorded as `kind="keep"`. `OpenAIDecisionModel` stays with `openai` and `RoutedLlm` with `models`. In `full`, so the umbrella grows by this one key |
 | gcp | 13 | `gemini-agent-platform` | all demoted; already bundled |
 | code | — | `code-tools` | 3 demoted |
 
@@ -86,7 +87,7 @@ features, `adk-graph`'s `action-db`, `action-email` and `action-rss`, `adk-serve
 `sambanova`, `together`, `xai`), `adk-audio`'s `streaming`, `adk-auth`'s `adk-server`,
 `adk-gemini`'s `studio` and `adk-telemetry`'s `metrics` compiled nothing and are removed.
 
-## The 23 that stay despite sharing dependencies
+## The 24 that stay despite sharing dependencies
 
 Shared dependency effect is not automatically a defect. These are recorded as
 `kind="keep"` with the reason, so a future reader does not "fix" them:
@@ -94,6 +95,7 @@ Shared dependency effect is not automatically a defect. These are recorded as
 - `azure-ai`, `deepseek`, `groq`, `muse`, `openrouter` — five distinct clients over
   one reqwest stack.
 - `gemini-interactions` — a distinct Beta transport on the Gemini client.
+- `decisions` — the decision model backends, over the Gemini client and the reqwest stack.
 - `example-store` / `vertex-agent-registry` — distinct registries.
 - `vertex-rag` / `agent-retrieval` — RAG Engine versus managed VectorStore.
 - `codeact`, `record-payloads`, `mcp-sampling`, `graph-time-travel`,

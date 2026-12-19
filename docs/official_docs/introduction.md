@@ -286,7 +286,7 @@ adk-rust = { version = "3.0.0", features = ["standard"] }
 adk-rust = { version = "3.0.0", features = ["enterprise"] }
 
 # Full — enterprise + audio, code execution, sandbox, code tools, the functional, node-cache,
-# delta, time-travel and YAML graph capabilities, the AWP website, and vision
+# delta, time-travel and YAML graph capabilities, the AWP website, vision, and decision models
 adk-rust = { version = "3.0.0", features = ["full"] }
 
 # Equivalent explicit minimal selection
@@ -329,6 +329,7 @@ Available features:
 - `website`: The AWP website product (full preset)
 - `graph-yaml`: Graph workflows defined in YAML (full preset)
 - `vision`: Local-first perception, `adk_rust::vision`: regions, model manifests, the egress gate, cloud describers and the image privacy guardrail (full preset)
+- `decisions`: Decision model backends under `adk_rust::model` — `GeminiDecisionModel`, `SystemOneDecisionModel` (System One and vLLM) and `LogprobDecisionModel` (full preset)
 - `vision-local`: `vision` plus the on-device backends on ONNX Runtime and Candle (in no tier)
 - `surface`: Agent surfaces, `adk_rust::surface`: the engine and the web home (in no tier)
 
