@@ -1,0 +1,39 @@
+{
+  "model": "gpt-6-luna",
+  "answers": [
+    {
+      "type": "predicate",
+      "name": "damaged",
+      "probability": 0.95
+    },
+    {
+      "type": "choice",
+      "name": "route",
+      "choice": "technical",
+      "confidence": 0.9,
+      "probabilities": [
+        { "value": "technical", "probability": 0.9 },
+        { "value": "billing", "probability": 0.06 },
+        { "value": "other", "probability": 0.04 }
+      ]
+    },
+    {
+      "type": "score",
+      "name": "urgency",
+      "score": 1.1,
+      "confidence": 0.55,
+      "probabilities": [
+        { "label": "low", "value": 0, "probability": 0.1 },
+        { "label": "medium", "value": 1, "probability": 0.7 },
+        { "label": "high", "value": 2, "probability": 0.2 }
+      ]
+    }
+  ],
+  "usage": {
+    "input_tokens": 10000,
+    "input_tokens_details": { "cached_tokens": 2000, "cache_write_tokens": 1000 },
+    "output_tokens": 0,
+    "output_tokens_details": { "reasoning_tokens": 0 },
+    "total_tokens": 10000
+  }
+}
