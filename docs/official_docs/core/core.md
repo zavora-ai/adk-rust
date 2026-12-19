@@ -682,6 +682,52 @@ fn main() {
 | `model`, `provider` | Which model and provider produced the response |
 | `interaction_id`, `citation_metadata`, `interrupted` | Interactions continuity, citations, and realtime interruption |
 
+### Request Options
+
+`RequestOptions` (module `request_options`) names the controls current models share once, for
+every provider. It travels in `GenerateContentConfig::extensions["adk"]`: `apply` writes it,
+replacing any options there, and `from_config` or `from_request` reads it back.
+
+| Option | Type | Holds |
+|--------|------|-------|
+| `effort` | `EffortLevel` | `None`, `Minimal`, `Low`, `Medium`, `High`, `XHigh` or `Max`; wins over `GenerateContentConfig::effort` (`effective_effort`) |
+| `effort_policy` | `EffortPolicy` | `Clamp` (default) sends the nearest level the model accepts; `Refuse` fails the call with `model.<provider>.effort_unsupported` |
+| `tool_choice` | `ToolChoice` | `Auto`, `None`, `Required`, or `Only(names)`: the model may call only the named tools, while every tool stays declared |
+| `service_tier` | `ServiceTier` | `Auto`, `Standard`, `Priority`, `Ultrafast`, `Flex`, `Batch` or `Scale` |
+| `cache` | `CachePolicy` | A cache routing `key`, a `ttl` (`CacheTtl::Short` or `Long`), `breakpoints` after content indexes, and `diagnostics` |
+| `end_user` | `EndUser` | An opaque end-user identifier; `EndUser::hashed(salt, user_id)` makes one from a salted SHA-256 of the user ID |
+| `compaction` | `CompactionPolicy` | `Auto { threshold_tokens }`, `OnDemand`, or `Standalone` |
+| `model` | `String` | A model of the same provider for this call only; a wrapper holding one client per model honours it |
+
+| Rule | Behaviour |
+|------|-----------|
+| Unset options | Every option is unset by default, and an unset option keeps the client's configuration |
+| Precedence | A provider's own extension key for the same control, such as `extensions["openai"]["service_tier"]`, wins over the neutral option |
+| Unmapped options | A client sends only the options it maps for its provider and model; [Model Providers](../models/providers.md) lists each client's mapping, and a client the page does not list ignores the options |
+| Invalid entry | An `adk` entry that does not parse fails `from_config` with `InvalidInput` and code `request_options.invalid` |
+
+```rust
+use adk_core::{
+    CachePolicy, CacheTtl, EffortLevel, EndUser, LlmRequest, RequestOptions, Result, ServiceTier,
+    ToolChoice,
+};
+
+fn main() -> Result<()> {
+    let mut request = LlmRequest::new("gpt-6.2-sol", vec![]);
+    RequestOptions::new()
+        .with_effort(EffortLevel::XHigh)
+        .with_tool_choice(ToolChoice::Only(vec!["search".to_string()]))
+        .with_service_tier(ServiceTier::Flex)
+        .with_cache(CachePolicy::new().with_key("tenant-7").with_ttl(CacheTtl::Long))
+        .with_end_user(EndUser::hashed(b"application salt", "user-42"))
+        .apply_to_request(&mut request);
+
+    let options = RequestOptions::from_request(&request)?;
+    assert_eq!(options.effort, Some(EffortLevel::XHigh));
+    Ok(())
+}
+```
+
 Clients for each provider are in `adk-model`; see [Model Providers](../models/providers.md).
 
 ---
