@@ -519,14 +519,6 @@ impl LiveSession {
     /// next minute, after which the session is closing and reads continue until it ends.
     pub async fn next_event(&self) -> Result<LiveEvent> {
         let event = self.read_event().await;
-        if let Ok(LiveEvent::DelegationCreated { delegation, .. }) = &event {
-            let mut seen =
-                self.delegations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if seen.len() == DELEGATION_MEMORY {
-                seen.pop_front();
-            }
-            seen.push_back(delegation.id.clone());
-        }
         if let Some(meter) = self.meter.get() {
             if self.ended.load(Ordering::SeqCst) {
                 meter.finish(self.final_usage()).await;
@@ -601,8 +593,20 @@ impl LiveSession {
             match source.next().await {
                 Some(Ok(Message::Text(text))) => {
                     let event = parse(&text, true)?;
-                    if let LiveEvent::Closed { reason, usage, .. } = &event {
-                        self.end(*reason, *usage);
+                    match &event {
+                        LiveEvent::Closed { reason, usage, .. } => self.end(*reason, *usage),
+                        // Recorded before subscribers see it, so no result outruns its routing.
+                        LiveEvent::DelegationCreated { delegation, .. } => {
+                            let mut seen = self
+                                .delegations
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if seen.len() == DELEGATION_MEMORY {
+                                seen.pop_front();
+                            }
+                            seen.push_back(delegation.id.clone());
+                        }
+                        _ => {}
                     }
                     if self.tap.receiver_count() > 0
                         && !matches!(event, LiveEvent::OutputAudio { .. })
@@ -616,11 +620,11 @@ impl LiveSession {
                     tracing::warn!("gpt-live sent a binary frame; skipped");
                 }
                 Some(Ok(Message::Close(_))) | None => {
-                    self.end(Some(CloseReason::ConnectionLost), None);
+                    self.lost();
                     return Err(RealtimeError::SessionClosed);
                 }
                 Some(Err(_)) => {
-                    self.end(Some(CloseReason::ConnectionLost), None);
+                    self.lost();
                     return Err(RealtimeError::connection("GPT-Live socket read failed"));
                 }
             }
@@ -631,9 +635,19 @@ impl LiveSession {
     /// delegation handler or a logger sees delegations,
     /// transcripts and usage while another task drives the session, including through the
     /// [`RealtimeSession`](crate::RealtimeSession) interface, which has no place for them. A
-    /// subscriber that falls more than 64 events behind loses the oldest.
+    /// subscriber that falls more than 64 events behind loses the oldest. A lost socket
+    /// reaches subscribers as [`LiveEvent::Closed`] with [`CloseReason::ConnectionLost`].
     pub fn subscribe(&self) -> broadcast::Receiver<LiveEvent> {
         self.tap.subscribe()
+    }
+
+    /// Ends the session on a lost socket, telling subscribers as `session.closed` would.
+    fn lost(&self) {
+        if !self.ended.load(Ordering::SeqCst) {
+            let reason = Some(CloseReason::ConnectionLost);
+            self.end(reason, None);
+            let _ = self.tap.send(LiveEvent::Closed { reason, usage: None, session: None });
+        }
     }
 
     fn end(&self, reason: Option<CloseReason>, usage: Option<LiveUsage>) {

@@ -152,18 +152,24 @@ impl TranscriptBuffer {
         Self::default()
     }
 
-    /// Adds the text of a transcript event; other events change nothing.
-    pub fn observe(&mut self, event: &LiveEvent) {
+    /// Adds the text of a transcript event; other events change nothing. Returns the
+    /// transcript message the event completed, when it starts the other side's turn.
+    pub fn observe(&mut self, event: &LiveEvent) -> Option<LiveMessage> {
         let (role, delta) = match event {
             LiveEvent::InputTranscript { delta, .. } => (LiveRole::User, delta),
             LiveEvent::OutputTranscript { delta, .. } => (LiveRole::Assistant, delta),
-            _ => return,
+            _ => return None,
         };
         match self.messages.last_mut() {
-            Some(last) if self.open && last.role == role => last.text.push_str(delta),
+            Some(last) if self.open && last.role == role => {
+                last.text.push_str(delta);
+                None
+            }
             _ => {
+                let completed = self.messages.last().filter(|_| self.open).cloned();
                 self.messages.push(LiveMessage::new(role, delta.clone()));
                 self.open = true;
+                completed
             }
         }
     }
