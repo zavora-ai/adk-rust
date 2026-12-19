@@ -336,7 +336,7 @@ pub use decision_threshold::{
 };
 pub use decision_turn::{
     DECISION_TURN_INVALID_INPUT_CODE, DECISION_TURN_RECEIPTS_KEY, DECISION_TURN_REJECTED_CODE,
-    DEFAULT_REPAIR_BUDGET, DecisionTurn, Receipted,
+    DECISION_TURN_TRUNCATED_CODE, DEFAULT_REPAIR_BUDGET, DecisionTurn, Receipted,
 };
 pub use error::{
     AdkError, ErrorCategory, ErrorComponent, ErrorDetails, ErrorDiagnostics, Result, RetryHint,
