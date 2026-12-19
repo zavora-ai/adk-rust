@@ -83,6 +83,7 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
 | `DelegationBridge` | Runs each client delegation as a governed `Runner` run and speaks its result |
 | `LiveSessions::create_webrtc` | Creates a browser's WebRTC session from its SDP offer (`WebRtcOffer`), forwarded unchanged; returns the SDP answer and the session |
 | `DataChannelPolicy` | What the browser may send and receive on the `oai-events` data channel; by default it sends only mute, unmute and close |
+| `LiveSideband` | The server's connection to a session a browser or a call carries (`/attach`): the same `LiveEvent`s and controls, the replay of each attach deduplicated by event ID, and `LiveEvent::ReflectedAudio` |
 
 - **Behind the realtime traits**: `send_text` becomes a session-wide thinking append and an
   instruction-only `mutate_context` an instructions append. `commit_audio`, `clear_audio`,
@@ -108,6 +109,14 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
   it cannot append instructions or answer delegations. Widen it with `allow_client_event`
   only for a page as trusted as the server. A WebRTC session takes no audio format: audio
   travels as media tracks.
+- **Sideband**: each `LiveSideband::attach` replays the last three seconds; events an
+  earlier attach delivered are skipped by event ID, so a delegation is not run twice after a
+  reconnect. The sideband sends no audio. Give each action one owner, the browser or the
+  server.
+- **Standby**: `WebRtcOffer::with_idle_timeout` puts an idle session on standby
+  (`LiveEvent::Paused`, billed at $0.02 a minute) and `with_wake_on_speech` makes it wait for
+  speech (`LiveEvent::Resumed`). Only microphone speech wakes a session; keep the microphone
+  track live, and close the session for longer gaps.
 - **Auth**: `OPENAI_API_KEY`, sent as a bearer header; the first frame is `session.start`.
 
 ## Gemini Live

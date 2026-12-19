@@ -13,7 +13,8 @@
 //! | [`OpenAILiveModel`] | GPT-Live as a [`RealtimeModel`](crate::RealtimeModel); [`LiveSession`] implements [`RealtimeSession`](crate::RealtimeSession) |
 //! | [`LiveSessions::fork`], [`LiveSessions::reconnect`] | Continue a conversation: fork a stored session ([`ForkOptions`]), or seed a new one from a [`TranscriptBuffer`] ([`SessionContinuation`]); late delegation results go out with [`LiveSession::append_result`] |
 //! | [`LiveSessions::download_recording`] | A stored session's stereo WAV recording |
-//! | [`LiveSessions::create_webrtc`] | Creates a WebRTC session for a browser from its SDP offer ([`WebRtcOffer`]), with what the browser may send limited by a [`DataChannelPolicy`] |
+//! | [`LiveSessions::create_webrtc`] | Creates a WebRTC session for a browser from its SDP offer ([`WebRtcOffer`]), with what the browser may send limited by a [`DataChannelPolicy`], and standby after an idle timeout |
+//! | [`LiveSideband`] | The server's connection to a session a browser or a call carries: the same events and controls, the attach replay deduplicated, and [`LiveEvent::ReflectedAudio`] |
 //! | [`DelegationBridge`] | Runs each client delegation as a governed [`Runner`](adk_runner::Runner) run and speaks its verified result; [`DelegationHandler`] for a handler of your own |
 //! | [`LiveMeter`] | Meters a session's active and standby time in the run's spend ledger and budget, with a receipt per commit |
 //! | [`estimate_tokens`] | The conservative estimate the 500-token append limit is checked against |
@@ -55,6 +56,7 @@ mod meter;
 mod realtime;
 mod rest;
 mod session;
+mod sideband;
 mod tokens;
 mod webrtc;
 
@@ -64,10 +66,13 @@ pub use config::{
 };
 pub use continuation::{ForkOptions, SessionContinuation, TranscriptBuffer};
 pub use delegation::{DelegationBridge, DelegationContext, DelegationHandler};
-pub use events::{CloseReason, LiveContext, LiveDelegation, LiveEvent, LiveSessionInfo, LiveUsage};
+pub use events::{
+    AudioDirection, CloseReason, LiveContext, LiveDelegation, LiveEvent, LiveSessionInfo, LiveUsage,
+};
 pub use meter::LiveMeter;
 pub use realtime::{OPENAI_LIVE_VOICES, OpenAILiveModel};
 pub use session::{LiveSession, LiveSessions};
+pub use sideband::LiveSideband;
 pub use tokens::{
     APPEND_TOKEN_LIMIT, INPUT_TOKEN_LIMIT, INSTRUCTIONS_TOKEN_LIMIT, estimate_tokens,
 };

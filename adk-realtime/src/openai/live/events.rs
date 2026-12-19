@@ -354,12 +354,56 @@ pub enum LiveEvent {
         /// The event's type, at most 128 characters.
         event_type: String,
     },
+    /// The session went to standby (`session.paused`): inference stops, standby is billed, and
+    /// the connection and any sideband stay open. Only the caller's speech wakes it.
+    Paused,
+    /// Inference is ready again (`session.resumed`), including the first wake of a session
+    /// created with a wake policy. History is restored; the first reply can be slower.
+    Resumed,
+    /// Audio a sideband reflects (`session.input_audio.append` and
+    /// `session.output_audio.delta` on `/attach`): mono 24 kHz PCM16 whatever the session's
+    /// format. It proves neither that the model heard the input nor that the caller heard the
+    /// output.
+    ReflectedAudio {
+        /// Whose audio it is.
+        direction: AudioDirection,
+        /// Decoded audio bytes. Input is reflected as received, before muting.
+        audio: Bytes,
+        /// Start of output audio on the session timeline; `None` for input.
+        start_ms: Option<u64>,
+        /// End of output audio on the session timeline; `None` for input.
+        end_ms: Option<u64>,
+    },
+}
+
+/// Whose audio a [`LiveEvent::ReflectedAudio`] carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AudioDirection {
+    /// The caller's audio.
+    Input,
+    /// Live's audio.
+    Output,
 }
 
 #[derive(Deserialize)]
 struct Envelope<'a> {
     #[serde(rename = "type", borrow)]
     kind: std::borrow::Cow<'a, str>,
+    #[serde(default, borrow)]
+    event_id: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct ReflectedWire {
+    #[serde(default)]
+    audio: Option<String>,
+    #[serde(default)]
+    delta: Option<String>,
+    #[serde(default)]
+    start_ms: Option<u64>,
+    #[serde(default)]
+    end_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -475,11 +519,35 @@ pub(crate) fn decode_audio(data: &str) -> Result<Bytes> {
         .map_err(|_| RealtimeError::protocol("GPT-Live audio was not valid base64"))
 }
 
+/// What decides how a frame reads.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ParseContext {
+    /// Whether `session.started` has arrived, which decides whether an error is fatal.
+    pub(crate) started: bool,
+    /// Whether the frame came over a sideband, whose audio is reflected.
+    pub(crate) sideband: bool,
+}
+
+/// One parsed server frame.
+#[derive(Debug)]
+pub(crate) struct Frame {
+    pub(crate) event: LiveEvent,
+    /// The frame's `event_id`, which a sideband replay keeps.
+    pub(crate) event_id: Option<String>,
+}
+
 /// Parses one server frame. `started` says whether `session.started` has arrived, which
 /// decides whether an error is fatal.
 pub(crate) fn parse(text: &str, started: bool) -> Result<LiveEvent> {
+    parse_frame(text, ParseContext { started, ..ParseContext::default() }).map(|frame| frame.event)
+}
+
+/// Parses one server frame with its event ID.
+pub(crate) fn parse_frame(text: &str, context: ParseContext) -> Result<Frame> {
     let envelope: Envelope<'_> = serde_json::from_str(text)
         .map_err(|_| RealtimeError::protocol("GPT-Live frame was not a typed JSON event"))?;
+    let event_id = envelope.event_id.as_deref().map(|id| sanitize(id, 512));
+    let started = context.started;
     let kind = envelope.kind.as_ref();
     let drifted = || {
         // A frame of a modelled type that no longer matches its schema is skipped, like an
@@ -491,7 +559,7 @@ pub(crate) fn parse(text: &str, started: bool) -> Result<LiveEvent> {
         ($ty:ty) => {
             match serde_json::from_str::<$ty>(text) {
                 Ok(wire) => wire,
-                Err(_) => return Ok(drifted()),
+                Err(_) => return Ok(Frame { event: drifted(), event_id }),
             }
         };
     }
@@ -500,6 +568,25 @@ pub(crate) fn parse(text: &str, started: bool) -> Result<LiveEvent> {
             let wire = wire!(SessionWire);
             LiveEvent::Started { session: wire.session }
         }
+        kind @ ("session.output_audio.delta" | "session.input_audio.append")
+            if context.sideband =>
+        {
+            let wire = wire!(ReflectedWire);
+            let (direction, data) = if kind == "session.input_audio.append" {
+                (AudioDirection::Input, wire.audio)
+            } else {
+                (AudioDirection::Output, wire.delta)
+            };
+            match data.as_deref().map(decode_audio) {
+                Some(Ok(audio)) => LiveEvent::ReflectedAudio {
+                    direction,
+                    audio,
+                    start_ms: wire.start_ms,
+                    end_ms: wire.end_ms,
+                },
+                _ => drifted(),
+            }
+        }
         "session.output_audio.delta" => {
             let wire = wire!(AudioWire);
             match decode_audio(&wire.delta) {
@@ -507,6 +594,8 @@ pub(crate) fn parse(text: &str, started: bool) -> Result<LiveEvent> {
                 Err(_) => drifted(),
             }
         }
+        "session.paused" => LiveEvent::Paused,
+        "session.resumed" => LiveEvent::Resumed,
         kind @ ("session.output_transcript.delta" | "session.input_transcript.delta") => {
             let wire = wire!(TranscriptWire);
             let TranscriptWire { event_id, delta, start_ms, end_ms } = wire;
@@ -596,7 +685,7 @@ pub(crate) fn parse(text: &str, started: bool) -> Result<LiveEvent> {
         }
         other => LiveEvent::Other { event_type: sanitize(other, 128) },
     };
-    Ok(event)
+    Ok(Frame { event, event_id })
 }
 
 #[cfg(test)]
@@ -707,5 +796,43 @@ mod tests {
             LiveEvent::Other { event_type: "session.output_audio.delta".to_string() }
         );
         assert!(parse("[]", true).is_err());
+    }
+
+    #[test]
+    fn standby_and_reflected_audio() {
+        assert_eq!(event(json!({"type": "session.paused", "event_id": "e"})), LiveEvent::Paused);
+        assert_eq!(event(json!({"type": "session.resumed"})), LiveEvent::Resumed);
+        let sideband = ParseContext { started: true, sideband: true };
+        let frame = |value: Value| parse_frame(&value.to_string(), sideband).unwrap();
+        let input = frame(json!({"type": "session.input_audio.append", "audio": "AAE="}));
+        assert_eq!(
+            (input.event, input.event_id),
+            (
+                LiveEvent::ReflectedAudio {
+                    direction: AudioDirection::Input,
+                    audio: Bytes::from_static(&[0, 1]),
+                    start_ms: None,
+                    end_ms: None
+                },
+                None
+            )
+        );
+        assert_eq!(
+            frame(json!({"type": "session.output_audio.delta", "delta": "AAE=", "start_ms": 40, "end_ms": 60})).event,
+            LiveEvent::ReflectedAudio {
+                direction: AudioDirection::Output,
+                audio: Bytes::from_static(&[0, 1]),
+                start_ms: Some(40),
+                end_ms: Some(60)
+            }
+        );
+        let replayed = frame(json!({"type": "session.input_transcript.delta", "event_id": "evt_7",
+            "delta": "hi", "start_ms": 0, "end_ms": 1}));
+        assert_eq!(replayed.event_id.as_deref(), Some("evt_7"));
+        // Off the sideband, output audio is the session's own.
+        assert!(matches!(
+            event(json!({"type": "session.output_audio.delta", "delta": "AAE=", "start_ms": 1})),
+            LiveEvent::OutputAudio { .. }
+        ));
     }
 }

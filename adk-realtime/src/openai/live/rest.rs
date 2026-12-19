@@ -14,6 +14,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 /// The largest response body read.
 const RESPONSE_LIMIT: usize = 1 << 20;
 
+/// Checks an ID that goes into a URL path: 1 to 256 letters, digits, `_` or `-`.
+pub(super) fn check_resource_id(what: &str, id: &str) -> Result<()> {
+    if (1..=256).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Ok(());
+    }
+    Err(RealtimeError::config(format!("a GPT-Live {what} is 1 to 256 letters, digits, _ or -")))
+}
+
 impl LiveSessions {
     /// The sessions endpoint over HTTP: `https://` for `wss://`, `http://` for `ws://`.
     pub(super) fn rest_url(&self) -> String {

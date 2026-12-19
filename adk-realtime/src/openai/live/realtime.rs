@@ -267,7 +267,10 @@ fn server_event(event: LiveEvent) -> Option<ServerEvent> {
         | LiveEvent::FixturePlaying { .. }
         | LiveEvent::FixturePlayed { .. }
         | LiveEvent::Info { .. }
-        | LiveEvent::Other { .. } => ServerEvent::Unknown,
+        | LiveEvent::Other { .. }
+        | LiveEvent::Paused
+        | LiveEvent::Resumed
+        | LiveEvent::ReflectedAudio { .. } => ServerEvent::Unknown,
     })
 }
 

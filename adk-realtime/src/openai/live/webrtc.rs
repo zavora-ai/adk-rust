@@ -156,12 +156,40 @@ pub struct WebRtcOffer {
     sdp: String,
     dcid: Option<u16>,
     data_channel: DataChannelPolicy,
+    idle_timeout_s: Option<u8>,
+    wake_threshold: Option<f64>,
 }
 
 impl WebRtcOffer {
     /// The browser's offer `sdp`, with the default [`DataChannelPolicy`].
     pub fn new(sdp: impl Into<String>) -> Self {
-        Self { sdp: sdp.into(), dcid: None, data_channel: DataChannelPolicy::default() }
+        Self {
+            sdp: sdp.into(),
+            dcid: None,
+            data_channel: DataChannelPolicy::default(),
+            idle_timeout_s: None,
+            wake_threshold: None,
+        }
+    }
+
+    /// Puts the session on standby after `seconds` (5–60) without activity
+    /// (`idle_timeout_s`). Standby is billed at the standby rate, $0.02 a minute, and ends
+    /// with [`LiveEvent::Resumed`](super::LiveEvent::Resumed) when the caller speaks; keep the
+    /// microphone track live. For longer gaps, close the session and create another.
+    #[must_use]
+    pub fn with_idle_timeout(mut self, seconds: u8) -> Self {
+        self.idle_timeout_s = Some(seconds);
+        self
+    }
+
+    /// Makes the session wait for speech before it starts inference, at the start and after
+    /// each standby (`wake_policy`). `vad_threshold` (0.0–1.0, the API's default 0.5) is how
+    /// sure the voice detector must be. Only microphone speech wakes a session, never video,
+    /// and the first video frame after a wake can be the last one received on standby.
+    #[must_use]
+    pub fn with_wake_on_speech(mut self, vad_threshold: f64) -> Self {
+        self.wake_threshold = Some(vad_threshold);
+        self
     }
 
     /// Sets the ID of the data channel the browser pre-negotiated, for a connection that skips
@@ -201,6 +229,22 @@ impl WebRtcOffer {
             audio.remove("format");
         }
         session["client"] = json!({ "data_channel": self.data_channel.to_wire()? });
+        if let Some(seconds) = self.idle_timeout_s {
+            if !(5..=60).contains(&seconds) {
+                return Err(RealtimeError::config(format!(
+                    "idle_timeout_s is {seconds}; GPT-Live takes 5 to 60 seconds"
+                )));
+            }
+            session["idle_timeout_s"] = json!(seconds);
+        }
+        if let Some(threshold) = self.wake_threshold {
+            if !(0.0..=1.0).contains(&threshold) {
+                return Err(RealtimeError::config(format!(
+                    "the wake policy's vad_threshold is {threshold}; GPT-Live takes 0.0 to 1.0"
+                )));
+            }
+            session["wake_policy"] = json!({ "type": "speech", "vad_threshold": threshold });
+        }
         let mut transport = json!({ "type": "webrtc", "sdp": self.sdp });
         if let Some(id) = self.dcid {
             transport["dcid"] = json!(id);
@@ -384,6 +428,24 @@ mod tests {
         );
         let unauthorized = live.create_webrtc(WebRtcOffer::new(OFFER), &config).await;
         assert!(matches!(unauthorized, Err(RealtimeError::AuthError(_))));
+    }
+
+    #[test]
+    fn standby_settings_go_on_the_session() {
+        let body = WebRtcOffer::new(OFFER)
+            .with_idle_timeout(20)
+            .with_wake_on_speech(0.6)
+            .request_body(&LiveConfig::new("hi"))
+            .unwrap();
+        assert_eq!(
+            (&body["session"]["idle_timeout_s"], &body["session"]["wake_policy"]),
+            (&json!(20), &json!({"type": "speech", "vad_threshold": 0.6}))
+        );
+        let refused = |offer: WebRtcOffer| offer.request_body(&LiveConfig::new("hi")).is_err();
+        assert!(refused(WebRtcOffer::new(OFFER).with_idle_timeout(4)));
+        assert!(refused(WebRtcOffer::new(OFFER).with_idle_timeout(61)));
+        assert!(refused(WebRtcOffer::new(OFFER).with_wake_on_speech(1.5)));
+        assert!(refused(WebRtcOffer::new(OFFER).with_wake_on_speech(f64::NAN)));
     }
 
     #[tokio::test]
