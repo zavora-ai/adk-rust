@@ -378,7 +378,8 @@ pub enum Error {
     ErrorInResponse {
         /// The error object's numeric `code`, an HTTP-style status such as 503.
         code: Option<u16>,
-        /// The error object's `status`, a Google RPC status name such as `UNAVAILABLE`.
+        /// The error object's `status`, a Google RPC status name such as `UNAVAILABLE`, or
+        /// its string `code`, such as a Decisions block's `safety`, when it has no `status`.
         status: Option<String>,
         /// The error object's `message`.
         message: Option<String>,
@@ -991,6 +992,30 @@ impl GeminiClient {
         name: &str,
     ) -> Result<crate::model_info::ModelInfo, Error> {
         self.backend.get_model(name).await
+    }
+
+    // ── Decisions API ───────────────────────────────────────────────────
+
+    #[cfg(feature = "decisions")]
+    #[instrument(skip_all, fields(
+        model = request.model.as_str(),
+        questions.count = request.questions.len(),
+        input.blocks.count = request.input.content_blocks().len(),
+        decision.priority = options.priority,
+        decision.blocked,
+    ))]
+    pub(crate) async fn create_decision(
+        &self,
+        request: crate::decisions::CreateDecisionRequest,
+        options: crate::decisions::DecisionOptions,
+    ) -> Result<crate::decisions::DecisionResponse, Error> {
+        crate::decisions::validate::validate_decision_request(&request).inspect_err(log_failure)?;
+        let response =
+            self.backend.create_decision(request, options).await.inspect_err(log_failure)?;
+        let blocked = response.block().is_some();
+        Span::current().record("decision.blocked", blocked);
+        tracing::debug!(answers.count = response.answers.len(), "decision completed");
+        Ok(response)
     }
 
     // ── Interactions API (Beta) ─────────────────────────────────────────
@@ -1709,6 +1734,79 @@ impl Gemini {
     /// ```
     pub async fn get_model(&self, name: &str) -> Result<crate::model_info::ModelInfo, Error> {
         self.client.get_model(name).await
+    }
+
+    // ── Decisions API ───────────────────────────────────────────────────
+
+    /// Asks Gemini Decisions the questions of `request`, on AI Studio or, for a client built
+    /// with a Google Cloud configuration, on Google Cloud. See [`crate::decisions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Validation`] when the request breaks a documented limit, before
+    /// anything is sent, and the transport or HTTP error otherwise. A blocked request is not
+    /// an error: it returns a response whose
+    /// [`block`](crate::decisions::DecisionResponse::block) is set.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use adk_gemini::Gemini;
+    /// use adk_gemini::decisions::{CreateDecisionRequest, DecisionQuestion};
+    ///
+    /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    /// let gemini = Gemini::new(std::env::var("GEMINI_API_KEY")?)?;
+    /// let request = CreateDecisionRequest::builder()
+    ///     .state_text("Ticket: checkout returns 500 for every customer.")
+    ///     .question("is_outage", DecisionQuestion::noul("Is a production service down?"))
+    ///     .build()?;
+    /// let response = gemini.create_decision(request).await?;
+    /// println!("{:?}", response.answers.get("is_outage"));
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "decisions")]
+    pub async fn create_decision(
+        &self,
+        request: crate::decisions::CreateDecisionRequest,
+    ) -> Result<crate::decisions::DecisionResponse, Error> {
+        self.client.create_decision(request, crate::decisions::DecisionOptions::default()).await
+    }
+
+    /// Like [`create_decision`](Self::create_decision), with Google Cloud call options:
+    /// Priority PayGo, `X-Goog-User-Project` and the API version.
+    ///
+    /// # Errors
+    ///
+    /// As [`create_decision`](Self::create_decision); the AI Studio backend also refuses any
+    /// option set in `options` with [`Error::Validation`].
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// # #[cfg(feature = "vertex")]
+    /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    /// use adk_gemini::Gemini;
+    /// use adk_gemini::decisions::{CreateDecisionRequest, DecisionOptions, DecisionQuestion};
+    ///
+    /// let gemini = Gemini::with_google_cloud_adc("my-project", "global")?;
+    /// let request = CreateDecisionRequest::builder()
+    ///     .state_text("Ticket: checkout returns 500 for every customer.")
+    ///     .question("is_outage", DecisionQuestion::noul("Is a production service down?"))
+    ///     .build()?;
+    /// let options = DecisionOptions::new().with_priority(true).with_user_project("my-project");
+    /// let response = gemini.create_decision_with_options(request, options).await?;
+    /// # let _ = response;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "decisions")]
+    pub async fn create_decision_with_options(
+        &self,
+        request: crate::decisions::CreateDecisionRequest,
+        options: crate::decisions::DecisionOptions,
+    ) -> Result<crate::decisions::DecisionResponse, Error> {
+        self.client.create_decision(request, options).await
     }
 
     // ── Interactions API (Beta) ─────────────────────────────────────────

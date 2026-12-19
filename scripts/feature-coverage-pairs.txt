@@ -21,7 +21,7 @@
 # | 1  | adk-rust, adk-payments, adk-realtime, adk-session, adk-memory, adk-eval, adk-bench, cargo-adk, adk-deploy |
 # | 2  | adk-kernel, adk-drivers |
 # | 3  | adk-server, adk-durability-gates, adk-graph, adk-managed, adk-code |
-# | 4  | adk-tool, adk-agent, adk-runner, adk-model, adk-skill |
+# | 4  | adk-tool, adk-agent, adk-runner, adk-model, adk-skill, adk-gemini |
 # | 5  | adk-cli: voice, website and phone |
 # | 6  | small opt-in surfaces, adk-sandbox, adk-awp, adk-site, adk-vision |
 # | 7  | adk-harness |
@@ -319,7 +319,7 @@
 3 adk-code embedded-python
 3 adk-code vertex-sandbox
 
-# adk-tool, adk-agent, adk-runner, adk-model, adk-skill (shard 4).
+# adk-tool, adk-agent, adk-runner, adk-model, adk-skill, adk-gemini (shard 4).
 4 adk-tool vertex-agent-registry
 # Example Store client (Vertex AI few-shot retrieval): wire contract and contract tests.
 4 adk-tool example-store
@@ -355,6 +355,9 @@
 # Muse realtime transcription over the realtime WebSocket.
 4 adk-model muse-realtime
 4 adk-skill vertex-skill-registry
+# The Gemini Decisions client on AI Studio; its Google Cloud tests run in the crate's combined
+# build, which adds `vertex`.
+4 adk-gemini decisions
 
 # adk-realtime, adk-session, adk-memory, adk-eval, adk-deploy, adk-bench, cargo-adk (shard 1).
 1 adk-realtime integration

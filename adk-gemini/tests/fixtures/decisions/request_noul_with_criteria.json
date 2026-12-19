@@ -1,0 +1,14 @@
+{
+  "model": "gemini-decision-2",
+  "input": "Customer message: Hi, I was charged twice for my monthly subscription this morning. Can you refund the duplicate charge?",
+  "questions": {
+    "needs_billing_refund": {
+      "type": "noul",
+      "instructions": "Determine whether the customer is requesting a billing refund.",
+      "criteria": {
+        "true_description": "The customer explicitly asks for a refund or reversal of a charge.",
+        "false_description": "The customer is asking a general question or reporting a non-billing issue."
+      }
+    }
+  }
+}

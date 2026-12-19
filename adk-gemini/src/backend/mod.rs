@@ -46,19 +46,24 @@ pub(crate) fn decode_generation_response(data: &str) -> Result<GenerationRespons
     let value: serde_json::Value =
         serde_json::from_str(data).context(crate::client::DeserializeSnafu)?;
     if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
-        let text =
-            |key: &str| error.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
-        return Err(Error::ErrorInResponse {
-            code: error
-                .get("code")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|code| u16::try_from(code).ok()),
-            status: text("status"),
-            message: text("message"),
-            description: data.to_owned(),
-        });
+        return Err(error_in_response(error, data));
     }
     serde_json::from_value(value).context(crate::client::DeserializeSnafu)
+}
+
+/// Builds [`Error::ErrorInResponse`] from an `error` object. A string `code`, which a
+/// Decisions block carries, stands in for a missing `status`.
+pub(crate) fn error_in_response(error: &serde_json::Value, data: &str) -> Error {
+    let text = |key: &str| error.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+    Error::ErrorInResponse {
+        code: error
+            .get("code")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|code| u16::try_from(code).ok()),
+        status: text("status").or_else(|| text("code")),
+        message: text("message"),
+        description: data.to_owned(),
+    }
 }
 
 /// Trait defining the interface for Gemini backends (AI Studio REST vs Vertex AI).
@@ -342,6 +347,21 @@ pub trait GeminiBackend: Send + Sync + std::fmt::Debug {
     async fn download_environment(&self, _env_id: &str) -> Result<Vec<u8>, Error> {
         Err(Error::GoogleCloudUnsupported { operation: "downloadEnvironment" })
     }
+
+    // ── Decisions API ───────────────────────────────────────────────────
+
+    /// Ask Gemini Decisions the questions of a request.
+    ///
+    /// A whole-request block is a response with
+    /// [`block`](crate::decisions::DecisionResponse::block) set, not an error.
+    #[cfg(feature = "decisions")]
+    async fn create_decision(
+        &self,
+        _request: crate::decisions::CreateDecisionRequest,
+        _options: crate::decisions::DecisionOptions,
+    ) -> Result<crate::decisions::DecisionResponse, Error> {
+        Err(Error::GoogleCloudUnsupported { operation: "createDecision" })
+    }
 }
 
 #[cfg(test)]
@@ -358,6 +378,21 @@ mod tests {
                 assert_eq!(
                     (code, status.as_deref(), message.as_deref(), description.as_str()),
                     (Some(503), Some("UNAVAILABLE"), Some("The model is overloaded."), data)
+                );
+            }
+            other => panic!("expected ErrorInResponse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_string_error_code_is_kept_as_the_status() {
+        let data = r#"{"error":{"code":"safety","message":"Request blocked."}}"#;
+        let error = decode_generation_response(data).expect_err("an error object must fail");
+        match error {
+            Error::ErrorInResponse { code, status, message, description } => {
+                assert_eq!(
+                    (code, status.as_deref(), message.as_deref(), description.as_str()),
+                    (None, Some("safety"), Some("Request blocked."), data)
                 );
             }
             other => panic!("expected ErrorInResponse, got {other:?}"),

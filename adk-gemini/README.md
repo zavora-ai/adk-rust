@@ -29,6 +29,8 @@ files, the Interactions API (Beta), and Vertex AI.
   Identity Federation (`vertex` feature)
 - The Interactions API (Beta): server-side history, a typed step timeline, streaming step events,
   managed agents, and environments (`interactions` feature)
+- Gemini Decisions: calibrated answers to up to 1,000 keyed yes-or-no, choice and score questions
+  about one multimodal input, on AI Studio and Google Cloud (`decisions` feature)
 
 ## Installation
 
@@ -41,6 +43,7 @@ adk-gemini = "3.0.0"
 |---------|---------|
 | `vertex` | Vertex AI constructors and `VertexBackend` |
 | `interactions` | The Interactions API module and client methods |
+| `decisions` | The Decisions client; implies `interactions` and reaches Google Cloud with `vertex` |
 | `backtrace` | `snafu`'s `backtraces-impl-backtrace-crate` feature |
 
 The AI Studio backend has no feature flag and is always compiled; no feature is on by default.
@@ -503,6 +506,57 @@ targets the `antigravity-preview-09-2026` agent. The stream fails when it ends b
 continuation, and the `gemini_managed_agents` example in
 [adk-playground](https://github.com/zavora-ai/adk-playground) covers managed agents and environments.
 
+### Decisions
+
+Needs the `decisions` feature. One request asks keyed questions about one shared input; each answer
+is a probability with a confidence.
+
+```rust
+use adk_gemini::Gemini;
+use adk_gemini::decisions::{CreateDecisionRequest, DecisionAnswer, DecisionQuestion};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = Gemini::new(std::env::var("GEMINI_API_KEY")?)?;
+
+    let request = CreateDecisionRequest::builder()
+        .state_text("Ticket: checkout returns HTTP 500 for every customer since 09:00 UTC.")
+        .question("is_outage", DecisionQuestion::noul("Is a production service down?"))
+        .question(
+            "priority",
+            DecisionQuestion::choice(
+                "Which priority fits the ticket?",
+                [("p1_critical", ""), ("p2_high", ""), ("p3_normal", "")],
+            ),
+        )
+        .build()?;
+
+    let response = client.create_decision(request).await?;
+    if let Some(block) = response.block() {
+        println!("blocked: {}", block.reason.as_str());
+    } else if let Some(DecisionAnswer::Choice { choice, probabilities, .. }) =
+        response.answers.get("priority")
+    {
+        println!("{choice}: {probabilities:?}");
+    }
+    Ok(())
+}
+```
+
+| Item | AI Studio | Google Cloud (`vertex`) |
+|------|-----------|-------------------------|
+| Endpoint | `POST /v1beta/decisions` | `POST /{v1,v1beta1}/projects/{project}/locations/{location}/decisions` |
+| Locations | — | `global`, `us`, `eu` (`decisions_endpoint`) |
+| Models | `gemini-decision-2` (default), `gemini-decision-1` | `gemini-decision-2` (Preview) |
+| Call options | none | `DecisionOptions`: Priority PayGo, `X-Goog-User-Project`, API version |
+| Blocked request | HTTP 400 with a string `error.code` | HTTP 200 with `prompt_feedback` |
+
+A blocked request returns a response whose `block()` is set on both surfaces, never an error; the
+API has no per-question refusal. `CreateDecisionRequest::builder().build()` and the backends refuse
+a request that breaks a documented limit before sending it: 1 to 1,000 questions with keys of
+`[A-Za-z0-9_-]{1,64}`, text-only instructions, 2 to 255 options or levels, no `gs://` URI on AI
+Studio, and a `mime_type` on every media block on Google Cloud.
+
 ### Vertex AI
 
 Needs the `vertex` feature.
@@ -576,6 +630,7 @@ version does not know deserializes as `FinishReason::Other`.
 | `pricing` | Token cost estimation |
 | `schema_adapter` | Function-declaration schema normalization (`GeminiSchemaAdapter`) |
 | `interactions` | Interactions API (Beta), `interactions` feature |
+| `decisions` | Gemini Decisions, `decisions` feature |
 | `prelude` | Re-exports of commonly used types |
 
 ## Environment variables
