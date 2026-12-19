@@ -80,7 +80,8 @@ mod videos;
 pub use asr::{MUSE_VOICE_MODEL, MuseAsrClient, TranscribeOptions, Transcript, TranscriptSegment};
 #[cfg(feature = "muse-realtime")]
 pub use asr_realtime::{
-    AsrEncoding, AsrEvent, AsrEventStream, AsrMode, MuseRealtimeAsrClient, RealtimeAsrOptions,
+    AsrEncoding, AsrEvent, AsrEventStream, AsrMode, AsrPartialMode, AsrSpeakerLabelEmission,
+    MuseRealtimeAsrClient, RealtimeAsrOptions,
 };
 pub use client::MuseClient;
 pub use config::{MUSE_API_BASE, MuseApi, MuseConfig};

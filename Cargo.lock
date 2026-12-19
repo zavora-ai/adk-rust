@@ -476,6 +476,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid 1.29.2",
+ "wiremock",
 ]
 
 [[package]]

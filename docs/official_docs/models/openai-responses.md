@@ -605,6 +605,9 @@ when it is not `completed`, or when no declared tool runs it. A call names the t
 `Tool::name`, so a tool that runs calls declares itself with `is_builtin()` false; the `adk-tool`
 wrappers (`OpenAIShellTool`, `OpenAIApplyPatchTool`, ...) are built-in declarations and run
 nothing.
+`adk_computer_use::OpenAIComputerTool` (feature `openai-computer`) runs `computer_call`s over a
+`ComputerActuator`, each action on the governed path; see
+[OpenAI's computer tool](../computer-use/toolsets.md#openais-computer-tool).
 
 | Answer | Read from the tool's result |
 |--------|-----------------------------|

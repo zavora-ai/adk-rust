@@ -6,7 +6,9 @@
 //!
 //! [`ComputerUseToolset`] runs Claude's computer use toolset as governed tools over an
 //! [`adk_core::ComputerActuator`] the application supplies; every action passes through the
-//! governed tool path. [`McpComputerActuator`] is such an actuator for a desktop: it acts
+//! governed tool path. With the `openai-computer` feature, `OpenAIComputerTool` does the same
+//! for the batches of OpenAI's GA `computer` tool. [`McpComputerActuator`] is such an actuator
+//! for a desktop: it acts
 //! through the plain tools (`screenshot`, `click`, `type`, ...) of a running
 //! `computer-use-mcp` server.
 //!
@@ -68,6 +70,9 @@ pub mod contracts;
 mod error;
 mod eval;
 mod graph;
+/// OpenAI's GA `computer` tool, each action on the governed path (feature `openai-computer`).
+#[cfg(feature = "openai-computer")]
+pub mod openai;
 /// Runtime adapters and response binding.
 pub mod runtime;
 /// Claude's computer use toolset as governed tools over a [`adk_core::ComputerActuator`].
@@ -82,6 +87,10 @@ pub use eval::{
     ComputerUseEvaluator,
 };
 pub use graph::{build_reference_graph, build_reference_graph_with_checkpointer};
+#[cfg(feature = "openai-computer")]
+pub use openai::{
+    ElementResolver, OPENAI_COMPUTER_TOOL, OPENAI_SAFETY_CHECKS_TOOL, OpenAIComputerTool,
+};
 pub use runtime::{
     ComputerUseMcpConfig, ComputerUseMcpRuntime, ComputerUseRuntime, TraceCorrelation,
     VerificationOutcome,

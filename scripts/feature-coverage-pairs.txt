@@ -546,6 +546,9 @@
 # Set-of-marks target evidence: a grounded mark as adk-computer-use TargetEvidence, and the live
 # computer toolset zoom recording replayed through FittedActuator (spec 3.7 §7.14).
 6 adk-vision computer-use doc
+# OpenAI's GA computer tool (spec 3.8 §7.11): each action of a computer_call on the governed
+# path, and scenario S8 through the Responses client.
+6 adk-computer-use openai-computer doc
 # Visual memory (spec 3.7 §7.15): the memory suite over the in-memory store — index, text and
 # example-image search, the space record and its refusal, captions and graph memory, an
 # adk-rag pipeline, erasure by source — and the S16 week corpus, with the doctests; the
