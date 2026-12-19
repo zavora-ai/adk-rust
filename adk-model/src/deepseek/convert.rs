@@ -1,7 +1,10 @@
 //! Type conversion utilities for DeepSeek API.
 
 use crate::attachment;
-use adk_core::{Content, FinishReason, LlmResponse, Part, UsageMetadata};
+use adk_core::{
+    AdkError, BuiltinToolUse, CitationMetadata, CitationSource, Content, FinishReason, LlmResponse,
+    OpaqueItem, Part, UsageMetadata,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -27,6 +30,12 @@ pub struct Message {
     /// The conversation title a request with `title` enabled asked for (only in responses).
     #[serde(default)]
     pub title: Option<String>,
+    /// The steps DeepSeek's hosted web tools took, sent back unchanged in history.
+    #[serde(default)]
+    pub server_tool_calls: Option<Value>,
+    /// The `url_citation` annotations of a hosted-tool answer (only in responses).
+    #[serde(default)]
+    pub annotations: Option<Vec<Value>>,
 }
 
 impl Serialize for Message {
@@ -51,6 +60,9 @@ impl Serialize for Message {
         if let Some(reasoning) = &self.reasoning_content {
             map.serialize_entry("reasoning_content", reasoning)?;
         }
+        if let Some(steps) = &self.server_tool_calls {
+            map.serialize_entry("server_tool_calls", steps)?;
+        }
         map.end()
     }
 }
@@ -71,13 +83,30 @@ pub struct FunctionCall {
     pub arguments: String,
 }
 
-/// Tool definition for DeepSeek.
+/// Tool definition for DeepSeek: a function, or one of the hosted web tools, which carries
+/// its type and nothing else.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tool {
     #[serde(rename = "type")]
     pub tool_type: String,
-    pub function: FunctionDef,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<FunctionDef>,
+    /// The name the request declares the tool under, which `ToolChoice::Only` names.
+    #[serde(skip)]
+    pub name: String,
 }
+
+/// The hosted web tools DeepSeek serves on Chat Completions
+/// (<https://api-docs.deepseek.com/guides/web_tools>).
+pub const HOSTED_WEB_TOOLS: [&str; 2] = ["deepseek_web_search", "deepseek_read_url"];
+/// A hosted web tool this client does not know, or one sent to a model that does not serve it.
+pub const HOSTED_TOOL_UNSUPPORTED: &str = "model.deepseek.hosted_tool_unsupported";
+/// A hosted web tool declared with an option; DeepSeek documents none.
+const HOSTED_TOOL_OPTION: &str = "model.deepseek.hosted_tool_option";
+/// A hosted web tool declared twice, which DeepSeek answers with HTTP 400.
+const DUPLICATE_HOSTED_TOOL: &str = "model.deepseek.duplicate_hosted_tool";
+/// The history item that carries a response's `server_tool_calls`.
+const SERVER_TOOL_CALLS: &str = "server_tool_calls";
 
 /// Function definition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,6 +266,21 @@ pub fn usage(u: &Value) -> Option<UsageMetadata> {
     // Cache misses are ordinary input, not separately billed cache writes.
     meta.cache_read_input_token_count =
         count(u, "/prompt_cache_hit_tokens").or(meta.cache_read_input_token_count);
+    // The hosted web tools' calls; DeepSeek bills their tokens, not the calls.
+    meta.builtin_tool_uses = [
+        ("tool_search", "web_search"),
+        ("tool_fetch", "web_fetch"),
+        ("tool_image_search", "image_search"),
+    ]
+    .into_iter()
+    .filter_map(|(field, kind)| {
+        let uses = count(u, &format!("/server_tool_use/{field}"))?;
+        u32::try_from(uses)
+            .ok()
+            .filter(|uses| *uses > 0)
+            .map(|uses| BuiltinToolUse::new(kind, uses))
+    })
+    .collect();
     Some(meta)
 }
 
@@ -252,6 +296,8 @@ pub fn system_message(text: impl Into<String>) -> Message {
         reasoning_content: None,
         refusal: None,
         title: None,
+        server_tool_calls: None,
+        annotations: None,
     }
 }
 
@@ -322,6 +368,8 @@ pub fn content_to_messages(content: &Content, images_beyond_user: bool) -> Vec<M
                     reasoning_content: None,
                     refusal: None,
                     title: None,
+                    server_tool_calls: None,
+                    annotations: None,
                 }
             })
             .collect();
@@ -350,6 +398,7 @@ pub fn content_to_message(content: &Content, images_beyond_user: bool) -> Messag
     let mut tool_call_id = None;
     let mut content_parts = Vec::new();
     let mut has_image = false;
+    let mut server_tool_calls = None;
     // DeepSeek refuses images in assistant messages with HTTP 400.
     let takes_images = role == "user" || (images_beyond_user && matches!(role, "system" | "tool"));
 
@@ -400,7 +449,15 @@ pub fn content_to_message(content: &Content, images_beyond_user: bool) -> Messag
             Part::Thinking { thinking, .. } => {
                 reasoning_parts.push(thinking.clone());
             }
-            // Server-side tool parts are Gemini-specific; skip for DeepSeek
+            // The hosted web tools' steps go back unchanged on the assistant message, each read
+            // page's `signature` with them; other server-side parts are other providers'.
+            Part::ServerToolCall { .. } if role == "assistant" => {
+                if let Some(item) = OpaqueItem::from_part(part).filter(|item| {
+                    item.provider == "deepseek" && item.item_type == SERVER_TOOL_CALLS
+                }) {
+                    server_tool_calls = Some(item.payload);
+                }
+            }
             Part::ServerToolCall { .. } | Part::ServerToolResponse { .. } => {}
             // Embedded resources: text → text; blob → inline-bytes text representation.
             Part::EmbeddedResource { resource } => match resource {
@@ -439,6 +496,8 @@ pub fn content_to_message(content: &Content, images_beyond_user: bool) -> Messag
         reasoning_content,
         refusal: None,
         title: None,
+        server_tool_calls,
+        annotations: None,
     }
 }
 
@@ -495,37 +554,97 @@ pub fn final_chunk_parts(
 
 /// Convert ADK tools to DeepSeek tools.
 ///
-/// When `strict` is `true`, each tool definition includes `"strict": true`
-/// for the beta strict tool mode.
-pub fn convert_tools(tools: &adk_core::ToolDeclarations, strict: bool) -> Vec<Tool> {
-    tools
-        .values()
-        .filter_map(|tool| {
-            let name = tool.get("name")?.as_str()?;
-            let description = tool.get("description").and_then(|d| d.as_str()).unwrap_or("");
-            let parameters = tool.get("parameters").cloned().unwrap_or(serde_json::json!({
-                "type": "object",
-                "properties": {}
-            }));
-
-            Some(Tool {
-                tool_type: "function".to_string(),
-                function: FunctionDef {
-                    name: name.to_string(),
-                    description: description.to_string(),
-                    parameters,
-                    strict: if strict { Some(true) } else { None },
-                },
-            })
-        })
-        .collect()
+/// When `strict` is `true`, each function definition includes `"strict": true` for the beta
+/// strict tool mode. A declaration carrying `x-adk-deepseek-tool` is one of the hosted web
+/// tools and is sent as its type alone.
+///
+/// # Errors
+///
+/// Returns `model.deepseek.hosted_tool_unsupported` for a hosted type outside
+/// [`HOSTED_WEB_TOOLS`], `model.deepseek.hosted_tool_option` for a hosted declaration with
+/// any field besides `type`, and `model.deepseek.duplicate_hosted_tool` for a hosted type
+/// declared twice; DeepSeek answers the last two with HTTP 400.
+pub fn convert_tools(
+    tools: &adk_core::ToolDeclarations,
+    strict: bool,
+) -> Result<Vec<Tool>, AdkError> {
+    let mut converted: Vec<Tool> = Vec::new();
+    for tool in tools.values() {
+        let Some(name) = tool.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(hosted) = tool.get("x-adk-deepseek-tool") {
+            let hosted_type = hosted
+                .get("type")
+                .and_then(Value::as_str)
+                .filter(|hosted_type| HOSTED_WEB_TOOLS.contains(hosted_type))
+                .ok_or_else(|| {
+                    super::client::refused(
+                        HOSTED_TOOL_UNSUPPORTED,
+                        format!(
+                            "`{name}` declares the DeepSeek hosted tool {hosted}, and Chat \
+                             Completions hosts deepseek_web_search and deepseek_read_url only"
+                        ),
+                    )
+                })?;
+            if let Some(option) = hosted
+                .as_object()
+                .into_iter()
+                .flat_map(|fields| fields.keys())
+                .find(|key| *key != "type")
+            {
+                return Err(super::client::refused(
+                    HOSTED_TOOL_OPTION,
+                    format!(
+                        "DeepSeek's hosted {hosted_type} takes no options, and returns HTTP 400 \
+                         for allowed_domains, blocked_domains and user_location; remove \
+                         `{option}` from `{name}`"
+                    ),
+                ));
+            }
+            if let Some(first) = converted.iter().find(|tool| tool.tool_type == hosted_type) {
+                return Err(super::client::refused(
+                    DUPLICATE_HOSTED_TOOL,
+                    format!(
+                        "DeepSeek returns HTTP 400 for a hosted web tool declared twice, and \
+                         {hosted_type} is declared by `{}` and `{name}`; declare it once",
+                        first.name
+                    ),
+                ));
+            }
+            converted.push(Tool {
+                tool_type: hosted_type.to_string(),
+                function: None,
+                name: name.to_string(),
+            });
+            continue;
+        }
+        let description = tool.get("description").and_then(|d| d.as_str()).unwrap_or("");
+        let parameters = tool.get("parameters").cloned().unwrap_or(serde_json::json!({
+            "type": "object",
+            "properties": {}
+        }));
+        converted.push(Tool {
+            tool_type: "function".to_string(),
+            function: Some(FunctionDef {
+                name: name.to_string(),
+                description: description.to_string(),
+                parameters,
+                strict: if strict { Some(true) } else { None },
+            }),
+            name: name.to_string(),
+        });
+    }
+    Ok(converted)
 }
 
 /// Convert DeepSeek response to ADK LlmResponse.
 ///
 /// A reply the safety check blocked finishes with `FinishReason::Safety` and its `refusal`
 /// text in `error_message`; a requested conversation title is returned in
-/// `provider_metadata["deepseek"]["title"]`.
+/// `provider_metadata["deepseek"]["title"]`. The hosted web tools' `server_tool_calls` become
+/// an [`OpaqueItem`] part, replayed unchanged, and their `url_citation` annotations the
+/// response's citations.
 pub fn from_response(response: &ChatCompletionResponse) -> LlmResponse {
     let choice = response.choices.first();
     let interrupted = choice.and_then(|choice| choice.finish_reason.as_deref()) == Some(ABORTED);
@@ -547,6 +666,14 @@ pub fn from_response(response: &ChatCompletionResponse) -> LlmResponse {
                 && !reasoning.is_empty()
             {
                 parts.push(Part::Thinking { thinking: reasoning.clone(), signature: None });
+            }
+
+            if let Some(steps) = msg
+                .server_tool_calls
+                .as_ref()
+                .filter(|steps| steps.as_array().is_some_and(|steps| !steps.is_empty()))
+            {
+                parts.push(OpaqueItem::new("deepseek", SERVER_TOOL_CALLS, steps.clone()).to_part());
             }
 
             // Add main content
@@ -589,6 +716,30 @@ pub fn from_response(response: &ChatCompletionResponse) -> LlmResponse {
     };
 
     let usage = response.usage.as_ref().and_then(usage);
+    let citation_sources: Vec<CitationSource> = message
+        .and_then(|message| message.annotations.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .filter(|annotation| annotation.get("type").and_then(Value::as_str) == Some("url_citation"))
+        .filter_map(|annotation| annotation.get("url_citation"))
+        .map(|citation| {
+            let text = |key: &str| citation.get(key).and_then(Value::as_str).map(str::to_string);
+            // DeepSeek counts the offsets in code points, as `CitationSource` does.
+            let index = |key: &str| {
+                citation.get(key).and_then(Value::as_i64).and_then(|i| i32::try_from(i).ok())
+            };
+            CitationSource {
+                uri: text("url"),
+                title: text("title"),
+                start_index: index("start_index"),
+                end_index: index("end_index"),
+                license: None,
+                publication_date: None,
+            }
+        })
+        .collect();
+    let citation_metadata =
+        (!citation_sources.is_empty()).then_some(CitationMetadata { citation_sources });
 
     // A turn that emits tool calls is not complete — tool results must still be
     // processed and sent back to the model (issue #401).
@@ -598,7 +749,7 @@ pub fn from_response(response: &ChatCompletionResponse) -> LlmResponse {
         content,
         usage_metadata: usage,
         finish_reason,
-        citation_metadata: None,
+        citation_metadata,
         partial: false,
         turn_complete,
         interrupted,

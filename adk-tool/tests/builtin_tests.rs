@@ -3,8 +3,8 @@ use adk_core::{
     Tool, ToolContext,
 };
 use adk_tool::{
-    AnthropicBashTool20250124, AnthropicTextEditorTool20250728, DeepSeekWebSearchTool,
-    ExitLoopTool, GoogleSearchTool, OpenAIWebSearchTool, WebSearchTool,
+    AnthropicBashTool20250124, AnthropicTextEditorTool20250728, DeepSeekHostedWebTool,
+    DeepSeekWebSearchTool, ExitLoopTool, GoogleSearchTool, OpenAIWebSearchTool, WebSearchTool,
 };
 use async_trait::async_trait;
 use serde_json::json;
@@ -130,6 +130,35 @@ async fn deepseek_web_search_is_a_provider_executed_responses_tool() {
     );
     let ctx = Arc::new(MockToolContext::new()) as Arc<dyn ToolContext>;
     assert!(tool.execute(ctx, json!({})).await.is_err(), "it never runs locally");
+}
+
+#[tokio::test]
+async fn deepseek_hosted_web_tools_declare_their_chat_completions_types() {
+    for (tool, name, description) in [
+        (
+            DeepSeekHostedWebTool::web_search(),
+            "deepseek_web_search",
+            "Searches the web for current information (DeepSeek hosted tool).",
+        ),
+        (
+            DeepSeekHostedWebTool::read_url(),
+            "deepseek_read_url",
+            "Reads the web pages the user's message links to (DeepSeek hosted tool).",
+        ),
+    ] {
+        assert!(tool.is_builtin());
+        assert_eq!(tool.effect(), adk_core::ToolEffect::ReadOnly);
+        assert_eq!(
+            tool.declaration(),
+            json!({
+                "name": name,
+                "description": description,
+                "x-adk-deepseek-tool": { "type": name },
+            })
+        );
+        let ctx = Arc::new(MockToolContext::new()) as Arc<dyn ToolContext>;
+        assert!(tool.execute(ctx, json!({})).await.is_err(), "it never runs locally");
+    }
 }
 
 #[test]

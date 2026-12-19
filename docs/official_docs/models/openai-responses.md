@@ -521,6 +521,8 @@ its rate, as `audio/pcm;rate=16000`. A request is refused before sending when:
 | An HTTP(S) or other audio URI, which the API does not fetch | `model.openai_responses.unsupported_file_uri` |
 | Audio in a model turn | `model.openai_responses.unsupported_media` |
 | A data URL over 50 MiB, or more than 64 MiB of inline audio in the request, history and tool results included | `model.openai_responses.audio_too_large` |
+| Audio on a model whose capability row has `audio_input: Unsupported` (every GPT-6 model but 6.3 Astra) | `model.openai_responses.audio_input_unsupported` |
+| Video on a model whose capability row has `video_input: Unsupported` | `model.openai_responses.video_input_unsupported` |
 
 Audio is billed as input tokens, 1,200 a minute on GPT-6.3 Astra, inside `input_tokens`. For
 inline PCM and WAV, whose length the bytes state, the response's
