@@ -17,6 +17,7 @@
 //! |---|---|
 //! | Raise-only | The gate turns `Allow` into `RequireApproval`; it never lowers `RequireApproval` or `Deny` |
 //! | Scrutiny on doubt | A refused, unsure, unavailable or missing answer, a blocked request, an answer that does not fit its question, and a gate error all require approval |
+//! | Bounded wait | A gate that has not answered within [`DecisionGate::timeout`] ([`DEFAULT_DECISION_GATE_TIMEOUT`] unless it sets another) requires approval; a freeze of the run ends the wait and refuses the call |
 //! | Asked only when it can matter | A call the policy holds or denies, one the agent requires confirmation for, and one a person asked for are not assessed |
 //! | Resumes on its decision | A held call that resumes is held again without asking the gate, so the decision recorded for it answers it |
 //! | A person decides | A call the gate holds is decided by its confirmation sources, never by the run's [`ToolReviewer`](crate::ToolReviewer) |
@@ -71,6 +72,7 @@
 //! ```
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -84,6 +86,11 @@ use crate::{
 /// Code of the error [`GateRule::new`] returns for a rule that cannot be evaluated, and
 /// [`DecisionModelGate`] returns when it has no rules.
 pub const DECISION_GATE_INVALID_RULE_CODE: &str = "decision_gate.invalid_rule";
+
+/// How long the governed path waits for a [`DecisionGate`] unless it sets another
+/// [`timeout`](DecisionGate::timeout): the same bound as a
+/// [`ToolReviewer`](crate::ToolReviewer)'s.
+pub const DEFAULT_DECISION_GATE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The labels of a binary question's outcomes, in the order [`GateRule::new`] reads them.
 const BINARY_OUTCOMES: [&str; 2] = ["true", "false"];
@@ -114,13 +121,49 @@ pub enum GateAdvice {
     RequireApproval {
         /// Why, shown to the approver and reported to the model while the call is held.
         reason: String,
+        /// What raised the call, recorded with the raise in the run's audit trail (spec 3.8
+        /// §9.3); `Value::Null` when the gate records nothing more than the reason. See
+        /// [`with_details`](GateAdvice::with_details).
+        details: Value,
     },
 }
 
 impl GateAdvice {
     /// Advice to hold the call for approval, for `reason`.
     pub fn require_approval(reason: impl Into<String>) -> Self {
-        Self::RequireApproval { reason: reason.into() }
+        Self::RequireApproval { reason: reason.into(), details: Value::Null }
+    }
+
+    /// Attaches what raised the call — for [`DecisionModelGate`], each rule's question
+    /// fingerprint, answer, readout, confidence and threshold — to advice that requires
+    /// approval. [`authorize_tool_call`](crate::authorize_tool_call) records it under the
+    /// `decisionGate` key of the raise's audit record. [`GateAdvice::Proceed`] is unchanged.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::GateAdvice;
+    /// use serde_json::json;
+    ///
+    /// let advice = GateAdvice::require_approval("a large amount")
+    ///     .with_details(json!({ "amount": 4_000, "limit": 100 }));
+    /// assert_eq!(advice.details(), Some(&json!({ "amount": 4_000, "limit": 100 })));
+    /// assert_eq!(GateAdvice::Proceed.with_details(json!({})).details(), None);
+    /// ```
+    #[must_use]
+    pub fn with_details(self, details: Value) -> Self {
+        match self {
+            Self::Proceed => Self::Proceed,
+            Self::RequireApproval { reason, .. } => Self::RequireApproval { reason, details },
+        }
+    }
+
+    /// What raised the call, when the advice requires approval and the gate recorded it.
+    pub fn details(&self) -> Option<&Value> {
+        match self {
+            Self::Proceed => None,
+            Self::RequireApproval { details, .. } => Some(details).filter(|d| !d.is_null()),
+        }
     }
 
     /// Whether the advice holds the call for approval.
@@ -137,7 +180,7 @@ impl GateAdvice {
     pub fn apply(self, decision: PolicyDecision) -> PolicyDecision {
         match self {
             Self::Proceed => decision,
-            Self::RequireApproval { reason } => {
+            Self::RequireApproval { reason, .. } => {
                 decision.stricter(PolicyDecision::RequireApproval { reason })
             }
         }
@@ -188,8 +231,9 @@ impl<'a> GateCall<'a> {
 /// Give one to an agent (`LlmAgentBuilder::decision_gate`, `CodeActAgentBuilder::decision_gate`)
 /// or to a [`ToolGate`](crate::ToolGate) with
 /// [`with_decision_gate`](crate::ToolGate::with_decision_gate).
-/// [`authorize_tool_call`](crate::authorize_tool_call) treats an error as
-/// [`GateAdvice::RequireApproval`].
+/// [`authorize_tool_call`](crate::authorize_tool_call) treats an error, and an answer that does
+/// not arrive within [`timeout`](Self::timeout), as [`GateAdvice::RequireApproval`], and stops
+/// waiting when the run is frozen.
 ///
 /// # Example
 ///
@@ -218,6 +262,12 @@ pub trait DecisionGate: Send + Sync {
     /// Any error, such as a failed model call; the governed path then holds the call for
     /// approval.
     async fn assess(&self, call: &GateCall<'_>) -> Result<GateAdvice>;
+
+    /// How long the governed path waits for [`assess`](Self::assess) before it holds the call
+    /// for approval. Defaults to [`DEFAULT_DECISION_GATE_TIMEOUT`].
+    fn timeout(&self) -> Duration {
+        DEFAULT_DECISION_GATE_TIMEOUT
+    }
 }
 
 /// One question a [`DecisionModelGate`] asks about a call, and when its answer holds the call:
@@ -339,6 +389,11 @@ impl GateRule {
                 return Some(format!("`{name}` could not be answered"));
             }
         };
+        if !answer.is_normalized() {
+            return Some(format!(
+                "`{name}` was answered with probabilities that are not normalised"
+            ));
+        }
         let binary;
         let probabilities: &[f64] = match (&self.question.kind, answer) {
             (QuestionKind::Binary { .. }, Answer::Binary { p_true }) => {
@@ -389,6 +444,7 @@ pub struct DecisionModelGate {
     instructions: Vec<Part>,
     rules: Vec<GateRule>,
     options: DecisionOptions,
+    timeout: Duration,
 }
 
 impl std::fmt::Debug for DecisionModelGate {
@@ -397,6 +453,7 @@ impl std::fmt::Debug for DecisionModelGate {
             .field("model", &self.model.name())
             .field("model_id", &self.model_id)
             .field("rules", &self.rules)
+            .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
 }
@@ -414,6 +471,7 @@ impl DecisionModelGate {
             )],
             rules: Vec::new(),
             options: DecisionOptions::default(),
+            timeout: DEFAULT_DECISION_GATE_TIMEOUT,
         }
     }
 
@@ -435,6 +493,35 @@ impl DecisionModelGate {
     #[must_use]
     pub fn with_options(mut self, options: DecisionOptions) -> Self {
         self.options = options;
+        self
+    }
+
+    /// Holds a call for approval when the model has not answered within `timeout`
+    /// ([`DEFAULT_DECISION_GATE_TIMEOUT`] by default).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # use std::sync::Arc;
+    /// # use adk_core::{DecisionModel, DecisionProfile, DecisionRequest, DecisionResponse, Readout, Result, async_trait};
+    /// # struct Unused;
+    /// # #[async_trait]
+    /// # impl DecisionModel for Unused {
+    /// #     fn name(&self) -> &str { "unused" }
+    /// #     fn profile(&self) -> DecisionProfile { DecisionProfile::new(Readout::Native) }
+    /// #     async fn decide(&self, _: DecisionRequest) -> Result<DecisionResponse> { unreachable!() }
+    /// # }
+    /// use std::time::Duration;
+    ///
+    /// use adk_core::{DecisionGate, DecisionModelGate};
+    ///
+    /// let gate = DecisionModelGate::new(Arc::new(Unused), "gpt-6-luna")
+    ///     .with_timeout(Duration::from_secs(5));
+    /// assert_eq!(gate.timeout(), Duration::from_secs(5));
+    /// ```
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -483,26 +570,46 @@ impl DecisionModelGate {
     /// raises the call, or [`GateAdvice::Proceed`] when none does.
     ///
     /// A blocked response, and a rule whose answer is missing, refused, unsure, unavailable
-    /// or does not fit its question, raises the call.
+    /// or does not fit its question, raises the call. Advice that raises carries the audit
+    /// record of spec 3.8 §9.3 as its [`details`](GateAdvice::details): the requested model
+    /// and, for each rule, its question's name and
+    /// [fingerprint](crate::ThresholdKey::question_fingerprint), the answer status with its
+    /// readout and confidence kind, the threshold, and whether the rule raised the call.
     pub fn advise(&self, response: &DecisionResponse) -> GateAdvice {
-        match &response.outcome {
-            DecisionOutcome::Answered => {}
-            DecisionOutcome::Blocked { reason } => {
-                return GateAdvice::require_approval(format!(
-                    "decision gate: the decision model blocked the request ({reason})"
-                ));
+        let blocked = match &response.outcome {
+            DecisionOutcome::Answered => None,
+            DecisionOutcome::Blocked { reason } => Some(reason),
+        };
+        let mut reasons = Vec::new();
+        let mut rules = Vec::with_capacity(self.rules.len());
+        for rule in &self.rules {
+            let status = response.answer(&rule.question.name);
+            let raised = match blocked {
+                Some(_) => None,
+                None => rule.raises(status),
+            };
+            rules.push(serde_json::json!({
+                "question": rule.question.name,
+                "questionFingerprint": crate::ThresholdKey::question_fingerprint(&rule.question),
+                "answer": status,
+                "raising": rule.labels,
+                "threshold": rule.threshold,
+                "raised": raised.is_some() || blocked.is_some(),
+            }));
+            reasons.extend(raised);
+        }
+        let reason = match blocked {
+            Some(reason) => {
+                format!("decision gate: the decision model blocked the request ({reason})")
             }
+            None if reasons.is_empty() => return GateAdvice::Proceed,
+            None => format!("decision gate: {}", reasons.join("; ")),
+        };
+        let mut details = serde_json::json!({ "model": self.model_id, "rules": rules });
+        if let Some(reason) = blocked {
+            details["blocked"] = Value::String(reason.to_string());
         }
-        let reasons: Vec<String> = self
-            .rules
-            .iter()
-            .filter_map(|rule| rule.raises(response.answer(&rule.question.name)))
-            .collect();
-        if reasons.is_empty() {
-            GateAdvice::Proceed
-        } else {
-            GateAdvice::require_approval(format!("decision gate: {}", reasons.join("; ")))
-        }
+        GateAdvice::require_approval(reason).with_details(details)
     }
 }
 
@@ -517,6 +624,10 @@ impl DecisionGate for DecisionModelGate {
         }
         let response = self.model.decide(self.request_for(call)).await?;
         Ok(self.advise(&response))
+    }
+
+    fn timeout(&self) -> Duration {
+        self.timeout
     }
 }
 
@@ -613,15 +724,77 @@ mod tests {
         };
         assert_eq!(advise(0.9, vec![0.5, 0.3, 0.2]), GateAdvice::Proceed);
         let raised = advise(0.9, vec![0.3, 0.3, 0.4]);
+        let GateAdvice::RequireApproval { reason, .. } = &raised else { panic!("{raised:?}") };
         assert_eq!(
-            raised,
-            GateAdvice::require_approval(
-                "decision gate: `gravity` is mid or high with probability 0.70, at or above 0.6"
-            )
+            reason,
+            "decision gate: `gravity` is mid or high with probability 0.70, at or above 0.6"
         );
         let both = advise(0.2, vec![0.0, 0.0, 1.0]);
-        let GateAdvice::RequireApproval { reason } = both else { panic!("{both:?}") };
+        let GateAdvice::RequireApproval { reason, .. } = both else { panic!("{both:?}") };
         assert!(reason.contains("`command` is false") && reason.contains("`gravity`"), "{reason}");
+    }
+
+    /// A deserialised answer skips the constructors: a vector that does not sum to 1, or holds
+    /// a negative entry, could otherwise lower the raising mass below the threshold.
+    #[test]
+    fn an_answer_whose_probabilities_are_not_normalised_holds_the_call() {
+        let gate = DecisionModelGate::new(Arc::new(Unused), "m").with_rule(
+            GateRule::new(question("gravity", QuestionKind::score(["low", "high"])), ["high"], 0.6)
+                .unwrap(),
+        );
+        for probabilities in [vec![0.9, -0.4], vec![0.9, 0.5], vec![1.0, f64::NAN]] {
+            let answer = Answer::Score { probabilities };
+            let advice =
+                gate.advise(&response(vec![NamedAnswer::new("gravity", answered(answer))]));
+            let GateAdvice::RequireApproval { reason, .. } = &advice else { panic!("{advice:?}") };
+            assert_eq!(
+                reason,
+                "decision gate: `gravity` was answered with probabilities that are not normalised"
+            );
+        }
+    }
+
+    /// Spec 3.8 §9.3: a raise records, per rule, the question fingerprint, the answer with its
+    /// readout and confidence kind, and the threshold.
+    #[test]
+    fn a_raise_carries_the_audit_record_of_every_rule() {
+        let command = question("command", QuestionKind::binary());
+        let gravity = question("gravity", QuestionKind::score(["low", "high"]));
+        let gate = DecisionModelGate::new(Arc::new(Unused), "m")
+            .with_rule(GateRule::new(command.clone(), ["false"], 0.5).unwrap())
+            .with_rule(GateRule::new(gravity.clone(), ["high"], 0.6).unwrap());
+        let calm = answered(Answer::binary(0.9).unwrap());
+        let grave = answered(Answer::score(vec![0.2, 0.8]).unwrap());
+        let advice = gate.advise(&response(vec![
+            NamedAnswer::new("command", calm.clone()),
+            NamedAnswer::new("gravity", grave.clone()),
+        ]));
+
+        let rule = |question: &NamedQuestion, status: &AnswerStatus, raising, threshold, raised| {
+            serde_json::json!({
+                "question": question.name,
+                "questionFingerprint": crate::ThresholdKey::question_fingerprint(question),
+                "answer": status,
+                "raising": [raising],
+                "threshold": threshold,
+                "raised": raised,
+            })
+        };
+        assert_eq!(
+            advice.details(),
+            Some(&serde_json::json!({
+                "model": "m",
+                "rules": [
+                    rule(&command, &calm, "false", 0.5, false),
+                    rule(&gravity, &grave, "high", 0.6, true),
+                ],
+            }))
+        );
+        let answer = &advice.details().unwrap()["rules"][1]["answer"];
+        assert_eq!(
+            (&answer["readout"], &answer["confidence"]["kind"]),
+            (&serde_json::json!("native"), &serde_json::json!("max_probability"))
+        );
     }
 
     #[test]

@@ -989,9 +989,11 @@ answer's `Confidence` value, held to `min_confidence` as before:
 |---|---|
 | `readout` | The answer's `Readout`, such as `"native"` or `"prompted"`; `null` when a single option makes no call |
 | `confidence_kind` | The answer's `ConfidenceKind`, such as `"max_probability"`; `null` when a single option makes no call |
+| `unsure` | `true` when the answer was `Unsure`, below the threshold a `ThresholdedDecisionModel` stored for the question; absent otherwise |
 
-A blocked, refused or unavailable answer fails the node with `decision.blocked`,
-`decision.refused` or `decision.unavailable`. Without `decision_model`, `<key>_decision` keeps
+An `Unsure` answer is routed as one below `min_confidence`, whatever its confidence: the node
+writes `fallback`, or fails without one. A blocked, refused or unavailable answer fails the node
+with `decision.blocked`, `decision.refused` or `decision.unavailable`. Without `decision_model`, `<key>_decision` keeps
 its four keys.
 
 ## Parallel Execution

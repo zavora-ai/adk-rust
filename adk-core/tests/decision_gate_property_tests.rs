@@ -12,15 +12,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use adk_core::audit_log::{AuditDecision, AuditTrail, InMemoryAuditRecorder};
+use adk_core::audit_log::{AuditDecision, AuditRecordKind, AuditTrail, InMemoryAuditRecorder};
 use adk_core::principal::SubjectRef;
 use adk_core::{
-    AdkError, Answer, AnswerStatus, ApprovalScope, Confidence, ConfidenceKind, DecisionGate,
-    DecisionModel, DecisionModelGate, DecisionOutcome, DecisionProfile, DecisionRequest,
-    DecisionResponse, GateAdvice, GateCall, GateRule, GovernedCall, NamedAnswer, NamedQuestion,
-    PolicyDecision, QuestionKind, Readout, Receipt, Result, ReviewVerdict, RunConfig, ToolApproval,
-    ToolAuthorization, ToolConfirmationDecision, ToolConfirmationRequest, ToolGate, ToolOrigin,
-    ToolPolicy, ToolPolicyRequest, ToolReview, ToolReviewer, async_trait, authorize_tool_call,
+    AdkError, Answer, AnswerStatus, ApprovalScope, Confidence, ConfidenceKind,
+    DEFAULT_DECISION_GATE_TIMEOUT, DecisionGate, DecisionModel, DecisionModelGate, DecisionOutcome,
+    DecisionProfile, DecisionRequest, DecisionResponse, GOVERNANCE_FROZEN_CODE, GateAdvice,
+    GateCall, GateRule, GovernanceControl, GovernedCall, NamedAnswer, NamedQuestion,
+    PolicyDecision, QuestionKind, Readout, Receipt, Result, ReviewVerdict, RunConfig, ThresholdKey,
+    ToolApproval, ToolAuthorization, ToolConfirmationDecision, ToolConfirmationRequest, ToolGate,
+    ToolOrigin, ToolPolicy, ToolPolicyRequest, ToolReview, ToolReviewer, async_trait,
+    authorize_tool_call,
 };
 use proptest::prelude::*;
 use serde_json::json;
@@ -282,7 +284,9 @@ proptest! {
         let gate = s1_gate(model.clone());
         let config = config(base.clone());
         let call = GovernedCall::new("pay_invoice", "call-1", json!({ "invoice": "INV-7" }));
-        let outcome = futures::executor::block_on(authorize(&config, &gate, call));
+        // The governed path bounds the gate with a Tokio timer.
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let outcome = runtime.block_on(authorize(&config, &gate, call));
 
         prop_assert!(outcome_severity(&outcome) >= severity(&base), "{base:?} became {outcome:?}");
         match base {
@@ -386,6 +390,51 @@ async fn s1_the_gate_holds_a_grave_call_and_lets_a_light_one_run() {
     assert_eq!(model.calls(), 2);
 }
 
+/// Spec 3.8 §9.3: the raise is recorded when it happens, with each rule's question
+/// fingerprint, answer and threshold, even when an approval answers the held call inline.
+#[tokio::test]
+async fn a_raise_is_audited_when_an_approval_answers_the_call_inline() {
+    let audit = InMemoryAuditRecorder::new();
+    let args = json!({ "invoice": "INV-7" });
+    let acting =
+        ToolGate::new(&RunConfig::default(), "desk", "inv-1", scope()).acting_context().clone();
+    let held =
+        ToolConfirmationRequest::new("pay_invoice", args.clone()).with_acting_context(acting);
+    let config = RunConfig::builder()
+        .tool_policy(Arc::new(Fixed(PolicyDecision::Allow)))
+        .tool_approval(held.fingerprint(), ToolApproval::approve())
+        .audit(AuditTrail::new(Arc::new(audit.clone())))
+        .build();
+    let gate = s1_gate(s1_model());
+
+    let outcome = authorize(&config, &gate, GovernedCall::new("pay_invoice", "call-1", args)).await;
+
+    assert!(matches!(outcome, ToolAuthorization::Execute { .. }), "{outcome:?}");
+    let raised = audit
+        .records()
+        .into_iter()
+        .find(|record| record.policy_ref.as_deref() == Some("decision_gate"))
+        .expect("the raise is audited");
+    assert_eq!(
+        (raised.kind, raised.decision),
+        (AuditRecordKind::Approval, Some(AuditDecision::ApprovalRequired))
+    );
+    assert_eq!(
+        (&raised.ext["verdictBefore"], &raised.ext["verdictAfter"]),
+        (&json!("allow"), &json!("require_approval"))
+    );
+    let gravity = &raised.ext["decisionGate"]["rules"][1];
+    assert_eq!(
+        (&gravity["question"], &gravity["threshold"], &gravity["raised"]),
+        (&json!("gravity"), &json!(0.4), &json!(true))
+    );
+    assert_eq!(
+        gravity["questionFingerprint"],
+        json!(ThresholdKey::question_fingerprint(s1_rules()[1].question()))
+    );
+    assert_eq!(gravity["answer"]["readout"], json!("native"));
+}
+
 #[tokio::test]
 async fn the_gate_is_not_asked_about_calls_already_held() {
     let model = s1_model();
@@ -410,6 +459,62 @@ async fn a_failing_gate_holds_the_call() {
         authorize(&config, &gate, GovernedCall::new("add_event", "call-1", json!({}))).await;
     let ToolAuthorization::Pending { reason, .. } = outcome else { panic!("{outcome:?}") };
     assert!(reason.contains("the decision gate could not assess the call"), "{reason}");
+}
+
+/// A gate whose backend never answers.
+struct Stalls(Duration);
+
+#[async_trait]
+impl DecisionGate for Stalls {
+    async fn assess(&self, _call: &GateCall<'_>) -> Result<GateAdvice> {
+        std::future::pending().await
+    }
+
+    fn timeout(&self) -> Duration {
+        self.0
+    }
+}
+
+#[tokio::test]
+async fn a_gate_that_does_not_answer_in_time_holds_the_call() {
+    let config = config(PolicyDecision::Allow);
+    let gate = Stalls(Duration::from_millis(50));
+    let outcome =
+        authorize(&config, &gate, GovernedCall::new("add_event", "call-1", json!({}))).await;
+    let ToolAuthorization::Pending { reason, .. } = outcome else { panic!("{outcome:?}") };
+    assert!(reason.contains("the decision gate did not answer within 50ms"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_freeze_ends_the_wait_for_the_gate() {
+    let control = GovernanceControl::new();
+    let audit = InMemoryAuditRecorder::new();
+    let config = RunConfig::builder()
+        .tool_policy(Arc::new(Fixed(PolicyDecision::Allow)))
+        .governance(control.clone())
+        .audit(AuditTrail::new(Arc::new(audit.clone())))
+        .build();
+    let stalls = Stalls(DEFAULT_DECISION_GATE_TIMEOUT);
+    let gate = ToolGate::new(&config, "desk", "inv-1", scope()).with_decision_gate(&stalls);
+    let call = GovernedCall::new("add_event", "call-1", json!({}));
+    let freeze = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        control.freeze("incident 4012");
+    };
+
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(authorize_tool_call(&gate, call), freeze)
+    })
+    .await
+    .expect("the freeze ends the wait well before the gate's timeout");
+
+    let error = outcome.unwrap_err();
+    assert_eq!(error.code, GOVERNANCE_FROZEN_CODE);
+    let denied = audit.records().pop().expect("the refusal is audited");
+    assert_eq!(
+        (denied.decision, denied.policy_ref.as_deref()),
+        (Some(AuditDecision::Denied), Some("governance"))
+    );
 }
 
 /// A reviewer that approves everything and counts its reviews.

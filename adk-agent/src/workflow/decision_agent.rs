@@ -175,7 +175,8 @@ impl DecisionAgentBuilder {
         self
     }
 
-    /// The agent that handles a decision below [`min_confidence`](Self::min_confidence).
+    /// The agent that handles a decision below [`min_confidence`](Self::min_confidence), or an
+    /// unsure one ([`Decision::unsure`](adk_core::Decision::unsure)).
     #[must_use]
     pub fn fallback(mut self, agent: Arc<dyn Agent>) -> Self {
         self.fallback = Some(agent);
@@ -184,7 +185,8 @@ impl DecisionAgentBuilder {
 
     /// The least confidence, from 0.0 to 1.0, at which a decision is followed; below it the
     /// fallback route runs, or the run fails with `decision.low_confidence` without one.
-    /// Default 0.0, which follows every decision.
+    /// Default 0.0, which follows every decision a decision model does not mark
+    /// [`Unsure`](adk_core::AnswerStatus::Unsure); an unsure one is routed as one below it.
     #[must_use]
     pub fn min_confidence(mut self, confidence: f64) -> Self {
         self.min_confidence = confidence;
@@ -192,8 +194,9 @@ impl DecisionAgentBuilder {
     }
 
     /// The session-state key the decision is written to:
-    /// `{option, rationale, confidence, followed, route}`, and with a
-    /// [decision model](Self::decision_model) also `readout` and `confidence_kind`.
+    /// `{option, rationale, confidence, followed, route}`, `unsure: true` for an answer below
+    /// the threshold stored for its question, and with a [decision model](Self::decision_model)
+    /// also `readout` and `confidence_kind`.
     #[must_use]
     pub fn output_key(mut self, key: impl Into<String>) -> Self {
         self.output_key = Some(key.into());
@@ -213,8 +216,8 @@ impl DecisionAgentBuilder {
     /// | `readout` | The answer's [`Readout`], such as `"native"`; `null` when a single route makes no call |
     /// | `confidence_kind` | The answer's [`ConfidenceKind`], such as `"max_probability"`; `null` when a single route makes no call |
     ///
-    /// A blocked, refused or unavailable answer, or one that is not a probability per route,
-    /// fails the run.
+    /// A blocked, refused or unavailable answer, or one that is not a probability distribution
+    /// over the routes, fails the run.
     ///
     /// # Example
     ///
@@ -361,21 +364,28 @@ impl Agent for DecisionAgent {
                     decider = decider.with_decision_model(observed.clone());
                 }
                 let decision = decider.decide_among(&self.options, &input).await?;
-                let followed = decision.confidence >= self.min_confidence;
+                let followed = !decision.unsure && decision.confidence >= self.min_confidence;
                 let agent = match (followed, &self.fallback) {
                     (true, _) => self.routes.get(&decision.option).cloned(),
                     (false, Some(fallback)) => Some(fallback.clone()),
                     (false, None) => None,
                 }
                 .ok_or_else(|| {
+                    let below = if decision.unsure {
+                        "below the threshold stored for its question".to_string()
+                    } else {
+                        format!(
+                            "with confidence {:.2}, below its min_confidence {:.2}",
+                            decision.confidence, self.min_confidence
+                        )
+                    };
                     AdkError::new(
                         adk_core::ErrorComponent::Agent,
                         adk_core::ErrorCategory::Unavailable,
                         "decision.low_confidence",
                         format!(
-                            "DecisionAgent `{}` decided `{}` with confidence {:.2}, below its \
-                             min_confidence {:.2}, and has no fallback route",
-                            self.name, decision.option, decision.confidence, self.min_confidence
+                            "DecisionAgent `{}` decided `{}` {below}, and has no fallback route",
+                            self.name, decision.option
                         ),
                     )
                 })?;
@@ -384,16 +394,19 @@ impl Agent for DecisionAgent {
                     decision.option = %decision.option,
                     decision.confidence = decision.confidence,
                     decision.followed = followed,
+                    decision.unsure = decision.unsure,
                     route = %agent.name(),
                     "decision routed"
                 );
                 let mut event = Event::new(ctx.invocation_id());
                 event.author = self.name.clone();
                 event.branch = ctx.branch().to_string();
-                let note = if followed {
-                    String::new()
-                } else {
-                    format!(" (below {:.2}; fallback {})", self.min_confidence, agent.name())
+                let note = match (followed, decision.unsure) {
+                    (true, _) => String::new(),
+                    (false, true) => format!(" (unsure; fallback {})", agent.name()),
+                    (false, false) => {
+                        format!(" (below {:.2}; fallback {})", self.min_confidence, agent.name())
+                    }
                 };
                 event.llm_response.content = Some(Content::new("model").with_text(format!(
                     "[Decision: {} ({:.2}){note}] {}",
@@ -407,6 +420,9 @@ impl Agent for DecisionAgent {
                         "followed": followed,
                         "route": agent.name(),
                     });
+                    if decision.unsure {
+                        record["unsure"] = json!(true);
+                    }
                     if let Some(observed) = &observed {
                         let (readout, confidence_kind) = observed.read();
                         record["readout"] = json!(readout);

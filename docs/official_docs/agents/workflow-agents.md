@@ -591,7 +591,10 @@ With `decision_model`, the route is the answer's most probable option and its co
 answer's `Confidence` value. `readout` is the answer's `Readout` (`"native"`, `"prompted"`, ...)
 and `confidence_kind` its `ConfidenceKind` (`"max_probability"`, ...); both are `null` when a
 single route makes no call. A blocked, refused or unavailable answer fails the turn with
-`decision.blocked`, `decision.refused` or `decision.unavailable`.
+`decision.blocked`, `decision.refused` or `decision.unavailable`. An `Unsure` answer, below the
+threshold a `ThresholdedDecisionModel` stored for the question, runs the `fallback` agent
+whatever its confidence, or fails the turn with `decision.low_confidence` without one; the
+`output_key` record then holds `"unsure": true`.
 
 Each turn yields a routing event, `[Decision: billing (0.92)] The customer was charged twice.`,
 before the chosen agent's events. The decision's call runs in the run's `ModelCallScope`, so

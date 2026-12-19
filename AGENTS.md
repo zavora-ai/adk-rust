@@ -531,12 +531,13 @@ Use `adk_core::AdkError` (not `adk_core::Error`) when returning errors from agen
 
 ## Tool authorization
 
-Five mechanisms control tool execution and compose in any combination:
+Six mechanisms control tool execution and compose in any combination:
 
 | Mechanism | Set with | Decides |
 |-----------|----------|---------|
 | `ToolPolicy` | `Runner::builder().tool_policy(..)`, `RunConfig::tool_policy` | Allow, deny, or require approval per call; `DeclarativePolicy` denies any tool no rule permits |
 | `ToolConfirmationPolicy` | `.require_tool_confirmation(name)` on the agent builder | Human approval — a `ToolConfirmationHandler` in the run, or a held call a later run resumes |
+| `DecisionGate` | `LlmAgentBuilder::decision_gate`, `CodeActAgentBuilder::decision_gate`, `ToolGate::with_decision_gate` | Raises a call the policy allows to `RequireApproval`; never lets a call run |
 | `BeforeToolCallback` | `.before_tool_callback(..)` | Skips a call by returning content |
 | `adk-auth` RBAC | `ProtectedTool`, `ScopeGuard` wrappers | Role and scope checks inside `execute()`, as a tool error |
 | Graph interrupts | `adk-graph` | Checkpointed pauses for multi-step approval workflows |

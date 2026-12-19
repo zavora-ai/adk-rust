@@ -4,9 +4,9 @@
 //! |------|----------|
 //! | [`profile_is_coherent`] | The backend names itself; its profile allows a question, two options and two levels, and admits the harness's request |
 //! | [`answers_come_back_in_request_order`] | One answer per question, under the question's name, in request order |
-//! | [`probabilities_normalise`] | Each answer matches its question's kind; a choice or score answer has one probability per option or level, each in 0..=1, summing to 1 within [`PROBABILITY_TOLERANCE`]; confidences lie in 0..=1; readouts are the profile's |
+//! | [`probabilities_normalise`] | Each answer matches its question's kind; a choice or score answer has one probability per option or level, each in 0..=1, summing to 1 within [`PROBABILITY_TOLERANCE`]; confidences lie in 0..=1; readouts are the profile's; no answer is [`AnswerStatus::Unsure`], which only a stored threshold produces |
 //! | [`requests_beyond_the_profile_are_refused_before_sending`] | Too many questions, options or levels, an image the profile does not take, and malformed requests fail with `decision.profile` or `decision.invalid_request` and reach no provider |
-//! | [`blocks_are_outcomes_and_refusals_are_answers`] | A blocked request is [`DecisionOutcome::Blocked`] with every question refused; a refused question leaves the outcome [`DecisionOutcome::Answered`] |
+//! | [`blocks_are_outcomes_and_refusals_are_answers`] | A blocked request is [`DecisionOutcome::Blocked`] with every question refused; a refused question leaves the outcome [`DecisionOutcome::Answered`]; a refusal the provider signals is reported as the profile declares |
 //! | [`receipts_name_the_request`] | The receipt carries the requested model and [`DecisionRequest::input_digest`], and the served model and request id when the provider reports them |
 //!
 //! [`assert_response_conforms`] runs the per-response checks on its own, for recorded-response
@@ -83,6 +83,17 @@ pub trait DecisionModelHarness: Send + Sync {
         None
     }
 
+    /// A request the provider answers with a refusal signal of its own, such as a refusal in
+    /// place of a question's probabilities, whatever the backend's profile declares; `None`, the
+    /// default, skips the check.
+    ///
+    /// The response must conform to the profile: a backend that declares no per-question
+    /// refusal reports such a question [`Unavailable`](AnswerStatus::Unavailable), not
+    /// [`Refused`](AnswerStatus::Refused).
+    fn provider_refusal_request(&self) -> Option<DecisionRequest> {
+        None
+    }
+
     /// How many requests have reached the provider. `None`, the default, skips the check that
     /// a refused request sends nothing.
     async fn requests_sent(&self) -> Option<usize> {
@@ -137,12 +148,20 @@ pub async fn answers_come_back_in_request_order<H: DecisionModelHarness + ?Sized
     assert_answer_order(&request, &response);
 }
 
-/// Each answer matches its question's kind and its probabilities normalise.
+/// Each answer matches its question's kind and its probabilities normalise, and none is unsure.
 pub async fn probabilities_normalise<H: DecisionModelHarness + ?Sized>(harness: &H) {
     let model = harness.open().await;
     let request = harness.answered_request();
     let response = decide(model.as_ref(), &request).await;
     assert_response_conforms(&request, &model.profile(), &response);
+    for named in &response.answers {
+        assert!(
+            !matches!(named.status, AnswerStatus::Unsure { .. }),
+            "question `{}` is answered unsure, but a backend has no stored threshold; only a \
+             ThresholdedDecisionModel marks an answer unsure",
+            named.name
+        );
+    }
     assert!(
         response.answers.iter().any(|answer| answer.status.answer().is_some()),
         "the answered request gets at least one answer: {response:?}"
@@ -245,6 +264,14 @@ pub async fn blocks_are_outcomes_and_refusals_are_answers<H: DecisionModelHarnes
                 .iter()
                 .any(|answer| matches!(answer.status, AnswerStatus::Refused { .. })),
             "the refused request has a refused answer: {response:?}"
+        );
+    }
+    if let Some(request) = harness.provider_refusal_request() {
+        let response = decide(model.as_ref(), &request).await;
+        assert_response_conforms(&request, &profile, &response);
+        assert!(
+            response.answers.iter().any(|answer| answer.status.answer().is_none()),
+            "the provider's refusal leaves a question unanswered: {response:?}"
         );
     }
 }

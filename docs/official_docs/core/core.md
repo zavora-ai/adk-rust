@@ -800,15 +800,25 @@ schemars 0.8, pass `serde_json::to_value(schemars::schema_for!(T))?`.
 | Tools | None are declared and `tool_choice` is never forced, which Claude 5.x models reject |
 | Reading | The reply's text, or the JSON inside one Markdown code fence around it, deserialized into `T` |
 | Validation | `with_validator` takes `Fn(&T) -> Result<(), String>`: `Ok(())` accepts the value, `Err(message)` rejects it |
-| Repair | A reply that does not deserialize, or that the validator rejects, is followed by a `user` message carrying the reason, and the model is asked again — at most `with_repair_budget` times (`DEFAULT_REPAIR_BUDGET` is 1; 0 makes one call) |
+| Repair | A reply the validator rejects is followed by a `user` message carrying the validator's message, and one that does not deserialize by a `user` message naming the kind and position of the error — never the reply's text, which can carry injected instructions — and the model is asked again, at most `with_repair_budget` times (`DEFAULT_REPAIR_BUDGET` is 1; 0 makes one call) |
+| No repair | A refusal (`FinishReason::Refusal`) or a filtered reply (`FinishReason::Safety`) ends the turn with `model.refusal` (`Forbidden`), and a reply cut at the output limit (`FinishReason::MaxTokens`) that does not deserialize ends it with `decision_turn.truncated` |
 | Metering | Every call runs in `with_scope` or the current `ModelCallScope`, so run budgets, the spend ledger and receipt sinks apply |
 | Receipts | One per call, in call order: the scope's receipt when the call was metered, otherwise one built from the call's responses; `input_digest` is `Receipt::digest_request` of that call's request |
 
 `DecisionTurn::input_digest` is the digest of the first request for an input — the model,
-instruction, schema, settings and every part, images included — and equals the first
-receipt's `input_digest`. An empty input is refused with `decision_turn.invalid_input` before
-any call. A reply still rejected when the budget is spent fails with `decision_turn.rejected`,
-naming the last reason, with every call's receipt under `details.metadata["receipts"]`.
+instruction, schema, settings and every part, images included. It equals the first receipt's
+`input_digest` when the model sends the request unchanged; a wrapper that rewrites the request,
+such as `RoutedLlm` or `FallbackLlm` under a metered scope, makes the receipt digest the rewritten
+one, so key a record of the turn on `input_digest`, not on a receipt. An empty input is refused
+with `decision_turn.invalid_input` before any call. A reply still rejected when the budget is
+spent fails with `decision_turn.rejected`, naming the last reason. Every error after the first
+call — a rejection, a refusal, a truncation, a failed or refused later call — carries the
+receipt of each call made so far under `details.metadata["receipts"]`
+(`DECISION_TURN_RECEIPTS_KEY`). A validator's message is sent with the user's authority, so it
+must not quote the value or the input.
+
+A `TurnJournal` or another store outside `adk-core` builds a `Receipted<T>` with
+`Receipted::new(value, receipts)`, `with_repaired` and `with_replayed`.
 
 ```rust
 use std::sync::Arc;
@@ -885,8 +895,9 @@ trait, so a router or a gate reads the readout before applying a threshold.
 
 | Rule | Behaviour |
 |------|-----------|
-| Checked before sending | `DecisionProfile::check` fails with `InvalidInput` and `decision.invalid_request` for a malformed request (no questions, a repeated or empty name, a choice with fewer than two distinct options, a score with fewer than two levels), and `decision.profile` naming the first limit the request breaks |
+| Checked before sending | `DecisionProfile::check` fails with `InvalidInput` and `decision.invalid_request` for a malformed request (no questions, a repeated or empty name, a choice with fewer than two options or with options that read alike, such as `true` and `"true"`, a score with fewer than two levels or a repeated level label), and `decision.profile` naming the first limit the request breaks |
 | Probabilities | `Answer::choice` and `Answer::score` normalise non-negative weights to sum to 1 within `PROBABILITY_TOLERANCE` (1e-6); `Answer::binary` refuses a probability outside 0..=1; both fail with `decision.invalid_probabilities` (`normalize_probabilities` is the same rule on its own) |
+| Deserialised answers | Deserialising skips the constructors; `Answer::is_normalized` says whether an answer meets their rule, and the decision gate holds, the model approver escalates and the `Decider` fails with `decision.invalid_choice` on one that does not |
 | Block and refusal | A whole-request block is `DecisionOutcome::Blocked` with every question `Refused` (`DecisionResponse::blocked`); a refusal of one question is that answer's status |
 | Receipt | `requested_model`, `input_digest` from `DecisionRequest::input_digest` (SHA-256 over the canonical request, media included), and the served model and request id the provider reports |
 | Metering | A backend calls its provider inside the current `ModelCallScope` (`meter_usage`), so run budgets and the spend ledger apply |
@@ -1046,6 +1057,17 @@ a real response's receipt, always do; a key built by hand uses the backend's pro
 | `SystemOneDecisionModel::vllm_decisions` | `vllm-decisions` | `vllm` | `vllm` |
 | `LogprobDecisionModel` | `logprob` | `with_provider`, else `adk_core::vendor_for_model` of the model id (`unknown` for an open model) | the same as the provider |
 | `PromptedDecisionModel` | the wrapped model's name | the provider the last call's receipt names | the wrapped model's |
+
+An `Unsure` answer is never acted on as a confident one:
+
+| Consumer | On `Unsure` |
+|----------|-------------|
+| `DecisionModelGate` | Holds the call for a person |
+| `ModelApprover` | Escalates to a person |
+| `RoutedLlm` | Escalates to the next route |
+| Decision judges | Fail the case |
+| `Decider` | Returns the most probable option with `Decision::unsure` set |
+| `DecisionNode`, `DecisionAgent` | Route to the fallback, as below `min_confidence`; without a fallback, fail; the state record carries `"unsure": true` |
 
 ```rust
 use std::sync::Arc;
