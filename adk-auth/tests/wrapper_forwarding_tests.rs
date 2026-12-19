@@ -1,8 +1,8 @@
 //! The RBAC and scope wrappers keep the wrapped tool's identity (spec 3.1 §10 F2).
 //!
-//! A wrapped MCP tool must report the same annotations, origin, effect, and declaration
-//! digest as the bare tool, so its hints reach policy and an approval recorded against
-//! the bare tool still matches the wrapped one.
+//! A wrapped MCP tool must report the same annotations, origin, effect, effect class, and
+//! declaration digest as the bare tool, so its hints reach policy and an approval recorded
+//! against the bare tool still matches the wrapped one.
 
 use std::sync::{Arc, LazyLock};
 
@@ -10,7 +10,7 @@ use adk_auth::{
     AccessControl, AuthMiddleware, ContextScopeResolver, Permission, ProtectedTool, Role,
     ScopeGuard,
 };
-use adk_core::{Tool, ToolContext, ToolEffect, ToolOrigin};
+use adk_core::{EffectClass, Tool, ToolContext, ToolEffect, ToolOrigin};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
@@ -58,6 +58,10 @@ impl Tool for McpLikeTool {
         ToolEffect::Idempotent
     }
 
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::Delete
+    }
+
     async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> adk_core::Result<Value> {
         Ok(json!({ "deleted": true }))
     }
@@ -73,15 +77,22 @@ fn access_control() -> Arc<AccessControl> {
 }
 
 /// Everything a policy or an approval reads from a tool's identity.
-fn identity(tool: &dyn Tool) -> (Option<Value>, String, ToolEffect, ToolOrigin) {
-    (tool.annotations().cloned(), tool.origin().to_string(), tool.effect(), ToolOrigin::of(tool))
+fn identity(tool: &dyn Tool) -> (Option<Value>, String, ToolEffect, EffectClass, ToolOrigin) {
+    (
+        tool.annotations().cloned(),
+        tool.origin().to_string(),
+        tool.effect(),
+        tool.effect_class(),
+        ToolOrigin::of(tool),
+    )
 }
 
 #[test]
 fn every_auth_wrapper_keeps_the_wrapped_tools_identity() {
     let bare = identity(&McpLikeTool);
     assert_eq!(bare.0.as_ref(), Some(&*HINTS));
-    assert_eq!(bare.3.source, "mcp:filesystem");
+    assert_eq!(bare.3, EffectClass::Delete);
+    assert_eq!(bare.4.source, "mcp:filesystem");
 
     let wrapped: Vec<(&str, Arc<dyn Tool>)> = vec![
         ("ProtectedTool", Arc::new(ProtectedTool::new(McpLikeTool, access_control()))),

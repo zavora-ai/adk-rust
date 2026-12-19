@@ -173,6 +173,10 @@ impl Tool for LocalOnlyTool {
         self.inner.effect()
     }
 
+    fn effect_class(&self) -> adk_core::EffectClass {
+        self.inner.effect_class()
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         self.inner.is_concurrency_safe()
     }

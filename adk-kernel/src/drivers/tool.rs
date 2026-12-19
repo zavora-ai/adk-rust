@@ -463,6 +463,10 @@ impl Tool for DriverTool {
         self.class.tool_effect()
     }
 
+    fn effect_class(&self) -> EffectClass {
+        self.class
+    }
+
     fn egress(&self, _args: &Value) -> ToolEgress {
         self.egress.clone()
     }

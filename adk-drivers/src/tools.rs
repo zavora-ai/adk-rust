@@ -55,6 +55,10 @@ impl Tool for DriverTool {
         self.spec.class.tool_effect()
     }
 
+    fn effect_class(&self) -> EffectClass {
+        self.spec.class
+    }
+
     fn origin(&self) -> &str {
         &self.origin
     }

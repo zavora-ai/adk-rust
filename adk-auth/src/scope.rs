@@ -77,6 +77,11 @@ macro_rules! impl_scoped_tool {
                 ($inner).effect()
             }
 
+            fn effect_class(&self) -> adk_core::EffectClass {
+                let $self_ident = self;
+                ($inner).effect_class()
+            }
+
             fn egress(&self, args: &Value) -> adk_core::egress::ToolEgress {
                 let $self_ident = self;
                 ($inner).egress(args)
@@ -187,6 +192,11 @@ macro_rules! impl_scoped_tool {
             fn effect(&self) -> adk_core::ToolEffect {
                 let $self_ident = self;
                 ($inner).effect()
+            }
+
+            fn effect_class(&self) -> adk_core::EffectClass {
+                let $self_ident = self;
+                ($inner).effect_class()
             }
 
             fn egress(&self, args: &Value) -> adk_core::egress::ToolEgress {

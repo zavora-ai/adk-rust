@@ -228,6 +228,10 @@ impl Tool for PermissionTool {
         self.inner.effect()
     }
 
+    fn effect_class(&self) -> adk_core::EffectClass {
+        self.inner.effect_class()
+    }
+
     fn egress(&self, args: &serde_json::Value) -> adk_core::egress::ToolEgress {
         self.inner.egress(args)
     }
@@ -606,6 +610,10 @@ impl Tool for CredentialedTool {
     }
     fn effect(&self) -> ToolEffect {
         self.inner.effect()
+    }
+
+    fn effect_class(&self) -> adk_core::EffectClass {
+        self.inner.effect_class()
     }
 
     fn egress(&self, args: &serde_json::Value) -> adk_core::egress::ToolEgress {

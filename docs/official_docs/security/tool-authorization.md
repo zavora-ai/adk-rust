@@ -156,9 +156,12 @@ impl ToolPolicy for BlockUntrustedServer {
 `Tool::effect_class()` reports a tool's class. The default derives it from `Tool::effect()`:
 `read` for a read-only tool, `other` for every other, so a tool that declares nothing is never
 treated as lighter than it may be. MCP tools report `read` for `readOnlyHint`, `delete` for
-`destructiveHint: true` and `other` otherwise; wrapper toolsets forward their inner tool's
-class. `adk_kernel::drivers::EffectClass` is the same type, so a driver manifest's classes and a
-tool's class compare directly.
+`destructiveHint: true` and `other` otherwise; the code-execution tools (`CodeTool`,
+`JavaScriptCodeTool`, `PythonCodeTool`, `MontyPythonCodeTool`, `FrontendCodeTool`) report
+`execute`; and every tool that wraps another, such as `ProtectedTool`, `ScopedTool` and the
+prefixed tools of `PrefixedToolset`, forwards its inner tool's class.
+`adk_kernel::drivers::EffectClass` is the same type, so a driver manifest's classes and a tool's
+class compare directly, and a driver's tools report their manifest's class.
 
 A model's declared effect only raises the class. `PolicyCall::effective_effect()` is the graver
 of `effect_class` and `declared_effect`, and `PolicyCall::is_never_auto_allowed()` holds when
