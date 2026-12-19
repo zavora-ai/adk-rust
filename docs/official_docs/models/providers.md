@@ -1403,6 +1403,8 @@ model, or `None` for a model without one. A dated snapshot (`gpt-6.3-astra-2026-
 | `rejects`, `ignores` | The `RequestParameter`s the provider refuses with an error, and those it accepts without effect |
 | `tiers` | The `ServiceTier`s the model is served at; `Priority` stands for OpenAI Fast and Anthropic `speed: "fast"` |
 | `async_tools`, `persistent_reasoning`, `config_change`, `compaction` | A `CapabilitySupport`: `Supported`, `Beta`, `Unsupported` or `Unknown` |
+| `cached_instructions` | Whether top-level instructions are part of the cached prompt prefix; `Unsupported` on OpenAI 6.2 and later, which append them after the input, so `OpenAIResponsesClient` sends system text as a leading `developer` message |
+| `message_phases` | Whether assistant messages sent back carry a phase (OpenAI `commentary` or `final_answer`) |
 | `context_window_tokens`, `max_output_tokens` | The model's limits, read from `PricingCatalog::standard()` |
 
 An empty list or `None` means the provider documents nothing ADK uses. The rows cover:

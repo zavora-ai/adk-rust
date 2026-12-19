@@ -118,6 +118,13 @@ pub struct ModelCapabilities {
     pub config_change: CapabilitySupport,
     /// Compaction of a long conversation by the provider.
     pub compaction: CapabilitySupport,
+    /// Top-level instructions that are part of the cached prompt prefix. OpenAI 6.2 and later
+    /// append `instructions` after the input and bill them uncached, so the Responses client
+    /// sends system text there as a leading `developer` message instead.
+    pub cached_instructions: CapabilitySupport,
+    /// Phase labels on assistant messages that a follow-up request sends back (OpenAI
+    /// `phase`: `commentary` or `final_answer`).
+    pub message_phases: CapabilitySupport,
     /// The most tokens a request may carry, from the standard pricing catalog
     /// ([`PricingCatalog::context_window`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -197,6 +204,8 @@ const UNDOCUMENTED: ModelCapabilities = ModelCapabilities {
     persistent_reasoning: CapabilitySupport::Unknown,
     config_change: CapabilitySupport::Unknown,
     compaction: CapabilitySupport::Unknown,
+    cached_instructions: CapabilitySupport::Unknown,
+    message_phases: CapabilitySupport::Unknown,
     context_window_tokens: None,
     max_output_tokens: None,
 };
@@ -249,14 +258,20 @@ const STANDARD_PRIORITY_BATCH: &[ServiceTier] =
 const STANDARD_PRIORITY_FLEX_BATCH: &[ServiceTier] =
     &[ServiceTier::Standard, ServiceTier::Priority, ServiceTier::Flex, ServiceTier::Batch];
 
-/// GPT-6 on the Responses API: `configuration_update` and the three compaction modes on every
-/// model, persistent reasoning on 6.3 Astra alone.
+/// GPT-6 on the Responses API: `configuration_update`, the three compaction modes and message
+/// phases on every model, persistent reasoning on 6.3 Astra alone, and `instructions` in the
+/// cached prefix before 6.2.
 const GPT_6: ModelCapabilities = ModelCapabilities {
     persistent_reasoning: CapabilitySupport::Unsupported,
     config_change: CapabilitySupport::Supported,
     compaction: CapabilitySupport::Supported,
+    cached_instructions: CapabilitySupport::Supported,
+    message_phases: CapabilitySupport::Supported,
     ..UNDOCUMENTED
 };
+/// GPT-6.2 and later: `instructions` follow the input, uncached.
+const GPT_6_2: ModelCapabilities =
+    ModelCapabilities { cached_instructions: CapabilitySupport::Unsupported, ..GPT_6 };
 
 /// Claude 5 on the Messages API: every effort level from `low`, non-default sampling and a
 /// thinking token budget return 400, mid-conversation `system` messages change the
@@ -347,7 +362,7 @@ static ROWS: &[CapabilityRow] = &[
             tiers: STANDARD_PRIORITY_BATCH,
             async_tools: CapabilitySupport::Supported,
             persistent_reasoning: CapabilitySupport::Beta,
-            ..GPT_6
+            ..GPT_6_2
         },
     },
     CapabilityRow {
@@ -363,7 +378,7 @@ static ROWS: &[CapabilityRow] = &[
                 ServiceTier::Batch,
             ],
             async_tools: CapabilitySupport::Supported,
-            ..GPT_6
+            ..GPT_6_2
         },
     },
     CapabilityRow {
@@ -378,7 +393,7 @@ static ROWS: &[CapabilityRow] = &[
                 ServiceTier::Ultrafast,
                 ServiceTier::Batch,
             ],
-            ..GPT_6
+            ..GPT_6_2
         },
     },
     CapabilityRow {
@@ -422,7 +437,7 @@ static ROWS: &[CapabilityRow] = &[
             ..GPT_6
         },
     },
-    // `configuration_update` is GPT-6 and later.
+    // `configuration_update` is GPT-6 and later; message phases start at GPT-5.3.
     CapabilityRow {
         provider: "openai",
         models: &["gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"],
@@ -430,6 +445,8 @@ static ROWS: &[CapabilityRow] = &[
             effort_levels: NONE_TO_MAX_BUT_MINIMAL,
             persistent_reasoning: CapabilitySupport::Unsupported,
             config_change: CapabilitySupport::Unsupported,
+            cached_instructions: CapabilitySupport::Supported,
+            message_phases: CapabilitySupport::Supported,
             ..UNDOCUMENTED
         },
     },
@@ -631,6 +648,7 @@ fn find_row(provider: &str, model: &str) -> Option<&'static CapabilityRow> {
 /// assert!(astra.rejects.contains(&RequestParameter::Temperature));
 /// assert_eq!(astra.tiers, [ServiceTier::Standard, ServiceTier::Priority, ServiceTier::Batch]);
 /// assert_eq!(astra.async_tools, CapabilitySupport::Supported);
+/// assert_eq!(astra.cached_instructions, CapabilitySupport::Unsupported);
 /// assert_eq!(astra.max_output_tokens, Some(128_000));
 ///
 /// assert!(capabilities("openai", "my-fine-tune").is_none());
@@ -865,6 +883,8 @@ mod tests {
                 persistent_reasoning: Beta,
                 config_change: Supported,
                 compaction: Supported,
+                cached_instructions: Unsupported,
+                message_phases: Supported,
                 context_window_tokens: Some(922_000),
                 max_output_tokens: Some(128_000),
             })
@@ -887,6 +907,8 @@ mod tests {
                 persistent_reasoning: Unknown,
                 config_change: Supported,
                 compaction: Beta,
+                cached_instructions: Unknown,
+                message_phases: Unknown,
                 context_window_tokens: Some(1_000_000),
                 max_output_tokens: Some(128_000),
             })
@@ -908,10 +930,30 @@ mod tests {
                 persistent_reasoning: Unknown,
                 config_change: Unknown,
                 compaction: Unsupported,
+                cached_instructions: Unknown,
+                message_phases: Unknown,
                 context_window_tokens: Some(1_048_576),
                 max_output_tokens: Some(65_536),
             })
         );
+    }
+
+    #[test]
+    fn openai_rows_record_instruction_caching_and_message_phases() {
+        use CapabilitySupport::{Supported, Unsupported};
+
+        for row in ROWS.iter().filter(|row| row.provider == "openai") {
+            let uncached = ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"];
+            for model in row.models {
+                let capabilities = capabilities("openai", model).unwrap();
+                let instructions = if uncached.contains(model) { Unsupported } else { Supported };
+                assert_eq!(
+                    (capabilities.cached_instructions, capabilities.message_phases),
+                    (instructions, Supported),
+                    "{model}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1024,6 +1066,8 @@ mod tests {
                 "persistentReasoning": "unknown",
                 "configChange": "unsupported",
                 "compaction": "unsupported",
+                "cachedInstructions": "unknown",
+                "messagePhases": "unknown",
                 "contextWindowTokens": 1_048_576,
                 "maxOutputTokens": 524_288,
             })

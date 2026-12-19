@@ -23,9 +23,24 @@ use async_openai::types::responses::{
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 
-use super::config::{OpenAIReasoningEffort, ReasoningSummary};
+use super::config::{OpenAIReasoningEffort, PromptCacheRetention, ReasoningSummary, ServiceTier};
 use super::file_input::SUPPORTED_FILE_MIME_TYPES;
 use super::responses_client::wire::{self, ProjectedItem, Response as Projection};
+use crate::catalog::{CapabilitySupport, RequestParameter};
+
+/// The client settings a request is built under.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct RequestDefaults<'a> {
+    /// Catalog provider whose capability row governs the request: `openai`, or the name of the
+    /// provider serving the endpoint.
+    pub provider: &'a str,
+    pub reasoning_effort: Option<OpenAIReasoningEffort>,
+    pub reasoning_summary: Option<ReasoningSummary>,
+    /// Sent when the request's `openai` extension names no `service_tier`.
+    pub service_tier: Option<ServiceTier>,
+    /// Sent when the request's `openai` extension names no `prompt_cache_retention`.
+    pub prompt_cache_retention: Option<PromptCacheRetention>,
+}
 
 /// Convert a list of ADK `Content` items to Responses API `InputItem` list.
 ///
@@ -397,17 +412,36 @@ fn map_reasoning_summary(summary: &ReasoningSummary) -> OaiReasoningSummary {
     }
 }
 
-/// Build a `CreateResponse` from an `LlmRequest`.
-///
-/// Separates system content into `instructions`, converts non-system content
-/// to input items, maps tools, and forwards generation config parameters.
+/// Build a `CreateResponse` from an `LlmRequest` under the `openai` capability rows.
+#[cfg(test)]
 pub fn build_create_response(
     model: &str,
     request: &LlmRequest,
     reasoning_effort: Option<OpenAIReasoningEffort>,
     reasoning_summary: Option<ReasoningSummary>,
 ) -> Result<CreateResponse, AdkError> {
+    let defaults = RequestDefaults {
+        provider: "openai",
+        reasoning_effort,
+        reasoning_summary,
+        ..Default::default()
+    };
+    build_create_response_with(model, request, &defaults)
+}
+
+/// Build a `CreateResponse` from an `LlmRequest`.
+///
+/// Separates system content into `instructions`, or into a leading `developer` message for a
+/// model whose capability row bills `instructions` uncached; converts non-system content to
+/// input items, labelling assistant text `final_answer` for a model that takes message phases;
+/// maps tools; and forwards the generation config parameters the model's row does not reject.
+pub(super) fn build_create_response_with(
+    model: &str,
+    request: &LlmRequest,
+    defaults: &RequestDefaults<'_>,
+) -> Result<CreateResponse, AdkError> {
     let config = request.config.as_ref();
+    let capabilities = crate::catalog::capabilities(defaults.provider, model);
     {
         use crate::generation_config::{Supports, reject_unsupported};
         let supports =
@@ -431,12 +465,23 @@ pub fn build_create_response(
         }
     }
 
-    // 2. Build instructions from system content
-    let instructions = if system_texts.is_empty() { None } else { Some(system_texts.join("\n")) };
+    // 2. Join the system content
+    let system_text = if system_texts.is_empty() { None } else { Some(system_texts.join("\n")) };
 
-    // 3. Convert non-system contents to input items
-    let input_items = contents_to_input_items(&non_system_contents)?;
-    let input = InputParam::Items(input_items);
+    // 3. Convert non-system contents to input items. The model labels every assistant message;
+    // commentary stays a native item with its phase, so the remaining assistant text is the
+    // final answer.
+    let mut input_items = contents_to_input_items(&non_system_contents)?;
+    if capabilities.is_some_and(|row| row.message_phases == CapabilitySupport::Supported) {
+        for item in &mut input_items {
+            if let InputItem::EasyMessage(message) = item
+                && message.role == Role::Assistant
+                && message.phase.is_none()
+            {
+                message.phase = Some(MessagePhase::FinalAnswer);
+            }
+        }
+    }
 
     // 4. Convert tools
     let mut tools_vec = convert_tools(&request.tools)?;
@@ -503,15 +548,28 @@ pub fn build_create_response(
         })
         .transpose()?;
 
-    // 5. Forward temperature, top_p, max_output_tokens
-    let temperature = config.and_then(|c| c.temperature);
-    let top_p = config.and_then(|c| c.top_p);
+    // 5. Forward temperature, top_p and max_output_tokens. GPT-6.2 and later, and the Astra
+    // line, refuse sampling parameters, so a shared agent config must not fail the request.
+    let mut temperature = config.and_then(|c| c.temperature);
+    let mut top_p = config.and_then(|c| c.top_p);
+    for (parameter, value) in
+        [(RequestParameter::Temperature, &mut temperature), (RequestParameter::TopP, &mut top_p)]
+    {
+        if value.is_some() && capabilities.is_some_and(|row| row.rejects.contains(&parameter)) {
+            *value = None;
+            tracing::debug!(
+                model.name = model,
+                parameter = ?parameter,
+                "sampling parameter left out; the model rejects it"
+            );
+        }
+    }
     let max_output_tokens = config.and_then(|c| c.max_output_tokens).map(|v| v as u32);
 
     // 6. Build reasoning field; the request's effort wins over the client's (spec 3.1 §7.23).
     let mut effective_effort =
-        super::config::request_reasoning_effort(model, reasoning_effort, request);
-    let mut effective_summary = reasoning_summary;
+        super::config::request_reasoning_effort(model, defaults.reasoning_effort, request);
+    let mut effective_summary = defaults.reasoning_summary;
 
     // 8. Read extensions["openai"]["reasoning"] → override config-level reasoning
     if let Some(reasoning_ext) = openai_ext.and_then(|o| o.get("reasoning")) {
@@ -558,26 +616,13 @@ pub fn build_create_response(
     let is_deep_research = model.contains("deep-research");
     let background = if is_deep_research { Some(true) } else { explicit_background };
 
-    // 11. Read extensions["openai"]["webhook_url"] → set metadata.webhook_url
-    // and extensions["openai"]["auto_compaction"] → set metadata.auto_compaction
-    let webhook_url =
-        openai_ext.and_then(|o| o.get("webhook_url")).and_then(|v| v.as_str()).map(String::from);
-
-    let auto_compaction =
-        openai_ext.and_then(|o| o.get("auto_compaction")).and_then(|v| v.as_bool());
-
-    let metadata = if webhook_url.is_some() || auto_compaction.is_some() {
-        let mut map = HashMap::new();
-        if let Some(url) = webhook_url {
-            map.insert("webhook_url".to_string(), url);
-        }
-        if let Some(true) = auto_compaction {
-            map.insert("auto_compaction".to_string(), "true".to_string());
-        }
-        Some(map)
-    } else {
-        None
-    };
+    // 11. Read extensions["openai"]["webhook_url"] → metadata.webhook_url, a tag the response
+    // echoes; OpenAI delivers webhooks to the endpoints configured for the project.
+    // `auto_compaction` becomes `context_management` in `request_body`.
+    let metadata = openai_ext
+        .and_then(|o| o.get("webhook_url"))
+        .and_then(|v| v.as_str())
+        .map(|url| HashMap::from([("webhook_url".to_string(), url.to_string())]));
 
     // 12. Read extensions["openai"]["conversation_id"] → set conversation parameter
     let conversation = openai_ext
@@ -585,13 +630,36 @@ pub fn build_create_response(
         .and_then(|v| v.as_str())
         .map(|id| ConversationParam::ConversationID(id.to_string()));
 
+    // A model that appends `instructions` after the input and bills them uncached takes system
+    // text as the leading `developer` message. A chained request keeps `instructions`: the
+    // chain already holds its first turn's messages, and `instructions` are not carried.
+    let leading_developer_message = capabilities
+        .is_some_and(|row| row.cached_instructions == CapabilitySupport::Unsupported)
+        && previous_response_id.is_none()
+        && conversation.is_none();
+    let instructions = match system_text {
+        Some(text) if leading_developer_message => {
+            input_items.insert(
+                0,
+                InputItem::EasyMessage(EasyInputMessage {
+                    role: Role::Developer,
+                    content: EasyInputContent::Text(text),
+                    ..Default::default()
+                }),
+            );
+            None
+        }
+        system_text => system_text,
+    };
+    let input = InputParam::Items(input_items);
+
     // 13. Read extensions["openai"]["prompt_id"] → set prompt parameter
     let prompt = openai_ext
         .and_then(|o| o.get("prompt_id"))
         .and_then(|v| v.as_str())
         .map(|id| Prompt { id: id.to_string(), version: None, variables: None });
 
-    // 14. Read extensions["openai"]["prompt_cache_retention"] → set parameter
+    // 14. Read extensions["openai"]["prompt_cache_retention"], else the client's default
     let prompt_cache_retention = openai_ext
         .and_then(|o| o.get("prompt_cache_retention"))
         .and_then(|v| v.as_str())
@@ -599,9 +667,13 @@ pub fn build_create_response(
             "in_memory" => Some(OaiPromptCacheRetention::InMemory),
             "24h" => Some(OaiPromptCacheRetention::Hours24),
             _ => None,
-        });
+        })
+        .or(defaults.prompt_cache_retention.map(|retention| match retention {
+            PromptCacheRetention::InMemory => OaiPromptCacheRetention::InMemory,
+            PromptCacheRetention::TwentyFourHours => OaiPromptCacheRetention::Hours24,
+        }));
 
-    // 15. Read extensions["openai"]["service_tier"] → set parameter
+    // 15. Read extensions["openai"]["service_tier"], else the client's default
     let service_tier = openai_ext
         .and_then(|o| o.get("service_tier"))
         .and_then(|v| v.as_str())
@@ -611,7 +683,11 @@ pub fn build_create_response(
             "flex" => Some(OaiServiceTier::Flex),
             "priority" => Some(OaiServiceTier::Priority),
             _ => None,
-        });
+        })
+        .or(defaults.service_tier.map(|tier| match tier {
+            ServiceTier::Auto => OaiServiceTier::Auto,
+            ServiceTier::Priority => OaiServiceTier::Priority,
+        }));
 
     // 16. response_schema → text.format json_schema, as Chat Completions sends response_format
     let text = config.and_then(|c| c.response_schema.as_ref()).map(|schema| ResponseTextParam {
@@ -693,6 +769,50 @@ pub fn build_create_response(
         )
         .with_provider("openai-responses")
     })
+}
+
+/// The JSON body of a generation request: `create`, its verbatim items and tools in place, plus
+/// the request fields the SDK's types lack, read from the request's `openai` extension.
+///
+/// `auto_compaction: true`, or a `compact_threshold` of at least 1,000 tokens, turns on
+/// server-side compaction as `context_management`.
+pub(super) fn request_body(
+    create: &CreateResponse,
+    request: &LlmRequest,
+) -> Result<serde_json::Value, AdkError> {
+    let invalid = |code: &'static str, message: String| {
+        AdkError::new(ErrorComponent::Model, ErrorCategory::InvalidInput, code, message)
+            .with_provider("openai-responses")
+    };
+    let mut body = serde_json::to_value(create).map_err(|error| {
+        invalid(
+            "model.openai_responses.build_request",
+            format!("failed to serialize the Responses request: {error}"),
+        )
+    })?;
+    // Placeholders become the JSON they carry, so every transport sends the same body.
+    wire::splice_raw(&mut body);
+    let openai = request.config.as_ref().and_then(|config| config.extensions.get("openai"));
+    let auto_compaction =
+        openai.and_then(|o| o.get("auto_compaction")).and_then(serde_json::Value::as_bool);
+    let threshold = openai.and_then(|o| o.get("compact_threshold"));
+    if auto_compaction == Some(true) || (auto_compaction.is_none() && threshold.is_some()) {
+        let mut compaction = serde_json::json!({"type": "compaction"});
+        if let Some(threshold) = threshold {
+            let tokens = threshold.as_u64().filter(|tokens| *tokens >= 1_000).ok_or_else(|| {
+                invalid(
+                    "model.openai_responses.invalid_compact_threshold",
+                    format!(
+                        "OpenAI compact_threshold {threshold} is not a token count of at least \
+                         1000; set a larger integer or leave it out for the server default"
+                    ),
+                )
+            })?;
+            compaction["compact_threshold"] = tokens.into();
+        }
+        body["context_management"] = serde_json::json!([compaction]);
+    }
+    Ok(body)
 }
 
 /// Convert a Responses API `Response` to an ADK `LlmResponse`.
@@ -1021,7 +1141,7 @@ fn builtin_tool_uses(output: &[ProjectedItem]) -> Vec<adk_core::BuiltinToolUse> 
 /// Convert a Responses API `usage` object to ADK `UsageMetadata`, keeping the object as
 /// received. A `null` or missing count is unknown: zero for the totals, `None` for the
 /// breakdowns.
-fn convert_usage(usage: &serde_json::Value) -> Option<UsageMetadata> {
+pub(super) fn convert_usage(usage: &serde_json::Value) -> Option<UsageMetadata> {
     use crate::usage_json::count;
     if !usage.is_object() {
         return None;
@@ -1801,27 +1921,52 @@ mod tests {
     }
 
     #[test]
-    fn test_build_create_response_sets_auto_compaction_in_metadata() {
-        let mut extensions = serde_json::Map::new();
-        extensions.insert(
-            "openai".to_string(),
-            serde_json::json!({
-                "auto_compaction": true
-            }),
-        );
-
-        let request = LlmRequest {
-            model: "gpt-5".to_string(),
-            contents: vec![],
-            config: Some(GenerateContentConfig { extensions, ..Default::default() }),
-            tools: adk_core::ToolDeclarations::new(),
-            previous_response_id: None,
+    fn auto_compaction_is_sent_as_context_management() {
+        let body = |openai: serde_json::Value| {
+            let mut extensions = serde_json::Map::new();
+            extensions.insert("openai".to_string(), openai);
+            let request = LlmRequest {
+                model: "gpt-6.3-astra".to_string(),
+                contents: vec![],
+                config: Some(GenerateContentConfig { extensions, ..Default::default() }),
+                tools: adk_core::ToolDeclarations::new(),
+                previous_response_id: None,
+            };
+            let built = build_create_response("gpt-6.3-astra", &request, None, None)
+                .expect("request should build");
+            request_body(&built, &request)
         };
 
-        let built =
-            build_create_response("gpt-5", &request, None, None).expect("request should build");
-        let meta = built.metadata.expect("metadata should be set");
-        assert_eq!(meta.get("auto_compaction").unwrap(), "true");
+        for (openai, context_management) in [
+            (
+                serde_json::json!({"auto_compaction": true}),
+                Some(serde_json::json!([{"type": "compaction"}])),
+            ),
+            (
+                serde_json::json!({"auto_compaction": true, "compact_threshold": 200_000}),
+                Some(serde_json::json!([{"type": "compaction", "compact_threshold": 200_000}])),
+            ),
+            (
+                serde_json::json!({"compact_threshold": 1_000}),
+                Some(serde_json::json!([{"type": "compaction", "compact_threshold": 1_000}])),
+            ),
+            (serde_json::json!({"auto_compaction": false, "compact_threshold": 5_000}), None),
+            (serde_json::json!({}), None),
+        ] {
+            let body = body(openai.clone()).expect("body should build");
+            assert_eq!(body.get("context_management"), context_management.as_ref(), "{openai}");
+            assert_eq!(body.get("metadata"), None, "{openai}");
+        }
+
+        for threshold in [serde_json::json!(999), serde_json::json!("200000")] {
+            let error =
+                body(serde_json::json!({"auto_compaction": true, "compact_threshold": threshold}))
+                    .expect_err("a threshold under 1000 tokens is refused");
+            assert_eq!(
+                (error.code, error.category),
+                ("model.openai_responses.invalid_compact_threshold", ErrorCategory::InvalidInput)
+            );
+        }
     }
 
     #[test]
@@ -2029,8 +2174,10 @@ mod tests {
         assert_eq!(built.service_tier, Some(OaiServiceTier::Priority));
 
         let meta = built.metadata.unwrap();
-        assert_eq!(meta.get("webhook_url").unwrap(), "https://example.com/hook");
-        assert_eq!(meta.get("auto_compaction").unwrap(), "true");
+        assert_eq!(
+            meta,
+            HashMap::from([("webhook_url".to_string(), "https://example.com/hook".to_string())])
+        );
 
         let tools = built.tools.unwrap();
         assert_eq!(tools.len(), 1);

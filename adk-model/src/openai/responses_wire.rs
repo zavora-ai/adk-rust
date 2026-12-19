@@ -169,12 +169,6 @@ pub(in crate::openai) fn raw_tool(tool: &Value) -> Tool {
     })
 }
 
-/// Whether `tool` is a [`raw_tool`] placeholder.
-#[cfg(feature = "openai-ws")]
-pub(in crate::openai) fn is_raw_tool(tool: &Tool) -> bool {
-    matches!(tool, Tool::Function(function) if function.name == RAW_TOOL)
-}
-
 /// Replaces each [`raw_input_item`] and [`raw_tool`] placeholder in a serialized request with
 /// the JSON it carries, and returns whether it replaced any.
 pub(in crate::openai) fn splice_raw(body: &mut Value) -> bool {
