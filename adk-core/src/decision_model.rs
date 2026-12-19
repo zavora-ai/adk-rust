@@ -1028,9 +1028,10 @@ impl DecisionProfile {
     /// this profile.
     ///
     /// A well-formed request has at least one question; every question has a unique,
-    /// non-empty name and non-empty text; a choice offers at least two distinct, non-empty
-    /// options and one description per option or none; a score has at least two labelled
-    /// levels; an extension names its provider.
+    /// non-empty name and non-empty text; a choice offers at least two non-empty options whose
+    /// text forms differ (so `true` and `"true"` collide) and one description per option or
+    /// none; a score has at least two levels with distinct, non-empty labels; an extension
+    /// names its provider.
     ///
     /// # Errors
     ///
@@ -1262,6 +1263,7 @@ fn validate_request(request: &DecisionRequest) -> Result<()> {
                         options.len()
                     )));
                 }
+                // Options are compared as the model reads them, so `true` and `"true"` collide.
                 let mut seen = HashSet::new();
                 for option in options {
                     if let ChoiceKey::Text(text) = option
@@ -1271,7 +1273,7 @@ fn validate_request(request: &DecisionRequest) -> Result<()> {
                             "question `{name}` has an option with an empty name"
                         )));
                     }
-                    if !seen.insert(option) {
+                    if !seen.insert(option.to_string()) {
                         return Err(invalid_request(format!(
                             "question `{name}` repeats the option `{option}`; give each option a \
                              distinct value"
@@ -1286,10 +1288,20 @@ fn validate_request(request: &DecisionRequest) -> Result<()> {
                         levels.len()
                     )));
                 }
-                if levels.iter().any(|level| level.label.trim().is_empty()) {
-                    return Err(invalid_request(format!(
-                        "question `{name}` has a score level with an empty label"
-                    )));
+                let mut seen = HashSet::new();
+                for level in levels {
+                    let label = level.label.as_str();
+                    if label.trim().is_empty() {
+                        return Err(invalid_request(format!(
+                            "question `{name}` has a score level with an empty label"
+                        )));
+                    }
+                    if !seen.insert(label) {
+                        return Err(invalid_request(format!(
+                            "question `{name}` repeats the score label `{label}`; give each level \
+                             a distinct label"
+                        )));
+                    }
                 }
             }
             QuestionKind::Extension { provider, .. } => {
@@ -1364,6 +1376,15 @@ mod tests {
             request(vec![question("a", QuestionKind::score(["one"]))]),
             request(vec![question("a", QuestionKind::score(["low", " "]))]),
             request(vec![question("a", QuestionKind::extension("", json!({})))]),
+            // Labels and options the model reads alike would answer as one.
+            request(vec![question("a", QuestionKind::score(["ok", "ok", "bad"]))]),
+            request(vec![question(
+                "a",
+                QuestionKind::Choice {
+                    options: vec![ChoiceKey::Bool(true), ChoiceKey::from("true")],
+                    descriptions: Vec::new(),
+                },
+            )]),
         ];
         for (index, case) in cases.iter().enumerate() {
             assert_eq!(code(&profile, case), DECISION_INVALID_REQUEST_CODE, "case {index}");
