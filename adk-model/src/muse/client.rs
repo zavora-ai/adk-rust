@@ -4,8 +4,8 @@ use super::config::{MUSE_API_BASE, MuseApi, MuseConfig};
 use super::convert::{self, ChatCompletionRequest, ChatCompletionResponse};
 use crate::retry::{RetryConfig, execute_with_retry, is_retryable_model_error};
 use adk_core::{
-    AdkError, ErrorCategory, ErrorComponent, FinishReason, Llm, LlmRequest, LlmResponse,
-    LlmResponseStream, Part,
+    AdkError, EffortLevel, ErrorCategory, ErrorComponent, FinishReason, Llm, LlmRequest,
+    LlmResponse, LlmResponseStream, Part, RequestOptions,
 };
 use async_stream::try_stream;
 use async_trait::async_trait;
@@ -121,6 +121,10 @@ pub struct MuseClient {
     /// The Open Responses engine, when the config selects [`MuseApi::Responses`].
     #[cfg(feature = "muse-responses")]
     responses: Option<crate::openai::OpenAIResponsesClient>,
+    /// The same engine armed for `max` effort, which travels as `xhigh` through the SDK's
+    /// types and is restored on the wire; a request at `max` goes through it.
+    #[cfg(feature = "muse-responses")]
+    responses_max: Option<crate::openai::OpenAIResponsesClient>,
 }
 
 impl MuseClient {
@@ -148,8 +152,8 @@ impl MuseClient {
             .build()
             .map_err(|e| AdkError::model(format!("Failed to create HTTP client: {e}")))?;
         #[cfg(feature = "muse-responses")]
-        let responses = match config.api {
-            MuseApi::ChatCompletions => None,
+        let (responses, responses_max) = match config.api {
+            MuseApi::ChatCompletions => (None, None),
             MuseApi::Responses => {
                 // The engine sends every `text.format` schema as strict with only its root
                 // closed; Meta's strict mode needs every object closed and fully required.
@@ -165,17 +169,29 @@ impl MuseClient {
                         }
                         Ok(())
                     });
-                Some(
-                    crate::openai::OpenAIResponsesClient::new(
-                        crate::openai::OpenAIResponsesConfig::new(
-                            config.api_key.clone(),
-                            config.model.clone(),
-                        )
-                        .with_base_url(config.effective_base_url().trim_end_matches('/'))
-                        .with_open_responses_mode(true),
-                    )?
-                    .with_provider_name("muse")
-                    .with_request_adapter(strict_fit),
+                let engine = |effort: Option<crate::openai::OpenAIReasoningEffort>| {
+                    let engine_config = crate::openai::OpenAIResponsesConfig::new(
+                        config.api_key.clone(),
+                        config.model.clone(),
+                    )
+                    .with_base_url(config.effective_base_url().trim_end_matches('/'))
+                    .with_open_responses_mode(true);
+                    let engine = match effort {
+                        Some(effort) => {
+                            crate::openai::OpenAIResponsesClient::new_with_reasoning_effort(
+                                engine_config,
+                                effort,
+                            )
+                        }
+                        None => crate::openai::OpenAIResponsesClient::new(engine_config),
+                    }?;
+                    Ok::<_, AdkError>(
+                        engine.with_provider_name("muse").with_request_adapter(strict_fit.clone()),
+                    )
+                };
+                (
+                    Some(engine(None)?),
+                    Some(engine(Some(crate::openai::OpenAIReasoningEffort::Max))?),
                 )
             }
         };
@@ -196,6 +212,8 @@ impl MuseClient {
             retry_config: RetryConfig::default(),
             #[cfg(feature = "muse-responses")]
             responses,
+            #[cfg(feature = "muse-responses")]
+            responses_max,
         })
     }
 
@@ -235,6 +253,10 @@ impl MuseClient {
         {
             self.responses =
                 self.responses.map(|responses| responses.with_timeouts(timeouts)).transpose()?;
+            self.responses_max = self
+                .responses_max
+                .map(|responses| responses.with_timeouts(timeouts))
+                .transpose()?;
         }
         Ok(self)
     }
@@ -249,7 +271,9 @@ impl MuseClient {
     /// Set the retry configuration (mutable reference).
     pub fn set_retry_config(&mut self, retry_config: RetryConfig) {
         #[cfg(feature = "muse-responses")]
-        if let Some(responses) = self.responses.as_mut() {
+        for responses in
+            [self.responses.as_mut(), self.responses_max.as_mut()].into_iter().flatten()
+        {
             responses.set_retry_config(retry_config.clone());
         }
         self.retry_config = retry_config;
@@ -266,19 +290,56 @@ impl MuseClient {
         format!("{}/chat/completions", base.trim_end_matches('/'))
     }
 
-    /// The request the Responses engine sends: the Muse request profile checked, the
-    /// `extensions["muse"]` options moved to the engine's namespace, and the output cap
-    /// raised to [`MUSE_MIN_MAX_TOKENS`](super::config::MUSE_MIN_MAX_TOKENS).
+    /// The effort a request asks for, checked against the model's capability row under the
+    /// request's `EffortPolicy`: `wire`, an `extensions["muse"]` level, when it names one, else
+    /// `RequestOptions::effort`, else `GenerateContentConfig::effort`.
     ///
     /// # Errors
     ///
-    /// Returns `model.unsupported_config` for a setting the Meta Responses API rejects.
+    /// Returns `request_options.invalid` when `extensions["adk"]` does not parse, and
+    /// `model.muse.effort_unsupported` for a level outside the row under `EffortPolicy::Refuse`.
+    fn requested_effort(
+        &self,
+        request: &LlmRequest,
+        wire: Option<&str>,
+    ) -> Result<Option<EffortLevel>, AdkError> {
+        let options = RequestOptions::from_request(request)?;
+        let named = wire.and_then(|level| {
+            serde_json::from_value::<EffortLevel>(Value::String(level.to_string())).ok()
+        });
+        let level = match named {
+            Some(level) => Some(level),
+            None => options.effective_effort(request.config.as_ref().and_then(|c| c.effort)),
+        };
+        level
+            .map(|level| {
+                crate::catalog::validate_effort(
+                    "muse",
+                    &self.config.model,
+                    level,
+                    options.effort_policy,
+                )
+            })
+            .transpose()
+    }
+
+    /// The request the Responses engine sends: the Muse request profile checked, the
+    /// `extensions["muse"]` options moved to the engine's namespace, the effort checked
+    /// against the model's capability row, and the output cap raised to
+    /// [`MUSE_MIN_MAX_TOKENS`](super::config::MUSE_MIN_MAX_TOKENS). The flag is whether the
+    /// request runs at `max`, which only the engine armed for it sends.
+    ///
+    /// # Errors
+    ///
+    /// Returns `model.unsupported_config` for a setting the Meta Responses API rejects, and
+    /// `model.muse.effort_unsupported` for an effort outside the model's row under
+    /// `EffortPolicy::Refuse`.
     #[cfg(feature = "muse-responses")]
     fn responses_request(
         &self,
         mut request: LlmRequest,
         stream: bool,
-    ) -> Result<LlmRequest, AdkError> {
+    ) -> Result<(LlmRequest, bool), AdkError> {
         crate::generation_config::reject_unsupported(
             "muse",
             request.config.as_ref(),
@@ -306,9 +367,10 @@ impl MuseClient {
                 "the Meta Responses API rejects `background` with streaming; send the background request without streaming and poll it",
             ));
         }
-        if option("reasoning").and_then(|reasoning| reasoning.get("effort")).and_then(Value::as_str)
-            == Some("none")
-        {
+        let wire_effort = option("reasoning")
+            .and_then(|reasoning| reasoning.get("effort"))
+            .and_then(Value::as_str);
+        if wire_effort == Some("none") {
             return Err(unsupported(
                 "the Meta Responses API rejects reasoning effort `none`; use `low`",
             ));
@@ -324,11 +386,25 @@ impl MuseClient {
         }
         // The engine reads `extensions["openai"]`; an OpenAI namespace set for another client
         // is not sent to Meta.
-        let forwarded: serde_json::Map<String, Value> =
+        let mut forwarded: serde_json::Map<String, Value> =
             ["previous_response_id", "store", "reasoning", "include", "background"]
                 .into_iter()
                 .filter_map(|key| option(key).map(|value| (key.to_string(), value.clone())))
                 .collect();
+        let wire_effort = wire_effort.map(str::to_string);
+        let effort = self.requested_effort(&request, wire_effort.as_deref())?;
+        let config = request.config.get_or_insert_with(Default::default);
+        // `max` has no SDK value: it travels as `xhigh` through the engine armed for it.
+        let at_max = effort == Some(EffortLevel::Max);
+        if let Some(effort) = effort {
+            let wire = if at_max { "xhigh" } else { effort.as_str() };
+            let reasoning = forwarded
+                .entry("reasoning")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(reasoning) = reasoning.as_object_mut() {
+                reasoning.insert("effort".to_string(), Value::from(wire));
+            }
+        }
         config.extensions.insert("openai".to_string(), Value::Object(forwarded));
         let cap = config
             .max_output_tokens
@@ -337,7 +413,7 @@ impl MuseClient {
         config.max_output_tokens = cap
             .map(|cap| cap.max(super::config::MUSE_MIN_MAX_TOKENS))
             .and_then(|cap| i32::try_from(cap).ok());
-        Ok(request)
+        Ok((request, at_max))
     }
 
     /// Build a chat completion request from an LLM request.
@@ -387,7 +463,7 @@ impl MuseClient {
             .or(self.config.max_tokens)
             .map(|cap| cap.max(super::config::MUSE_MIN_MAX_TOKENS));
         let reasoning_effort =
-            config.and_then(|c| c.effort).map(|level| level.as_str().to_string());
+            self.requested_effort(request, None)?.map(|level| level.as_str().to_string());
         let response_format = config
             .and_then(|c| c.response_schema.as_ref())
             .map(|schema| response_format_for(&self.config.model, schema));
@@ -462,9 +538,10 @@ impl Llm for MuseClient {
             &adk_core::history::ProviderOrigin::new("muse", &self.config.model),
         );
         #[cfg(feature = "muse-responses")]
-        if let Some(responses) = &self.responses {
-            let request = self.responses_request(request, stream)?;
-            return responses.generate_content(request, stream).await;
+        if let (Some(responses), Some(responses_max)) = (&self.responses, &self.responses_max) {
+            let (request, at_max) = self.responses_request(request, stream)?;
+            let engine = if at_max { responses_max } else { responses };
+            return engine.generate_content(request, stream).await;
         }
         let usage_span =
             crate::telemetry::inference_span("muse", &self.config.model, stream, &request);

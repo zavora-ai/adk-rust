@@ -1198,6 +1198,13 @@ strict rule as on Chat Completions.
 Output caps under 1,024 tokens are raised to `MUSE_MIN_MAX_TOKENS`, as on Chat Completions. An
 `extensions["openai"]` namespace is not sent to Meta.
 
+A request's effort — `extensions["muse"]["reasoning"]["effort"]`, else `RequestOptions::effort`,
+else `GenerateContentConfig::effort` — is checked against the model's
+[capability row](#model-capabilities) under the request's `EffortPolicy`, on Chat Completions
+and Responses alike. `max` reaches the Responses wire as `reasoning.effort: "max"` on Wonder,
+Spark 1.3 and Ember; on Spark 1.2 and 1.1 it runs as `xhigh`, or fails with
+`model.muse.effort_unsupported` under `EffortPolicy::Refuse`.
+
 `muse-wonder-1.0` (preview flagship, $4/$20/$0.20 cached per 1M) works through
 `MuseConfig::wonder`. `sam-3.1` is catalogued for Responses-based segmentation;
 there is no dedicated SAM client yet.

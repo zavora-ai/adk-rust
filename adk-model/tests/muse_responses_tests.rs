@@ -306,3 +306,71 @@ fn chat_completions_stays_the_default() {
     let client = MuseClient::new(MuseConfig::spark_1_3("muse-key")).unwrap();
     assert_eq!(client.api(), MuseApi::ChatCompletions);
 }
+
+/// The `reasoning.effort` of every request `server` received, in order.
+async fn sent_efforts(server: &MockServer) -> Vec<Value> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            body["reasoning"]["effort"].clone()
+        })
+        .collect()
+}
+
+/// Spec 3.8 §7.13 item 1 (MU-5): `max` reaches the Responses wire per request, from
+/// `extensions["muse"]` or from `RequestOptions::effort`, while another request on the same
+/// client keeps its own level.
+#[tokio::test]
+async fn max_effort_reaches_the_responses_wire_per_request() {
+    use adk_core::{EffortLevel, RequestOptions};
+
+    let server = server_streaming(&meta_stream()).await;
+    let client = client(&server);
+    collect(&client, request(muse_options(json!({"reasoning": {"effort": "max"}}))), true)
+        .await
+        .unwrap();
+    let mut config = GenerateContentConfig::default();
+    RequestOptions::default().with_effort(EffortLevel::Max).apply(&mut config);
+    collect(&client, request(config), true).await.unwrap();
+    collect(&client, request(muse_options(json!({"reasoning": {"effort": "xhigh"}}))), true)
+        .await
+        .unwrap();
+    collect(&client, request(GenerateContentConfig::default()), true).await.unwrap();
+
+    assert_eq!(
+        sent_efforts(&server).await,
+        vec![json!("max"), json!("max"), json!("xhigh"), Value::Null]
+    );
+}
+
+/// Spark 1.2 takes `minimal` to `xhigh`: `max` runs as `xhigh` under the default policy and is
+/// refused before sending under `EffortPolicy::Refuse`.
+#[tokio::test]
+async fn max_effort_follows_the_capability_row() {
+    use adk_core::{EffortLevel, EffortPolicy, RequestOptions};
+
+    let server = server_streaming(&meta_stream()).await;
+    let client = MuseClient::new(
+        MuseConfig::new("muse-key", "muse-spark-1.2")
+            .with_base_url(server.uri())
+            .with_api(MuseApi::Responses),
+    )
+    .unwrap();
+    collect(&client, request(muse_options(json!({"reasoning": {"effort": "max"}}))), true)
+        .await
+        .unwrap();
+    assert_eq!(sent_efforts(&server).await, vec![json!("xhigh")]);
+
+    let mut config = GenerateContentConfig::default();
+    RequestOptions::default()
+        .with_effort(EffortLevel::Max)
+        .with_effort_policy(EffortPolicy::Refuse)
+        .apply(&mut config);
+    let error = collect(&client, request(config), true).await.unwrap_err();
+    assert_eq!(error.code, "model.muse.effort_unsupported");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
