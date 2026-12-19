@@ -85,7 +85,7 @@ pub enum Model {
     #[serde(rename = "models/gemini-3-pro-image-preview")]
     Gemini3ProImagePreview,
     /// Gemini 3 Flash preview (deprecated). Use [`Model::gemini_3_6_flash`] or the default
-    /// [`Model::gemini_3_8_flash`] instead.
+    /// [`Model::gemini_4_hydrogen`] instead.
     #[serde(rename = "models/gemini-3-flash-preview")]
     Gemini3FlashPreview,
 
@@ -141,15 +141,34 @@ pub enum Model {
 
 impl Default for Model {
     fn default() -> Self {
-        Self::gemini_3_8_flash()
+        Self::gemini_4_hydrogen()
     }
 }
 
 impl Model {
-    /// Return Gemini 3.8 Flash, the current balanced Gemini default.
+    /// Return Gemini 4 Hydrogen, the balanced Gemini default.
     ///
-    /// This factory avoids adding a new enum variant whenever Google releases a
-    /// model while preserving exhaustive matches for existing callers.
+    /// The Gemini 4 models take no `minimal` thinking level, sampling parameters or explicit
+    /// context caching, and Hydrogen thinks at `high` unless a request sets a level. This
+    /// factory avoids adding a new enum variant whenever Google releases a model while
+    /// preserving exhaustive matches for existing callers.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_gemini::Model;
+    ///
+    /// assert_eq!(Model::gemini_4_hydrogen(), Model::default());
+    /// assert_eq!(Model::gemini_4_hydrogen().as_str(), "models/gemini-4-hydrogen");
+    /// ```
+    pub fn gemini_4_hydrogen() -> Self {
+        Self::Custom("models/gemini-4-hydrogen".to_string())
+    }
+
+    /// Return Gemini 3.8 Flash, the previous-generation Flash model and the default before
+    /// [`Model::gemini_4_hydrogen`].
+    ///
+    /// It supports explicit context caching, which the Gemini 4 models refuse.
     pub fn gemini_3_8_flash() -> Self {
         Self::Custom("models/gemini-3.8-flash".to_string())
     }
@@ -1371,7 +1390,8 @@ pub struct Gemini {
 }
 
 impl Gemini {
-    /// Create a new client with the specified API key
+    /// Create a new client with the specified API key on the default model,
+    /// [`Model::gemini_4_hydrogen`].
     pub fn new<K: AsRef<str>>(api_key: K) -> Result<Self, Error> {
         Self::with_model(api_key, Model::default())
     }
