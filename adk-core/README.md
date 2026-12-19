@@ -466,8 +466,11 @@ confidence. The request carries a JSON response schema whose `choice` enumerates
 declares no tool and forces no `tool_choice`; a reply that names no option fails with
 `decision.invalid_choice`. `Decider` adds an instruction, an explicit `ModelCallScope` and
 `decide_among` for options known only at run time; without an explicit scope the call is
-metered against the current one. `adk-agent`'s `DecisionAgent` and `adk-graph`'s
-`DecisionNode` route on it, and `adk-rust-macros` derives `Choice` for an enum.
+metered against the current one. A `Decider` asks one choice question of a
+`PromptedDecisionModel` over its model; `Decider::with_decision_model` sends the same question
+to any `DecisionModel`, and the decision is the most probable option, with the answer's
+confidence and rationale. `adk-agent`'s `DecisionAgent` and `adk-graph`'s `DecisionNode` route
+on it, and `adk-rust-macros` derives `Choice` for an enum.
 
 ```rust,no_run
 use std::sync::Arc;
@@ -496,7 +499,10 @@ is `AnswerStatus::Refused`. `DecisionProfile::check` refuses a request before it
 `decision.invalid_request` when it is malformed and `decision.profile` naming the first limit it
 breaks. `Answer::choice` and `Answer::score` normalise weights to sum to 1 within
 `PROBABILITY_TOLERANCE`. The `conformance` feature adds `decision_model_conformance_tests!`,
-which every backend runs.
+which every backend runs. `PromptedDecisionModel` answers with any `Llm`: one call per question,
+asked as a schema-constrained choice, with all probability on the option the model names, its
+stated confidence as `ConfidenceKind::Prompted`, its rationale on `NamedAnswer::rationale`, and
+`Readout::Prompted`.
 
 ```rust
 use adk_core::{DecisionProfile, DecisionRequest, NamedQuestion, Part, QuestionKind, Readout};
