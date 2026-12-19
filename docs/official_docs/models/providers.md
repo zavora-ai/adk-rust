@@ -281,6 +281,19 @@ fn build(api_key: &str) -> adk_core::Result<GeminiModel> {
 | `gemini-3.6-flash`, `gemini-3.7-flash`, `gemini-3.8-flash` | A request with `temperature`, `top_p`, or `top_k` fails with `model.gemini.sampling_unsupported`, and a `thinking_budget` with `model.gemini.thinking_budget_unsupported` (`InvalidInput`), before anything is sent |
 | `ThinkingLevel::XHigh` | The deepest level, for `gemini-helium`, `gemini-4-neon` and `gemini-4-hydrogen`; `adk_core::Effort` has no level above `High`, so it is set through `ThinkingConfig::with_thinking_level` |
 
+### Request options
+
+`GeminiModel` reads `RequestOptions` from `extensions["adk"]` on the `generateContent` and
+Interactions transports. A `function_calling_config` that a tool declares through
+`x-adk-gemini-tool-config` wins over the request's tool choice.
+
+| `RequestOptions` | `generateContent` | Interactions |
+|------------------|-------------------|--------------|
+| `effort` | `thinkingLevel`, in place of `GenerateContentConfig::effort`; checked against the model's [capability row](#model-capabilities): the nearest level under `EffortPolicy::Clamp`, `model.gemini.effort_unsupported` under `EffortPolicy::Refuse` | `thinking_level`, under the same rule |
+| `tool_choice` | `toolConfig.function_calling_config.mode`: `Auto` → `AUTO`, `None` → `NONE`, `Required` → `ANY`, `Only(names)` → `ANY` with `allowed_function_names`; an undeclared name fails with `model.gemini.unknown_tool_choice` | `generation_config.tool_choice`: `Auto`, `None`, `Required` → `any`; `Only` fails with `model.gemini.tool_choice_unsupported` |
+| `service_tier` | Not sent | `service_tier`: `Standard`, `Flex` or `Priority`; `Auto` sends none; any other tier fails with `model.gemini.service_tier_unsupported` |
+| `cache`, `end_user` | Not sent; Gemini has no end-user field | Not sent |
+
 ### Failed, Blocked, and Unfinished Responses
 
 `GeminiModel` reports every Gemini response that does not end normally, on the
