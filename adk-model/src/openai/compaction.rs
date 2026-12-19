@@ -25,6 +25,7 @@ const COMPACT_FIELDS: &[&str] = &[
     "tools",
     "prompt_cache_key",
     "prompt_cache_retention",
+    "safety_identifier",
     "service_tier",
 ];
 
@@ -62,7 +63,8 @@ impl OpenAIResponsesClient {
     /// The body is built as the generation request for `request` would be — its history,
     /// system text, tools, reasoning, service tier and prompt cache retention, or the
     /// `previous_response_id` of its `openai` extension — keeping only the fields the endpoint
-    /// accepts. The request adapter does not apply.
+    /// accepts, and leaving out configuration updates and the compaction trigger, which it
+    /// refuses. The request adapter does not apply.
     ///
     /// # Errors
     ///
@@ -89,6 +91,15 @@ impl OpenAIResponsesClient {
         let defaults = self.request_defaults();
         let mut body = responses_convert::request_body(self.name(), request, &defaults)?;
         if let Some(fields) = body.as_object_mut() {
+            // The endpoint refuses configuration updates and the compaction trigger.
+            if let Some(input) = fields.get_mut("input").and_then(Value::as_array_mut) {
+                input.retain(|item| {
+                    !matches!(
+                        item.get("type").and_then(Value::as_str),
+                        Some("configuration_update" | "compaction_trigger")
+                    )
+                });
+            }
             // A stored conversation is compacted by `previous_response_id` alone.
             fields.retain(|key, value| {
                 COMPACT_FIELDS.contains(&key.as_str())

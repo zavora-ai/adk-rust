@@ -431,3 +431,222 @@ mod request_options {
         );
     }
 }
+
+mod configuration_updates {
+    use super::*;
+    use adk_core::{CompactionPolicy, ConfigChange, OpaqueItem, ToolSetChange};
+
+    fn model_turn(parts: Vec<Part>) -> Content {
+        Content { role: "model".to_string(), parts }
+    }
+
+    fn conversation(model: &str, change: &ConfigChange) -> LlmRequest {
+        let mut request = LlmRequest::new(
+            model,
+            vec![
+                Content::new("user").with_text("Hi"),
+                model_turn(vec![change.to_part()]),
+                Content::new("user").with_text("Go on."),
+            ],
+        );
+        request.tools = tools();
+        request
+    }
+
+    fn change() -> ConfigChange {
+        ConfigChange::new()
+            .with_effort(EffortLevel::None)
+            .with_output_format(json!({"type": "object", "properties": {}}))
+            .with_tools(ToolSetChange::Incremental {
+                add: vec![
+                    json!({"name": "refund", "description": "Refund an order.",
+                        "parameters": {"type": "object", "properties": {}}}),
+                    json!({"name": "shell", "x-adk-openai-tool": {"type": "shell"}}),
+                ],
+                remove: vec!["crm".to_string(), "lookup".to_string(), "gone".to_string()],
+            })
+    }
+
+    #[tokio::test]
+    async fn a_change_replays_in_place_as_a_configuration_update() {
+        let body = sent_body("gpt-6.3-astra", conversation("gpt-6.3-astra", &change())).await;
+        assert_eq!(
+            body["input"],
+            json!([
+                {"type": "message", "role": "user", "content": "Hi"},
+                {"type": "configuration_update",
+                 // GPT-6.3 Astra starts at low, so `none` is clamped.
+                 "reasoning": {"effort": "low"},
+                 "text": {"format": {"type": "json_schema", "name": "gpt_6_3_astra",
+                     "schema": {"type": "object", "properties": {},
+                                "additionalProperties": false},
+                     "strict": true}},
+                 "tools": {
+                     "add": [
+                         {"definition": {"type": "function", "name": "refund",
+                             "description": "Refund an order.",
+                             "parameters": {"type": "object", "properties": {}},
+                             "strict": false}},
+                         {"definition": {"type": "shell"}},
+                     ],
+                     "remove": [
+                         {"type": "mcp", "server_label": "crm"},
+                         {"type": "function", "name": "lookup"},
+                         {"type": "function", "name": "gone"},
+                     ],
+                 }},
+                {"type": "message", "role": "user", "content": "Go on."},
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replacing_change_sends_definitions() {
+        let change = ConfigChange::new().with_tools(ToolSetChange::Replace(vec![
+            json!({"name": "web_search", "x-adk-openai-tool": {"type": "web_search"}}),
+        ]));
+        let body = sent_body("gpt-6.2-sol", conversation("gpt-6.2-sol", &change)).await;
+        assert_eq!(
+            body["input"][1],
+            json!({"type": "configuration_update",
+                   "tools": {"replace": [{"definition": {"type": "web_search"}}]}})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_without_updates_and_a_truncating_request_leave_changes_out() {
+        let without_change = json!([
+            {"type": "message", "role": "user", "content": "Hi"},
+            {"type": "message", "role": "user", "content": "Go on."},
+        ]);
+        let body = sent_body("gpt-5.6-terra", conversation("gpt-5.6-terra", &change())).await;
+        assert_eq!(body["input"], without_change);
+
+        let mut request = conversation("gpt-6.2-sol", &change());
+        request.tools.insert(
+            "computer".to_string(),
+            json!({"name": "computer", "x-adk-openai-tool": {"type": "computer_use_preview",
+                "display_width": 1024, "display_height": 768, "environment": "browser"}}),
+        );
+        let body = sent_body("gpt-6.2-sol", request).await;
+        assert_eq!((&body["truncation"], &body["input"]), (&json!("auto"), &without_change));
+    }
+
+    #[tokio::test]
+    async fn a_change_in_a_user_turn_is_not_sent() {
+        let request = LlmRequest::new(
+            "gpt-6.2-sol",
+            vec![Content { role: "user".to_string(), parts: vec![change().to_part()] }],
+        );
+        assert_eq!(sent_body("gpt-6.2-sol", request).await["input"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_declaration_without_a_name_is_refused() {
+        let change = ConfigChange::new()
+            .with_tools(ToolSetChange::Replace(vec![json!({"description": "nameless"})]));
+        let error = refused("gpt-6.2-sol", conversation("gpt-6.2-sol", &change)).await;
+        assert_eq!(error.code, "model.openai_responses.invalid_config_change");
+    }
+
+    #[tokio::test]
+    async fn compaction_policies_reach_the_wire() {
+        let auto = CompactionPolicy::Auto { threshold_tokens: Some(150_000) };
+        let options = RequestOptions::new().with_compaction(auto);
+        let body =
+            sent_body("gpt-6.3-astra", with_options(hello("gpt-6.3-astra"), options.clone())).await;
+        assert_eq!(
+            body["context_management"],
+            json!([{"type": "compaction", "compact_threshold": 150_000}])
+        );
+
+        // The extension wins over the policy.
+        let request = with_openai(
+            with_options(hello("gpt-6.3-astra"), options),
+            json!({"auto_compaction": false}),
+        );
+        assert_eq!(sent_body("gpt-6.3-astra", request).await.get("context_management"), None);
+
+        let on_demand = RequestOptions::new().with_compaction(CompactionPolicy::OnDemand);
+        let body = sent_body(
+            "gpt-6.3-astra",
+            with_options(conversation("gpt-6.3-astra", &change()), on_demand),
+        )
+        .await;
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.last(), Some(&json!({"type": "compaction_trigger"})));
+        assert_eq!(body.get("context_management"), None);
+
+        let standalone = RequestOptions::new().with_compaction(CompactionPolicy::Standalone);
+        let body =
+            sent_body("gpt-6.3-astra", with_options(hello("gpt-6.3-astra"), standalone)).await;
+        assert_eq!(body["input"], json!([{"type": "message", "role": "user", "content": "Hi"}]));
+        assert_eq!(body.get("context_management"), None);
+
+        let small = RequestOptions::new()
+            .with_compaction(CompactionPolicy::Auto { threshold_tokens: Some(10) });
+        let error = refused("gpt-6.3-astra", with_options(hello("gpt-6.3-astra"), small)).await;
+        assert_eq!(error.code, "model.openai_responses.invalid_compact_threshold");
+    }
+
+    #[tokio::test]
+    async fn a_model_without_compaction_refuses_the_policy() {
+        let server = server_answering(completed("muse-spark-1.3", json!({}))).await;
+        let muse = client(&server, "muse-spark-1.3").with_provider_name("muse");
+        let options = RequestOptions::new().with_compaction(CompactionPolicy::OnDemand);
+        let request = with_options(hello("muse-spark-1.3"), options);
+        let error = async { muse.generate_content(request, false).await?.try_next().await }
+            .await
+            .expect_err("the request is refused");
+        assert_eq!(error.code, "model.openai_responses.compaction_unsupported");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn compact_history_leaves_out_updates_and_the_trigger() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses/compact"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "cmp_1", "object": "response.compaction", "created_at": 0,
+                "output": [{"id": "cmp_2", "type": "compaction", "encrypted_content": "gA"}],
+                "usage": {"input_tokens": 1, "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens": 1, "output_tokens_details": {"reasoning_tokens": 0},
+                    "total_tokens": 2}
+            })))
+            .mount(&server)
+            .await;
+        let server_update = OpaqueItem::new(
+            "openai",
+            "configuration_update",
+            json!({"type": "configuration_update", "reasoning": {"effort": "high"}}),
+        );
+        let mut request = conversation("gpt-6.3-astra", &change());
+        request.contents.insert(1, model_turn(vec![server_update.to_part()]));
+        RequestOptions::new()
+            .with_compaction(CompactionPolicy::OnDemand)
+            .with_end_user(EndUser::opaque("4f1c"))
+            .apply_to_request(&mut request);
+        client(&server, "gpt-6.3-astra").compact_history(&request).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "model": "gpt-6.3-astra",
+                "input": [
+                    {"type": "message", "role": "user", "content": "Hi"},
+                    {"type": "message", "role": "user", "content": "Go on."},
+                ],
+                "tools": [
+                    {"type": "function", "name": "lookup", "description": "Look up an order.",
+                     "parameters": {"type": "object", "properties": {}}, "strict": false},
+                    {"type": "web_search"},
+                    {"type": "mcp", "server_label": "crm",
+                     "server_url": "https://crm.example.com/mcp"},
+                ],
+                "safety_identifier": "4f1c",
+            })
+        );
+    }
+}

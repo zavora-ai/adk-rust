@@ -528,6 +528,39 @@ fn opaque_types(response: &LlmResponse) -> Vec<String> {
 }
 ```
 
+### Configuration Changes
+
+An `adk_core::ConfigChange` in a model turn of the history — recorded with
+`ConfigChange::to_part` where the agent changed its tools, effort or output format — is sent
+in its place as a `configuration_update` item, so the cached prefix before it stays valid:
+
+| `ConfigChange` | `configuration_update` |
+|----------------|------------------------|
+| `effort` | `reasoning.effort`, clamped to the model's capability row |
+| `output_format` | `text.format`, a strict `json_schema` |
+| `tools: Replace(declarations)` | `tools.replace`, each declaration as a `definition` |
+| `tools: Incremental { add, remove }` | `tools.add` definitions; `tools.remove` references, each tool the request still declares by its type (an MCP tool by `server_label`) and any other as a function |
+
+A model whose row takes no updates (GPT-5.6), and a request with `truncation: "auto"` (the
+computer-use preview tool), leave every change out, logged at debug level. A change in a user
+turn is never sent. An added declaration with no `name` and no `x-adk-openai-tool` fails with
+`model.openai_responses.invalid_config_change`.
+
+```rust
+use adk_core::{ConfigChange, Content, EffortLevel, ToolSetChange};
+use serde_json::json;
+
+fn raise_effort_and_add_refunds(history: &mut Vec<Content>) {
+    let change = ConfigChange::new().with_effort(EffortLevel::High).with_tools(
+        ToolSetChange::Incremental {
+            add: vec![json!({"name": "refund", "description": "Refund an order."})],
+            remove: vec![],
+        },
+    );
+    history.push(Content { role: "model".to_string(), parts: vec![change.to_part()] });
+}
+```
+
 ### Previous Response ID
 
 For server-side conversation state (bypassing local session history), pass `previous_response_id`:
@@ -871,10 +904,23 @@ crosses the threshold. `compact_threshold` sets that threshold in tokens (at lea
 anything else fails with `model.openai_responses.invalid_compact_threshold`) and, on its own,
 also turns compaction on. `auto_compaction: false` turns it off whatever the threshold.
 
+`RequestOptions::compaction` chooses the mode without the extension, which wins when set:
+
+| `CompactionPolicy` | Sent as |
+|--------------------|---------|
+| `Auto { threshold_tokens }` | `context_management: [{"type": "compaction", "compact_threshold"?}]` |
+| `OnDemand` | `{"type": "compaction_trigger"}` as the last input item; the response carries the `compaction` item |
+| `Standalone` | Nothing; call `compact_history` |
+
+A model whose capability row lists no compaction refuses a policy with
+`model.openai_responses.compaction_unsupported`. After an on-demand compaction the API drops
+the configuration changes made before it: record a new `ConfigChange` restating them.
+
 **Standalone.** `compact_history` sends a conversation to `POST /responses/compact` and returns
 a `CompactedHistory`: the shorter window that replaces it. The request is built as the
-generation request would be — history, system text, tools, reasoning, service tier and cache
-retention — keeping the fields the endpoint accepts. The window's user messages come back as
+generation request would be — history, system text, tools, reasoning, service tier, cache
+retention and safety identifier — keeping the fields the endpoint accepts and leaving out
+configuration updates and the compaction trigger, which it refuses. The window's user messages come back as
 user turns and every other item, the encrypted `compaction` item among them, as
 [opaque items](#output-items-and-replay) of a model turn, which replay as received. The next
 request sends the window unpruned, without `previous_response_id`: the compaction ID is not a

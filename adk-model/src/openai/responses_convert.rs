@@ -5,9 +5,9 @@
 
 use crate::attachment;
 use adk_core::{
-    AdkError, CacheTtl, CitationMetadata, CitationSource, Content, EffortLevel, ErrorCategory,
-    ErrorComponent, FinishReason, LlmRequest, LlmResponse, OpaqueItem, Part, RequestOptions,
-    ToolChoice, UsageMetadata,
+    AdkError, CacheTtl, CitationMetadata, CitationSource, CompactionPolicy, ConfigChange, Content,
+    EffortLevel, EffortPolicy, ErrorCategory, ErrorComponent, FinishReason, LlmRequest,
+    LlmResponse, OpaqueItem, Part, RequestOptions, ToolChoice, ToolSetChange, UsageMetadata,
 };
 use async_openai::types::responses::{
     Annotation, ApplyPatchToolCallItemParam, ApplyPatchToolCallOutputItemParam, ConversationParam,
@@ -356,6 +356,11 @@ fn content_to_input_items(content: &Content) -> Result<Vec<InputItem>, AdkError>
             | Part::ServerToolResponse { server_tool_response: payload }
                 if matches!(role, "model" | "assistant") =>
             {
+                // `request_body` makes it a `configuration_update` for the model, or leaves it out.
+                if ConfigChange::from_part(part).is_some() {
+                    items.push(wire::raw_input_item(payload));
+                    continue;
+                }
                 // An opaque item goes back as it arrived, and an opaque message, like a native
                 // one, only as the assistant's.
                 if let Some(item) = OpaqueItem::from_part(part) {
@@ -950,7 +955,11 @@ fn build_request(
 /// | `cache.ttl` | `prompt_cache_options: {mode: "implicit", ttl: "30m" or "12h"}` | `extensions["openai"]["prompt_cache_options"]` wins |
 /// | `cache.breakpoints` | `prompt_cache_breakpoint: {mode: "explicit", ttl?}` on the content's last input block | a content with no input block, or system text sent as `instructions`, takes none |
 /// | `end_user` | `safety_identifier`, at most 128 characters | `extensions["openai"]["safety_identifier"]` wins |
+/// | `compaction` | `Auto`: `context_management`; `OnDemand`: a trailing `compaction_trigger` item; `Standalone`: nothing | `auto_compaction` and `compact_threshold` win; refused when the model's row lists no compaction |
 /// | `model` | — | ignored, with a debug log |
+///
+/// A [`ConfigChange`] in a model turn becomes a `configuration_update` item
+/// ([`apply_config_changes`]).
 pub(super) fn request_body(
     model: &str,
     request: &LlmRequest,
@@ -967,10 +976,44 @@ pub(super) fn request_body(
     // Placeholders become the JSON they carry, so every transport sends the same body.
     wire::splice_raw(&mut body);
     apply_request_options(&mut body, model, request, &built)?;
+    apply_config_changes(&mut body, model, request, defaults, &built)?;
+
+    let policy = built.options.compaction.as_ref();
+    if policy.is_some()
+        && built.capabilities.is_some_and(|row| row.compaction == CapabilitySupport::Unsupported)
+    {
+        return Err(invalid(
+            "model.openai_responses.compaction_unsupported",
+            format!(
+                "{model} offers no compaction; leave RequestOptions::compaction unset and \
+                 shorten the history on the client"
+            ),
+        ));
+    }
+    let mut trigger = false;
+    let (policy_auto, policy_threshold) = match policy {
+        Some(CompactionPolicy::Auto { threshold_tokens }) => {
+            (true, threshold_tokens.map(Value::from))
+        }
+        Some(CompactionPolicy::OnDemand) => {
+            trigger = true;
+            (false, None)
+        }
+        Some(other) => {
+            tracing::debug!(
+                compaction = ?other,
+                "compaction policy sends nothing with the request; call compact_history"
+            );
+            (false, None)
+        }
+        None => (false, None),
+    };
     let openai = request.config.as_ref().and_then(|config| config.extensions.get("openai"));
-    let auto_compaction =
-        openai.and_then(|o| o.get("auto_compaction")).and_then(serde_json::Value::as_bool);
-    let threshold = openai.and_then(|o| o.get("compact_threshold"));
+    let auto_compaction = openai
+        .and_then(|o| o.get("auto_compaction"))
+        .and_then(serde_json::Value::as_bool)
+        .or(policy_auto.then_some(true));
+    let threshold = openai.and_then(|o| o.get("compact_threshold")).cloned().or(policy_threshold);
     if auto_compaction == Some(true) || (auto_compaction.is_none() && threshold.is_some()) {
         let mut compaction = serde_json::json!({"type": "compaction"});
         if let Some(threshold) = threshold {
@@ -987,7 +1030,140 @@ pub(super) fn request_body(
         }
         body["context_management"] = serde_json::json!([compaction]);
     }
+    // The trigger is the last input item, or the API refuses it.
+    if trigger && let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        input.push(json!({"type": "compaction_trigger"}));
+    }
     Ok(body)
+}
+
+/// Replaces each [`ConfigChange`] in `body`'s input with the `configuration_update` item that
+/// carries it to `model`, or leaves them all out, with a debug log, when the model's
+/// capability row takes none or the request truncates (`truncation: "auto"`), which the API
+/// does not combine with updates.
+///
+/// | `ConfigChange` | `configuration_update` |
+/// |----------------|------------------------|
+/// | `effort` | `reasoning.effort`, clamped to the model's row; left out for a model that takes no effort |
+/// | `output_format` | `text.format`, a strict `json_schema` as `response_schema` sends |
+/// | `tools: Replace` | `tools.replace`, each declaration a `definition` |
+/// | `tools: Incremental` | `tools.add` definitions and `tools.remove` references: a tool the request declares by its type, any other as a function |
+fn apply_config_changes(
+    body: &mut Value,
+    model: &str,
+    request: &LlmRequest,
+    defaults: &RequestDefaults<'_>,
+    built: &BuiltRequest,
+) -> Result<(), AdkError> {
+    let truncating = body.get("truncation").and_then(Value::as_str) == Some("auto");
+    let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else { return Ok(()) };
+    if !input.iter().any(|item| item.get(ConfigChange::MARKER).is_some()) {
+        return Ok(());
+    }
+    if truncating
+        || built.capabilities.is_some_and(|row| row.config_change == CapabilitySupport::Unsupported)
+    {
+        tracing::debug!(
+            model.name = model,
+            truncation.auto = truncating,
+            "configuration changes left out: the model takes none with this request"
+        );
+        input.retain(|item| item.get(ConfigChange::MARKER).is_none());
+        return Ok(());
+    }
+    let takes_effort =
+        defaults.reasoning_effort.is_some() || super::config::takes_reasoning_effort(model);
+    let definition = |declaration: &Value| -> Result<Value, AdkError> {
+        if let Some(native) = declaration.get("x-adk-openai-tool") {
+            return Ok(json!({"definition": native}));
+        }
+        let Some(name) = declaration.get("name").and_then(Value::as_str) else {
+            return Err(refuse(
+                "model.openai_responses.invalid_config_change",
+                "a tool a configuration change adds has no `name`; record the tool's \
+                 declaration as LlmRequest::tools holds it"
+                    .to_string(),
+            ));
+        };
+        let mut tool = json!({"type": "function", "name": name, "strict": false});
+        for field in ["description", "parameters"] {
+            if let Some(value) = declaration.get(field) {
+                tool[field] = value.clone();
+            }
+        }
+        Ok(json!({"definition": tool}))
+    };
+
+    let mut sent = Vec::with_capacity(input.len());
+    for item in input.drain(..) {
+        let Some(change) = item
+            .get(ConfigChange::MARKER)
+            .and_then(|change| serde_json::from_value::<ConfigChange>(change.clone()).ok())
+        else {
+            sent.push(item);
+            continue;
+        };
+        let mut update = serde_json::Map::new();
+        if let Some(level) = change.effort {
+            if takes_effort {
+                let level = crate::catalog::validate_effort(
+                    defaults.provider,
+                    model,
+                    level,
+                    EffortPolicy::Clamp,
+                )?;
+                update.insert("reasoning".to_string(), json!({"effort": level}));
+            } else {
+                tracing::debug!(model.name = model, "model takes no effort; change left out");
+            }
+        }
+        if let Some(schema) = &change.output_format {
+            let format = TextResponseFormatConfiguration::JsonSchema(
+                super::convert::json_schema_format(model, schema),
+            );
+            update.insert("text".to_string(), json!({"format": format}));
+        }
+        let tools = match &change.tools {
+            Some(ToolSetChange::Replace(declarations)) => Some(json!({
+                "replace": declarations.iter().map(definition).collect::<Result<Vec<_>, _>>()?,
+            })),
+            Some(ToolSetChange::Incremental { add, remove }) => {
+                let mut tools = serde_json::Map::new();
+                if !add.is_empty() {
+                    let add = add.iter().map(definition).collect::<Result<Vec<_>, _>>()?;
+                    tools.insert("add".to_string(), Value::Array(add));
+                }
+                if !remove.is_empty() {
+                    let remove = remove
+                        .iter()
+                        .map(|name| {
+                            if request.tools.contains_key(name) {
+                                allowed_tool(request, name)
+                            } else {
+                                Ok(json!({"type": "function", "name": name}))
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    tools.insert("remove".to_string(), Value::Array(remove));
+                }
+                (!tools.is_empty()).then_some(Value::Object(tools))
+            }
+            Some(other) => {
+                tracing::debug!(tools = ?other, "tool change not mapped; left out");
+                None
+            }
+            None => None,
+        };
+        if let Some(tools) = tools {
+            update.insert("tools".to_string(), tools);
+        }
+        if !update.is_empty() {
+            update.insert("type".to_string(), json!("configuration_update"));
+            sent.push(Value::Object(update));
+        }
+    }
+    *input = sent;
+    Ok(())
 }
 
 /// Writes the fields of `built`'s [`RequestOptions`] into `body`, as [`request_body`] lists.
