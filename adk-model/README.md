@@ -501,6 +501,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 longer fails the turn: the block is skipped with a `warn` log and replayed unchanged on the next
 request, and an unknown stop reason maps to `FinishReason::Other`.
 
+A pending tool result (`adk_core::PendingToolResult`) goes out as a running async tool result
+beside the `wait_20261101` tool on the models whose `async_tools` capability row is supported;
+`with_async_tools(true)` turns async tools on for a model whose row is unknown, and
+`with_async_tools(false)` turns them off. See
+[Async Tools](../docs/official_docs/models/anthropic.md#async-tools).
+
 ### DeepSeek
 
 The snippet needs the `deepseek` feature.

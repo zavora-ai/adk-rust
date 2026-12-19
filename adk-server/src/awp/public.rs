@@ -757,6 +757,10 @@ impl Tool for CapabilityProxy {
         self.capability.effect()
     }
 
+    fn effect_class(&self) -> adk_core::EffectClass {
+        self.capability.effect_class()
+    }
+
     fn egress(&self, args: &serde_json::Value) -> adk_core::egress::ToolEgress {
         self.capability.egress(args)
     }

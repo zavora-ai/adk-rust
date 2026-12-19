@@ -241,6 +241,10 @@ impl Tool for VerbTool {
         self.effect.tool_effect()
     }
 
+    fn effect_class(&self) -> EffectClass {
+        self.effect
+    }
+
     fn is_read_only(&self) -> bool {
         self.effect == EffectClass::Read
     }

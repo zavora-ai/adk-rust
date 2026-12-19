@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-use crate::Result;
+use crate::{AdkError, Result};
 
 /// A position in screenshot pixels, with the origin at the top left.
 ///
@@ -63,6 +63,61 @@ pub enum ScrollDirection {
     Left,
     /// Towards the right edge.
     Right,
+}
+
+/// A side mouse button, which most applications read as history navigation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ExtraMouseButton {
+    /// The back button.
+    Back,
+    /// The forward button.
+    Forward,
+}
+
+/// What a [`ComputerAction::ClickTarget`] clicks: an accessibility element first, visible text
+/// next, a pixel last.
+///
+/// An element or a text is found again when the action runs, so a click lands on the control
+/// where it is now, and an actuator refuses one it cannot find instead of clicking where it was.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::{ScreenPoint, ScreenTarget};
+///
+/// let target = ScreenTarget::Element { reference: "e12".into() };
+/// assert_eq!(
+///     serde_json::to_value(&target).unwrap(),
+///     serde_json::json!({ "kind": "element", "reference": "e12" })
+/// );
+/// assert!(!ScreenTarget::Point(ScreenPoint::new(10, 20)).is_accessible());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ScreenTarget {
+    /// An element of the environment's accessibility tree, by the reference the environment
+    /// gave it when it was observed.
+    Element {
+        /// The element's reference, such as `e12`.
+        reference: String,
+    },
+    /// The control whose visible text is exactly `label`.
+    Text {
+        /// The text, matched whole.
+        label: String,
+    },
+    /// A position in screenshot pixels.
+    Point(ScreenPoint),
+}
+
+impl ScreenTarget {
+    /// Whether the target names a control rather than a pixel.
+    pub fn is_accessible(&self) -> bool {
+        !matches!(self, Self::Point(_))
+    }
 }
 
 /// One action on a computer.
@@ -161,6 +216,49 @@ pub enum ComputerAction {
         /// How long.
         duration: Duration,
     },
+    /// Press the left button at the first point of `path`, move through each point, and release
+    /// at the last. A path has at least two points.
+    DragPath {
+        /// The press point, the waypoints, and the release point.
+        path: Vec<ScreenPoint>,
+        /// Modifier keys held during the drag.
+        modifiers: Vec<String>,
+    },
+    /// Scroll by `dx`, `dy` pixels, at `at` or at the cursor; positive values scroll right and
+    /// down.
+    ScrollBy {
+        /// Where to scroll; the cursor position when `None`.
+        at: Option<ScreenPoint>,
+        /// Horizontal pixels.
+        dx: i64,
+        /// Vertical pixels.
+        dy: i64,
+        /// Modifier keys held while scrolling.
+        modifiers: Vec<String>,
+    },
+    /// Press and release a side button once, at `at` or at the cursor.
+    ExtraButton {
+        /// The button.
+        button: ExtraMouseButton,
+        /// Where to press it; the cursor position when `None`.
+        at: Option<ScreenPoint>,
+    },
+    /// Move the cursor while holding modifier keys.
+    MoveWith {
+        /// The new cursor position.
+        at: ScreenPoint,
+        /// Modifier keys held during the move.
+        modifiers: Vec<String>,
+    },
+    /// Press and release a button `count` times on `target`.
+    ClickTarget {
+        /// What to click.
+        target: ScreenTarget,
+        /// The button.
+        button: MouseButton,
+        /// 1 for a click, 2 for a double click, 3 for a triple click.
+        count: u8,
+    },
 }
 
 /// The kind of a [`ComputerAction`], without its parameters.
@@ -194,6 +292,16 @@ pub enum ComputerActionKind {
     HoldKey,
     /// [`ComputerAction::Wait`].
     Wait,
+    /// [`ComputerAction::DragPath`].
+    DragPath,
+    /// [`ComputerAction::ScrollBy`].
+    ScrollBy,
+    /// [`ComputerAction::ExtraButton`].
+    ExtraButton,
+    /// [`ComputerAction::MoveWith`].
+    MoveWith,
+    /// [`ComputerAction::ClickTarget`].
+    ClickTarget,
 }
 
 impl ComputerActionKind {
@@ -220,6 +328,11 @@ impl ComputerAction {
             Self::Key { .. } => ComputerActionKind::Key,
             Self::HoldKey { .. } => ComputerActionKind::HoldKey,
             Self::Wait { .. } => ComputerActionKind::Wait,
+            Self::DragPath { .. } => ComputerActionKind::DragPath,
+            Self::ScrollBy { .. } => ComputerActionKind::ScrollBy,
+            Self::ExtraButton { .. } => ComputerActionKind::ExtraButton,
+            Self::MoveWith { .. } => ComputerActionKind::MoveWith,
+            Self::ClickTarget { .. } => ComputerActionKind::ClickTarget,
         }
     }
 }
@@ -283,6 +396,42 @@ pub enum ActuationOutput {
     Cursor(ScreenPoint),
 }
 
+/// What [`ComputerActuator::perform_batch`] did: the outputs of the actions it performed, in
+/// order, and the error of the action that stopped it.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::{ActuationOutput, AdkError, BatchActuation};
+///
+/// // The first action ran, the second failed, and the ones after it were not performed.
+/// let failure = AdkError::tool("unknown key name");
+/// let stopped = BatchActuation::new(vec![ActuationOutput::Done], Some(failure));
+/// assert!(!stopped.is_complete());
+/// assert_eq!(stopped.outputs.len(), 1);
+/// ```
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct BatchActuation {
+    /// The outputs of the actions performed, in order.
+    pub outputs: Vec<ActuationOutput>,
+    /// The error of the action at index `outputs.len()`, which failed; `None` when every action
+    /// ran. The actions after a failed one are not performed.
+    pub failure: Option<AdkError>,
+}
+
+impl BatchActuation {
+    /// The outputs of the actions performed and the error of the one that failed, if any.
+    pub fn new(outputs: Vec<ActuationOutput>, failure: Option<AdkError>) -> Self {
+        Self { outputs, failure }
+    }
+
+    /// Whether every action of the batch ran.
+    pub fn is_complete(&self) -> bool {
+        self.failure.is_none()
+    }
+}
+
 /// An environment that performs [`ComputerAction`]s: a virtual desktop, a remote desktop
 /// session, or a browser viewport.
 ///
@@ -322,18 +471,96 @@ pub trait ComputerActuator: Send + Sync {
     fn display_size(&self) -> Option<(u32, u32)>;
 
     /// Whether the actuator can perform actions of `kind`. Tools withhold the rest from the
-    /// model. Every kind but [`ComputerActionKind::Zoom`] by default.
+    /// model.
+    ///
+    /// By default every kind but [`ComputerActionKind::Zoom`] and the kinds added in 3.1
+    /// ([`DragPath`](ComputerActionKind::DragPath), [`ScrollBy`](ComputerActionKind::ScrollBy),
+    /// [`ExtraButton`](ComputerActionKind::ExtraButton),
+    /// [`MoveWith`](ComputerActionKind::MoveWith) and
+    /// [`ClickTarget`](ComputerActionKind::ClickTarget)), which an actuator offers only once it
+    /// performs them.
     fn supports(&self, kind: ComputerActionKind) -> bool {
-        kind != ComputerActionKind::Zoom
+        !matches!(
+            kind,
+            ComputerActionKind::Zoom
+                | ComputerActionKind::DragPath
+                | ComputerActionKind::ScrollBy
+                | ComputerActionKind::ExtraButton
+                | ComputerActionKind::MoveWith
+                | ComputerActionKind::ClickTarget
+        )
+    }
+
+    /// Whether the actuator can click `target` ([`ComputerAction::ClickTarget`]). Tools offer
+    /// element and text targets only when it can, and accessibility targets before pixels.
+    ///
+    /// By default only a [`ScreenTarget::Point`], and only when the actuator supports
+    /// [`ComputerActionKind::ClickTarget`].
+    fn supports_target(&self, target: &ScreenTarget) -> bool {
+        self.supports(ComputerActionKind::ClickTarget) && matches!(target, ScreenTarget::Point(_))
     }
 
     /// Performs one action.
     ///
     /// # Errors
     ///
-    /// Returns an error when the action cannot be performed: a coordinate outside the
-    /// display, an unknown key name, or a failure of the environment.
+    /// Returns an error when the action cannot be performed: a kind or target the actuator
+    /// does not support, a coordinate outside the display, an unknown key or modifier name, an
+    /// element that is no longer there, or a failure of the environment. An action that fails
+    /// this way changes nothing.
     async fn perform(&self, action: ComputerAction) -> Result<ActuationOutput>;
+
+    /// Performs `actions` in order and stops at the first that fails.
+    ///
+    /// The default performs each action with [`perform`](Self::perform). An environment with
+    /// a batch call of its own may override it, as long as it stops at the first failure and
+    /// reports the outputs before it.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{ActuationOutput, AdkError, ComputerAction, ComputerActuator, Result};
+    /// use async_trait::async_trait;
+    ///
+    /// /// Types text and refuses everything else.
+    /// struct Keyboard;
+    ///
+    /// #[async_trait]
+    /// impl ComputerActuator for Keyboard {
+    ///     fn display_size(&self) -> Option<(u32, u32)> {
+    ///         None
+    ///     }
+    ///
+    ///     async fn perform(&self, action: ComputerAction) -> Result<ActuationOutput> {
+    ///         match action {
+    ///             ComputerAction::Type { .. } => Ok(ActuationOutput::Done),
+    ///             other => Err(AdkError::tool(format!("cannot perform {:?}", other.kind()))),
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// # futures::executor::block_on(async {
+    /// let batch = Keyboard
+    ///     .perform_batch(vec![
+    ///         ComputerAction::Type { text: "hello".into() },
+    ///         ComputerAction::Screenshot,
+    ///         ComputerAction::Type { text: "never typed".into() },
+    ///     ])
+    ///     .await;
+    /// assert_eq!(batch.outputs, [ActuationOutput::Done]);
+    /// assert!(batch.failure.is_some());
+    /// # });
+    /// ```
+    async fn perform_batch(&self, actions: Vec<ComputerAction>) -> BatchActuation {
+        let mut outputs = Vec::with_capacity(actions.len());
+        for action in actions {
+            match self.perform(action).await {
+                Ok(output) => outputs.push(output),
+                Err(error) => return BatchActuation::new(outputs, Some(error)),
+            }
+        }
+        BatchActuation::new(outputs, None)
+    }
 }
 
 #[cfg(test)]
@@ -364,5 +591,130 @@ mod tests {
         let json = serde_json::to_value(&action).unwrap();
         assert_eq!(json["type"], "scroll");
         assert_eq!(serde_json::from_value::<ComputerAction>(json).unwrap(), action);
+    }
+
+    #[test]
+    fn targeted_actions_serialize_with_their_target() {
+        let click = ComputerAction::ClickTarget {
+            target: ScreenTarget::Text { label: "OK".into() },
+            button: MouseButton::Left,
+            count: 1,
+        };
+        let json = serde_json::to_value(&click).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "click_target",
+                "target": { "kind": "text", "label": "OK" },
+                "button": "left",
+                "count": 1
+            })
+        );
+        assert_eq!(serde_json::from_value::<ComputerAction>(json).unwrap(), click);
+
+        let back = ComputerAction::ExtraButton { button: ExtraMouseButton::Back, at: None };
+        let json = serde_json::to_value(&back).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "type": "extra_button", "button": "back", "at": null })
+        );
+        assert_eq!(serde_json::from_value::<ComputerAction>(json).unwrap(), back);
+
+        let point = ScreenTarget::Point(ScreenPoint::new(3, 4));
+        let json = serde_json::to_value(&point).unwrap();
+        assert_eq!(json, serde_json::json!({ "kind": "point", "x": 3, "y": 4 }));
+        assert_eq!(serde_json::from_value::<ScreenTarget>(json).unwrap(), point);
+    }
+
+    /// Performs what it supports and records it; refuses an unknown modifier, as the contract
+    /// asks.
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<ComputerAction>>);
+
+    #[async_trait]
+    impl ComputerActuator for Recorder {
+        fn display_size(&self) -> Option<(u32, u32)> {
+            Some((1280, 800))
+        }
+
+        async fn perform(&self, action: ComputerAction) -> Result<ActuationOutput> {
+            if !self.supports(action.kind()) {
+                return Err(AdkError::tool(format!("cannot perform {:?}", action.kind())));
+            }
+            if let ComputerAction::Click { modifiers, .. } = &action
+                && modifiers
+                    .iter()
+                    .any(|name| !["shift", "ctrl", "alt", "super"].contains(&name.as_str()))
+            {
+                return Err(AdkError::tool("unknown modifier"));
+            }
+            let output = match &action {
+                ComputerAction::Screenshot => ActuationOutput::Image(Screenshot {
+                    mime_type: "image/png".into(),
+                    data: Vec::new(),
+                    width: 1280,
+                    height: 800,
+                }),
+                _ => ActuationOutput::Done,
+            };
+            self.0.lock().unwrap().push(action);
+            Ok(output)
+        }
+    }
+
+    struct Harness(std::sync::Arc<Recorder>);
+
+    #[async_trait]
+    impl crate::conformance::ComputerActuatorHarness for Harness {
+        async fn open(&self) -> std::sync::Arc<dyn ComputerActuator> {
+            self.0.clone()
+        }
+
+        async fn effects(&self) -> usize {
+            self.0.0.lock().unwrap().iter().filter(|action| !action.kind().is_observation()).count()
+        }
+    }
+
+    crate::computer_actuator_conformance_tests! {
+        harness = Harness(std::sync::Arc::new(Recorder::default())),
+    }
+
+    #[test]
+    fn the_kinds_added_in_3_1_are_opt_in() {
+        let recorder = Recorder::default();
+        for kind in [
+            ComputerActionKind::Zoom,
+            ComputerActionKind::DragPath,
+            ComputerActionKind::ScrollBy,
+            ComputerActionKind::ExtraButton,
+            ComputerActionKind::MoveWith,
+            ComputerActionKind::ClickTarget,
+        ] {
+            assert!(!recorder.supports(kind), "{kind:?}");
+        }
+        assert!(recorder.supports(ComputerActionKind::Click));
+        assert!(!recorder.supports_target(&ScreenTarget::Point(ScreenPoint::new(1, 1))));
+    }
+
+    #[tokio::test]
+    async fn a_batch_reports_the_outputs_before_its_failure() {
+        let recorder = Recorder::default();
+        let batch = recorder
+            .perform_batch(vec![
+                ComputerAction::MoveTo { at: ScreenPoint::new(1, 1) },
+                ComputerAction::DragPath { path: Vec::new(), modifiers: Vec::new() },
+                ComputerAction::MoveTo { at: ScreenPoint::new(2, 2) },
+            ])
+            .await;
+
+        assert_eq!(batch.outputs, [ActuationOutput::Done]);
+        assert_eq!(
+            batch.failure.map(|error| error.message),
+            Some("cannot perform DragPath".to_string())
+        );
+        assert_eq!(
+            *recorder.0.lock().unwrap(),
+            [ComputerAction::MoveTo { at: ScreenPoint::new(1, 1) }]
+        );
     }
 }

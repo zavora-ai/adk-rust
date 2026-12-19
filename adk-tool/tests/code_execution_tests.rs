@@ -9,7 +9,8 @@
 
 use adk_code::{CodeTool, RustExecutor, RustExecutorConfig};
 use adk_core::{
-    CallbackContext, Content, EventActions, MemoryEntry, ReadonlyContext, Result, Tool, ToolContext,
+    CallbackContext, Content, EffectClass, EventActions, MemoryEntry, ReadonlyContext, Result,
+    Tool, ToolContext,
 };
 use adk_sandbox::ProcessBackend;
 use adk_tool::{FrontendCodeTool, JavaScriptCodeTool, MontyPythonCodeTool, PythonCodeTool};
@@ -247,6 +248,20 @@ fn test_all_tools_have_nonempty_descriptions() {
     ];
     for tool in &tools {
         assert!(!tool.description().is_empty(), "Tool '{}' has empty description", tool.name(),);
+    }
+}
+
+#[test]
+fn every_code_execution_tool_is_classed_execute() {
+    for selection in [
+        ToolSelection::Rust,
+        ToolSelection::JavaScript,
+        ToolSelection::Python,
+        ToolSelection::MontyPython,
+        ToolSelection::FrontendReact,
+    ] {
+        let tool = make_tool(selection);
+        assert_eq!(tool.effect_class(), EffectClass::Execute, "{}", tool.name());
     }
 }
 

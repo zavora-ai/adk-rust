@@ -22,6 +22,8 @@
 //! - [`ToolPolicy`] / [`DeclarativePolicy`] / [`authorize_tool_call`] - The governed tool execution path
 //! - [`GovernanceControl`] - Organisation-wide kill switch
 //! - [`RunBudget`] / [`SpendLedger`] / [`ActionLedger`] - Run limits, spend caps, and at-most-once tool calls
+//! - [`BudgetLedger`] / [`BudgetPath`] - Programme → batch → slot ceilings across processes, with
+//!   worst-case holds, create-only claims, held uncertain charges and reconciliation
 //! - [`Receipt`] / [`ReceiptSink`] - A record of every metered model call: models, tier, usage, cost
 //! - [`DecisionModel`] / [`DecisionRequest`] / [`DecisionResponse`] / [`DecisionProfile`] -
 //!   Named, bounded questions answered with probabilities, a typed confidence, a readout
@@ -31,6 +33,8 @@
 //!   keyed by model version and question-batch fingerprint, that mark low-confidence answers unsure
 //! - [`DecisionTurn`] / [`Receipted`] - One typed turn of structured output over any [`Llm`],
 //!   images in, repaired by the caller's validator within a budget, with a receipt per call
+//! - [`TurnJournal`] / [`TurnKey`] / [`TurnClaim`] - The model-turn journal: a journaled
+//!   [`DecisionTurn`] is claimed before its first call and replayed from its record, never re-sent
 //! - [`AgentId`] / [`AgentPrincipal`] / [`ActingContext`] / [`ActingConfig`] - Agent identity
 //! - [`LeaseStore`] / [`DurableRunStore`] / [`ScheduleStore`] / [`GovernanceStateStore`] -
 //!   Durable runtime contracts: fenced leases, the run queue, schedules, and freeze state
@@ -152,6 +156,9 @@ pub mod approval;
 pub mod audit_log;
 /// Run budgets: limits on model calls, tokens, cost, wall time, and tool calls.
 pub mod budget;
+/// The budget tree: programme → batch → slot ceilings with create-only claims, held uncertain
+/// charges and reconciliation.
+pub mod budget_tree;
 /// Callback type aliases for agent, model, and tool lifecycle hooks.
 pub mod callbacks;
 /// Time sources for stores whose behaviour depends on the current time.
@@ -180,6 +187,8 @@ pub mod decision_threshold;
 /// Typed decision turns: structured output over any model, images in, validator-driven
 /// repair, and a receipt for every call.
 pub mod decision_turn;
+/// Effect classes: what a tool does to the world, ordered by gravity.
+pub mod effect;
 pub mod egress;
 /// Unified structured error type and result alias.
 pub mod error;
@@ -257,6 +266,8 @@ pub mod tool;
 pub mod tool_concurrency;
 /// Function responses for tool calls that fail, are withheld, or carry undecodable arguments.
 pub mod tool_response;
+/// The model-turn journal: a paid model turn happens once, across retries and restarts.
+pub mod turn_journal;
 /// Content, Part, and multimodal data types.
 pub mod types;
 /// Vendor-neutral usage units and per-unit prices.
@@ -295,6 +306,12 @@ pub use budget::{
     BUDGET_LIMIT_KEY, BUDGET_RECORDED_KEY, BudgetExceeded, BudgetLimit, BudgetTracker, BudgetUsage,
     ModelCallMeter, RunBudget, budget_exceeded_event, generate_with_budget, meter_stream,
 };
+pub use budget_tree::{
+    BUDGET_CEILING_EXCEEDED_CODE, BudgetCeiling, BudgetCeilings, BudgetError, BudgetHold,
+    BudgetHoldState, BudgetLedger, BudgetPath, BudgetWindow, Charge, InMemoryBudgetLedger,
+    NodeUsage, ReconcileReport, SettledHold, SpendMirroredBudgetLedger, Statement, StatementLine,
+    UnexplainedLine, next_hold_state, reconcile_holds, worst_case_micro_usd,
+};
 pub use callbacks::{
     AfterAgentCallback, AfterModelCallback, AfterToolCallback, AfterToolCallbackFull,
     BaseEventsSummarizer, BeforeAgentCallback, BeforeModelCallback, BeforeModelResult,
@@ -303,8 +320,8 @@ pub use callbacks::{
 };
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use computer::{
-    ActuationOutput, ComputerAction, ComputerActionKind, ComputerActuator, MouseButton,
-    ScreenPoint, Screenshot, ScrollDirection,
+    ActuationOutput, BatchActuation, ComputerAction, ComputerActionKind, ComputerActuator,
+    ExtraMouseButton, MouseButton, ScreenPoint, ScreenTarget, Screenshot, ScrollDirection,
 };
 pub use context::{
     Artifacts, BUILTIN_TOOL_ORIGIN, BackpressurePolicy, BatchCall, CallbackContext,
@@ -335,9 +352,12 @@ pub use decision_threshold::{
     ThresholdedDecisionModel, apply_thresholds,
 };
 pub use decision_turn::{
+    DECISION_TURN_DIGEST_MISMATCH_CODE, DECISION_TURN_IN_FLIGHT_CODE,
     DECISION_TURN_INVALID_INPUT_CODE, DECISION_TURN_RECEIPTS_KEY, DECISION_TURN_REJECTED_CODE,
-    DECISION_TURN_TRUNCATED_CODE, DEFAULT_REPAIR_BUDGET, DecisionTurn, Receipted,
+    DECISION_TURN_REPLAY_UNREADABLE_CODE, DECISION_TURN_TRUNCATED_CODE,
+    DECISION_TURN_UNCERTAIN_CODE, DEFAULT_REPAIR_BUDGET, DecisionTurn, Receipted,
 };
+pub use effect::{EffectClass, UnknownEffectClass};
 pub use error::{
     AdkError, ErrorCategory, ErrorComponent, ErrorDetails, ErrorDiagnostics, Result, RetryHint,
     UPSTREAM_EXCERPT_BYTES, json_error_summary, upstream_excerpt,
@@ -446,6 +466,10 @@ pub use tool_response::{
     TOOL_RESULT_ERROR_CODE_KEY, TOOL_RESULT_STATUS_KEY, ToolResultScreen, ToolResultStatus,
     invalid_tool_arguments, invalid_tool_arguments_reason, result_blocked_response,
     result_withheld_response, screen_tool_result, tool_error_response,
+};
+pub use turn_journal::{
+    DEFAULT_TURN_LEASE, InMemoryTurnJournal, TurnClaim, TurnJournal, TurnKey, TurnOutcome,
+    TurnRecord,
 };
 pub use types::{
     BlobResourceContents, Content, EmbeddedResource, FileDataPart, FunctionResponseData,

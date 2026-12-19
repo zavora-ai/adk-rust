@@ -151,6 +151,10 @@ impl Tool for MontyPythonCodeTool {
         &["code:execute"]
     }
 
+    fn effect_class(&self) -> adk_core::EffectClass {
+        adk_core::EffectClass::Execute
+    }
+
     /// The schema is built from configuration: `reset` exists only in REPL
     /// mode, where it discards the persistent session before executing.
     fn parameters_schema(&self) -> Option<Value> {

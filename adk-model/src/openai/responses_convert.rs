@@ -1153,6 +1153,12 @@ fn build_request(
     if let Some(max_tool_calls) = max_tool_calls {
         builder.max_tool_calls(max_tool_calls);
     }
+    // An extension-only field; `apply_request_options` writes the cache key and end user.
+    if let Some(parallel) =
+        openai_ext.and_then(|o| o.get("parallel_tool_calls")).and_then(serde_json::Value::as_bool)
+    {
+        builder.parallel_tool_calls(parallel);
+    }
     if let Some(top_logprobs) = top_logprobs {
         builder.top_logprobs(top_logprobs);
     }

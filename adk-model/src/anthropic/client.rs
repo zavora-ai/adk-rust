@@ -45,12 +45,16 @@ pub struct AnthropicClient {
     pub(super) max_tokens: u32,
     retry_config: RetryConfig,
     request_adapter: Option<RequestAdapter>,
+    /// Supplies a fresh bearer token before each attempt, when set.
+    pub(super) token_provider: Option<Arc<dyn super::credentials::AnthropicTokenProvider>>,
     /// Latest rate-limit information from the most recent API response.
     latest_rate_limit: Arc<RwLock<RateLimitInfo>>,
     /// The tools each conversation started with, for inline tool changes.
     tool_ledgers: Arc<super::tool_changes::ToolLedgers>,
     /// The message thread each conversation can continue.
     threads: Arc<super::threads::Threads>,
+    /// Whether calls may run async: `None` follows the model's capability row.
+    async_tools: Option<bool>,
 }
 
 /// The identifier from `claude-` on, so a platform ID such as `anthropic.claude-sonnet-5-5`
@@ -275,6 +279,9 @@ impl AnthropicClient {
                 config.request_timeout_secs.unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECS),
             ))
             .map_err(|e| AdkError::model(format!("Failed to create Anthropic client: {e}")))?;
+        if let Some(version) = &config.api_version {
+            client = client.with_api_version(version.clone()).map_err(convert_anthropic_error)?;
+        }
 
         Ok(Self {
             client,
@@ -285,15 +292,147 @@ impl AnthropicClient {
             config,
             retry_config: RetryConfig::default(),
             request_adapter: None,
+            token_provider: None,
             latest_rate_limit: Arc::new(RwLock::new(RateLimitInfo::default())),
             tool_ledgers: Arc::default(),
             threads: Arc::default(),
+            async_tools: None,
         })
     }
 
     /// Create a client with just an API key (uses default model).
     pub fn from_api_key(api_key: impl Into<String>) -> Result<Self, AdkError> {
         Self::new(AnthropicConfig::new(api_key, crate::catalog::ANTHROPIC_DEFAULT))
+    }
+
+    /// Creates a client for `model` from the environment: `ANTHROPIC_API_KEY` when set,
+    /// otherwise `ANTHROPIC_AUTH_TOKEN`, sent as `Authorization: Bearer <token>`.
+    ///
+    /// `ANTHROPIC_BASE_URL` sets the endpoint, as for [`AnthropicClient::new`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InvalidInput` error with code `model.anthropic.missing_credentials` when
+    /// neither variable holds a value, and the errors of [`AnthropicClient::new`].
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_model::anthropic::AnthropicClient;
+    ///
+    /// let client = AnthropicClient::from_env("claude-sonnet-5-5")?;
+    /// # let _ = client;
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// ```
+    pub fn from_env(model: impl Into<String>) -> Result<Self, AdkError> {
+        let read = |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
+        if let Some(api_key) = read("ANTHROPIC_API_KEY") {
+            return Self::new(AnthropicConfig::new(api_key, model));
+        }
+        let Some(token) = read("ANTHROPIC_AUTH_TOKEN") else {
+            return Err(AdkError::new(
+                ErrorComponent::Model,
+                ErrorCategory::InvalidInput,
+                "model.anthropic.missing_credentials",
+                "neither ANTHROPIC_API_KEY nor ANTHROPIC_AUTH_TOKEN is set; set one, or pass \
+                 a key to AnthropicConfig::new",
+            )
+            .with_provider("anthropic"));
+        };
+        Self::new(AnthropicConfig::new(String::new(), model))?.with_auth_token(token)
+    }
+
+    /// Authenticates with a bearer token in place of the API key.
+    ///
+    /// Requests carry `Authorization: Bearer <token>` and no `x-api-key`. For a token that
+    /// expires, use [`with_token_provider`](Self::with_token_provider).
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InvalidInput` error when the token is empty or is not a valid header value.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_model::anthropic::{AnthropicClient, AnthropicConfig};
+    ///
+    /// let client = AnthropicClient::new(AnthropicConfig::new("", "claude-sonnet-5-5"))?
+    ///     .with_auth_token("oauth-access-token")?;
+    /// # let _ = client;
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// ```
+    pub fn with_auth_token(mut self, token: impl Into<String>) -> Result<Self, AdkError> {
+        self.client = self.client.with_auth_token(token).map_err(convert_anthropic_error)?;
+        Ok(self)
+    }
+
+    /// Asks `provider` for a bearer token before every HTTP attempt, retries included.
+    ///
+    /// Each Messages request, token count and prewarm then carries
+    /// `Authorization: Bearer <token>` in place of the API key. A request adapter runs after
+    /// the token is set and can still replace it. [`inner`](Self::inner) keeps the client's
+    /// own credentials.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use adk_core::AdkError;
+    /// use adk_model::anthropic::{AnthropicClient, AnthropicConfig, AnthropicTokenProvider};
+    /// use async_trait::async_trait;
+    ///
+    /// struct Fixed;
+    ///
+    /// #[async_trait]
+    /// impl AnthropicTokenProvider for Fixed {
+    ///     async fn token(&self) -> Result<String, AdkError> {
+    ///         Ok("oauth-access-token".to_string())
+    ///     }
+    /// }
+    ///
+    /// let client = AnthropicClient::new(AnthropicConfig::new("", "claude-sonnet-5-5"))?
+    ///     .with_token_provider(Arc::new(Fixed));
+    /// # let _ = client;
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// ```
+    #[must_use]
+    pub fn with_token_provider(
+        mut self,
+        provider: Arc<dyn super::credentials::AnthropicTokenProvider>,
+    ) -> Self {
+        self.token_provider = Some(provider);
+        self
+    }
+
+    /// Turns async tools on or off for this client.
+    ///
+    /// With async tools, a tool call the agent records as pending
+    /// ([`adk_core::PendingToolResult`]) goes out as a result with `status: "running"`, the
+    /// request declares the `wait_20261101` tool, and its result arrives later under the same
+    /// call ID. A `wait` call from the model ends the turn without running a tool: the late
+    /// result or the user's next message answers it.
+    ///
+    /// By default async tools follow the model's row in [`crate::catalog::capabilities`]:
+    /// on where it lists them as supported, once the history holds a pending result; off
+    /// elsewhere. `true` declares the wait tool from the first request and turns them on for
+    /// a model whose row is unknown; `false` turns them off. A model the row lists as
+    /// unsupported never takes them.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_model::anthropic::{AnthropicClient, AnthropicConfig};
+    ///
+    /// let client = AnthropicClient::new(AnthropicConfig::new("api-key", "claude-sonnet-5-5"))?
+    ///     .with_async_tools(true);
+    /// # let _ = client;
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// ```
+    #[must_use]
+    pub fn with_async_tools(mut self, enabled: bool) -> Self {
+        self.async_tools = Some(enabled);
+        self
     }
 
     /// Access the underlying `adk_anthropic::Anthropic` HTTP client.
@@ -335,6 +474,12 @@ impl AnthropicClient {
     /// ```
     #[must_use]
     pub fn with_default_headers(mut self, headers: adk_anthropic::HeaderMap) -> Self {
+        // The sampling guard reads the version the client sends.
+        if let Some(version) =
+            headers.get("anthropic-version").and_then(|value| value.to_str().ok())
+        {
+            self.config.api_version = Some(version.to_string());
+        }
         self.client = self.client.with_default_headers(headers);
         self
     }
@@ -435,6 +580,55 @@ impl AnthropicClient {
         self.latest_rate_limit.read().await.clone()
     }
 
+    /// Splits `extensions["anthropic"]["built_in_tools"]` into the tools
+    /// [`adk_anthropic::ToolUnionParam`] holds and the ones it does not model yet, which are
+    /// sent as given.
+    ///
+    /// # Errors
+    ///
+    /// Returns `model.anthropic.invalid_tool` for an entry `ToolUnionParam` cannot hold that
+    /// has neither a string `type` nor a string `name`, such as a bare string: no Anthropic
+    /// tool lacks both.
+    pub(super) fn built_in_tools(
+        request: &LlmRequest,
+    ) -> Result<(Vec<adk_anthropic::ToolUnionParam>, Vec<serde_json::Value>), AdkError> {
+        let mut modelled = Vec::new();
+        let mut unmodelled = Vec::new();
+        let Some(entries) = request
+            .config
+            .as_ref()
+            .and_then(|config| config.extensions.get("anthropic"))
+            .and_then(|anthropic| anthropic.get("built_in_tools"))
+            .and_then(serde_json::Value::as_array)
+        else {
+            return Ok((modelled, unmodelled));
+        };
+        for (index, entry) in entries.iter().enumerate() {
+            match serde_json::from_value::<adk_anthropic::ToolUnionParam>(entry.clone()) {
+                Ok(tool) => modelled.push(tool),
+                Err(_)
+                    if entry.get("type").is_some_and(serde_json::Value::is_string)
+                        || entry.get("name").is_some_and(serde_json::Value::is_string) =>
+                {
+                    unmodelled.push(entry.clone());
+                }
+                Err(error) => {
+                    return Err(AdkError::new(
+                        ErrorComponent::Model,
+                        ErrorCategory::InvalidInput,
+                        "model.anthropic.invalid_tool",
+                        format!(
+                            "Anthropic built-in tool at index {index} is not a tool definition: \
+                             {error}; give a JSON object with the tool's `type` and `name`"
+                        ),
+                    )
+                    .with_provider("anthropic"));
+                }
+            }
+        }
+        Ok((modelled, unmodelled))
+    }
+
     pub(super) fn build_message_params(
         model: &str,
         max_tokens: u32,
@@ -470,6 +664,33 @@ impl AnthropicClient {
                 )
                 .with_provider("anthropic"));
             }
+        }
+        // From `2026-10-21` the API rejects sampling parameters on every model.
+        let version_rejects_sampling =
+            anthropic_config.api_version.as_deref().map(str::trim).is_some_and(|version| {
+                let bytes = version.as_bytes();
+                bytes.len() == 10
+                    && bytes.iter().enumerate().all(|(index, byte)| match index {
+                        4 | 7 => *byte == b'-',
+                        _ => byte.is_ascii_digit(),
+                    })
+                    && version >= "2026-10-21"
+            });
+        if version_rejects_sampling
+            && request.config.as_ref().is_some_and(|config| {
+                config.temperature.is_some() || config.top_p.is_some() || config.top_k.is_some()
+            })
+        {
+            let version = anthropic_config.api_version.as_deref().unwrap_or_default();
+            return Err(AdkError::new(
+                ErrorComponent::Model,
+                ErrorCategory::InvalidInput,
+                "model.anthropic.sampling_unsupported",
+                format!(
+                    "anthropic-version {version} rejects temperature, top_p and top_k on every model; remove the sampling parameters, or set an earlier version with AnthropicConfig::with_api_version"
+                ),
+            )
+            .with_provider("anthropic"));
         }
         if anthropic_config.fast_mode && !Self::supports_fast_mode(model) {
             return Err(AdkError::new(
@@ -520,31 +741,10 @@ impl AnthropicClient {
             }
         };
 
-        // Read extensions["anthropic"]["built_in_tools"] → append to tools array
+        // The built-in tools `ToolUnionParam` holds join the typed tools; the others are
+        // appended to the body when it is sent (`send_unary`, `open_stream`).
         let config = request.config.as_ref();
-        let anthropic_ext =
-            config.and_then(|c| c.extensions.get("anthropic")).and_then(|v| v.as_object());
-        if let Some(built_in_tools) = anthropic_ext.and_then(|o| o.get("built_in_tools"))
-            && let Some(arr) = built_in_tools.as_array()
-        {
-            for (index, tool_value) in arr.iter().enumerate() {
-                let tool = serde_json::from_value::<adk_anthropic::ToolUnionParam>(
-                        tool_value.clone(),
-                    )
-                    .map_err(|error| {
-                        AdkError::new(
-                            ErrorComponent::Model,
-                            ErrorCategory::InvalidInput,
-                            "model.anthropic.invalid_tool",
-                            format!(
-                                "failed to deserialize Anthropic built-in tool at index {index}: {error}"
-                            ),
-                        )
-                        .with_provider("anthropic")
-                    })?;
-                tools.push(tool);
-            }
-        }
+        tools.extend(Self::built_in_tools(request)?.0);
         // Computer and browser use take the form this model accepts, and the history's
         // member calls and results follow that form.
         super::toolsets::resolve_for_model(model, &mut tools)?;
@@ -591,7 +791,7 @@ impl AnthropicClient {
         let (thinking, effort) = Self::request_posture(model, request, anthropic_config);
 
         // Requirement 7.3: Force temperature to 1.0 when thinking is enabled
-        let temperature = if Self::rejects_sampling(model) {
+        let temperature = if Self::rejects_sampling(model) || version_rejects_sampling {
             None
         } else if thinking.is_some() {
             Some(1.0)
@@ -726,25 +926,55 @@ fn keep_compaction_block_first(messages: &mut [adk_anthropic::MessageParam]) {
     }
 }
 
-/// Sends `params` and waits for the whole message, through `adapter` when one is set.
-async fn send_unary(
-    client: &Anthropic,
-    params: adk_anthropic::MessageCreateParams,
-    adapter: Option<&RequestAdapter>,
-) -> Result<adk_anthropic::Message, AdkError> {
-    match adapter {
-        Some(adapter) => {
-            let (params, headers) = super::request::prepare(client, params, adapter)?;
-            client.send_with_headers(params, headers).await.map_err(convert_anthropic_error)
+/// Gives `params` the async tool shape when the model and `setting` call for it, and returns
+/// the adapter that marks running results ahead of `user_adapter`; `None` leaves async tools
+/// out of the request.
+fn shape_async_tools(
+    model: &str,
+    setting: Option<bool>,
+    request: &LlmRequest,
+    params: &mut adk_anthropic::MessageCreateParams,
+    unmodelled_tools: &mut Vec<serde_json::Value>,
+    user_adapter: Option<&RequestAdapter>,
+) -> Result<Option<RequestAdapter>, AdkError> {
+    match super::async_tools::plan(claude_id(model), setting, request, unmodelled_tools)? {
+        Some(mut state) => {
+            state.prepare_messages(&mut params.messages);
+            state.check_compaction(params)?;
+            Ok(Some(state.adapter(user_adapter)))
         }
-        None => client.send(params).await.map_err(convert_anthropic_error),
+        None => {
+            if super::async_tools::drop_wait_calls(request, &mut params.messages) {
+                merge_consecutive_messages(&mut params.messages);
+            }
+            Ok(None)
+        }
     }
 }
 
-/// The SSE events of `params`, through `adapter` when one is set.
+/// Sends `params` with `unmodelled_tools` appended and waits for the whole message, through
+/// `adapter` when one is set.
+async fn send_unary(
+    client: &Anthropic,
+    params: adk_anthropic::MessageCreateParams,
+    unmodelled_tools: &[serde_json::Value],
+    adapter: Option<&RequestAdapter>,
+) -> Result<adk_anthropic::Message, AdkError> {
+    use super::request::Outgoing;
+    let sent = match super::request::prepare(client, &params, unmodelled_tools, adapter)? {
+        Outgoing::Built => client.send(params).await,
+        Outgoing::Typed(params, headers) => client.send_with_headers(*params, headers).await,
+        Outgoing::Raw(body, headers) => client.send_raw_with_headers(body, headers).await,
+    };
+    sent.map_err(convert_anthropic_error)
+}
+
+/// The SSE events of `params` with `unmodelled_tools` appended, through `adapter` when one
+/// is set.
 async fn open_stream(
     client: &Anthropic,
     params: &adk_anthropic::MessageCreateParams,
+    unmodelled_tools: &[serde_json::Value],
     adapter: Option<&RequestAdapter>,
 ) -> Result<
     futures::stream::BoxStream<
@@ -753,21 +983,17 @@ async fn open_stream(
     >,
     AdkError,
 > {
-    match adapter {
-        Some(adapter) => {
-            let (params, headers) = super::request::prepare(client, params.clone(), adapter)?;
-            client
-                .stream_with_headers(&params, headers)
-                .await
-                .map(|events| events.boxed())
-                .map_err(convert_anthropic_error)
+    use super::request::Outgoing;
+    let opened = match super::request::prepare(client, params, unmodelled_tools, adapter)? {
+        Outgoing::Built => client.stream(params).await.map(StreamExt::boxed),
+        Outgoing::Typed(params, headers) => {
+            client.stream_with_headers(&params, headers).await.map(StreamExt::boxed)
         }
-        None => client
-            .stream(params)
-            .await
-            .map(|events| events.boxed())
-            .map_err(convert_anthropic_error),
-    }
+        Outgoing::Raw(body, headers) => {
+            client.stream_raw_with_headers(body, headers).await.map(StreamExt::boxed)
+        }
+    };
+    opened.map_err(convert_anthropic_error)
 }
 
 /// Whether `error` is the API refusing a thread request before the model ran: the thread
@@ -1101,7 +1327,11 @@ impl Llm for AnthropicClient {
     /// Opens the pooled connections of the request and stream clients with a `GET
     /// /v1/models` each; no tokens are spent.
     async fn prewarm(&self) -> Result<(), AdkError> {
-        self.inner().prewarm().await.map_err(convert_anthropic_error)
+        super::credentials::authorize(&self.client, self.token_provider.as_deref())
+            .await?
+            .prewarm()
+            .await
+            .map_err(convert_anthropic_error)
     }
 
     #[tracing::instrument(
@@ -1132,37 +1362,46 @@ impl Llm for AnthropicClient {
         let request_for_retry = request.clone();
         let anthropic_config = self.config.clone();
         let request_adapter = self.request_adapter.clone();
+        let token_provider = self.token_provider.clone();
         let tool_ledgers = self.inline_tool_ledgers();
         let threads = self.thread_store();
+        let async_setting = self.async_tools;
 
         let response_stream = try_stream! {
             if stream {
                 // Streaming mode
                 let client_ref = &client;
                 let model_ref = model.as_str();
-                let (event_stream, plan, forms) = execute_with_retry(&retry_config, is_retryable_model_error, || {
+                let (event_stream, plan, forms, holds_waits) = execute_with_retry(&retry_config, is_retryable_model_error, || {
                     let request = request_for_retry.clone();
                     let cfg = &anthropic_config;
-                    let adapter = request_adapter.as_ref();
+                    let user_adapter = request_adapter.as_ref();
+                    let provider = token_provider.as_deref();
                     let ledgers = tool_ledgers.as_deref();
                     let threads = threads.as_deref();
                     async move {
                         let mut params = Self::build_message_params(model_ref, max_tokens, &request, cfg)?;
+                        let mut unmodelled_tools = Self::built_in_tools(&request)?.1;
+                        let async_adapter = shape_async_tools(model_ref, async_setting, &request, &mut params, &mut unmodelled_tools, user_adapter)?;
+                        let holds_waits = async_adapter.is_some();
+                        let adapter = async_adapter.as_ref().or(user_adapter);
+                        let client = super::credentials::authorize(client_ref, provider).await?;
+                        let client_ref = client.as_ref();
                         params.stream = true;
                         let forms = super::toolsets::ToolsetForms::of(params.tools.as_deref().unwrap_or_default());
                         if let Some(ledgers) = ledgers {
                             ledgers.apply(&mut params);
                         }
                         let plan = threads.and_then(|threads| threads.prepare(&mut params));
-                        match open_stream(client_ref, &params, adapter).await {
-                            Ok(events) => Ok((events, plan, forms)),
+                        match open_stream(client_ref, &params, &unmodelled_tools, adapter).await {
+                            Ok(events) => Ok((events, plan, forms, holds_waits)),
                             Err(error) => match (plan, threads) {
                                 (Some(plan), Some(threads)) if thread_refused(&error) => {
                                     if !plan.continues {
                                         threads.unthread(&plan);
                                     }
-                                    let events = open_stream(client_ref, &plan.unthreaded(), adapter).await?;
-                                    Ok((events, None, forms))
+                                    let events = open_stream(client_ref, &plan.unthreaded(), &unmodelled_tools, adapter).await?;
+                                    Ok((events, None, forms, holds_waits))
                                 }
                                 _ => Err(error),
                             },
@@ -1182,7 +1421,10 @@ impl Llm for AnthropicClient {
                 });
                 let mut responses = super::streaming::responses(event_stream, forms);
                 while let Some(response) = responses.next().await {
-                    let response = response?;
+                    let mut response = response?;
+                    if holds_waits {
+                        super::async_tools::hold_wait_calls(&mut response);
+                    }
                     // Recorded before the complete turn is yielded: a caller stops reading once
                     // it has the final turn.
                     if !response.partial
@@ -1201,14 +1443,21 @@ impl Llm for AnthropicClient {
                 // Non-streaming mode
                 let client_ref = &client;
                 let model_ref = model.as_str();
-                let (message, plan, forms) = execute_with_retry(&retry_config, is_retryable_model_error, || {
+                let (message, plan, forms, holds_waits) = execute_with_retry(&retry_config, is_retryable_model_error, || {
                     let request = request_for_retry.clone();
                     let cfg = &anthropic_config;
-                    let adapter = request_adapter.as_ref();
+                    let user_adapter = request_adapter.as_ref();
+                    let provider = token_provider.as_deref();
                     let ledgers = tool_ledgers.as_deref();
                     let threads = threads.as_deref();
                     async move {
                         let mut params = Self::build_message_params(model_ref, max_tokens, &request, cfg)?;
+                        let mut unmodelled_tools = Self::built_in_tools(&request)?.1;
+                        let async_adapter = shape_async_tools(model_ref, async_setting, &request, &mut params, &mut unmodelled_tools, user_adapter)?;
+                        let holds_waits = async_adapter.is_some();
+                        let adapter = async_adapter.as_ref().or(user_adapter);
+                        let client = super::credentials::authorize(client_ref, provider).await?;
+                        let client_ref = client.as_ref();
                         let forms = super::toolsets::ToolsetForms::of(params.tools.as_deref().unwrap_or_default());
                         // A compaction request remembers its tools for the conversation that
                         // continues from the summary.
@@ -1225,7 +1474,7 @@ impl Llm for AnthropicClient {
                             None => None,
                         };
                         let plan = threads.and_then(|threads| threads.prepare(&mut params));
-                        let (message, plan) = match send_unary(client_ref, params, adapter).await {
+                        let (message, plan) = match send_unary(client_ref, params, &unmodelled_tools, adapter).await {
                             Ok(message) => (message, plan),
                             Err(error) => match (plan, threads) {
                                 // A thread error comes before the model runs and uses no tokens;
@@ -1234,7 +1483,7 @@ impl Llm for AnthropicClient {
                                     if !plan.continues {
                                         threads.unthread(&plan);
                                     }
-                                    (send_unary(client_ref, plan.unthreaded(), adapter).await?, None)
+                                    (send_unary(client_ref, plan.unthreaded(), &unmodelled_tools, adapter).await?, None)
                                 }
                                 _ => return Err(error),
                             },
@@ -1244,7 +1493,7 @@ impl Llm for AnthropicClient {
                         {
                             ledgers.continue_after(&sent.model, &sent, block, tools);
                         }
-                        Ok((message, plan, forms))
+                        Ok((message, plan, forms, holds_waits))
                     }
                 })
                 .await?;
@@ -1257,7 +1506,10 @@ impl Llm for AnthropicClient {
                 // the actual `request-id` header value.
                 Span::current().record("anthropic.request_id", message.id.as_str());
 
-                let response = convert::from_anthropic_message(&message, forms).0;
+                let mut response = convert::from_anthropic_message(&message, forms).0;
+                if holds_waits {
+                    super::async_tools::hold_wait_calls(&mut response);
+                }
                 if let (Some(threads), Some(plan)) = (&threads, plan) {
                     record_thread(threads, &plan, &message.id, &response, anthropic_config.prompt_caching, forms);
                 }
@@ -1608,6 +1860,56 @@ mod tests {
         assert!(native("claude-haiku-4-5", None).is_none());
         assert!(native("claude-sonnet-5-5", Some("https://api.anthropic.com")).is_some());
         assert!(native("claude-sonnet-5-5", Some("https://api.deepseek.com/anthropic")).is_none());
+    }
+
+    #[test]
+    fn api_version_2026_10_21_refuses_sampling_on_every_model() {
+        let mut request = make_request(vec![Content::new("user").with_text("hello")]);
+        request.config =
+            Some(GenerateContentConfig { temperature: Some(0.5), ..Default::default() });
+        let current = AnthropicConfig::default().with_api_version("2026-10-21");
+
+        let error =
+            AnthropicClient::build_message_params("claude-haiku-4-5", 4096, &request, &current)
+                .expect_err("2026-10-21 rejects sampling on every model");
+        assert_eq!(error.code, "model.anthropic.sampling_unsupported");
+        assert_eq!(error.category, ErrorCategory::InvalidInput);
+
+        for version in ["2023-06-01", "fixture-version"] {
+            let params = AnthropicClient::build_message_params(
+                "claude-haiku-4-5",
+                4096,
+                &request,
+                &AnthropicConfig::default().with_api_version(version),
+            )
+            .expect("earlier versions take sampling on Claude Haiku 4.5");
+            assert_eq!(params.temperature, Some(0.5), "{version}");
+        }
+
+        // Budget thinking otherwise sends temperature 1.0; this version takes none.
+        let request = make_request(vec![Content::new("user").with_text("hello")]);
+        let thinking =
+            current.with_thinking_mode(super::super::ThinkingMode::Enabled { budget_tokens: 1024 });
+        let params =
+            AnthropicClient::build_message_params("claude-haiku-4-5", 4096, &request, &thinking)
+                .unwrap();
+        assert_eq!(params.temperature, None);
+    }
+
+    #[test]
+    fn the_configured_api_version_reaches_the_client_and_its_header_reaches_the_guard() {
+        let client = AnthropicClient::new(
+            AnthropicConfig::new("test-key", "claude-haiku-4-5").with_api_version("2026-10-21"),
+        )
+        .unwrap();
+        assert_eq!(client.inner().default_headers_for_request()["anthropic-version"], "2026-10-21");
+
+        let mut headers = adk_anthropic::HeaderMap::new();
+        headers.insert("anthropic-version", adk_anthropic::HeaderValue::from_static("2026-10-21"));
+        let client = AnthropicClient::new(AnthropicConfig::new("test-key", "claude-haiku-4-5"))
+            .unwrap()
+            .with_default_headers(headers);
+        assert_eq!(client.anthropic_config().api_version.as_deref(), Some("2026-10-21"));
     }
 
     #[test]
@@ -2283,30 +2585,56 @@ mod tests {
     }
 
     #[test]
-    fn test_invalid_extension_builtin_tool_returns_error() {
+    fn an_entry_that_is_no_tool_definition_returns_invalid_tool() {
+        for entry in [serde_json::json!("web_search"), serde_json::json!({"max_uses": 1})] {
+            let mut request = make_request(vec![]);
+            let mut extensions = serde_json::Map::new();
+            extensions
+                .insert("anthropic".to_string(), serde_json::json!({ "built_in_tools": [entry] }));
+            request.config = Some(GenerateContentConfig { extensions, ..Default::default() });
+
+            let error = AnthropicClient::build_message_params(
+                "claude-sonnet-5-5",
+                4096,
+                &request,
+                &AnthropicConfig::default(),
+            )
+            .expect_err("an entry with neither type nor name should fail");
+
+            assert_eq!(error.code, "model.anthropic.invalid_tool");
+        }
+    }
+
+    #[test]
+    fn a_tool_the_typed_parameters_cannot_hold_is_kept_apart_as_json() {
+        let unmodelled = serde_json::json!({"type": "unsupported_tool_20270101", "name": "later"});
         let mut request = make_request(vec![]);
         let mut extensions = serde_json::Map::new();
         extensions.insert(
             "anthropic".to_string(),
             serde_json::json!({
                 "built_in_tools": [
-                    {
-                        "type": "unsupported_tool_00000000"
-                    }
+                    unmodelled.clone(),
+                    {"type": "web_search_20260209", "name": "web_search"}
                 ]
             }),
         );
         request.config = Some(GenerateContentConfig { extensions, ..Default::default() });
 
-        let error = AnthropicClient::build_message_params(
-            "claude-sonnet-4-5-20250929",
+        let params = AnthropicClient::build_message_params(
+            "claude-sonnet-5-5",
             4096,
             &request,
             &AnthropicConfig::default(),
         )
-        .expect_err("invalid built-in tool should fail");
-
-        assert_eq!(error.code, "model.anthropic.invalid_tool");
+        .expect("an unmodelled tool does not fail the request");
+        assert_eq!(
+            params.tools,
+            Some(vec![adk_anthropic::ToolUnionParam::WebSearch20260209(
+                adk_anthropic::WebSearchTool20260209::new()
+            )])
+        );
+        assert_eq!(AnthropicClient::built_in_tools(&request).unwrap().1, vec![unmodelled]);
     }
 
     /// Requirement 3.3: Ping events are treated as keep-alive no-ops and don't produce

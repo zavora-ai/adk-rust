@@ -195,12 +195,15 @@ pub fn content_to_message(
             // Server-side tool parts: convert back to Anthropic types when possible
             // Provider-executed blocks are assistant content; in any other turn they are input
             // the model never produced.
+            // A wait call the client held replays as the model's `tool_use`.
             Part::ServerToolCall { server_tool_call } if role == MessageRole::Assistant => {
-                serde_json::from_value::<adk_anthropic::ServerToolUseBlock>(
-                    server_tool_call.clone(),
-                )
-                .ok()
-                .map(ContentBlock::ServerToolUse)
+                super::async_tools::wait_call_block(part).or_else(|| {
+                    serde_json::from_value::<adk_anthropic::ServerToolUseBlock>(
+                        server_tool_call.clone(),
+                    )
+                    .ok()
+                    .map(ContentBlock::ServerToolUse)
+                })
             }
             // Results keep their `type`, so every server tool result kind converts back.
             Part::ServerToolResponse { server_tool_response } if role == MessageRole::Assistant => {

@@ -4,9 +4,8 @@
 //!
 //! | Model | Description | Thinking |
 //! |-------|-------------|----------|
-//! | `deepseek-v4-pro` | Strongest reasoning, thinking enabled by default | Yes |
-//! | `deepseek-flash` | Fast, cost-efficient, vision-capable | Optional |
-//! | `deepseek-v4-pro` | Strongest reasoning | Yes |
+//! | `deepseek-flash` | Default; fast, cost-efficient, vision-capable | On by default; effort `none` turns it off |
+//! | `deepseek-v4-pro` | Strongest reasoning, text only | On by default; effort `none` turns it off |
 //!
 //! # Features
 //!
@@ -18,11 +17,23 @@
 //!   `deepseek-flash`, images a tool returns stay in its `tool` message
 //! - **Strict Tool Mode** (beta): Model strictly follows JSON schema for tool args
 //! - **Streaming**: Real-time streaming responses with reasoning chunks
+//! - **Request options**: `safety_check` ([`DeepSeekClient::with_safety_check`] or
+//!   `extensions["deepseek"]["safety_check"]`), `user_id` from `RequestOptions::end_user`,
+//!   `tool_choice` from `RequestOptions::tool_choice` (a forced choice is refused in thinking
+//!   mode, which DeepSeek answers with HTTP 400), and `title` through
+//!   `extensions["deepseek"]["title"]`, returned in `provider_metadata["deepseek"]["title"]`
 //! - **Prefix Caching**: Automatic disk-based KV cache (server-side, zero config)
 //! - **JSON Output**: `GenerateContentConfig::response_schema` turns on DeepSeek's
-//!   JSON Output (`response_format: {"type": "json_object"}`), which guarantees
-//!   syntactically valid JSON. DeepSeek has no `json_schema` mode, so the schema
-//!   itself is enforced by the agent's validation rather than by the provider
+//!   JSON Output (`response_format: {"type": "json_object"}`). Chat Completions has no
+//!   `json_schema` mode, so the schema itself is enforced by the agent's validation; a reply
+//!   DeepSeek blanked, which it sends in place of invalid JSON, fails with the retryable
+//!   `model.deepseek.blank_json_output`. For schema enforcement by the provider, use
+//!   `OpenAIResponsesClient` (feature `openai`) on `https://api.deepseek.com`, which sends the
+//!   schema as `text.format: {"type": "json_schema"}`
+//! - **Discovery**: [`DeepSeekClient::list_models`] reads `/models` (limits, modalities,
+//!   effort levels) and [`DeepSeekClient::balance`] reads `/user/balance`
+//! - **Files**: [`DeepSeekFiles`] uploads, lists, retrieves and deletes files; a
+//!   `Part::FileData` whose `file_uri` is a file ID (`file-…`) is sent by reference
 //! - **Anthropic API**: Compatible endpoint at `https://api.deepseek.com/anthropic`
 //!
 //! # V4 Quick Start
@@ -113,9 +124,16 @@
 mod client;
 mod config;
 mod convert;
+mod discovery;
+mod files;
 
 pub use client::DeepSeekClient;
 pub use config::{
     DEEPSEEK_ANTHROPIC_API_BASE, DEEPSEEK_API_BASE, DEEPSEEK_BETA_API_BASE, DeepSeekConfig,
-    DeepSeekEffort, ReasoningEffort, ThinkingMode,
+    DeepSeekEffort, DeepSeekSafety, ReasoningEffort, ThinkingMode,
 };
+pub use discovery::{
+    DeepSeekApiCapabilities, DeepSeekBalance, DeepSeekBalanceInfo, DeepSeekEffortInfo,
+    DeepSeekMessagesCapabilities, DeepSeekModelInfo,
+};
+pub use files::{DeepSeekFile, DeepSeekFilePurpose, DeepSeekFiles};

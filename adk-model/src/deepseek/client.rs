@@ -5,14 +5,14 @@
 //! `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` models were retired on 2026-09-10;
 //! their names are still accepted and served by `deepseek-flash`.
 
-use super::config::{DeepSeekConfig, DeepSeekEffort, ThinkingMode};
+use super::config::{DeepSeekConfig, DeepSeekEffort, DeepSeekSafety, ThinkingMode};
 use super::convert::{
     self, ChatCompletionRequest, ChatCompletionResponse, ResponseFormat, ThinkingConfig,
 };
 use crate::retry::{RetryConfig, execute_with_retry, is_retryable_model_error};
 use adk_core::{
     AdkError, EffortLevel, EffortPolicy, ErrorCategory, ErrorComponent, GenericSchemaAdapter, Llm,
-    LlmRequest, LlmResponse, LlmResponseStream, Part, RequestOptions, SchemaAdapter,
+    LlmRequest, LlmResponse, LlmResponseStream, Part, RequestOptions, SchemaAdapter, ToolChoice,
 };
 use async_stream::try_stream;
 use async_trait::async_trait;
@@ -31,6 +31,22 @@ const STREAM_ERROR: &str = "model.deepseek.stream_error";
 const INSUFFICIENT_RESOURCES: &str = "model.deepseek.insufficient_system_resource";
 /// Request effort the API has no level for, refused under `EffortPolicy::Refuse`.
 const EFFORT_UNSUPPORTED: &str = "model.deepseek.effort_unsupported";
+/// A forced `tool_choice` in thinking mode, which DeepSeek answers with HTTP 400.
+const TOOL_CHOICE_IN_THINKING: &str = "model.deepseek.tool_choice_in_thinking_mode";
+/// A `tool_choice` DeepSeek cannot express, or one naming an undeclared tool.
+const TOOL_CHOICE_UNSUPPORTED: &str = "model.deepseek.tool_choice_unsupported";
+/// A JSON Output reply DeepSeek blanked: it replaces invalid JSON with spaces.
+const BLANK_JSON_OUTPUT: &str = "model.deepseek.blank_json_output";
+/// An end-user identifier DeepSeek's `user_id` does not accept.
+const INVALID_USER_ID: &str = "model.deepseek.invalid_user_id";
+/// The longest `user_id` DeepSeek accepts, in bytes.
+const MAX_USER_ID_BYTES: usize = 512;
+
+/// An `InvalidInput` error with `code`, refused before sending.
+fn refused(code: &'static str, message: String) -> AdkError {
+    AdkError::new(ErrorComponent::Model, ErrorCategory::InvalidInput, code, message)
+        .with_provider("deepseek")
+}
 
 /// Adds the usage DeepSeek reported for a failed generation to `error`, priced from the
 /// catalog, so a run meters what DeepSeek billed for it.
@@ -65,6 +81,22 @@ fn insufficient_resources(usage: Option<&Value>, model: &str) -> AdkError {
     with_billed_usage(error, usage, model)
 }
 
+/// A JSON Output reply that came back blank, with `finish_reason: "stop"`. DeepSeek replaces
+/// JSON it could not complete with spaces, so the call is retryable; the error carries the
+/// usage DeepSeek billed for it.
+fn blank_json_output(usage: Option<&Value>, model: &str) -> AdkError {
+    let error = AdkError::new(
+        ErrorComponent::Model,
+        ErrorCategory::Unavailable,
+        BLANK_JSON_OUTPUT,
+        "DeepSeek returned blank content for a JSON Output request (response_format \
+         json_object), which it sends in place of invalid JSON; retry the request, or use \
+         OpenAIResponsesClient on https://api.deepseek.com for json_schema enforcement",
+    )
+    .with_provider("deepseek");
+    with_billed_usage(error, usage, model)
+}
+
 /// DeepSeek client for V4 and legacy models.
 ///
 /// # V4 Models
@@ -93,10 +125,11 @@ fn insufficient_resources(usage: Option<&Value>, model: &str) -> AdkError {
 /// let reasoner = DeepSeekClient::reasoner("api-key")?;
 /// ```
 pub struct DeepSeekClient {
-    client: Client,
-    config: DeepSeekConfig,
+    pub(super) client: Client,
+    pub(super) config: DeepSeekConfig,
     retry_config: RetryConfig,
     effort: Option<DeepSeekEffort>,
+    safety: Option<DeepSeekSafety>,
 }
 
 impl DeepSeekClient {
@@ -109,7 +142,13 @@ impl DeepSeekClient {
             .build()
             .map_err(|e| AdkError::model(format!("failed to create HTTP client: {e}")))?;
 
-        Ok(Self { client, config, retry_config: RetryConfig::default(), effort: None })
+        Ok(Self {
+            client,
+            config,
+            retry_config: RetryConfig::default(),
+            effort: None,
+            safety: None,
+        })
     }
 
     /// Sets the reasoning effort of every call on DeepSeek's own scale.
@@ -132,6 +171,29 @@ impl DeepSeekClient {
     #[must_use]
     pub fn with_effort(mut self, effort: DeepSeekEffort) -> Self {
         self.effort = Some(effort);
+        self
+    }
+
+    /// Turns on DeepSeek's `safety_check` risk control for every call at `level`.
+    ///
+    /// A reply the check blocks finishes with `FinishReason::Safety` and DeepSeek's `refusal`
+    /// text in `LlmResponse::error_message`; an input it blocks fails with HTTP 400. A request's
+    /// `extensions["deepseek"]["safety_check"]` (`"low"`, `"high"` or the wire object) wins for
+    /// that call.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_model::deepseek::{DeepSeekClient, DeepSeekConfig, DeepSeekSafety};
+    ///
+    /// let client = DeepSeekClient::new(DeepSeekConfig::v4_flash("sk-key"))?
+    ///     .with_safety_check(DeepSeekSafety::High);
+    /// # let _ = client;
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// ```
+    #[must_use]
+    pub fn with_safety_check(mut self, level: DeepSeekSafety) -> Self {
+        self.safety = Some(level);
         self
     }
 
@@ -215,9 +277,12 @@ impl DeepSeekClient {
     ///
     /// Returns `model.unsupported_config` when the config sets `seed`, which DeepSeek does not
     /// accept, or `top_logprobs`, whose results this client does not return;
-    /// `request_options.invalid` when `extensions["adk"]` does not parse; and
+    /// `request_options.invalid` when `extensions["adk"]` does not parse;
     /// `model.deepseek.effort_unsupported` when the request's effort has no DeepSeek level
-    /// and its `EffortPolicy` is `Refuse`.
+    /// and its `EffortPolicy` is `Refuse`; `model.deepseek.tool_choice_in_thinking_mode` for a
+    /// forced tool choice while thinking is on; `model.deepseek.tool_choice_unsupported` for a
+    /// tool choice naming an undeclared tool; and `model.deepseek.invalid_user_id` for an end
+    /// user DeepSeek's `user_id` does not accept.
     fn build_request(
         &self,
         request: &LlmRequest,
@@ -254,11 +319,10 @@ impl DeepSeekClient {
             .flat_map(|content| convert::content_to_messages(content, images_beyond_user))
             .collect();
 
-        // DeepSeek's structured-output contract is JSON Output: `response_format`
-        // accepts only `{"type": "json_object"}` — there is no `json_schema` mode —
-        // and the API requires the word "json" to appear in the system or user
-        // prompt, otherwise it can return empty content.
-        // https://api-docs.deepseek.com/guides/json_mode
+        // Chat Completions' structured-output contract is JSON Output: `response_format`
+        // accepts only `{"type": "json_object"}` (`json_schema` is on the Responses endpoint),
+        // and the API requires the word "json" in the system or user prompt, otherwise it can
+        // return empty content. https://api-docs.deepseek.com/guides/json_mode
         let response_format = match request.config.as_ref().and_then(|c| c.response_schema.as_ref())
         {
             Some(schema) => {
@@ -275,10 +339,86 @@ impl DeepSeekClient {
             None => None,
         };
 
-        let tools = if request.tools.is_empty() {
+        let mut tools = if request.tools.is_empty() {
             None
         } else {
             Some(convert::convert_tools(&request.tools, self.config.strict_tools))
+        };
+        let options = RequestOptions::from_request(request)?;
+        // `extensions["deepseek"]` carries the wire forms, which win over the neutral options.
+        let extension = |key: &str| {
+            config
+                .and_then(|c| c.extensions.get("deepseek"))
+                .and_then(|fields| fields.get(key))
+                .filter(|value| !value.is_null())
+        };
+        let tool_choice = match (extension("tool_choice"), &options.tool_choice) {
+            (Some(raw), _) => Some(raw.clone()),
+            (None, None) => None,
+            (None, Some(ToolChoice::Auto)) => Some(Value::from("auto")),
+            (None, Some(ToolChoice::None)) => Some(Value::from("none")),
+            (None, Some(ToolChoice::Required)) => Some(Value::from("required")),
+            // DeepSeek has no allowed-tools list, so only the named tools are declared.
+            (None, Some(ToolChoice::Only(names))) => {
+                let declared = tools.as_deref().unwrap_or_default();
+                if let Some(unknown) = names
+                    .iter()
+                    .find(|name| !declared.iter().any(|tool| &tool.function.name == *name))
+                {
+                    return Err(refused(
+                        TOOL_CHOICE_UNSUPPORTED,
+                        format!(
+                            "tool_choice names `{unknown}`, which the request does not declare; \
+                             name only declared tools"
+                        ),
+                    ));
+                }
+                if let Some(tools) = tools.as_mut() {
+                    tools.retain(|tool| names.contains(&tool.function.name));
+                }
+                Some(Value::from("auto"))
+            }
+            (None, Some(other)) => {
+                return Err(refused(
+                    TOOL_CHOICE_UNSUPPORTED,
+                    format!(
+                        "DeepSeek has no tool_choice for {other:?}; use auto, none, required or \
+                         only, or send the wire form in extensions[\"deepseek\"][\"tool_choice\"]"
+                    ),
+                ));
+            }
+        };
+        let user_id = match &options.end_user {
+            None => None,
+            Some(user)
+                if !user.id.is_empty()
+                    && user.id.is_ascii()
+                    && user.id.len() <= MAX_USER_ID_BYTES =>
+            {
+                Some(user.id.clone())
+            }
+            Some(user) => {
+                return Err(refused(
+                    INVALID_USER_ID,
+                    format!(
+                        "DeepSeek's user_id takes 1 to {MAX_USER_ID_BYTES} ASCII bytes, and the \
+                         end user's identifier has {} bytes{}; use EndUser::hashed, which \
+                         gives 64 hex characters",
+                        user.id.len(),
+                        if user.id.is_ascii() { "" } else { " with non-ASCII characters" }
+                    ),
+                ));
+            }
+        };
+        let safety_check = match extension("safety_check") {
+            Some(Value::String(level)) => Some(serde_json::json!({ "level": level })),
+            Some(raw) => Some(raw.clone()),
+            None => self.safety.map(|level| serde_json::json!({ "level": level.as_str() })),
+        };
+        let title = match extension("title") {
+            Some(Value::Bool(enabled)) => enabled.then(|| serde_json::json!({ "enabled": true })),
+            Some(raw) => Some(raw.clone()),
+            None => None,
         };
 
         // Get generation config
@@ -305,7 +445,6 @@ impl DeepSeekClient {
 
         // The request's effort wins for this call, `RequestOptions::effort` over
         // `GenerateContentConfig::effort`; thinking the client turned off takes none.
-        let options = RequestOptions::from_request(request)?;
         let (thinking, effort) = match options.effective_effort(config.and_then(|c| c.effort)) {
             None => (client_thinking, client_effort),
             Some(level) if client_thinking == Some(ThinkingMode::Disabled) => {
@@ -355,6 +494,23 @@ impl DeepSeekClient {
                 }
             }
         };
+        // Thinking is on unless turned off, and DeepSeek answers a forced choice in thinking
+        // mode with HTTP 400.
+        let forced = tool_choice.as_ref().is_some_and(|choice| {
+            choice.is_object() || choice.as_str().is_some_and(|mode| mode == "required")
+        });
+        if forced && thinking != Some(ThinkingMode::Disabled) {
+            return Err(refused(
+                TOOL_CHOICE_IN_THINKING,
+                format!(
+                    "{} returns HTTP 400 for tool_choice {} in thinking mode; turn thinking \
+                     off for this call with effort none, or let the model choose with \
+                     ToolChoice::Auto",
+                    self.config.model,
+                    tool_choice.as_ref().map(Value::to_string).unwrap_or_default()
+                ),
+            ));
+        }
         let thinking = thinking.map(|mode| match mode {
             ThinkingMode::Enabled => ThinkingConfig::enabled(),
             ThinkingMode::Disabled => ThinkingConfig::disabled(),
@@ -372,6 +528,10 @@ impl DeepSeekClient {
             thinking,
             reasoning_effort: effort.map(|effort| effort.as_str().to_string()),
             stop: config.map(|c| c.stop_sequences.clone()).filter(|stop| !stop.is_empty()),
+            tool_choice,
+            safety_check,
+            title,
+            user_id,
         })
     }
 }
@@ -443,6 +603,7 @@ impl Llm for DeepSeekClient {
         let client = self.client.clone();
         let retry_config = self.retry_config.clone();
         let model = self.config.model.clone();
+        let json_output = chat_request.response_format.is_some();
         // The API thinks unless the request turns thinking off, so reasoning streams as it
         // arrives; reasoning sent despite `disabled` is held for the final chunk.
         let thinking_enabled = chat_request
@@ -511,6 +672,10 @@ impl Llm for DeepSeekClient {
                 let mut tool_call_accumulators: std::collections::HashMap<u32, (String, String, String)> =
                     std::collections::HashMap::new();
                 let mut reasoning_buffer = String::new();
+                // What the safety check blocked, reported on the final chunk.
+                let mut refusal = String::new();
+                // Whether any answer text arrived, for a JSON Output reply DeepSeek blanked.
+                let mut answered = false;
                 // A finished generation that fails the call, raised once its usage is read.
                 let mut rejected: Option<AdkError> = None;
 
@@ -557,6 +722,13 @@ impl Llm for DeepSeekClient {
                                     }
                                     if let Some(choice) = chunk_response.choices.first() {
                                         if let Some(delta) = &choice.delta {
+                                            if let Some(blocked) = &delta.refusal {
+                                                refusal.push_str(blocked);
+                                            }
+                                            answered |= delta
+                                                .content
+                                                .as_deref()
+                                                .is_some_and(|text| !text.trim().is_empty());
                                             // Accumulate reasoning content
                                             if let Some(reasoning) = &delta.reasoning_content
                                                 && !reasoning.is_empty() {
@@ -613,6 +785,15 @@ impl Llm for DeepSeekClient {
                                             if choice.finish_reason.as_deref() == Some(convert::INSUFFICIENT_SYSTEM_RESOURCE) {
                                                 // A usage trailer may still follow; the error carries it.
                                                 rejected = Some(insufficient_resources(chunk_response.usage.as_ref(), &model));
+                                                continue;
+                                            }
+                                            if json_output
+                                                && !answered
+                                                && tool_call_accumulators.is_empty()
+                                                && choice.finish_reason.as_deref() == Some("stop")
+                                            {
+                                                // A usage trailer may still follow; the error carries it.
+                                                rejected = Some(blank_json_output(chunk_response.usage.as_ref(), &model));
                                                 continue;
                                             }
                                             let interrupted = choice.finish_reason.as_deref() == Some(convert::ABORTED);
@@ -674,6 +855,7 @@ impl Llm for DeepSeekClient {
                                                 partial: false,
                                                 turn_complete,
                                                 interrupted,
+                                                error_message: (!refusal.is_empty()).then(|| std::mem::take(&mut refusal)),
                                                 ..Default::default()
                                             };
                                         } else {
@@ -740,8 +922,20 @@ impl Llm for DeepSeekClient {
                 {
                     Err(insufficient_resources(chat_response.usage.as_ref(), &model))?;
                 }
+                let response = convert::from_response(&chat_response);
+                let blank = response.content.as_ref().is_none_or(|content| {
+                    !content.has_function_calls()
+                        && content.parts.iter().filter_map(Part::text).all(|text| text.trim().is_empty())
+                });
+                if json_output
+                    && blank
+                    && chat_response.choices.first().and_then(|choice| choice.finish_reason.as_deref())
+                        == Some("stop")
+                {
+                    Err(blank_json_output(chat_response.usage.as_ref(), &model))?;
+                }
 
-                yield convert::from_response(&chat_response);
+                yield response;
             }
         };
 

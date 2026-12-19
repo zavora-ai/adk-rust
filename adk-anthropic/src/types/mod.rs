@@ -133,7 +133,7 @@ pub use context::{
 };
 pub use document_block::{DocumentBlock, DocumentSource};
 pub use effort_level::EffortLevel;
-pub use file_object::FileObject;
+pub use file_object::{FileListParams, FileMetadata, FileObject};
 pub use file_source::FileSource;
 pub use image_block::{ImageBlock, ImageSource};
 pub use input_json_delta::InputJsonDelta;
@@ -157,7 +157,7 @@ pub use model_list_params::ModelListParams;
 pub use model_list_response::ModelListResponse;
 pub use output_config::{OutputConfig, TASK_BUDGET_MINIMUM, TASK_BUDGETS_BETA, TaskBudget};
 pub use output_format::OutputFormat;
-pub use paginated_list::PaginatedList;
+pub use paginated_list::{FilePage, Page, PaginatedList};
 pub use plain_text_source::PlainTextSource;
 pub use programmatic_tool_use_block::ProgrammaticToolUseBlock;
 pub use redacted_thinking_block::RedactedThinkingBlock;
@@ -171,7 +171,9 @@ pub use server_tool::ServerTool;
 pub use server_tool_usage::ServerToolUsage;
 pub use server_tool_use_block::ServerToolUseBlock;
 pub use signature_delta::SignatureDelta;
-pub use skills::{SkillObject, SkillRef};
+pub use skills::{
+    Skill, SkillFile, SkillObject, SkillPage, SkillRef, SkillSource, SkillVersion, SkillVersionPage,
+};
 pub use speed_mode::SpeedMode;
 pub use stop_reason::StopReason;
 pub use system_prompt::SystemPrompt;

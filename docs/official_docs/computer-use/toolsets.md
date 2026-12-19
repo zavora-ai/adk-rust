@@ -82,9 +82,9 @@ over explicitly.
 
 | Actuator | Environment |
 |----------|-------------|
-| `adk_browser::WebDriverComputer` | A browser viewport as the display, over WebDriver; every action, `zoom` included |
+| `adk_browser::WebDriverComputer` | A browser viewport as the display, over WebDriver; every action but the ones added in 3.1, `zoom` included |
 | `adk_computer_use::McpComputerActuator` | A desktop, through a running `computer-use-mcp` server's plain tools; see [A desktop through computer-use-mcp](#a-desktop-through-computer-use-mcp) |
-| `adk_vision::screen::FittedActuator` | Wraps any actuator: screenshots resized to the model's image limits with the scale kept, clicks and `zoom` regions scaled back, `zoom` cropped from a full-resolution capture when the inner actuator has none ([Screen Grounding](../vision/screen.md#claudes-computer-use-toolset)) |
+| `adk_vision::screen::FittedActuator` | Wraps any actuator: screenshots resized to the model's image limits with the scale kept, every point (clicks, drags, paths, moves, point targets) and `zoom` region scaled back, `zoom` cropped from a full-resolution capture when the inner actuator has none ([Screen Grounding](../vision/screen.md#claudes-computer-use-toolset)) |
 | Your own `ComputerActuator` | A virtual desktop, a remote desktop session, or a device |
 
 ```rust
@@ -119,7 +119,11 @@ screenshot, which fixes the display size the toolset declares.
 | Screenshot | `screenshot` of the whole display, as a PNG at `screenshot_width` pixels (1,280 by default) | every profile |
 | Click, move, scroll, type, key, hold key, cursor position | `click`, `mouse_move`, `scroll`, `type`, `key`, `hold_key`, `cursor_position` | `core` and above |
 | Drag, mouse down, mouse up | `mouse_drag` or `left_click_drag`, `left_mouse_down`, `left_mouse_up` | `ax` and above (`COMPUTER_USE_PROFILE=ax`) |
+| Drag along a path, move with modifiers held | `mouse_drag` with `path` (2 to 64 points), `mouse_move` with `modifiers` | `ax` and above; `core` and above |
+| Click an element | `click` with the `ref` an `observe` call returned; offered where the server lists `observe` (8.0 and later) | where listed |
+| Click a text | `click_text` with `match: exact`, the left or right button | where listed |
 | Zoom | None: the server returns the region unscaled, and the toolset withholds `zoom` | — |
+| Side buttons, scrolling by pixels | None: no plain tool performs them | — |
 
 The model works in screenshot pixels, and the server takes logical screen points. Each screenshot
 reply states its mapping (`screen_x = 0 + image_x * 2.0000`), and the actuator converts every
@@ -154,6 +158,99 @@ async fn build(model: Arc<dyn Llm>) -> Result<adk_agent::LlmAgent, Box<dyn std::
 > `emergency_stop`) that no released `computer-use-mcp` serves. Use `McpComputerActuator` to act
 > through the server.
 
+### Paths, targets and batches
+
+`ComputerAction` has five more actions, and `ComputerActuator` two more methods. The default
+`supports` returns `false` for the new kinds, so an actuator offers one only once it performs it.
+
+| Action or method | Does | `McpComputerActuator` | `WebDriverComputer` |
+|------------------|------|-----------------------|---------------------|
+| `DragPath { path, modifiers }` | Presses at the first point, moves through each, releases at the last | `mouse_drag` | Not offered |
+| `MoveWith { at, modifiers }` | Moves the cursor with modifier keys held | `mouse_move` | Not offered |
+| `ClickTarget { target, button, count }` | Clicks a `ScreenTarget`: an accessibility `Element { reference }`, a `Text { label }`, or a `Point` | `click` with `ref` or `coordinate`, `click_text` | Not offered |
+| `ScrollBy { at, dx, dy, modifiers }` | Scrolls by pixels | Not offered | Not offered |
+| `ExtraButton { button, at }` | Presses the back or forward side button | Not offered | Not offered |
+| `supports_target(&ScreenTarget)` | Whether the actuator can click that target; by default a `Point` only | `observe` and `click` for an element, `click_text` for a text | — |
+| `perform_batch(actions)` | Performs in order and stops at the first failure; returns a `BatchActuation` with the outputs before it and the failure | The default | The default |
+
+An element or a text is found again when the action runs, so a click lands where the control is
+now, and a reference that no longer matches is refused instead of clicked. Prefer an
+accessibility target to a pixel wherever `supports_target` allows it.
+`adk_vision::screen::FittedActuator` scales the points of the new actions back to the full
+screenshot and passes element and text targets through unchanged.
+
+The `conformance` feature of `adk-core` has a suite for actuators over a test environment:
+implement `ComputerActuatorHarness` and call `computer_actuator_conformance_tests!`.
+
+| Case | Contract |
+|------|----------|
+| Unsupported actions are refused | An action of a kind the actuator does not support, or a click on a target it does not resolve, fails and reaches nothing |
+| A batch stops at its first failure | `perform_batch` stops at a click with an unknown modifier, reports the output before it, and performs nothing after it |
+| Screenshots match the display size | A screenshot is as large as `display_size` says |
+
+```rust
+use std::sync::{Arc, Mutex};
+
+use adk_core::conformance::ComputerActuatorHarness;
+use adk_core::{
+    ActuationOutput, AdkError, ComputerAction, ComputerActionKind, ComputerActuator, Result,
+    async_trait,
+};
+
+/// Types into a test field and refuses every other action.
+#[derive(Default)]
+struct Keyboard(Mutex<Vec<String>>);
+
+#[async_trait]
+impl ComputerActuator for Keyboard {
+    fn display_size(&self) -> Option<(u32, u32)> {
+        None
+    }
+
+    fn supports(&self, kind: ComputerActionKind) -> bool {
+        kind == ComputerActionKind::Type
+    }
+
+    async fn perform(&self, action: ComputerAction) -> Result<ActuationOutput> {
+        match action {
+            ComputerAction::Type { text } => {
+                self.0.lock().unwrap().push(text);
+                Ok(ActuationOutput::Done)
+            }
+            other => Err(AdkError::tool(format!("cannot perform {:?}", other.kind()))),
+        }
+    }
+}
+
+struct Harness(Arc<Keyboard>);
+
+#[async_trait]
+impl ComputerActuatorHarness for Harness {
+    async fn open(&self) -> Arc<dyn ComputerActuator> {
+        self.0.clone()
+    }
+
+    async fn effects(&self) -> usize {
+        self.0.0.lock().unwrap().len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    adk_core::computer_actuator_conformance_tests! {
+        harness = Harness(Arc::new(Keyboard::default())),
+    }
+}
+```
+
+The cases act at the centre of the display, so run them against a test environment, never a
+person's desktop.
+
+> **Note:** `ComputerUseToolset` offers no member for the new actions yet, so a model cannot ask
+> for them through it.
+
 ## Security
 
 Run the browser or desktop in a dedicated container or virtual machine with a fresh profile that
@@ -175,5 +272,8 @@ model. The governed path decides what runs; isolation limits what a mistake can 
   control lease design.
 - A desktop `ComputerActuator` that needs no server (X11, macOS, Windows): use
   `McpComputerActuator`, or supply your own actuator.
+- `ComputerUseToolset` members for paths, modified moves and targeted clicks.
+- `McpComputerActuator::perform_batch` over the server's `run_steps`, which checks every step
+  before any runs.
 - `read_console` and `read_network` need a browser automation layer that captures console and
   network events, such as the Chrome DevTools Protocol.

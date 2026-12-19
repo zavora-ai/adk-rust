@@ -566,6 +566,10 @@ impl Tool for ScreenedVisionTool {
         self.inner.effect()
     }
 
+    fn effect_class(&self) -> adk_core::EffectClass {
+        self.inner.effect_class()
+    }
+
     fn egress(&self, args: &Value) -> adk_core::egress::ToolEgress {
         self.inner.egress(args)
     }

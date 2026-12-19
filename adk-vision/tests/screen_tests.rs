@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use adk_core::{
     ActuationOutput, ComputerAction, ComputerActionKind, ComputerActuator, MouseButton,
-    ScreenPoint, Screenshot,
+    ScreenPoint, ScreenTarget, Screenshot,
 };
 use adk_vision::screen::{
     BrowserElements, CandidateSource, Deviation, FittedActuator, MarkSet, PlanRefusal,
@@ -456,6 +456,43 @@ async fn a_fitted_actuator_sends_fitting_screenshots_and_scales_actions_back() {
         panic!("a cursor position");
     };
     assert_eq!(cursor, scale.point_to_sent(ScreenPoint::new(1500, 900)));
+
+    // Paths, modified moves and point targets are scaled too; an element names a control.
+    let (from, to) = (ScreenPoint::new(100, 100), ScreenPoint::new(200, 150));
+    let element = ScreenTarget::Element { reference: "e12".into() };
+    let actions = [
+        ComputerAction::DragPath { path: vec![from, to], modifiers: Vec::new() },
+        ComputerAction::MoveWith { at: to, modifiers: vec!["shift".into()] },
+        ComputerAction::ClickTarget {
+            target: ScreenTarget::Point(from),
+            button: MouseButton::Left,
+            count: 1,
+        },
+        ComputerAction::ClickTarget {
+            target: element.clone(),
+            button: MouseButton::Left,
+            count: 1,
+        },
+    ];
+    let before = desktop.actions.lock().unwrap().len();
+    for action in actions {
+        fitted.perform(action).await.unwrap();
+    }
+    let up = |point| scale.point_to_source(point);
+    let received = desktop.actions.lock().unwrap().split_off(before);
+    assert_eq!(
+        received,
+        [
+            ComputerAction::DragPath { path: vec![up(from), up(to)], modifiers: Vec::new() },
+            ComputerAction::MoveWith { at: up(to), modifiers: vec!["shift".into()] },
+            ComputerAction::ClickTarget {
+                target: ScreenTarget::Point(up(from)),
+                button: MouseButton::Left,
+                count: 1,
+            },
+            ComputerAction::ClickTarget { target: element, button: MouseButton::Left, count: 1 },
+        ]
+    );
 }
 
 #[test]

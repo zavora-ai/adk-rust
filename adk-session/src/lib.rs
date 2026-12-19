@@ -121,6 +121,9 @@ mod durable_transitions;
 #[cfg(any(feature = "redis", feature = "mongodb", feature = "neo4j", feature = "firestore"))]
 mod subject_common;
 
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+/// SQL-backed budget ledgers: a programme → batch → slot budget across processes.
+pub mod budget_ledger;
 #[cfg(feature = "encrypted-session")]
 /// AES-256-GCM encrypted session wrapper with key rotation.
 pub mod encrypted;
@@ -208,6 +211,9 @@ pub mod subject_neo4j;
 #[cfg(feature = "redis")]
 /// Redis-backed subject registry and consent store.
 pub mod subject_redis;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+/// SQL-backed turn journals, so a model turn is made at most once across restarts.
+pub mod turn_journal;
 #[cfg(feature = "vertex-session")]
 /// Vertex AI Session API backend.
 pub mod vertex;
@@ -251,6 +257,10 @@ pub use approval::SqliteApprovalStore;
 pub use audit_log::PostgresAuditLogStore;
 #[cfg(feature = "sqlite")]
 pub use audit_log::SqliteAuditLogStore;
+#[cfg(feature = "postgres")]
+pub use budget_ledger::PostgresBudgetLedger;
+#[cfg(feature = "sqlite")]
+pub use budget_ledger::SqliteBudgetLedger;
 #[cfg(feature = "firestore")]
 pub use firestore_audit_log::FirestoreAuditLogStore;
 #[cfg(feature = "firestore")]
@@ -309,6 +319,10 @@ pub use spend::SqliteSpendLedger;
 pub use sqlite::SqliteSessionService;
 #[cfg(feature = "sqlite")]
 pub use sqlite_action_ledger::SqliteActionLedger;
+#[cfg(feature = "postgres")]
+pub use turn_journal::PostgresTurnJournal;
+#[cfg(feature = "sqlite")]
+pub use turn_journal::SqliteTurnJournal;
 
 #[cfg(feature = "encrypted-session")]
 pub use encrypted::EncryptedSession;

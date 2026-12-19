@@ -53,6 +53,31 @@ its own backend matrix and conformance suite on the page that documents it:
 | Neo4j | `neo4j` | `Neo4jAuditLogStore` | Nightly, live server |
 | Firestore | `firestore` | `FirestoreAuditLogStore` | Nightly, emulator |
 
+| Backend | Feature | `TurnJournal` | Conformance run |
+|---------|---------|---------------|-----------------|
+| In memory | `adk-core` | `InMemoryTurnJournal` | Every PR (`adk-core`); restart cases are not applicable |
+| SQLite | `sqlite` | `SqliteTurnJournal` | Every PR (`adk-session`) |
+| PostgreSQL | `postgres` | `PostgresTurnJournal` | Every PR (`postgres` job) and nightly, live server |
+
+A turn journal claims each model turn create-only, keyed by scope, turn and input digest, so
+`DecisionTurn::with_journal` replays a recorded turn instead of paying for it again and
+refuses a turn whose outcome a crash left unknown
+([Exactly-once turns](../core/core.md#exactly-once-turns)).
+
+| Backend | Feature | `BudgetLedger` | Conformance run |
+|---------|---------|----------------|-----------------|
+| In memory | `adk-core` | `InMemoryBudgetLedger` | Every PR (`adk-core`); restart cases are not applicable |
+| SQLite | `sqlite` | `SqliteBudgetLedger` | Every PR (`adk-session`) |
+| PostgreSQL | `postgres` | `PostgresBudgetLedger` | Every PR (`postgres` job) and nightly, live server |
+
+A budget ledger holds a programme → batch → slot budget
+([Budget tree](spend-ledger.md#budget-tree)). Each hold is one row keyed by its claim, so a
+replayed slot returns its first hold. `SqliteBudgetLedger` takes the write lock
+(`BEGIN IMMEDIATE`) before it reads a ceiling; `PostgresBudgetLedger` takes a
+transaction-scoped advisory lock on the path's top node, which every ceiling on the path is
+under. Both add `with_ceilings`, `with_reservation_ttl` and `with_clock`, and record each
+charge's request IDs so `reconcile` finds a statement line's hold without reading every hold.
+
 Every durable type in `adk-session` follows one setup sequence:
 
 1. Construct it with `new(...)`, or from the handle a session service already holds:

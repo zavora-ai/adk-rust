@@ -1,6 +1,6 @@
 use crate::{
-    CallbackContext, Event, EventActions, LlmRequest, Memory, MemoryEntry, ReadonlyContext, Result,
-    RunConfig, Session,
+    CallbackContext, EffectClass, Event, EventActions, LlmRequest, Memory, MemoryEntry,
+    ReadonlyContext, Result, RunConfig, Session,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -244,6 +244,46 @@ pub trait Tool: Send + Sync {
     /// ```
     fn effect(&self) -> ToolEffect {
         if self.is_read_only() { ToolEffect::ReadOnly } else { ToolEffect::NonIdempotent }
+    }
+
+    /// Returns what this tool does to the world, for governance.
+    ///
+    /// Policies decide on it ([`PolicyCall::effective_effect`](crate::PolicyCall::effective_effect)),
+    /// and a model's declared effect can only raise it. The default derives the class from
+    /// [`Tool::effect`] ([`EffectClass::from_tool_effect`]): [`EffectClass::Read`] for a
+    /// read-only tool and [`EffectClass::Other`], the gravest, for every other, so a tool that
+    /// declares nothing is never treated as lighter than it may be. A wrapper tool forwards
+    /// its inner tool's class.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{EffectClass, Result, Tool, ToolContext};
+    /// use serde_json::Value;
+    /// use std::sync::Arc;
+    ///
+    /// struct SendEmail;
+    ///
+    /// #[async_trait::async_trait]
+    /// impl Tool for SendEmail {
+    ///     fn name(&self) -> &str {
+    ///         "send_email"
+    ///     }
+    ///     fn description(&self) -> &str {
+    ///         "Sends an email"
+    ///     }
+    ///     fn effect_class(&self) -> EffectClass {
+    ///         EffectClass::SendExternal
+    ///     }
+    ///     async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> Result<Value> {
+    ///         Ok(Value::Null)
+    ///     }
+    /// }
+    ///
+    /// assert_eq!(SendEmail.effect_class(), EffectClass::SendExternal);
+    /// ```
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::from_tool_effect(self.effect())
     }
 
     /// Overrides the per-call timeout the agent applies to this tool.

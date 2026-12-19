@@ -48,7 +48,9 @@ ollama pull qwen3.5
 | `mistral:7b` | Tools |
 | `mistral-nemo:12b` | Tools |
 | `devstral:24b` | Tools |
-| `deepseek-r1:14b`, `deepseek-r1:32b` | Tools, thinking |
+| `deepseek-v4.1-flash:cloud`, `deepseek-v4.1-flash:1214-cloud` | Tools, thinking, vision; served by Ollama's cloud |
+| `deepseek-v4.1-flash:763b-a16b-1214-mxfp8` | Tools, thinking, vision; local MLX weights, 511 GB |
+| `deepseek-v4-pro:cloud` | Served by Ollama's cloud only |
 | `gemma3:12b` | Vision |
 | `codellama:13b` | — |
 

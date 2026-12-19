@@ -8,7 +8,8 @@
 use std::sync::{Arc, Mutex};
 
 use adk_core::{
-    ActuationOutput, ComputerAction, ComputerActionKind, ComputerActuator, ScreenPoint, Screenshot,
+    ActuationOutput, ComputerAction, ComputerActionKind, ComputerActuator, ScreenPoint,
+    ScreenTarget, Screenshot,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -418,6 +419,10 @@ impl ComputerActuator for FittedActuator {
             || self.inner.supports(kind)
     }
 
+    fn supports_target(&self, target: &ScreenTarget) -> bool {
+        self.inner.supports_target(target)
+    }
+
     async fn perform(&self, action: ComputerAction) -> adk_core::Result<ActuationOutput> {
         let mapped = match action {
             ComputerAction::Screenshot => return Ok(self.screenshot().await?),
@@ -432,6 +437,33 @@ impl ComputerActuator for FittedActuator {
             ComputerAction::Scroll { at, direction, amount, modifiers } => {
                 ComputerAction::Scroll { at: at.map(|p| self.up(p)), direction, amount, modifiers }
             }
+            ComputerAction::DragPath { path, modifiers } => ComputerAction::DragPath {
+                path: path.into_iter().map(|p| self.up(p)).collect(),
+                modifiers,
+            },
+            ComputerAction::ScrollBy { at, dx, dy, modifiers } => {
+                let (fx, fy) = self.scale().map_or((1.0, 1.0), |scale| scale.factors());
+                ComputerAction::ScrollBy {
+                    at: at.map(|p| self.up(p)),
+                    dx: (dx as f64 * fx).round() as i64,
+                    dy: (dy as f64 * fy).round() as i64,
+                    modifiers,
+                }
+            }
+            ComputerAction::ExtraButton { button, at } => {
+                ComputerAction::ExtraButton { button, at: at.map(|p| self.up(p)) }
+            }
+            ComputerAction::MoveWith { at, modifiers } => {
+                ComputerAction::MoveWith { at: self.up(at), modifiers }
+            }
+            ComputerAction::ClickTarget { target: ScreenTarget::Point(at), button, count } => {
+                ComputerAction::ClickTarget {
+                    target: ScreenTarget::Point(self.up(at)),
+                    button,
+                    count,
+                }
+            }
+            // Element and text targets name a control, not a pixel.
             other => other,
         };
         let output = self.inner.perform(mapped).await?;

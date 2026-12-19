@@ -23,7 +23,7 @@ Core traits and types for ADK-Rust agents, tools, sessions, and events.
 - **`Session` / `State`** — conversation context
 - **`AdkError`** — the structured error envelope
 - **Governance** — `ToolPolicy`, `authorize_tool_call`, `GovernanceControl`, approvals, run budgets, and the spend ledger
-- **Computer actuation** — `ComputerActuator`, `ComputerAction`, `Screenshot`: the provider-neutral trait computer use tools act through, and `Tool::batch_group` for calls that run in order and stop at the first failure
+- **Computer actuation** — `ComputerActuator`, `ComputerAction`, `Screenshot`: the provider-neutral trait computer use tools act through, accessibility `ScreenTarget`s (an element, a text, or a point) for `ComputerAction::ClickTarget`, `ComputerActuator::perform_batch` for actions that run in order and stop at the first failure, and `Tool::batch_group` for tool calls that do the same
 - **Durable runtime contracts** — `LeaseStore`, `DurableRunStore`, `ScheduleStore`, `GovernanceStateStore`, `ActionLedger`, `ApprovalStore`, `SpendLedger`, `AuditLogStore`
 
 The crate contains no model provider client.
@@ -49,7 +49,7 @@ No feature is enabled by default.
 | Feature | Enables |
 |---------|---------|
 | `rustls` | `ensure_crypto_provider()` installs the `aws-lc-rs` rustls provider process-wide |
-| `conformance` | The `conformance` module: the `*_conformance_tests!` suites for durable store backends |
+| `conformance` | The `conformance` module: the `*_conformance_tests!` suites for durable store backends, decision models and computer actuators |
 | `cron` | Cron schedules in IANA time zones for `ScheduleStore` and `schedule::plan_fires` |
 | `webhooks` | The `webhook` module: Standard Webhooks signing, verification, and replay protection |
 | `egress-dns` | `egress::SystemResolver`: the operating system resolver for egress checks |
@@ -121,6 +121,7 @@ impl Tool for GetWeather {
 | `is_concurrency_safe()` | `false` | The call can run beside other calls |
 | `is_agent_delegation()` | `false` | The tool delegates to another agent |
 | `effect()` | `ReadOnly` when `is_read_only()`, else `NonIdempotent` | Governs retries, the action ledger, and `DeclarativePolicy` effect rules |
+| `effect_class()` | `Read` when `effect()` is `ReadOnly`, else `Other` | The `EffectClass` policies decide on; a model's declared effect only raises it (`PolicyCall::effective_effect`) |
 | `timeout_override()` | `None` (the agent's tool timeout) | `Some(None)` removes the timeout; `Some(Some(d))` sets one |
 | `origin()` | `STATIC_TOOL_ORIGIN` (`"static"`) | Where the tool came from; MCP tools report `mcp:{toolset name}` |
 | `annotations()` | `None` | Behaviour annotations the tool's publisher declared |
@@ -453,6 +454,8 @@ let ledger = InMemorySpendLedger::new(
 );
 ```
 
+`BudgetLedger` caps a programme → batch → slot tree (`BudgetPath`) across processes: `reserve` holds a call's worst case (`worst_case_micro_usd`, retries included) against every node's ceiling under a create-only claim, `charge` settles it with `Charge::Known` or keeps it with `Charge::Uncertain` until `reconcile` matches it to a provider `Statement`. Ceilings take lifetime, day or month windows in an IANA time zone. `InMemoryBudgetLedger` is process-local, `SpendMirroredBudgetLedger` also holds in a `SpendLedger`, and `adk-session` provides SQLite and PostgreSQL ledgers.
+
 `ModelCallScope` applies the run budget and the spend ledger to model calls made outside an agent's own loop — compaction summaries, LLM routing, MCP sampling. `generate_metered` and `MeteredLlm` meter against the scope made current with `ModelCallScope::within`. `LlmResponse` carries `model` and `provider` so usage and cost are attributable.
 
 Calls billed in units rather than tokens — images, audio, characters — go through `ModelCallScope::meter` or `meter_usage`: the spend hold covers `UsageCall::max_cost_micro_usd` before the call is sent, and `MeteredUsage` commits the cost in micro-USD and counts its `UsageVector` (`UsageUnit::Images`, `AudioMillis`, `Characters`, …) in `BudgetTracker::units`. A unit call with no known price is refused under a cost cap. A call that declares its units (`UsageCall::with_units`) is held against `RunBudget::max_units` before it is sent and refused with `budget.units`, naming the unit and the cap, when it would pass one. Agents make the run's scope current around every tool call (`ModelCallScope::within_tool`), so media calls in tools count against the run. `UnitRate` prices a unit in integer micro-USD, with an optional per-request minimum (`with_minimum_per_request`); `UsageUnit::Frames` counts video frames.
@@ -523,6 +526,13 @@ async fn paint(model: Arc<dyn Llm>, canvas_png: Vec<u8>) -> adk_core::Result<Vec
     Ok(pass.value.strokes)
 }
 ```
+
+`with_journal(journal, scope, turn)` makes a turn exactly once: it is claimed in a
+`TurnJournal` under its input digest before the first call and its outcome recorded after. A
+later run with the same input returns the record with `replayed: true` and no call; other input
+fails with `decision_turn.digest_mismatch`, and a turn in flight or with an unknown outcome fails
+with `decision_turn.in_flight` or `decision_turn.uncertain` instead of being sent again.
+`InMemoryTurnJournal` is process-local; `adk-session` provides SQLite and PostgreSQL journals.
 
 ## Decision Models
 
@@ -603,6 +613,8 @@ Backend-neutral traits for running agents durably across replicas, each with an 
 | `ActionLedger` | `InMemoryActionLedger` | Begun and completed non-idempotent tool calls |
 | `ApprovalStore` | `InMemoryApprovalStore` | Pending approvals, decisions, and delegations |
 | `SpendLedger` | `InMemorySpendLedger` | Spend reservations and committed spend |
+| `TurnJournal` | `InMemoryTurnJournal` | Claimed, uncertain, and recorded model turns |
+| `BudgetLedger` | `InMemoryBudgetLedger` | Budget-tree holds, charges, and reconciliation |
 | `AuditLogStore` | `InMemoryAuditLogStore` | Append-only audit logs and checkpoints |
 
 A retryable `RunOutcome::Failed` with attempts left requeues the run, claimable once its `backoff` has passed; `RetryBackoff` computes a jittered, doubling wait that honours an error's `Retry-After`. `NewRun::with_service_subject` marks a scheduled, webhook, or queue run as acting for a service. `schedule::plan_fires` computes fire times; cron specs need the `cron` feature. `GovernanceControl::mirrored` mirrors a shared `GovernanceStateStore`, so a freeze on one replica reaches every replica.
@@ -628,7 +640,7 @@ async fn main() -> adk_core::Result<()> {
 
 ### Store Conformance Suites
 
-The `conformance` feature provides one suite per durable store trait. A backend implements a harness that opens it and calls the matching `*_conformance_tests!` macro, which generates one `#[tokio::test]` per contract case: accounting, period rollover, fencing, single-winner concurrency across two handles, and restart survival. Every in-memory and `adk-session` backend runs the same suites.
+The `conformance` feature provides one suite per durable store trait. A backend implements a harness that opens it and calls the matching `*_conformance_tests!` macro, which generates one `#[tokio::test]` per contract case: accounting, period rollover, fencing, single-winner concurrency across two handles, and restart survival. Every in-memory and `adk-session` backend runs the same suites. `computer_actuator_conformance_tests!` checks a `ComputerActuator` over a test environment: unsupported actions and targets are refused before they reach it, and `perform_batch` stops at its first failure.
 
 ```toml
 [dev-dependencies]

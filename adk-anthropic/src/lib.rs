@@ -47,6 +47,7 @@ mod observability;
 pub mod pricing;
 mod sse;
 mod tool_search;
+pub mod tools;
 mod types;
 
 #[cfg(feature = "managed-agents")]

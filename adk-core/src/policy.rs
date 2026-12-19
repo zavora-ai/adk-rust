@@ -15,7 +15,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::{ToolEffect, ToolOrigin};
+use crate::{EffectClass, ToolEffect, ToolOrigin};
 
 /// The outcome of evaluating a [`ToolPolicy`] for one tool call.
 ///
@@ -240,6 +240,13 @@ pub struct PolicyCall<'a> {
     ///
     /// Spec 3.2 §7.8 (a partition crossing approved for the rest of one run).
     pub durable_run_id: Option<&'a str>,
+    /// The class of the called tool ([`Tool::effect_class`](crate::Tool::effect_class)).
+    /// `None` when the governed path did not set it, which
+    /// [`effective_effect`](Self::effective_effect) reads as [`EffectClass::Other`].
+    pub effect_class: Option<EffectClass>,
+    /// The class the model declared for the call through an intent argument. It only ever
+    /// raises the call's class (spec 3.8 V-I2).
+    pub declared_effect: Option<EffectClass>,
 }
 
 impl<'a> PolicyCall<'a> {
@@ -277,6 +284,58 @@ impl<'a> PolicyCall<'a> {
     pub fn with_durable_run_id(mut self, durable_run_id: &'a str) -> Self {
         self.durable_run_id = Some(durable_run_id);
         self
+    }
+
+    /// Sets the class of the called tool.
+    #[must_use]
+    pub fn with_effect_class(mut self, effect_class: EffectClass) -> Self {
+        self.effect_class = Some(effect_class);
+        self
+    }
+
+    /// Sets the class the model declared for the call.
+    #[must_use]
+    pub fn with_declared_effect(mut self, declared_effect: EffectClass) -> Self {
+        self.declared_effect = Some(declared_effect);
+        self
+    }
+
+    /// The class a policy decides on: the graver of the tool's class and the declared one
+    /// ([`EffectClass::raised_by`]), so a model's declaration never lowers it. A call whose
+    /// tool class is unknown is [`EffectClass::Other`], the gravest.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{EffectClass, PolicyCall};
+    ///
+    /// let call = PolicyCall::new().with_effect_class(EffectClass::SendExternal);
+    /// assert_eq!(call.with_declared_effect(EffectClass::Read).effective_effect(), EffectClass::SendExternal);
+    /// assert_eq!(call.with_declared_effect(EffectClass::Financial).effective_effect(), EffectClass::Financial);
+    /// assert_eq!(PolicyCall::new().effective_effect(), EffectClass::Other);
+    /// ```
+    pub fn effective_effect(&self) -> EffectClass {
+        self.effect_class.unwrap_or(EffectClass::Other).raised_by(self.declared_effect)
+    }
+
+    /// Whether the tool's class or the declared class is never auto-allowed
+    /// ([`EffectClass::is_never_auto_allowed`]): a declaration of a graver class does not
+    /// lift the rule from a financial or public-publishing tool.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{EffectClass, PolicyCall};
+    ///
+    /// let pay = PolicyCall::new().with_effect_class(EffectClass::Financial);
+    /// assert!(pay.with_declared_effect(EffectClass::Delete).is_never_auto_allowed());
+    /// assert!(!PolicyCall::new().with_effect_class(EffectClass::Read).is_never_auto_allowed());
+    /// ```
+    pub fn is_never_auto_allowed(&self) -> bool {
+        [self.effect_class, self.declared_effect, Some(self.effective_effect())]
+            .into_iter()
+            .flatten()
+            .any(EffectClass::is_never_auto_allowed)
     }
 }
 

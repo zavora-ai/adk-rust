@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 pub struct PaginatedList<T> {
     /// The list of items in this page.
     pub data: Vec<T>,
-    /// Whether there are more results available.
+    /// Whether there are more results available; `false` when the response leaves it out,
+    /// as the generally available Files and Skills lists do (see [`Page`]).
+    #[serde(default)]
     pub has_more: bool,
     /// The ID of the first item in this page (for backward pagination).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -16,6 +18,33 @@ pub struct PaginatedList<T> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_id: Option<String>,
 }
+
+/// A page of a list the generally available Files and Skills endpoints return.
+///
+/// Pass `next_page` back as the `page` of the next request; `None` means the list is done.
+///
+/// # Example
+///
+/// ```
+/// use adk_anthropic::{FileMetadata, Page};
+///
+/// let page: Page<FileMetadata> =
+///     serde_json::from_value(serde_json::json!({"data": [], "next_page": null}))?;
+/// assert!(page.next_page.is_none());
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Page<T> {
+    /// The items of this page.
+    pub data: Vec<T>,
+    /// The token of the next page, or `None` on the last page.
+    #[serde(default)]
+    pub next_page: Option<String>,
+}
+
+/// A page of files from [`Anthropic::list_files_page`](crate::Anthropic::list_files_page).
+pub type FilePage = Page<crate::types::FileMetadata>;
 
 impl<T> PaginatedList<T> {
     /// Create a new `PaginatedList`.
