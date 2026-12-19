@@ -395,6 +395,10 @@ impl Tool for IntentTool {
         self.inner.timeout_override()
     }
 
+    fn resource_lane(&self) -> Option<&str> {
+        self.inner.resource_lane()
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         self.inner.is_concurrency_safe()
     }

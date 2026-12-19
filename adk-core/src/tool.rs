@@ -333,6 +333,46 @@ pub trait Tool: Send + Sync {
         CallIntent::default()
     }
 
+    /// The exclusive resource this tool drives, such as `desktop`: calls of tools that name
+    /// the same lane run one at a time across every session of the process (spec 3.8 §7.11).
+    ///
+    /// The agent takes the lane after the governed path authorizes the call, so a wait for a
+    /// person's approval never holds it, and before the tool's timeout starts, so time queued
+    /// is not counted against the call. See [`ResourceLanes`](crate::ResourceLanes). The
+    /// default, `None`, takes no lane. A wrapper forwards its inner tool's lane.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{Result, Tool, ToolContext};
+    /// use async_trait::async_trait;
+    /// use serde_json::Value;
+    /// use std::sync::Arc;
+    ///
+    /// struct Click;
+    ///
+    /// #[async_trait]
+    /// impl Tool for Click {
+    ///     fn name(&self) -> &str {
+    ///         "click"
+    ///     }
+    ///     fn description(&self) -> &str {
+    ///         "Clicks a point on the desktop"
+    ///     }
+    ///     fn resource_lane(&self) -> Option<&str> {
+    ///         Some("desktop")
+    ///     }
+    ///     async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> Result<Value> {
+    ///         Ok(Value::Null)
+    ///     }
+    /// }
+    ///
+    /// assert_eq!(Click.resource_lane(), Some("desktop"));
+    /// ```
+    fn resource_lane(&self) -> Option<&str> {
+        None
+    }
+
     /// Overrides the per-call timeout the agent applies to this tool.
     ///
     /// | Value | Timeout applied to each call |

@@ -149,6 +149,10 @@ impl InvocationContext for SharedStateContext {
         self.inner.steering_inbox()
     }
 
+    fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
+        self.inner.resource_lanes()
+    }
+
     async fn get_secret(&self, name: &str) -> adk_core::Result<Option<String>> {
         self.inner.get_secret(name).await
     }

@@ -169,6 +169,10 @@ impl InvocationContext for UserContentOverrideContext {
         self.parent.steering_inbox()
     }
 
+    fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
+        self.parent.resource_lanes()
+    }
+
     async fn get_secret(&self, name: &str) -> Result<Option<String>> {
         self.parent.get_secret(name).await
     }

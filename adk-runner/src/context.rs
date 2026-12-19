@@ -726,6 +726,9 @@ pub struct InvocationContext {
     orchestration_root_invocation_id: String,
     /// The run's queue of steering messages, shared by every agent the run hands control to.
     steering_inbox: Option<adk_core::SteeringInbox>,
+    /// The lanes that serialise calls of tools naming a resource lane; the process's unless
+    /// the runner was given others.
+    resource_lanes: Arc<dyn adk_core::ResourceLanes>,
 }
 
 impl InvocationContext {
@@ -761,6 +764,7 @@ impl InvocationContext {
             cancellation_token: None,
             orchestration_root_invocation_id,
             steering_inbox: None,
+            resource_lanes: adk_core::LaneRegistry::shared(),
         })
     }
 
@@ -821,6 +825,7 @@ impl InvocationContext {
             cancellation_token: None,
             orchestration_root_invocation_id,
             steering_inbox: None,
+            resource_lanes: adk_core::LaneRegistry::shared(),
         })
     }
 
@@ -925,6 +930,16 @@ impl InvocationContext {
         self
     }
 
+    /// Serialise calls of tools naming a resource lane with `lanes`, which
+    /// [`resource_lanes`](adk_core::InvocationContext::resource_lanes) returns.
+    ///
+    /// The [`Runner`](crate::Runner) installs its own on every run; without one, the
+    /// context uses [`LaneRegistry::shared`](adk_core::LaneRegistry::shared).
+    pub fn with_resource_lanes(mut self, lanes: Arc<dyn adk_core::ResourceLanes>) -> Self {
+        self.resource_lanes = lanes;
+        self
+    }
+
     /// Get a reference to the mutable session.
     /// This allows the Runner to apply state deltas when events are processed.
     pub fn mutable_session(&self) -> &Arc<MutableSession> {
@@ -949,6 +964,7 @@ impl InvocationContext {
             cancellation_token: self.cancellation_token.clone(),
             orchestration_root_invocation_id: self.orchestration_root_invocation_id.clone(),
             steering_inbox: self.steering_inbox.clone(),
+            resource_lanes: self.resource_lanes.clone(),
         }
     }
 }
@@ -1070,6 +1086,10 @@ impl InvocationContextTrait for InvocationContext {
 
     fn steering_inbox(&self) -> Option<adk_core::SteeringInbox> {
         self.steering_inbox.clone()
+    }
+
+    fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
+        self.resource_lanes.clone()
     }
 
     async fn get_secret(&self, name: &str) -> adk_core::Result<Option<String>> {

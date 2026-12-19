@@ -3450,6 +3450,42 @@ impl ToolExecutor<'_> {
                 let mut tool_ctx = attempt_context();
                 let effect = tool.effect();
 
+                // The tool's resource lane, taken after authorization, so an approval wait
+                // never holds it, and before the timeout starts, so time queued is not counted
+                // against the call (spec 3.8 §7.11). A freeze while queued refuses the call at
+                // the kill-switch check below.
+                let (_lane, lane_refusal) = match tool.resource_lane() {
+                    None => (None, None),
+                    Some(lane) => {
+                        let report = |state| {
+                            let mut event = Event::tool_lane(
+                                self.invocation_id,
+                                self.agent_name,
+                                function_call_id.as_str(),
+                                name.as_str(),
+                                lane,
+                                state,
+                            );
+                            event.branch = self.ctx.branch().to_owned();
+                            let progress = self.progress_tx.clone();
+                            async move {
+                                let _ = progress.send(event).await;
+                            }
+                        };
+                        match adk_core::take_resource_lane(
+                            self.ctx.resource_lanes().as_ref(),
+                            self.ctx.run_config(),
+                            lane,
+                            report,
+                        )
+                        .await
+                        {
+                            Ok(permit) => (Some(permit), None),
+                            Err(refusal) => (None, Some(refusal)),
+                        }
+                    }
+                };
+
                 // A non-idempotent call executes at most once per idempotency key. A record
                 // that exists answers the call; a ledger that cannot be read or written
                 // fails the call closed.
@@ -3480,11 +3516,13 @@ impl ToolExecutor<'_> {
                     }
                 };
 
-                // The kill switch again, after the ledger write, which can take long enough
-                // for a freeze to arrive: a call it refuses now never starts (spec 3.1 I20).
-                // It is answered as at authorization, and its begun record is completed
-                // with that answer, so a replay is answered the same way.
-                if let Err(refusal) = self.ctx.run_config().check_governance() {
+                // The kill switch again, after the lane wait and the ledger write, which can take
+                // long enough for a freeze to arrive: a call it refuses now never starts (spec
+                // 3.1 I20). It is answered as at authorization, and its begun record is
+                // completed with that answer, so a replay is answered the same way.
+                if let Some(refusal) =
+                    lane_refusal.or_else(|| self.ctx.run_config().check_governance().err())
+                {
                     let text = adk_core::not_run_text(&refusal);
                     tracing::info!(
                         tool.name = %name,

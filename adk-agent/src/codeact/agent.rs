@@ -203,6 +203,8 @@ struct ToolPolicy<'a> {
     /// The run's invocation hooks, iterated ahead of the agent's own tool callbacks.
     hooks: &'a HookCallbacks,
     decision_gate: Option<&'a dyn DecisionGate>,
+    /// Where a call's resource-lane events go, interleaved into the run's stream as they occur.
+    lane_events: &'a tokio::sync::mpsc::UnboundedSender<Event>,
     #[cfg(feature = "enhanced-plugins")]
     plugins: Option<&'a EnhancedPluginManager>,
 }
@@ -294,8 +296,20 @@ fn run_codeact(mut input: LoopInputs) -> impl Stream<Item = adk_core::Result<Eve
         let ctx = input.invocation_ctx.clone();
         let (invocation_id, agent_name) = (input.invocation_id.clone(), input.agent_name.clone());
         let waiting_call = waiting.as_ref().map(|(cp, _)| cp.call.clone());
-        let mut inner =
-            Box::pin(drive_codeact(input, hold, waiting.map(|(_, request)| request), resumes));
+        // Lane events are sent while a call waits for its resource lane, so they are merged
+        // into the loop's stream as they occur; the merged stream ends with the loop.
+        let (lane_tx, lane_rx) = tokio::sync::mpsc::unbounded_channel();
+        let lane_events = futures::stream::unfold(lane_rx, |mut rx| async move {
+            rx.recv().await.map(|event| (Some(Ok(event)), rx))
+        });
+        let driven = drive_codeact(input, hold, waiting.map(|(_, request)| request), resumes, lane_tx)
+            .map(Some)
+            .chain(futures::stream::once(async { None }));
+        let mut inner = Box::pin(
+            futures::stream::select(driven, lane_events)
+                .take_while(|item| std::future::ready(item.is_some()))
+                .filter_map(std::future::ready),
+        );
         while let Some(mut item) = inner.next().await {
             // The turn that answered the message ends; the waiting call's checkpoint stays,
             // unless an identical call this turn made was decided: that closed the call's
@@ -351,6 +365,7 @@ fn drive_codeact(
     mut hold: Option<ToolConfirmationRequest>,
     waiting: Option<ToolConfirmationRequest>,
     mut resumes: Option<ToolConfirmationRequest>,
+    lane_events: tokio::sync::mpsc::UnboundedSender<Event>,
 ) -> impl Stream<Item = adk_core::Result<Event>> {
     stream! {
         let LoopInputs {
@@ -383,6 +398,7 @@ fn drive_codeact(
             after_tool_full: after_tool_callbacks_full.as_slice(),
             hooks: &hook_callbacks,
             decision_gate: decision_gate.as_deref(),
+            lane_events: &lane_events,
             #[cfg(feature = "enhanced-plugins")]
             plugins: enhanced_plugin_manager.as_deref(),
         };
@@ -1330,6 +1346,40 @@ async fn run_authorized_tool(
         Err(error) => return Ok(ToolRun::Abort(error)),
     };
 
+    // The tool's resource lane, taken after authorization, so an approval wait never holds it,
+    // and before the timeout starts, so time queued is not counted against the call, as in
+    // `LlmAgent` (spec 3.8 §7.11). A freeze while queued ends the step at the check below.
+    let (_lane, lane_refusal) = match tool.resource_lane() {
+        None => (None, None),
+        Some(lane) => {
+            let report = |state| {
+                let mut event = Event::tool_lane(
+                    invocation_ctx.invocation_id(),
+                    invocation_ctx.agent_name(),
+                    tool_ctx.function_call_id(),
+                    name.as_str(),
+                    lane,
+                    state,
+                );
+                event.branch = invocation_ctx.branch().to_string();
+                // The receiver lives as long as the run's stream.
+                let _ = policy.lane_events.send(event);
+                std::future::ready(())
+            };
+            match adk_core::take_resource_lane(
+                invocation_ctx.resource_lanes().as_ref(),
+                invocation_ctx.run_config(),
+                lane,
+                report,
+            )
+            .await
+            {
+                Ok(permit) => (Some(permit), None),
+                Err(refusal) => (None, Some(refusal)),
+            }
+        }
+    };
+
     // A non-idempotent call executes at most once per idempotency key. A ledger
     // answer is raised into the script, so the code sees that the call did not run.
     let effect = tool.effect();
@@ -1349,11 +1399,13 @@ async fn run_authorized_tool(
         Err(error) => return Ok(ToolRun::Abort(error)),
     };
 
-    // The kill switch again, after the ledger write, which can take long enough for a freeze
-    // to arrive: a call it refuses now never starts (spec 3.1 I20). The step ends as at
-    // authorization, and the begun record is completed with the not-run text, so a replay
-    // is answered the same way.
-    if let Err(refusal) = invocation_ctx.run_config().check_governance() {
+    // The kill switch again, after the lane wait and the ledger write, which can take long
+    // enough for a freeze to arrive: a call it refuses now never starts (spec 3.1 I20). The
+    // step ends as at authorization, and the begun record is completed with the not-run text,
+    // so a replay is answered the same way.
+    if let Some(refusal) =
+        lane_refusal.or_else(|| invocation_ctx.run_config().check_governance().err())
+    {
         if let Some(ledgered) = ledgered {
             ledgered.complete(&name, None, &adk_core::not_run_text(&refusal)).await;
         }
@@ -5622,6 +5674,138 @@ mod tests {
         assert_eq!(rt.last_value(), None, "the tool must not run");
         let raised = rt.last_raise().expect("the refusal is raised into the script");
         assert!(raised.contains("its approval window closed at"), "{raised}");
+    }
+
+    /// A tool named `click` on the `desktop` resource lane that echoes its arguments.
+    struct Click;
+
+    #[async_trait]
+    impl Tool for Click {
+        fn name(&self) -> &str {
+            "click"
+        }
+        fn description(&self) -> &str {
+            "clicks on the desktop"
+        }
+        fn resource_lane(&self) -> Option<&str> {
+            Some("desktop")
+        }
+        async fn execute(
+            &self,
+            _ctx: Arc<dyn ToolContext>,
+            args: Value,
+        ) -> adk_core::Result<Value> {
+            Ok(args)
+        }
+    }
+
+    /// The lane states of `events`, in order.
+    fn lane_states(events: &[Event]) -> Vec<adk_core::LaneState> {
+        events.iter().filter_map(Event::tool_lane_event).map(|lane| lane.state).collect()
+    }
+
+    /// A script call to a tool on a busy lane queues, reports `Queued` and then `Acquired` as
+    /// they happen, and runs once the lane frees; time queued is not counted against the
+    /// tool's timeout, as for `LlmAgent` (spec 3.8 §7.11).
+    #[tokio::test]
+    async fn a_script_call_queues_for_a_busy_lane_and_runs_when_it_frees() {
+        let lanes = Arc::new(adk_core::LaneRegistry::new());
+        let held = adk_core::ResourceLanes::try_acquire(lanes.as_ref(), "desktop").unwrap();
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("click", json!({"at": [4, 2]}), 1),
+            Planned::Complete(json!({"type": "final_result", "value": "clicked"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+        input.tools = vec![Arc::new(Click)];
+        input.tool_timeout = Duration::from_millis(50);
+        input.invocation_ctx =
+            Arc::new(MockInvocationContext::new(user("go")).with_resource_lanes(lanes.clone()));
+
+        let mut stream = Box::pin(run_codeact(input));
+        let mut events = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = stream.next().await {
+                let event = event.expect("ok event");
+                let queued = event
+                    .tool_lane_event()
+                    .is_some_and(|lane| lane.state == adk_core::LaneState::Queued);
+                events.push(event);
+                if queued {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the call reports that it queues");
+        assert_eq!(rt.last_value(), None, "the call waits for the lane");
+
+        // Longer than the tool's timeout, which starts only once the lane is taken.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(held);
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("ok event"));
+        }
+
+        assert_eq!(
+            lane_states(&events),
+            [adk_core::LaneState::Queued, adk_core::LaneState::Acquired]
+        );
+        assert_eq!(
+            rt.last_value(),
+            Some(json!({"at": [4, 2]})),
+            "the call ran once it held the lane"
+        );
+    }
+
+    /// A script call waiting for a person's approval holds no lane: it takes the lane only once
+    /// approved, as for `LlmAgent` (spec 3.8 §7.11).
+    #[tokio::test]
+    async fn a_script_call_waiting_for_approval_holds_no_lane() {
+        /// Approves after checking that the lane is free while the call waits.
+        #[derive(Debug)]
+        struct ChecksTheLane {
+            lanes: Arc<adk_core::LaneRegistry>,
+            free: StdMutex<Option<bool>>,
+        }
+
+        #[async_trait]
+        impl adk_core::ToolConfirmationHandler for ChecksTheLane {
+            async fn decide(
+                &self,
+                _request: &ToolConfirmationRequest,
+            ) -> adk_core::Result<ToolConfirmationDecision> {
+                let free = adk_core::ResourceLanes::try_acquire(self.lanes.as_ref(), "desktop");
+                *self.free.lock().unwrap() = Some(free.is_some());
+                Ok(ToolConfirmationDecision::Approve)
+            }
+        }
+
+        let lanes = Arc::new(adk_core::LaneRegistry::new());
+        let handler = Arc::new(ChecksTheLane { lanes: lanes.clone(), free: StdMutex::new(None) });
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("click", json!({"at": [1, 1]}), 1),
+            Planned::Complete(json!({"type": "final_result", "value": "clicked"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+        input.tools = vec![Arc::new(Click)];
+        input.invocation_ctx = Arc::new(
+            MockInvocationContext::new(user("go"))
+                .with_run_config(
+                    adk_core::RunConfig::builder()
+                        .tool_policy(Verdict::new(adk_core::PolicyVerdict::require_approval(
+                            "a person approves clicks",
+                        )))
+                        .tool_confirmation_handler(handler.clone())
+                        .build(),
+                )
+                .with_resource_lanes(lanes.clone()),
+        );
+
+        let events = collect(input).await;
+
+        assert_eq!(*handler.free.lock().unwrap(), Some(true), "the approval wait held the lane");
+        assert_eq!(lane_states(&events), [adk_core::LaneState::Acquired]);
+        assert_eq!(rt.last_value(), Some(json!({"at": [1, 1]})));
     }
 
     /// Holds every call to `echo` and lets every other call proceed.

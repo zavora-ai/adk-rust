@@ -535,6 +535,10 @@ impl InvocationContext for HistoryTrackingContext {
         self.parent_ctx.steering_inbox()
     }
 
+    fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
+        self.parent_ctx.resource_lanes()
+    }
+
     async fn get_secret(&self, name: &str) -> adk_core::Result<Option<String>> {
         self.parent_ctx.get_secret(name).await
     }

@@ -1796,11 +1796,14 @@ Order of evaluation in `LlmAgent` and `CodeActAgent`:
       the policy holds (see [Model Reviewer](#model-reviewer)), the `ToolConfirmationHandler`,
       or a hold. The harness's handler answers the calls of a change set, and the steps of a
       screen plan, from one decision of the person (see [Decisions for a Group of Calls](#decisions-for-a-group-of-calls))
-6. Action ledger (`ToolEffect::NonIdempotent` tools, `RunConfig::action_ledger`) — a recorded
-   call is answered from its record without executing (`CodeActAgent` raises the answer into
-   the script); otherwise the call is begun under its `ToolContext::idempotency_key()`. The kill
-   switch is then checked again, since the ledger write can outlast a freeze: a call frozen
-   here never starts. It is answered `not run` as in 5.1 (`adk_core::not_run_text`), and its
+6. Resource lane, then action ledger — a tool whose `Tool::resource_lane` names a lane first
+   takes it from `InvocationContext::resource_lanes`, queueing behind the call that holds it
+   (see [Resource Lanes](#resource-lanes)). Then, for `ToolEffect::NonIdempotent` tools and
+   `RunConfig::action_ledger`, a recorded call is answered from its record without executing
+   (`CodeActAgent` raises the answer into the script); otherwise the call is begun under its
+   `ToolContext::idempotency_key()`. The kill switch is then checked again, since the lane wait
+   and the ledger write can outlast a freeze: a call frozen here, or while queued, never
+   starts. It is answered `not run` as in 5.1 (`adk_core::not_run_text`), and its
    begun record is completed as `ActionOutcome::Failed` with that text, so a replay is
    answered `already_failed` with it rather than with an unknown outcome
 7. Tool executes under its timeout — the RBAC (`ProtectedTool`) and scope (`ScopeGuard`) wrappers
@@ -1826,6 +1829,66 @@ Order of evaluation in `LlmAgent` and `CodeActAgent`:
 
 > **Note:** An `on_tool_error` callback that returns a fallback value replaces the error,
 > including an access denial. Keep fallbacks to tools whose failures are safe to paper over.
+
+### Resource Lanes
+
+A tool that drives something only one caller can use at once — a desktop, a browser profile, a
+serial device — names it with `Tool::resource_lane`. Calls of tools that name the same lane run
+one at a time across every session that shares the lanes (spec 3.8 §7.11):
+
+| Step | The lane |
+|------|----------|
+| The governed path, approval waits included | Not held, so a call waiting for a person never blocks another session |
+| The lane is busy | The call queues, first come first served, and the agent emits a `LaneState::Queued` event |
+| The lane is taken | The agent emits `LaneState::Acquired`; the tool's timeout starts after it, so time queued is not counted |
+| The call's attempts and retries | Held |
+| The call ends | Released |
+
+`Event::tool_lane_event` reads a lane event: the lane, its state, the tool, and the call ID.
+Lane events are partial, like tool progress, and are never persisted. `LlmAgent` and
+`CodeActAgent` take lanes the same way, through `adk_core::take_resource_lane`.
+
+| Lanes | Shared by |
+|-------|-----------|
+| `LaneRegistry::shared` (the default) | Every runner and context in the process |
+| `RunnerConfigBuilder::resource_lanes(lanes)` or `Runner::with_resource_lanes` | The runners given the same `Arc` |
+| An implementation of `ResourceLanes` | Whatever it spans, such as several processes |
+
+A context wrapper forwards `InvocationContext::resource_lanes`; one that does not falls back to
+the process's registry. Realtime runners do not take lanes.
+
+```rust
+use adk_core::{LaneRegistry, Result, Tool, ToolContext};
+use adk_runner::Runner;
+use async_trait::async_trait;
+use serde_json::Value;
+use std::sync::Arc;
+
+struct Click;
+
+#[async_trait]
+impl Tool for Click {
+    fn name(&self) -> &str {
+        "click"
+    }
+    fn description(&self) -> &str {
+        "Clicks a point on the desktop"
+    }
+    fn resource_lane(&self) -> Option<&str> {
+        Some("desktop")
+    }
+    async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> Result<Value> {
+        Ok(Value::Null)
+    }
+}
+
+let runner = Runner::builder()
+    .app_name("desk")
+    .agent(agent)
+    .session_service(sessions)
+    .resource_lanes(Arc::new(LaneRegistry::new()))
+    .build()?;
+```
 
 ### Decisions for a Group of Calls
 

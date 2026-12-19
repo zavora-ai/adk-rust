@@ -1,13 +1,14 @@
-//! Pause per task through a runner (spec 3.8 §7.11, scenario S7): pausing one task holds its
-//! run at the next tool call while a second task's run proceeds, and resuming it lets the held
-//! run go on instead of ending it.
+//! Pause per task and resource lanes through a runner (spec 3.8 §7.11, scenario S7): pausing
+//! one task holds its run at the next tool call while a second task's run proceeds, and
+//! resuming it lets the held run go on instead of ending it; every run of a runner reaches the
+//! runner's resource lanes.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use adk_core::{
-    Agent, Content, Event, EventStream, GovernedCall, InvocationContext, RunConfig, SessionId,
-    ToolAuthorization, ToolGate, UserId, authorize_tool_call,
+    Agent, Content, Event, EventStream, GovernedCall, InvocationContext, LaneRegistry,
+    ResourceLanes, RunConfig, SessionId, ToolAuthorization, ToolGate, UserId, authorize_tool_call,
 };
 use adk_runner::Runner;
 use adk_session::{CreateRequest, InMemorySessionService, SessionService};
@@ -107,4 +108,68 @@ async fn pausing_a_task_holds_its_run_while_another_task_proceeds() {
         "the held call goes on once the task resumes"
     );
     assert!(!runner.governance().is_frozen(), "a pause is not a freeze");
+}
+
+/// Says whether the `desktop` lane its run reaches is free.
+struct LaneProbe;
+
+#[async_trait]
+impl Agent for LaneProbe {
+    fn name(&self) -> &str {
+        "probe"
+    }
+    fn description(&self) -> &str {
+        "reports whether the desktop lane is free"
+    }
+    fn sub_agents(&self) -> &[Arc<dyn Agent>] {
+        &[]
+    }
+    async fn run(&self, ctx: Arc<dyn InvocationContext>) -> adk_core::Result<EventStream> {
+        let free = ctx.resource_lanes().try_acquire("desktop").is_some();
+        let mut event = Event::new(ctx.invocation_id());
+        event.author = "speaker".to_string();
+        event.llm_response.content =
+            Some(Content::new("model").with_text(if free { "free" } else { "held" }));
+        Ok(Box::pin(futures::stream::once(async move { Ok(event) })))
+    }
+}
+
+#[tokio::test]
+async fn every_run_reaches_the_runners_resource_lanes() {
+    let sessions = Arc::new(InMemorySessionService::new());
+    sessions
+        .create(CreateRequest {
+            app_name: "desk".to_string(),
+            user_id: "ana".to_string(),
+            session_id: Some("s1".to_string()),
+            state: Default::default(),
+        })
+        .await
+        .unwrap();
+    let lanes = Arc::new(LaneRegistry::new());
+    let runner = Runner::builder()
+        .app_name("desk")
+        .agent(Arc::new(LaneProbe) as Arc<dyn Agent>)
+        .session_service(sessions as Arc<dyn SessionService>)
+        .resource_lanes(lanes.clone())
+        .build()
+        .unwrap();
+    let probe = || async {
+        let mut events = runner
+            .run_with_config(
+                UserId::new("ana").unwrap(),
+                SessionId::new("s1").unwrap(),
+                Content::new("user").with_text("probe"),
+                None,
+            )
+            .await
+            .unwrap();
+        spoken(&mut events).await
+    };
+
+    assert_eq!(probe().await, "free");
+    let held = lanes.try_acquire("desktop").unwrap();
+    assert_eq!(probe().await, "held", "the run reaches the lanes the runner was built with");
+    drop(held);
+    assert_eq!(probe().await, "free");
 }

@@ -77,6 +77,10 @@ impl Tool for PrefixedTool {
         self.inner.call_intent(args)
     }
 
+    fn resource_lane(&self) -> Option<&str> {
+        self.inner.resource_lane()
+    }
+
     fn egress(&self, args: &serde_json::Value) -> adk_core::egress::ToolEgress {
         self.inner.egress(args)
     }

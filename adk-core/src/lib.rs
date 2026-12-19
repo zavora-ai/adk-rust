@@ -216,6 +216,8 @@ pub mod instruction_template;
 /// Auto-compaction during a run: its threshold, the token estimate, and the agents' hook.
 pub mod intra_compaction;
 /// Leases with fencing epochs: one owner of a named resource at a time.
+/// Exclusive resource lanes: one tool call at a time on a resource every session shares.
+pub mod lane;
 pub mod lease;
 /// Metering for every model call made on behalf of a run.
 pub mod metering;
@@ -397,6 +399,10 @@ pub use instruction_template::inject_session_state;
 pub use intra_compaction::{
     CompactedHistory, CompactionTrigger, HistoryCompactionRequest, HistoryCompactor,
     IntraCompactionConfig, NativeCompactionRequest,
+};
+pub use lane::{
+    LaneEvent, LanePermit, LaneRegistry, LaneState, ResourceLanes, TOOL_LANE_KEY,
+    take_resource_lane,
 };
 pub use lease::{InMemoryLeaseStore, Lease, LeaseStore};
 pub use metering::{

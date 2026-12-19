@@ -717,6 +717,16 @@ pub trait InvocationContext: CallbackContext {
         None
     }
 
+    /// Returns the [`ResourceLanes`](crate::ResourceLanes) that serialise this run's calls of
+    /// tools naming a [`resource_lane`](crate::Tool::resource_lane).
+    ///
+    /// A runner returns the lanes it was built with; a wrapper context forwards it. The
+    /// default returns [`LaneRegistry::shared`](crate::LaneRegistry::shared), the registry of
+    /// the whole process.
+    fn resource_lanes(&self) -> Arc<dyn crate::ResourceLanes> {
+        crate::LaneRegistry::shared()
+    }
+
     /// Retrieve a secret by name from the configured secret provider.
     ///
     /// Returns `Ok(Some(value))` when a provider is configured and the secret
