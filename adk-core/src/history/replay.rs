@@ -6,11 +6,13 @@
 //! records each response's [`ProviderOrigin`] where a peer cannot write it (the response metadata
 //! of the agent's own event), marks the agent's own model turns with it when it builds history
 //! ([`mark_origin`]), and every `adk-model` client keeps native items only in the turns its own
-//! origin marks ([`retain_replayable`]). Turns from users, peers, other agents and summaries never
-//! carry native items to a model.
+//! origin marks, and opaque provider items only when its own provider produced them
+//! ([`retain_replayable`]). Turns from users, peers, other agents and summaries never carry
+//! native items to a model.
 
 use serde::{Deserialize, Serialize};
 
+use super::items::{OpaqueItem, envelope};
 use crate::{Content, Part};
 
 /// Key of the [`ProviderOrigin`] record in `LlmResponse::provider_metadata` and in the origin
@@ -243,11 +245,15 @@ pub fn mark_origin(content: &mut Content, origin: Option<&ProviderOrigin>) {
 /// Every `adk-model` client calls it with the origin it records on its responses, before it
 /// converts the request:
 ///
+/// - an [`OpaqueItem`] another provider produced is left out of every turn, whatever its role
+///   or marker: it replays only to a target whose `provider` the item names;
 /// - a turn whose role is not `model` or `assistant` loses every native item;
 /// - a model turn marked by [`mark_origin`] keeps its native items only when every marker names
 ///   `target`;
 /// - an unmarked model turn — history built outside the runner, a session written before
 ///   origins were recorded, or a model that records none — keeps them, as before origins existed.
+///
+/// A turn that held parts and is left with none is removed.
 ///
 /// # Example
 ///
@@ -268,6 +274,22 @@ pub fn mark_origin(content: &mut Content, origin: Option<&ProviderOrigin>) {
 /// ```
 pub fn retain_replayable(contents: &mut Vec<Content>, target: &ProviderOrigin) {
     contents.retain_mut(|content| {
+        let mut foreign_items = false;
+        content.parts.retain(|part| {
+            let foreign = envelope(part, OpaqueItem::MARKER).is_some_and(|item| {
+                item.get("provider").and_then(serde_json::Value::as_str)
+                    != Some(target.provider.as_str())
+            });
+            foreign_items |= foreign;
+            !foreign
+        });
+        if foreign_items {
+            tracing::debug!(
+                content.role = %content.role,
+                provider.name = %target.provider,
+                "opaque items another provider produced are left out"
+            );
+        }
         let mut owned = true;
         let mut marked = false;
         content.parts.retain(|part| match ProviderOrigin::of_marker(part) {
@@ -280,7 +302,7 @@ pub fn retain_replayable(contents: &mut Vec<Content>, target: &ProviderOrigin) {
         });
         let model_turn = matches!(content.role.as_str(), "model" | "assistant");
         if (model_turn && (!marked || owned)) || !content.parts.iter().any(is_native) {
-            return !content.parts.is_empty() || !marked;
+            return !content.parts.is_empty() || !(marked || foreign_items);
         }
         tracing::debug!(
             content.role = %content.role,

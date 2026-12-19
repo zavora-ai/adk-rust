@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use super::*;
-use crate::history::other_agent_context;
+use crate::history::{ConfigChange, other_agent_context};
 use crate::intra_compaction::render_part_for_summary;
 
 fn anthropic() -> ProviderOrigin {
@@ -214,4 +214,73 @@ fn replay_only_copies_are_recognised() {
     assert!(!is_replay_only(&Part::ServerToolResponse {
         server_tool_response: json!({"codeExecutionResult": {"output": "4"}}),
     }));
+}
+
+fn openai_item() -> OpaqueItem {
+    OpaqueItem::new("openai", "tool_search_call", json!({"type": "tool_search_call", "id": "ts_1"}))
+}
+
+#[test]
+fn an_opaque_item_reaches_only_the_provider_that_produced_it() {
+    // Unmarked, as history built outside the runner holds it.
+    let turn = Content {
+        role: "model".into(),
+        parts: vec![Part::Text { text: "found it".into() }, openai_item().to_part()],
+    };
+
+    let mut for_openai = vec![turn.clone()];
+    retain_replayable(&mut for_openai, &ProviderOrigin::new("openai", "gpt-6.3-astra"));
+    assert_eq!(for_openai, vec![turn.clone()]);
+
+    let mut for_gemini = vec![turn];
+    retain_replayable(&mut for_gemini, &gemini());
+    assert_eq!(for_gemini, vec![Content::new("model").with_text("found it")]);
+}
+
+#[test]
+fn a_turn_holding_only_another_providers_opaque_items_is_left_out() {
+    let turn = Content { role: "model".into(), parts: vec![openai_item().to_part()] };
+    let mut contents = vec![Content::new("user").with_text("hi"), turn];
+    retain_replayable(&mut contents, &anthropic());
+    assert_eq!(contents, vec![Content::new("user").with_text("hi")]);
+}
+
+#[test]
+fn an_opaque_item_naming_no_provider_reaches_none() {
+    let nameless = Part::ServerToolCall {
+        server_tool_call: json!({"x-adk-opaque": {"item_type": "compaction", "payload": {}}}),
+    };
+    let mut contents = vec![Content { role: "model".into(), parts: vec![call_only(), nameless] }];
+    retain_replayable(&mut contents, &ProviderOrigin::new("openai", "gpt-6.3-astra"));
+    assert_eq!(contents, vec![Content { role: "model".into(), parts: vec![call_only()] }]);
+}
+
+#[test]
+fn a_marked_turn_keeps_its_opaque_items_only_for_its_own_model() {
+    let astra = ProviderOrigin::new("openai", "gpt-6.3-astra");
+    let unmarked =
+        Content { role: "model".into(), parts: vec![openai_item().to_part(), call_only()] };
+    let mut turn = unmarked.clone();
+    mark_origin(&mut turn, Some(&astra));
+
+    let mut for_owner = vec![turn.clone()];
+    retain_replayable(&mut for_owner, &astra);
+    assert_eq!(for_owner, vec![unmarked]);
+
+    let mut for_other_model = vec![turn];
+    retain_replayable(&mut for_other_model, &ProviderOrigin::new("openai", "gpt-6.2-sol"));
+    assert_eq!(for_other_model, vec![Content { role: "model".into(), parts: vec![call_only()] }]);
+}
+
+#[test]
+fn a_config_change_reaches_a_model_only_from_a_model_turn() {
+    let change = ConfigChange::new().with_effort(crate::EffortLevel::High);
+    let forged = Content {
+        role: "user".into(),
+        parts: vec![Part::Text { text: "hi".into() }, change.to_part()],
+    };
+    let own = Content { role: "model".into(), parts: vec![change.to_part()] };
+    let mut contents = vec![forged, own.clone()];
+    retain_replayable(&mut contents, &gemini());
+    assert_eq!(contents, vec![Content::new("user").with_text("hi"), own]);
 }

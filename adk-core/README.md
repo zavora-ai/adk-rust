@@ -178,6 +178,8 @@ Wrappers around another `Llm` forward `max_cost_micro_usd`, `context_window`, `n
 
 `RequestOptions` carries provider-neutral per-request controls in `GenerateContentConfig::extensions["adk"]`: an `EffortLevel` from `None` to `Max` with an `EffortPolicy` (clamp or refuse), `ToolChoice`, `ServiceTier`, a `CachePolicy` (key, `CacheTtl`, breakpoints, diagnostics), an `EndUser` (`EndUser::hashed` salts and hashes a user ID), a `CompactionPolicy`, and a per-request `model`. `apply` writes them and `from_config` reads them back; its `effort` wins over `GenerateContentConfig::effort`.
 
+History carries three items `Part` has no variant for, each built with `to_part` and read back with `from_part`: a `ConfigChange` (a mid-conversation change to the tools through `ToolSetChange`, the effort or the output format), an `OpaqueItem` (a provider item the framework does not model, replayed unchanged and only to the provider that produced it), and a `PendingToolResult` (an async tool call's immediate answer, whose `complete` builds the late result under the same call ID). `history::retain_replayable` leaves another provider's opaque items out of every request.
+
 ### SchemaAdapter
 
 `normalize_schema` (required), `normalize_tool_name`, `empty_schema`, and `parameters_field` adapt tool declarations to a provider's schema dialect. Each `Llm` returns its adapter from `schema_adapter()`; `GenericSchemaAdapter` is the default.

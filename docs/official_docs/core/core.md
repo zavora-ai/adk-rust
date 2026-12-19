@@ -140,6 +140,61 @@ retain_replayable(&mut for_gemini, &ProviderOrigin::new("gemini", "gemini-3.8-fl
 assert!(for_gemini.is_empty());
 ```
 
+### History items
+
+History carries three items `Part` has no variant for. Each travels inside an existing variant,
+so a session stores and reloads it like any other part.
+
+| Item | Holds | Carried as |
+|------|-------|------------|
+| `ConfigChange` | A mid-conversation change to the tools (`ToolSetChange::Replace` or `ToolSetChange::Incremental`), the effort (`EffortLevel`) or the output format (a JSON Schema) | `Part::ServerToolCall` whose payload is `{"x-adk-config-change": change}` alone |
+| `OpaqueItem` | A provider item the framework does not model: the `provider` that decoded it, its `item_type`, and its `payload` as the provider sent it | `Part::ServerToolCall` whose payload is `{"x-adk-opaque": item}` alone |
+| `PendingToolResult` | The immediate answer to an async tool call: its `call_id`, the tool's `name`, and the `handle` the runtime gives the running call | `Part::FunctionResponse` with the call's ID, the response `{"status": "pending"}` and the annotations `{"adk": {"pending": true, "handle": handle}}` |
+
+Each type builds its part with `to_part` and reads it back with `from_part`, which returns `None`
+for any other part. `PendingToolResult::complete(result)` builds the function response that
+delivers the call's result later, under the same call ID and tool name.
+
+| Rule | Behaviour |
+|------|-----------|
+| Native | A `ConfigChange` or `OpaqueItem` part is a provider-native item: it reaches a model only from the agent's own model turns, so a user, a peer or another agent cannot write one, and no compaction summary or other agent's context shows it |
+| Owner only | `history::retain_replayable` leaves an `OpaqueItem` out of every request to a provider other than its `provider`, whatever turn holds it, and logs the removal at debug level |
+| Unchanged | A history cut keeps or drops a turn whole and never edits an item; a history processor or compactor keeps each item it keeps as it is |
+| Pending | A pending part is an ordinary function response to a provider without async tools: a tool result saying the call is still running |
+
+```rust
+use adk_core::history::{ProviderOrigin, retain_replayable};
+use adk_core::{
+    ConfigChange, Content, EffortLevel, OpaqueItem, PendingToolResult, ToolSetChange,
+};
+use serde_json::json;
+
+fn main() {
+    let compaction =
+        OpaqueItem::new("openai", "compaction", json!({ "type": "compaction", "id": "cmp_1" }));
+    let change = ConfigChange::new()
+        .with_tools(ToolSetChange::Incremental {
+            add: vec![json!({ "name": "refund", "description": "Refund an order." })],
+            remove: vec![],
+        })
+        .with_effort(EffortLevel::High);
+    let turn = Content { role: "model".into(), parts: vec![compaction.to_part(), change.to_part()] };
+    assert_eq!(OpaqueItem::from_part(&turn.parts[0]), Some(compaction));
+
+    // Another provider receives the configuration change, not the opaque item.
+    let mut for_anthropic = vec![turn];
+    retain_replayable(&mut for_anthropic, &ProviderOrigin::new("anthropic", "claude-sonnet-5-5"));
+    assert_eq!(for_anthropic[0].parts.len(), 1);
+    assert_eq!(ConfigChange::from_part(&for_anthropic[0].parts[0]), Some(change));
+
+    // An async call is answered at once; its result arrives later under the same call ID.
+    let pending = PendingToolResult::new("call_7", "render_video", "task-42");
+    assert_eq!(PendingToolResult::from_part(&pending.to_part()), Some(pending.clone()));
+    let result = pending.complete(json!({ "url": "https://example.com/video.mp4" }));
+    assert_eq!(PendingToolResult::from_part(&result), None);
+}
+```
+
 ### Embedded resources
 
 ```rust

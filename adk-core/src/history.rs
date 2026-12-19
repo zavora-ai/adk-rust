@@ -10,13 +10,19 @@
 //! not context. A history cut — a window of recent events, or a compaction — keeps every
 //! function response with its call ([`balanced_cut`](crate::history::balanced_cut), and
 //! [`balanced_content_cut`](crate::history::balanced_content_cut) for contents).
+//!
+//! History also carries items `Part` has no variant for: a configuration change
+//! ([`ConfigChange`]), a provider item the framework does not model ([`OpaqueItem`]), and the
+//! immediate answer of an async tool call ([`PendingToolResult`]).
 
 use std::collections::{HashMap, HashSet};
 
 use crate::{Content, Event, Part};
 
+mod items;
 mod replay;
 
+pub use items::{ConfigChange, OpaqueItem, PendingToolResult, ToolSetChange};
 pub use replay::{
     ProviderOrigin, REPLAY_ONLY_KEY, REPLAY_ORIGIN_KEY, is_native, is_replay_only, mark_origin,
     retain_replayable, strip_native,

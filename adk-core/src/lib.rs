@@ -11,6 +11,9 @@
 //! - [`Llm`] - The interface every model provider implements
 //! - [`RequestOptions`] - Provider-neutral per-request options: effort, tool choice, service
 //!   tier, caching, end-user identity, compaction, and a per-request model
+//! - [`ConfigChange`] / [`OpaqueItem`] / [`PendingToolResult`] - History items: a mid-conversation
+//!   configuration change, a provider item replayed unchanged, and an async tool call's
+//!   immediate answer
 //! - [`Session`] / [`State`] - For managing conversation context
 //! - [`Event`] - For streaming agent responses
 //! - [`AdkError`] / [`Result`] - Unified error handling
@@ -174,7 +177,8 @@ pub mod governance_state;
 /// Sources a run retrieved, and the citations an answer makes to them.
 pub mod grounding;
 /// Building model history from session events: other agents' turns as context, tool
-/// branches, and balanced history cuts.
+/// branches, balanced history cuts, and the configuration changes, opaque provider items and
+/// pending tool results history carries.
 pub mod history;
 /// Typed identity primitives for app, user, session, and invocation.
 pub mod identity;
@@ -323,6 +327,7 @@ pub use governance_state::{
     GovernanceScope, GovernanceState, GovernanceStateStore, InMemoryGovernanceStateStore,
 };
 pub use grounding::{GroundingSource, bind_markdown_citations, record_grounding_sources};
+pub use history::{ConfigChange, OpaqueItem, PendingToolResult, ToolSetChange};
 pub use identity::{
     AdkIdentity, AppName, ExecutionIdentity, IdentityError, InvocationId, SessionId, UserId,
 };
