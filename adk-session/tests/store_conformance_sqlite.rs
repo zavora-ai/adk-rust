@@ -191,3 +191,16 @@ impl adk_core::conformance::ConsentStoreHarness for FileDatabase {
 mod consent_store {
     adk_core::consent_store_conformance_tests!(harness = super::FileDatabase::new());
 }
+
+#[async_trait]
+impl adk_core::conformance::TurnJournalHarness for FileDatabase {
+    async fn open(&self) -> Arc<dyn adk_core::TurnJournal> {
+        let journal = adk_session::SqliteTurnJournal::new(&self.url()).await.expect("SQLite opens");
+        journal.migrate().await.expect("turn journal schema migrates");
+        Arc::new(journal)
+    }
+}
+
+mod turn_journal {
+    adk_core::turn_journal_conformance_tests!(harness = super::FileDatabase::new());
+}

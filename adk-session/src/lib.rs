@@ -208,6 +208,9 @@ pub mod subject_neo4j;
 #[cfg(feature = "redis")]
 /// Redis-backed subject registry and consent store.
 pub mod subject_redis;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+/// SQL-backed turn journals, so a model turn is made at most once across restarts.
+pub mod turn_journal;
 #[cfg(feature = "vertex-session")]
 /// Vertex AI Session API backend.
 pub mod vertex;
@@ -309,6 +312,10 @@ pub use spend::SqliteSpendLedger;
 pub use sqlite::SqliteSessionService;
 #[cfg(feature = "sqlite")]
 pub use sqlite_action_ledger::SqliteActionLedger;
+#[cfg(feature = "postgres")]
+pub use turn_journal::PostgresTurnJournal;
+#[cfg(feature = "sqlite")]
+pub use turn_journal::SqliteTurnJournal;
 
 #[cfg(feature = "encrypted-session")]
 pub use encrypted::EncryptedSession;

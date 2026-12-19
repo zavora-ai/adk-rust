@@ -210,3 +210,19 @@ mod consent_store {
         harness = super::Postgres,
     );
 }
+
+#[async_trait]
+impl adk_core::conformance::TurnJournalHarness for Postgres {
+    async fn open(&self) -> Arc<dyn adk_core::TurnJournal> {
+        let journal = adk_session::PostgresTurnJournal::from_pool(self.pool().await);
+        journal.migrate().await.expect("turn journal schema migrates");
+        Arc::new(journal)
+    }
+}
+
+mod turn_journal {
+    adk_core::turn_journal_conformance_tests!(
+        #[ignore = "requires a PostgreSQL server at DATABASE_URL"]
+        harness = super::Postgres,
+    );
+}

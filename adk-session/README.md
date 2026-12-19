@@ -375,6 +375,8 @@ Each backend detects pre-existing tables (baseline detection) and registers them
 | Neo4j | `neo4j` | `Neo4jSpendLedger` | `Neo4jActionLedger` | `Neo4jApprovalStore` |
 | Firestore | `firestore` | `FirestoreSpendLedger` | `FirestoreActionLedger` | `FirestoreApprovalStore` |
 
+`SqliteTurnJournal` (`sqlite`) and `PostgresTurnJournal` (`postgres`) hold the `adk_core::TurnJournal` behind `DecisionTurn::with_journal`: one create-only row per scope and turn, so a model turn is made at most once across restarts and processes.
+
 `SqliteAuditLogStore` (`sqlite`), `PostgresAuditLogStore` (`postgres`), `RedisAuditLogStore`
 (`redis`), `MongoAuditLogStore` (`mongodb`), `Neo4jAuditLogStore` (`neo4j`), and
 `FirestoreAuditLogStore` (`firestore`) hold the signed audit log written by
