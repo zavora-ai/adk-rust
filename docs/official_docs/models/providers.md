@@ -555,6 +555,14 @@ Mistral Large 4 (`mistral-large-4`, `mistral-large-4-0`, `mistral-large-latest`,
 `effort` reaches it without a client-level setting, and `none`, `minimal`, `xhigh` and `max`
 fail before sending with `model.mistral.reasoning_effort_unsupported`.
 
+| Model | Catalog | Price per million tokens (cached) |
+|-------|---------|-----------------------------------|
+| `mistral-large-latest` (`MISTRAL_DEFAULT`), `mistral-large-4`, `mistral-large-4-0`, `mistral-large` | Active, flagship | $0.70 / $2.10 ($0.07) |
+| `mistral-small-latest`, `mistral-small-2603` | Active, economy | $0.15 / $0.60 ($0.015) |
+| `mistral-5-flash`, `mistral-5-0-flash` | Preview, balanced; 1M context, 256K output | $0.21 / $0.60 ($0.025) |
+| `mistral-5-nano`, `mistral-5-0-nano` | Preview, economy; 1M context, 256K output | $0.105 / $0.30 ($0.0125) |
+| `codestral-2508`, `codestral-latest` | Deprecated, retiring 2026-12-31; replacement `mistral-small-latest` | $0.30 / $0.90 ($0.03) |
+
 ```rust
 use adk_model::{OpenAICompatible, OpenAICompatibleConfig};
 
@@ -1210,7 +1218,7 @@ returns that verification date (`PRICING_EFFECTIVE_DATE`).
 | DeepSeek | `deepseek-flash` (and the legacy `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` names, billed at the Flash price) and `deepseek-v4-pro` at peak rates during 01:00–04:00 and 06:00–10:00 UTC on weekdays, half price otherwise; Chinese public holidays bill at peak; `deepseek-chat` and `deepseek-reasoner` are unpriced |
 | Groq | GPT-OSS and Qwen models at Groq's published rates; models Groq prices only on request (Llama, MiniMax) stay unpriced |
 | xAI | Grok models, with the whole request at the long-context rate once the prompt reaches 200K tokens |
-| Mistral | Current models and their `-latest` aliases, with `mistral-large-latest` at the Mistral Large 4 rate; retired dated ids stay unpriced |
+| Mistral | Current models, Mistral 5 Flash and Nano in Public Preview, and the aliases the model pages list, with `mistral-large-latest` and `mistral-large` at the Mistral Large 4 rate; the GLM and DeepSeek models Mistral hosts at Mistral's rates; retired dated ids stay unpriced |
 | Ollama | Local models cost zero; `*cloud*` models stay unpriced |
 | OpenCode | Responses are attributed to `opencode` / `opencode-go` and stay unpriced |
 | Unknown models | `cost` stays `None`, which means unknown, never free |
@@ -1259,6 +1267,8 @@ uplift a card does not list leaves the cost `None`.
 | `gemini-4-hydrogen`, `-neon`, `-carbon`, `-argon` | priority 1.8×, flex and batch 0.5× | cache writes at 1.25× input from 2027-01-12 |
 | `claude-opus-5-5`, `claude-fable-5-2` | priority (`speed: "fast"`) 2×, batch 0.5× | — |
 | `claude-sonnet-5-5`, `claude-haiku-5-5` | batch 0.5× | — |
+| Mistral Large 4, Small 4, Medium 3.5 and Mistral 5 IDs | priority 1.75×, batch 0.5× | regional 1.1× |
+| `muse-realtime-voice-1.0` | — | $0.02 per session minute, active or standby |
 
 `gpt-6.3-astra` resolves to this card, published table included:
 

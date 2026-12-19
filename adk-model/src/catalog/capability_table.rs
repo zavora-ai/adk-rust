@@ -332,10 +332,12 @@ pub(crate) const MISTRAL_LARGE_4_MODELS: &[&str] =
     &["mistral-large-4", "mistral-large-4-0", "mistral-large-latest", "mistral-large"];
 
 /// Mistral Large 4 always reasons: it takes `low`, `medium` and `high`, and `none` returns 400
-/// (<https://docs.mistral.ai/inference/conversations/reasoning>).
+/// (<https://docs.mistral.ai/inference/conversations/reasoning>). Priority Tier and batch are
+/// priced on its rate card.
 pub(crate) const MISTRAL_LARGE_4: ModelCapabilities = ModelCapabilities {
     effort_levels: LOW_TO_HIGH,
     default_effort: Some(EffortLevel::High),
+    tiers: STANDARD_PRIORITY_BATCH,
     ..UNDOCUMENTED
 };
 
@@ -611,6 +613,7 @@ static ROWS: &[CapabilityRow] = &[
         models: &["mistral-small-2603", "mistral-small-latest", "mistral-medium-3-5"],
         capabilities: ModelCapabilities {
             effort_levels: &[EffortLevel::None, EffortLevel::High],
+            tiers: STANDARD_PRIORITY_BATCH,
             ..UNDOCUMENTED
         },
     },

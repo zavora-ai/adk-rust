@@ -2050,14 +2050,19 @@ fn standard_catalog() -> PricingCatalog {
         grok("grok-code-fast-1", grok_build.0, grok_build.1),
         grok("grok-code-fast", grok_build.0, grok_build.1),
         // ── Mistral ──
-        // Source: https://docs.mistral.ai/inference/pricing, with API ids from the model
-        // pages under https://docs.mistral.ai/models/, retrieved 2026-11-17. Only the
-        // `-latest` aliases the pages list are priced, so a retired dated id never
-        // resolves to a current model's rate. `mistral-large-latest` names Mistral Large 4;
+        // Source: https://docs.mistral.ai/inference/pricing, with API ids and aliases from the
+        // model pages under https://docs.mistral.ai/models/, retrieved 2026-12-19. Only the
+        // aliases the pages list are priced, so a retired dated id never resolves to a current
+        // model's rate. `mistral-large-latest` and `mistral-large` name Mistral Large 4;
         // Medium 3.5 and Large 3 are deprecated and keep the rates they were listed at.
         cached(Mistral, "mistral-large-4", 0.7, 2.1, 0.07),
         cached(Mistral, "mistral-large-4-0", 0.7, 2.1, 0.07),
         cached(Mistral, "mistral-large-latest", 0.7, 2.1, 0.07),
+        cached(Mistral, "mistral-large", 0.7, 2.1, 0.07),
+        cached(Mistral, "mistral-5-flash", 0.21, 0.60, 0.025),
+        cached(Mistral, "mistral-5-0-flash", 0.21, 0.60, 0.025),
+        cached(Mistral, "mistral-5-nano", 0.105, 0.30, 0.0125),
+        cached(Mistral, "mistral-5-0-nano", 0.105, 0.30, 0.0125),
         cached(Mistral, "mistral-medium-3-5", 1.5, 7.5, 0.15),
         cached(Mistral, "mistral-medium-3", 1.5, 7.5, 0.15),
         cached(Mistral, "mistral-medium-latest", 1.5, 7.5, 0.15),
@@ -2070,8 +2075,17 @@ fn standard_catalog() -> PricingCatalog {
         cached(Mistral, "ministral-8b-latest", 0.15, 0.15, 0.015),
         cached(Mistral, "ministral-3b-2512", 0.1, 0.1, 0.01),
         cached(Mistral, "ministral-3b-latest", 0.1, 0.1, 0.01),
+        // Codestral 25.08 retires on 2026-12-31; its rows go when it does.
         cached(Mistral, "codestral-2508", 0.3, 0.9, 0.03),
         cached(Mistral, "codestral-latest", 0.3, 0.9, 0.03),
+        // Third-party models Mistral hosts (https://docs.mistral.ai/models/zai-glm-5-4,
+        // /zai-glm-5-3, /zai-glm-5-3-flash and /deepseek-v4-flash-1017), priced so a cost cap
+        // admits them; no role constant recommends them. The DeepSeek id is the one its model
+        // card lists; Mistral's pricing page spells it `deepseek-v4-flash-1017`.
+        cached(Mistral, "zai-glm-5-4", 1.40, 4.40, 0.18),
+        cached(Mistral, "zai-glm-5-3", 1.40, 4.40, 0.14),
+        cached(Mistral, "zai-glm-5-3-flash", 0.15, 0.50, 0.03),
+        cached(Mistral, "deepseek-v4-1-flash-1017", 0.30, 1.20, 0.007),
     ];
 
     // Maximum output tokens per request, reasoning included, used to bound requests that
@@ -2183,6 +2197,15 @@ fn standard_catalog() -> PricingCatalog {
         ("mistral-medium-latest", 262_144),
         ("mistral-large-2512", 262_144),
         ("mistral-large-latest", 1_000_000),
+        ("mistral-large", 1_000_000),
+        ("mistral-5-flash", 262_144),
+        ("mistral-5-0-flash", 262_144),
+        ("mistral-5-nano", 262_144),
+        ("mistral-5-0-nano", 262_144),
+        ("zai-glm-5-4", 131_072),
+        ("zai-glm-5-3", 131_072),
+        ("zai-glm-5-3-flash", 131_072),
+        ("deepseek-v4-1-flash-1017", 131_072),
         ("mistral-small-2603", 262_144),
         ("mistral-small-latest", 262_144),
         ("ministral-14b-2512", 262_144),
@@ -2309,6 +2332,15 @@ fn standard_catalog() -> PricingCatalog {
         ("mistral-large-4", 1_000_000),
         ("mistral-large-4-0", 1_000_000),
         ("mistral-large-latest", 1_000_000),
+        ("mistral-large", 1_000_000),
+        ("mistral-5-flash", 1_000_000),
+        ("mistral-5-0-flash", 1_000_000),
+        ("mistral-5-nano", 1_000_000),
+        ("mistral-5-0-nano", 1_000_000),
+        ("zai-glm-5-4", 1_000_000),
+        ("zai-glm-5-3", 1_000_000),
+        ("zai-glm-5-3-flash", 1_000_000),
+        ("deepseek-v4-1-flash-1017", 1_000_000),
         ("mistral-medium-3-5", 256_000),
         ("mistral-large-2512", 256_000),
         ("mistral-small-2603", 256_000),
@@ -2424,6 +2456,29 @@ fn standard_rate_cards(prices: &[ModelPrice]) -> Vec<RateCard> {
     .into_iter()
     .flatten()
     .collect();
+    // https://docs.mistral.ai/inference/priority-tier, /inference/batch-processing and
+    // /inference/pricing, retrieved 2026-12-19: Priority Tier bills 1.75x on input, output and
+    // cached tokens, after the cache discount; batch bills 50%; regional inference adds 10%.
+    let mistral = |card: RateCard| {
+        card.with_tier(Priority, 1.75).with_tier(Batch, 0.5).with_regional_uplift(1.1)
+    };
+    cards.extend(
+        [
+            "mistral-large-4",
+            "mistral-large-4-0",
+            "mistral-large-latest",
+            "mistral-large",
+            "mistral-small-2603",
+            "mistral-small-latest",
+            "mistral-medium-3-5",
+            "mistral-5-flash",
+            "mistral-5-0-flash",
+            "mistral-5-nano",
+            "mistral-5-0-nano",
+        ]
+        .into_iter()
+        .filter_map(|model| card(model, &mistral)),
+    );
     cards.extend([
         // OpenAI Decisions (OpenAI blog, 2026-10-22): input $0.10, cached $0.01, cache writes
         // charged, no output charge; the regional premium and long-context multipliers apply.
@@ -2726,7 +2781,7 @@ mod tests {
         // Every model with a recorded window is priced, so none is silently dropped.
         let recorded =
             catalog.prices().iter().filter(|p| p.context_window_tokens.is_some()).count();
-        assert_eq!(recorded, 109);
+        assert_eq!(recorded, 118);
     }
 
     #[test]
@@ -3195,6 +3250,31 @@ mod tests {
         // The catalog's standard price is the card's standard tier.
         let catalog = PricingCatalog::standard();
         assert_eq!(catalog.lookup(Some("openai"), "gpt-6.3-astra"), Some(astra.standard()));
+    }
+
+    /// Mistral's tiers: Priority 1.75× on input, cached and output tokens, batch 0.5×, and no
+    /// flex tier.
+    #[test]
+    fn mistral_rate_card_prices_priority_and_batch() {
+        let now = on(2026, 12, 19);
+        for (model, standard) in [
+            ("mistral-large-latest", [0.70, 0.07, 2.10]),
+            ("mistral-large", [0.70, 0.07, 2.10]),
+            ("mistral-5-nano", [0.105, 0.0125, 0.30]),
+        ] {
+            let card = card("mistral", model);
+            for (tier_asked, factor) in
+                [(PriceTier::Standard, 1.0), (PriceTier::Priority, 1.75), (PriceTier::Batch, 0.5)]
+            {
+                let rates = card.rates_for(1, &tier(tier_asked, now)).unwrap();
+                let got = [rates.input, rates.cache_read, rates.output];
+                for (got, want) in got.iter().zip(standard) {
+                    assert!((got - want * factor).abs() < 1e-9, "{model} {tier_asked:?}: {got}");
+                }
+            }
+            assert!(card.rates_for(1, &tier(PriceTier::Flex, now)).is_none(), "{model}");
+        }
+        assert!(PricingCatalog::standard().rate_card(Some("mistral"), "codestral-2508").is_none());
     }
 
     /// The GPT-6 family table: Fast 2×, Ultrafast 3× (6× from 2027-03-01) on 6.2 Astra and

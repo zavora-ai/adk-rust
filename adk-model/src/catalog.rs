@@ -391,10 +391,17 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ModelCatalogEntry::default("opencode-go", OPENCODE_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::default("fireworks", FIREWORKS_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::default("together", TOGETHER_DEFAULT, ModelRole::Balanced),
-    // Mistral: https://docs.mistral.ai/models/, 2026-11-17.
+    // Mistral: https://docs.mistral.ai/models/ and /getting-started/models/models_overview/,
+    // 2026-12-19. Mistral 5 Flash and Nano entered Public Preview on 2026-12-17.
     ModelCatalogEntry::default("mistral", MISTRAL_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::active("mistral", "mistral-large-4", ModelRole::Flagship),
+    ModelCatalogEntry::active("mistral", "mistral-large-4-0", ModelRole::Flagship),
     ModelCatalogEntry::active("mistral", "mistral-small-latest", ModelRole::Economy),
+    ModelCatalogEntry::active("mistral", "mistral-small-2603", ModelRole::Economy),
+    ModelCatalogEntry::preview("mistral", "mistral-5-flash", ModelRole::Balanced),
+    ModelCatalogEntry::preview("mistral", "mistral-5-0-flash", ModelRole::Balanced),
+    ModelCatalogEntry::preview("mistral", "mistral-5-nano", ModelRole::Economy),
+    ModelCatalogEntry::preview("mistral", "mistral-5-0-nano", ModelRole::Economy),
     ModelCatalogEntry::default("perplexity", PERPLEXITY_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::default("cerebras", CEREBRAS_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::default("sambanova", SAMBANOVA_DEFAULT, ModelRole::Balanced),
@@ -644,6 +651,22 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         ModelLifecycle::Deprecated,
         MISTRAL_DEFAULT,
         Some("2027-04-30"),
+    ),
+    // Codestral 25.08 retires on 2026-12-31 and Mistral names no replacement; Mistral Small 4
+    // unifies Devstral, so the catalog points there.
+    ModelCatalogEntry::obsolete(
+        "mistral",
+        "codestral-2508",
+        ModelLifecycle::Deprecated,
+        "mistral-small-latest",
+        Some("2026-12-31"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "mistral",
+        "codestral-latest",
+        ModelLifecycle::Deprecated,
+        "mistral-small-latest",
+        Some("2026-12-31"),
     ),
     ModelCatalogEntry::obsolete(
         "xai",
@@ -1960,6 +1983,55 @@ mod tests {
             let error = validate_model_selection("muse", model).expect_err("retired");
             assert!(error.message.contains(replacement), "{}", error.message);
             assert!(pricing.lookup(Some("muse"), model).is_none(), "{model} stays unpriced");
+        }
+    }
+
+    /// Mistral 5 is in Public Preview, Large 4 and Small 4 are listed under their dated IDs,
+    /// and Codestral 25.08 names Small 4 until it retires on 2026-12-31.
+    #[test]
+    fn mistral_catalog_follows_the_december_models() {
+        let pricing = crate::pricing::PricingCatalog::standard();
+        for (model, entry) in [
+            (
+                "mistral-5-flash",
+                ModelCatalogEntry::preview("mistral", "mistral-5-flash", ModelRole::Balanced),
+            ),
+            (
+                "mistral-5-0-nano",
+                ModelCatalogEntry::preview("mistral", "mistral-5-0-nano", ModelRole::Economy),
+            ),
+            (
+                "mistral-large-4-0",
+                ModelCatalogEntry::active("mistral", "mistral-large-4-0", ModelRole::Flagship),
+            ),
+            (
+                "mistral-small-2603",
+                ModelCatalogEntry::active("mistral", "mistral-small-2603", ModelRole::Economy),
+            ),
+            (
+                "codestral-2508",
+                ModelCatalogEntry::obsolete(
+                    "mistral",
+                    "codestral-2508",
+                    ModelLifecycle::Deprecated,
+                    "mistral-small-latest",
+                    Some("2026-12-31"),
+                ),
+            ),
+        ] {
+            assert_eq!(lookup_model("mistral", model), Some(&entry), "{model}");
+            assert!(validate_model_selection("mistral", model).is_ok(), "{model}");
+        }
+        for model in [
+            "mistral-5-flash",
+            "mistral-5-0-flash",
+            "mistral-5-nano",
+            "mistral-5-0-nano",
+            "mistral-large",
+            "mistral-large-4-0",
+            "mistral-small-2603",
+        ] {
+            assert!(pricing.lookup(Some("mistral"), model).is_some(), "{model} is priced");
         }
     }
 
