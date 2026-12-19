@@ -647,6 +647,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_freeze_hangs_up_a_live_call() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/live/sessions/live_call1/hangup"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let control = adk_core::GovernanceControl::new();
+        let call: Arc<dyn CallControl> =
+            Arc::new(LiveSipCall::new(sessions(&server), "live_call1"));
+        let guard = crate::telephony::hang_up_on_freeze(call, [control.clone()]);
+        control.freeze("incident 7");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !guard.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        server.verify().await;
+    }
+
+    #[tokio::test]
     async fn an_outbound_call_carries_the_trunk_and_is_never_retried() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))

@@ -447,6 +447,7 @@ cargo nextest run -p adk-realtime --features livekit-sip,scripted --test telepho
 | `inbound_webhooks_become_incoming_calls` | `live.transport.incoming` and `live.call.incoming` become an `IncomingCall`; other events and malformed data do not |
 | `answering_declining_and_controlling_an_inbound_call` | Accept, reject, refer and hangup send the documented bodies; a second accept's `decision_already_made` keeps no provider text |
 | `an_outbound_call_carries_the_trunk_and_is_never_retried` | The outbound body carries the trunk and destination; a `502` is one request; invalid trunks are refused before sending |
+| `a_freeze_hangs_up_a_live_call` | A kill-switch freeze hangs up a GPT-Live call through `hang_up_on_freeze` |
 | `dtmf_and_call_progress_travel_on_the_sideband` | One `transport.dtmf.send` per tone, and the five `transport.*` events as `CallProgress` |
 
 ## See also
