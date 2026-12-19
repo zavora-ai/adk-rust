@@ -1055,7 +1055,7 @@ a real response's receipt, always do; a key built by hand uses the backend's pro
 | `GeminiDecisionModel` | `gemini-decisions` | `gemini-decisions` (`GEMINI_DECISIONS_PROVIDER`) | `gemini` |
 | `SystemOneDecisionModel::new` | `systemone` | `systemone` | `systemone` |
 | `SystemOneDecisionModel::vllm_decisions` | `vllm-decisions` | `vllm` | `vllm` |
-| `LogprobDecisionModel` | `logprob` | `with_provider`, else `adk_core::vendor_for_model` of the model id (`unknown` for an open model) | the same as the provider |
+| `LogprobDecisionModel` | `logprob` | `with_provider`, else `logprob` | the same as the provider |
 | `PromptedDecisionModel` | the wrapped model's name | the provider the last call's receipt names | the wrapped model's |
 
 An `Unsure` answer is never acted on as a confident one:
@@ -1064,7 +1064,7 @@ An `Unsure` answer is never acted on as a confident one:
 |----------|-------------|
 | `DecisionModelGate` | Holds the call for a person |
 | `ModelApprover` | Escalates to a person |
-| `RoutedLlm` | Escalates to the next route |
+| `RoutedLlm` | Escalates to the next route; no answer takes the no-answer route, the last by default |
 | Decision judges | Fail the case |
 | `Decider` | Returns the most probable option with `Decision::unsure` set |
 | `DecisionNode`, `DecisionAgent` | Route to the fallback, as below `min_confidence`; without a fallback, fail; the state record carries `"unsure": true` |
