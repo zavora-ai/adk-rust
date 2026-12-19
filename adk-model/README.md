@@ -415,10 +415,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Thinking output arrives as `Part::Thinking` from DeepSeek's `reasoning_content`.
+Thinking output streams as `Part::Thinking` from DeepSeek's `reasoning_content`.
 `DeepSeekConfig` sets the thinking mode, `ReasoningEffort::High` or `Max`, and strict tool mode
-(`with_strict_tools`, beta). `DeepSeekClient::chat` and `reasoner` now select `deepseek-flash`
-and `deepseek-v4-pro`: DeepSeek retired `deepseek-chat` and `deepseek-reasoner` on 2026-07-24.
+(`with_strict_tools`, beta); `DeepSeekClient::with_effort` sets any of DeepSeek's levels
+(`DeepSeekEffort::None`, `Low`, `High`, `Max`), `None` turning thinking off. On `deepseek-flash`
+the images a tool returns stay in its `tool` message. A generation that fails after HTTP 200
+(an `error` body, `finish_reason: "insufficient_system_resource"`) fails the call with the usage
+DeepSeek billed. `DeepSeekClient::chat` and `reasoner` select `deepseek-flash` and
+`deepseek-v4-pro`: DeepSeek retired `deepseek-chat` and `deepseek-reasoner` on 2026-07-24.
 
 ### Groq
 
@@ -699,7 +703,7 @@ Claude 5 fast mode and batches. A response is priced at the tier its provider re
 | Tool calls | Text-encoded tool calls (Qwen/Hermes, Llama, Mistral Nemo, DeepSeek, DeepSeek-V3 native tokens, Gemma 4, action tags) are recognized only for tools the request declares. Arguments that are not a JSON object are marked with `adk_core::invalid_tool_arguments` instead of becoming `{}`, so the agent answers the call with an error and the model can retry. Chat Completions clients send one `tool` message per function response, and images a tool returns reach every provider |
 | Generation config | Temperature, `top_p`, `top_k`, max tokens, stop sequences, seed, penalties, and log probabilities reach the provider where it supports them. The Responses, Anthropic, Bedrock, Groq, Azure AI Inference, DeepSeek, and Muse clients fail with `model.unsupported_config`, naming the field, when a request sets one they cannot honour; the OpenAI-compatible Chat Completions clients send all of them |
 | Structured output | `GenerateContentConfig::response_schema` reaches each provider as its own structured-output control: Gemini `responseSchema`, OpenAI strict `response_format` and Responses `text.format`, Anthropic `output_config.format` (objects closed, unsupported bounds dropped), Groq, Azure AI Inference, OpenRouter and Muse `json_schema` `response_format`, DeepSeek `json_object`, Ollama `format`. Bedrock and mistral.rs leave it to the prompt. No client forces a `tool_choice` for it. See [structured output by provider](../docs/official_docs/models/providers.md#structured-output-by-provider) |
-| Reasoning effort | `GenerateContentConfig::effort` (`Low`, `Medium`, `High`) sets one call's effort over the client's: Anthropic `output_config.effort` with adaptive thinking, OpenAI `reasoning_effort` and Responses `reasoning.effort`, Gemini `thinking_level`, OpenRouter `reasoning.effort`, DeepSeek `reasoning_effort`, Groq GPT-OSS `reasoning_effort`. A model without the control, Ollama, Bedrock, and Azure AI Inference ignore it with a debug log. See "Per-Call Reasoning Effort" in [providers.md](../docs/official_docs/models/providers.md#per-call-reasoning-effort) |
+| Reasoning effort | `GenerateContentConfig::effort` (`Low`, `Medium`, `High`) sets one call's effort over the client's: Anthropic `output_config.effort` with adaptive thinking, OpenAI `reasoning_effort` and Responses `reasoning.effort`, Gemini `thinking_level`, OpenRouter `reasoning.effort`, DeepSeek `reasoning_effort` at its own level, Groq GPT-OSS `reasoning_effort`. A model without the control, Ollama, Bedrock, and Azure AI Inference ignore it with a debug log. See "Per-Call Reasoning Effort" in [providers.md](../docs/official_docs/models/providers.md#per-call-reasoning-effort) |
 | Timeouts | `HttpTimeouts` bounds connecting (30 seconds) and every wait for data (10 minutes) on the OpenAI, OpenAI-compatible, Azure OpenAI, Responses, Azure AI Inference, Groq, DeepSeek, Muse, OpenRouter, OpenCode, Ollama, and Bedrock clients; `with_timeouts` changes both. `GeminiModel::new` applies the same defaults. Anthropic requests are bounded at 10 minutes (`AnthropicConfig::with_request_timeout`) |
 | Retry | Exponential backoff for 408, 429, 500, 502–504, 520–524, and 529 (`RetryConfig`); a `Retry-After` delay, or on Gemini a `google.rpc.RetryInfo` `retryDelay`, is honoured up to `RetryConfig::max_server_delay` |
 | Quota and credit | An account out of quota or credit fails with `ErrorCategory::ResourceExhausted` and is not retried: OpenAI `insufficient_quota` and spend-limit errors (sent as HTTP 429), Anthropic `billing_error`, and any HTTP 402 |

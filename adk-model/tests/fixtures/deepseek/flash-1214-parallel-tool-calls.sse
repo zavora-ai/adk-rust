@@ -1,0 +1,28 @@
+: keep-alive
+
+data: {"id":"5c0e1a2b-7f3d-4e8a-9b21-1214a0c0ffee","object":"chat.completion.chunk","created":1765700000,"model":"deepseek-flash","system_fingerprint":"fp_1214_flash","choices":[{"index":0,"delta":{"role":"assistant","content":null,"reasoning_content":""},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"5c0e1a2b-7f3d-4e8a-9b21-1214a0c0ffee","object":"chat.completion.chunk","created":1765700000,"model":"deepseek-flash","system_fingerprint":"fp_1214_flash","choices":[{"index":0,"delta":{"content":null,"reasoning_content":"The user wants weather in Paris and Tokyo"},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"5c0e1a2b-7f3d-4e8a-9b21-1214a0c0ffee","object":"chat.completion.chunk","created":1765700000,"model":"deepseek-flash","system_fingerprint":"fp_1214_flash","choices":[{"index":0,"delta":{"content":null,"reasoning_content":" and the time in Tokyo; the three lookups are independent, so I call them together."},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"5c0e1a2b-7f3d-4e8a-9b21-1214a0c0ffee","object":"chat.completion.chunk","created":1765700000,"model":"deepseek-flash","system_fingerprint":"fp_1214_flash","choices":[{"index":0,"delta":{"content":null,"reasoning_content":null,"tool_calls":[{"index":0,"id":"call_00_paris","type":"function","function":{"name":"get_weather","arguments":""}}]},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"5c0e1a2b-7f3d-4e8a-9b21-1214a0c0ffee","object":"chat.completion.chunk","created":1765700000,"model":"deepseek-flash","system_fingerprint":"fp_1214_flash","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\": "}}]},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"5c0e1a2b-7f3d-4e8a-9b21-1214a0c0ffee","object":"chat.completion.chunk","created":1765700000,"model":"deepseek-flash","system_fingerprint":"fp_1214_flash","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Paris\"}"}}]},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"5c0e1a2b-7f3d-4e8a-9b21-1214a0c0ffee","object":"chat.completion.chunk","created":1765700000,"model":"deepseek-flash","system_fingerprint":"fp_1214_flash","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_01_tokyo","type":"function","function":{"name":"get_weather","arguments":""}}]},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"5c0e1a2b-7f3d-4e8a-9b21-1214a0c0ffee","object":"chat.completion.chunk","created":1765700000,"model":"deepseek-flash","system_fingerprint":"fp_1214_flash","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"city\": \"Tokyo\"}"}}]},"logprobs":null,"finish_reason":null}]}
+
+: keep-alive
+
+data: {"id":"5c0e1a2b-7f3d-4e8a-9b21-1214a0c0ffee","object":"chat.completion.chunk","created":1765700000,"model":"deepseek-flash","system_fingerprint":"fp_1214_flash","choices":[{"index":0,"delta":{"tool_calls":[{"index":2,"id":"call_02_time","type":"function","function":{"name":"get_time","arguments":"{\"timezone\": "}}]},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"5c0e1a2b-7f3d-4e8a-9b21-1214a0c0ffee","object":"chat.completion.chunk","created":1765700000,"model":"deepseek-flash","system_fingerprint":"fp_1214_flash","choices":[{"index":0,"delta":{"tool_calls":[{"index":2,"function":{"arguments":"\"Asia/Tokyo\"}"}}]},"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"5c0e1a2b-7f3d-4e8a-9b21-1214a0c0ffee","object":"chat.completion.chunk","created":1765700000,"model":"deepseek-flash","system_fingerprint":"fp_1214_flash","choices":[{"index":0,"delta":{"content":null},"logprobs":null,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":812,"completion_tokens":164,"total_tokens":976,"prompt_tokens_details":{"cached_tokens":768},"completion_tokens_details":{"reasoning_tokens":97},"prompt_cache_hit_tokens":768,"prompt_cache_miss_tokens":44}}
+
+data: [DONE]
+

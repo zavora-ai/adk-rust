@@ -104,16 +104,12 @@ pub struct ChatCompletionRequest {
     /// Thinking mode configuration (`{"type": "enabled"}` or `{"type": "disabled"}`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingConfig>,
-    /// Reasoning effort level (`"high"` or `"max"`).
+    /// Reasoning effort level (`"low"`, `"high"` or `"max"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     /// Stop sequences.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frequency_penalty: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub presence_penalty: Option<f32>,
 }
 
 /// Response format configuration.
@@ -236,34 +232,85 @@ pub fn system_message(text: impl Into<String>) -> Message {
     }
 }
 
+/// The `finish_reason` DeepSeek sends when it stops a generation for lack of server capacity.
+pub const INSUFFICIENT_SYSTEM_RESOURCE: &str = "insufficient_system_resource";
+/// The `finish_reason` DeepSeek sends when a generation was aborted partway.
+pub const ABORTED: &str = "aborted";
+
+/// The ADK finish reason of a DeepSeek `finish_reason`.
+///
+/// `aborted` is `Other`, and its response is also marked interrupted;
+/// `insufficient_system_resource` never reaches a response, since the client fails it as a
+/// retryable error.
+pub fn finish_reason(reason: &str) -> FinishReason {
+    match reason {
+        "stop" | "tool_calls" => FinishReason::Stop,
+        "length" => FinishReason::MaxTokens,
+        "content_filter" => FinishReason::Safety,
+        _ => FinishReason::Other,
+    }
+}
+
+/// An `image_url` part carrying `data` as a data URL, for the image types DeepSeek reads.
+fn image_url_part(mime_type: &str, data: &[u8]) -> Option<Value> {
+    matches!(mime_type, "image/png" | "image/jpeg" | "image/gif" | "image/webp").then(|| {
+        serde_json::json!({
+            "type": "image_url",
+            "image_url": {"url": format!("data:{mime_type};base64,{}", attachment::encode_base64(data))}
+        })
+    })
+}
+
 /// Convert one ADK content to the DeepSeek messages that carry it.
 ///
 /// A content holding function responses becomes one `tool` message per response, in order,
 /// followed by a user message with any other parts; every other content is one message.
-pub fn content_to_messages(content: &Content) -> Vec<Message> {
+/// With `images_beyond_user`, for models that take images in `tool` and `system` messages,
+/// the images a tool returned follow its result inside its `tool` message.
+pub fn content_to_messages(content: &Content, images_beyond_user: bool) -> Vec<Message> {
     if matches!(content.role.as_str(), "user" | "function" | "tool")
         && let Some((responses, rest)) = crate::tool_result::split_function_responses(content)
     {
         let mut messages: Vec<Message> = responses
             .into_iter()
-            .map(|(id, response)| Message {
-                role: "tool".to_string(),
-                content: Some(crate::tool_result::serialize_tool_result(&response.response)),
-                content_parts: None,
-                name: None,
-                tool_calls: None,
-                tool_call_id: id.map(str::to_string),
-                reasoning_content: None,
+            .map(|(id, response)| {
+                let text = crate::tool_result::serialize_tool_result(&response.response);
+                let images: Vec<Value> = if images_beyond_user {
+                    response
+                        .inline_data
+                        .iter()
+                        .filter_map(|data| image_url_part(&data.mime_type, &data.data))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let content_parts = (!images.is_empty()).then(|| {
+                    std::iter::once(serde_json::json!({"type": "text", "text": text}))
+                        .chain(images)
+                        .collect()
+                });
+                Message {
+                    role: "tool".to_string(),
+                    content: Some(text),
+                    content_parts,
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: id.map(str::to_string),
+                    reasoning_content: None,
+                }
             })
             .collect();
-        messages.extend(rest.map(|rest| content_to_message(&rest)));
+        messages.extend(rest.map(|rest| content_to_message(&rest, images_beyond_user)));
         return messages;
     }
-    vec![content_to_message(content)]
+    vec![content_to_message(content, images_beyond_user)]
 }
 
 /// Convert ADK Content to DeepSeek Message.
-pub fn content_to_message(content: &Content) -> Message {
+///
+/// Images become `image_url` parts in a user message, and also in a `system` or `tool`
+/// message when `images_beyond_user` is set; otherwise they are described in text.
+pub fn content_to_message(content: &Content, images_beyond_user: bool) -> Message {
     let role = match content.role.as_str() {
         "model" | "assistant" => "assistant",
         "user" => "user",
@@ -278,6 +325,8 @@ pub fn content_to_message(content: &Content) -> Message {
     let mut tool_call_id = None;
     let mut content_parts = Vec::new();
     let mut has_image = false;
+    // DeepSeek refuses images in assistant messages with HTTP 400.
+    let takes_images = role == "user" || (images_beyond_user && matches!(role, "system" | "tool"));
 
     for part in &content.parts {
         let previous = text_parts.len();
@@ -299,21 +348,15 @@ pub fn content_to_message(content: &Content) -> Message {
                 text_parts
                     .push(crate::tool_result::serialize_tool_result(&function_response.response));
             }
-            Part::InlineData { mime_type, data, .. }
-                if role == "user"
-                    && matches!(
-                        mime_type.as_str(),
-                        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-                    ) =>
-            {
-                has_image = true;
-                content_parts.push(serde_json::json!({
-                    "type": "image_url",
-                    "image_url": {"url": format!("data:{mime_type};base64,{}", attachment::encode_base64(data))}
-                }));
-            }
             Part::InlineData { mime_type, data, .. } => {
-                text_parts.push(attachment::inline_attachment_to_text(mime_type, data));
+                let image = if takes_images { image_url_part(mime_type, data) } else { None };
+                match image {
+                    Some(image) => {
+                        has_image = true;
+                        content_parts.push(image);
+                    }
+                    None => text_parts.push(attachment::inline_attachment_to_text(mime_type, data)),
+                }
             }
             Part::FileData { mime_type, file_uri, .. } => {
                 text_parts.push(attachment::file_attachment_to_text(mime_type, file_uri));
@@ -443,15 +486,10 @@ pub fn convert_tools(tools: &adk_core::ToolDeclarations, strict: bool) -> Vec<To
 /// Convert DeepSeek response to ADK LlmResponse.
 pub fn from_response(response: &ChatCompletionResponse) -> LlmResponse {
     let choice = response.choices.first();
+    let interrupted = choice.and_then(|choice| choice.finish_reason.as_deref()) == Some(ABORTED);
 
     let (content, finish_reason) = if let Some(choice) = choice {
-        let finish = choice.finish_reason.as_ref().map(|fr| match fr.as_str() {
-            "stop" => FinishReason::Stop,
-            "length" => FinishReason::MaxTokens,
-            "tool_calls" => FinishReason::Stop,
-            "content_filter" => FinishReason::Safety,
-            _ => FinishReason::Other,
-        });
+        let finish = choice.finish_reason.as_deref().map(finish_reason);
 
         if let Some(msg) = &choice.message {
             let mut parts = Vec::new();
@@ -515,7 +553,7 @@ pub fn from_response(response: &ChatCompletionResponse) -> LlmResponse {
         citation_metadata: None,
         partial: false,
         turn_complete,
-        interrupted: false,
+        interrupted,
         error_code: None,
         error_message: None,
         provider_metadata: None,
@@ -624,7 +662,7 @@ mod tests {
             role: "user".to_string(),
             parts: vec![Part::inline_data("application/pdf", b"%PDF".to_vec())],
         };
-        let message = content_to_message(&content);
+        let message = content_to_message(&content, false);
         let payload = message.content.unwrap_or_default();
         assert!(payload.contains("application/pdf"));
         assert!(payload.contains("encoding=\"base64\""));
@@ -636,7 +674,7 @@ mod tests {
             role: "user".to_string(),
             parts: vec![Part::file_data("text/csv", "https://example.com/data.csv")],
         };
-        let message = content_to_message(&content);
+        let message = content_to_message(&content, false);
         let payload = message.content.unwrap_or_default();
         assert!(payload.contains("text/csv"));
         assert!(payload.contains("https://example.com/data.csv"));
@@ -651,7 +689,7 @@ mod tests {
                 signature: None,
             }],
         };
-        let message = content_to_message(&content);
+        let message = content_to_message(&content, false);
         let json = serde_json::to_value(&message).unwrap();
         assert_eq!(json["content"], "");
         assert_eq!(json["reasoning_content"], "Retained reasoning from an interrupted turn");
@@ -671,7 +709,7 @@ mod tests {
             ],
         };
 
-        let message = content_to_message(&content);
+        let message = content_to_message(&content, false);
 
         assert_eq!(message.role, "assistant");
         assert_eq!(message.reasoning_content.as_deref(), Some("reason through the tool plan"));
@@ -696,7 +734,7 @@ mod tests {
                 Part::Text { text: "note".to_string() },
             ],
         };
-        let messages = content_to_messages(&content);
+        let messages = content_to_messages(&content, false);
         let shape: Vec<(String, Option<String>)> =
             messages.iter().map(|m| (m.role.clone(), m.tool_call_id.clone())).collect();
         assert_eq!(
@@ -707,5 +745,106 @@ mod tests {
                 ("user".to_string(), None),
             ]
         );
+    }
+
+    fn screenshot_result() -> Content {
+        Content {
+            role: "function".to_string(),
+            parts: vec![Part::FunctionResponse {
+                function_response: adk_core::FunctionResponseData::with_inline_data(
+                    "screenshot",
+                    serde_json::json!({"ok": true}),
+                    vec![adk_core::InlineDataPart {
+                        mime_type: "image/png".to_string(),
+                        data: vec![1, 2, 3],
+                        uri: None,
+                        annotations: None,
+                    }],
+                ),
+                id: Some("call_shot".to_string()),
+                annotations: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_tool_image_stays_in_its_tool_message_when_the_model_takes_it() {
+        let messages = content_to_messages(&screenshot_result(), true);
+        let wire: Vec<Value> =
+            messages.iter().map(|message| serde_json::to_value(message).unwrap()).collect();
+        assert_eq!(
+            wire,
+            vec![serde_json::json!({
+                "role": "tool",
+                "content": [
+                    {"type": "text", "text": "{\"ok\":true}"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQID"}}
+                ],
+                "tool_call_id": "call_shot"
+            })]
+        );
+    }
+
+    #[test]
+    fn a_tool_message_carries_only_text_when_the_model_takes_no_tool_images() {
+        let messages = content_to_messages(&screenshot_result(), false);
+        let wire = serde_json::to_value(&messages[0]).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"role": "tool", "content": "{\"ok\":true}", "tool_call_id": "call_shot"})
+        );
+    }
+
+    #[test]
+    fn system_images_are_sent_only_to_models_that_take_them() {
+        let content = Content {
+            role: "system".to_string(),
+            parts: vec![
+                Part::Text { text: "The brand guide:".to_string() },
+                Part::inline_data("image/webp", vec![9, 9]),
+            ],
+        };
+        let wire = serde_json::to_value(content_to_message(&content, true)).unwrap();
+        assert_eq!(
+            wire["content"],
+            serde_json::json!([
+                {"type": "text", "text": "The brand guide:"},
+                {"type": "image_url", "image_url": {"url": "data:image/webp;base64,CQk="}}
+            ])
+        );
+
+        let text_only = content_to_message(&content, false);
+        assert!(text_only.content_parts.is_none());
+        assert!(text_only.content.unwrap().contains("image/webp"));
+    }
+
+    #[test]
+    fn finish_reasons_map_and_aborted_marks_the_response_interrupted() {
+        let reasons: Vec<FinishReason> =
+            ["stop", "tool_calls", "length", "content_filter", ABORTED, "something_new"]
+                .into_iter()
+                .map(finish_reason)
+                .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                FinishReason::Stop,
+                FinishReason::Stop,
+                FinishReason::MaxTokens,
+                FinishReason::Safety,
+                FinishReason::Other,
+                FinishReason::Other,
+            ]
+        );
+
+        let aborted: ChatCompletionResponse = serde_json::from_value(serde_json::json!({
+            "id": "c", "object": "chat.completion", "created": 0, "model": "deepseek-flash",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "Part"},
+                         "finish_reason": "aborted"}]
+        }))
+        .unwrap();
+        let response = from_response(&aborted);
+        assert!(response.interrupted);
+        assert_eq!(response.finish_reason, Some(FinishReason::Other));
     }
 }

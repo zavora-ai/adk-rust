@@ -113,7 +113,8 @@ committed cost never exceeds it and a cap is never overshot.
 |----------|----------------------------------|
 | Gemini, OpenAI (Chat and Responses), OpenAI-compatible, Azure AI | Request cap, else the model's output limit |
 | Anthropic | The `max_tokens` the client sends (request cap, `AnthropicConfig::max_tokens`, or the model default) |
-| Groq, DeepSeek | The model's output limit; neither vendor states whether reasoning counts toward the request cap |
+| Groq | The model's output limit; Groq does not state whether reasoning counts toward the request cap |
+| DeepSeek | The model's output limit |
 | Bedrock | Request cap only |
 | Ollama (local), mistral.rs | Zero: local inference has no per-token price |
 | OpenRouter, OpenCode, xAI without a request cap, unpriced models | No bound |

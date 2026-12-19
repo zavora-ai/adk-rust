@@ -10,9 +10,12 @@
 //!
 //! # Features
 //!
-//! - **Thinking Mode**: Chain-of-thought reasoning with `reasoning_content`
-//! - **Reasoning Effort**: Control thinking depth (`high` or `max`)
-//! - **Tool Calling**: Full function/tool calling, including in thinking mode
+//! - **Thinking Mode**: Chain-of-thought reasoning with `reasoning_content`, streamed as it
+//!   arrives
+//! - **Reasoning Effort**: Control thinking depth (`none`, `low`, `high` or `max`), per client
+//!   with [`DeepSeekClient::with_effort`] or per call with a request's effort
+//! - **Tool Calling**: Full function/tool calling, including in thinking mode; on
+//!   `deepseek-flash`, images a tool returns stay in its `tool` message
 //! - **Strict Tool Mode** (beta): Model strictly follows JSON schema for tool args
 //! - **Streaming**: Real-time streaming responses with reasoning chunks
 //! - **Prefix Caching**: Automatic disk-based KV cache (server-side, zero config)
@@ -25,7 +28,7 @@
 //! # V4 Quick Start
 //!
 //! ```rust,ignore
-//! use adk_model::deepseek::{DeepSeekClient, DeepSeekConfig, ReasoningEffort};
+//! use adk_model::deepseek::{DeepSeekClient, DeepSeekConfig, DeepSeekEffort, ReasoningEffort};
 //!
 //! // V4 Pro with max reasoning effort
 //! let pro = DeepSeekClient::new(
@@ -33,8 +36,11 @@
 //!         .with_reasoning_effort(ReasoningEffort::Max)
 //! )?;
 //!
-//! // V4 Flash (fast, no thinking by default)
+//! // Flash (fast, vision-capable; thinks at `high` by default)
 //! let flash = DeepSeekClient::v4_flash("api-key")?;
+//!
+//! // Flash with light reasoning on every call
+//! let light = DeepSeekClient::v4_flash("api-key")?.with_effort(DeepSeekEffort::Low);
 //!
 //! // V4 Pro with strict tool mode (beta)
 //! let strict = DeepSeekClient::new(
@@ -57,9 +63,28 @@
 //!
 //! - `ThinkingMode::Enabled` / `ThinkingMode::Disabled` — explicit toggle
 //! - `ReasoningEffort::High` / `ReasoningEffort::Max` — thinking depth
+//! - [`DeepSeekEffort`] with [`DeepSeekClient::with_effort`] — every level, `None` turning
+//!   thinking off
 //!
-//! In thinking mode, `temperature`, `top_p`, `presence_penalty`, and
-//! `frequency_penalty` are silently ignored by the API.
+//! A request's effort (`adk_core::RequestOptions::effort`, else
+//! `GenerateContentConfig::effort`) wins for that call: `none` turns thinking off, `low`,
+//! `high` and `max` are sent as they are, and `minimal`, `medium` and `xhigh` are sent as the
+//! API aliases them (`low`, `high`, `high`), or refused with `model.deepseek.effort_unsupported`
+//! under `EffortPolicy::Refuse`. A client that turned thinking off ignores it.
+//!
+//! `max_tokens` counts thinking tokens. With no cap the server allows 64K tokens with thinking
+//! and 128K at `max`. In thinking mode, `temperature` and `top_p` are ignored by the API, and
+//! the client never sends `presence_penalty` or `frequency_penalty`, which DeepSeek ignores in
+//! every mode.
+//!
+//! # Failures after HTTP 200
+//!
+//! A generation that fails after the response starts fails the call with the usage DeepSeek
+//! billed for it (`AdkError::usage_metadata`): a body or final stream chunk carrying `error`
+//! as `model.deepseek.stream_error`, and `finish_reason: "insufficient_system_resource"` as
+//! `model.deepseek.insufficient_system_resource`, both retryable `Unavailable` unless the error
+//! names another category. `finish_reason: "aborted"` ends the response with
+//! `interrupted: true`.
 //!
 //! # Web search
 //!
@@ -92,5 +117,5 @@ mod convert;
 pub use client::DeepSeekClient;
 pub use config::{
     DEEPSEEK_ANTHROPIC_API_BASE, DEEPSEEK_API_BASE, DEEPSEEK_BETA_API_BASE, DeepSeekConfig,
-    ReasoningEffort, ThinkingMode,
+    DeepSeekEffort, ReasoningEffort, ThinkingMode,
 };
