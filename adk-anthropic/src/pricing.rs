@@ -7,9 +7,10 @@
 //! # Limitations
 //!
 //! - **Fast mode** is priced separately. Claude Fable 5.2, Mythos 5.2, Opus 5.5,
-//!   Opus 5, and Opus 4.8 in fast mode cost 2× standard; use
+//!   and Opus 5 in fast mode cost 2× standard; use
 //!   [`ModelPricing::FABLE_52_FAST`], [`ModelPricing::MYTHOS_52_FAST`],
-//!   [`ModelPricing::OPUS_55_FAST`], or [`ModelPricing::OPUS_5_FAST`].
+//!   [`ModelPricing::OPUS_55_FAST`], or [`ModelPricing::OPUS_5_FAST`]. Opus 4.8
+//!   has had no fast mode since 2026-11-30.
 //! - **Claude Haiku 5.5** has two rate cards chosen by prompt length.
 //!   [`ModelPricing::for_model_id`] returns [`ModelPricing::HAIKU_55`], the rate
 //!   for prompts of 100,000 tokens or fewer. Apply
@@ -193,11 +194,12 @@ impl ModelPricing {
         output: 40.0,
     };
 
-    /// Fast mode rates for Claude Opus 5 and Claude Opus 4.8.
+    /// Fast mode rates for Claude Opus 5.
     ///
     /// Fast mode is a research preview on the first-party Claude API only, and
-    /// applies across the full context window. It is not available on Opus 4.7
-    /// (which errors) or Opus 4.6 (which runs at standard speed and rates).
+    /// applies across the full context window. It is not available on Opus 4.8
+    /// (removed on 2026-11-30) or Opus 4.7, which return an error, or on Opus 4.6,
+    /// which runs at standard speed and rates.
     pub const OPUS_5_FAST: Self = Self {
         input: 10.0,
         cache_write_5m: 12.5,
@@ -691,7 +693,6 @@ mod tests {
         assert!(
             (ModelPricing::OPUS_5_FAST.output - ModelPricing::OPUS_5.output * 2.0).abs() < 1e-9
         );
-        assert!((ModelPricing::OPUS_5_FAST.input - ModelPricing::OPUS_48.input * 2.0).abs() < 1e-9);
 
         for (fast, standard) in [
             (ModelPricing::OPUS_55_FAST, ModelPricing::OPUS_55),

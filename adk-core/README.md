@@ -176,6 +176,8 @@ impl Toolset for WeatherTools {
 
 Wrappers around another `Llm` forward `max_cost_micro_usd`, `context_window`, `native_web_search`, `native_compaction`, and `data_locality`; a wrapper over several models reports `DataLocality::least_local` of them.
 
+`RequestOptions` carries provider-neutral per-request controls in `GenerateContentConfig::extensions["adk"]`: an `EffortLevel` from `None` to `Max` with an `EffortPolicy` (clamp or refuse), `ToolChoice`, `ServiceTier`, a `CachePolicy` (key, `CacheTtl`, breakpoints, diagnostics), an `EndUser` (`EndUser::hashed` salts and hashes a user ID), a `CompactionPolicy`, and a per-request `model`. `apply` writes them and `from_config` reads them back; its `effort` wins over `GenerateContentConfig::effort`.
+
 ### SchemaAdapter
 
 `normalize_schema` (required), `normalize_tool_name`, `empty_schema`, and `parameters_field` adapt tool declarations to a provider's schema dialect. Each `Llm` returns its adapter from `schema_adapter()`; `GenericSchemaAdapter` is the default.
@@ -384,7 +386,7 @@ let _log_line = err.diagnostics().to_string(); // everything but the message
 | `Unsupported` | 501 | no |
 | `Unavailable` | 503 | yes |
 
-`ResourceExhausted` covers a used-up run budget and a provider account out of quota, credit, or spend limit; neither is retried within the run. `ErrorCategory` is not `#[non_exhaustive]`, so exhaustive matches list every category. `upstream_excerpt` and `json_error_summary` keep upstream text and JSON values out of messages and logs.
+`ResourceExhausted` covers a used-up run budget and a provider account out of quota, credit, or spend limit; neither is retried within the run. `AdkError::policy_stop(provider, policy, message)` is the error for a request a provider stopped under its safety policy, such as OpenAI's `misalignment_policy_violation`: `Forbidden` with code `model.policy_stop` and the provider's reason in `details.metadata["policy"]`. `is_policy_stop()` identifies it, `is_retryable()` is always false for it, and neither `RetryConfig` nor `FallbackLlm` sends the request again. `ErrorCategory` is not `#[non_exhaustive]`, so exhaustive matches list every category. `upstream_excerpt` and `json_error_summary` keep upstream text and JSON values out of messages and logs.
 
 ## Governed Tool Execution
 
@@ -451,6 +453,8 @@ let ledger = InMemorySpendLedger::new(
 `ModelCallScope` applies the run budget and the spend ledger to model calls made outside an agent's own loop — compaction summaries, LLM routing, MCP sampling. `generate_metered` and `MeteredLlm` meter against the scope made current with `ModelCallScope::within`. `LlmResponse` carries `model` and `provider` so usage and cost are attributable.
 
 Calls billed in units rather than tokens — images, audio, characters — go through `ModelCallScope::meter` or `meter_usage`: the spend hold covers `UsageCall::max_cost_micro_usd` before the call is sent, and `MeteredUsage` commits the cost in micro-USD and counts its `UsageVector` (`UsageUnit::Images`, `AudioMillis`, `Characters`, …) in `BudgetTracker::units`. A unit call with no known price is refused under a cost cap. A call that declares its units (`UsageCall::with_units`) is held against `RunBudget::max_units` before it is sent and refused with `budget.units`, naming the unit and the cap, when it would pass one. Agents make the run's scope current around every tool call (`ModelCallScope::within_tool`), so media calls in tools count against the run. `UnitRate` prices a unit in integer micro-USD, with an optional per-request minimum (`with_minimum_per_request`); `UsageUnit::Frames` counts video frames.
+
+`Receipt` records each metered model call: requested and served model, tier served, `ModalityUsage` (tokens per input and output modality, reasoning, cache reads, short and long cache writes), cost in micro-USD, provider request id, a SHA-256 digest of the canonical request (`Receipt::digest_request`, media included) and the acting agent. `ModelCallScope` attaches it to the turn-complete response at `provider_metadata["adk"]["receipt"]` (`Receipt::of_response` reads it) and stores it in every `ReceiptSink` on the scope; `RunConfig::builder().receipt_sink` and `InMemoryReceiptSink` set one up. Model clients report what the provider echoed — served model, tier, request id — with `ProviderEcho`.
 
 ## Typed Decisions
 

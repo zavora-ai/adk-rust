@@ -139,6 +139,7 @@ pub use image_block::{ImageBlock, ImageSource};
 pub use input_json_delta::InputJsonDelta;
 pub use message::{ContainerInfo, Message};
 pub use message_count_tokens_params::MessageCountTokensParams;
+pub(crate) use message_create_params::{FIRST_PARTY_MAX_REQUEST_BYTES, PLATFORM_MAX_REQUEST_BYTES};
 pub use message_create_params::{MessageCreateParams, STRUCTURED_OUTPUTS_BETA};
 pub use message_create_template::MessageCreateTemplate;
 pub use message_delta_event::{MessageDelta, MessageDeltaEvent};

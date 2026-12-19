@@ -97,6 +97,15 @@ if let Some(content) = &event.llm_response.content {
 
   The event keeps the refusal text, so a chat surface still shows what the model said. `FinishReason::Safety` stays the content-filter block, and its outcome depends on the content and the error code as before.
 
+  Two reasons are terminal states the provider ended the turn in, not errors; the run does not fail on either:
+
+  | Finish reason | Provider value | Meaning |
+  |---|---|---|
+  | `FinishReason::Steered` | OpenAI Responses `incomplete_details.reason: "steered"` | A steering input redirected the turn; the provider continues it in a new response, and the output up to the steer stands |
+  | `FinishReason::DeadlineExceeded` | OpenAI Responses `incomplete_details.reason: "reasoning_deadline_exceeded"`, a GPT-Live session closed as `expired` | The turn's time limit ran out before it finished |
+
+  Both serialize by name (`"Steered"`, `"DeadlineExceeded"`); a release that does not know them loads them as `FinishReason::Other`.
+
 - **llm_response.interrupted**: The generation was interrupted (for example a realtime turn cut off by the user, or a tool confirmation pausing the turn). This is recorded on the event but is **not** a terminal error on its own, so the run does not fail.
 
 ```rust

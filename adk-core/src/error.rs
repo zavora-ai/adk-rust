@@ -74,7 +74,8 @@ impl fmt::Display for ErrorComponent {
 /// Choose the variant that best describes what went wrong:
 /// - [`InvalidInput`](Self::InvalidInput) — caller provided bad data (config, request body, parameters)
 /// - [`Unauthorized`](Self::Unauthorized) — missing or invalid credentials
-/// - [`Forbidden`](Self::Forbidden) — valid credentials but insufficient permissions
+/// - [`Forbidden`](Self::Forbidden) — valid credentials but insufficient permissions, or a
+///   provider's policy stop ([`AdkError::policy_stop`])
 /// - [`NotFound`](Self::NotFound) — requested resource does not exist
 /// - [`RateLimited`](Self::RateLimited) — upstream rate limit hit (retryable by default)
 /// - [`Timeout`](Self::Timeout) — operation exceeded time limit (retryable by default)
@@ -95,6 +96,9 @@ pub enum ErrorCategory {
     /// Missing or invalid credentials.
     Unauthorized,
     /// Valid credentials but insufficient permissions.
+    ///
+    /// A provider's safety stop is also `Forbidden`, with code
+    /// [`AdkError::POLICY_STOP_CODE`]; see [`AdkError::policy_stop`].
     Forbidden,
     /// Requested resource does not exist.
     NotFound,
@@ -425,6 +429,82 @@ impl AdkError {
 }
 
 impl AdkError {
+    /// The code of a provider's policy stop, built by [`policy_stop`](Self::policy_stop).
+    pub const POLICY_STOP_CODE: &'static str = "model.policy_stop";
+
+    /// The [`ErrorDetails::metadata`] key that holds a policy stop's reason, as the provider
+    /// names it.
+    pub const POLICY_METADATA_KEY: &'static str = "policy";
+
+    /// Creates the error for a request the provider stopped under its safety policy, such as
+    /// OpenAI's 403 `misalignment_policy_violation` or `cyber_policy`.
+    ///
+    /// The error is [`ErrorCategory::Forbidden`] from [`ErrorComponent::Model`], with code
+    /// [`POLICY_STOP_CODE`](Self::POLICY_STOP_CODE), `retry.should_retry = false`, the
+    /// provider in [`ErrorDetails::provider`] and `policy` under
+    /// [`POLICY_METADATA_KEY`](Self::POLICY_METADATA_KEY). A policy stop is final: it is
+    /// never [retryable](Self::is_retryable), and no retry loop or fallback chain sends the
+    /// same request again, to the same model or another.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{AdkError, ErrorCategory};
+    ///
+    /// let err = AdkError::policy_stop(
+    ///     "openai",
+    ///     "misalignment_policy_violation",
+    ///     "OpenAI stopped the response under its misalignment policy; review the request \
+    ///      with an operator before sending it again",
+    /// )
+    /// .with_upstream_status(403);
+    ///
+    /// assert!(err.is_policy_stop());
+    /// assert!(!err.is_retryable());
+    /// assert_eq!(err.category, ErrorCategory::Forbidden);
+    /// assert_eq!(err.code, AdkError::POLICY_STOP_CODE);
+    /// assert_eq!(
+    ///     err.details.metadata[AdkError::POLICY_METADATA_KEY],
+    ///     "misalignment_policy_violation"
+    /// );
+    /// ```
+    pub fn policy_stop(
+        provider: impl Into<String>,
+        policy: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        let mut error = Self::new(
+            ErrorComponent::Model,
+            ErrorCategory::Forbidden,
+            Self::POLICY_STOP_CODE,
+            message,
+        )
+        .with_provider(provider);
+        error.details.metadata.insert(Self::POLICY_METADATA_KEY.to_string(), json!(policy.into()));
+        error
+    }
+
+    /// Returns `true` if a provider stopped the request under its safety policy: the error's
+    /// code is [`POLICY_STOP_CODE`](Self::POLICY_STOP_CODE), whatever its component.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{AdkError, ErrorCategory, ErrorComponent};
+    ///
+    /// let stop = AdkError::policy_stop("openai", "cyber_policy", "stopped by the cyber policy");
+    /// assert!(stop.is_policy_stop());
+    ///
+    /// let refusal =
+    ///     AdkError::new(ErrorComponent::Model, ErrorCategory::Forbidden, "model.refusal", "no");
+    /// assert!(!refusal.is_policy_stop());
+    /// ```
+    pub fn is_policy_stop(&self) -> bool {
+        self.code == Self::POLICY_STOP_CODE
+    }
+}
+
+impl AdkError {
     /// Legacy convenience constructor for agent errors.
     pub fn agent(message: impl Into<String>) -> Self {
         Self::new(ErrorComponent::Agent, ErrorCategory::Internal, "agent.legacy", message)
@@ -494,8 +574,11 @@ impl AdkError {
 
 impl AdkError {
     /// Returns `true` if this error should be retried.
+    ///
+    /// A [policy stop](Self::is_policy_stop) is never retryable, even when its retry hint was
+    /// overridden.
     pub fn is_retryable(&self) -> bool {
-        self.retry.should_retry
+        self.retry.should_retry && !self.is_policy_stop()
     }
     /// Returns `true` if this is a not-found error.
     pub fn is_not_found(&self) -> bool {
@@ -1016,6 +1099,82 @@ mod tests {
         assert_eq!(err.http_status_code(), 409);
         assert_eq!(ErrorCategory::Conflict.to_string(), "conflict");
         assert_eq!(err.to_problem_json()["error"]["category"], "conflict");
+    }
+
+    #[test]
+    fn a_policy_stop_is_a_final_forbidden_model_error_carrying_the_policy() {
+        let err = AdkError::policy_stop(
+            "openai",
+            "misalignment_policy_violation",
+            "stopped under the misalignment policy",
+        )
+        .with_upstream_status(403)
+        .with_request_id("req_123");
+
+        assert_eq!(
+            (
+                err.component,
+                err.category,
+                err.code,
+                err.message.as_str(),
+                err.retry.should_retry,
+                err.details.provider.as_deref(),
+                err.details.upstream_status_code,
+                err.details.metadata.clone(),
+            ),
+            (
+                ErrorComponent::Model,
+                ErrorCategory::Forbidden,
+                "model.policy_stop",
+                "stopped under the misalignment policy",
+                false,
+                Some("openai"),
+                Some(403),
+                HashMap::from([("policy".to_string(), json!("misalignment_policy_violation"))]),
+            )
+        );
+        assert!(err.is_policy_stop());
+        assert!(!err.is_retryable());
+        assert_eq!(err.http_status_code(), 403);
+        assert_eq!(err.to_problem_json()["error"]["code"], "model.policy_stop");
+        assert_eq!(
+            err.diagnostics().to_string(),
+            "model.forbidden (model.policy_stop); status 403; provider openai; request id req_123"
+        );
+    }
+
+    #[test]
+    fn a_policy_stop_is_never_retryable_whatever_its_hint_or_category() {
+        let overridden =
+            AdkError::policy_stop("openai", "cyber_policy", "stopped").with_retry(RetryHint {
+                should_retry: true,
+                retry_after_ms: Some(1),
+                max_attempts: None,
+            });
+        assert!(!overridden.is_retryable());
+
+        // The code alone marks a policy stop, so one built by hand in a retryable category
+        // stays final.
+        for category in
+            [ErrorCategory::RateLimited, ErrorCategory::Unavailable, ErrorCategory::Timeout]
+        {
+            for component in [ErrorComponent::Model, ErrorComponent::Realtime] {
+                let err = AdkError::new(component, category, AdkError::POLICY_STOP_CODE, "stopped");
+                assert!(err.is_policy_stop(), "{component} {category}");
+                assert!(!err.is_retryable(), "{component} {category}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_forbidden_errors_are_not_policy_stops() {
+        for err in [
+            AdkError::new(ErrorComponent::Model, ErrorCategory::Forbidden, "model.refusal", "no"),
+            AdkError::new(ErrorComponent::Auth, ErrorCategory::Forbidden, "auth.forbidden", "no"),
+            AdkError::model("policy_stop"),
+        ] {
+            assert!(!err.is_policy_stop(), "{}", err.code);
+        }
     }
 
     #[test]

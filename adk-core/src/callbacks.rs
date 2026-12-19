@@ -335,6 +335,41 @@ pub trait InvocationHooks: std::fmt::Debug + Send + Sync {
     ) -> Result<Option<serde_json::Value>> {
         Ok(None)
     }
+
+    /// The sink this hook stores model-call receipts in, if any.
+    ///
+    /// [`ModelCallScope::for_run`](crate::ModelCallScope::for_run) collects the sinks of the
+    /// run's hooks ([`RunConfig::receipt_sinks`](crate::RunConfig::receipt_sinks)), so every
+    /// model call the run's agents meter stores its [`Receipt`](crate::Receipt) in each. The
+    /// default is `None`. [`RunConfig::add_receipt_sink`](crate::RunConfig::add_receipt_sink)
+    /// installs a hook that only names a sink.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::sync::Arc;
+    ///
+    /// use adk_core::{InMemoryReceiptSink, InvocationHooks, ReceiptSink, RunConfig};
+    ///
+    /// /// Audits tool calls and keeps the run's receipts.
+    /// #[derive(Debug)]
+    /// struct Accounting {
+    ///     receipts: Arc<InMemoryReceiptSink>,
+    /// }
+    ///
+    /// impl InvocationHooks for Accounting {
+    ///     fn receipt_sink(&self) -> Option<Arc<dyn ReceiptSink>> {
+    ///         Some(self.receipts.clone())
+    ///     }
+    /// }
+    ///
+    /// let hook = Arc::new(Accounting { receipts: Arc::new(InMemoryReceiptSink::new()) });
+    /// let config = RunConfig::builder().invocation_hook(hook).build();
+    /// assert_eq!(config.receipt_sinks().len(), 1);
+    /// ```
+    fn receipt_sink(&self) -> Option<Arc<dyn crate::ReceiptSink>> {
+        None
+    }
 }
 
 // ===== Context Compaction =====
