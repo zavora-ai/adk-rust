@@ -3824,6 +3824,128 @@ mod tests {
         kernel.stop().await.unwrap();
     }
 
+    /// A process store that consumes a row's wake set right after its next read, as a wake
+    /// routed between that read and the reader's write does.
+    struct WokenAfterRead {
+        inner: InMemoryProcessStore,
+        armed: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl ProcessStore for WokenAfterRead {
+        async fn put(&self, meta: crate::process::ProcessMeta) -> Result<()> {
+            self.inner.put(meta).await
+        }
+
+        async fn get(&self, pid: &str) -> Result<Option<crate::process::ProcessMeta>> {
+            let row = self.inner.get(pid).await?;
+            if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.inner.set_suspend_requested(pid, false).await?;
+                self.inner.set_wake(pid, None).await?;
+            }
+            Ok(row)
+        }
+
+        async fn list(&self, filter: &ProcessFilter) -> Result<Vec<crate::process::ProcessMeta>> {
+            self.inner.list(filter).await
+        }
+
+        async fn set_wake(&self, pid: &str, wake: Option<WakeSet>) -> Result<()> {
+            self.inner.set_wake(pid, wake).await
+        }
+
+        async fn set_queue(&self, pid: &str, queue: QueueClass) -> Result<()> {
+            self.inner.set_queue(pid, queue).await
+        }
+
+        async fn delete(&self, pid: &str) -> Result<bool> {
+            self.inner.delete(pid).await
+        }
+
+        async fn set_suspend_requested(&self, pid: &str, requested: bool) -> Result<()> {
+            self.inner.set_suspend_requested(pid, requested).await
+        }
+
+        async fn add_spend(
+            &self,
+            pid: &str,
+            partition: &PartitionId,
+            day: chrono::NaiveDate,
+            delta: crate::bus::SpendDelta,
+        ) -> Result<()> {
+            self.inner.add_spend(pid, partition, day, delta).await
+        }
+
+        async fn spend(
+            &self,
+            scope: &crate::stores::SpendScope,
+            from: chrono::NaiveDate,
+            to_inclusive: chrono::NaiveDate,
+        ) -> Result<u64> {
+            self.inner.spend(scope, from, to_inclusive).await
+        }
+
+        async fn usage(
+            &self,
+            scope: &crate::stores::SpendScope,
+            from: chrono::NaiveDate,
+            to_inclusive: chrono::NaiveDate,
+        ) -> Result<crate::stores::UsageTotals> {
+            self.inner.usage(scope, from, to_inclusive).await
+        }
+    }
+
+    /// A wake routed after a sleeper's run parked, before the park hook wrote the row it
+    /// read, stays consumed: the hook clears the sleep request alone, so the woken run runs
+    /// at its next claim rather than parking again with its wake spent (K-I2).
+    #[tokio::test]
+    async fn a_wake_routed_while_a_sleeper_parks_stays_consumed() {
+        use adk_server::background::{ParkReason, WorkerHooks};
+
+        let store = Arc::new(WokenAfterRead {
+            inner: InMemoryProcessStore::new(),
+            armed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let kernel = Kernel::builder()
+            .config(
+                KernelConfig::default()
+                    .with_control(ControlPlaneConfig::default().without_socket()),
+            )
+            .run_store(Arc::new(InMemoryRunStore::new()))
+            .process_store(Arc::clone(&store) as Arc<dyn ProcessStore>)
+            .build()
+            .unwrap();
+        let run =
+            NewRun::new("background", "adk-rust", "alice", "adk-rust", json!({ "text": "x" }));
+        let wake = WakeSet::any_of([Wake::At(chrono::Utc::now() + chrono::Duration::hours(1))]);
+        let sleeper = kernel
+            .processes()
+            .spawn(run, ProcessSpec::new(ProcessKind::Scheduled).with_wake(wake))
+            .await
+            .unwrap();
+        let mut parked = sleeper.run.clone();
+        parked.state = adk_core::RunState::Waiting;
+
+        store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let hooks = KernelHooks {
+            sup: Arc::clone(&kernel.inner.sup),
+            run_finished: Arc::new(RunFinishedWakeSource::new()),
+            subagents: None,
+        };
+        hooks.on_park(&parked, ParkReason::Suspended).await;
+
+        let row = store.get(&sleeper.meta.pid).await.unwrap().unwrap();
+        assert_eq!(
+            (row.wake.clone(), row.suspend_requested),
+            (None, false),
+            "the wake stays spent"
+        );
+        assert!(
+            !crate::supervise::asleep_at_claim(&parked, Some(&row)),
+            "the next claim runs the woken process"
+        );
+    }
+
     /// A cron sleeper run now (spec 3.2 §7.4 parity): refused while frozen, queued once per
     /// request id, woken with a wake reason that says so, re-armed on the same cron wake, and
     /// the expression's watermark untouched; the next tick is jittered: submitted at its

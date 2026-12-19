@@ -204,11 +204,12 @@ async fn a_sub_agent_is_a_process_of_its_parent_and_its_finish_wakes_the_parent(
     let home = tempfile::tempdir().unwrap();
     let runs: Arc<dyn DurableRunStore> = Arc::new(adk_core::InMemoryRunStore::new());
     let sessions: Arc<dyn SessionService> = Arc::new(InMemorySessionService::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
     let kernel = kernel(
         Kernel::builder().run_store(Arc::clone(&runs)),
         home.path(),
         Arc::clone(&sessions),
-        Model::researcher(None),
+        Model::researcher(Some(Arc::clone(&gate))),
     );
     let mut events = kernel.events();
     kernel.start().await.unwrap();
@@ -217,6 +218,14 @@ async fn a_sub_agent_is_a_process_of_its_parent_and_its_finish_wakes_the_parent(
         .spawn(parent_turn(), ProcessSpec::new(ProcessKind::Interactive))
         .await
         .unwrap();
+    // The researcher answers once the parent's turn ended: a finish while that turn is in
+    // flight is steered into it, and no notice process runs.
+    eventually("the parent's turn ended", async || {
+        let process = kernel.processes().get(&parent.meta.pid).await.unwrap()?;
+        (process.run.state == RunState::Completed).then_some(())
+    })
+    .await;
+    gate.notify_one();
     let host = kernel.subagents().expect("the kernel hosts sub-agents").clone();
     let scope = SubagentScope::new(APP, USER, SESSION);
     let done = eventually("the sub-agent completed", async || {
