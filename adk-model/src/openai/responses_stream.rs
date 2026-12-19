@@ -271,6 +271,8 @@ impl StreamState {
             || unfinished
             || self.native_tools
             || !self.commentary.is_empty()
+            // Reasoning replayed in place needs its whole text, not the streamed remainder.
+            || responses_convert::replays_reasoning_in_place(&response.output)
         {
             // ADK replaces accumulated fragments with this authoritative snapshot.
             if omitted {

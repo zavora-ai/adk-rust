@@ -8,8 +8,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::Value;
 
-use super::config::OpenAIReasoningEffort;
-use super::responses_client::{self, OpenAIResponsesClient};
+use super::responses_client::OpenAIResponsesClient;
 use super::responses_convert;
 use adk_core::{
     AdkError, Content, ErrorCategory, ErrorComponent, Llm, LlmRequest, LlmResponse, OpaqueItem,
@@ -26,6 +25,7 @@ const COMPACT_FIELDS: &[&str] = &[
     "tools",
     "prompt_cache_key",
     "prompt_cache_retention",
+    "safety_identifier",
     "service_tier",
 ];
 
@@ -63,7 +63,8 @@ impl OpenAIResponsesClient {
     /// The body is built as the generation request for `request` would be — its history,
     /// system text, tools, reasoning, service tier and prompt cache retention, or the
     /// `previous_response_id` of its `openai` extension — keeping only the fields the endpoint
-    /// accepts. The request adapter does not apply.
+    /// accepts, and leaving out configuration updates and the compaction trigger, which it
+    /// refuses. The request adapter does not apply.
     ///
     /// # Errors
     ///
@@ -88,23 +89,22 @@ impl OpenAIResponsesClient {
         request: &LlmRequest,
     ) -> Result<CompactedHistory, AdkError> {
         let defaults = self.request_defaults();
-        let create =
-            responses_convert::build_create_response_with(self.name(), request, &defaults)?;
-        let mut body = serde_json::to_value(&create).map_err(|error| {
-            parse_error(format!("failed to serialize the compaction request: {error}"))
-        })?;
-        // The endpoint is outside the generation transport, which replaces placeholders.
-        responses_client::wire::splice_raw(&mut body);
+        let mut body = responses_convert::request_body(self.name(), request, &defaults)?;
         if let Some(fields) = body.as_object_mut() {
+            // The endpoint refuses configuration updates and the compaction trigger.
+            if let Some(input) = fields.get_mut("input").and_then(Value::as_array_mut) {
+                input.retain(|item| {
+                    !matches!(
+                        item.get("type").and_then(Value::as_str),
+                        Some("configuration_update" | "compaction_trigger")
+                    )
+                });
+            }
             // A stored conversation is compacted by `previous_response_id` alone.
             fields.retain(|key, value| {
                 COMPACT_FIELDS.contains(&key.as_str())
                     && !(key == "input" && value.as_array().is_some_and(Vec::is_empty))
             });
-        }
-        if matches!(defaults.reasoning_effort, Some(OpenAIReasoningEffort::Max)) {
-            responses_client::set_max_reasoning_effort(&mut body)
-                .map_err(responses_client::map_openai_error)?;
         }
 
         let response = self
@@ -350,10 +350,7 @@ mod tests {
             LlmRequest::new("gpt-6.3-astra", window_contents(output.as_array().unwrap(), "openai"));
         let defaults =
             responses_convert::RequestDefaults { provider: "openai", ..Default::default() };
-        let create =
-            responses_convert::build_create_response_with("gpt-6.3-astra", &request, &defaults)
-                .unwrap();
-        let body = responses_convert::request_body(&create, &request).unwrap();
+        let body = responses_convert::request_body("gpt-6.3-astra", &request, &defaults).unwrap();
         assert_eq!(
             body["input"],
             serde_json::json!([

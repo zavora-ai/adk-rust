@@ -411,7 +411,48 @@ The `openai` extension also takes `previous_response_id`, `store`, `include`,
 `max_tool_calls`, `background`, `conversation_id`, `prompt_id`, `prompt_cache_retention`,
 `service_tier`, `built_in_tools`, `webhook_url` (sent as `metadata.webhook_url`, a tag the
 response echoes), and the [server-side compaction](#compaction) keys `auto_compaction` and
-`compact_threshold`.
+`compact_threshold`. `tool_choice`, `prompt_cache_key`, `prompt_cache_options` and
+`safety_identifier` are sent as given.
+
+### Request Options
+
+The provider-neutral `adk_core::RequestOptions`, stored in the request's `adk` extension, map
+to Responses fields. The model's capability row (`adk_model::catalog::capabilities`) decides
+what is refused before sending; a key of the `openai` extension wins over its neutral
+counterpart.
+
+| `RequestOptions` | Sent as | Checks |
+|------------------|---------|--------|
+| `effort` | `reasoning.effort`, `max` included; wins over `GenerateContentConfig::effort` | A level the row does not list is clamped, or under `EffortPolicy::Refuse` fails with `model.openai.effort_unsupported`; a model that takes no effort ignores it |
+| `tool_choice` | `auto`, `none`, `required`; `Only(names)` as `{"type": "allowed_tools", "mode": "auto", "tools": [...]}`, each declared tool referenced by type and name (an MCP tool by `server_label`, a hosted tool by type); `Only([])` as `none` | A name the request does not declare fails with `model.openai_responses.unknown_tool_choice`; a choice the row rejects with `model.openai_responses.tool_choice_unsupported` |
+| `service_tier` | `auto`, `default` (`Standard`), `priority`, `ultrafast`, `flex`, `scale`; wins over the client's tier | A tier the row does not list, and `Batch`, fail with `model.openai_responses.service_tier_unsupported` |
+| `cache.key` | `prompt_cache_key` | More than 64 characters fails with `model.openai_responses.invalid_prompt_cache_key` |
+| `cache.ttl` | `prompt_cache_options: {"mode": "implicit", "ttl": "30m"}` (`Short`) or `"12h"` (`Long`) | — |
+| `cache.diagnostics` | `prompt_cache_options.comparison_response_id`: the request's `previous_response_id`; the response's `prompt_cache_diagnostics` (`cache_hit`, `cache_miss` with its reason, ...) is in `provider_metadata["openai"]` | Without a `previous_response_id`, nothing is asked |
+| `cache.breakpoints` | `prompt_cache_breakpoint: {"mode": "explicit", "ttl"?}` on the last input block of each indexed content: a user message, a tool result, or system text sent as a leading `developer` message | An index past the request's contents fails with `model.openai_responses.invalid_cache_breakpoint`; an assistant turn, and system text sent as `instructions`, take none |
+| `end_user` | `safety_identifier` | More than 128 characters fails with `model.openai_responses.invalid_safety_identifier`; `EndUser::hashed` derives a short, stable one |
+| `model` | Not sent; logged at debug level | — |
+
+```rust
+use adk_core::{
+    CachePolicy, CacheTtl, Content, EffortLevel, EndUser, LlmRequest, RequestOptions,
+    ServiceTier, ToolChoice,
+};
+
+fn request(history: Vec<Content>) -> LlmRequest {
+    let mut request = LlmRequest::new("gpt-6.3-astra", history);
+    RequestOptions::new()
+        .with_effort(EffortLevel::Max)
+        .with_tool_choice(ToolChoice::Only(vec!["lookup".to_string()]))
+        .with_service_tier(ServiceTier::Priority)
+        .with_cache(
+            CachePolicy::new().with_key("tenant-7").with_ttl(CacheTtl::Long).with_breakpoint(0),
+        )
+        .with_end_user(EndUser::hashed(b"salt", "ana@example.com"))
+        .apply_to_request(&mut request);
+    request
+}
+```
 
 ### Built-In Tools
 
@@ -452,11 +493,53 @@ request fails before it is sent:
 | Image, `FileData` | `input_image` with `file_id` for a Files API ID (`file-...`), otherwise `image_url` |
 | Document of a `file_input::SUPPORTED_FILE_MIME_TYPES` type, inline | `input_file` with a data URL and a file name: the last segment of the part's URI, or `document.<extension>` |
 | Document, `FileData` | `input_file` with `file_id` (`file-...`), `file_data` (`data:` URL) or `file_url` (HTTP(S)) |
-| Audio or video | Refused: `model.openai_responses.unsupported_media`, `InvalidInput` |
+| Audio, inline or a `data:` URL | `input_audio` with `audio_url` and its `format` (GPT-6.3 Astra) |
+| Audio, `FileData` with a Files API ID (`file-...`) | `input_audio` with `file_id` and its `format` |
+| Video, `FileData` with a Files API ID (`file-...`) | `input_video_reference` with `execution: "server"` and the `file_id`; the request gains the hosted `{"type": "video_read", "execution": "server"}` tool unless it declares one (GPT-6.3 Astra) |
+| Video, inline or by URL | Refused: `model.openai_responses.video_upload_required`, `InvalidInput`; upload it with purpose `user_data` |
 | Any other type | Refused: `model.openai_responses.unsupported_file_type`, `InvalidInput` |
 | `FileData` with another URI, such as `gs://`, `s3://` or a path | Refused: `model.openai_responses.unsupported_file_uri`, `InvalidInput` |
 
 Images a tool returns go to the model in a user message after the tool results.
+
+The hosted `video_read` tool reads the referenced video during the response; its
+`video_metadata_call`, `video_read_call` and output items become
+[opaque items](#output-items-and-replay) and replay in order. Video in a model turn is refused
+with `model.openai_responses.unsupported_media`.
+
+Audio goes in user messages and tool results only: a tool's audio is sent in its
+`function_call_output`, after the result's text. The format comes from the MIME type —
+`audio/wav`, `audio/mpeg`, `audio/mp4`, `audio/webm`, `audio/ogg`, or PCM (mono 16-bit) with
+its rate, as `audio/pcm;rate=16000`. A request is refused before sending when:
+
+| Condition | Code |
+|-----------|------|
+| Another audio type, or PCM without a rate from 8,000 to 48,000 Hz | `model.openai_responses.unsupported_audio_format` |
+| An HTTP(S) or other audio URI, which the API does not fetch | `model.openai_responses.unsupported_file_uri` |
+| Audio in a model turn | `model.openai_responses.unsupported_media` |
+| A data URL over 50 MiB, or more than 64 MiB of inline audio in the request, history and tool results included | `model.openai_responses.audio_too_large` |
+
+Audio is billed as input tokens, 1,200 a minute on GPT-6.3 Astra, inside `input_tokens`. For
+inline PCM and WAV, whose length the bytes state, the response's
+`UsageMetadata::audio_input_token_count` holds those tokens, so a `Receipt` counts them as
+`input_audio`; the cost is unchanged.
+
+```rust
+use adk_core::{Content, LlmRequest, Part};
+
+fn transcribe(pcm_16khz: Vec<u8>) -> LlmRequest {
+    LlmRequest::new(
+        "gpt-6.3-astra",
+        vec![Content {
+            role: "user".to_string(),
+            parts: vec![
+                Part::inline_data("audio/pcm;rate=16000", pcm_16khz),
+                Part::Text { text: "Transcribe the call.".to_string() },
+            ],
+        }],
+    )
+}
+```
 
 ### Output Items and Replay
 
@@ -485,6 +568,85 @@ fn opaque_types(response: &LlmResponse) -> Vec<String> {
         .filter_map(OpaqueItem::from_part)
         .map(|item| item.item_type)
         .collect()
+}
+```
+
+Every final response names the model that served it (`LlmResponse::model`, a dated snapshot
+such as `gpt-6.3-astra-2026-12-11`) and records it, the tier served (`service_tier`) and the
+response ID as the request ID in an `adk_core::ProviderEcho`. A metered call's `Receipt`
+carries them as `served_model`, `tier_served` and `request_id`, and its cost is priced at the
+served tier's rates: a `priority` response costs the Priority rate card.
+
+### Configuration Changes
+
+An `adk_core::ConfigChange` in a model turn of the history — recorded with
+`ConfigChange::to_part` where the agent changed its tools, effort or output format — is sent
+in its place as a `configuration_update` item, so the cached prefix before it stays valid:
+
+| `ConfigChange` | `configuration_update` |
+|----------------|------------------------|
+| `effort` | `reasoning.effort`, clamped to the model's capability row |
+| `output_format` | `text.format`, a strict `json_schema` |
+| `tools: Replace(declarations)` | `tools.replace`, each declaration as a `definition` |
+| `tools: Incremental { add, remove }` | `tools.add` definitions; `tools.remove` references, each tool the request still declares by its type (an MCP tool by `server_label`) and any other as a function |
+
+A model whose row takes no updates (GPT-5.6), and a request with `truncation: "auto"` (the
+computer-use preview tool), leave every change out, logged at debug level. A change in a user
+turn is never sent. An added declaration with no `name` and no `x-adk-openai-tool` fails with
+`model.openai_responses.invalid_config_change`.
+
+```rust
+use adk_core::{ConfigChange, Content, EffortLevel, ToolSetChange};
+use serde_json::json;
+
+fn raise_effort_and_add_refunds(history: &mut Vec<Content>) {
+    let change = ConfigChange::new().with_effort(EffortLevel::High).with_tools(
+        ToolSetChange::Incremental {
+            add: vec![json!({"name": "refund", "description": "Refund an order."})],
+            remove: vec![],
+        },
+    );
+    history.push(Content { role: "model".to_string(), parts: vec![change.to_part()] });
+}
+```
+
+### Persistent Reasoning
+
+On GPT-6.3 Astra (beta), `persistent_reasoning: true` in the `openai` extension lets the model
+manage its own time for up to 24 hours a turn instead of running at a fixed effort:
+
+| Request | Sent as |
+|---------|---------|
+| `persistent_reasoning: true` | `reasoning.experimental.persistent.deadline: "24h"` with no `reasoning.effort`, and the hosted `{"type": "clock"}` tool unless the request declares it |
+| `renew_reasoning_deadline: true` | The same, plus a trailing `configuration_update` carrying the persistent setting, after the request's tool results: the only way to renew the deadline |
+
+A model whose capability row lists no persistent reasoning, a stored conversation
+(`conversation_id`), and `truncation: "auto"` fail with
+`model.openai_responses.persistent_reasoning_unsupported` before sending. Send the setting on
+every request of the conversation.
+
+The response's `reasoning_deadline`, `current_time_reminder`, `clock_call` and
+`clock_call_output` items become [opaque items](#output-items-and-replay). Beside them, each
+reasoning item also becomes an opaque item after its thinking text, so a history replayed
+without storage sends every item in its original order; a streamed turn then ends with the
+complete content (`provider_metadata.content_complete`). The latest deadline, an RFC 3339 time,
+is in `provider_metadata["openai"]["reasoning_deadline"]`. A turn the deadline cuts off
+finishes with `FinishReason::DeadlineExceeded`.
+
+```rust
+use adk_core::{GenerateContentConfig, LlmRequest, LlmResponse};
+use serde_json::json;
+
+fn persistent(request: &mut LlmRequest, renew: bool) {
+    let config = request.config.get_or_insert_with(GenerateContentConfig::default);
+    config.extensions.insert(
+        "openai".to_string(),
+        json!({"persistent_reasoning": true, "renew_reasoning_deadline": renew}),
+    );
+}
+
+fn deadline(response: &LlmResponse) -> Option<&str> {
+    response.provider_metadata.as_ref()?["openai"]["reasoning_deadline"].as_str()
 }
 ```
 
@@ -540,6 +702,8 @@ fn response_id(response: &LlmResponse) -> Option<&str> {
 ```
 
 The `openai` object also carries `status`, `service_tier` when the response names one,
+`reasoning_deadline` under [persistent reasoning](#persistent-reasoning),
+`prompt_cache_diagnostics` when the request asked for [cache diagnostics](#request-options),
 `encrypted_content` from reasoning items, `built_in_tool_outputs`, and `logprobs` when the
 request set `top_logprobs`.
 
@@ -831,10 +995,23 @@ crosses the threshold. `compact_threshold` sets that threshold in tokens (at lea
 anything else fails with `model.openai_responses.invalid_compact_threshold`) and, on its own,
 also turns compaction on. `auto_compaction: false` turns it off whatever the threshold.
 
+`RequestOptions::compaction` chooses the mode without the extension, which wins when set:
+
+| `CompactionPolicy` | Sent as |
+|--------------------|---------|
+| `Auto { threshold_tokens }` | `context_management: [{"type": "compaction", "compact_threshold"?}]` |
+| `OnDemand` | `{"type": "compaction_trigger"}` as the last input item; the response carries the `compaction` item |
+| `Standalone` | Nothing; call `compact_history` |
+
+A model whose capability row lists no compaction refuses a policy with
+`model.openai_responses.compaction_unsupported`. After an on-demand compaction the API drops
+the configuration changes made before it: record a new `ConfigChange` restating them.
+
 **Standalone.** `compact_history` sends a conversation to `POST /responses/compact` and returns
 a `CompactedHistory`: the shorter window that replaces it. The request is built as the
-generation request would be — history, system text, tools, reasoning, service tier and cache
-retention — keeping the fields the endpoint accepts. The window's user messages come back as
+generation request would be — history, system text, tools, reasoning, service tier, cache
+retention and safety identifier — keeping the fields the endpoint accepts and leaving out
+configuration updates and the compaction trigger, which it refuses. The window's user messages come back as
 user turns and every other item, the encrypted `compaction` item among them, as
 [opaque items](#output-items-and-replay) of a model turn, which replay as received. The next
 request sends the window unpruned, without `previous_response_id`: the compaction ID is not a
