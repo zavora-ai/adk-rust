@@ -279,7 +279,7 @@ impl OpenAICompatibleConfig {
     /// Google Gemini (OpenAI-compatible) preset.
     ///
     /// Targets Gemini's OpenAI-compatibility endpoint, letting you use a Gemini
-    /// API key and a Gemini model (e.g. `gemini-3.8-flash`) through the OpenAI
+    /// API key and a Gemini model (e.g. `gemini-4-hydrogen`) through the OpenAI
     /// Chat Completions wire format. Use a `GEMINI_API_KEY` for the `api_key`.
     ///
     /// For native Gemini features (thinking levels, server-side tools, the
@@ -287,7 +287,8 @@ impl OpenAICompatibleConfig {
     /// This preset is for callers who want a single OpenAI-compatible code path
     /// across providers.
     ///
-    /// Default model suggestion: `gemini-3.8-flash`.
+    /// Default model suggestion: [`GEMINI_DEFAULT`](crate::catalog::GEMINI_DEFAULT)
+    /// (`gemini-4-hydrogen`).
     pub fn gemini(api_key: impl Into<String>, model: impl Into<String>) -> Self {
         Self::new(api_key, model)
             .with_provider_name("gemini")
@@ -731,11 +732,20 @@ pub(crate) fn build_request_json(
     cache: &SchemaCache,
 ) -> Result<serde_json::Value, AdkError> {
     let bare_model = model.strip_prefix("models/").unwrap_or(model);
-    if matches!(bare_model, "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash")
-        && request.config.as_ref().is_some_and(|config| {
-            config.temperature.is_some() || config.top_p.is_some() || config.top_k.is_some()
-        })
-    {
+    // Gemini 4 ignores sampling parameters rather than rejecting them; refusing them here
+    // matches `GeminiModel`, so a request behaves the same on either path.
+    if matches!(
+        bare_model,
+        "gemini-3.6-flash"
+            | "gemini-3.7-flash"
+            | "gemini-3.8-flash"
+            | "gemini-4-hydrogen"
+            | "gemini-4-neon"
+            | "gemini-4-carbon"
+            | "gemini-4-argon"
+    ) && request.config.as_ref().is_some_and(|config| {
+        config.temperature.is_some() || config.top_p.is_some() || config.top_k.is_some()
+    }) {
         return Err(AdkError::new(
             ErrorComponent::Model,
             ErrorCategory::InvalidInput,
@@ -1843,7 +1853,14 @@ mod tests {
 
     #[test]
     fn gemini_37_compatible_path_rejects_sampling_locally() {
-        for model in ["gemini-3.7-flash", "gemini-3.8-flash"] {
+        for model in [
+            "gemini-3.7-flash",
+            "gemini-3.8-flash",
+            crate::catalog::GEMINI_DEFAULT,
+            "models/gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+        ] {
             let mut request = LlmRequest::new(model, Vec::new());
             request.config =
                 Some(adk_core::GenerateContentConfig { top_p: Some(0.9), ..Default::default() });

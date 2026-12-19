@@ -647,6 +647,7 @@ mod tests {
     fn factory_models_all_resolve_to_pricing() {
         use crate::client::Model;
         for model in [
+            Model::gemini_4_hydrogen(),
             Model::gemini_3_8_flash(),
             Model::gemini_3_7_flash(),
             Model::gemini_3_6_flash(),
