@@ -116,9 +116,13 @@ impl StudioBackend {
         Self { http_client, base_url, model, is_vertex_url }
     }
 
-    /// Returns `true` if the URL points to a Vertex AI endpoint.
+    /// Returns `true` if the URL points to a Vertex AI endpoint, including the
+    /// `aiplatform.{us,eu}.rep.googleapis.com` multi-region hosts.
     fn detect_vertex_url(url: &Url) -> bool {
-        url.host_str().is_some_and(|h| h.ends_with("aiplatform.googleapis.com"))
+        url.host_str().is_some_and(|h| {
+            h.ends_with("aiplatform.googleapis.com")
+                || (h.starts_with("aiplatform.") && h.ends_with(".rep.googleapis.com"))
+        })
     }
 
     // ── URL helpers ─────────────────────────────────────────────────────
@@ -833,6 +837,14 @@ data: [DONE]
             "https://us-central1-aiplatform.googleapis.com/v1/projects/my-project/locations/us-central1/publishers/google/"
         ).unwrap();
         assert!(StudioBackend::detect_vertex_url(&url));
+    }
+
+    #[test]
+    fn detect_vertex_url_multi_region_rep_hosts() {
+        for host in ["aiplatform.us.rep.googleapis.com", "aiplatform.eu.rep.googleapis.com"] {
+            let url = Url::parse(&format!("https://{host}/v1/projects/p/locations/us/")).unwrap();
+            assert!(StudioBackend::detect_vertex_url(&url), "{host}");
+        }
     }
 
     #[test]
