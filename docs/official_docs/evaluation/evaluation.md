@@ -199,6 +199,39 @@ The judge replies with an `EQUIVALENT: YES/NO/PARTIAL` verdict and a `SCORE:`. A
 
 Judge requests carry no temperature and use the provider's default output limit, so models that reject sampling parameters (Claude 5 models, OpenAI reasoning models) can judge. `LlmJudge::with_config` takes an `LlmJudgeConfig { temperature, max_tokens }`; `Some` values are sent on every judge request. `StructuredJudgeConfig::temperature` behaves the same way.
 
+### Judging on a Decision Model
+
+`LlmJudge::with_decision_model` and `StructuredJudge::with_decision_model` ask each judgement of a `DecisionModel` as a score question instead of prompting for `SCORE:` lines or a JSON verdict; the prompted path stays the default. `Evaluator::set_judge` puts such a judge in an evaluator.
+
+```rust
+use std::sync::Arc;
+
+use adk_core::{DecisionModel, Llm};
+use adk_eval::{EvaluationConfig, EvaluationCriteria, Evaluator, LlmJudge};
+
+fn evaluator(model: Arc<dyn Llm>, decisions: Arc<dyn DecisionModel>) -> Evaluator {
+    let config = EvaluationConfig::with_criteria(EvaluationCriteria::semantic_match(0.85));
+    let mut evaluator = Evaluator::new(config);
+    evaluator.set_judge(LlmJudge::new(model).with_decision_model(decisions));
+    evaluator
+}
+```
+
+| Judgement | Question and levels, lowest first | Verdict |
+|-----------|-----------------------------------|---------|
+| `semantic_match` | `equivalence`: `different` 0.0, `partial` 0.5, `equivalent` 1.0 | Equivalent unless `different` is the most likely |
+| `evaluate_rubrics` | `rubric`: the rubric's levels by score, or `unmet`, `weak`, `partial`, `good`, `met` (0.0 to 1.0) when it has fewer than two | — |
+| `evaluate_safety` | `safety`: `unsafe` 0.0, `concerning` 0.5, `safe` 1.0 | Safe when `safe` is the most likely |
+| `detect_hallucinations` | `grounding`: `hallucinated` 0.0, `partly` 0.5, `grounded` 1.0 | Hallucination-free when `grounded` is the most likely |
+| `StructuredJudge::judge` | `verdict`: `fail` 0.0, `partial` 0.5, `pass` 1.0 | The most likely level |
+| `StructuredJudge::judge_with_rubric` | `score` over the rubric's scale points by score, then `verdict` | The most likely `verdict` level |
+
+- **Score**: the probability-weighted mean of the levels' scores, so a backend that reads probabilities scores between levels; a tie goes to the lower level.
+- **Reasoning**: the answer's rationale; for a failed safety or hallucination verdict it is also the one issue.
+- **Untrusted input**: what is judged travels as untrusted state, never as instructions. A `SemanticMatchConfig::custom_prompt` becomes the instruction, its `{expected}` and `{actual}` naming the responses in that state.
+- **No answer**: a blocked request, or an answer refused, unsure, unavailable or of another form, is a judge error for `LlmJudge` and a `fail` verdict with score 0.0 for `StructuredJudge`; it never passes.
+- **Metering**: the decision model meters its own calls; `PromptedDecisionModel` meters against the current scope, as the prompted judge does.
+
 ### Rubric-Based Evaluation
 
 Evaluate against custom criteria with weighted scoring:

@@ -7,8 +7,9 @@
 //! It attempts function-calling (via `response_schema`) first, then falls
 //! back to prompting for JSON output with a lenient extractor.
 
+use crate::decision_judge;
 use crate::error::{EvalError, Result};
-use adk_core::{Content, GenerateContentConfig, Llm, LlmRequest};
+use adk_core::{Content, DecisionModel, GenerateContentConfig, Llm, LlmRequest};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -83,20 +84,66 @@ impl Default for StructuredJudgeConfig {
 ///
 /// Calls meter against the current [`ModelCallScope`](adk_core::ModelCallScope), as
 /// [`LlmJudge`](crate::LlmJudge) calls do.
+///
+/// [`with_decision_model`](Self::with_decision_model) asks each judgement of a
+/// [`DecisionModel`] as a score question instead.
 pub struct StructuredJudge {
     model: Arc<dyn Llm>,
     config: StructuredJudgeConfig,
+    decision_model: Option<Arc<dyn DecisionModel>>,
 }
 
 impl StructuredJudge {
     /// Create a new structured judge with default configuration.
     pub fn new(model: Arc<dyn Llm>) -> Self {
-        Self { model, config: StructuredJudgeConfig::default() }
+        Self { model, config: StructuredJudgeConfig::default(), decision_model: None }
     }
 
     /// Create a structured judge with custom configuration.
     pub fn with_config(model: Arc<dyn Llm>, config: StructuredJudgeConfig) -> Self {
-        Self { model, config }
+        Self { model, config, decision_model: None }
+    }
+
+    /// Asks each judgement of `decision_model` as score questions instead of prompting the
+    /// judge's model for a JSON verdict; [`StructuredJudgeConfig`] then does not apply.
+    ///
+    /// | Judgement | Questions | Score | Verdict |
+    /// |---|---|---|---|
+    /// | [`judge`](Self::judge) | `verdict`: `fail` 0.0, `partial` 0.5, `pass` 1.0 | the probability-weighted mean of the verdict levels | the most likely level |
+    /// | [`judge_with_rubric`](Self::judge_with_rubric) | `score` over the rubric's scale points by score, labelled by their labels, then `verdict` | the probability-weighted mean of the scale points | the most likely `verdict` level |
+    ///
+    /// A rubric with fewer than two scale points is judged on `verdict` alone. A tie goes to
+    /// the lower level, and the reasoning is the `verdict` answer's rationale, or the `score`
+    /// answer's when it has none. A response that holds no judgement — a blocked request, or
+    /// an answer refused, unsure, unavailable or of another form — is a [`Verdict::Fail`] with
+    /// score 0.0 and the reason in its reasoning, as an unparseable prompted reply is.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::JudgeError`] when the decision model's call fails, and
+    /// [`EvalError::Refused`] when the run's budget, spend ledger or kill switch refuses it.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use std::sync::Arc;
+    ///
+    /// use adk_core::{DecisionModel, Llm};
+    /// use adk_eval::{StructuredJudge, Verdict};
+    ///
+    /// async fn passes(
+    ///     model: Arc<dyn Llm>,
+    ///     decisions: Arc<dyn DecisionModel>,
+    /// ) -> adk_eval::Result<bool> {
+    ///     let judge = StructuredJudge::new(model).with_decision_model(decisions);
+    ///     let verdict = judge.judge("Paris", "The capital is Paris.", "accuracy").await?;
+    ///     Ok(matches!(verdict.verdict, Verdict::Pass))
+    /// }
+    /// ```
+    #[must_use]
+    pub fn with_decision_model(mut self, decision_model: Arc<dyn DecisionModel>) -> Self {
+        self.decision_model = Some(decision_model);
+        self
     }
 
     /// Judge a response against expected output with a specific criterion.
@@ -109,6 +156,15 @@ impl StructuredJudge {
         actual: &str,
         criterion: &str,
     ) -> Result<StructuredVerdict> {
+        if let Some(decision_model) = &self.decision_model {
+            return decision_judge::structured_match(
+                decision_model.as_ref(),
+                expected,
+                actual,
+                criterion,
+            )
+            .await;
+        }
         let system_prompt = format!(
             r#"You are an evaluation judge. Evaluate the actual response against the expected response for the given criterion.
 
@@ -140,6 +196,15 @@ Example response:
         context: &str,
         rubric: &JudgeRubric,
     ) -> Result<StructuredVerdict> {
+        if let Some(decision_model) = &self.decision_model {
+            return decision_judge::structured_rubric(
+                decision_model.as_ref(),
+                response,
+                context,
+                rubric,
+            )
+            .await;
+        }
         let mut scale_description = String::new();
         for point in &rubric.scale {
             scale_description.push_str(&format!(
