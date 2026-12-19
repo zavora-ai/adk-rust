@@ -374,6 +374,25 @@ pub enum LiveEvent {
         /// End of output audio on the session timeline; `None` for input.
         end_ms: Option<u64>,
     },
+    /// One chunk of a camera frame for a client delegation
+    /// (`session.delegation.video.delta`). [`FrameAssembler`](super::FrameAssembler) puts
+    /// the frames back together; Live may send none.
+    VideoChunk {
+        /// The delegation the frame belongs to.
+        delegation_id: String,
+        /// The frame's position among the delegation's frames.
+        frame_index: u32,
+        /// When the frame was taken, on the session timeline.
+        offset_ms: Option<u64>,
+        /// `image/jpeg` or `image/png`.
+        mime_type: String,
+        /// The chunk's position in the frame.
+        chunk_index: u32,
+        /// How many chunks the frame has.
+        chunk_count: u32,
+        /// The decoded chunk.
+        data: Bytes,
+    },
 }
 
 /// Whose audio a [`LiveEvent::ReflectedAudio`] carries.
@@ -392,6 +411,18 @@ struct Envelope<'a> {
     kind: std::borrow::Cow<'a, str>,
     #[serde(default, borrow)]
     event_id: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct VideoWire {
+    delegation_id: String,
+    frame_index: u32,
+    #[serde(default)]
+    offset_ms: Option<u64>,
+    mime_type: String,
+    chunk_index: u32,
+    chunk_count: u32,
+    delta: String,
 }
 
 #[derive(Deserialize)]
@@ -592,6 +623,23 @@ pub(crate) fn parse_frame(text: &str, context: ParseContext) -> Result<Frame> {
             match decode_audio(&wire.delta) {
                 Ok(delta) => LiveEvent::OutputAudio { delta },
                 Err(_) => drifted(),
+            }
+        }
+        "session.delegation.video.delta" => {
+            let wire = wire!(VideoWire);
+            let image = matches!(wire.mime_type.as_str(), "image/jpeg" | "image/png");
+            match decode_audio(&wire.delta) {
+                Ok(data) if image => LiveEvent::VideoChunk {
+                    // Kept as sent, so it matches the delegation's own ID.
+                    delegation_id: wire.delegation_id,
+                    frame_index: wire.frame_index,
+                    offset_ms: wire.offset_ms,
+                    mime_type: wire.mime_type,
+                    chunk_index: wire.chunk_index,
+                    chunk_count: wire.chunk_count,
+                    data,
+                },
+                _ => drifted(),
             }
         }
         "session.paused" => LiveEvent::Paused,
@@ -796,6 +844,29 @@ mod tests {
             LiveEvent::Other { event_type: "session.output_audio.delta".to_string() }
         );
         assert!(parse("[]", true).is_err());
+    }
+
+    #[test]
+    fn video_chunks_are_decoded() {
+        assert_eq!(
+            event(json!({"type": "session.delegation.video.delta", "event_id": "e",
+                "delegation_id": "del_1", "frame_index": 0, "offset_ms": 900, "mime_type": "image/jpeg",
+                "chunk_index": 1, "chunk_count": 2, "delta": "AAE="})),
+            LiveEvent::VideoChunk {
+                delegation_id: "del_1".to_string(),
+                frame_index: 0,
+                offset_ms: Some(900),
+                mime_type: "image/jpeg".to_string(),
+                chunk_index: 1,
+                chunk_count: 2,
+                data: Bytes::from_static(&[0, 1]),
+            }
+        );
+        assert_eq!(
+            event(json!({"type": "session.delegation.video.delta", "delegation_id": "del_1",
+                "frame_index": 0, "mime_type": "text/html", "chunk_index": 0, "chunk_count": 1, "delta": "AAE="})),
+            LiveEvent::Other { event_type: "session.delegation.video.delta".to_string() }
+        );
     }
 
     #[test]

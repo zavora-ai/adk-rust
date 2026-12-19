@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use adk_core::{AdkIdentity, AppName, Content, SessionId, UserId};
 use adk_runner::Runner;
@@ -13,8 +14,13 @@ use tokio::task::JoinHandle;
 use super::config::{LiveMessage, LiveRole};
 use super::continuation::TranscriptBuffer;
 use super::events::{LiveContext, LiveDelegation, LiveEvent};
+use super::frames::{DelegationFrame, FrameAssembler};
 use super::session::LiveSession;
 use super::tokens::{APPEND_TOKEN_LIMIT, estimate_tokens};
+
+/// The longest a delegation waits for the camera frames Live announced with it.
+const FRAME_WAIT: Duration = Duration::from_secs(2);
+const FRAME_POLL: Duration = Duration::from_millis(20);
 
 /// What a [`DelegationHandler`] gets with each delegation.
 #[derive(Clone)]
@@ -26,6 +32,8 @@ pub struct DelegationContext {
     pub transcript: Vec<LiveMessage>,
     /// The task revision the delegation started at.
     pub revision: u64,
+    /// The camera frames Live sent with the delegation, in frame order; usually none.
+    pub frames: Vec<DelegationFrame>,
 }
 
 impl std::fmt::Debug for DelegationContext {
@@ -34,6 +42,7 @@ impl std::fmt::Debug for DelegationContext {
             .field("session", &self.session.id())
             .field("transcript", &self.transcript.len())
             .field("revision", &self.revision)
+            .field("frames", &self.frames.len())
             .finish()
     }
 }
@@ -70,6 +79,7 @@ pub trait DelegationHandler: Send + Sync {
 /// | A newer delegation starts, or [`stop`](Self::stop) is called | Moves the task revision on: the older run's result is discarded, never spoken; `stop` also interrupts the runs |
 /// | The run ends with an answer | Sends it as one commentary append, cut to 500 estimated tokens, to the current session ([`LiveSession::append_result`]) and keeps it in the transcript |
 /// | The run fails | Tells Live through `session.thinking.append`, without the error's text |
+/// | Live announces camera frames with the delegation (`video_frame_count`) | Waits up to two seconds for them and passes those that arrived to the run as image parts after the conversation; the run starts without them otherwise |
 ///
 /// The ADK session the runs use must exist before the first delegation.
 ///
@@ -108,6 +118,7 @@ pub struct DelegationBridge {
     current: Mutex<Option<Arc<LiveSession>>>,
     revision: AtomicU64,
     running: AtomicUsize,
+    frames: Mutex<FrameAssembler>,
 }
 
 impl std::fmt::Debug for DelegationBridge {
@@ -149,6 +160,7 @@ impl DelegationBridge {
             current: Mutex::new(None),
             revision: AtomicU64::new(0),
             running: AtomicUsize::new(0),
+            frames: Mutex::new(FrameAssembler::new()),
         })
     }
 
@@ -202,24 +214,27 @@ impl DelegationBridge {
 
     /// Takes one event of `live`, for an application that feeds the bridge itself instead
     /// of [`attach`](Self::attach)ing it: transcripts extend the conversation, a finished
-    /// utterance steers the runs in flight, and a client delegation starts a run.
+    /// utterance steers the runs in flight, camera frames are reassembled, and a client
+    /// delegation starts a run.
     pub async fn observe(self: &Arc<Self>, live: &Arc<LiveSession>, event: &LiveEvent) {
         match event {
             LiveEvent::DelegationCreated { delegation, .. } if delegation.target == "client" => {
                 let revision = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
-                let context = DelegationContext {
-                    session: live.clone(),
-                    transcript: self.transcript().seed(),
-                    revision,
-                };
+                let transcript = self.transcript().seed();
+                let session = live.clone();
                 let bridge = Arc::clone(self);
                 let delegation = delegation.clone();
                 tokio::spawn(async move {
+                    let frames = bridge.frames_for(&delegation).await;
+                    let context = DelegationContext { session, transcript, revision, frames };
                     let id = delegation.id.clone();
                     if let Err(error) = bridge.on_delegation(delegation, context).await {
                         tracing::warn!(delegation.id = %id, error.code = %error.code, "gpt-live delegation failed");
                     }
                 });
+            }
+            LiveEvent::VideoChunk { .. } => {
+                self.frames.lock().unwrap_or_else(PoisonError::into_inner).push(event);
             }
             LiveEvent::InputTranscript { .. } | LiveEvent::OutputTranscript { .. } => {
                 let completed =
@@ -254,6 +269,25 @@ impl DelegationBridge {
         )
     }
 
+    /// The frames of `delegation`, after waiting at most [`FRAME_WAIT`] for as many as Live
+    /// announced.
+    async fn frames_for(&self, delegation: &LiveDelegation) -> Vec<DelegationFrame> {
+        let expected = delegation.video_frame_count.unwrap_or(0) as usize;
+        let deadline = tokio::time::Instant::now() + FRAME_WAIT;
+        loop {
+            let arrived = self
+                .frames
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .frame_count(&delegation.id);
+            if arrived >= expected || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(FRAME_POLL).await;
+        }
+        self.frames.lock().unwrap_or_else(PoisonError::into_inner).take(&delegation.id)
+    }
+
     /// The session results go to: the latest attached, else the one that delegated.
     fn session_for(&self, context: &DelegationContext) -> Arc<LiveSession> {
         self.current
@@ -277,7 +311,13 @@ impl DelegationHandler for DelegationBridge {
     ) -> adk_core::Result<()> {
         self.running.fetch_add(1, Ordering::SeqCst);
         let _running = Running(&self.running);
-        let task = Content::new("user").with_text(task_prompt(&context.transcript));
+        let mut task = Content::new("user").with_text(task_prompt(&context.transcript));
+        if !context.frames.is_empty() {
+            task.parts.push(adk_core::Part::text_part(
+                "Camera frames Live took for this task, oldest first:",
+            ));
+            task.parts.extend(context.frames.iter().map(DelegationFrame::to_part));
+        }
         let started = self
             .runner
             .run(self.identity.user_id.clone(), self.identity.session_id.clone(), task)
@@ -455,9 +495,16 @@ mod tests {
         }
 
         async fn run(&self, ctx: Arc<dyn InvocationContext>) -> adk_core::Result<EventStream> {
-            let text: Vec<&str> =
-                ctx.user_content().parts.iter().filter_map(adk_core::Part::text).collect();
-            self.heard.lock().unwrap().push(text.join(""));
+            let mut heard: Vec<String> = Vec::new();
+            for part in &ctx.user_content().parts {
+                match part {
+                    adk_core::Part::InlineData { mime_type, data, .. } => {
+                        heard.push(format!("[image {mime_type} {} bytes]", data.len()));
+                    }
+                    other => heard.extend(other.text().map(str::to_string)),
+                }
+            }
+            self.heard.lock().unwrap().push(heard.join(""));
             if let Some(release) = &self.release {
                 release.notified().await;
             }
@@ -623,6 +670,34 @@ mod tests {
         reader.await.unwrap();
         follower.await.unwrap();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn announced_camera_frames_reach_the_run_as_images() {
+        let (url, server) = mock(|mut peer, _| async move {
+            started(&mut peer).await;
+            reply(&mut peer, json!({"type": "session.delegation.created", "offset_ms": 10,
+                "delegation": {"id": "del_1", "type": "delegation", "target": "client", "video_frame_count": 1}})).await;
+            for (index, delta) in [(1, "R0c="), (0, "SlBF")] {
+                reply(&mut peer, json!({"type": "session.delegation.video.delta", "delegation_id": "del_1",
+                    "frame_index": 0, "offset_ms": 900, "mime_type": "image/jpeg",
+                    "chunk_index": index, "chunk_count": 2, "delta": delta})).await;
+            }
+            assert_eq!(receive(&mut peer).await["type"], "session.commentary.append");
+            reply(&mut peer, json!({"type": "session.closed", "reason": "close_requested"})).await;
+        })
+        .await;
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let orders =
+            Orders { reply: "A red mug.", hold: false, release: None, heard: heard.clone() };
+        let bridge = bridge(runner(orders).await);
+        let live = Arc::new(client(&url).connect(LiveConfig::new("Look.")).await.unwrap());
+        let follower = bridge.attach(live.clone());
+        read(live).await;
+        follower.await.unwrap();
+        server.await.unwrap();
+        let heard = heard.lock().unwrap().clone();
+        assert!(heard[0].ends_with("oldest first:[image image/jpeg 5 bytes]"), "{heard:?}");
     }
 
     #[test]

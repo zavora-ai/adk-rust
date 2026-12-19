@@ -270,7 +270,8 @@ fn server_event(event: LiveEvent) -> Option<ServerEvent> {
         | LiveEvent::Other { .. }
         | LiveEvent::Paused
         | LiveEvent::Resumed
-        | LiveEvent::ReflectedAudio { .. } => ServerEvent::Unknown,
+        | LiveEvent::ReflectedAudio { .. }
+        | LiveEvent::VideoChunk { .. } => ServerEvent::Unknown,
     })
 }
 
