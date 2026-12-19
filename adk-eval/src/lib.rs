@@ -63,6 +63,7 @@
 //! ```
 
 pub mod criteria;
+mod decision_judge;
 pub mod error;
 pub mod evaluator;
 pub mod llm_judge;

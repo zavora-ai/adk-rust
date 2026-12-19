@@ -221,6 +221,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 leaves them to the provider, because Claude 5 and OpenAI reasoning models reject sampling
 parameters. `LlmJudge::with_config(model, config)` applies them.
 
+### Judging on a Decision Model
+
+`LlmJudge::with_decision_model` and `StructuredJudge::with_decision_model` ask each judgement of
+a `DecisionModel` as a score question — `equivalence`, `rubric`, `safety`, `grounding` or
+`verdict` — instead of prompting for `SCORE:` lines or a JSON verdict; the prompted path stays
+the default. The score is the probability-weighted mean of the levels' scores, the verdict the
+most likely level, and an answer that is refused, unsure or unavailable never passes.
+`Evaluator::set_judge` puts such a judge in an evaluator.
+
+```rust
+use std::sync::Arc;
+
+use adk_core::{DecisionModel, Llm};
+use adk_eval::{EvaluationConfig, EvaluationCriteria, Evaluator, LlmJudge};
+
+fn evaluator(model: Arc<dyn Llm>, decisions: Arc<dyn DecisionModel>) -> Evaluator {
+    let config = EvaluationConfig::with_criteria(EvaluationCriteria::semantic_match(0.85));
+    let mut evaluator = Evaluator::new(config);
+    evaluator.set_judge(LlmJudge::new(model).with_decision_model(decisions));
+    evaluator
+}
+```
+
 ### Rubric-Based Evaluation
 
 Evaluate responses against custom rubrics:

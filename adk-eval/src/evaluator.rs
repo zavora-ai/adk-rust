@@ -148,6 +148,28 @@ impl Evaluator {
         self.llm_judge = Some(LlmJudge::new(judge_model));
     }
 
+    /// Sets the LLM judge itself, such as one that
+    /// [asks a decision model](LlmJudge::with_decision_model) or carries an
+    /// [`LlmJudgeConfig`](crate::LlmJudgeConfig).
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use std::sync::Arc;
+    ///
+    /// use adk_core::{DecisionModel, Llm};
+    /// use adk_eval::{EvaluationConfig, Evaluator, LlmJudge};
+    ///
+    /// fn evaluator(model: Arc<dyn Llm>, decisions: Arc<dyn DecisionModel>) -> Evaluator {
+    ///     let mut evaluator = Evaluator::new(EvaluationConfig::default());
+    ///     evaluator.set_judge(LlmJudge::new(model).with_decision_model(decisions));
+    ///     evaluator
+    /// }
+    /// ```
+    pub fn set_judge(&mut self, judge: LlmJudge) {
+        self.llm_judge = Some(judge);
+    }
+
     /// Check if LLM judge is available
     pub fn has_llm_judge(&self) -> bool {
         self.llm_judge.is_some()

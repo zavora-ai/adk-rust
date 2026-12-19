@@ -733,6 +733,22 @@ it; `deny_only()` removes approval altogether. Its model call goes through the r
 `ModelCallScope`, so it counts against the run budget and the spend ledger, and a budget that
 refuses it escalates the call.
 
+`ModelApprover::with_decision_model` asks the verdict of a `DecisionModel` instead: one score
+question, `verdict`, with the levels `deny`, `escalate` and `approve`, lowest first, after the
+same rules, guidance and bounded call as untrusted state. The prompted JSON verdict stays the
+default.
+
+| Decision model's answer | Verdict |
+|-------------------------|---------|
+| `approve` or `deny` most likely, with that level's probability and the answer's confidence at `min_confidence` | Approve or deny, with the answer's rationale |
+| `approve` or `deny` most likely below `min_confidence`, or `escalate` most likely | Escalate |
+| `approve` most likely under `deny_only()` | Escalate |
+| A tie between levels | The lower level |
+| Refused, unsure, unavailable, of another form, or a blocked request | Escalate |
+
+The reviewer is then `model:<decision model name>`, and the decision model's call runs inside
+the run's `ModelCallScope`.
+
 > **Important:** A model reviewer is one more surface a prompt injection can aim at: text the
 > agent read can steer it into a harmful call and then try to talk the reviewer into approving
 > it. The mitigations are structural — only held calls, no tool results, the arguments and
