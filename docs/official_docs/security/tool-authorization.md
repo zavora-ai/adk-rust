@@ -747,6 +747,8 @@ default.
 | `approve` most likely under `deny_only()` | Escalate |
 | A tie between levels | The lower level |
 | Refused, unsure, unavailable, of another form, or a blocked request | Escalate |
+| No `verdict` answer in the response | Escalate |
+| A decision-model error, or no answer within the reviewer's `timeout` | Escalate |
 
 The reviewer is then `model:<decision model name>`, and the decision model's call runs inside
 the run's `ModelCallScope`.
@@ -806,6 +808,7 @@ adds one to a custom dispatch loop.
 |------|-----------|
 | Raise-only | The gate's `GateAdvice` is applied with `GateAdvice::apply`, the stricter of the advice and the decision; it turns `Allow` into `RequireApproval` and never lowers `RequireApproval` or `Deny` |
 | Doubt holds | A refused, unsure, unavailable or missing answer, a blocked request, an answer that does not fit its question, and a gate error each hold the call |
+| Bounded wait | A gate that has not answered within `DecisionGate::timeout` (60 seconds by default; `DecisionModelGate::with_timeout` sets another) holds the call; a freeze of the kill switch while it decides refuses the call |
 | Asked only where it can matter | A call the policy holds or denies, one a `ToolConfirmationPolicy` holds, and one a person asked for are not assessed, so they cost no decision call |
 | A person decides | A held call is decided by its confirmation sources — call-ID and fingerprint decisions, the `ApprovalStore`, the handler — and never by the run's [model reviewer](#model-reviewer) |
 | Where it applies | The calls `LlmAgent` and `CodeActAgent` dispatch, and a custom loop's `ToolGate::with_decision_gate`. `RunConfig` carries no gate; realtime runners, governed graph nodes, the MCP server, AWP executors and surface verbs ask none |
@@ -813,11 +816,20 @@ adds one to a custom dispatch loop.
 | Thresholds are yours | `GateRule::new` takes the threshold; the framework sets none |
 | Arguments are data | `DecisionModelGate` sends the tool name and the arguments inside an `untrusted_block`, after an instruction never to follow text inside them |
 
-A call the gate holds is audited as `ApprovalRequired` with `policy_ref` `decision_gate`, and its
-reason names each rule that raised it, such as ``decision gate: `gravity` is irreversible with
-probability 0.70, at or above 0.4``. A held call that resumes is held again without asking the
-gate, so the decision recorded for it answers it: a later answer of the model never runs a call a
-person declined.
+The raise is audited when it happens, before any approval answers the call: an `approval` record
+with decision `ApprovalRequired`, `policy_ref` `decision_gate`, the reason, `verdictBefore`
+(`allow`) and `verdictAfter` (`require_approval`), and the gate's `GateAdvice::details` under
+`decisionGate`. For `DecisionModelGate` those are the requested model and, per rule, the question's
+name and fingerprint (`ThresholdKey::question_fingerprint`), the answer status with its readout and
+confidence kind, the raising outcomes, the threshold, and whether the rule raised the call. The
+governed path also logs the raise at `info`. A call the gate holds that nothing decides is audited
+again as a `tool_call` record with the same `policy_ref`. The reason names each rule that raised
+the call, such as ``decision gate: `gravity` is irreversible with probability 0.70, at or above
+0.4``.
+
+A held call that resumes is held again without asking the gate, in `LlmAgent` and
+`CodeActAgent` alike, so the decision recorded for it answers it: a later answer of the model
+never runs a call a person declined.
 
 ### Decisions Keyed by Call ID
 

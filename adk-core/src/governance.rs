@@ -2206,6 +2206,10 @@ impl<'a> ToolGate<'a> {
     /// Asks `decision_gate` about every call the policy and the screen allow and nothing else
     /// holds; its advice can hold the call for approval and never lets one run.
     ///
+    /// The wait for the gate is bounded by [`DecisionGate::timeout`](crate::DecisionGate::timeout)
+    /// and ends when the run is frozen, so a gated call is authorized inside a Tokio runtime
+    /// with timers enabled.
+    ///
     /// # Example
     ///
     /// ```rust
@@ -2224,7 +2228,7 @@ impl<'a> ToolGate<'a> {
     ///     }
     /// }
     ///
-    /// # futures::executor::block_on(async {
+    /// # tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
     /// let config = RunConfig::default();
     /// let gate = ToolGate::new(&config, "agent", "inv-1", ApprovalScope::new("app", "u", "s"))
     ///     .with_decision_gate(&HoldsEverything);
@@ -2473,9 +2477,22 @@ pub async fn authorize_tool_call(
             crate::GateAdvice::require_approval("the call resumes on the decision recorded for it")
         } else {
             let call = crate::GateCall::new(&tool_name, &args).with_effect(effect);
-            match decision_gate.assess(&call).await {
-                Ok(advice) => advice,
-                Err(error) => {
+            let timeout = decision_gate.timeout();
+            // A stalled decision backend must not hold the call past its bound, nor past a
+            // freeze, as for a reviewer.
+            let assessed = tokio::select! {
+                biased;
+                refusal = config.governance_refused() => {
+                    audited
+                        .decision(&args, AuditDecision::Denied, Some(POLICY_REF_GOVERNANCE), None)
+                        .await?;
+                    return Err(refusal);
+                }
+                assessed = tokio::time::timeout(timeout, decision_gate.assess(&call)) => assessed,
+            };
+            match assessed {
+                Ok(Ok(advice)) => advice,
+                Ok(Err(error)) => {
                     tracing::warn!(
                         tool.name = %tool_name,
                         agent.id = %gate.acting.agent.id,
@@ -2487,9 +2504,44 @@ pub async fn authorize_tool_call(
                         error.code
                     ))
                 }
+                Err(_) => {
+                    tracing::warn!(
+                        tool.name = %tool_name,
+                        agent.id = %gate.acting.agent.id,
+                        gate.timeout = ?timeout,
+                        "decision gate did not answer in time; holding the call for approval"
+                    );
+                    crate::GateAdvice::require_approval(format!(
+                        "the decision gate did not answer within {timeout:?}"
+                    ))
+                }
             }
         };
         held_by_gate = advice.raises();
+        // The raise is recorded when it happens (spec 3.8 §9.3): an approval that answers the
+        // held call inline leaves no other record that the gate raised it.
+        if let crate::GateAdvice::RequireApproval { reason, details, .. } = &advice
+            && resumes.is_none()
+        {
+            tracing::info!(
+                tool.name = %tool_name,
+                agent.id = %gate.acting.agent.id,
+                gate.reason = %reason,
+                "decision gate held a call the policy allows"
+            );
+            if let Some(draft) = audited.draft(AuditRecordKind::Approval, &args) {
+                let mut draft = draft
+                    .decision(AuditDecision::ApprovalRequired)
+                    .policy_ref(POLICY_REF_DECISION_GATE)
+                    .ext("reason", Value::String(reason.clone()))
+                    .ext("verdictBefore", Value::String("allow".to_string()))
+                    .ext("verdictAfter", Value::String("require_approval".to_string()));
+                if !details.is_null() {
+                    draft = draft.ext("decisionGate", details.clone());
+                }
+                gate.record(draft).await?;
+            }
+        }
         decision = advice.apply(decision);
     }
 
