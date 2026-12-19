@@ -518,7 +518,7 @@ fn drive_codeact(
                         {
                             Resumed::Ready(with, actions, status) => {
                                 resume_control =
-                                    capture_actions(&mut pending_actions, &mut retrieved, actions);
+                                    capture_actions(&mut pending_actions, &mut retrieved, *actions);
                                 resolved_status = status;
                                 Some(resume_to_record(with))
                             }
@@ -1135,7 +1135,7 @@ fn drive_codeact(
 enum Resumed {
     /// The value or error to feed back, with the actions the tool set and the status of an
     /// answer the agent wrote.
-    Ready(ResumeWith, EventActions, Option<ToolResultStatus>),
+    Ready(ResumeWith, Box<EventActions>, Option<ToolResultStatus>),
     /// The call still needs a confirmation decision.
     Held(ToolConfirmationRequest),
     /// The run must end.
@@ -1175,11 +1175,11 @@ async fn execute_for_resume(
                 ToolRun::Held(request) => return Resumed::Held(request),
                 ToolRun::Abort(error) => return Resumed::Abort(error),
             };
-            Resumed::Ready(result, tool_ctx.actions(), status)
+            Resumed::Ready(result, Box::new(tool_ctx.actions()), status)
         }
         None => Resumed::Ready(
             ResumeWith::Raise(unknown_tool_message(&call.tool)),
-            EventActions::default(),
+            Box::default(),
             Some(ToolResultStatus::NotRun),
         ),
     }
