@@ -412,14 +412,16 @@ support on the server.
 
 #### Reasoning History
 
-Reasoning replay is disabled by default. `Part::Thinking` stays separate from visible message
-text regardless of the replay setting.
+Reasoning replay is disabled by default, except for provider `mistral` (see
+[Mistral AI](#mistral-ai)). `Part::Thinking` stays separate from visible message text regardless
+of the replay setting.
 
 | Client setting | Assistant history field |
 |---|---|
-| Default or `with_reasoning_replay(false)` | Neither field |
+| Default or `with_reasoning_replay(false)` | None |
 | `with_reasoning_replay(true)` | `reasoning_content` |
 | `with_reasoning_replay_field(ReasoningReplayField::Reasoning)` | `reasoning` |
+| `with_reasoning_replay_field(ReasoningReplayField::ContentChunks)`, the default for provider `mistral` | `content`, as a list of `thinking` chunks, each with its signature, followed by a `text` chunk |
 
 ```rust
 use adk_model::{OpenAICompatible, OpenAICompatibleConfig, ReasoningReplayField};
@@ -496,6 +498,40 @@ use adk_model::{OpenAICompatible, OpenAICompatibleConfig};
 fn build() -> anyhow::Result<OpenAICompatible> {
     let api_key = std::env::var("API_ROUTE_API_KEY")?;
     Ok(OpenAICompatible::new(OpenAICompatibleConfig::api_route(api_key, "gpt-6.1-sol"))?)
+}
+```
+
+#### Mistral AI
+
+`OpenAICompatibleConfig::mistral` targets Mistral's native Chat Completions endpoint,
+`https://api.mistral.ai/v1`, whose request schema refuses fields it does not define. A client
+whose provider name is `mistral` follows that schema:
+
+| Request or reply | Provider `mistral` | Other compatible providers |
+|---|---|---|
+| `max_output_tokens` | `max_tokens` | `max_completion_tokens` |
+| `seed` | `random_seed` | `seed` |
+| Streamed request | No `stream_options`; usage arrives on the final chunk | `stream_options: {"include_usage": true}` |
+| Reasoning in history | `thinking` chunks in the assistant `content`, replayed by default | Not replayed unless enabled |
+
+While a model reasons, Mistral returns `content` as a list of `thinking` and `text` chunks, in a
+reply and in stream deltas. Each `thinking` chunk becomes a `Part::Thinking` with its signature,
+and `text` chunks become the reply text, in the order they arrive. Every compatible provider
+reads list-shaped `content` this way; a provider that returns a string is read as before.
+
+Mistral Large 4 (`mistral-large-4`, `mistral-large-4-0`, `mistral-large-latest`,
+`mistral-large`) always reasons and takes reasoning effort `low`, `medium` or `high`. A request's
+`effort` reaches it without a client-level setting, and `none`, `minimal`, `xhigh` and `max`
+fail before sending with `model.mistral.reasoning_effort_unsupported`.
+
+```rust
+use adk_model::{OpenAICompatible, OpenAICompatibleConfig};
+
+fn build() -> anyhow::Result<OpenAICompatible> {
+    let api_key = std::env::var("MISTRAL_API_KEY")?;
+    let config = OpenAICompatibleConfig::mistral(api_key, "mistral-large-latest");
+    // Thinking is replayed by default, as Mistral asks; this sends answer text only.
+    Ok(OpenAICompatible::new(config)?.with_reasoning_replay(false))
 }
 ```
 

@@ -18,8 +18,9 @@ use std::collections::HashMap;
 
 /// Assistant-message field accepted by an OpenAI-compatible provider for reasoning replay.
 ///
-/// Reasoning replay is disabled by default. Enabling it selects `reasoning_content`;
-/// an explicit field overrides that choice for endpoints such as newer vLLM servers.
+/// Reasoning replay is disabled by default, except for provider `mistral`, which replays
+/// [`ContentChunks`](Self::ContentChunks). Enabling it selects `reasoning_content`; an
+/// explicit field overrides that choice for endpoints such as newer vLLM servers.
 ///
 /// # Example
 ///
@@ -36,6 +37,10 @@ pub enum ReasoningReplayField {
     ReasoningContent,
     /// Use the `reasoning` assistant-message field, as used by newer vLLM servers.
     Reasoning,
+    /// Send each `Part::Thinking` as a `thinking` chunk, with its signature, ahead of the
+    /// answer text in the assistant `content` list, the shape Mistral returns and asks to get
+    /// back (<https://docs.mistral.ai/inference/conversations/reasoning>).
+    ContentChunks,
 }
 
 /// Configuration for OpenAI-compatible providers.
@@ -399,6 +404,7 @@ pub struct OpenAICompatible {
     organization_id: Option<String>,
     parallel_tool_calls: bool,
     reasoning_replay_field: Option<ReasoningReplayField>,
+    dialect: ChatDialect,
     error_codes: ErrorCodes,
 }
 
@@ -447,6 +453,10 @@ impl OpenAICompatible {
     ) -> Result<Self, AdkError> {
         crate::catalog::warn_if_obsolete(&config.provider_name, &config.model);
         let base_url = config.base_url.unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+        let dialect = match config.provider_name.as_str() {
+            "mistral" => ChatDialect::Mistral,
+            _ => ChatDialect::OpenAi,
+        };
 
         let timeouts = crate::HttpTimeouts::default();
         Ok(Self {
@@ -462,7 +472,12 @@ impl OpenAICompatible {
             reasoning_effort,
             organization_id: config.organization_id,
             parallel_tool_calls: config.parallel_tool_calls,
-            reasoning_replay_field: None,
+            // Mistral asks for every assistant message back with its thinking chunks.
+            reasoning_replay_field: match dialect {
+                ChatDialect::Mistral => Some(ReasoningReplayField::ContentChunks),
+                ChatDialect::OpenAi => None,
+            },
+            dialect,
             error_codes: ErrorCodes::COMPATIBLE,
         })
     }
@@ -564,8 +579,9 @@ impl OpenAICompatible {
 
     /// Enables or disables assistant reasoning replay through `reasoning_content`.
     ///
-    /// Disabled by default. Passing `true` selects `reasoning_content`, replacing
-    /// any previous field selection; passing `false` clears the selection.
+    /// Disabled by default, except for provider `mistral`, which replays
+    /// [`ReasoningReplayField::ContentChunks`]. Passing `true` selects `reasoning_content`,
+    /// replacing any previous field selection; passing `false` clears the selection.
     /// This controls history serialization, not whether the model thinks.
     ///
     /// # Example
@@ -588,6 +604,7 @@ impl OpenAICompatible {
     ///
     /// Newer vLLM servers use `ReasoningReplayField::Reasoning`. Older deployments
     /// may still require `reasoning_content`; select the field the endpoint accepts.
+    /// Mistral takes `ReasoningReplayField::ContentChunks`, its default.
     /// The last call to either reasoning-replay builder determines the selection.
     ///
     /// # Example
@@ -623,25 +640,68 @@ fn inject_assistant_reasoning(
     let Some(messages) = body.get_mut("messages").and_then(serde_json::Value::as_array_mut) else {
         return;
     };
-    let field_name = match field {
-        ReasoningReplayField::ReasoningContent => "reasoning_content",
-        ReasoningReplayField::Reasoning => "reasoning",
-    };
 
     for (message, content) in messages.iter_mut().zip(owners.iter().map(|owner| &contents[*owner]))
     {
         if !matches!(content.role.as_str(), "model" | "assistant") {
             continue;
         }
-        let Some(reasoning) = convert::extract_reasoning_content(&content.parts) else {
+        let Some(message) = message.as_object_mut() else {
             continue;
         };
-        let Some(message) = message.as_object_mut() else {
+        let field_name = match field {
+            ReasoningReplayField::ReasoningContent => "reasoning_content",
+            ReasoningReplayField::Reasoning => "reasoning",
+            ReasoningReplayField::ContentChunks => {
+                let mut chunks: Vec<serde_json::Value> = content
+                    .parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        Part::Thinking { thinking, signature } if !thinking.trim().is_empty() => {
+                            let mut chunk = serde_json::json!({
+                                "type": "thinking",
+                                "thinking": [{"type": "text", "text": thinking}]
+                            });
+                            if let Some(signature) = signature {
+                                chunk["signature"] = serde_json::Value::String(signature.clone());
+                            }
+                            Some(chunk)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if chunks.is_empty() {
+                    continue;
+                }
+                // The single-space placeholder of an otherwise empty message is not answer text.
+                if let Some(text) = message
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    chunks.push(serde_json::json!({"type": "text", "text": text}));
+                }
+                message.insert("content".to_string(), serde_json::Value::Array(chunks));
+                continue;
+            }
+        };
+        let Some(reasoning) = convert::extract_reasoning_content(&content.parts) else {
             continue;
         };
 
         message.insert(field_name.to_string(), serde_json::Value::String(reasoning));
     }
+}
+
+/// Request field names and response shapes of a Chat Completions endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChatDialect {
+    /// OpenAI's schema, which most compatible servers follow.
+    OpenAi,
+    /// Mistral's native schema (<https://docs.mistral.ai/api/endpoint/chat>), which refuses
+    /// fields it does not define: `max_tokens` and `random_seed` stand for
+    /// `max_completion_tokens` and `seed`, and there is no `stream_options`.
+    Mistral,
 }
 
 /// Provider capabilities that shape a Chat Completions request body.
@@ -652,6 +712,8 @@ pub(crate) struct ChatCapabilities {
     /// Send inline PDFs as `file` parts. Only OpenAI and Azure OpenAI accept them,
     /// so every other compatible provider keeps the text fallback.
     pub(crate) native_pdf: bool,
+    /// The schema whose field names the request uses.
+    pub(crate) dialect: ChatDialect,
 }
 
 /// Build the serialized JSON request body from an `LlmRequest`.
@@ -703,8 +765,42 @@ pub(crate) fn build_request_json(
         request_builder.parallel_tool_calls(capabilities.parallel_tool_calls);
     }
 
-    let reasoning_effort =
-        crate::openai::request_reasoning_effort(model, *reasoning_effort, request);
+    // Mistral Large 4 always reasons and takes only low, medium and high
+    // (https://docs.mistral.ai/inference/conversations/reasoning).
+    let mistral_large_4 = capabilities.dialect == ChatDialect::Mistral
+        && matches!(
+            bare_model,
+            "mistral-large-4" | "mistral-large-4-0" | "mistral-large-latest" | "mistral-large"
+        );
+    let reasoning_effort = match request.config.as_ref().and_then(|config| config.effort) {
+        Some(level) if mistral_large_4 => Some(OpenAIReasoningEffort::from(level)),
+        _ => crate::openai::request_reasoning_effort(model, *reasoning_effort, request),
+    };
+    if mistral_large_4 {
+        let refused = match reasoning_effort {
+            Some(OpenAIReasoningEffort::None) => Some("none"),
+            Some(OpenAIReasoningEffort::Minimal) => Some("minimal"),
+            Some(OpenAIReasoningEffort::XHigh) => Some("xhigh"),
+            Some(OpenAIReasoningEffort::Max) => Some("max"),
+            Some(
+                OpenAIReasoningEffort::Low
+                | OpenAIReasoningEffort::Medium
+                | OpenAIReasoningEffort::High,
+            )
+            | None => None,
+        };
+        if let Some(refused) = refused {
+            return Err(AdkError::new(
+                ErrorComponent::Model,
+                ErrorCategory::InvalidInput,
+                "model.mistral.reasoning_effort_unsupported",
+                format!(
+                    "{bare_model} takes reasoning effort low, medium or high, not {refused}; it always reasons, so use low for the least reasoning"
+                ),
+            )
+            .with_provider("mistral"));
+        }
+    }
     if let Some(effort) = reasoning_effort.and_then(to_oai_reasoning_effort) {
         request_builder.reasoning_effort(effort);
     }
@@ -727,7 +823,9 @@ pub(crate) fn build_request_json(
         if let Some(top_p) = config.top_p {
             request_builder.top_p(top_p);
         }
-        if let Some(max_tokens) = config.max_output_tokens {
+        if let Some(max_tokens) = config.max_output_tokens
+            && capabilities.dialect == ChatDialect::OpenAi
+        {
             request_builder.max_completion_tokens(max_tokens as u32);
         }
 
@@ -748,15 +846,25 @@ pub(crate) fn build_request_json(
         body["reasoning_effort"] = serde_json::Value::String("max".to_string());
     }
 
-    // Written into the body: the typed request marks `seed` deprecated.
+    // Written into the body: the typed request marks `seed` deprecated, and Mistral names the
+    // output cap and the seed differently.
     if let Some(config) = &request.config
         && let Some(fields) = body.as_object_mut()
     {
+        if let Some(max_tokens) = config.max_output_tokens
+            && capabilities.dialect == ChatDialect::Mistral
+        {
+            fields.insert("max_tokens".to_string(), serde_json::json!(max_tokens as u32));
+        }
         if !config.stop_sequences.is_empty() {
             fields.insert("stop".to_string(), serde_json::json!(config.stop_sequences));
         }
         if let Some(seed) = config.seed {
-            fields.insert("seed".to_string(), serde_json::json!(seed));
+            let field = match capabilities.dialect {
+                ChatDialect::OpenAi => "seed",
+                ChatDialect::Mistral => "random_seed",
+            };
+            fields.insert(field.to_string(), serde_json::json!(seed));
         }
         if let Some(penalty) = config.frequency_penalty {
             fields.insert("frequency_penalty".to_string(), serde_json::json!(penalty));
@@ -989,6 +1097,7 @@ impl Llm for OpenAICompatible {
         let retry_config = self.retry_config.clone();
         let reasoning_effort = self.reasoning_effort;
         let reasoning_replay_field = self.reasoning_replay_field;
+        let dialect = self.dialect;
         let error_codes = self.error_codes;
         let target = RequestTarget {
             headers: self.default_headers.clone(),
@@ -1018,6 +1127,7 @@ impl Llm for OpenAICompatible {
             ChatCapabilities {
                 parallel_tool_calls: self.parallel_tool_calls,
                 native_pdf: matches!(provider_name.as_str(), "openai" | "azure-openai"),
+                dialect,
             },
             reasoning_replay_field,
             adapter,
@@ -1033,10 +1143,13 @@ impl Llm for OpenAICompatible {
                 let mut body = request_body.clone();
                 if let Some(obj) = body.as_object_mut() {
                     obj.insert("stream".to_string(), serde_json::json!(true));
-                    obj.insert(
-                        "stream_options".to_string(),
-                        serde_json::json!({"include_usage": true}),
-                    );
+                    // Mistral has no `stream_options` and reports usage on the final chunk unasked.
+                    if dialect == ChatDialect::OpenAi {
+                        obj.insert(
+                            "stream_options".to_string(),
+                            serde_json::json!({"include_usage": true}),
+                        );
+                    }
                 }
 
                 // Retry covers only the initial HTTP request, not stream consumption.
@@ -1147,6 +1260,10 @@ impl Llm for OpenAICompatible {
                                 Some(d) => d,
                                 None => continue,
                             };
+                            // While a Mistral model reasons, `content` is a list of `thinking`
+                            // and `text` chunks; the transition chunk carries both.
+                            let (delta_thinking, delta_text) =
+                                convert::content_chunks(delta.get("content"));
 
                             let finish_reason_str = choice
                                 .get("finish_reason")
@@ -1214,6 +1331,17 @@ impl Llm for OpenAICompatible {
                                         provider: None,
                                     };
                                 }
+                            for part in delta_thinking {
+                                yield LlmResponse {
+                                    content: Some(Content {
+                                        role: "model".to_string(),
+                                        parts: vec![part],
+                                    }),
+                                    partial: true,
+                                    turn_complete: false,
+                                    ..Default::default()
+                                };
+                            }
 
                             // A refusal is the turn's answer text; it never encodes a tool call.
                             if let Some(refusal) = delta.get("refusal").and_then(|v| v.as_str())
@@ -1302,10 +1430,9 @@ impl Llm for OpenAICompatible {
 
                                 // Flush literal prefixes before the final becomes authoritative.
                                 let mut parts = text_tool_buffer.flush();
-                                if let Some(text) = delta.get("content").and_then(|v| v.as_str())
-                                    && !text.is_empty() {
-                                        parts.push(Part::Text { text: text.to_string() });
-                                    }
+                                if !delta_text.is_empty() {
+                                    parts.push(Part::Text { text: delta_text });
+                                }
 
                                 let response = LlmResponse {
                                     content: if parts.is_empty() { None } else {
@@ -1334,9 +1461,8 @@ impl Llm for OpenAICompatible {
                             // Emit partial text content via tool call buffer.
                             // The buffer detects <tool_call> tags split across chunks
                             // and converts them to Part::FunctionCall.
-                            if let Some(text) = delta.get("content").and_then(|v| v.as_str())
-                                && !text.is_empty() {
-                                    match text_tool_buffer.push(text) {
+                            if !delta_text.is_empty() {
+                                    match text_tool_buffer.push(&delta_text) {
                                         crate::tool_call_parser::BufferAction::Emit(parts) => {
                                             for part in parts {
                                                 let is_tool = matches!(part, Part::FunctionCall { .. });
@@ -1642,7 +1768,11 @@ mod tests {
                 crate::catalog::OPENAI_DEFAULT,
                 &request,
                 &configured_effort,
-                ChatCapabilities { parallel_tool_calls: true, native_pdf: false },
+                ChatCapabilities {
+                    parallel_tool_calls: true,
+                    native_pdf: false,
+                    dialect: ChatDialect::OpenAi,
+                },
                 None,
                 &adapter,
                 &cache,
@@ -1669,7 +1799,11 @@ mod tests {
             crate::catalog::OPENAI_DEFAULT,
             &request,
             &None,
-            ChatCapabilities { parallel_tool_calls: true, native_pdf: false },
+            ChatCapabilities {
+                parallel_tool_calls: true,
+                native_pdf: false,
+                dialect: ChatDialect::OpenAi,
+            },
             None,
             &adapter,
             &cache,
@@ -1695,7 +1829,11 @@ mod tests {
             crate::catalog::OPENAI_DEFAULT,
             &request,
             &Some(OpenAIReasoningEffort::Max),
-            ChatCapabilities { parallel_tool_calls: true, native_pdf: false },
+            ChatCapabilities {
+                parallel_tool_calls: true,
+                native_pdf: false,
+                dialect: ChatDialect::OpenAi,
+            },
             None,
             &adapter,
             &cache,
@@ -1717,7 +1855,11 @@ mod tests {
                 model,
                 &request,
                 &None,
-                ChatCapabilities { parallel_tool_calls: true, native_pdf: false },
+                ChatCapabilities {
+                    parallel_tool_calls: true,
+                    native_pdf: false,
+                    dialect: ChatDialect::OpenAi,
+                },
                 None,
                 &GenericSchemaAdapter,
                 &cache,
@@ -1798,7 +1940,11 @@ mod tests {
             "gpt-4.1-mini",
             &request,
             &None,
-            ChatCapabilities { parallel_tool_calls: true, native_pdf: false },
+            ChatCapabilities {
+                parallel_tool_calls: true,
+                native_pdf: false,
+                dialect: ChatDialect::OpenAi,
+            },
             Some(ReasoningReplayField::ReasoningContent),
             &GenericSchemaAdapter,
             &cache,
@@ -1898,7 +2044,11 @@ mod tests {
             "gpt-4.1-mini",
             &request,
             &None,
-            ChatCapabilities { parallel_tool_calls: true, native_pdf: false },
+            ChatCapabilities {
+                parallel_tool_calls: true,
+                native_pdf: false,
+                dialect: ChatDialect::OpenAi,
+            },
             None,
             &GenericSchemaAdapter,
             &cache,
@@ -1911,6 +2061,173 @@ mod tests {
         assert_eq!(body["frequency_penalty"], 0.25);
         assert_eq!(body["logprobs"], true);
         assert_eq!(body["top_logprobs"], 2);
+    }
+
+    fn body_in(
+        dialect: ChatDialect,
+        model: &str,
+        config: adk_core::GenerateContentConfig,
+    ) -> Result<serde_json::Value, AdkError> {
+        let mut request = LlmRequest::new(model, vec![Content::new("user").with_text("hi")]);
+        request.config = Some(config);
+        let cache = SchemaCache::for_adapter(Arc::new(GenericSchemaAdapter));
+        build_request_json(
+            model,
+            &request,
+            &None,
+            ChatCapabilities { parallel_tool_calls: true, native_pdf: false, dialect },
+            None,
+            &GenericSchemaAdapter,
+            &cache,
+        )
+    }
+
+    #[test]
+    fn mistral_requests_name_the_output_cap_and_seed_as_mistral_does() {
+        let config = adk_core::GenerateContentConfig {
+            max_output_tokens: Some(256),
+            seed: Some(7),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            body_in(ChatDialect::Mistral, "mistral-small-latest", config.clone()).unwrap(),
+            serde_json::json!({
+                "model": "mistral-small-latest",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 256,
+                "random_seed": 7
+            })
+        );
+        assert_eq!(
+            body_in(ChatDialect::OpenAi, "mistral-small-latest", config).unwrap(),
+            serde_json::json!({
+                "model": "mistral-small-latest",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_completion_tokens": 256,
+                "seed": 7
+            })
+        );
+    }
+
+    #[test]
+    fn mistral_large_4_takes_the_request_effort() {
+        let config = adk_core::GenerateContentConfig {
+            effort: Some(adk_core::Effort::Medium),
+            ..Default::default()
+        };
+        for model in ["mistral-large-4", "mistral-large-4-0", "mistral-large-latest"] {
+            let body = body_in(ChatDialect::Mistral, model, config.clone()).unwrap();
+            assert_eq!(body["reasoning_effort"], "medium", "{model}");
+        }
+        // Other models keep the rule every compatible provider follows.
+        let body = body_in(ChatDialect::Mistral, "mistral-small-latest", config).unwrap();
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn mistral_large_4_refuses_effort_levels_it_does_not_take() {
+        for effort in [
+            OpenAIReasoningEffort::None,
+            OpenAIReasoningEffort::Minimal,
+            OpenAIReasoningEffort::XHigh,
+            OpenAIReasoningEffort::Max,
+        ] {
+            let request =
+                LlmRequest::new("mistral-large-latest", vec![Content::new("user").with_text("hi")]);
+            let cache = SchemaCache::for_adapter(Arc::new(GenericSchemaAdapter));
+            let error = build_request_json(
+                "mistral-large-latest",
+                &request,
+                &Some(effort),
+                ChatCapabilities {
+                    parallel_tool_calls: true,
+                    native_pdf: false,
+                    dialect: ChatDialect::Mistral,
+                },
+                None,
+                &GenericSchemaAdapter,
+                &cache,
+            )
+            .expect_err("the level should be refused before sending");
+
+            assert_eq!(
+                (error.code, error.category),
+                ("model.mistral.reasoning_effort_unsupported", ErrorCategory::InvalidInput),
+                "{effort:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mistral_replays_thinking_as_content_chunks() {
+        let request = LlmRequest::new(
+            "mistral-large-latest",
+            vec![
+                Content::new("user").with_text("What is 17 * 23?"),
+                Content {
+                    role: "model".to_string(),
+                    parts: vec![
+                        Part::Thinking {
+                            thinking: "17 * 20 is 340 and 17 * 3 is 51.".to_string(),
+                            signature: Some("sig-1".to_string()),
+                        },
+                        Part::Text { text: "17 * 23 = 391.".to_string() },
+                    ],
+                },
+                Content::new("model").with_text("No reasoning here."),
+            ],
+        );
+        let cache = SchemaCache::for_adapter(Arc::new(GenericSchemaAdapter));
+        let body = build_request_json(
+            "mistral-large-latest",
+            &request,
+            &None,
+            ChatCapabilities {
+                parallel_tool_calls: true,
+                native_pdf: false,
+                dialect: ChatDialect::Mistral,
+            },
+            Some(ReasoningReplayField::ContentChunks),
+            &GenericSchemaAdapter,
+            &cache,
+        )
+        .unwrap();
+
+        assert_eq!(
+            body["messages"],
+            serde_json::json!([
+                {"role": "user", "content": "What is 17 * 23?"},
+                {"role": "assistant", "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": [{"type": "text", "text": "17 * 20 is 340 and 17 * 3 is 51."}],
+                        "signature": "sig-1"
+                    },
+                    {"type": "text", "text": "17 * 23 = 391."}
+                ]},
+                {"role": "assistant", "content": "No reasoning here."}
+            ])
+        );
+    }
+
+    #[test]
+    fn only_the_mistral_provider_replays_by_default() {
+        let mistral =
+            OpenAICompatible::new(OpenAICompatibleConfig::mistral("key", "mistral-large-latest"))
+                .unwrap();
+        assert_eq!(
+            (mistral.dialect, mistral.reasoning_replay_field),
+            (ChatDialect::Mistral, Some(ReasoningReplayField::ContentChunks))
+        );
+        assert_eq!(mistral.with_reasoning_replay(false).reasoning_replay_field, None);
+
+        let together =
+            OpenAICompatible::new(OpenAICompatibleConfig::together("key", "model")).unwrap();
+        assert_eq!(
+            (together.dialect, together.reasoning_replay_field),
+            (ChatDialect::OpenAi, None)
+        );
     }
 
     #[test]
