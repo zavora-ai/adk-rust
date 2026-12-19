@@ -22,7 +22,7 @@ features = ["managed-agents", "files"]
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["time", "macros"] }
+tokio = { workspace = true, features = ["time", "macros", "rt"] }
 futures = { workspace = true }
 bytes = "1.11"
 base64 = "0.22"

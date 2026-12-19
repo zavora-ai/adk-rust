@@ -79,6 +79,42 @@ fn build() -> Result<AnthropicClient, Box<dyn std::error::Error>> {
 of every request, and leaves the conversation's first user message a user message. See
 [Model Providers](./providers.md#anthropic) for the request defaults and a complete agent.
 
+### Credentials
+
+| Source | Method | Sends |
+|--------|--------|-------|
+| API key | `AnthropicConfig::new(api_key, model)` | `x-api-key` |
+| Fixed bearer token | `AnthropicClient::with_auth_token(token)` | `Authorization: Bearer <token>`, no `x-api-key` |
+| Environment | `AnthropicClient::from_env(model)` | `ANTHROPIC_API_KEY` when set, otherwise `ANTHROPIC_AUTH_TOKEN` as a bearer token; neither fails with `model.anthropic.missing_credentials` |
+| Expiring token | `AnthropicClient::with_token_provider(provider)` | The token an `AnthropicTokenProvider` returns before every attempt, retries included; the provider's error fails the request before sending |
+
+```rust
+use std::sync::Arc;
+
+use adk_core::AdkError;
+use adk_model::anthropic::{AnthropicClient, AnthropicConfig, AnthropicTokenProvider};
+use async_trait::async_trait;
+use tokio::sync::RwLock;
+
+struct Refreshing {
+    current: RwLock<String>,
+}
+
+#[async_trait]
+impl AnthropicTokenProvider for Refreshing {
+    async fn token(&self) -> Result<String, AdkError> {
+        // Refresh here when the cached token nears expiry.
+        Ok(self.current.read().await.clone())
+    }
+}
+
+fn build(token: String) -> Result<AnthropicClient, AdkError> {
+    let provider = Refreshing { current: RwLock::new(token) };
+    Ok(AnthropicClient::new(AnthropicConfig::new("", "claude-sonnet-5-5"))?
+        .with_token_provider(Arc::new(provider)))
+}
+```
+
 ## Custom base URL (gateways, proxies, compatible endpoints)
 
 Point the client at a different endpoint to route through a corporate proxy or a
@@ -219,18 +255,68 @@ fn build(token: Arc<RwLock<String>>) -> Result<AnthropicClient, adk_core::AdkErr
 | Frequency | Once per HTTP attempt, retries included |
 | Prompt cache | `cache_control` breakpoints are already placed; edits to `system`, `tools`, or cached blocks can miss the cache |
 | I/O | None — the closure is synchronous; refresh tokens out of band and read them here |
-| Rejected | Changing `stream`, an invalid body, or a top-level field `MessageCreateParams` does not model (`model.anthropic.request_adapter`, nothing sent) |
+| Rejected | Changing `stream`, or a body whose modelled part is not valid `MessageCreateParams` (`model.anthropic.request_adapter`, nothing sent) |
+| Fields `MessageCreateParams` does not model | Kept: the body is sent as it stands through the raw path below; a top-level key set to `null` is removed |
 | Without an adapter | The client sends the same requests through the SDK's normal send and stream methods |
 
 On the `adk-anthropic` client, `Anthropic::message_headers_for_request` returns the headers
 `send` or `stream` would send for given parameters, feature-derived `anthropic-beta` values
 included, as a starting map for `send_with_headers` and `stream_with_headers`.
 
+### Raw requests and new tools
+
+`Anthropic::send_raw` and `Anthropic::stream_raw` send a `serde_json::Value` body to
+`POST /v1/messages` and return the typed `Message` and stream events, for request fields and
+tools `MessageCreateParams` does not model yet. `send_raw_with_headers` and
+`stream_raw_with_headers` take an exact header map, as `send_with_headers` does.
+
+```rust
+use adk_anthropic::Anthropic;
+use serde_json::json;
+
+async fn ask(client: &Anthropic) -> adk_anthropic::Result<()> {
+    let message = client
+        .send_raw(json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": "What changed in Rust 1.95?"}],
+            "tools": [{"type": "web_search_20260318", "name": "web_search"}],
+        }))
+        .await?;
+    println!("{:?}", message.stop_reason);
+    Ok(())
+}
+```
+
+| Behaviour | Rule |
+|-----------|------|
+| Body | Sent unchanged except `stream`, which the method sets |
+| Limit | The serialized body is held to the endpoint's request limit (128 MB first-party, 32 MB elsewhere) before sending |
+| Headers | The client defaults, plus `accept: text/event-stream` when streaming; beta headers are not derived from the body |
+| Not applied | The typed validation and the thinking `temperature` fix of `send` |
+| Retries | The client's retry settings, as for `send` |
+
+Through `adk-model`, an entry of `extensions["anthropic"]["built_in_tools"]` that
+`ToolUnionParam` cannot hold is sent as given, after the modelled tools, through the raw
+path; an entry with neither a string `type` nor a string `name` still fails with
+`model.anthropic.invalid_tool`. Token counting leaves such a tool out.
+
+`adk_anthropic::tools` returns the JSON definitions of the tool versions `ToolUnionParam` does
+not model; set options as keys on the returned value.
+
+| Function | Type | Name |
+|----------|------|------|
+| `tools::web_search_20260318()` | `web_search_20260318` | `web_search` |
+| `tools::web_fetch_20260318()` | `web_fetch_20260318` | `web_fetch` |
+| `tools::wait_20261101()` | `wait_20261101` | `wait` |
+| `tools::code_execution_20260521()` | `code_execution_20260521` | `code_execution` |
+| `tools::memory_20250818()` | `memory_20250818` | `memory` |
+
 ## Retries and Streaming
 
 | Behaviour | Rule |
 |-----------|------|
-| Retries | `AnthropicClient` sets the SDK's own retries to zero; `RetryConfig` on the `adk-model` client is the only retry policy |
+| Retries | `AnthropicClient` sets the SDK's own retries to zero; `RetryConfig` on the `adk-model` client is the only retry policy. On the `adk-anthropic` client, an error response's `x-should-retry` header overrides the status, and `with_max_retry_after` (default 60 seconds) is the longest `retry-after` a retry waits for |
 | Redirects | The client returns a 3xx response as an error instead of following it |
 | Stream end | A stream must end with `message_stop` and a stop reason; otherwise it fails |
 | Final snapshot | The last streamed response carries the complete message with `provider_metadata.content_complete` set to `true`; replace the earlier text and thinking deltas with it |
@@ -243,6 +329,7 @@ included, as a starting map for `send_with_headers` and `stream_with_headers`.
 | Tool errors | A `tool_result` is sent with `is_error: true` when the agent answered the call as `refused`, `not_run` or `failed` ([tool result status](../tools/function-tools.md#tool-result-status)); a tool's own result, including one with an `error` field, is sent without it |
 | Generation config | `stop_sequences` is sent; `seed`, `frequency_penalty`, `presence_penalty`, and `top_logprobs` fail with `model.unsupported_config` |
 | Claude 5 and Opus 4.7/4.8 sampling | For `claude-opus-5*`, `claude-sonnet-5*`, `claude-haiku-5*`, `claude-fable-5*`, `claude-mythos-5*`, `claude-mythos-preview`, `claude-opus-4-8`, and `claude-opus-4-7`, a request with `temperature`, `top_p`, or `top_k` fails with `model.anthropic.claude5_sampling_unsupported`, and `ThinkingMode::Enabled` with `model.anthropic.claude5_manual_thinking_unsupported`, before anything is sent |
+| API version `2026-10-21` and later | `AnthropicConfig::with_api_version`, or an `anthropic-version` header given to `with_default_headers`, sets the version; from `2026-10-21` a request with `temperature`, `top_p`, or `top_k` fails on every model with `model.anthropic.sampling_unsupported` before anything is sent, and budget thinking is sent without `temperature`. The default version stays `2023-06-01` |
 | Platform model IDs | A platform-prefixed ID such as `anthropic.claude-sonnet-5-5` or `us.anthropic.claude-opus-4-7-v1` follows the sampling and fast-mode rules of the first-party model it names |
 | Refusals | A classifier refusal (`stop_reason: "refusal"`) ends the turn with `FinishReason::Refusal`, `error_code` `"refusal"`, an `error_message` naming the `stop_details` category and explanation, and `provider_metadata.stop_details` as sent; `LlmAgent` reports it as a failed turn, never as an answer |
 | Fast mode | `with_fast_mode(true)` is accepted for `claude-opus-5-5`, `claude-fable-5-2`, `claude-mythos-5-2`, and `claude-opus-5` (research preview); other models, `claude-opus-4-8` among them since 2026-11-30, fail with `model.anthropic.fast_mode_unsupported` before anything is sent |
@@ -470,6 +557,49 @@ and keeps the signed block in the agent's history; see
 [Provider-Native Compaction](../sessions/context-compaction.md#provider-native-compaction).
 The summarization call's usage comes from `usage.iterations`.
 
+### Async Tools
+
+A long-running tool call can answer with a pending result
+([`PendingToolResult`](../core/core.md)) and deliver its final result later under the same call
+ID. `AnthropicClient` sends that conversation in the async tool shape of the Messages API:
+
+| History holds | The request sends |
+|---------------|-------------------|
+| A call's pending result | A `tool_result` with `status: "running"` and the text `The call is still running as <handle>.` |
+| Any pending result | The `wait_20261101` tool, beside the declared tools |
+| The call's later result | The result as written: final, with no `status` |
+| A pending and a final result in one message | The final result alone |
+| A `wait` call from the model | The call, and its answer first in the next message |
+
+A `wait` call ends the model's turn without running a tool: the client keeps it in the response
+as an opaque item, so the agent stops, and the next message answers it. The answer says
+`A result arrived.` when that message holds a late result, `No news. The wait ended after 0
+seconds.` while a call still runs, and `No call is running.` otherwise; when the user writes
+while a call still runs, the answer asks the model to reply without calling `wait`.
+
+| Model's capability row (`adk_model::catalog::capabilities`) | Default | `with_async_tools(true)` | `with_async_tools(false)` |
+|------|---------|------|------|
+| `async_tools` supported | On once the history holds a pending result | On from the first request | Off |
+| `async_tools` unknown, or no row | Off | On from the first request | Off |
+| `async_tools` unsupported | Off | Off, with a warning | Off |
+
+```rust
+use adk_model::anthropic::{AnthropicClient, AnthropicConfig};
+
+fn async_client(api_key: &str) -> Result<AnthropicClient, adk_core::AdkError> {
+    Ok(AnthropicClient::new(AnthropicConfig::new(api_key, "claude-sonnet-5-5"))?
+        .with_async_tools(true))
+}
+```
+
+- **Tool named `wait`**: refused with `model.anthropic.wait_tool_conflict` while async tools are
+  on, since it conflicts with the wait tool.
+- **On-demand compaction**: refused with `model.anthropic.async_tools_compaction` while the
+  history holds a pending result; the API rejects compaction beside an async result.
+- **Message Batches**: async tools are not available there.
+- **Delivering the late result**: the runtime records the pending result and delivers the final
+  one; the adapter never holds a request open for a `wait` call.
+
 ### Structured Output
 
 ```rust
@@ -628,6 +758,87 @@ The run budget's token count covers the executor's tokens; the advisor's tokens 
 budget and the ledger through the cost. To read the advice yourself, or to consult a model of
 another provider, use the provider-neutral `AdvisorTool`
 ([Advisor tool](../tools/advisor.md)).
+
+### Files and Skills
+
+The generally available Files and Skills endpoints answer lists as `{data, next_page}`: pass
+`next_page` back as the next request's page token. `Page<T>` holds a page; `FilePage`,
+`SkillPage` and `SkillVersionPage` name its uses.
+
+| Method | Endpoint | Returns |
+|--------|----------|---------|
+| `list_files_page(&FileListParams)` | `GET /v1/files` with `page` and `limit`, or up to 100 `ids[]` | `FilePage` |
+| `get_file_metadata(id)` | `GET /v1/files/{id}` | `FileMetadata`, with `expires_at` |
+| `upload_file_with_expiry(data, mime_type, filename, expires_in_seconds)` | `POST /v1/files`, expiry 3,600 to 7,776,000 seconds | `FileMetadata` |
+| `create_skill_files(files, display_name)` | `POST /v1/skills`, multipart `files[]` | `Skill` |
+| `create_skill_version(skill_id, files)` | `POST /v1/skills/{id}/versions` | `SkillVersion` |
+| `retrieve_skill`, `list_skills_page`, `list_skill_versions`, `retrieve_skill_version`, `delete_skill_version` | The matching `GET` and `DELETE` endpoints | `Skill`, `SkillPage`, `SkillVersionPage`, `SkillVersion`, `()` |
+
+```rust
+use adk_anthropic::{Anthropic, FileListParams, SkillFile};
+
+async fn tour(client: &Anthropic) -> adk_anthropic::Result<()> {
+    let page = client.list_files_page(&FileListParams::new().with_limit(100)).await?;
+    println!("{} files, more: {}", page.data.len(), page.next_page.is_some());
+
+    let skill = client
+        .create_skill_files(
+            vec![SkillFile::new(
+                "report-writer/SKILL.md",
+                "---\nname: report-writer\ndescription: Writes weekly reports\n---\n",
+            )],
+            Some("Report writer"),
+        )
+        .await?;
+    println!("{} at version {}", skill.id, skill.latest_version_id);
+    Ok(())
+}
+```
+
+`create_skill`, `get_skill`, `update_skill` and `list_skills` send the beta Skills shapes and
+are deprecated in 3.1. `list_files` and `get_file` keep `FileObject`, which also reads the
+generally available shape. `FilesClient` (`files` feature) still sends the
+`files-api-2025-04-14` beta header, under which the API keeps the beta shapes.
+
+### Managed Agents: updates, deployments and the work queue
+
+With the `managed-agents` feature, `ManagedAgentsClient` updates agents, sessions and
+environments, runs deployments, and serves a self-hosted environment's work queue. Update
+bodies send only the fields set; `with_field(key, Value::Null)` clears a nullable field.
+
+| Area | Methods |
+|------|---------|
+| Agents | `update_agent(id, UpdateAgentParams)` (`if_version` refuses a stale update), `list_agent_versions(id, page, limit)` |
+| Sessions | `update_session(id, UpdateSessionParams)`: title, metadata patch, budget, the agent's tools and MCP servers |
+| Environments | `list_environments(page, limit, include_archived)`, `update_environment(id, UpdateEnvironmentParams)` |
+| Deployments | `create_deployment`, `update_deployment` (`DeploymentParams`), `get_deployment`, `list_deployments`, `pause_deployment`, `unpause_deployment`, `archive_deployment`, `run_deployment` |
+| Deployment runs | `list_deployment_runs(ListDeploymentRunsParams)`, `get_deployment_run(id)`; a run carries `session_id` or `error` |
+| Work queue | `poll_work` (`None` when the queue is empty), `ack_work`, `heartbeat_work` (`NO_HEARTBEAT` claims the lease), `get_work` |
+
+`ManagedAgentsClient::from_bearer_token` authenticates with `Authorization: Bearer`, as a worker
+holding the environment key does.
+
+```rust
+use adk_anthropic::managed_agents::{DeploymentParams, DeploymentSchedule, ManagedAgentsClient};
+
+async fn schedule(client: &ManagedAgentsClient) -> adk_anthropic::Result<()> {
+    let deployment = client
+        .create_deployment(
+            &DeploymentParams::new(
+                "Daily order report",
+                "agent_011CZkYpogX7uDKUyvBTophP",
+                "env_011CZkZ9X2dpNyB7HsEFoRfW",
+                "Compile yesterday's orders into report.md.",
+            )
+            .with_schedule(DeploymentSchedule::cron("0 9 * * 1-5", "America/Los_Angeles"))
+            .with_budget_usd_cents(2_500),
+        )
+        .await?;
+    let run = client.run_deployment(&deployment.id).await?;
+    println!("{:?} {:?}", run.session_id, run.error);
+    Ok(())
+}
+```
 
 ### Token Pricing
 

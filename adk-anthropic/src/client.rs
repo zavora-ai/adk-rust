@@ -22,10 +22,11 @@ use crate::observability::{
 };
 use crate::sse::{process_json_sse, process_sse_with_timeout};
 use crate::types::{
-    BatchRequest, BatchResultItem, FileObject, Message, MessageBatch, MessageCountTokensParams,
-    MessageCreateParams, MessageStreamEvent, MessageTokensCount, ModelInfo, ModelListParams,
-    ModelListResponse, PaginatedList, ServerFallbackMessage, ServerFallbackRequest,
-    ServerFallbackStreamEvent, SkillObject, ThinkingConfig,
+    BatchRequest, BatchResultItem, FileListParams, FileMetadata, FileObject, FilePage, Message,
+    MessageBatch, MessageCountTokensParams, MessageCreateParams, MessageStreamEvent,
+    MessageTokensCount, ModelInfo, ModelListParams, ModelListResponse, PaginatedList,
+    ServerFallbackMessage, ServerFallbackRequest, ServerFallbackStreamEvent, Skill, SkillFile,
+    SkillObject, SkillPage, SkillVersion, SkillVersionPage, ThinkingConfig,
 };
 
 use base64::Engine as _;
@@ -90,6 +91,36 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 /// also let an unreachable host hold a request for minutes.
 const MAX_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const SERVER_FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+/// The longest `retry-after` delay a retry waits for unless
+/// [`Anthropic::with_max_retry_after`] sets another.
+const DEFAULT_MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// The first API version that rejects `temperature`, `top_p` and `top_k` on every model.
+const SAMPLING_REMOVED_VERSION: &str = "2026-10-21";
+
+tokio::task_local! {
+    /// The `x-should-retry` header of the error response an attempt of
+    /// [`Anthropic::retry_with_backoff`] read: `true` retries, `false` does not, and its
+    /// absence leaves the decision to the status.
+    static SHOULD_RETRY: std::cell::Cell<Option<bool>>;
+}
+
+/// Whether `headers` select an API version that rejects sampling parameters on every model.
+/// Only a `YYYY-MM-DD` version is compared.
+fn version_rejects_sampling(headers: &HeaderMap) -> bool {
+    headers
+        .get("anthropic-version")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|version| {
+            let bytes = version.as_bytes();
+            bytes.len() == 10
+                && bytes.iter().enumerate().all(|(index, byte)| match index {
+                    4 | 7 => *byte == b'-',
+                    _ => byte.is_ascii_digit(),
+                })
+                && version >= SAMPLING_REMOVED_VERSION
+        })
+}
 /// Opt-in named when a base URL given in code is rejected for plain HTTP.
 const CODE_INSECURE_HTTP_OPT_IN: &str =
     "call `allow_insecure_http()` on the client before setting the base URL";
@@ -128,6 +159,8 @@ pub struct Anthropic {
     allow_insecure_http: bool,
     /// Whether every HTTP error response is returned as `Error::Api`.
     detailed_errors: bool,
+    /// The longest `retry-after` delay a retry waits for; a longer one returns the error.
+    max_retry_after: Duration,
 }
 
 impl std::fmt::Debug for Anthropic {
@@ -145,6 +178,7 @@ impl std::fmt::Debug for Anthropic {
             .field("cached_headers", &self.cached_headers)
             .field("allow_insecure_http", &self.allow_insecure_http)
             .field("detailed_errors", &self.detailed_errors)
+            .field("max_retry_after", &self.max_retry_after)
             .finish()
     }
 }
@@ -355,6 +389,7 @@ impl Anthropic {
             cached_headers,
             allow_insecure_http: false,
             detailed_errors: false,
+            max_retry_after: DEFAULT_MAX_RETRY_AFTER,
         })
     }
 
@@ -619,6 +654,28 @@ impl Anthropic {
         self
     }
 
+    /// Sets the longest `retry-after` delay a retry waits for (default 60 seconds).
+    ///
+    /// When a retryable error response asks for a longer delay, the client returns the error
+    /// instead of waiting, and [`Error::retry_after`] carries the delay.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use adk_anthropic::Anthropic;
+    ///
+    /// let client = Anthropic::new(Some("placeholder-api-key".to_string()))?
+    ///     .with_max_retry_after(Duration::from_secs(300));
+    /// # let _ = client;
+    /// # Ok::<(), adk_anthropic::Error>(())
+    /// ```
+    #[must_use]
+    pub fn with_max_retry_after(mut self, max_retry_after: Duration) -> Self {
+        self.max_retry_after = max_retry_after;
+        self
+    }
+
     /// Returns every HTTP error response as [`Error::Api`] when `detailed` is true.
     ///
     /// By default a response is mapped by status to `BadRequest`, `Authentication`,
@@ -799,7 +856,10 @@ impl Anthropic {
         format!("{}/v1/{}", base, endpoint)
     }
 
-    /// Retry wrapper that implements exponential backoff with header-based retry-after
+    /// Retry wrapper that implements exponential backoff with header-based retry-after.
+    ///
+    /// An error response's `x-should-retry` header decides whether it is retried; without
+    /// the header, [`Error::is_retryable`] decides.
     async fn retry_with_backoff<F, Fut, T>(&self, operation: F) -> Result<T>
     where
         F: Fn() -> Fut,
@@ -809,11 +869,16 @@ impl Anthropic {
         let mut last_error = None;
 
         for attempt in 0..=self.max_retries {
-            match operation().await {
+            let (result, should_retry) = SHOULD_RETRY
+                .scope(std::cell::Cell::new(None), async {
+                    let result = operation().await;
+                    (result, SHOULD_RETRY.with(std::cell::Cell::get))
+                })
+                .await;
+            match result {
                 Ok(result) => return Ok(result),
                 Err(error) => {
-                    // Check if error is retryable
-                    if !error.is_retryable() {
+                    if !should_retry.unwrap_or_else(|| error.is_retryable()) {
                         return Err(error);
                     }
 
@@ -824,7 +889,10 @@ impl Anthropic {
                     }
 
                     // Return the original error rather than retrying before a long server delay.
-                    if error.retry_after().is_some_and(|seconds| seconds > 60) {
+                    if error
+                        .retry_after()
+                        .is_some_and(|seconds| Duration::from_secs(seconds) > self.max_retry_after)
+                    {
                         return Err(error);
                     }
 
@@ -870,6 +938,18 @@ impl Anthropic {
             .get("retry-after")
             .and_then(|val| val.to_str().ok())
             .and_then(retry_after);
+
+        let should_retry = response
+            .headers()
+            .get("x-should-retry")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| match value.trim() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            });
+        // Outside `retry_with_backoff` there is no attempt to inform.
+        let _ = SHOULD_RETRY.try_with(|slot| slot.set(should_retry));
 
         // Try to parse error response body
         #[derive(Deserialize)]
@@ -1170,15 +1250,17 @@ impl Anthropic {
         // Ensure stream is disabled
         params.stream = false;
 
-        // Task 8.1: When thinking is Enabled, force temperature to 1.0
-        if matches!(params.thinking, Some(ThinkingConfig::Enabled { .. })) {
-            params.temperature = Some(1.0);
-        }
-
         let headers = match replacement_headers {
             Some(headers) => headers,
             None => self.message_headers(&params, &[], false)?,
         };
+
+        // Budget thinking takes temperature 1.0, except under a version that takes none.
+        if matches!(params.thinking, Some(ThinkingConfig::Enabled { .. }))
+            && !version_rejects_sampling(&headers)
+        {
+            params.temperature = Some(1.0);
+        }
 
         let result = self
             .retry_with_backoff(|| async {
@@ -1276,15 +1358,17 @@ impl Anthropic {
         let mut params = params.clone();
         params.stream = true;
 
-        // Task 8.1: When thinking is Enabled, force temperature to 1.0
-        if matches!(params.thinking, Some(ThinkingConfig::Enabled { .. })) {
-            params.temperature = Some(1.0);
-        }
-
         let headers = match replacement_headers {
             Some(headers) => headers,
             None => self.message_headers(&params, &[], true)?,
         };
+
+        // Budget thinking takes temperature 1.0, except under a version that takes none.
+        if matches!(params.thinking, Some(ThinkingConfig::Enabled { .. }))
+            && !version_rejects_sampling(&headers)
+        {
+            params.temperature = Some(1.0);
+        }
 
         let response = self
             .retry_with_backoff(|| async {
@@ -1354,6 +1438,269 @@ impl Anthropic {
         self.stream_with_resolved_headers(params, Some(headers)).await
     }
 
+    /// Checks a raw Messages body against the endpoint's request limit and sets its `stream`
+    /// flag, which the raw methods own.
+    fn prepare_raw_body(&self, body: &mut serde_json::Value, stream: bool) -> Result<()> {
+        /// Counts serialized bytes without holding a second copy of the body.
+        struct ByteCount(usize);
+        impl std::io::Write for ByteCount {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 += bytes.len();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let Some(object) = body.as_object_mut() else {
+            return Err(Error::validation(
+                "A raw Messages request body must be a JSON object",
+                Some("body".to_string()),
+            ));
+        };
+        object.insert("stream".to_string(), serde_json::Value::Bool(stream));
+        let mut count = ByteCount(0);
+        serde_json::to_writer(&mut count, body).map_err(|error| {
+            Error::serialization(
+                format!("Failed to serialize the raw request body: {error}"),
+                Some(Box::new(error)),
+            )
+        })?;
+        let max_request_bytes = self.max_request_bytes();
+        if count.0 > max_request_bytes {
+            return Err(Error::validation(
+                format!(
+                    "The request body of {} bytes exceeds the Messages API request limit of \
+                     {max_request_bytes} bytes; upload large images or PDFs through the Files \
+                     API and reference them by file ID",
+                    count.0
+                ),
+                Some("body".to_string()),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn send_raw_with_resolved_headers(
+        &self,
+        mut body: serde_json::Value,
+        replacement_headers: Option<HeaderMap>,
+    ) -> Result<Message> {
+        let start = Instant::now();
+        CLIENT_REQUESTS.click();
+        if let Err(error) = self.prepare_raw_body(&mut body, false) {
+            CLIENT_REQUEST_ERRORS.click();
+            CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
+            return Err(error);
+        }
+        let headers = replacement_headers.unwrap_or_else(|| self.default_headers());
+
+        let result = self
+            .retry_with_backoff(|| async {
+                let url = self.build_url("messages");
+                self.execute_post_request(&url, &body, Some(headers.clone())).await
+            })
+            .await;
+
+        CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
+        if result.is_err() {
+            CLIENT_REQUEST_ERRORS.click();
+        }
+        result
+    }
+
+    /// Sends a Messages request body as given and returns the typed response.
+    ///
+    /// Use it for request fields and tools [`MessageCreateParams`] does not model yet. The
+    /// body goes to `POST /v1/messages` unchanged except for `stream`, which is set to
+    /// `false`: the typed validation, the beta headers derived from typed features and the
+    /// thinking temperature fix of [`send`](Self::send) do not apply, so pass any beta in
+    /// `anthropic-beta` through [`send_raw_with_headers`](Self::send_raw_with_headers).
+    /// The body is still held to the endpoint's request limit, and retries follow the
+    /// client's retry settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when `body` is not a JSON object or exceeds the request
+    /// limit, and the API's error when the request fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::Anthropic;
+    /// use serde_json::json;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let message = client
+    ///     .send_raw(json!({
+    ///         "model": "claude-sonnet-5-5",
+    ///         "max_tokens": 1024,
+    ///         "messages": [{"role": "user", "content": "What changed in Rust 1.95?"}],
+    ///         "tools": [{"type": "web_search_20260318", "name": "web_search"}],
+    ///     }))
+    ///     .await?;
+    /// # let _ = message;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn send_raw(&self, body: serde_json::Value) -> Result<Message> {
+        self.send_raw_with_resolved_headers(body, None).await
+    }
+
+    /// Sends a raw Messages request body with an exact replacement header map.
+    ///
+    /// The headers replace every client default, as in
+    /// [`send_with_headers`](Self::send_with_headers); start from
+    /// [`default_headers_for_request`](Self::default_headers_for_request) or
+    /// [`message_headers_for_request`](Self::message_headers_for_request).
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`send_raw`](Self::send_raw).
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::{Anthropic, HeaderValue};
+    /// use serde_json::json;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let mut headers = client.default_headers_for_request();
+    /// headers.insert("anthropic-beta", HeaderValue::from_static("compact-2026-09-04"));
+    /// let body = json!({
+    ///     "model": "claude-opus-5-5",
+    ///     "max_tokens": 1024,
+    ///     "messages": [{"role": "user", "content": "Hello"}],
+    /// });
+    /// let message = client.send_raw_with_headers(body, headers).await?;
+    /// # let _ = message;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn send_raw_with_headers(
+        &self,
+        body: serde_json::Value,
+        headers: HeaderMap,
+    ) -> Result<Message> {
+        self.send_raw_with_resolved_headers(body, Some(headers)).await
+    }
+
+    async fn stream_raw_with_resolved_headers(
+        &self,
+        mut body: serde_json::Value,
+        replacement_headers: Option<HeaderMap>,
+    ) -> Result<impl Stream<Item = Result<MessageStreamEvent>> + use<>> {
+        let start = Instant::now();
+        CLIENT_REQUESTS.click();
+        if let Err(error) = self.prepare_raw_body(&mut body, true) {
+            CLIENT_REQUEST_ERRORS.click();
+            CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
+            return Err(error);
+        }
+        let headers = replacement_headers.unwrap_or_else(|| {
+            let mut headers = self.default_headers();
+            headers.insert(header::ACCEPT, HeaderValue::from_static("text/event-stream"));
+            headers
+        });
+
+        let response = self
+            .retry_with_backoff(|| async {
+                let url = self.build_url("messages");
+                self.send_stream_request(&url, headers.clone(), &body).await
+            })
+            .await;
+
+        CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
+        match response {
+            Ok(response) => {
+                Ok(process_sse_with_timeout(response.bytes_stream(), self.idle_timeout))
+            }
+            Err(error) => {
+                CLIENT_REQUEST_ERRORS.click();
+                Err(error)
+            }
+        }
+    }
+
+    /// Streams a Messages request body as given and returns the typed events.
+    ///
+    /// The body is sent as in [`send_raw`](Self::send_raw), with `stream` set to `true` and
+    /// `accept: text/event-stream`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`send_raw`](Self::send_raw).
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::Anthropic;
+    /// use futures::StreamExt;
+    /// use serde_json::json;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let body = json!({
+    ///     "model": "claude-sonnet-5-5",
+    ///     "max_tokens": 1024,
+    ///     "messages": [{"role": "user", "content": "Hello"}],
+    /// });
+    /// let mut events = Box::pin(client.stream_raw(body).await?);
+    /// while let Some(event) = events.next().await {
+    ///     let _ = event?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn stream_raw(
+        &self,
+        body: serde_json::Value,
+    ) -> Result<impl Stream<Item = Result<MessageStreamEvent>> + use<>> {
+        self.stream_raw_with_resolved_headers(body, None).await
+    }
+
+    /// Streams a raw Messages request body with an exact replacement header map.
+    ///
+    /// The headers replace every client default, `accept` included, so they should carry
+    /// `accept: text/event-stream`;
+    /// [`message_headers_for_request`](Self::message_headers_for_request) with `streaming`
+    /// set builds such a map.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`send_raw`](Self::send_raw).
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::{Anthropic, HeaderValue};
+    /// use serde_json::json;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let mut headers = client.default_headers_for_request();
+    /// headers.insert("accept", HeaderValue::from_static("text/event-stream"));
+    /// let body = json!({
+    ///     "model": "claude-sonnet-5-5",
+    ///     "max_tokens": 1024,
+    ///     "messages": [{"role": "user", "content": "Hello"}],
+    /// });
+    /// let events = client.stream_raw_with_headers(body, headers).await?;
+    /// # let _ = events;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn stream_raw_with_headers(
+        &self,
+        body: serde_json::Value,
+        headers: HeaderMap,
+    ) -> Result<impl Stream<Item = Result<MessageStreamEvent>> + use<>> {
+        self.stream_raw_with_resolved_headers(body, Some(headers)).await
+    }
+
     /// Send a message with Claude server-side refusal fallback enabled.
     ///
     /// The beta API retries only safety-classifier refusals. Rate limits,
@@ -1376,10 +1723,12 @@ impl Anthropic {
         }
 
         request.params.stream = false;
-        if matches!(request.params.thinking, Some(ThinkingConfig::Enabled { .. })) {
+        let headers = self.message_headers(&request.params, &[SERVER_FALLBACK_BETA], false)?;
+        if matches!(request.params.thinking, Some(ThinkingConfig::Enabled { .. }))
+            && !version_rejects_sampling(&headers)
+        {
             request.params.temperature = Some(1.0);
         }
-        let headers = self.message_headers(&request.params, &[SERVER_FALLBACK_BETA], false)?;
         let result = self
             .retry_with_backoff(|| async {
                 let url = self.build_url("messages");
@@ -1414,10 +1763,12 @@ impl Anthropic {
 
         let mut request = request.clone();
         request.params.stream = true;
-        if matches!(request.params.thinking, Some(ThinkingConfig::Enabled { .. })) {
+        let headers = self.message_headers(&request.params, &[SERVER_FALLBACK_BETA], true)?;
+        if matches!(request.params.thinking, Some(ThinkingConfig::Enabled { .. }))
+            && !version_rejects_sampling(&headers)
+        {
             request.params.temperature = Some(1.0);
         }
-        let headers = self.message_headers(&request.params, &[SERVER_FALLBACK_BETA], true)?;
         let response = self
             .retry_with_backoff(|| async {
                 let url = self.build_url("messages");
@@ -1839,6 +2190,10 @@ impl Anthropic {
     // --- Skills API (Req 22) ---
 
     /// Create a new skill.
+    #[deprecated(
+        since = "3.1.0",
+        note = "posts the beta base64 JSON body the Skills API no longer takes; use create_skill_files"
+    )]
     pub async fn create_skill(
         &self,
         name: &str,
@@ -1866,6 +2221,10 @@ impl Anthropic {
     }
 
     /// Get a skill by ID.
+    #[deprecated(
+        since = "3.1.0",
+        note = "reads the beta SkillObject shape; use retrieve_skill, which returns the GA Skill"
+    )]
     pub async fn get_skill(&self, skill_id: &str) -> Result<SkillObject> {
         let start = Instant::now();
         CLIENT_REQUESTS.click();
@@ -1883,6 +2242,10 @@ impl Anthropic {
     }
 
     /// Update a skill's content.
+    #[deprecated(
+        since = "3.1.0",
+        note = "posts the beta base64 JSON body; a new upload is a version, use create_skill_version"
+    )]
     pub async fn update_skill(&self, skill_id: &str, content: Vec<u8>) -> Result<SkillObject> {
         let start = Instant::now();
         CLIENT_REQUESTS.click();
@@ -1920,6 +2283,10 @@ impl Anthropic {
     }
 
     /// List skills with pagination.
+    #[deprecated(
+        since = "3.1.0",
+        note = "uses the beta before_id/after_id pagination and SkillObject shape; use list_skills_page"
+    )]
     pub async fn list_skills(
         &self,
         before_id: Option<&str>,
@@ -1935,6 +2302,447 @@ impl Anthropic {
                 self.execute_get_request(&url, query.as_deref()).await
             })
             .await;
+        CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
+        if result.is_err() {
+            CLIENT_REQUEST_ERRORS.click();
+        }
+        result
+    }
+
+    // --- Generally available Files and Skills ---
+
+    /// Sends `GET /v1/{endpoint}` with `query`, retried, and records the request metrics.
+    async fn get_with_metrics<T: serde::de::DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        query: &[(String, String)],
+    ) -> Result<T> {
+        let start = Instant::now();
+        CLIENT_REQUESTS.click();
+        let url = self.build_url(endpoint);
+        let query = (!query.is_empty()).then_some(query);
+        let result = self.retry_with_backoff(|| self.execute_get_request(&url, query)).await;
+        CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
+        if result.is_err() {
+            CLIENT_REQUEST_ERRORS.click();
+        }
+        result
+    }
+
+    /// Posts the multipart form `form` builds to `/v1/{endpoint}`, retried with a new form
+    /// each attempt, and records the request metrics.
+    async fn post_multipart<T: serde::de::DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        form: impl Fn() -> Result<reqwest::multipart::Form>,
+    ) -> Result<T> {
+        let start = Instant::now();
+        CLIENT_REQUESTS.click();
+        let url = self.build_url(endpoint);
+        let result = self
+            .retry_with_backoff(|| async {
+                let mut headers = self.default_headers();
+                // reqwest sets the multipart content type with its boundary.
+                headers.remove(header::CONTENT_TYPE);
+                let response = self
+                    .client
+                    .post(&url)
+                    .headers(headers)
+                    .multipart(form()?)
+                    .send()
+                    .await
+                    .map_err(|e| self.map_request_error(e))?;
+                if !response.status().is_success() {
+                    return Err(self.process_error_response(response).await);
+                }
+                response.json::<T>().await.map_err(|e| {
+                    if e.is_timeout() || e.is_body() {
+                        self.map_request_error(e)
+                    } else {
+                        Error::serialization(
+                            format!("Failed to parse response: {e}"),
+                            Some(Box::new(e)),
+                        )
+                    }
+                })
+            })
+            .await;
+        CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
+        if result.is_err() {
+            CLIENT_REQUEST_ERRORS.click();
+        }
+        result
+    }
+
+    /// Lists files a page at a time, in the generally available shape: `{data, next_page}`.
+    ///
+    /// Pass a page's `next_page` back with [`FileListParams::with_page`], or ask for up to
+    /// 100 files by ID with [`FileListParams::ids`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when `params` combines IDs with a page or limit, or holds
+    /// more than 100 IDs, and the API's error when the request fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::{Anthropic, FileListParams};
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let mut params = FileListParams::new().with_limit(100);
+    /// loop {
+    ///     let page = client.list_files_page(&params).await?;
+    ///     for file in &page.data {
+    ///         println!("{} {} bytes", file.filename, file.size_bytes);
+    ///     }
+    ///     let Some(next) = page.next_page else { break };
+    ///     params = FileListParams::new().with_limit(100).with_page(next);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_files_page(&self, params: &FileListParams) -> Result<FilePage> {
+        if !params.ids.is_empty() && (params.page.is_some() || params.limit.is_some()) {
+            return Err(Error::validation(
+                "File IDs return one page and take no page token or limit; list by IDs or by page",
+                Some("ids".to_string()),
+            ));
+        }
+        if params.ids.len() > 100 {
+            return Err(Error::validation(
+                format!("At most 100 file IDs per request, got {}", params.ids.len()),
+                Some("ids".to_string()),
+            ));
+        }
+        let mut query = Vec::new();
+        if let Some(page) = &params.page {
+            query.push(("page".to_string(), page.clone()));
+        }
+        if let Some(limit) = params.limit {
+            query.push(("limit".to_string(), limit.to_string()));
+        }
+        query.extend(params.ids.iter().map(|id| ("ids[]".to_string(), id.clone())));
+        self.get_with_metrics("files", &query).await
+    }
+
+    /// Returns a file's metadata in the generally available shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns the API's error when the request fails, such as `not_found_error`.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::Anthropic;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let file = client.get_file_metadata("file_011CNha8iCJcU1wXNR6q4V8w").await?;
+    /// println!("{} expires {:?}", file.filename, file.expires_at);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get_file_metadata(&self, file_id: &str) -> Result<FileMetadata> {
+        self.get_with_metrics(&format!("files/{file_id}"), &[]).await
+    }
+
+    /// Uploads a file and returns its metadata in the generally available shape, deleted
+    /// after `expires_in_seconds` when given.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when `expires_in_seconds` is outside 3,600 to 7,776,000
+    /// (one hour to 90 days) or `mime_type` is not a MIME type, and the API's error when the
+    /// upload fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::Anthropic;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let file = client
+    ///     .upload_file_with_expiry(b"hello".to_vec(), "text/plain", "hello.txt", Some(86_400))
+    ///     .await?;
+    /// println!("{} expires {:?}", file.id, file.expires_at);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn upload_file_with_expiry(
+        &self,
+        data: Vec<u8>,
+        mime_type: &str,
+        filename: &str,
+        expires_in_seconds: Option<u64>,
+    ) -> Result<FileMetadata> {
+        if let Some(seconds) = expires_in_seconds
+            && !(3_600..=7_776_000).contains(&seconds)
+        {
+            return Err(Error::validation(
+                format!(
+                    "expires_in_seconds must be between 3600 (one hour) and 7776000 (90 days), \
+                     got {seconds}"
+                ),
+                Some("expires_in_seconds".to_string()),
+            ));
+        }
+        self.post_multipart("files", || {
+            let part = reqwest::multipart::Part::bytes(data.clone())
+                .file_name(filename.to_string())
+                .mime_str(mime_type)
+                .map_err(|e| {
+                    Error::validation(
+                        format!("Invalid MIME type: {e}"),
+                        Some("mime_type".to_string()),
+                    )
+                })?;
+            let form = reqwest::multipart::Form::new().part("file", part);
+            Ok(match expires_in_seconds {
+                Some(seconds) => form.text("expires_in_seconds", seconds.to_string()),
+                None => form,
+            })
+        })
+        .await
+    }
+
+    /// The `files[]` form of a Skill upload.
+    fn skill_form(files: &[SkillFile]) -> Result<reqwest::multipart::Form> {
+        if files.is_empty() {
+            return Err(Error::validation(
+                "A Skill upload needs at least its SKILL.md file",
+                Some("files".to_string()),
+            ));
+        }
+        Ok(files.iter().fold(reqwest::multipart::Form::new(), |form, file| {
+            form.part(
+                "files[]",
+                reqwest::multipart::Part::bytes(file.data.clone()).file_name(file.path.clone()),
+            )
+        }))
+    }
+
+    /// Creates a Skill from its files, sent as multipart `files[]` parts.
+    ///
+    /// Every file sits under one top-level directory that holds `SKILL.md`. Without
+    /// `display_name`, the API takes the label from the SKILL.md frontmatter `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when `files` is empty, and the API's error when the upload
+    /// fails, such as a missing SKILL.md.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::{Anthropic, SkillFile};
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let skill = client
+    ///     .create_skill_files(
+    ///         vec![SkillFile::new(
+    ///             "report-writer/SKILL.md",
+    ///             "---\nname: report-writer\ndescription: Writes weekly reports\n---\n",
+    ///         )],
+    ///         Some("Report writer"),
+    ///     )
+    ///     .await?;
+    /// println!("{} at {}", skill.id, skill.latest_version_id);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn create_skill_files(
+        &self,
+        files: Vec<SkillFile>,
+        display_name: Option<&str>,
+    ) -> Result<Skill> {
+        self.post_multipart("skills", || {
+            let form = Self::skill_form(&files)?;
+            Ok(match display_name {
+                Some(name) => form.text("display_name", name.to_string()),
+                None => form,
+            })
+        })
+        .await
+    }
+
+    /// Uploads a new version of a Skill: a full snapshot of its files.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when `files` is empty, and the API's error when the upload
+    /// fails, such as a SKILL.md whose `name` differs from the Skill's.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::{Anthropic, SkillFile};
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let files = vec![SkillFile::new("report-writer/SKILL.md", "---\nname: report-writer\n---\n")];
+    /// let version = client.create_skill_version("skill_01JAbcdefghijklmnopqrstuvw", files).await?;
+    /// println!("{}", version.id);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn create_skill_version(
+        &self,
+        skill_id: &str,
+        files: Vec<SkillFile>,
+    ) -> Result<SkillVersion> {
+        self.post_multipart(&format!("skills/{skill_id}/versions"), || Self::skill_form(&files))
+            .await
+    }
+
+    /// Returns a Skill in the generally available shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns the API's error when the request fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::Anthropic;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let skill = client.retrieve_skill("skill_01JAbcdefghijklmnopqrstuvw").await?;
+    /// println!("{}", skill.display_name);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn retrieve_skill(&self, skill_id: &str) -> Result<Skill> {
+        self.get_with_metrics(&format!("skills/{skill_id}"), &[]).await
+    }
+
+    /// Lists Skills a page at a time; `source` keeps only `custom` or `anthropic` Skills.
+    ///
+    /// # Errors
+    ///
+    /// Returns the API's error when the request fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::Anthropic;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let page = client.list_skills_page(None, Some(50), Some("custom")).await?;
+    /// for skill in &page.data {
+    ///     println!("{} {}", skill.id, skill.display_name);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_skills_page(
+        &self,
+        page: Option<&str>,
+        limit: Option<u32>,
+        source: Option<&str>,
+    ) -> Result<SkillPage> {
+        let mut query = Vec::new();
+        if let Some(page) = page {
+            query.push(("page".to_string(), page.to_string()));
+        }
+        if let Some(limit) = limit {
+            query.push(("limit".to_string(), limit.to_string()));
+        }
+        if let Some(source) = source {
+            query.push(("source".to_string(), source.to_string()));
+        }
+        self.get_with_metrics("skills", &query).await
+    }
+
+    /// Lists the versions of a Skill a page at a time.
+    ///
+    /// # Errors
+    ///
+    /// Returns the API's error when the request fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::Anthropic;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let page = client.list_skill_versions("skill_01JAbcdefghijklmnopqrstuvw", None, None).await?;
+    /// println!("{} versions", page.data.len());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn list_skill_versions(
+        &self,
+        skill_id: &str,
+        page: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<SkillVersionPage> {
+        let mut query = Vec::new();
+        if let Some(page) = page {
+            query.push(("page".to_string(), page.to_string()));
+        }
+        if let Some(limit) = limit {
+            query.push(("limit".to_string(), limit.to_string()));
+        }
+        self.get_with_metrics(&format!("skills/{skill_id}/versions"), &query).await
+    }
+
+    /// Returns one version of a Skill.
+    ///
+    /// # Errors
+    ///
+    /// Returns the API's error when the request fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::Anthropic;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let version =
+    ///     client.retrieve_skill_version("skill_01JAbcdefghijklmnopqrstuvw", "skillver_01").await?;
+    /// println!("{}", version.description);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn retrieve_skill_version(
+        &self,
+        skill_id: &str,
+        version_id: &str,
+    ) -> Result<SkillVersion> {
+        self.get_with_metrics(&format!("skills/{skill_id}/versions/{version_id}"), &[]).await
+    }
+
+    /// Deletes one version of a Skill.
+    ///
+    /// # Errors
+    ///
+    /// Returns the API's error when the request fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::Anthropic;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// client.delete_skill_version("skill_01JAbcdefghijklmnopqrstuvw", "skillver_01").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn delete_skill_version(&self, skill_id: &str, version_id: &str) -> Result<()> {
+        let start = Instant::now();
+        CLIENT_REQUESTS.click();
+        let url = self.build_url(&format!("skills/{skill_id}/versions/{version_id}"));
+        let result = self.retry_with_backoff(|| self.execute_delete_request(&url)).await;
         CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
         if result.is_err() {
             CLIENT_REQUEST_ERRORS.click();
@@ -1984,6 +2792,7 @@ mod tests {
             cached_headers: Arc::new(HeaderMap::new()),
             allow_insecure_http: false,
             detailed_errors: false,
+            max_retry_after: DEFAULT_MAX_RETRY_AFTER,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));
@@ -2023,6 +2832,7 @@ mod tests {
             cached_headers: Arc::new(HeaderMap::new()),
             allow_insecure_http: false,
             detailed_errors: false,
+            max_retry_after: DEFAULT_MAX_RETRY_AFTER,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));
@@ -2060,6 +2870,7 @@ mod tests {
             cached_headers: Arc::new(HeaderMap::new()),
             allow_insecure_http: false,
             detailed_errors: false,
+            max_retry_after: DEFAULT_MAX_RETRY_AFTER,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));
@@ -2098,6 +2909,7 @@ mod tests {
             cached_headers: Arc::new(HeaderMap::new()),
             allow_insecure_http: false,
             detailed_errors: false,
+            max_retry_after: DEFAULT_MAX_RETRY_AFTER,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));
@@ -2639,6 +3451,7 @@ mod tests {
             cached_headers: Arc::new(HeaderMap::new()),
             allow_insecure_http: false,
             detailed_errors: false,
+            max_retry_after: DEFAULT_MAX_RETRY_AFTER,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));

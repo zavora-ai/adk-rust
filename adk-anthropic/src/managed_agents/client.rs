@@ -133,6 +133,44 @@ impl ManagedAgentsClient {
         Self::new(api_key)
     }
 
+    /// Create a client that authenticates with `Authorization: Bearer <token>` in place of
+    /// `x-api-key`.
+    ///
+    /// A self-hosted environment worker holds the environment key rather than an API key:
+    /// it polls, acknowledges and heartbeats work items with it, and listing an
+    /// environment's work items accepts only it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Authentication`] when `token` is not a valid header value.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_anthropic::managed_agents::ManagedAgentsClient;
+    ///
+    /// let worker = ManagedAgentsClient::from_bearer_token("environment-key")?;
+    /// assert!(!format!("{worker:?}").contains("environment-key"));
+    /// # Ok::<(), adk_anthropic::Error>(())
+    /// ```
+    pub fn from_bearer_token(token: impl Into<String>) -> Result<Self> {
+        let token = token.into();
+        let mut headers = build_headers(&token)?;
+        headers.remove("x-api-key");
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|e| {
+            Error::Authentication { message: format!("invalid bearer token header value: {e}") }
+        })?;
+        authorization.set_sensitive(true);
+        headers.insert(reqwest::header::AUTHORIZATION, authorization);
+        Ok(Self {
+            client: reqwest::Client::new(),
+            api_key: token,
+            base_url: DEFAULT_BASE_URL.to_string(),
+            sse_timeout: Duration::from_secs(DEFAULT_SSE_TIMEOUT_SECS),
+            cached_headers: Arc::new(headers),
+        })
+    }
+
     /// Override the base URL (for proxies, gateways, or self-hosted deployments).
     ///
     /// Every request made by this client carries the `x-api-key` header, so the
@@ -209,6 +247,19 @@ impl ManagedAgentsClient {
         let mut headers = (*self.cached_headers).clone();
         headers.insert("anthropic-beta", HeaderValue::from_static(AGENT_MEMORY_BETA));
         headers
+    }
+
+    /// Sends `request` with the managed-agents headers and decodes the JSON answer.
+    pub(super) async fn send_json<T: serde::de::DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+        operation: &str,
+    ) -> Result<T> {
+        let response =
+            request.headers((*self.cached_headers).clone()).send().await.map_err(|e| {
+                Error::connection(format!("failed to send {operation} request: {e}"), None)
+            })?;
+        handle_response(response).await
     }
 
     // ─── Environment CRUD ────────────────────────────────────────────────────
@@ -1676,7 +1727,9 @@ impl ManagedAgentsClient {
 ///
 /// Checks the HTTP status code and either deserializes the response body
 /// or maps the error status to an appropriate `Error` variant.
-async fn handle_response<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<T> {
+pub(super) async fn handle_response<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T> {
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
@@ -1696,7 +1749,7 @@ async fn handle_response<T: serde::de::DeserializeOwned>(response: reqwest::Resp
 ///
 /// Checks the HTTP status code and returns `Ok(())` on success or maps the
 /// error status to an appropriate `Error` variant.
-async fn handle_empty_response(response: reqwest::Response) -> Result<()> {
+pub(super) async fn handle_empty_response(response: reqwest::Response) -> Result<()> {
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
