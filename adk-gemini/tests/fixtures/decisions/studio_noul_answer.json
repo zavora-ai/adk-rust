@@ -1,0 +1,11 @@
+{
+  "answers": {
+    "needs_billing_refund": { "type": "noul", "confidence": 0.97, "noul": 0.97 }
+  },
+  "usage": {
+    "input_tokens_by_modality": [ { "modality": "text", "tokens": 152 } ],
+    "total_input_tokens": 152,
+    "total_output_tokens": 0,
+    "total_tokens": 152
+  }
+}

@@ -1,22 +1,45 @@
 //! Responses wire projections validate consumed fields, not echoed request schemas.
+//!
+//! Output items are projected one by one (OA-D1): an item type the converter maps is read
+//! into the SDK's type, and every other item — a type async-openai does not know, or one the
+//! converter keeps only for replay — is carried unchanged as an [`OpaqueItem`]. Request
+//! placeholders ([`raw_input_item`], [`raw_tool`]) carry JSON the SDK's request types cannot
+//! express, and [`splice_raw`] puts it in their place on every transport.
 
-use adk_core::{AdkError, ErrorCategory, ErrorComponent};
+use adk_core::{AdkError, ErrorCategory, ErrorComponent, OpaqueItem};
 use async_openai::types::responses::{
-    IncompleteDetails, OutputItem, OutputStatus, Response as SdkResponse, ResponseStreamEvent,
-    Status,
+    FunctionTool, IncompleteDetails, InputItem, ItemReference, OutputItem, OutputStatus,
+    Response as SdkResponse, ResponseStreamEvent, Status, Tool,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use super::parse;
 
-#[derive(Clone, Deserialize)]
+/// The provider an opaque item is decoded under; a client with its own provider name renames
+/// the items it returns, so they replay to it.
+pub(in crate::openai) const PROVIDER: &str = "openai";
+
+/// `incomplete_details.reason` values that end a response as a terminal state, not an error
+/// (OA-D3): a steer, the persistent-reasoning deadline and the message limit. Calls the model
+/// finished before the stop stand.
+const SETTLED_REASONS: &[&str] = &["steered", "reasoning_deadline_exceeded", "max_messages"];
+
+/// Failure codes of OpenAI's safety stops (OA-D4), which are final.
+pub(in crate::openai) const POLICY_STOP_CODES: &[&str] =
+    &["misalignment_policy_violation", "cyber_policy"];
+
+/// Prefix of the ID of an input-item placeholder that carries an item verbatim.
+const RAW_ITEM: &str = "x-adk-raw-item:";
+
+/// Name of a function-tool placeholder whose description carries a tool declaration verbatim.
+const RAW_TOOL: &str = "x-adk-raw-tool";
+
+#[derive(Clone)]
 pub(crate) struct Response {
     pub id: String,
     pub status: Status,
-    #[serde(default)]
-    pub output: Vec<OutputItem>,
-    #[serde(skip)]
+    pub output: Vec<ProjectedItem>,
     pub output_missing: bool,
     /// The `usage` object as received: counts are read from it leniently, so a `null` or
     /// missing count never fails the response.
@@ -30,7 +53,7 @@ impl From<&SdkResponse> for Response {
         Self {
             id: response.id.clone(),
             status: response.status.clone(),
-            output: response.output.clone(),
+            output: response.output.iter().map(ProjectedItem::from_sdk).collect(),
             output_missing: false,
             usage: response.usage.as_ref().and_then(|usage| serde_json::to_value(usage).ok()),
             incomplete_details: response.incomplete_details.clone(),
@@ -39,9 +62,173 @@ impl From<&SdkResponse> for Response {
     }
 }
 
+/// One Responses output item: read into the SDK's type when the converter maps that type, or
+/// carried unchanged as an opaque item that replays as it arrived.
+#[derive(Clone, Debug)]
+pub(crate) enum ProjectedItem {
+    Known(OutputItem),
+    Opaque(OpaqueItem),
+}
+
+impl ProjectedItem {
+    /// The SDK item, when the item is projected onto one.
+    pub(crate) fn known(&self) -> Option<&OutputItem> {
+        match self {
+            Self::Known(item) => Some(item),
+            Self::Opaque(_) => None,
+        }
+    }
+
+    fn from_sdk(item: &OutputItem) -> Self {
+        let Ok(value) = serde_json::to_value(item) else {
+            return Self::Known(item.clone());
+        };
+        match value.get("type").and_then(Value::as_str) {
+            Some(kind) if matches!(decoding(kind, &value), Decoding::Opaque) => {
+                Self::Opaque(OpaqueItem::new(PROVIDER, kind, value.clone()))
+            }
+            _ => Self::Known(item.clone()),
+        }
+    }
+}
+
+/// How an output item of a given type is read.
+enum Decoding {
+    /// Read into the SDK's type, and an item that does not read fails the response: it
+    /// carries the answer, a call or reasoning.
+    Strict,
+    /// Read into the SDK's type, or kept opaque when it does not read, such as an MCP call
+    /// carrying a typed error object (OA-D2).
+    Tolerant,
+    /// Kept opaque.
+    Opaque,
+}
+
+fn decoding(kind: &str, item: &Value) -> Decoding {
+    match kind {
+        // A message in another role than the assistant's is not an answer the model gave.
+        "message"
+            if item.get("role").and_then(Value::as_str).is_some_and(|role| role != "assistant") =>
+        {
+            Decoding::Opaque
+        }
+        "message" | "function_call" | "custom_tool_call" | "reasoning" => Decoding::Strict,
+        "web_search_call"
+        | "file_search_call"
+        | "computer_call"
+        | "image_generation_call"
+        | "code_interpreter_call"
+        | "local_shell_call"
+        | "shell_call"
+        | "shell_call_output"
+        | "apply_patch_call"
+        | "apply_patch_call_output"
+        | "mcp_call"
+        | "mcp_list_tools"
+        | "mcp_approval_request" => Decoding::Tolerant,
+        _ => Decoding::Opaque,
+    }
+}
+
+/// Projects one output item, as [`ProjectedItem`] describes.
+///
+/// # Errors
+///
+/// Returns the decode error of an item without a string `type`, or of a message, call or
+/// reasoning item that does not read into the SDK's type.
+pub(in crate::openai) fn project_item(value: Value) -> Result<ProjectedItem, serde_json::Error> {
+    let Kind { r#type: kind } = Kind::deserialize(&value)?;
+    match decoding(&kind, &value) {
+        Decoding::Opaque => Ok(ProjectedItem::Opaque(OpaqueItem::new(PROVIDER, kind, value))),
+        Decoding::Strict => OutputItem::deserialize(&value).map(ProjectedItem::Known),
+        Decoding::Tolerant => match OutputItem::deserialize(&value) {
+            Ok(item) => Ok(ProjectedItem::Known(item)),
+            Err(_) => {
+                tracing::debug!(item.kind = %kind, "kept an unreadable tool item opaque");
+                Ok(ProjectedItem::Opaque(OpaqueItem::new(PROVIDER, kind, value)))
+            }
+        },
+    }
+}
+
+/// An input item the SDK's request types cannot express, such as an opaque item replayed
+/// unchanged; [`splice_raw`] puts `item` in its place in the serialized request.
+pub(in crate::openai) fn raw_input_item(item: &Value) -> InputItem {
+    InputItem::ItemReference(ItemReference { r#type: None, id: format!("{RAW_ITEM}{item}") })
+}
+
+/// A tool declaration sent verbatim (OA-D13); [`splice_raw`] puts `tool` in its place in the
+/// serialized request.
+pub(in crate::openai) fn raw_tool(tool: &Value) -> Tool {
+    Tool::Function(FunctionTool {
+        name: RAW_TOOL.to_string(),
+        description: Some(tool.to_string()),
+        parameters: None,
+        strict: None,
+        defer_loading: None,
+    })
+}
+
+/// Replaces each [`raw_input_item`] and [`raw_tool`] placeholder in a serialized request with
+/// the JSON it carries, and returns whether it replaced any.
+pub(in crate::openai) fn splice_raw(body: &mut Value) -> bool {
+    let mut spliced = false;
+    if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
+        for item in items {
+            let raw = item
+                .as_object()
+                .filter(|fields| fields.len() == 1)
+                .and_then(|fields| fields.get("id"))
+                .and_then(Value::as_str)
+                .and_then(|id| id.strip_prefix(RAW_ITEM))
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+            if let Some(raw) = raw {
+                *item = raw;
+                spliced = true;
+            }
+        }
+    }
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in tools {
+            if tool.get("type").and_then(Value::as_str) != Some("function")
+                || tool.get("name").and_then(Value::as_str) != Some(RAW_TOOL)
+            {
+                continue;
+            }
+            let raw = tool
+                .get("description")
+                .and_then(Value::as_str)
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+            if let Some(raw) = raw {
+                *tool = raw;
+                spliced = true;
+            }
+        }
+    }
+    spliced
+}
+
+/// The policy stop for a failure OpenAI reports under `policy` (OA-D4): final, never retried.
+pub(in crate::openai) fn policy_stop(policy: &str) -> AdkError {
+    let error = AdkError::policy_stop(
+        "openai-responses",
+        policy,
+        format!(
+            "OpenAI Responses stopped the request under its {policy} safety policy; a policy \
+             stop is final, so review the request with an operator before sending it again"
+        ),
+    );
+    crate::error_metadata::with_code(error, Some(policy))
+}
+
 pub(in crate::openai) enum Event {
     Activity,
     Content(Box<ResponseStreamEvent>),
+    /// A finished output item the converter carries opaque, at its index in the output.
+    OpaqueItemDone {
+        output_index: u32,
+        item: Box<OpaqueItem>,
+    },
     Terminal(Box<Response>),
 }
 
@@ -87,6 +274,23 @@ struct Header {
     status: Status,
 }
 
+#[derive(Deserialize)]
+struct Position {
+    output_index: u32,
+}
+
+/// A response body before its output items are projected.
+#[derive(Deserialize)]
+struct Envelope {
+    id: String,
+    status: Status,
+    #[serde(default)]
+    output: Vec<Value>,
+    usage: Option<Value>,
+    incomplete_details: Option<IncompleteDetails>,
+    service_tier: Option<Value>,
+}
+
 pub(in crate::openai) fn event(value: Value) -> Result<Event, AdkError> {
     let kind: Kind = decode(value.clone(), &value, parse::Layer::StreamEvent)?;
     match kind.r#type.as_str() {
@@ -125,9 +329,24 @@ pub(in crate::openai) fn event(value: Value) -> Result<Event, AdkError> {
             let failure = Failure::from_value(value.get("error").unwrap_or(&value));
             Err(stream_error(Some(&failure)))
         }
-        "response.output_item.added"
-        | "response.output_item.done"
-        | "response.output_text.delta"
+        "response.output_item.added" | "response.output_item.done" => {
+            if let Some(Ok(ProjectedItem::Opaque(item))) =
+                value.get("item").cloned().map(project_item)
+            {
+                let position: Position = decode(value.clone(), &value, parse::Layer::StreamEvent)?;
+                return Ok(if kind.r#type == "response.output_item.done" {
+                    Event::OpaqueItemDone {
+                        output_index: position.output_index,
+                        item: Box::new(item),
+                    }
+                } else {
+                    Event::Activity
+                });
+            }
+            decode(value.clone(), &value, parse::Layer::StreamEvent)
+                .map(|event| Event::Content(Box::new(event)))
+        }
+        "response.output_text.delta"
         | "response.output_text.done"
         | "response.content_part.added"
         | "response.content_part.done"
@@ -147,9 +366,38 @@ pub(in crate::openai) fn event(value: Value) -> Result<Event, AdkError> {
                 .map(|event| Event::Content(Box::new(event)))
         }
         // Preserve forward compatibility for unknown top-level event types.
-        // A terminal response remains mandatory and its output stays strict.
+        // A terminal response remains mandatory and its output is projected item by item.
         _ => Ok(Event::Activity),
     }
+}
+
+/// Projects a response body without validating its terminal state.
+///
+/// # Errors
+///
+/// Returns a parse error when the envelope does not read or an output item fails
+/// [`project_item`].
+pub(in crate::openai) fn project(
+    value: Value,
+    body: &Value,
+    layer: parse::Layer,
+) -> Result<Response, AdkError> {
+    let envelope: Envelope = decode(value, body, layer)?;
+    let output = envelope
+        .output
+        .into_iter()
+        .map(project_item)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| parse::error(&error, &body.to_string(), layer))?;
+    Ok(Response {
+        id: envelope.id,
+        status: envelope.status,
+        output,
+        output_missing: false,
+        usage: envelope.usage,
+        incomplete_details: envelope.incomplete_details,
+        service_tier: envelope.service_tier,
+    })
 }
 
 pub(in crate::openai) fn response(
@@ -170,7 +418,7 @@ pub(in crate::openai) fn response(
             layer,
         ));
     }
-    let mut projected: Response = decode(value, body, layer)?;
+    let mut projected = project(value, body, layer)?;
     projected.output_missing = output_missing;
     validate(&projected)?;
     Ok(projected)
@@ -191,7 +439,7 @@ pub(in crate::openai) fn background_response(
     if !is_pending(&header.status) {
         return response(value, body, layer);
     }
-    let projected: Response = decode(value, body, layer)?;
+    let projected = project(value, body, layer)?;
     if projected.id.is_empty() {
         return Err(invalid("invalid_identity", "OpenAI Responses identity is empty"));
     }
@@ -226,12 +474,23 @@ pub(in crate::openai) fn finalized_call(item: &OutputItem) -> Option<&str> {
     }
 }
 
+/// Whether `response` ended `incomplete` for one of `reasons`.
+fn incomplete_for(response: &Response, reasons: &[&str]) -> bool {
+    response.status == Status::Incomplete
+        && response
+            .incomplete_details
+            .as_ref()
+            .is_some_and(|details| reasons.contains(&details.reason.as_str()))
+}
+
 pub(crate) fn validate(response: &Response) -> Result<(), AdkError> {
     if response.id.is_empty() {
         return Err(invalid("invalid_identity", "OpenAI Responses identity is empty"));
     }
+    let settled = incomplete_for(response, SETTLED_REASONS);
+    let calls_stand = response.status == Status::Completed || settled;
     let mut calls = std::collections::HashSet::new();
-    for item in &response.output {
+    for item in response.output.iter().filter_map(ProjectedItem::known) {
         let (call_id, name, unfinished) = match item {
             OutputItem::FunctionCall(call) => (
                 &call.call_id,
@@ -244,16 +503,14 @@ pub(crate) fn validate(response: &Response) -> Result<(), AdkError> {
         if call_id.is_empty() || name.is_empty() || !calls.insert(call_id) {
             return Err(invalid("invalid_identity", "OpenAI Responses tool identity is ambiguous"));
         }
-        if response.status != Status::Completed || unfinished {
+        if !calls_stand || unfinished {
             return Err(invalid("invalid_terminal", "OpenAI Responses tool call is unfinished"));
         }
     }
     match response.status {
         Status::Completed => Ok(()),
         Status::Incomplete
-            if response.incomplete_details.as_ref().is_some_and(|details| {
-                matches!(details.reason.as_str(), "max_output_tokens" | "content_filter")
-            }) =>
+            if settled || incomplete_for(response, &["max_output_tokens", "content_filter"]) =>
         {
             Ok(())
         }
@@ -301,6 +558,15 @@ pub(in crate::openai) const DOCUMENTED_ERROR_CODES: &[&str] = &[
 ];
 
 fn stream_error(failure: Option<&Failure>) -> AdkError {
+    // A safety stop can arrive mid-stream; it is final whatever else the failure says.
+    if let Some(policy) = failure
+        .into_iter()
+        .flat_map(|failure| [failure.code.as_deref(), failure.kind.as_deref()])
+        .flatten()
+        .find(|code| POLICY_STOP_CODES.contains(code))
+    {
+        return policy_stop(policy);
+    }
     // Classification uses recognized codes and types. Preserve a provider's own
     // code separately so embedding applications can apply their existing policy.
     let recognized = failure

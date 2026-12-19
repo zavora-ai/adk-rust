@@ -3,7 +3,9 @@
 /// Applies provider-specific JSON fields and headers before a generation request.
 ///
 /// The adapter must preserve the requested response mode and must not perform I/O.
-/// It runs for each HTTP attempt under the model's configured retry policy.
+/// It runs for each HTTP attempt under the model's configured retry policy, and once for a
+/// request sent over the Responses WebSocket, where header edits do not apply because the
+/// handshake fixed the headers.
 /// Headers include configured defaults and constructor credentials. Generation
 /// transports preserve removals instead of restoring those defaults afterward.
 ///

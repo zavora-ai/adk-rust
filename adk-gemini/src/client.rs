@@ -85,7 +85,7 @@ pub enum Model {
     #[serde(rename = "models/gemini-3-pro-image-preview")]
     Gemini3ProImagePreview,
     /// Gemini 3 Flash preview (deprecated). Use [`Model::gemini_3_6_flash`] or the default
-    /// [`Model::gemini_4_hydrogen`] instead.
+    /// [`Model::gemini_helium`] instead.
     #[serde(rename = "models/gemini-3-flash-preview")]
     Gemini3FlashPreview,
 
@@ -141,24 +141,40 @@ pub enum Model {
 
 impl Default for Model {
     fn default() -> Self {
-        Self::gemini_4_hydrogen()
+        Self::gemini_helium()
     }
 }
 
 impl Model {
-    /// Return Gemini 4 Hydrogen, the balanced Gemini default.
+    /// Return Gemini Helium, the Gemini default, which Google says succeeds Gemini 4 Hydrogen.
     ///
-    /// The Gemini 4 models take no `minimal` thinking level, sampling parameters or explicit
-    /// context caching, and Hydrogen thinks at `high` unless a request sets a level. This
-    /// factory avoids adding a new enum variant whenever Google releases a model while
-    /// preserving exhaustive matches for existing callers.
+    /// Helium takes every thinking level from `minimal` to `xhigh` and thinks at `high` unless
+    /// a request sets a level; it takes no sampling parameters or explicit context caching,
+    /// and returns text only. This factory avoids adding a new enum variant whenever Google
+    /// releases a model while preserving exhaustive matches for existing callers.
     ///
     /// # Example
     ///
     /// ```
     /// use adk_gemini::Model;
     ///
-    /// assert_eq!(Model::gemini_4_hydrogen(), Model::default());
+    /// assert_eq!(Model::gemini_helium(), Model::default());
+    /// assert_eq!(Model::gemini_helium().as_str(), "models/gemini-helium");
+    /// ```
+    pub fn gemini_helium() -> Self {
+        Self::Custom("models/gemini-helium".to_string())
+    }
+
+    /// Return Gemini 4 Hydrogen, for coding and agentic work.
+    ///
+    /// The Gemini 4 models take no `minimal` thinking level, sampling parameters or explicit
+    /// context caching, and Hydrogen thinks at `high` unless a request sets a level.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_gemini::Model;
+    ///
     /// assert_eq!(Model::gemini_4_hydrogen().as_str(), "models/gemini-4-hydrogen");
     /// ```
     pub fn gemini_4_hydrogen() -> Self {
@@ -166,9 +182,10 @@ impl Model {
     }
 
     /// Return Gemini 3.8 Flash, the previous-generation Flash model and the default before
-    /// [`Model::gemini_4_hydrogen`].
+    /// [`Model::gemini_helium`].
     ///
-    /// It supports explicit context caching, which the Gemini 4 models refuse.
+    /// It supports explicit context caching, which the Gemini 4 models and Gemini Helium
+    /// refuse.
     pub fn gemini_3_8_flash() -> Self {
         Self::Custom("models/gemini-3.8-flash".to_string())
     }
@@ -397,7 +414,8 @@ pub enum Error {
     ErrorInResponse {
         /// The error object's numeric `code`, an HTTP-style status such as 503.
         code: Option<u16>,
-        /// The error object's `status`, a Google RPC status name such as `UNAVAILABLE`.
+        /// The error object's `status`, a Google RPC status name such as `UNAVAILABLE`, or
+        /// its string `code`, such as a Decisions block's `safety`, when it has no `status`.
         status: Option<String>,
         /// The error object's `message`.
         message: Option<String>,
@@ -672,7 +690,11 @@ pub(crate) fn validate_generation_config_for_model(
     let model = model.to_string();
     let model = model.rsplit('/').next().unwrap_or(&model);
     let gemini_4 = is_gemini_4(model);
-    if !gemini_4 && !matches!(model, "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash") {
+    let helium = model == GEMINI_HELIUM;
+    if !gemini_4
+        && !helium
+        && !matches!(model, "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash")
+    {
         return Ok(());
     }
 
@@ -682,6 +704,11 @@ pub(crate) fn validate_generation_config_for_model(
                 "{model} does not accept temperature, top_p, or top_k; remove explicit sampling parameters"
             ),
         });
+    }
+    // Gemini Helium takes every thinking level from minimal to xhigh
+    // (https://aistudio.google.com/docs/models/gemini-helium).
+    if helium {
+        return Ok(());
     }
     if config.candidate_count.is_some() {
         return Err(Error::InvalidGenerationConfig {
@@ -720,7 +747,9 @@ pub(crate) fn validate_interaction_generation_config_for_model(
         return Ok(());
     };
     let gemini_4 = is_gemini_4(model);
-    if (gemini_4 || matches!(model, "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash"))
+    if (gemini_4
+        || model == GEMINI_HELIUM
+        || matches!(model, "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash"))
         && (config.temperature.is_some() || config.top_p.is_some())
     {
         return Err(Error::InvalidGenerationConfig {
@@ -735,6 +764,9 @@ pub(crate) fn validate_interaction_generation_config_for_model(
 
     Ok(())
 }
+
+/// The bare model id of Gemini Helium.
+const GEMINI_HELIUM: &str = "gemini-helium";
 
 /// Whether `model`, a bare model id, is one of the Gemini 4 models.
 fn is_gemini_4(model: &str) -> bool {
@@ -751,14 +783,15 @@ fn validate_gemini_4_thinking_level(
     match level {
         Some(ThinkingLevel::Minimal) => Err(Error::InvalidGenerationConfig {
             message: format!(
-                "{model} does not accept thinking level minimal; set low, medium or high"
+                "{model} does not accept thinking level minimal; set low, medium or high, or use \
+                 gemini-helium for minimal"
             ),
         }),
         Some(ThinkingLevel::XHigh) if matches!(model, "gemini-4-carbon" | "gemini-4-argon") => {
             Err(Error::InvalidGenerationConfig {
                 message: format!(
                     "{model} does not accept thinking level xhigh; set low, medium or high, or use \
-                     gemini-4-neon or gemini-4-hydrogen for xhigh"
+                     gemini-4-neon, gemini-4-hydrogen or gemini-helium for xhigh"
                 ),
             })
         }
@@ -1010,6 +1043,30 @@ impl GeminiClient {
         name: &str,
     ) -> Result<crate::model_info::ModelInfo, Error> {
         self.backend.get_model(name).await
+    }
+
+    // ── Decisions API ───────────────────────────────────────────────────
+
+    #[cfg(feature = "decisions")]
+    #[instrument(skip_all, fields(
+        model = request.model.as_str(),
+        questions.count = request.questions.len(),
+        input.blocks.count = request.input.content_blocks().len(),
+        decision.priority = options.priority,
+        decision.blocked,
+    ))]
+    pub(crate) async fn create_decision(
+        &self,
+        request: crate::decisions::CreateDecisionRequest,
+        options: crate::decisions::DecisionOptions,
+    ) -> Result<crate::decisions::DecisionResponse, Error> {
+        crate::decisions::validate::validate_decision_request(&request).inspect_err(log_failure)?;
+        let response =
+            self.backend.create_decision(request, options).await.inspect_err(log_failure)?;
+        let blocked = response.block().is_some();
+        Span::current().record("decision.blocked", blocked);
+        tracing::debug!(answers.count = response.answers.len(), "decision completed");
+        Ok(response)
     }
 
     // ── Interactions API (Beta) ─────────────────────────────────────────
@@ -1391,7 +1448,7 @@ pub struct Gemini {
 
 impl Gemini {
     /// Create a new client with the specified API key on the default model,
-    /// [`Model::gemini_4_hydrogen`].
+    /// [`Model::gemini_helium`].
     pub fn new<K: AsRef<str>>(api_key: K) -> Result<Self, Error> {
         Self::with_model(api_key, Model::default())
     }
@@ -1732,6 +1789,79 @@ impl Gemini {
     /// ```
     pub async fn get_model(&self, name: &str) -> Result<crate::model_info::ModelInfo, Error> {
         self.client.get_model(name).await
+    }
+
+    // ── Decisions API ───────────────────────────────────────────────────
+
+    /// Asks Gemini Decisions the questions of `request`, on AI Studio or, for a client built
+    /// with a Google Cloud configuration, on Google Cloud. See [`crate::decisions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Validation`] when the request breaks a documented limit, before
+    /// anything is sent, and the transport or HTTP error otherwise. A blocked request is not
+    /// an error: it returns a response whose
+    /// [`block`](crate::decisions::DecisionResponse::block) is set.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use adk_gemini::Gemini;
+    /// use adk_gemini::decisions::{CreateDecisionRequest, DecisionQuestion};
+    ///
+    /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    /// let gemini = Gemini::new(std::env::var("GEMINI_API_KEY")?)?;
+    /// let request = CreateDecisionRequest::builder()
+    ///     .state_text("Ticket: checkout returns 500 for every customer.")
+    ///     .question("is_outage", DecisionQuestion::noul("Is a production service down?"))
+    ///     .build()?;
+    /// let response = gemini.create_decision(request).await?;
+    /// println!("{:?}", response.answers.get("is_outage"));
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "decisions")]
+    pub async fn create_decision(
+        &self,
+        request: crate::decisions::CreateDecisionRequest,
+    ) -> Result<crate::decisions::DecisionResponse, Error> {
+        self.client.create_decision(request, crate::decisions::DecisionOptions::default()).await
+    }
+
+    /// Like [`create_decision`](Self::create_decision), with Google Cloud call options:
+    /// Priority PayGo, `X-Goog-User-Project` and the API version.
+    ///
+    /// # Errors
+    ///
+    /// As [`create_decision`](Self::create_decision); the AI Studio backend also refuses any
+    /// option set in `options` with [`Error::Validation`].
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// # #[cfg(feature = "vertex")]
+    /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    /// use adk_gemini::Gemini;
+    /// use adk_gemini::decisions::{CreateDecisionRequest, DecisionOptions, DecisionQuestion};
+    ///
+    /// let gemini = Gemini::with_google_cloud_adc("my-project", "global")?;
+    /// let request = CreateDecisionRequest::builder()
+    ///     .state_text("Ticket: checkout returns 500 for every customer.")
+    ///     .question("is_outage", DecisionQuestion::noul("Is a production service down?"))
+    ///     .build()?;
+    /// let options = DecisionOptions::new().with_priority(true).with_user_project("my-project");
+    /// let response = gemini.create_decision_with_options(request, options).await?;
+    /// # let _ = response;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "decisions")]
+    pub async fn create_decision_with_options(
+        &self,
+        request: crate::decisions::CreateDecisionRequest,
+        options: crate::decisions::DecisionOptions,
+    ) -> Result<crate::decisions::DecisionResponse, Error> {
+        self.client.create_decision(request, options).await
     }
 
     // ── Interactions API (Beta) ─────────────────────────────────────────

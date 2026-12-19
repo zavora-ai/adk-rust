@@ -705,6 +705,37 @@ impl GeminiBackend for StudioBackend {
         let response = Self::check_response(response).await?;
         response.bytes().await.context(DecodeResponseSnafu).map(|b| b.to_vec())
     }
+
+    // ── Decisions API ───────────────────────────────────────────────────
+
+    #[cfg(feature = "decisions")]
+    async fn create_decision(
+        &self,
+        request: crate::decisions::CreateDecisionRequest,
+        options: crate::decisions::DecisionOptions,
+    ) -> Result<crate::decisions::DecisionResponse, Error> {
+        crate::decisions::validate::validate_for_studio(
+            &request,
+            &options,
+            &self.base_url,
+            self.is_vertex_url,
+        )?;
+        let url = self.build_url_with_suffix("decisions")?;
+        let response = self
+            .http_client
+            .post(url)
+            .json(&request)
+            .send()
+            .await
+            .context(PerformRequestNewSnafu)?;
+        let response = match Self::check_response(response).await {
+            Ok(response) => response,
+            // A blocked request answers HTTP 400 with a string `error.code`.
+            Err(error) => return crate::decisions::model::recover_block(error),
+        };
+        let body = response.text().await.context(DecodeResponseSnafu)?;
+        crate::decisions::model::decode_decision_body(&body)
+    }
 }
 
 #[cfg(test)]

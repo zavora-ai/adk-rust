@@ -562,12 +562,17 @@ impl GeminiModel {
         };
         let configured_level =
             configured.as_ref().is_some_and(|config| config.thinking_level.is_some());
-        let generation = self.model_name.find("gemini-").and_then(|start| {
-            let version = &self.model_name[start + "gemini-".len()..];
+        let version = self
+            .model_name
+            .find("gemini-")
+            .map(|start| &self.model_name[start + "gemini-".len()..]);
+        let generation = version.and_then(|version| {
             let end = version.find(|c: char| !c.is_ascii_digit()).unwrap_or(version.len());
             version[..end].parse::<u32>().ok()
         });
-        if !configured_level && generation.is_none_or(|major| major < 3) {
+        // Gemini Helium carries no generation number and takes thinking levels.
+        let helium = version == Some("helium");
+        if !configured_level && !helium && generation.is_none_or(|major| major < 3) {
             tracing::debug!(
                 model.name = %self.model_name,
                 effort = %level,
@@ -632,8 +637,9 @@ impl GeminiModel {
         }
 
         let model = self.model_name.strip_prefix("models/").unwrap_or(&self.model_name);
-        let gemini_4 = !self.supports_explicit_cache();
-        if !gemini_4
+        // Gemini 4 and Gemini Helium: implicit caching only and no sampling parameters.
+        let implicit_cache_only = !self.supports_explicit_cache();
+        if !implicit_cache_only
             && !matches!(model, "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash")
         {
             return Ok(());
@@ -652,7 +658,7 @@ impl GeminiModel {
             )
             .with_provider("gemini"));
         }
-        if !gemini_4 {
+        if !implicit_cache_only {
             if self.thinking_config.as_ref().is_some_and(|config| config.thinking_budget.is_some())
             {
                 return Err(adk_core::AdkError::new(
@@ -670,10 +676,12 @@ impl GeminiModel {
 
         // Gemini 4 (https://aistudio.google.com/docs/whats-new-gemini-4-hydrogen and the Neon,
         // Carbon and Argon pages): a token budget maps to the nearest level, so only levels
-        // are checked.
+        // are checked. Gemini Helium takes every level from minimal to xhigh
+        // (https://aistudio.google.com/docs/models/gemini-helium).
+        let helium = model == "gemini-helium";
         let carbon_or_argon = matches!(model, "gemini-4-carbon" | "gemini-4-argon");
         let refused_level = match self.request_thinking_config(req).and_then(|c| c.thinking_level) {
-            Some(adk_gemini::ThinkingLevel::Minimal) => Some("minimal"),
+            Some(adk_gemini::ThinkingLevel::Minimal) if !helium => Some("minimal"),
             Some(adk_gemini::ThinkingLevel::XHigh) if carbon_or_argon => Some("xhigh"),
             _ => None,
         };
@@ -684,7 +692,8 @@ impl GeminiModel {
                 "model.gemini.thinking_level_unsupported",
                 format!(
                     "{model} does not accept thinking level {level}; set low, medium or high \
-                     (xhigh runs on gemini-4-neon and gemini-4-hydrogen)"
+                     (xhigh runs on gemini-4-neon, gemini-4-hydrogen and gemini-helium, and \
+                     minimal on gemini-helium)"
                 ),
             )
             .with_provider("gemini"));
@@ -732,15 +741,16 @@ impl GeminiModel {
 
     /// Whether the model supports explicit context caching
     /// ([`create_cached_content`](Self::create_cached_content) and `cached_content` on a
-    /// request). The Gemini 4 models do not: they cache implicitly
-    /// (<https://aistudio.google.com/docs/whats-new-gemini-4-hydrogen>).
+    /// request). The Gemini 4 models and Gemini Helium do not: they cache implicitly
+    /// (<https://aistudio.google.com/docs/whats-new-gemini-4-hydrogen>,
+    /// <https://aistudio.google.com/docs/models/gemini-helium>).
     ///
     /// # Example
     ///
     /// ```rust,no_run
     /// use adk_model::GeminiModel;
     ///
-    /// let model = GeminiModel::new("api-key", "gemini-4-hydrogen")?;
+    /// let model = GeminiModel::new("api-key", "gemini-helium")?;
     /// assert!(!model.supports_explicit_cache());
     /// # Ok::<(), adk_core::AdkError>(())
     /// ```
@@ -748,7 +758,11 @@ impl GeminiModel {
         let model = self.model_name.strip_prefix("models/").unwrap_or(&self.model_name);
         !matches!(
             model,
-            "gemini-4-carbon" | "gemini-4-argon" | "gemini-4-neon" | "gemini-4-hydrogen"
+            "gemini-4-carbon"
+                | "gemini-4-argon"
+                | "gemini-4-neon"
+                | "gemini-4-hydrogen"
+                | "gemini-helium"
         )
     }
 
@@ -3564,6 +3578,100 @@ mod tests {
         assert!(matches!(&gemini_fr.parts[0], adk_gemini::FunctionResponsePart::InlineData { .. }));
         assert!(matches!(&gemini_fr.parts[1], adk_gemini::FunctionResponsePart::InlineData { .. }));
         assert!(matches!(&gemini_fr.parts[2], adk_gemini::FunctionResponsePart::FileData { .. }));
+    }
+
+    /// The error code a request to `name` gets before anything is sent, if any.
+    fn helium_refusal(
+        name: &str,
+        level: Option<adk_gemini::ThinkingLevel>,
+        config: adk_core::GenerateContentConfig,
+        stream: bool,
+    ) -> Option<&'static str> {
+        let mut model = GeminiModel::new("test-key", name).expect("construct model");
+        if let Some(level) = level {
+            model = model
+                .with_thinking_config(adk_gemini::ThinkingConfig::new().with_thinking_level(level));
+        }
+        let mut request = LlmRequest::new(name, Vec::new());
+        request.config = Some(config);
+        model.validate_request_contract(&request, stream).err().map(|error| error.code)
+    }
+
+    /// Gemini Helium takes every thinking level from `minimal` to `xhigh` and a non-streaming
+    /// call up to its 65,536-token output limit, and refuses explicit caching and sampling
+    /// parameters (<https://aistudio.google.com/docs/models/gemini-helium>).
+    #[test]
+    fn gemini_helium_takes_minimal_and_xhigh_and_refuses_caches_and_sampling() {
+        use adk_core::GenerateContentConfig;
+        use adk_gemini::ThinkingLevel;
+
+        let plain = GenerateContentConfig::default;
+        for name in ["gemini-helium", "models/gemini-helium"] {
+            for level in [
+                ThinkingLevel::Minimal,
+                ThinkingLevel::Low,
+                ThinkingLevel::Medium,
+                ThinkingLevel::High,
+                ThinkingLevel::XHigh,
+            ] {
+                for stream in [true, false] {
+                    assert_eq!(helium_refusal(name, Some(level), plain(), stream), None);
+                }
+            }
+            let capped =
+                GenerateContentConfig { max_output_tokens: Some(65_536), ..Default::default() };
+            assert_eq!(helium_refusal(name, None, capped, false), None, "{name}");
+            let cached = GenerateContentConfig {
+                cached_content: Some("cachedContents/abc".to_string()),
+                ..Default::default()
+            };
+            assert_eq!(
+                helium_refusal(name, None, cached, true),
+                Some("model.gemini.explicit_cache_unsupported"),
+                "{name}"
+            );
+            for sampled in [
+                GenerateContentConfig { temperature: Some(0.7), ..Default::default() },
+                GenerateContentConfig { top_p: Some(0.5), ..Default::default() },
+                GenerateContentConfig { top_k: Some(20), ..Default::default() },
+            ] {
+                assert_eq!(
+                    helium_refusal(name, None, sampled, false),
+                    Some("model.gemini.sampling_unsupported"),
+                    "{name}"
+                );
+            }
+            assert!(
+                !GeminiModel::new("test-key", name)
+                    .expect("construct model")
+                    .supports_explicit_cache()
+            );
+        }
+        // Gemini 4 keeps refusing `minimal`.
+        assert_eq!(
+            helium_refusal("gemini-4-hydrogen", Some(ThinkingLevel::Minimal), plain(), true),
+            Some("model.gemini.thinking_level_unsupported")
+        );
+    }
+
+    /// A request's effort becomes Helium's thinking level, as on the numbered generations from
+    /// Gemini 3, although its ID carries no generation number.
+    #[test]
+    fn request_effort_sets_the_thinking_level_on_gemini_helium() {
+        for name in [crate::catalog::GEMINI_DEFAULT, "models/gemini-helium"] {
+            let model = GeminiModel::new("test-key", name).expect("construct model");
+            let mut request = LlmRequest::new(name, Vec::new());
+            request.config = Some(adk_core::GenerateContentConfig {
+                effort: Some(adk_core::Effort::Low),
+                ..Default::default()
+            });
+            let config = model.request_thinking_config(&request).expect("a thinking config");
+            assert_eq!(
+                (config.thinking_level, config.thinking_budget),
+                (Some(adk_gemini::ThinkingLevel::Low), None),
+                "{name}"
+            );
+        }
     }
 }
 

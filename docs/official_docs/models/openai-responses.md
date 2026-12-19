@@ -160,8 +160,9 @@ fn configs() -> [OpenAIResponsesConfig; 3] {
 }
 ```
 
-`with_service_tier`, `with_prompt_cache_retention`, and `with_open_responses_mode` (for
-Open Responses servers) are also available.
+`with_service_tier` and `with_prompt_cache_retention` set the `service_tier` and
+`prompt_cache_retention` every request sends; a request's `openai` extension that names its
+own value wins. `with_open_responses_mode` (for Open Responses servers) is also available.
 
 `OpenAIResponsesClient::with_provider_name` names the provider behind an Open Responses
 endpoint: the name replaces `openai-responses` on the telemetry span, in the spend bound and
@@ -246,7 +247,22 @@ fn build(api_key: String) -> Result<OpenAIResponsesClient, adk_core::AdkError> {
 }
 ```
 
-The client does not follow HTTP redirects on generation requests.
+The client does not follow HTTP redirects on generation requests. A request sent over the
+[WebSocket transport](#websocket-transport) runs the adapter once on the same body; the handshake
+fixed the connection's headers, so header edits do not apply there.
+
+### Request Shaping by Model
+
+The client shapes each request by the model's row in the capability table
+(`adk_model::catalog::capabilities`), so one agent configuration works across the GPT-6 line:
+
+| Row field | Request |
+|-----------|---------|
+| `rejects` lists `Temperature` or `TopP` (`gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`) | `temperature` and `top_p` are left out, logged at debug level |
+| `cached_instructions` is `Unsupported` (`gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`) | System text goes first in `input` as a `developer` message, inside the cached prefix, instead of in `instructions`, which these models append after the input and bill uncached. A request chained with `previous_response_id` or `conversation_id` keeps `instructions` |
+| `message_phases` is `Supported` (GPT-6 and GPT-5.6) | Assistant text replayed from history carries `"phase": "final_answer"`; commentary already replays as its own item with `"phase": "commentary"` |
+
+A model without a row is sent the request unchanged.
 
 ### Response Header Observers
 
@@ -393,7 +409,9 @@ fn build(model: Arc<dyn Llm>) -> anyhow::Result<LlmAgent> {
 
 The `openai` extension also takes `previous_response_id`, `store`, `include`,
 `max_tool_calls`, `background`, `conversation_id`, `prompt_id`, `prompt_cache_retention`,
-`service_tier`, and `built_in_tools`.
+`service_tier`, `built_in_tools`, `webhook_url` (sent as `metadata.webhook_url`, a tag the
+response echoes), and the [server-side compaction](#compaction) keys `auto_compaction` and
+`compact_threshold`.
 
 ### Built-In Tools
 
@@ -418,6 +436,57 @@ The wrappers are `OpenAIWebSearchTool` (`.preview()` selects `web_search_preview
 `OpenAIApplyPatchTool`. A run with a `ToolPolicy` or a tool-call budget evaluates them before
 each request and leaves out the ones it denies; see
 [Tool Authorization](../security/tool-authorization.md).
+
+A tool declaration's `x-adk-openai-tool` object is sent as declared, on HTTP and WebSocket
+alike. A type the SDK does not model, such as a newer hosted tool, and a known type carrying
+fields the SDK does not hold, reach the API with every field; neither becomes a function tool.
+
+### Media Inputs
+
+`Part::InlineData` and `Part::FileData` in a message map to Responses input content, or the
+request fails before it is sent:
+
+| Part | Sent as |
+|------|---------|
+| Image, inline | `input_image` with a data URL |
+| Image, `FileData` | `input_image` with `file_id` for a Files API ID (`file-...`), otherwise `image_url` |
+| Document of a `file_input::SUPPORTED_FILE_MIME_TYPES` type, inline | `input_file` with a data URL and a file name: the last segment of the part's URI, or `document.<extension>` |
+| Document, `FileData` | `input_file` with `file_id` (`file-...`), `file_data` (`data:` URL) or `file_url` (HTTP(S)) |
+| Audio or video | Refused: `model.openai_responses.unsupported_media`, `InvalidInput` |
+| Any other type | Refused: `model.openai_responses.unsupported_file_type`, `InvalidInput` |
+| `FileData` with another URI, such as `gs://`, `s3://` or a path | Refused: `model.openai_responses.unsupported_file_uri`, `InvalidInput` |
+
+Images a tool returns go to the model in a user message after the tool results.
+
+### Output Items and Replay
+
+Each output item is read on its own. A message, function call, custom tool call or reasoning
+item that does not match its schema fails the turn with `model.openai_responses.parse`. A hosted
+or client tool call the client maps (web and file search, computer, image generation, code
+interpreter, local shell, shell, apply patch and MCP items) becomes a `Part::ServerToolCall` or
+`Part::ServerToolResponse`; one that does not read, such as an MCP call carrying a typed error
+object, is kept opaque instead.
+
+Every other item — a type this release does not know, and `compaction`, `tool_search_call`,
+`tool_search_output` and the `*_output` items — becomes an `adk_core::OpaqueItem` part: the
+provider `openai` (or the client's `with_provider_name`), the item's `type`, and the item as
+received. Sent back in a model turn, an opaque item reaches the API unchanged and in its place;
+an opaque `message` goes back only in the assistant's role. `history::retain_replayable` keeps
+opaque items away from every other provider; see [History items](../core/core.md#history-items).
+
+```rust
+use adk_core::{LlmResponse, OpaqueItem};
+
+fn opaque_types(response: &LlmResponse) -> Vec<String> {
+    response
+        .content
+        .iter()
+        .flat_map(|content| &content.parts)
+        .filter_map(OpaqueItem::from_part)
+        .map(|item| item.item_type)
+        .collect()
+}
+```
 
 ### Previous Response ID
 
@@ -447,6 +516,7 @@ fn build(model: Arc<dyn Llm>) -> anyhow::Result<LlmAgent> {
 | Reasoning summaries and raw reasoning (`response.reasoning_text.*`) | `Part::Thinking` deltas |
 | Refusals | The response text, streamed or not |
 | Function calls | In the final response, from the terminal event or, when the terminal response leaves them out, from the `response.output_item.done` events |
+| Opaque items | In the final response, the same way as function calls |
 | Final response | `turn_complete: true`, usage, and finish reason |
 | Unknown event types | Skipped; a known event with missing fields fails the turn |
 
@@ -513,6 +583,16 @@ The generation config fields the API has no place for (`stop_sequences`, `seed`,
 `frequency_penalty`, `presence_penalty`) fail with `model.unsupported_config` before the
 request is sent; see [Generation Config Fields](./providers.md#generation-config-fields).
 
+### Policy stops
+
+A request OpenAI stops under a safety policy — `misalignment_policy_violation` (HTTP 403,
+possibly mid-stream) or `cyber_policy` — fails with `AdkError::policy_stop`: code
+`model.policy_stop`, `Forbidden`, never retried, the policy's code in
+`details.metadata["policy"]` and `details.metadata["provider_error_code"]`. The same error
+comes from an HTTP error, a `response.failed` event or `failed` body, and an `error` event on
+SSE or WebSocket. The provider's message and `misalignment` details are not kept. OpenAI
+may not resume a conversation stopped this way.
+
 ### Refusals
 
 A completed response whose message carries a `refusal` content part returns the refusal as
@@ -529,10 +609,22 @@ and non-streaming mode alike:
 |---------|------------|----------|
 | `failed` status, `response.failed`, or an `error` event | `model.openai_responses.response_failed` | From the provider code, below |
 | `cancelled` status or `response.cancelled` | `model.openai_responses.cancelled` | `Cancelled` |
-| `incomplete` for a reason other than `max_output_tokens` or `content_filter` | `model.openai_responses.incomplete` | `Internal` |
+| `incomplete` for a reason not in the table below | `model.openai_responses.incomplete` | `Internal` |
 | Stream ends without a terminal event | `model.openai_responses.unfinished_stream` | `Unavailable` (retryable) |
 | Terminal response that lacks a tool call the stream announced | `model.openai_responses.unfinished_stream` | `Internal` |
 | Unfinished, duplicate, or unnamed tool call | `model.openai_responses.invalid_terminal` or `invalid_identity` | `Internal` |
+
+An `incomplete` response for these reasons ends the turn with a finish reason instead. Tool
+calls the model finished before the stop stand; an unfinished one is still
+`invalid_terminal`.
+
+| `incomplete_details.reason` | `FinishReason` |
+|-----------------------------|----------------|
+| `max_output_tokens` | `MaxTokens` |
+| `content_filter` | `Safety` |
+| `steered` | `Steered` |
+| `reasoning_deadline_exceeded` | `DeadlineExceeded` |
+| `max_messages` | `Other` |
 
 A failure whose code is one of OpenAI's documented `response.error.code` values keeps it
 in `details.metadata["provider_error_code"]` and in the message, and sets the category:
@@ -617,10 +709,10 @@ async fn main() -> anyhow::Result<()> {
 | A failure after the request frame was written | `model.openai_responses.ws_send`, `Unavailable`, not retryable: the server may be generating it, so it is never resent |
 | No event within `with_read_timeout` (default 600 s) | `model.openai_responses.ws_timeout`, `Timeout`, not retryable; the connection is discarded |
 | Close or end of the connection before a terminal event | `model.openai_responses.unfinished_stream`, `Unavailable` |
-| `response.incomplete` at `max_output_tokens` or `content_filter` | A final chunk with `FinishReason::MaxTokens` or `FinishReason::Safety` |
+| `response.incomplete` for a reason in [Failed and unfinished responses](#failed-and-unfinished-responses) | A final chunk with that finish reason |
 | Other `incomplete`, `response.cancelled`, or `response.failed` | The errors in [Failed and unfinished responses](#failed-and-unfinished-responses) |
 | An event, including a completed response, that does not match the Responses schema | `model.openai_responses.parse` |
-| `error` event | `model.openai_responses.ws_error`, categorized by the event's documented code or its `status` |
+| `error` event | `model.openai_responses.ws_error`, categorized by the event's documented code or its `status`; a policy stop is `model.policy_stop` ([Policy stops](#policy-stops)) |
 | Event type this version does not know, carrying a terminal `response.status` | Ends the response by that status |
 | Handshake | Sends the API key, and the organization and project when set; retried under `RetryConfig` for network errors, 408, 429, and 5xx, each attempt bounded by `with_connect_timeout` (default 30 s); any other 4xx (for example 401) and an invalid URL fail at once with the status's category |
 
@@ -726,6 +818,55 @@ async fn stop(client: &OpenAIResponsesClient, response_id: &str) -> anyhow::Resu
 |--------|---------|---------|
 | `poll_response` | `GET /responses/{id}` | A completed or incomplete response converted like any other; for `queued` and `in_progress`, a response with `response_id` and `status` in `provider_metadata["openai"]` and no content; for `failed`, `error_code` and `error_message` set |
 | `cancel_response` | `POST /responses/{id}/cancel` | A response with `status: "cancelled"` in `provider_metadata`; an error when the response is not a background response or already finished |
+
+---
+
+## Compaction
+
+([Compaction guide](https://developers.openai.com/api/docs/guides/compaction))
+
+**Server-side.** `auto_compaction: true` in the `openai` extension sends
+`context_management: [{"type": "compaction"}]`, and the server compacts the context once it
+crosses the threshold. `compact_threshold` sets that threshold in tokens (at least 1,000;
+anything else fails with `model.openai_responses.invalid_compact_threshold`) and, on its own,
+also turns compaction on. `auto_compaction: false` turns it off whatever the threshold.
+
+**Standalone.** `compact_history` sends a conversation to `POST /responses/compact` and returns
+a `CompactedHistory`: the shorter window that replaces it. The request is built as the
+generation request would be — history, system text, tools, reasoning, service tier and cache
+retention — keeping the fields the endpoint accepts. The window's user messages come back as
+user turns and every other item, the encrypted `compaction` item among them, as
+[opaque items](#output-items-and-replay) of a model turn, which replay as received. The next
+request sends the window unpruned, without `previous_response_id`: the compaction ID is not a
+response ID.
+
+```rust
+use adk_core::{Content, LlmRequest};
+use adk_model::openai::OpenAIResponsesClient;
+
+async fn compact(
+    client: &OpenAIResponsesClient,
+    history: Vec<Content>,
+) -> anyhow::Result<Vec<Content>> {
+    let window = client.compact_history(&LlmRequest::new("gpt-6.3-astra", history)).await?;
+    let mut next = window.contents;
+    next.push(Content::new("user").with_text("Now write the announcement."));
+    Ok(next)
+}
+```
+
+`compact_response(response_id)` compacts a stored conversation the same way, by
+`previous_response_id`. Its response holds the window's model turn, the compaction ID in
+`provider_metadata["openai"]["compaction_id"]`, and the pass's usage.
+
+| Outcome | Result |
+|---------|--------|
+| The stored conversation does not exist | `model.openai_responses.compaction_not_found`, `NotFound` |
+| Any other refusal | `model.openai_responses.compaction_failed`, categorized by the HTTP status |
+| A body that is not a compaction object | `model.openai_responses.parse`, `Internal` |
+
+Compaction is billed. Neither method runs inside an agent run, so neither is metered by a run
+budget or spend ledger ([Spend Ledger](../security/spend-ledger.md)).
 
 ---
 

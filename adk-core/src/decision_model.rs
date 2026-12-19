@@ -603,6 +603,16 @@ impl DecisionOutcome {
 }
 
 /// The answer to one question, under the question's name.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::{AnswerStatus, NamedAnswer};
+///
+/// let answer = NamedAnswer::new("team", AnswerStatus::refused("medical advice"))
+///     .with_rationale("The ticket asks for a diagnosis.");
+/// assert_eq!(answer.rationale.as_deref(), Some("The ticket asks for a diagnosis."));
+/// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -611,12 +621,22 @@ pub struct NamedAnswer {
     pub name: String,
     /// How it was answered.
     pub status: AnswerStatus,
+    /// The model's reason for its answer, in its words, when the backend reports one; prompted
+    /// models do, decision APIs do not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale: Option<String>,
 }
 
 impl NamedAnswer {
-    /// The answer to the question `name`.
+    /// The answer to the question `name`, without a rationale.
     pub fn new(name: impl Into<String>, status: AnswerStatus) -> Self {
-        Self { name: name.into(), status }
+        Self { name: name.into(), status, rationale: None }
+    }
+
+    /// Sets the model's reason for its answer.
+    pub fn with_rationale(mut self, rationale: impl Into<String>) -> Self {
+        self.rationale = Some(rationale.into());
+        self
     }
 }
 

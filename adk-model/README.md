@@ -14,9 +14,10 @@ Every client implements the `adk_core::Llm` trait, so agents and runners accept 
 
 | Provider | Client | Feature | Catalog default model |
 |----------|--------|---------|-----------------------|
-| Google Gemini (AI Studio, Vertex AI) | `GeminiModel` | `gemini` (default) | `gemini-4-hydrogen` |
+| Google Gemini (AI Studio, Vertex AI) | `GeminiModel` | `gemini` (default) | `gemini-helium` |
 | OpenAI Chat Completions | `openai::OpenAIClient` | `openai` | `gpt-6.2-sol` |
 | OpenAI Responses API | `openai::OpenAIResponsesClient` | `openai` | `gpt-6.2-sol` |
+| OpenAI Decisions (a `DecisionModel`, not an `Llm`) | `OpenAIDecisionModel` | `openai` | `gpt-6-luna` |
 | Azure OpenAI | `openai::AzureOpenAIClient` | `openai` | deployment-specific |
 | OpenAI-compatible endpoints | `OpenAICompatible` | `openai` | per preset, see [OpenAI-compatible providers](#openai-compatible-providers) |
 | Anthropic Claude | `anthropic::AnthropicClient` | `anthropic` | `claude-sonnet-5-5` |
@@ -36,7 +37,7 @@ constants name the other picks for Gemini, OpenAI and Anthropic:
 
 | Role | Gemini | OpenAI | Anthropic |
 |------|--------|--------|-----------|
-| Default (`*_DEFAULT`) | `gemini-4-hydrogen` | `gpt-6.2-sol` | `claude-sonnet-5-5` |
+| Default (`*_DEFAULT`) | `gemini-helium` | `gpt-6.2-sol` | `claude-sonnet-5-5` |
 | Flagship (`*_FLAGSHIP`) | `gemini-4-carbon` | `gpt-6.3-astra` | `claude-fable-5-2` |
 | Fast (`OPENAI_FAST`) | — | `gpt-6.1-terra` | — |
 | Reasoning (`ANTHROPIC_REASONING`) | — | — | `claude-opus-5-5` |
@@ -49,7 +50,11 @@ new, private, and fine-tuned models stay usable.
 `catalog::capabilities(provider, model)` returns a model's capability row: the reasoning effort
 levels it accepts and its default, the request parameters it refuses or ignores, its service
 tiers, whether it offers async tools, persistent reasoning, configuration changes and
-compaction, and its context and output limits from the pricing catalog. `catalog::validate_effort`
+compaction, whether its top-level instructions are cached and its assistant messages carry
+phases, and its context and output limits from the pricing catalog. `OpenAIResponsesClient`
+shapes each request by the row: it leaves out the sampling parameters a model refuses, sends
+system text as a leading `developer` message where `instructions` are uncached, and labels
+replayed assistant text with its phase. `catalog::validate_effort`
 checks an `EffortLevel` against the row: it sends the nearest accepted level, or refuses with
 `model.<provider>.effort_unsupported` under `EffortPolicy::Refuse`. See
 [Model capabilities](../docs/official_docs/models/providers.md#model-capabilities).
@@ -62,7 +67,7 @@ its key variable, and its default model. `adk-rust --provider` takes the same id
 
 | Identifier | Variant | Feature | Key variable | `default_model()` |
 |------------|---------|---------|--------------|-------------------|
-| `gemini` | `Gemini` | `gemini` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` | `gemini-4-hydrogen` |
+| `gemini` | `Gemini` | `gemini` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` | `gemini-helium` |
 | `openai` | `Openai` | `openai` | `OPENAI_API_KEY` | `gpt-6.2-sol` |
 | `anthropic` | `Anthropic` | `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-5-5` |
 | `deepseek` | `Deepseek` | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` |
@@ -190,8 +195,10 @@ with `FinishReason::Safety`, instead of reading as an empty answer. `MALFORMED_F
 The Gemini 4 models (`gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`, `gemini-4-hydrogen`)
 refuse the `minimal` thinking level, explicit caching and sampling parameters, Carbon and Argon
 also refuse `xhigh` and, on a non-streaming `generateContent` call, a `max_output_tokens` above
-32,768. `GeminiModel` fails such a request before sending it, and `supports_explicit_cache()`
-tells whether the model takes a cache (see [Gemini](../docs/official_docs/models/providers.md#gemini)).
+32,768. `gemini-helium`, the default, takes every thinking level from `minimal` to `xhigh` and
+has no such cap, and refuses explicit caching and sampling parameters. `GeminiModel` fails such
+a request before sending it, and `supports_explicit_cache()` tells whether the model takes a
+cache (see [Gemini](../docs/official_docs/models/providers.md#gemini)).
 
 Every adapter reports a model that declined — an Anthropic `refusal` stop reason, an OpenAI or
 OpenRouter `refusal` — as `FinishReason::Refusal`, with the refusal as the response's text, and a
@@ -284,6 +291,14 @@ pooled `openai::WsTransport` for streamed generations; `with_websocket_fallback(
 HTTP only when the WebSocket failed before writing the request. `ResponsesTransport` and
 `OpenAIResponsesConfig::with_transport` were removed in 3.0: the option was never read.
 
+| Responses behaviour | Result |
+|---------------------|--------|
+| Output item the client does not model (a new type, `compaction`, `tool_search_*`, `*_output`) | An `adk_core::OpaqueItem` part, sent back unchanged when the model turn is replayed |
+| `x-adk-openai-tool` declaration | Sent as declared, never rewritten as a function tool |
+| `misalignment_policy_violation` or `cyber_policy` | `model.policy_stop`, never retried |
+| `incomplete` for `steered`, `reasoning_deadline_exceeded` or `max_messages` | `FinishReason::Steered`, `DeadlineExceeded` or `Other` |
+| Image and document parts | `input_image` and `input_file`; audio, video, other files and unfetchable URIs are refused before sending |
+
 #### Background mode
 
 `extensions["openai"]["background"] = true` submits the response in the background.
@@ -348,6 +363,44 @@ These examples live in [adk-playground](https://github.com/zavora-ai/adk-playgro
 See the [Responses API guide](../docs/official_docs/models/openai-responses.md).
 `OpenAIResponsesClient::with_provider_name` attributes, prices and labels errors for another
 provider's Open Responses endpoint; `MuseClient` in `MuseApi::Responses` mode uses it.
+
+### OpenAI Decisions
+
+`OpenAIDecisionModel` implements `adk_core::DecisionModel` over `POST /v1/decisions` on
+`gpt-6-luna`: up to 400 predicate, choice and score questions about one text-and-image input,
+answered with probabilities in one call that bills input tokens only.
+
+```rust
+use adk_core::{AnswerStatus, DecisionModel, DecisionRequest, NamedQuestion, Part, QuestionKind};
+use adk_model::OpenAIDecisionModel;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = OpenAIDecisionModel::new(std::env::var("OPENAI_API_KEY")?)?;
+    let request = DecisionRequest::new("gpt-6-luna")
+        .with_state(Part::text_part("The package arrived with a broken screen."))
+        .with_question(NamedQuestion::new("damaged", "Is the item damaged?", QuestionKind::binary()))
+        .with_question(NamedQuestion::new(
+            "route",
+            "Which queue?",
+            QuestionKind::choice(["billing", "technical", "other"]),
+        ));
+
+    let response = model.decide(request).await?;
+    let route = response.answer("route").and_then(AnswerStatus::answer);
+    println!("route: {route:?}, request id: {:?}", response.receipt.request_id);
+    println!("cost: {:?} micro-USD", response.receipt.cost_micro_usd);
+    Ok(())
+}
+```
+
+| Behaviour | Detail |
+|-----------|--------|
+| Limits | 400 questions, 255 options, 10 score levels; text and images (inline or by `https` URL); checked before sending |
+| Answers | `Readout::Native`; a refused question is `AnswerStatus::Refused` and leaves the others answered |
+| Options | `cache_key` → `prompt_cache_key`, `end_user` → `safety_identifier`; `extensions["openai"]` and `["openai-decisions"]` merge into the body and win |
+| Receipt | served model, `x-request-id`, usage with cache reads and writes, cost from the `openai-decisions` rate card |
+| Metering | runs under the current `ModelCallScope`: held at the request's input-token bound, committed at its cost |
 
 ### Anthropic
 
@@ -594,7 +647,7 @@ feature.
 | Baidu ERNIE (Qianfan) | `OpenAICompatibleConfig::baidu` | `ernie-5.1` |
 | Cohere | `OpenAICompatibleConfig::cohere` | `command-a-plus-05-2026` |
 | ByteDance Doubao (Volcano Engine Ark) | `OpenAICompatibleConfig::bytedance` | none; deployment-specific |
-| Gemini (OpenAI-compatible endpoint) | `OpenAICompatibleConfig::gemini` | `gemini-4-hydrogen` |
+| Gemini (OpenAI-compatible endpoint) | `OpenAICompatibleConfig::gemini` | `gemini-helium` |
 
 ```rust
 use adk_core::{Content, Llm, LlmRequest};
@@ -708,9 +761,9 @@ with a spend cap refuses a model call that has no bound.
 `pricing::RateCard` prices the current-generation models beyond their standard rates: OpenAI's
 GPT-6 family by service tier (Fast, Ultrafast, Flex, Batch), cache-write TTL (30 minutes and 12
 hours), background window and regional uplift; the OpenAI and Gemini decision endpoints (input
-only); GPT-Live sessions per active and standby minute; Gemini 4 priority, flex and batch; and
-Claude 5 fast mode and batches. A response is priced at the tier its provider reports serving, and
-`PricingCatalog::receipt_cost_micro_usd` prices an `adk_core::Receipt`. See
+only); GPT-Live sessions per active and standby minute; Gemini Helium and Gemini 4 priority, flex
+and batch; and Claude 5 fast mode and batches. A response is priced at the tier its provider
+reports serving, and `PricingCatalog::receipt_cost_micro_usd` prices an `adk_core::Receipt`. See
 [Rate cards](../docs/official_docs/models/providers.md#rate-cards).
 
 ## Behaviour shared by all clients

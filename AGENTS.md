@@ -359,8 +359,9 @@ Use current-generation models. Gemini 2.0 models were shut down on June 1, 2026.
 
 | Use case | Model ID | Notes |
 |----------|----------|-------|
-| Default / general, coding and agentic work | `gemini-4-hydrogen` | Default in `adk-gemini`, `adk-model` and `cargo adk` (`GEMINI_DEFAULT`); thinks at `high` unless set; `gemini-4-neon` for harder tasks; both take `xhigh` thinking |
-| Previous generation | `gemini-3.8-flash` | Still served; takes explicit context caching, which Gemini 4 refuses |
+| Default / general | `gemini-helium` | Default in `adk-gemini`, `adk-model` and `cargo adk` (`GEMINI_DEFAULT`); succeeds Hydrogen; thinking levels `minimal` to `xhigh`, `high` unless set; text output only |
+| Coding and agentic work | `gemini-4-hydrogen` | `gemini-4-neon` for harder tasks; both take `xhigh` thinking |
+| Previous generation | `gemini-3.8-flash` | Still served; takes explicit context caching, which Helium and Gemini 4 refuse |
 | Cost-efficient / high-volume | `gemini-3.5-flash-lite` | Fast routing and high-volume work (`GEMINI_ECONOMY`) |
 | Advanced reasoning | `gemini-4-carbon` | Strongest reasoning model (`GEMINI_FLAGSHIP`) |
 | Image generation | `gemini-nano-banana-2.1` | Native image output |
@@ -386,6 +387,11 @@ explicit caching and take no `temperature`, `top_p` or `top_k`; `xhigh` runs on 
 Hydrogen only; a non-streaming `generateContent` call to Carbon or Argon returns at most
 32,768 tokens. `GeminiModel` refuses each before sending, and `OpenAICompatibleConfig::gemini`
 refuses the sampling parameters.
+
+**Gemini Helium request rules:** `gemini-helium` takes every thinking level from `minimal` to
+`xhigh` and has no 32,768-token cap; it rejects explicit caching and takes no `temperature`,
+`top_p` or `top_k`. `GeminiModel` refuses an explicit cache and the sampling parameters before
+sending, and `OpenAICompatibleConfig::gemini` refuses the sampling parameters.
 
 ### adk-realtime
 

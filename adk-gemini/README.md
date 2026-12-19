@@ -29,6 +29,8 @@ files, the Interactions API (Beta), and Vertex AI.
   Identity Federation (`vertex` feature)
 - The Interactions API (Beta): server-side history, a typed step timeline, streaming step events,
   managed agents, and environments (`interactions` feature)
+- Gemini Decisions: calibrated answers to up to 1,000 keyed yes-or-no, choice and score questions
+  about one multimodal input, on AI Studio and Google Cloud (`decisions` feature)
 
 ## Installation
 
@@ -41,6 +43,7 @@ adk-gemini = "3.0.0"
 |---------|---------|
 | `vertex` | Vertex AI constructors and `VertexBackend` |
 | `interactions` | The Interactions API module and client methods |
+| `decisions` | The Decisions client; implies `interactions` and reaches Google Cloud with `vertex` |
 | `backtrace` | `snafu`'s `backtraces-impl-backtrace-crate` feature |
 
 The AI Studio backend has no feature flag and is always compiled; no feature is on by default.
@@ -72,14 +75,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`Gemini::new` uses the default model, `gemini-4-hydrogen` (`Model::gemini_4_hydrogen()`), on
-the `v1beta` API.
+`Gemini::new` uses the default model, `gemini-helium` (`Model::gemini_helium()`), on the
+`v1beta` API. `Model::gemini_4_hydrogen()` names Gemini 4 Hydrogen, for coding and agentic work.
 
 ## Client constructors
 
 | Constructor | Backend and model |
 |-------------|-------------------|
-| `Gemini::new(api_key)` | AI Studio, `gemini-4-hydrogen`, `v1beta` |
+| `Gemini::new(api_key)` | AI Studio, `gemini-helium`, `v1beta` |
 | `Gemini::pro(api_key)` | AI Studio, `gemini-3.1-pro-preview` |
 | `Gemini::with_model(api_key, model)` | AI Studio, any model |
 | `Gemini::with_v1(api_key)`, `Gemini::with_model_v1(api_key, model)` | AI Studio on the stable `v1` API |
@@ -226,14 +229,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `ThinkingLevel` has `Minimal`, `Low`, `Medium`, `High`, and `XHigh`; the Gemini 4 models,
-Gemini 3.8 Flash and Gemini 3.1 Pro do not support `Minimal`, and only `gemini-4-neon` and
-`gemini-4-hydrogen` support `XHigh`. `with_thinking_budget(tokens)` is the budget-based control of
-Gemini 2.5 models, and a config that sets both a budget and a level is rejected. For
-`gemini-3.6-flash` and `gemini-3.8-flash`, a request that sets `temperature`, `top_p`, `top_k`,
-`candidate_count`, or a thinking budget fails with `ClientError::InvalidGenerationConfig` before
-it is sent. For the Gemini 4 models (`gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`,
-`gemini-4-hydrogen`), sampling parameters, `candidate_count`, `Minimal`, and `XHigh` on Carbon or
-Argon fail the same way; a thinking budget maps to the nearest level.
+Gemini 3.8 Flash and Gemini 3.1 Pro do not support `Minimal`, and only `gemini-helium`,
+`gemini-4-neon` and `gemini-4-hydrogen` support `XHigh`. `with_thinking_budget(tokens)` is the
+budget-based control of Gemini 2.5 models, and a config that sets both a budget and a level is
+rejected. For `gemini-3.6-flash` and `gemini-3.8-flash`, a request that sets `temperature`,
+`top_p`, `top_k`, `candidate_count`, or a thinking budget fails with
+`ClientError::InvalidGenerationConfig` before it is sent. For the Gemini 4 models
+(`gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`, `gemini-4-hydrogen`), sampling
+parameters, `candidate_count`, `Minimal`, and `XHigh` on Carbon or Argon fail the same way; a
+thinking budget maps to the nearest level. For `gemini-helium`, the default, sampling parameters
+fail the same way, and every level from `Minimal` to `XHigh` is accepted.
 
 ### Thought signatures
 
@@ -396,7 +401,7 @@ use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // The Gemini 4 models, the default included, cache implicitly and refuse explicit caches.
+    // Gemini Helium and the Gemini 4 models cache implicitly and refuse explicit caches.
     let client = Gemini::with_model(std::env::var("GEMINI_API_KEY")?, Model::gemini_3_8_flash())?;
     let long_document = std::fs::read_to_string("novel.txt")?;
 
@@ -505,6 +510,57 @@ targets the `antigravity-preview-09-2026` agent. The stream fails when it ends b
 continuation, and the `gemini_managed_agents` example in
 [adk-playground](https://github.com/zavora-ai/adk-playground) covers managed agents and environments.
 
+### Decisions
+
+Needs the `decisions` feature. One request asks keyed questions about one shared input; each answer
+is a probability with a confidence.
+
+```rust
+use adk_gemini::Gemini;
+use adk_gemini::decisions::{CreateDecisionRequest, DecisionAnswer, DecisionQuestion};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = Gemini::new(std::env::var("GEMINI_API_KEY")?)?;
+
+    let request = CreateDecisionRequest::builder()
+        .state_text("Ticket: checkout returns HTTP 500 for every customer since 09:00 UTC.")
+        .question("is_outage", DecisionQuestion::noul("Is a production service down?"))
+        .question(
+            "priority",
+            DecisionQuestion::choice(
+                "Which priority fits the ticket?",
+                [("p1_critical", ""), ("p2_high", ""), ("p3_normal", "")],
+            ),
+        )
+        .build()?;
+
+    let response = client.create_decision(request).await?;
+    if let Some(block) = response.block() {
+        println!("blocked: {}", block.reason.as_str());
+    } else if let Some(DecisionAnswer::Choice { choice, probabilities, .. }) =
+        response.answers.get("priority")
+    {
+        println!("{choice}: {probabilities:?}");
+    }
+    Ok(())
+}
+```
+
+| Item | AI Studio | Google Cloud (`vertex`) |
+|------|-----------|-------------------------|
+| Endpoint | `POST /v1beta/decisions` | `POST /{v1,v1beta1}/projects/{project}/locations/{location}/decisions` |
+| Locations | — | `global`, `us`, `eu` (`decisions_endpoint`) |
+| Models | `gemini-decision-2` (default), `gemini-decision-1` | `gemini-decision-2` (Preview) |
+| Call options | none | `DecisionOptions`: Priority PayGo, `X-Goog-User-Project`, API version |
+| Blocked request | HTTP 400 with a string `error.code` | HTTP 200 with `prompt_feedback` |
+
+A blocked request returns a response whose `block()` is set on both surfaces, never an error; the
+API has no per-question refusal. `CreateDecisionRequest::builder().build()` and the backends refuse
+a request that breaks a documented limit before sending it: 1 to 1,000 questions with keys of
+`[A-Za-z0-9_-]{1,64}`, text-only instructions, 2 to 255 options or levels, no `gs://` URI on AI
+Studio, and a `mime_type` on every media block on Google Cloud.
+
 ### Vertex AI
 
 Needs the `vertex` feature.
@@ -584,6 +640,7 @@ version does not know deserializes as `FinishReason::Other`.
 | `pricing` | Token cost estimation |
 | `schema_adapter` | Function-declaration schema normalization (`GeminiSchemaAdapter`) |
 | `interactions` | Interactions API (Beta), `interactions` feature |
+| `decisions` | Gemini Decisions, `decisions` feature |
 | `prelude` | Re-exports of commonly used types |
 
 ## Environment variables

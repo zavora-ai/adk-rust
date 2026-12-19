@@ -84,8 +84,10 @@ fn test_model_deserialization() {
 #[test]
 fn current_default_uses_future_proof_custom_model() {
     let model = Model::default();
-    assert_eq!(model, Model::gemini_4_hydrogen());
-    assert_eq!(model.as_str(), "models/gemini-4-hydrogen");
+    assert_eq!(model, Model::gemini_helium());
+    assert_eq!(model.as_str(), "models/gemini-helium");
+    assert_eq!(Model::from("gemini-helium".to_string()).to_string(), "models/gemini-helium");
+    assert_eq!(Model::gemini_4_hydrogen().as_str(), "models/gemini-4-hydrogen");
     assert_eq!(Model::gemini_3_8_flash().as_str(), "models/gemini-3.8-flash");
     assert_eq!(Model::gemini_3_6_flash().as_str(), "models/gemini-3.6-flash");
 }
@@ -165,6 +167,66 @@ fn gemini_4_rejects_unsupported_thinking_levels_and_sampling() {
         let result =
             validate_generation_config_for_model(&model, &with_level(ThinkingLevel::XHigh));
         assert_eq!(result.is_ok(), accepts_xhigh, "{id}");
+    }
+}
+
+/// Gemini Helium takes every thinking level from `minimal` to `xhigh` and refuses sampling
+/// parameters (<https://aistudio.google.com/docs/models/gemini-helium>).
+#[test]
+fn gemini_helium_takes_every_level_and_refuses_sampling() {
+    use crate::client::validate_generation_config_for_model;
+    use crate::generation::ThinkingLevel;
+
+    for model in [Model::gemini_helium(), Model::Custom("gemini-helium".to_string())] {
+        for level in [
+            ThinkingLevel::Minimal,
+            ThinkingLevel::Low,
+            ThinkingLevel::Medium,
+            ThinkingLevel::High,
+            ThinkingLevel::XHigh,
+        ] {
+            let config = GenerationConfig {
+                thinking_config: Some(ThinkingConfig::new().with_thinking_level(level)),
+                ..Default::default()
+            };
+            assert!(validate_generation_config_for_model(&model, &config).is_ok(), "{level:?}");
+        }
+        for config in [
+            GenerationConfig { temperature: Some(0.7), ..Default::default() },
+            GenerationConfig { top_p: Some(0.9), ..Default::default() },
+            GenerationConfig { top_k: Some(20), ..Default::default() },
+        ] {
+            let error = validate_generation_config_for_model(&model, &config)
+                .expect_err("Helium takes no sampling parameters");
+            assert!(error.to_string().contains("does not accept temperature, top_p, or top_k"));
+        }
+    }
+}
+
+#[cfg(feature = "interactions")]
+#[test]
+fn gemini_helium_interactions_take_minimal_and_xhigh_and_refuse_sampling() {
+    use crate::client::validate_interaction_generation_config_for_model;
+    use crate::generation::ThinkingLevel;
+    use crate::interactions::GenerationConfig as InteractionGenerationConfig;
+
+    for level in [ThinkingLevel::Minimal, ThinkingLevel::XHigh] {
+        let config =
+            InteractionGenerationConfig { thinking_level: Some(level), ..Default::default() };
+        assert!(
+            validate_interaction_generation_config_for_model(Some("gemini-helium"), &config)
+                .is_ok(),
+            "{level:?}"
+        );
+    }
+    for config in [
+        InteractionGenerationConfig { temperature: Some(0.7), ..Default::default() },
+        InteractionGenerationConfig { top_p: Some(0.5), ..Default::default() },
+    ] {
+        assert!(
+            validate_interaction_generation_config_for_model(Some("models/gemini-helium"), &config)
+                .is_err()
+        );
     }
 }
 

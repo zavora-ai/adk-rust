@@ -24,7 +24,7 @@
 //! # }
 //! ```
 //!
-//! [`Gemini::new`] uses `gemini-4-hydrogen`; [`Gemini::with_model`] takes any [`Model`].
+//! [`Gemini::new`] uses `gemini-helium`; [`Gemini::with_model`] takes any [`Model`].
 //!
 //! ## Crate organization
 //!
@@ -42,6 +42,7 @@
 //! | [`pricing`] | Token cost estimation |
 //! | [`schema_adapter`] | Function-declaration schema normalization |
 //! | `interactions` | The Interactions API (Beta), behind the `interactions` feature |
+//! | `decisions` | Gemini Decisions on AI Studio and Google Cloud, behind the `decisions` feature |
 //! | [`prelude`] | Re-exports of commonly used types |
 //!
 //! ## Features
@@ -50,6 +51,7 @@
 //! |---------|---------|
 //! | `vertex` | Vertex AI constructors such as `Gemini::with_google_cloud_adc` |
 //! | `interactions` | The Interactions API module and client methods |
+//! | `decisions` | The Decisions client; implies `interactions`, whose content blocks it takes, and reaches Google Cloud with `vertex` |
 //! | `backtrace` | `snafu`'s `backtraces-impl-backtrace-crate` feature |
 //!
 //! No feature is on by default. The AI Studio backend is always compiled; it has no feature.
@@ -90,6 +92,10 @@ pub mod generation;
 /// Gemini Interactions API (Beta) — stateful, step-based agentic interactions.
 #[cfg(feature = "interactions")]
 pub mod interactions;
+
+/// Gemini Decisions — calibrated answers to keyed yes-or-no, choice and score questions.
+#[cfg(feature = "decisions")]
+pub mod decisions;
 
 /// Content moderation and safety settings
 pub mod safety;
