@@ -389,6 +389,11 @@ impl GateRule {
                 return Some(format!("`{name}` could not be answered"));
             }
         };
+        if !answer.is_normalized() {
+            return Some(format!(
+                "`{name}` was answered with probabilities that are not normalised"
+            ));
+        }
         let binary;
         let probabilities: &[f64] = match (&self.question.kind, answer) {
             (QuestionKind::Binary { .. }, Answer::Binary { p_true }) => {
@@ -727,6 +732,26 @@ mod tests {
         let both = advise(0.2, vec![0.0, 0.0, 1.0]);
         let GateAdvice::RequireApproval { reason, .. } = both else { panic!("{both:?}") };
         assert!(reason.contains("`command` is false") && reason.contains("`gravity`"), "{reason}");
+    }
+
+    /// A deserialised answer skips the constructors: a vector that does not sum to 1, or holds
+    /// a negative entry, could otherwise lower the raising mass below the threshold.
+    #[test]
+    fn an_answer_whose_probabilities_are_not_normalised_holds_the_call() {
+        let gate = DecisionModelGate::new(Arc::new(Unused), "m").with_rule(
+            GateRule::new(question("gravity", QuestionKind::score(["low", "high"])), ["high"], 0.6)
+                .unwrap(),
+        );
+        for probabilities in [vec![0.9, -0.4], vec![0.9, 0.5], vec![1.0, f64::NAN]] {
+            let answer = Answer::Score { probabilities };
+            let advice =
+                gate.advise(&response(vec![NamedAnswer::new("gravity", answered(answer))]));
+            let GateAdvice::RequireApproval { reason, .. } = &advice else { panic!("{advice:?}") };
+            assert_eq!(
+                reason,
+                "decision gate: `gravity` was answered with probabilities that are not normalised"
+            );
+        }
     }
 
     /// Spec 3.8 §9.3: a raise records, per rule, the question fingerprint, the answer with its

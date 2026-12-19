@@ -167,6 +167,11 @@ pub struct Decision<T> {
     pub rationale: String,
     /// The model's confidence from 0.0 to 1.0; 0.0 when it stated none.
     pub confidence: f64,
+    /// Whether a decision model answered below the threshold stored for its question
+    /// ([`AnswerStatus::Unsure`]): the option is the most probable, but not one to act on as a
+    /// confident answer. A router routes it as it routes a decision below its least confidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsure: bool,
 }
 
 impl<T> Decision<T> {
@@ -177,6 +182,7 @@ impl<T> Decision<T> {
             option: self.option,
             rationale: self.rationale,
             confidence: self.confidence,
+            unsure: self.unsure,
         }
     }
 }
@@ -389,6 +395,7 @@ impl Decider {
                     option: only.name.clone(),
                     rationale: String::new(),
                     confidence: 1.0,
+                    unsure: false,
                 });
             }
             (Some(decision_model), _) => match &self.scope {
@@ -774,7 +781,9 @@ fn read_answer(response: &DecisionResponse, options: &[ChoiceOption]) -> Result<
         AnswerStatus::Answered { answer, confidence, .. }
         | AnswerStatus::Unsure { answer, confidence, .. } => {
             let option = match answer {
-                Answer::Choice { probabilities } if probabilities.len() == options.len() => {
+                Answer::Choice { probabilities }
+                    if probabilities.len() == options.len() && answer.is_normalized() =>
+                {
                     answer.most_likely().and_then(|index| options.get(index))
                 }
                 Answer::Binary { .. }
@@ -787,8 +796,8 @@ fn read_answer(response: &DecisionResponse, options: &[ChoiceOption]) -> Result<
                     ErrorCategory::Internal,
                     INVALID_CHOICE,
                     format!(
-                        "the decision model's answer is not one probability for each of the {} \
-                         options; its answer: {answer:?}",
+                        "the decision model's answer is not a probability distribution over the \
+                         {} options; its answer: {answer:?}",
                         options.len()
                     ),
                 ));
@@ -798,6 +807,7 @@ fn read_answer(response: &DecisionResponse, options: &[ChoiceOption]) -> Result<
                 option: option.name.clone(),
                 rationale: named.rationale.clone().unwrap_or_default(),
                 confidence: confidence.value,
+                unsure: matches!(named.status, AnswerStatus::Unsure { .. }),
             })
         }
         AnswerStatus::Refused { reason } => Err(failed(
@@ -928,7 +938,13 @@ fn read_decision(reply: &str, options: &[ChoiceOption]) -> Result<Decision<Strin
             ),
         )
     })?;
-    Ok(Decision { choice: option.name.clone(), option: option.name.clone(), rationale, confidence })
+    Ok(Decision {
+        choice: option.name.clone(),
+        option: option.name.clone(),
+        rationale,
+        confidence,
+        unsure: false,
+    })
 }
 
 fn truncate(text: &str, max: usize) -> &str {
@@ -967,6 +983,7 @@ mod tests {
                 option: "billing".to_string(),
                 rationale: "double charge".to_string(),
                 confidence: 1.0,
+                unsure: false,
             }
         );
     }

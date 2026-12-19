@@ -592,6 +592,19 @@ async fn a_backend_that_blocks_refuses_or_cannot_answer_fails_the_decision() {
             ErrorCategory::Unavailable,
         ),
         (Fixed::answering(wrong_kind), "decision.invalid_choice", ErrorCategory::Internal),
+        // As a proxy could deserialise it: not a distribution, so no option is picked from it.
+        (
+            Fixed::answering(AnswerStatus::answered(
+                serde_json::from_value(
+                    json!({ "type": "choice", "value": { "probabilities": [0.9, 0.95] } }),
+                )
+                .unwrap(),
+                Confidence::new(0.95, ConfidenceKind::MaxProbability),
+                Readout::Native,
+            )),
+            "decision.invalid_choice",
+            ErrorCategory::Internal,
+        ),
     ];
     for (backend, code, category) in cases {
         let error = Decider::new(Scripted::picking())
@@ -601,6 +614,25 @@ async fn a_backend_that_blocks_refuses_or_cannot_answer_fails_the_decision() {
             .unwrap_err();
         assert_eq!((error.code, error.category), (code, category), "{error}");
     }
+}
+
+/// An answer below the threshold stored for its question is marked, so a router does not act
+/// on it as a confident one.
+#[tokio::test]
+async fn an_unsure_answer_is_marked_on_the_decision() {
+    let status = AnswerStatus::unsure(
+        Answer::choice(vec![0.1, 0.9]).unwrap(),
+        Confidence::new(0.9, ConfidenceKind::MaxProbability),
+        Readout::Native,
+    );
+    let decision = Decider::new(Scripted::picking())
+        .with_decision_model(Arc::new(Fixed::answering(status)))
+        .decide::<Route>("the app crashes")
+        .await
+        .unwrap();
+    assert_eq!((&decision.choice, decision.unsure), (&Route::Technical, true));
+    let value = serde_json::to_value(decision.map(|_| ())).unwrap();
+    assert_eq!(value["unsure"], json!(true));
 }
 
 #[tokio::test]

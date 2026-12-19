@@ -162,6 +162,37 @@ async fn an_unsure_answer_below_the_floor_takes_the_fallback() {
     assert_eq!(state["route_decision"]["option"], json!("billing"));
     assert_eq!(state["route_decision"]["followed"], json!(false));
     assert_eq!(state["route_decision"]["readout"], json!("native"));
+    assert_eq!(state["route_decision"]["unsure"], json!(true));
+}
+
+/// A stored threshold takes effect whatever the node's own floor: an unsure answer is never
+/// followed as a confident one.
+#[tokio::test]
+async fn an_unsure_answer_takes_the_fallback_whatever_its_confidence() {
+    let (answer, confidence, readout) = native([0.1, 0.9]);
+    let decisions = scripted(AnswerStatus::unsure(answer, confidence, readout));
+
+    let state = graph(triage(decisions.clone()).fallback("general"))
+        .invoke(ticket(), ExecutionConfig::new("m4"))
+        .await
+        .unwrap();
+    assert_eq!(state["handled_by"], json!("general"));
+    assert_eq!(
+        state["route_decision"],
+        json!({
+            "option": "technical",
+            "rationale": "an outage",
+            "confidence": 0.9,
+            "followed": false,
+            "unsure": true,
+            "readout": "native",
+            "confidence_kind": "max_probability",
+        })
+    );
+
+    let error =
+        graph(triage(decisions)).invoke(ticket(), ExecutionConfig::new("m5")).await.unwrap_err();
+    assert!(error.to_string().contains("below the threshold stored for its question"), "{error}");
 }
 
 #[tokio::test]

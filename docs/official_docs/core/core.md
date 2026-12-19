@@ -901,6 +901,7 @@ trait, so a router or a gate reads the readout before applying a threshold.
 |------|-----------|
 | Checked before sending | `DecisionProfile::check` fails with `InvalidInput` and `decision.invalid_request` for a malformed request (no questions, a repeated or empty name, a choice with fewer than two options or with options that read alike, such as `true` and `"true"`, a score with fewer than two levels or a repeated level label), and `decision.profile` naming the first limit the request breaks |
 | Probabilities | `Answer::choice` and `Answer::score` normalise non-negative weights to sum to 1 within `PROBABILITY_TOLERANCE` (1e-6); `Answer::binary` refuses a probability outside 0..=1; both fail with `decision.invalid_probabilities` (`normalize_probabilities` is the same rule on its own) |
+| Deserialised answers | Deserialising skips the constructors; `Answer::is_normalized` says whether an answer meets their rule, and the decision gate holds, the model approver escalates and the `Decider` fails with `decision.invalid_choice` on one that does not |
 | Block and refusal | A whole-request block is `DecisionOutcome::Blocked` with every question `Refused` (`DecisionResponse::blocked`); a refusal of one question is that answer's status |
 | Receipt | `requested_model`, `input_digest` from `DecisionRequest::input_digest` (SHA-256 over the canonical request, media included), and the served model and request id the provider reports |
 | Metering | A backend calls its provider inside the current `ModelCallScope` (`meter_usage`), so run budgets and the spend ledger apply |
@@ -1060,6 +1061,17 @@ a real response's receipt, always do; a key built by hand uses the backend's pro
 | `SystemOneDecisionModel::vllm_decisions` | `vllm-decisions` | `vllm` | `vllm` |
 | `LogprobDecisionModel` | `logprob` | `with_provider`, else `adk_core::vendor_for_model` of the model id (`unknown` for an open model) | the same as the provider |
 | `PromptedDecisionModel` | the wrapped model's name | the provider the last call's receipt names | the wrapped model's |
+
+An `Unsure` answer is never acted on as a confident one:
+
+| Consumer | On `Unsure` |
+|----------|-------------|
+| `DecisionModelGate` | Holds the call for a person |
+| `ModelApprover` | Escalates to a person |
+| `RoutedLlm` | Escalates to the next route |
+| Decision judges | Fail the case |
+| `Decider` | Returns the most probable option with `Decision::unsure` set |
+| `DecisionNode`, `DecisionAgent` | Route to the fallback, as below `min_confidence`; without a fallback, fail; the state record carries `"unsure": true` |
 
 ```rust
 use std::sync::Arc;

@@ -24,7 +24,8 @@ use crate::node::{Node, NodeContext, NodeOutput};
 /// `RunConfig` (as a graph agent under a runner, or
 /// [`invoke_with_run_config`](crate::CompiledGraph::invoke_with_run_config)), so it counts
 /// against the run's budget and spend ledger; otherwise in the scope current at the call. A
-/// decision below [`min_confidence`](Self::min_confidence) routes to the
+/// decision below [`min_confidence`](Self::min_confidence), or an unsure one
+/// ([`Decision::unsure`](adk_core::Decision::unsure)), routes to the
 /// [`fallback`](Self::fallback) option.
 ///
 /// # Example
@@ -139,13 +140,16 @@ impl DecisionNode {
 
     /// The least confidence, from 0.0 to 1.0, at which the decision is followed; below it the
     /// node routes to [`fallback`](Self::fallback), or fails without one. Default 0.0.
+    ///
+    /// An answer a decision model marks [`Unsure`](adk_core::AnswerStatus::Unsure), below the
+    /// threshold stored for its question, is routed the same way whatever its confidence.
     #[must_use]
     pub fn min_confidence(mut self, confidence: f64) -> Self {
         self.min_confidence = confidence;
         self
     }
 
-    /// The route written when the decision is below `min_confidence`.
+    /// The route written when the decision is below `min_confidence` or unsure.
     #[must_use]
     pub fn fallback(mut self, route: impl Into<String>) -> Self {
         self.fallback = Some(route.into());
@@ -163,9 +167,10 @@ impl DecisionNode {
     /// |-----|-------|
     /// | `readout` | The answer's [`Readout`], such as `"native"`; `null` when a single option makes no call |
     /// | `confidence_kind` | The answer's [`ConfidenceKind`], such as `"max_probability"`; `null` when a single option makes no call |
+    /// | `unsure` | `true` when the answer was below the threshold stored for its question; absent otherwise |
     ///
-    /// A blocked, refused or unavailable answer, or one that is not a probability per option,
-    /// fails the node.
+    /// A blocked, refused or unavailable answer, or one that is not a probability distribution
+    /// over the options, fails the node.
     ///
     /// # Example
     ///
@@ -243,10 +248,17 @@ impl Node for DecisionNode {
         let decision = decider.decide_among(&self.options, &input).await.map_err(|error| {
             GraphError::AgentFailed { node: self.name.clone(), source: Box::new(error) }
         })?;
-        let followed = decision.confidence >= self.min_confidence;
+        let followed = !decision.unsure && decision.confidence >= self.min_confidence;
         let route = match (followed, &self.fallback) {
             (true, _) => decision.option.clone(),
             (false, Some(fallback)) => fallback.clone(),
+            (false, None) if decision.unsure => {
+                return Err(self.failed(format!(
+                    "decided `{}` below the threshold stored for its question, and has no \
+                     fallback route",
+                    decision.option
+                )));
+            }
             (false, None) => {
                 return Err(self.failed(format!(
                     "decided `{}` with confidence {:.2}, below min_confidence {:.2}, and has no \
@@ -260,6 +272,7 @@ impl Node for DecisionNode {
             decision.option = %decision.option,
             decision.confidence = decision.confidence,
             decision.followed = followed,
+            decision.unsure = decision.unsure,
             route = %route,
             "graph decision routed"
         );
@@ -269,6 +282,9 @@ impl Node for DecisionNode {
             "confidence": decision.confidence,
             "followed": followed,
         });
+        if decision.unsure {
+            record["unsure"] = json!(true);
+        }
         if let Some(observed) = &observed {
             let (readout, confidence_kind) = observed.read();
             record["readout"] = json!(readout);

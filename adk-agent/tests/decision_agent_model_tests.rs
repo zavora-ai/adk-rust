@@ -165,3 +165,53 @@ async fn a_refused_decision_fails_the_run() {
     assert_eq!(state, None);
     assert_eq!((billing_model.remaining(), technical_model.remaining()), (1, 1));
 }
+
+/// A stored threshold takes effect whatever the router's own floor: an unsure answer runs the
+/// fallback, and without one the run fails.
+#[tokio::test]
+async fn an_unsure_answer_runs_the_fallback_whatever_its_confidence() {
+    let unsure = || {
+        AnswerStatus::unsure(
+            Answer::choice(vec![0.1, 0.9]).unwrap(),
+            Confidence::new(0.9, ConfidenceKind::MaxProbability),
+            Readout::Native,
+        )
+    };
+    let (billing, billing_model) = answering("billing", "Refund issued.");
+    let (technical, technical_model) = answering("technical", "Restart it.");
+    let (general, general_model) = answering("general", "A person will follow up.");
+    let agent = DecisionAgent::builder("triage", Arc::new(Unused))
+        .decision_model(Arc::new(Scripted { status: unsure() }))
+        .route("billing", "Invoices, refunds and payment problems", billing)
+        .route("technical", "Errors, outages and how-to questions", technical)
+        .fallback(general)
+        .output_key("triage")
+        .build()
+        .unwrap();
+
+    let (events, state) = run(agent).await;
+
+    assert!(events.iter().all(Result::is_ok));
+    assert_eq!(
+        state.unwrap(),
+        json!({
+            "option": "technical",
+            "rationale": "an outage",
+            "confidence": 0.9,
+            "followed": false,
+            "unsure": true,
+            "route": "general",
+            "readout": "native",
+            "confidence_kind": "max_probability",
+        })
+    );
+    let remaining =
+        (billing_model.remaining(), technical_model.remaining(), general_model.remaining());
+    assert_eq!(remaining, (1, 1, 0));
+
+    let (agent, _, technical_model) = triage(unsure());
+    let (events, _) = run(agent).await;
+    let error = events.iter().find_map(|event| event.as_ref().err()).expect("no fallback");
+    assert_eq!(error.code, "decision.low_confidence");
+    assert_eq!(technical_model.remaining(), 1);
+}

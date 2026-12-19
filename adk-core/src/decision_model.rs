@@ -677,6 +677,12 @@ pub enum AnswerStatus {
         reason: String,
     },
     /// Answered, but below the threshold the caller stored for this question.
+    ///
+    /// An unsure answer is never acted on as a confident one: the decision gate holds the
+    /// call, the model approver escalates, `RoutedLlm` escalates to the stronger route, a judge
+    /// fails the case, and the `Decider` marks its [`Decision`](crate::Decision) `unsure`, which
+    /// `DecisionNode` and `DecisionAgent` route as a decision below their least confidence:
+    /// to the fallback, or an error without one.
     #[non_exhaustive]
     Unsure {
         /// The probabilities.
@@ -745,7 +751,8 @@ impl AnswerStatus {
 /// The probabilities of one answer, in the question's option or level order.
 ///
 /// Build answers with [`Answer::binary`], [`Answer::choice`] and [`Answer::score`], which
-/// check and normalise the probabilities.
+/// check and normalise the probabilities. A deserialised answer is not checked, so a consumer
+/// that acts on one reads [`is_normalized`](Self::is_normalized) first.
 ///
 /// # Example
 ///
@@ -828,6 +835,38 @@ impl Answer {
     /// An extension answer, as its provider gave it.
     pub fn extension(value: Value) -> Self {
         Self::Extension(value)
+    }
+
+    /// Whether the answer's probabilities are what the constructors produce: a binary
+    /// probability in 0..=1, or a choice or score vector of numbers in 0..=1 that sums to 1
+    /// within [`PROBABILITY_TOLERANCE`]. An extension answer is always `true`.
+    ///
+    /// Deserialising bypasses the constructors, so an answer read from a proxy or a store can
+    /// hold a vector such as `[0.5, 0.5, 0.9]`; the decision gate, the model approver and the
+    /// `Decider` refuse to act on one.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::Answer;
+    ///
+    /// assert!(Answer::choice(vec![3.0, 1.0])?.is_normalized());
+    /// let proxied: Answer = serde_json::from_value(serde_json::json!({
+    ///     "type": "score", "value": { "probabilities": [0.5, 0.5, 0.9] }
+    /// }))?;
+    /// assert!(!proxied.is_normalized());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn is_normalized(&self) -> bool {
+        match self {
+            Self::Binary { p_true } => (0.0..=1.0).contains(p_true),
+            Self::Choice { probabilities } | Self::Score { probabilities } => {
+                !probabilities.is_empty()
+                    && probabilities.iter().all(|probability| (0.0..=1.0).contains(probability))
+                    && (probabilities.iter().sum::<f64>() - 1.0).abs() <= PROBABILITY_TOLERANCE
+            }
+            Self::Extension(_) => true,
+        }
     }
 
     /// The probability of the most likely outcome: `max(p_true, 1 - p_true)`, or the largest
