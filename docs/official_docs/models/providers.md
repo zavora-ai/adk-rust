@@ -586,6 +586,7 @@ fn build() -> anyhow::Result<OpenAICompatible> {
 | `gpt-6.1-terra` | Balanced |
 | `gpt-6-sol` | Balanced |
 | `gpt-6-luna` | Economy |
+| `gpt-6-cyber` | Flagship; Daybreak programme only, with `access_programs.cyber` |
 | `gpt-5.6-terra` | Balanced |
 | `gpt-5.6-sol` | Flagship |
 | `gpt-5.6-luna` | Economy |

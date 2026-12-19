@@ -338,6 +338,9 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ModelCatalogEntry::active("openai", "gpt-6.2-astra", ModelRole::Flagship),
     ModelCatalogEntry::active("openai", "gpt-6.1-sol", ModelRole::Balanced),
     ModelCatalogEntry::active("openai", "gpt-6-astra", ModelRole::Flagship),
+    // Released 2026-11-05 for authorised vulnerability work; requests need an organisation
+    // in the Daybreak programme and `access_programs.cyber`.
+    ModelCatalogEntry::active("openai", "gpt-6-cyber", ModelRole::Flagship),
     ModelCatalogEntry::active("openai", "gpt-6.1-terra", ModelRole::Balanced),
     ModelCatalogEntry::active("openai", "gpt-6-luna", ModelRole::Economy),
     ModelCatalogEntry::active("openai", "gpt-6-sol", ModelRole::Balanced),
@@ -425,6 +428,9 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ModelCatalogEntry::default_preview("gemini-live", GEMINI_LIVE_DEFAULT, ModelRole::Realtime),
     ModelCatalogEntry::active("gemini-live", "gemini-live-1", ModelRole::Realtime),
     ModelCatalogEntry::active("gemini-live", "gemini-4-live", ModelRole::Realtime),
+    // Full-duplex audio with continuous 1 FPS video, v1beta since 2026-12-16, served only on
+    // the Live Interactions API.
+    ModelCatalogEntry::preview("gemini-live", "gemini-live-duplex-1", ModelRole::Realtime),
     // Decision models answer typed questions and bill input tokens only. `ModelRole` gains a
     // decision role in 4.0; until then the provider key names the endpoint.
     ModelCatalogEntry::default("openai-decisions", OPENAI_DECISION_DEFAULT, ModelRole::Economy),
@@ -1730,6 +1736,29 @@ mod tests {
             );
             assert!(validate_model_selection(provider, model).is_ok(), "{provider}/{model}");
         }
+    }
+
+    /// `gpt-6-cyber` and `gemini-live-duplex-1` are listed, so a selection of either names
+    /// its lifecycle instead of an unknown model.
+    #[test]
+    fn specialised_and_duplex_models_are_listed() {
+        assert_eq!(
+            lookup_model("openai", "gpt-6-cyber"),
+            Some(&ModelCatalogEntry::active("openai", "gpt-6-cyber", ModelRole::Flagship))
+        );
+        assert_eq!(
+            lookup_model("gemini-live", "models/gemini-live-duplex-1"),
+            Some(&ModelCatalogEntry::preview(
+                "gemini-live",
+                "gemini-live-duplex-1",
+                ModelRole::Realtime
+            ))
+        );
+        assert!(
+            crate::pricing::PricingCatalog::standard()
+                .lookup(Some("openai"), "gpt-6-cyber")
+                .is_some()
+        );
     }
 
     #[test]

@@ -4,9 +4,8 @@
 //!
 //! | Model | Description | Thinking |
 //! |-------|-------------|----------|
-//! | `deepseek-v4-pro` | Strongest reasoning, thinking enabled by default | Yes |
-//! | `deepseek-flash` | Fast, cost-efficient, vision-capable | Optional |
-//! | `deepseek-v4-pro` | Strongest reasoning | Yes |
+//! | `deepseek-flash` | Default; fast, cost-efficient, vision-capable | On by default; effort `none` turns it off |
+//! | `deepseek-v4-pro` | Strongest reasoning, text only | On by default; effort `none` turns it off |
 //!
 //! # Features
 //!
