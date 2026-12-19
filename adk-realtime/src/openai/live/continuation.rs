@@ -307,12 +307,7 @@ impl LiveSessions {
     pub async fn download_recording(&self, session_id: &str) -> Result<Bytes> {
         check_session_id(session_id)?;
         let key = self.api_key()?;
-        let base = self.base_url();
-        let base = match base.split_once("://") {
-            Some(("wss", rest)) => format!("https://{rest}"),
-            Some(("ws", rest)) => format!("http://{rest}"),
-            _ => base.to_string(),
-        };
+        let base = self.rest_url();
         adk_core::ensure_crypto_provider();
         let client = reqwest::Client::builder()
             .timeout(RECORDING_TIMEOUT)

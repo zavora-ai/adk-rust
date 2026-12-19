@@ -13,6 +13,7 @@
 //! | [`OpenAILiveModel`] | GPT-Live as a [`RealtimeModel`](crate::RealtimeModel); [`LiveSession`] implements [`RealtimeSession`](crate::RealtimeSession) |
 //! | [`LiveSessions::fork`], [`LiveSessions::reconnect`] | Continue a conversation: fork a stored session ([`ForkOptions`]), or seed a new one from a [`TranscriptBuffer`] ([`SessionContinuation`]); late delegation results go out with [`LiveSession::append_result`] |
 //! | [`LiveSessions::download_recording`] | A stored session's stereo WAV recording |
+//! | [`LiveSessions::create_webrtc`] | Creates a WebRTC session for a browser from its SDP offer ([`WebRtcOffer`]), with what the browser may send limited by a [`DataChannelPolicy`] |
 //! | [`DelegationBridge`] | Runs each client delegation as a governed [`Runner`](adk_runner::Runner) run and speaks its verified result; [`DelegationHandler`] for a handler of your own |
 //! | [`LiveMeter`] | Meters a session's active and standby time in the run's spend ledger and budget, with a receipt per commit |
 //! | [`estimate_tokens`] | The conservative estimate the 500-token append limit is checked against |
@@ -52,8 +53,10 @@ mod delegation;
 mod events;
 mod meter;
 mod realtime;
+mod rest;
 mod session;
 mod tokens;
+mod webrtc;
 
 pub use config::{
     DEFAULT_MODEL, DEFAULT_VOICE, INPUT_MESSAGE_LIMIT, LiveAudioFormat, LiveConfig,
@@ -68,6 +71,7 @@ pub use session::{LiveSession, LiveSessions};
 pub use tokens::{
     APPEND_TOKEN_LIMIT, INPUT_TOKEN_LIMIT, INSTRUCTIONS_TOKEN_LIMIT, estimate_tokens,
 };
+pub use webrtc::{DATA_CHANNEL_LABEL, DataChannelPolicy, WebRtcAnswer, WebRtcOffer};
 
 /// The GPT-Live sessions endpoint.
 pub const OPENAI_LIVE_URL: &str = "wss://api.openai.com/v1/live/sessions";

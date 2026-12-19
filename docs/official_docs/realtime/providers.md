@@ -81,6 +81,8 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
 | `LiveMeter` | Meters active and standby time in the run's spend ledger and budget |
 | `LiveSessions::fork`, `reconnect`, `download_recording` | Continue a stored session, or seed a new one from a `TranscriptBuffer`; fetch a stored session's stereo WAV |
 | `DelegationBridge` | Runs each client delegation as a governed `Runner` run and speaks its result |
+| `LiveSessions::create_webrtc` | Creates a browser's WebRTC session from its SDP offer (`WebRtcOffer`), forwarded unchanged; returns the SDP answer and the session |
+| `DataChannelPolicy` | What the browser may send and receive on the `oai-events` data channel; by default it sends only mute, unmute and close |
 
 - **Behind the realtime traits**: `send_text` becomes a session-wide thinking append and an
   instruction-only `mutate_context` an instructions append. `commit_audio`, `clear_audio`,
@@ -100,6 +102,12 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
   (`DurationPricing::gpt_live`). `LiveMeter` reserves each next minute before it is used,
   commits about once a minute with an `openai-live` receipt, and closes the session when a
   minute is refused. `OpenAILiveModel` attaches one inside a metered `ModelCallScope`.
+- **Browsers**: GPT-Live has no ephemeral browser credentials. The server creates the
+  session with `create_webrtc` and returns the SDP answer; the browser never holds the key.
+  The default `DataChannelPolicy` lets the page mute, unmute and close, and nothing else:
+  it cannot append instructions or answer delegations. Widen it with `allow_client_event`
+  only for a page as trusted as the server. A WebRTC session takes no audio format: audio
+  travels as media tracks.
 - **Auth**: `OPENAI_API_KEY`, sent as a bearer header; the first frame is `session.start`.
 
 ## Gemini Live

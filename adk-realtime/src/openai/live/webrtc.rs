@@ -1,0 +1,403 @@
+//! Browser sessions: a server-created WebRTC session and the browser's data-channel policy.
+
+use serde_json::{Value, json};
+
+use super::config::{LiveAudioFormat, LiveConfig};
+use super::events::LiveSessionInfo;
+use super::session::LiveSessions;
+use crate::error::{RealtimeError, Result};
+
+/// The label of the data channel that carries a WebRTC session's events. The browser sends no
+/// `session.start` on it, and waits for `session.started` before sending a command.
+pub const DATA_CHANNEL_LABEL: &str = "oai-events";
+
+/// Most entries in one allow-list of a [`DataChannelPolicy`].
+const ALLOW_LIST_LIMIT: usize = 256;
+/// The largest SDP offer forwarded.
+const OFFER_LIMIT: usize = 256 * 1024;
+
+const MUTE: &str = "session.input_audio.mute";
+const UNMUTE: &str = "session.input_audio.unmute";
+const CLOSE: &str = "session.close";
+
+/// What the browser may send and receive on a WebRTC session's data channel
+/// (`session.client.data_channel`). It is fixed when the session is created.
+///
+/// GPT-Live has no ephemeral browser credentials: the server creates the session, and this
+/// policy is what keeps the page from changing it. The default,
+/// [`browser_controls`](Self::browser_controls), lets the browser send only mute, unmute and
+/// close, so a page cannot append instructions, answer delegations or decide what Live says.
+/// Live answers a blocked event with an [`Info`](super::LiveEvent::Info) notice whose code is
+/// `data_channel_permissions`.
+///
+/// # Example
+///
+/// ```
+/// use adk_realtime::openai::live::DataChannelPolicy;
+///
+/// // A page that shows captions and nothing else.
+/// let policy = DataChannelPolicy::default()
+///     .allow_server_event("session.input_transcript.delta")
+///     .allow_server_event("session.output_transcript.delta");
+/// assert_eq!(policy, DataChannelPolicy::browser_controls()
+///     .allow_server_event("session.input_transcript.delta")
+///     .allow_server_event("session.output_transcript.delta"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataChannelPolicy {
+    /// `None` allows every client event.
+    client_events: Option<Vec<String>>,
+    /// `None` allows every server event.
+    server_events: Option<Vec<Value>>,
+}
+
+impl Default for DataChannelPolicy {
+    fn default() -> Self {
+        Self::browser_controls()
+    }
+}
+
+impl DataChannelPolicy {
+    /// The browser sends only `session.input_audio.mute`, `session.input_audio.unmute` and
+    /// `session.close`, and receives every server event.
+    pub fn browser_controls() -> Self {
+        Self {
+            client_events: Some(vec![MUTE.to_string(), UNMUTE.to_string(), CLOSE.to_string()]),
+            server_events: None,
+        }
+    }
+
+    /// Every client and server event, as the API allows when no policy is set. Only for a
+    /// browser as trusted as the server.
+    pub fn allow_all() -> Self {
+        Self { client_events: None, server_events: None }
+    }
+
+    /// Lets the browser send `event_type` too, such as `session.commentary.append` for a page
+    /// that answers delegations itself.
+    #[must_use]
+    pub fn allow_client_event(mut self, event_type: impl Into<String>) -> Self {
+        if let Some(events) = &mut self.client_events {
+            events.push(event_type.into());
+        }
+        self
+    }
+
+    /// Lets the browser receive `event_type`. The browser receives every server event until
+    /// the first server event is allowed, and from then on only those allowed.
+    #[must_use]
+    pub fn allow_server_event(mut self, event_type: impl Into<String>) -> Self {
+        self.server_events.get_or_insert_with(Vec::new).push(json!({ "type": event_type.into() }));
+        self
+    }
+
+    /// Lets the browser receive `response.event`s that wrap the Responses event
+    /// `response_event`, such as `response.output_text.delta`. Starts the server allow-list as
+    /// [`allow_server_event`](Self::allow_server_event) does.
+    #[must_use]
+    pub fn allow_response_event(mut self, response_event: impl Into<String>) -> Self {
+        self.server_events
+            .get_or_insert_with(Vec::new)
+            .push(json!({ "type": "response.event", "response_event": response_event.into() }));
+        self
+    }
+
+    pub(crate) fn to_wire(&self) -> Result<Value> {
+        let client = match &self.client_events {
+            None => json!("all"),
+            Some(events) => {
+                check_list("client", events.len())?;
+                if events.iter().any(|event| event.trim().is_empty()) {
+                    return Err(RealtimeError::config("an allowed client event needs a type"));
+                }
+                json!(events)
+            }
+        };
+        let server = match &self.server_events {
+            None => json!("all"),
+            Some(events) => {
+                check_list("server", events.len())?;
+                if events
+                    .iter()
+                    .any(|event| event["type"].as_str().is_none_or(|t| t.trim().is_empty()))
+                {
+                    return Err(RealtimeError::config("an allowed server event needs a type"));
+                }
+                json!(events)
+            }
+        };
+        Ok(json!({ "allowed_client_events": client, "allowed_server_events": server }))
+    }
+}
+
+fn check_list(side: &str, len: usize) -> Result<()> {
+    if len > ALLOW_LIST_LIMIT {
+        return Err(RealtimeError::config(format!(
+            "the {side} allow-list has {len} events; GPT-Live takes at most {ALLOW_LIST_LIMIT}"
+        )));
+    }
+    Ok(())
+}
+
+/// A browser's SDP offer, forwarded unchanged, and the options of the session it creates.
+///
+/// # Example
+///
+/// ```
+/// use adk_realtime::openai::live::{DataChannelPolicy, WebRtcOffer};
+///
+/// let offer = WebRtcOffer::new("v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n")
+///     .with_data_channel(DataChannelPolicy::default().allow_client_event("session.thinking.append"))
+///     .with_dcid(0);
+/// assert!(offer.sdp().starts_with("v=0"));
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct WebRtcOffer {
+    sdp: String,
+    dcid: Option<u16>,
+    data_channel: DataChannelPolicy,
+}
+
+impl WebRtcOffer {
+    /// The browser's offer `sdp`, with the default [`DataChannelPolicy`].
+    pub fn new(sdp: impl Into<String>) -> Self {
+        Self { sdp: sdp.into(), dcid: None, data_channel: DataChannelPolicy::default() }
+    }
+
+    /// Sets the ID of the data channel the browser pre-negotiated, for a connection that skips
+    /// the channel's own handshake (`transport.dcid`).
+    #[must_use]
+    pub fn with_dcid(mut self, id: u16) -> Self {
+        self.dcid = Some(id);
+        self
+    }
+
+    /// Sets what the browser may send and receive on the data channel.
+    #[must_use]
+    pub fn with_data_channel(mut self, policy: DataChannelPolicy) -> Self {
+        self.data_channel = policy;
+        self
+    }
+
+    /// The offer.
+    pub fn sdp(&self) -> &str {
+        &self.sdp
+    }
+
+    /// The body of `POST /v1/live/sessions`.
+    pub(crate) fn request_body(&self, config: &LiveConfig) -> Result<Value> {
+        if !self.sdp.starts_with("v=0") || self.sdp.len() > OFFER_LIMIT {
+            return Err(RealtimeError::config(
+                "a WebRTC offer is an SDP document starting with v=0, at most 256 KiB",
+            ));
+        }
+        if config.audio_format() != LiveAudioFormat::default() {
+            return Err(RealtimeError::config(
+                "WebRTC carries audio as media tracks, so a GPT-Live WebRTC session takes no audio format; leave it at the default",
+            ));
+        }
+        let mut session = config.session_body()?;
+        if let Some(audio) = session["audio"].as_object_mut() {
+            audio.remove("format");
+        }
+        session["client"] = json!({ "data_channel": self.data_channel.to_wire()? });
+        let mut transport = json!({ "type": "webrtc", "sdp": self.sdp });
+        if let Some(id) = self.dcid {
+            transport["dcid"] = json!(id);
+        }
+        Ok(json!({ "session": session, "transport": transport }))
+    }
+}
+
+/// The session a [`WebRtcOffer`] created, and the SDP answer for the browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WebRtcAnswer {
+    /// The session Live created; its ID is what a sideband attaches to.
+    pub session: LiveSessionInfo,
+    /// The SDP answer, for the browser's `setRemoteDescription`.
+    pub sdp: String,
+}
+
+impl LiveSessions {
+    /// Creates a WebRTC session for a browser (`POST /v1/live/sessions`) and returns the SDP
+    /// answer the browser applies.
+    ///
+    /// The server holds the API key and the session configuration; the browser sends only its
+    /// offer, which is forwarded unchanged, so ADK negotiates no codec. Audio travels as media
+    /// tracks and events on the [`DATA_CHANNEL_LABEL`] data channel, limited by the offer's
+    /// [`DataChannelPolicy`]. A failed request means no session started; it is not retried.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_realtime::openai::live::{LiveConfig, LiveSessions, WebRtcOffer};
+    ///
+    /// # async fn run(offer_from_browser: String) -> Result<(), Box<dyn std::error::Error>> {
+    /// let sessions = LiveSessions::new(std::env::var("OPENAI_API_KEY")?);
+    /// let answer = sessions
+    ///     .create_webrtc(WebRtcOffer::new(offer_from_browser), &LiveConfig::new("Be brief."))
+    ///     .await?;
+    /// // Send answer.sdp to the browser; keep answer.session.id to attach a sideband.
+    /// # let _ = answer;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`RealtimeError::ConfigError`] for an offer that is not SDP, a non-default audio
+    ///   format, an allow-list over 256 events, or a configuration `session.start` refuses,
+    ///   checked before sending.
+    /// - [`RealtimeError::AuthError`] for a missing or refused API key.
+    /// - [`RealtimeError::ServerError`] when Live refuses, with the provider's code or the HTTP
+    ///   status (`502` when the transport failed, `504` when initialization timed out).
+    /// - [`RealtimeError::Timeout`] after 30 seconds; [`RealtimeError::MessageError`] for an
+    ///   answer without SDP.
+    pub async fn create_webrtc(
+        &self,
+        offer: WebRtcOffer,
+        config: &LiveConfig,
+    ) -> Result<WebRtcAnswer> {
+        let body = offer.request_body(config)?;
+        let created = self.post_json("", Some(&body), "creating a WebRTC session").await?;
+        let Some(sdp) = created.pointer("/transport/sdp").and_then(Value::as_str) else {
+            return Err(RealtimeError::protocol("the GPT-Live WebRTC answer has no SDP"));
+        };
+        let session: LiveSessionInfo =
+            serde_json::from_value(created["session"].clone()).unwrap_or_default();
+        tracing::debug!(session.id = %session.id, "gpt-live webrtc session created");
+        Ok(WebRtcAnswer { session, sdp: sdp.to_string() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::openai::live::session::tests::client;
+
+    const OFFER: &str =
+        "v=0\r\no=- 46117 2 IN IP4 127.0.0.1\r\ns=-\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n";
+
+    fn sessions(server: &MockServer) -> LiveSessions {
+        client(&format!("{}/v1/live/sessions", server.uri().replacen("http", "ws", 1)))
+    }
+
+    #[test]
+    fn the_default_policy_lets_the_browser_mute_unmute_and_close_only() {
+        assert_eq!(
+            DataChannelPolicy::default().to_wire().unwrap(),
+            json!({
+                "allowed_client_events": ["session.input_audio.mute", "session.input_audio.unmute", "session.close"],
+                "allowed_server_events": "all"
+            })
+        );
+        assert_eq!(
+            DataChannelPolicy::allow_all().allow_client_event("ignored").to_wire().unwrap(),
+            json!({"allowed_client_events": "all", "allowed_server_events": "all"})
+        );
+        assert_eq!(
+            DataChannelPolicy::default()
+                .allow_server_event("session.output_transcript.delta")
+                .allow_response_event("response.output_text.delta")
+                .to_wire()
+                .unwrap()["allowed_server_events"],
+            json!([
+                {"type": "session.output_transcript.delta"},
+                {"type": "response.event", "response_event": "response.output_text.delta"}
+            ])
+        );
+        let mut long = DataChannelPolicy::default();
+        for index in 0..254 {
+            long = long.allow_client_event(format!("event.{index}"));
+        }
+        assert!(long.to_wire().is_err());
+        assert!(DataChannelPolicy::default().allow_client_event(" ").to_wire().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_browser_offer_creates_a_session_and_returns_its_answer() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/live/sessions"))
+            .and(header("authorization", "Bearer sk-local"))
+            .and(body_json(json!({
+                "session": {
+                    "model": "gpt-live-1.2",
+                    "instructions": "Be brief.",
+                    "delegation": {"type": "client"},
+                    "audio": {"output": {"voice": "marin"}},
+                    "client": {"data_channel": {
+                        "allowed_client_events": ["session.input_audio.mute", "session.input_audio.unmute", "session.close"],
+                        "allowed_server_events": "all"
+                    }}
+                },
+                "transport": {"type": "webrtc", "sdp": OFFER, "dcid": 0}
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "session": {"id": "live_web1", "model": "gpt-live-1.2", "status": "active",
+                    "delegation": {"type": "client"}},
+                "transport": {"type": "webrtc", "sdp": "v=0\r\nanswer\r\n"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let answer = sessions(&server)
+            .create_webrtc(WebRtcOffer::new(OFFER).with_dcid(0), &LiveConfig::new("Be brief."))
+            .await
+            .unwrap();
+        assert_eq!(
+            (answer.session.id.as_str(), answer.sdp.as_str()),
+            ("live_web1", "v=0\r\nanswer\r\n")
+        );
+        assert_eq!(answer.session.delegation_type.as_deref(), Some("client"));
+    }
+
+    #[tokio::test]
+    async fn refusals_keep_the_status_and_drop_the_provider_message() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(502))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": {
+                "code": "invalid_offer", "message": "the caller's secret"}})))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(401)).mount(&server).await;
+        let live = sessions(&server);
+        let config = LiveConfig::new("hi");
+        let failed = live.create_webrtc(WebRtcOffer::new(OFFER), &config).await;
+        assert!(
+            matches!(&failed, Err(RealtimeError::ServerError { code, message }) if code == "502" && message.contains("transport failed")),
+            "{failed:?}"
+        );
+        let refused = live.create_webrtc(WebRtcOffer::new(OFFER), &config).await;
+        assert!(
+            matches!(&refused, Err(RealtimeError::ServerError { code, message }) if code == "invalid_offer" && !message.contains("secret")),
+            "{refused:?}"
+        );
+        let unauthorized = live.create_webrtc(WebRtcOffer::new(OFFER), &config).await;
+        assert!(matches!(unauthorized, Err(RealtimeError::AuthError(_))));
+    }
+
+    #[tokio::test]
+    async fn offers_and_formats_webrtc_cannot_take_are_refused_before_sending() {
+        let live = LiveSessions::new("sk-local").with_base_url("ws://127.0.0.1:9/v1/live/sessions");
+        let config = LiveConfig::new("hi");
+        assert!(matches!(
+            live.create_webrtc(WebRtcOffer::new("not sdp"), &config).await,
+            Err(RealtimeError::ConfigError(_))
+        ));
+        let pcmu = config.clone().with_audio_format(LiveAudioFormat::Pcmu);
+        assert!(matches!(
+            live.create_webrtc(WebRtcOffer::new(OFFER), &pcmu).await,
+            Err(RealtimeError::ConfigError(_))
+        ));
+    }
+}

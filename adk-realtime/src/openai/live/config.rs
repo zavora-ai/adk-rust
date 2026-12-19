@@ -530,6 +530,11 @@ impl LiveConfig {
 
     /// The `session.start` event, validated.
     pub(crate) fn start_event(&self) -> Result<Value> {
+        Ok(json!({ "type": "session.start", "session": self.session_body()? }))
+    }
+
+    /// The session object `session.start`, WebRTC creation and SIP accept carry, validated.
+    pub(crate) fn session_body(&self) -> Result<Value> {
         if self.model.trim().is_empty() {
             return Err(RealtimeError::config("set a GPT-Live model, such as gpt-live-1.2"));
         }
@@ -560,7 +565,7 @@ impl LiveConfig {
         if let Some(store) = self.store {
             session["store"] = json!(store);
         }
-        Ok(json!({ "type": "session.start", "session": session }))
+        Ok(session)
     }
 }
 
