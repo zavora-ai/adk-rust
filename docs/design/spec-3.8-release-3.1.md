@@ -299,7 +299,7 @@ Type and trait sketches in this section show shape and responsibility; names may
 | `adk-creative` | NEW crate | Brush gestures and pigment rendering ([§7.12](#712-downstream-code-on-main)) | `schemars` (workspace pin) | **Experimental** |
 | `adk-rust` | `decisions` (new; `systemone`, `gemini-decisions`), `openai-live` (new) | Umbrella forwards; `decisions` joins the `full` tier; `openai-live` stays in no tier while Experimental | — | — |
 
-Each new umbrella feature changes what links, as [`docs/feature-surface.md`](../../docs/feature-surface.md) requires.
+Each new umbrella feature changes what links, as [`docs/feature-surface.md`](../../docs/feature-surface.md) requires, except `decisions`: it compiles modules of crates `gemini` already links (the Gemini client and the reqwest stack), so it links nothing new and is recorded there as a `kind="keep"` exception. `OpenAIDecisionModel` stays under `openai` and `RoutedLlm` under `models`.
 
 ### 7.2 The neutral vocabulary in `adk-core`
 
@@ -379,7 +379,7 @@ pub struct RequestOptions {
     pub cache: Option<CachePolicy>,
     pub end_user: Option<EndUser>,
     pub compaction: Option<CompactionPolicy>,
-    /// A model of the same provider for this call only; honoured by `RoutedLlm`.
+    /// A route of a `RoutedLlm`, by route name or model name, for this call only.
     pub model: Option<String>,
 }
 
@@ -444,7 +444,7 @@ pub struct PendingToolResult { pub call_id: String, pub name: String, pub handle
 - **Async tools.** When the model's capability row has `async_tools` and `Tool::is_long_running()` is true, the agent records a `PendingToolResult` part in history (a `FunctionResponse` whose `annotations` carry `{"adk":{"pending":true,"handle":…}}`), keeps the turn going, and delivers the late result through `Runner::deliver_tool_result(session, call_id, value)`. Anthropic receives the pending part as `status: "running"`; OpenAI receives nothing until the late output [P]. Without the capability the run waits, as in 3.0.
 - **Media in tool results.** `FunctionResponseData` already carries `inline_data` and `file_data`; 3.1 makes the OpenAI (OA-D14) and DeepSeek (DS-3) clients send them instead of dropping or moving them.
 - **End-user identity.** The runner fills `RequestOptions::end_user` only when the application opts in with `Runner::builder().end_user_identity(EndUserIdentity::HashedSessionUser)`; the hash is SHA-256 of the session user ID with an application salt.
-- **Per-request override.** `RequestOptions::model` is honoured by `RoutedLlm` ([§7.3](#73-decision-models)), which holds one client per model; a bare provider client ignores it and logs at `debug`.
+- **Per-request override.** `RequestOptions::model` is honoured by `RoutedLlm` ([§7.3](#73-decision-models)), which holds one client per route, of any provider: it names a route by the route's name or its model's name, that route serves the call alone with no decision asked and never escalates, and a name that matches no route fails with `model.routed.unknown_model`. A bare provider client ignores it and logs at `debug`.
 
 **Tests.** Unit tests per term; a property test (100+ cases) that `RequestOptions` round-trips through `extensions`; a property test that `OpaqueItem` survives compaction and history processors byte-identical; contract tests per provider that each neutral term reaches the documented wire field.
 
@@ -585,27 +585,52 @@ pub trait DecisionModel: Send + Sync {
 
 | Backend | Crate, feature | Endpoint | Profile | Mapping notes |
 |---|---|---|---|---|
-| `OpenAIDecisionModel` | `adk-model`, `openai` | `POST /v1/decisions`, `gpt-6-luna` [P] | 400 questions, 255 choices, 10 levels, images, per-question refusal, `Native`, caches (`prompt_cache_key`, 30 m) [P] | The reference documents no response ID [P]; the receipt takes the HTTP request-ID header (inferred in the report); `{type:"refusal"}` → `Refused` |
-| `GeminiDecisionModel` | `adk-model`, `gemini-decisions`; client in `adk-gemini`, `decisions` | Studio `v1beta/decisions` with `x-goog-api-key`; Cloud `aiplatform.googleapis.com` (`global`) or `aiplatform.{us,eu}.rep.googleapis.com`, ADC, `X-Goog-User-Project`, Priority header [P] | 1,000 keyed questions, no per-question refusal, `Native`, batch-shape sensitive, no caching [P] | `noul` → `Binary`; Decision 2 score confidence → `SpreadAware`; Studio 400 with a string `error.code` and Cloud 200 with `prompt_feedback` both → `DecisionOutcome::Blocked` [P]; no response ID or served model in the response [N] |
-| `SystemOneDecisionModel` | `adk-model`, `systemone` | `POST /v1/systemone` (`state`, keyed questions); vLLM `/v1/decisions` (text, 1–64 questions, needs `--logprobs-mode`) [P] | Per server; entropy confidence | `box` questions stay `Extension`; vLLM 501 → `Unavailable` |
-| `LogprobDecisionModel` | `adk-model`, `systemone` | Any OpenAI-compatible chat endpoint returning `top_logprobs` | Per question: one call, label tokens | Softmax over the first token of each option label; `Readout::LogprobReadout`; refuses option sets whose labels share a first token |
+| `OpenAIDecisionModel` | `adk-model`, `openai` | `POST /v1/decisions`, `gpt-6-luna` [P] | 400 questions, 255 choices, 10 levels, images, per-question refusal, `Native`, caches (`prompt_cache_key`, 30 m) [P] | The reference documents no response ID [P]; the receipt takes the HTTP request-ID header (inferred in the report) and the served model from the reply's `model`; `{type:"refusal"}` → `Refused`; `cache_key` → `prompt_cache_key`, `end_user` → `safety_identifier`; `priority` and `prompt_cache_options` are not sent; `extensions["openai"]` and `extensions["openai-decisions"]` are both merged into the body; spend vendor `openai` |
+| `GeminiDecisionModel` | `adk-model`, `gemini-decisions`; client in `adk-gemini`, `decisions` | Studio `v1beta/decisions` with `x-goog-api-key`; Cloud `aiplatform.googleapis.com` (`global`) or `aiplatform.{us,eu}.rep.googleapis.com`, ADC, `X-Goog-User-Project`, Priority header [P] | 1,000 keyed questions, 255 options, 255 score levels, image, audio, video and document state, no per-question refusal, `Native`, batch-shape sensitive, no caching [P] | `noul` → `Binary`; confidence `MaxProbability` for `noul` and `choice`, `SpreadAware` for a Decision 2 score (`MaxProbability` on Decision 1), `ProviderDefined` for an extension; the request's instructions open every question's instructions, except an extension question's, which is sent as given; when any name is not a valid key, every question is keyed by position (`q0`, `q1`, …); a boolean `ChoiceKey` fails with `decision.profile`; Studio drops `priority`, and `cache_key` and `end_user` are never sent; Studio 400 with a string `error.code` and Cloud 200 with `prompt_feedback` both → `DecisionOutcome::Blocked` with every answer `Refused` [P]; no response ID or served model in the response [N]; spend vendor `gemini` |
+| `SystemOneDecisionModel` | `adk-model`, `systemone` | `POST /v1/systemone` (`state`, keyed questions); vLLM `/v1/decisions` (text, 1–64 questions, needs `--logprobs-mode`) [P] | 64 questions, 255 choices, 10 levels and text state by default, `with_profile` per server; System One `Native`, vLLM `LogprobReadout` with per-question refusal | Confidence `1 − H/ln N` (`NormalizedEntropy`) over the normalised probabilities; `box` questions stay `Extension`, with a `ProviderDefined` confidence; vLLM 501 → every question `Unavailable` at zero cost; both unpriced, metered in tokens |
+| `LogprobDecisionModel` | `adk-model`, `systemone` | Any OpenAI-compatible chat endpoint returning `top_logprobs` | One call per question; `LabelStyle::Letters` by default (26 choices, 10 levels) | A label's probability is the summed `exp(logprob)` of the first token's top candidates (20 by default) that begin it, case-insensitively, a missing label counting 0, normalised over the labels; the confidence is the top label's share times the label mass; `Readout::LogprobReadout`; with no tokenizer, labels must differ in their first character and hold no whitespace, else `model.logprob.label_tokens` before sending; unpriced, metered in tokens |
 | `PromptedDecisionModel` | `adk-core` | Any `Arc<dyn Llm>` through structured output | Model's own limits | The `Decider` path today: schema-constrained JSON; `Readout::Prompted`, `ConfidenceKind::Prompted`; a reply that names no option is an error, never a guess |
+
+Every backend runs `DecisionProfile::check` before metering and before any network call, and digests with `DecisionRequest::input_digest`. An `Extension` question for another provider, or a question kind a backend does not ask, is not sent and is answered `Unavailable`.
+
+**Names and providers.** A threshold key takes `Receipt::provider`, so these strings are part of the calibration contract; the spend vendor keys spend limits.
+
+| Backend | `DecisionModel::name()` | `Receipt::provider` | Spend vendor |
+|---|---|---|---|
+| `OpenAIDecisionModel` | `openai-decisions` | `openai-decisions` | `openai` |
+| `GeminiDecisionModel` | `gemini-decisions` | `gemini-decisions` | `gemini` |
+| `SystemOneDecisionModel::new` | `systemone` | `systemone` | `systemone` |
+| `SystemOneDecisionModel::vllm_decisions` | `vllm-decisions` | `vllm` | `vllm` |
+| `LogprobDecisionModel` | `logprob` | `with_provider`, else `vendor_for_model` of the model id (`unknown` for an open model) | the provider |
+| `PromptedDecisionModel` | the wrapped model's name | the last call's provider | the wrapped model's |
+
+**Error codes.** Core types use `decision.*` (`decision.invalid_request`, `decision.profile`, `decision.invalid_probabilities`, `decision.invalid_choice`, `decision.blocked`, `decision.refused`, `decision.unavailable`), `decision_turn.*` and `decision_gate.*`. A backend uses `model.<provider>.*`, the provider name with hyphens as underscores (`model.openai_decisions.*`, `model.gemini_decisions.*`, `model.systemone.*`, `model.logprob.*`); a transport error from a client the backend wraps keeps that client's code (`model.gemini.*`); `RoutedLlm` uses `model.routed.*`. A request a backend does not accept fails with `decision.profile`.
 
 **Consumers.**
 
 | Consumer | Change | Code |
 |---|---|---|
 | `Decider`, `decide` | Re-based on `PromptedDecisionModel`; `Decider::with_decision_model(Arc<dyn DecisionModel>)` routes a choice to any backend; `Decision<T>` keeps its fields; `confidence` is the answer's value | [`decision.rs:183, 214`](../../adk-core/src/decision.rs) |
-| `DecisionNode`, `DecisionAgent` | Accept an `Arc<dyn DecisionModel>`; write the `Readout` and confidence kind into state beside the choice | [`adk-graph/src/decision.rs:154`](../../adk-graph/src/decision.rs), [`decision_agent.rs:259`](../../adk-agent/src/workflow/decision_agent.rs) |
-| `DecisionRouter` / `RoutedLlm` | An `Llm` that asks a decision model which route a request takes and escalates to the next model when the answer is `Unsure`; also honours `RequestOptions::model` | Beside `FallbackLlm` ([`fallback.rs:235`](../../adk-model/src/fallback.rs)) |
-| `DecisionGate` | An advisory `ToolCallScreen`-style predicate in the governed path: its answer can turn `Allow` into `RequireApproval`, never the reverse; a `Refused`, `Unsure` or `Unavailable` answer raises scrutiny | [`authorize_tool_call`, `governance.rs:2286`](../../adk-core/src/governance.rs) |
+| `DecisionNode`, `DecisionAgent` | The `decision_model` builder method takes an `Arc<dyn DecisionModel>`; with one, the decision record in state — `DecisionNode`'s `<output_key>_decision`, `DecisionAgent`'s `output_key` — gains `readout` and `confidence_kind` (snake_case) beside the choice; without one, each record keeps its 3.0 shape | [`adk-graph/src/decision.rs:154`](../../adk-graph/src/decision.rs), [`decision_agent.rs:259`](../../adk-agent/src/workflow/decision_agent.rs) |
+| `DecisionRouter` / `RoutedLlm` | An `Llm` over ordered routes that asks a decision model one choice question, `route`, about the latest user text, and serves the most likely route. An `Unsure` answer, or a confidence below `with_min_confidence`, escalates to the next route. A route that fails on a `FallbackTrigger` before its first response fails over to the next one, as `FallbackLlm` does, never after. No answer — refused, unavailable, blocked, a failed decision call, no user text, or no router — goes to the default route (the first unless `default_route` names another). Every complete response carries `provider_metadata["routed"]`: route, model, reason (`decided`, `escalated`, `default`, `override`) and the decision's confidence. Also honours `RequestOptions::model` ([§7.2](#72-the-neutral-vocabulary-in-adk-core)) | Beside `FallbackLlm` ([`fallback.rs:235`](../../adk-model/src/fallback.rs)) |
+| `DecisionGate` | An advisory `ToolCallScreen`-style predicate in the governed path, set per agent (`LlmAgentBuilder::decision_gate`, `CodeActAgentBuilder::decision_gate`) or on a custom loop's `ToolGate::with_decision_gate`, not on `RunConfig`. It is asked only about a call the policy allows, that needs no confirmation and that no person requested; its answer can turn `Allow` into `RequireApproval`, never the reverse; a `Refused`, `Unsure` or `Unavailable` answer raises scrutiny. A call it holds is decided by a person's confirmation sources, never by the `ToolReviewer`. A call the policy holds is not assessed, so the run's reviewer may still decide it, as intended. Realtime runners, governed graph nodes, the MCP server, AWP executors, surface verbs and provider-executed built-in tools take no gate | [`authorize_tool_call`, `governance.rs:2286`](../../adk-core/src/governance.rs) |
 | Post-condition checks | `PostCondition::check(screenshot, expectation)` after a governed action; a failed check returns the step as unmade | §7.11 |
 | GPT-Live triggers | `decision.event` → `DecisionResponse` | §7.7 |
-| `ModelApprover`, `LlmJudge`, `StructuredJudge` | Their verdict becomes a score question; the prompted path stays the default backend | [`review.rs:502`](../../adk-core/src/review.rs), [`llm_judge.rs:23`](../../adk-eval/src/llm_judge.rs), [`structured_judge.rs:86`](../../adk-eval/src/structured_judge.rs) |
+| `ModelApprover`, `LlmJudge`, `StructuredJudge` | `with_decision_model` asks the verdict as a score question; the legacy prompted JSON verdict, not `PromptedDecisionModel`, stays the default backend. `ModelApprover` asks `verdict` with the levels `deny`, `escalate` and `approve`: approve or deny needs the level's probability and the answer's confidence both at `min_confidence`, a tie goes to the lower level, anything else escalates, and the reviewer is `model:<DecisionModel::name()>`; whether a decision answer may approve is [Q32](#13-open-questions). A judge's score is Σ p·level over levels scored from 0.0 to 1.0 and its verdict the most likely level; `StructuredJudge` asks `score` (over a rubric's scale) then `verdict`; no answer is a `JudgeError` for `LlmJudge` and a `Fail` with score 0.0 for `StructuredJudge`. `LlmJudge::*_request` and `StructuredJudge::*_request` return each judgement's request, so its questions can be calibrated; `Evaluator::set_judge` is new | [`review.rs:502`](../../adk-core/src/review.rs), [`llm_judge.rs:23`](../../adk-eval/src/llm_judge.rs), [`structured_judge.rs:86`](../../adk-eval/src/structured_judge.rs) |
 
-**Calibration.** `ThresholdStore` keys a threshold by `(provider, model version, question fingerprint, batch fingerprint)`: the fingerprints are SHA-256 over the canonical question and over the ordered list of question fingerprints, so a threshold tuned on one batch shape never applies to another — Gemini Decision 2 is batch-shape sensitive [P]. `adk_eval::CalibrationRun` takes labelled examples, runs a backend, and writes per-question thresholds with their reliability curve; nothing in the framework sets a threshold the user did not store. A question with no stored threshold is answered `Answered`, never `Unsure`.
+**Calibration.** `ThresholdStore` is a trait with one implementation in 3.1, `InMemoryThresholdStore`; durable stores are deferred. It keys a threshold by `(provider, model version, question fingerprint, batch fingerprint)`:
 
-**Defects fixed:** GM-1 and GM-4, the Gemini groundwork Decisions needs ([§8](#8-defect-register)). **Tests:** a conformance macro every backend passes (order, normalisation, profile refusal, block versus refusal, receipt fields); recorded-response tests per backend; a property test (100+ cases) that `DecisionGate` never lowers a verdict; a property test that probability vectors normalise within 1e-6; `#[ignore]`d live tests for OpenAI and Gemini Studio.
+| Key part | Definition |
+|---|---|
+| Provider | `Receipt::provider` (the names table above) |
+| Model version | The receipt's served model, else the requested model; an alias, or a backend that reports no served model, gives no isolation across a provider-side model update |
+| Question fingerprint | SHA-256 over the canonical question: name, text and kind |
+| Batch fingerprint | SHA-256 over the ordered list of question fingerprints, so a threshold tuned on one batch shape never applies to another — Gemini Decision 2 is batch-shape sensitive [P] |
+| Not in the key | The instructions, the state and the options: a threshold tuned under one set of instructions (`ModelApprover` guidance, `DecisionModelGate` instructions) also applies under another |
+
+A threshold records the `ConfidenceKind` and `Readout` it was tuned on; an answer of another kind or readout is not compared with it, stays `Answered` and is logged at `warn`. `adk_eval::CalibrationRun` takes labelled examples and runs a backend. A binary answer is correct when `p_true >= 0.5` matches its label, a choice or score answer when its most likely option or level is the label, and a boolean label names a boolean option. The threshold is the lowest observed confidence at which the answers at or above it reach the target accuracy (0.9 by default), chosen only with at least `min_samples` answers (20 by default), and carries its reliability curve. Every label is checked before the first call; an example whose call fails is listed in the report and the run goes on, while a budget, spend-cap or kill-switch refusal ends it. Nothing is stored until `CalibrationReport::write`, and nothing in the framework sets a threshold the user did not store. A question with no stored threshold is answered `Answered`, never `Unsure`.
+
+**Defects fixed:** GM-1 and GM-4, the Gemini groundwork Decisions needs ([§8](#8-defect-register)). **Tests:** a conformance macro every backend passes (order, normalisation, profile refusal, block versus refusal, receipt fields); response-fixture tests per backend, OpenAI's derived from the API reference rather than live recordings; a property test (100+ cases) that `DecisionGate` never lowers a verdict; a property test that probability vectors normalise within 1e-6; `#[ignore]`d live tests for OpenAI and Gemini Studio.
 
 ### 7.4 Receipts, the typed decision turn, the turn journal and the budget tree
 
@@ -693,8 +718,9 @@ pub enum Charge { Known(u64), Uncertain }
 |---|---|
 | One receipt type | `meter_usage` builds a `Receipt` for every metered call and puts it on `MeteredUsage::receipt`; `LlmResponse::provider_metadata["adk"]["receipt"]` carries it in the event stream; `Runner::builder().receipt_sink(Arc<dyn ReceiptSink>)` stores it. Decision-model calls and `DecisionTurn` write the same type |
 | Served model and tier | From the provider's echo (`model`, `service_tier`), never from the request; a dated snapshot resolves to its family for pricing ([§7.5](#75-defaults-catalog-capability-table-and-rate-cards)) |
-| Typed turn | `DecisionTurn<T>` sends a JSON Schema derived from `T`, validates the reply with the caller's validator, and repairs at most `repair_budget` times with the validator's message; it never forces `tool_choice`, which Claude 5.x rejects [P]; it accepts images as `Part::InlineData` |
-| Exactly once | `DecisionTurn::with_journal(key)` claims before calling. `Completed` with a matching digest returns the stored value and receipts with `replayed: true` and no provider call; `DigestMismatch` is an error; `InFlight` past its lease and `Uncertain` are errors the caller resolves — the turn is never re-sent silently. An approval is never replayed |
+| Typed turn | `DecisionTurn::new(model, schema)` takes the JSON Schema of `T` as an argument — `schemars::schema_for!(T)` or a hand-written `serde_json::Value` — rather than deriving it. The validator is synchronous, `Fn(&T) -> Result<(), String>`. A reply that does not parse, or that the validator rejects, is repaired at most `repair_budget` times with the reason; it never forces `tool_choice`, which Claude 5.x rejects [P]; it accepts images as `Part::InlineData` |
+| Typed turn errors | An empty input fails with `decision_turn.invalid_input` before any call; a reply still rejected when the budget is spent fails with `decision_turn.rejected`, every call's receipt under `details.metadata["receipts"]` |
+| Exactly once | `DecisionTurn::with_journal(key)` arrives with the journal in E1; B8's shape takes it additively. It claims before calling. `Completed` with a matching digest returns the stored value and receipts with `replayed: true` and no provider call; `DigestMismatch` is an error; `InFlight` past its lease and `Uncertain` are errors the caller resolves — the turn is never re-sent silently. An approval is never replayed |
 | Worst-case reservation | The hold is the price of `max_output_tokens` plus the prompt at the model's highest applicable rate, times `1 + retries` |
 | Create-only claims | `reserve` takes a caller claim string; a second reserve with the same claim returns the first hold (SQLite `INSERT … ON CONFLICT DO NOTHING`, PostgreSQL the same, object stores `If-None-Match: *`) |
 | Uncertain charges | `Charge::Uncertain` keeps the hold past `DEFAULT_RESERVATION_TTL` until reconciliation settles it; it is never released to make room |
@@ -930,14 +956,15 @@ use adk_gemini::decisions::{CreateDecisionRequest, DecisionQuestion};
 let request = CreateDecisionRequest::builder()
     .model("gemini-decision-2")
     .state_text("Caller: can you move my three o'clock to Friday?")
-    .question("is_command", DecisionQuestion::noul())
-    .question("risk", DecisionQuestion::score(["none", "low", "high"]))
+    .question("is_command", DecisionQuestion::noul("Is the caller asking for a change?"))
+    .question("risk", DecisionQuestion::score("How risky is the change?", ["none", "low", "high"]))
     .build()?;
 ```
 
 | Item | Change | Code at `77ec8a228` | Register |
 |---|---|---|---|
-| Regional endpoints | `GoogleCloudConfig::endpoint()` maps `us` and `eu` to `aiplatform.{us,eu}.rep.googleapis.com`, as `adk-session` already does | [`adk-gemini/src/client.rs:1099–1105`](../../adk-gemini/src/client.rs); [`adk-session/src/vertex.rs:219–220`](../../adk-session/src/vertex.rs) | GM-1 |
+| Regional endpoints | `GoogleCloudConfig::endpoint()` maps `us` and `eu` to `aiplatform.{us,eu}.rep.googleapis.com`, as `adk-session` already does; `StudioBackend::detect_vertex_url` also recognises the `.rep` hosts | [`adk-gemini/src/client.rs:1099–1105`](../../adk-gemini/src/client.rs); [`adk-session/src/vertex.rs:219–220`](../../adk-session/src/vertex.rs) | GM-1 |
+| Cloud Decisions locations | Decisions serves only `global`, `us` and `eu`; a single region such as `us-central1` is refused before sending. `GeminiDecisionModel::from_google_cloud_client(client, location)` wraps a Cloud client | `adk-gemini/src/decisions/`; `adk-model/src/gemini/decisions.rs` | — |
 | Video MIME type | `Content::video_uri` infers the MIME type from the URI, and `video_uri_with_mime` sets it; Cloud rejects a video block without one [P] | [`adk-gemini/src/interactions/model.rs:73–79`](../../adk-gemini/src/interactions/model.rs) | GM-2 |
 | Unknown modalities | Tolerant decode (§3.1 stand-in) | [`interactions/model.rs:462`](../../adk-gemini/src/interactions/model.rs) | GM-3 |
 | String error codes | The response decoder accepts a string `error.code` beside a number, which a Decisions block returns [P] | [`adk-gemini/src/backend/mod.rs:43–54`](../../adk-gemini/src/backend/mod.rs) | GM-4 |
@@ -1001,6 +1028,7 @@ pub struct StandingGrant {
 | Hidden and intent arguments | `IntentTool::wrap(tool).with_intent().hide(["force"])` adds `why` and `effect` to the schema, strips them before execution, passes them to the policy and the audit record; a call that sets a hidden argument is returned unmade | [`adk-core/src/tool.rs:15`](../../adk-core/src/tool.rs) |
 | Exclusive lane | `Tool::resource_lane()` with a default of `None`; the runner's `LaneRegistry` serialises calls on one lane across sessions, emits `Queued` and `Acquired` events, and excludes approval waits from tool timeouts | [`adk-runner/src/builder.rs`](../../adk-runner/src/builder.rs) |
 | MCP annotations | `McpToolset` already maps `readOnlyHint` and `idempotentHint` to `ToolEffect`; 3.1 also reads `destructiveHint` into `effect_class()`, and `adk-computer-use` publishes an effect manifest for `computer-use-mcp` tools | [`adk-tool/src/mcp/toolset.rs:415–419`](../../adk-tool/src/mcp/toolset.rs) |
+| Advisory decision gate (B13) | Set per agent and on `ToolGate::with_decision_gate`, not on `RunConfig`; asked only about policy-allowed calls that need no confirmation and that no person requested. Realtime runners take no gate, so a live session's calls are not assessed; nor are governed graph nodes, the MCP server, AWP executors, surface verbs or built-in tools ([§7.3](#73-decision-models) Consumers) | [`authorize_tool_call`, `governance.rs:2286`](../../adk-core/src/governance.rs) |
 
 **Computer use.** `ComputerAction` is `#[non_exhaustive]` ([`computer.rs:90`](../../adk-core/src/computer.rs)), so 3.1 adds variants: `DragPath { path, modifiers }`, `ScrollBy { at, dx, dy, modifiers }`, `ExtraButton { button: ExtraMouseButton, at }` (back and forward), `MoveWith { at, modifiers }`, and `ClickTarget { target: Target, button, count }` where `Target` is `Point`, `Element { reference }` or `Text { label }` — accessibility references first, pixels last. `ComputerActuator::perform_batch` has a default body that performs in order and stops at the first failure. `adk_computer_use::OpenAIComputerTool` takes the GA `computer_call.actions[]` (OA-D15) and runs each action through the governed path as the Claude toolset already does ([`adk-computer-use/src/toolset.rs:1–10`](../../adk-computer-use/src/toolset.rs)); after a refused or held action, the rest of the batch is answered with the halt text; safety checks are acknowledged only when a person approved them. `computer-use-preview` shut down on 2026-07-23 [P]; OpenAI's samples use `gpt-6.2-sol` for `computer` and its selection guide names 6.1 Terra or 6.2 Sol [P].
 
@@ -1248,10 +1276,10 @@ Every defect the research, CI runs and a live Zarvis run found, verified at `77e
 | V-I9 | An uncertain charge keeps its hold until reconciliation; reservation TTLs never release it | Property test |
 | V-I10 | A call that sets a hidden argument is returned unmade and audited; the tool never sees the argument | Unit test, S7 |
 | V-I11 | Safety checks are acknowledged only after a person approved them; a refused or held action halts the rest of the batch | S8 |
-| V-I12 | A policy stop is never retried, and neither `FallbackLlm` nor `RoutedLlm` sends the same request to another model after one | Unit test |
+| V-I12 | A policy stop is never retried, and neither `FallbackLlm` nor `RoutedLlm` sends the same request to another model after one; a policy stop from `RoutedLlm`'s decision model fails the call before any route is asked | Unit test |
 | V-I13 | Raw and WebSocket paths run the same pre-send guards and adapters as the typed HTTP path | Wire-equality tests |
 | V-I14 | Delegated tokens are zeroized on drop and never logged; `DelegatedGrant`'s rustdoc states that its serialised form is a secret | Unit test |
-| V-I15 | A `us` or `eu` location reaches only the matching `.rep` host | Endpoint table test |
+| V-I15 | A `us` or `eu` location reaches only the matching `.rep` host, for every URL `adk-gemini` builds through `GoogleCloudConfig::endpoint()` or `decisions_endpoint`. Vertex Live in `adk-realtime` and the Vertex REST clients of other crates build `{location}-aiplatform` hosts themselves and are outside it in 3.1 | Endpoint table test |
 | V-I16 | An outbound call is not retried after 502 or 504 without the caller's explicit choice [P] | Unit test |
 
 ### 9.3 Audit records
@@ -1286,7 +1314,7 @@ Every defect the research, CI runs and a live Zarvis run found, verified at `77e
 | `ROADMAP.md:32, 187–189` | 3.1.0 becomes current; the stale refusal rows close; 3.1's deferred items (§3.1) get rows | F6 |
 | `AGENTS.md:361–368, 372–377` | Model table and deprecated list from §7.5; a decision-model row; `muse-voice` in the `adk-realtime` feature list | A13, D17 |
 | `STABILITY.md` carve-outs | `adk-realtime` `openai-live` Experimental (path: GPT-Live API stable for two releases); `adk-realtime` `muse-voice` Experimental (path: Meta labels the model's status and publishes the Realtime Voice event schema); `adk-gemini` `decisions` Cloud path Experimental (path: the Cloud API leaves Preview); `adk-creative` row at Experimental if it ships | D1, D17, B3, F3 |
-| `docs/feature-surface.md` | Records for `decisions` and `openai-live` in the umbrella | B14, D13 |
+| `docs/feature-surface.md` | Records for `decisions` (a `kind="keep"` exception: it links nothing new) and `openai-live` in the umbrella | B14, D13 |
 | `docs/official_docs/` | Decision models guide; GPT-Live guide with the 1.2 model table, video rules and pricing in `realtime/providers.md`; telephony corrections (GL-5); OpenAI GPT-6 guide and `openai-responses.md:163`; DeepSeek and `ollama.md:51`; Muse models, the contributor retirement and the Spark 1.3 audio note, and Mistral reasoning, effort and field rules, in `models/providers.md` and `adk-model/README.md`; Muse Realtime Voice in `realtime/providers.md`; governance reference; migration notes | per PR, F4 |
 | `CATALOG_AS_OF` ([`catalog.rs:21`](../../adk-model/src/catalog.rs)) | Set to the date the catalog PR re-reads its sources; re-read in the release PR | A12, F8 |
 | `changelog.d/` | One fragment per user-facing PR; a changed default is a `changed` fragment with its price difference; Zarvis-only fragments stay in the Zarvis repository | every PR |
@@ -1512,6 +1540,8 @@ Waves C and D start when A merges; B and E share the dependency on A4 and run be
 | Q29 | The replacement ADK records for Codestral 25.08, for which Mistral names none | (a) `mistral-small-latest`, since Small 4 unifies Devstral [P]; (b) `MISTRAL_DEFAULT` | (a) |
 | Q30 | Third-party models hosted on the Mistral API (GLM, DeepSeek) | (a) Priced rows with no role constant; (b) left out | (a): pricing keeps cost caps working, and no row recommends them |
 | Q31 | The Mistral economy recommendation when `mistral-5-nano` reaches GA | (a) Move it to `mistral-5-nano`; (b) keep `mistral-small-latest` | (a) at GA: $0.105 / $0.30 against $0.15 / $0.60 [P] |
+| Q32 | May `ModelApprover`'s decision-model path approve a call the policy holds? With `with_decision_model`, an `approve` answer whose probability and confidence reach `min_confidence` approves the call (B12, [`review.rs:766`](../../adk-core/src/review.rs)); the path is opt-in, never decides a call the decision gate holds, and has a confidence floor. V-I1 says no decision answer authorizes anything, and T1 names that threat | (a) Keep approvals: carve the opt-in decision-model reviewer out of V-I1 and T1; (b) Deny or escalate only: a decision-model review never approves, and V-I1 stands as written | Open: owner decision |
+| Q33 | Does a model refusal (`FinishReason::Refusal`) count as a policy stop for T10 and V-I12? `DecisionTurn` asks the model again after a refusal (it reads as a parse failure), and `RoutedLlm::escalate_on(FallbackTrigger::Refusal)` can send a refused request to the next route | (a) Yes: a refusal is final like a policy stop, so a typed turn ends on it and no fallback or route escalates on it; (b) No: T10 and V-I12 cover provider policy stops (`model.policy_stop`) only, and a refusal may be repaired or escalated where the caller opts in | Open: owner decision |
 
 ### Revisions
 
@@ -1519,6 +1549,7 @@ Waves C and D start when A merges; B and E share the dependency on A4 and run be
 |---|---|
 | 2026-12-18 | First draft from the eleven research reports, grounded at `77ec8a228` |
 | 2026-12-19 | GPT-Live 1.2, Meta Muse and Mistral reports folded in: `gpt-live-1.2` the Live default with video, speech eagerness and caller audio; §7.13 Meta Muse and §7.14 Mistral; N10 and N11; register entries MU-1…6, MI-1…5, FT-1…6, DT-1, SB-1; PRs A18, A19, C26–C33, D15–D17; Q19–Q31; Q7 and Q14 updated |
+| 2026-12-19 | Wave B gate (B15): §7.1, §7.2, §7.3, §7.4, §7.10, §7.11, §9.2 and §10.2 amended to what B1–B14 built — the B8 schema argument and synchronous validator, the B9 in-memory store and key, the B13 gate placement and scope, the B14 `keep` exception, the B10 record, the B5–B7 backend details, the names table, the error-code convention and the B11 routing rules; Q32 and Q33 added |
 
 ---
 
