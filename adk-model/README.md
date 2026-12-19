@@ -609,6 +609,12 @@ any other endpoint, such as vLLM. Reasoning history is not replayed by default:
 `with_reasoning_replay_field(ReasoningReplayField::Reasoning)` uses the `reasoning` field that
 newer vLLM deployments read. Thinking stays separate from the visible message text either way.
 
+Provider `mistral` follows Mistral's native schema: it sends `max_tokens` and `random_seed`, no
+`stream_options`, and replays thinking as `thinking` chunks of the assistant `content`
+(`ReasoningReplayField::ContentChunks`) by default. Replies whose `content` is a list of
+`thinking` and `text` chunks, streamed or not, become `Part::Thinking` and the reply text. See
+[Mistral AI](../docs/official_docs/models/providers.md#mistral-ai).
+
 ### Amazon Bedrock
 
 The snippet needs the `bedrock` feature.
