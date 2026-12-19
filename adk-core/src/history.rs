@@ -294,6 +294,8 @@ pub fn function_call_ids(events: &[Event]) -> HashSet<String> {
 /// A cut at `index` drops or summarises `events[..index]` and keeps `events[index..]`. It is
 /// balanced when no response in the kept events answers a call before the cut; a call whose
 /// response is also before the cut, or that was never answered, does not hold the cut back.
+/// A [`PendingToolResult`] does not close its call: the late result that follows it answers
+/// the same call, so the cut keeps the call, its pending answer and its late result together.
 /// Responses match calls by ID, and by name when a provider sent no ID. Streamed partial
 /// events are ignored, as history ignores them.
 ///
@@ -389,13 +391,14 @@ pub fn balanced_content_cut(contents: &[Content], end: usize) -> usize {
 }
 
 /// The largest index at or before `end` that comes before every call in `contents` still held
-/// for confirmation.
+/// for confirmation or still running.
 ///
 /// The content-history counterpart of
 /// [`held_call_compaction_limit`](crate::held_call_compaction_limit): a call is held while its
-/// latest response is a [`confirmation_pending_response`](crate::confirmation_pending_response).
-/// A compaction that summarises `contents[..index]` keeps the held call and everything after
-/// it, so a decision given later still resumes it. Calls are matched by ID.
+/// latest response is a [`confirmation_pending_response`](crate::confirmation_pending_response)
+/// or a [`PendingToolResult`]. A compaction that summarises `contents[..index]` keeps the held
+/// call and everything after it, so a decision given later still resumes it and a late result
+/// still finds its call. Calls are matched by ID.
 ///
 /// # Example
 ///
@@ -441,7 +444,8 @@ pub fn held_call_content_limit(contents: &[Content], end: usize) -> usize {
                 Part::FunctionResponse { function_response, id: Some(id), .. } => {
                     pending.insert(
                         id.as_str(),
-                        crate::is_confirmation_pending(&function_response.response),
+                        crate::is_confirmation_pending(&function_response.response)
+                            || PendingToolResult::from_part(part).is_some(),
                     );
                 }
                 _ => {}
@@ -475,8 +479,15 @@ fn cut_keeping_pairs(contents: &[Option<&Content>], end: usize) -> usize {
                 Part::FunctionCall { name, id: None, .. } => {
                     open_by_name.entry(name).or_default().push(index);
                 }
+                // A pending answer leaves its call open, so the late result that follows it
+                // stays with the call and the pending answer.
                 Part::FunctionResponse { id: Some(id), .. } => {
-                    if let Some(called_at) = open_by_id.remove(id.as_str())
+                    let called_at = if PendingToolResult::from_part(part).is_some() {
+                        open_by_id.get(id.as_str()).copied()
+                    } else {
+                        open_by_id.remove(id.as_str())
+                    };
+                    if let Some(called_at) = called_at
                         && called_at < end
                         && index >= end
                     {
@@ -614,6 +625,70 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(by_contents, vec![0, 1, 1, 1, 1, 5, 5, 7, 8]);
         assert_eq!(by_contents, by_events);
+    }
+
+    fn pending(id: &str, name: &str) -> Event {
+        let mut event = Event::new("inv");
+        event.set_content(Content {
+            role: "function".into(),
+            parts: vec![PendingToolResult::new(id, name, "task-1").to_part()],
+        });
+        event
+    }
+
+    fn late_result(id: &str, name: &str) -> Event {
+        let mut event = Event::new("inv");
+        event.set_content(Content {
+            role: "user".into(),
+            parts: vec![PendingToolResult::new(id, name, "task-1").complete(json!({"url": "u"}))],
+        });
+        event
+    }
+
+    fn contents_of(events: &[Event]) -> Vec<Content> {
+        events.iter().filter_map(|event| event.llm_response.content.clone()).collect()
+    }
+
+    #[test]
+    fn a_cut_keeps_a_pending_answer_with_its_late_result() {
+        let events = vec![
+            text("user", "render"),
+            call(Some("c1"), "render"),
+            pending("c1", "render"),
+            text("model", "rendering"),
+            text("user", "thanks"),
+            late_result("c1", "render"),
+        ];
+        let contents = contents_of(&events);
+        let by_events =
+            (0..=events.len()).map(|end| balanced_cut(&events, end)).collect::<Vec<_>>();
+        let by_contents = (0..=contents.len())
+            .map(|end| balanced_content_cut(&contents, end))
+            .collect::<Vec<_>>();
+        // Every cut between the call and its late result moves back before the call.
+        assert_eq!(by_events, vec![0, 1, 1, 1, 1, 1, 6]);
+        assert_eq!(by_contents, by_events);
+
+        // Before the late result arrives, the pending answer alone is a balanced cut.
+        assert_eq!(balanced_cut(&events[..5], 3), 3);
+    }
+
+    #[test]
+    fn a_pending_call_is_held_until_its_late_result_arrives() {
+        let events = vec![
+            text("user", "render"),
+            call(Some("c1"), "render"),
+            pending("c1", "render"),
+            text("model", "rendering"),
+            text("user", "thanks"),
+        ];
+        let contents = contents_of(&events);
+        assert_eq!(held_call_content_limit(&contents, contents.len()), 1);
+        assert_eq!(held_call_content_limit(&contents, 0), 0, "never past the requested end");
+
+        let mut delivered = contents.clone();
+        delivered.extend(contents_of(&[late_result("c1", "render")]));
+        assert_eq!(held_call_content_limit(&delivered, delivered.len()), delivered.len());
     }
 
     #[test]

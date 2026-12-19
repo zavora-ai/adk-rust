@@ -396,6 +396,12 @@ Once the call is answered — resumed with a decision, or issued again and run �
 compaction covers it as usual. A call that is never decided keeps the events from it onward
 uncompacted; deny it to release them.
 
+A long-running call whose latest answer is a pending answer (`adk_core::PendingToolResult`)
+is held the same way until its late result arrives (`Runner::deliver_tool_result`), because
+the late result answers the call by its ID. Every cut also keeps the call, its pending answer
+and its late result together (`adk_core::history::balanced_cut`), so no provider receives a
+late result whose call was summarised away.
+
 ## Notes
 
 - Compaction failure is non-fatal — the runner logs a warning and continues

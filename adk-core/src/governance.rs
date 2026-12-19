@@ -3800,15 +3800,56 @@ fn scan_all_held_calls(events: &[Event]) -> Vec<ScannedHold> {
     held
 }
 
+/// The calls in `events` whose latest answer is a [`PendingToolResult`](crate::PendingToolResult),
+/// as the timestamp of the earliest event that issued or answered each one.
+///
+/// Events a compaction already covers are skipped: their call is gone from the history.
+fn pending_async_call_times(events: &[Event]) -> Vec<DateTime<Utc>> {
+    let boundary = events
+        .iter()
+        .rev()
+        .find_map(|event| event.actions.compaction.as_ref().map(|c| c.end_timestamp));
+    let mut issued = HashMap::<&str, DateTime<Utc>>::new();
+    // The latest answer to each call: whether it is pending, and when it was answered.
+    let mut latest = HashMap::<&str, (bool, DateTime<Utc>)>::new();
+    for event in events {
+        if event.llm_response.partial
+            || event.actions.compaction.is_some()
+            || boundary.is_some_and(|end| event.timestamp <= end)
+        {
+            continue;
+        }
+        for part in event.llm_response.content.iter().flat_map(|content| content.parts.iter()) {
+            match part {
+                Part::FunctionCall { id: Some(id), .. } => {
+                    issued.entry(id.as_str()).or_insert(event.timestamp);
+                }
+                Part::FunctionResponse { id: Some(id), .. } => {
+                    let pending = crate::PendingToolResult::from_part(part).is_some();
+                    latest.insert(id.as_str(), (pending, event.timestamp));
+                }
+                _ => {}
+            }
+        }
+    }
+    latest
+        .into_iter()
+        .filter(|(_, (pending, _))| *pending)
+        .map(|(id, (_, answered))| issued.get(id).map_or(answered, |at| answered.min(*at)))
+        .collect()
+}
+
 /// Returns how many leading events of `events`, at most `end`, a compaction may cover
-/// without hiding a call still held for confirmation.
+/// without hiding a call still held for confirmation or still running.
 ///
 /// A compaction hides every event up to its end timestamp, and an agent finds held
 /// calls only among the events a compaction left visible, so compacting a held call
-/// would leave its approval with nothing to resume. The limit therefore stops before
-/// the first event that is not older than the earliest event that issued a held call,
-/// by any agent on any branch. The runner applies it to session compaction,
-/// intra-invocation compaction and context compaction alike.
+/// would leave its approval with nothing to resume. A long-running call whose latest
+/// answer is a [`PendingToolResult`](crate::PendingToolResult) counts as held too: its
+/// late result arrives under the call's ID and needs the call in the history. The limit
+/// therefore stops before the first event that is not older than the earliest event that
+/// issued a held or pending call, by any agent on any branch. The runner applies it to
+/// session compaction, intra-invocation compaction and context compaction alike.
 ///
 /// # Example
 ///
@@ -3851,6 +3892,7 @@ pub fn held_call_compaction_limit(events: &[Event], end: usize) -> usize {
     let earliest = scan_all_held_calls(events)
         .iter()
         .map(|hold| events[hold.issued_at].timestamp.min(events[hold.held_at].timestamp))
+        .chain(pending_async_call_times(events))
         .min();
     match earliest {
         Some(from) => events[..end].iter().position(|event| event.timestamp >= from).unwrap_or(end),
@@ -6050,6 +6092,45 @@ mod tests {
             "inv-2",
             vec![function_response("pay", json!({ "ok": 1 }), "c1")],
         ));
+        assert_eq!(held_call_compaction_limit(&events, events.len()), events.len());
+    }
+
+    #[test]
+    fn compaction_stops_before_a_pending_async_call_until_its_late_result() {
+        let pending = crate::PendingToolResult::new("c9", "render", "task-1");
+        let mut events = timed(vec![
+            event("user", "inv-0", vec![Part::Text { text: "render it".into() }]),
+            event("ops", "inv-0", vec![function_call("render", json!({}), "c9")]),
+            event("ops", "inv-0", vec![pending.to_part()]),
+            event("ops", "inv-0", vec![Part::Text { text: "rendering".into() }]),
+            event("user", "inv-1", vec![Part::Text { text: "thanks".into() }]),
+        ]);
+        assert_eq!(held_call_compaction_limit(&events, events.len()), 1);
+        assert_eq!(held_call_compaction_limit(&events, 0), 0, "never past the requested end");
+
+        // The late result answers the call, so nothing holds compaction back.
+        events.push(event("user", "inv-2", vec![pending.complete(json!({ "url": "u" }))]));
+        let events = timed(events);
+        assert_eq!(held_call_compaction_limit(&events, events.len()), events.len());
+    }
+
+    #[test]
+    fn a_pending_call_a_compaction_already_covers_holds_nothing_back() {
+        let pending = crate::PendingToolResult::new("c9", "render", "task-1");
+        let mut events = timed(vec![
+            event("ops", "inv-0", vec![function_call("render", json!({}), "c9")]),
+            event("ops", "inv-0", vec![pending.to_part()]),
+            event("user", "inv-1", vec![Part::Text { text: "next".into() }]),
+            event("ops", "inv-1", vec![Part::Text { text: "ok".into() }]),
+        ]);
+        let mut compaction = Event::new("inv-1");
+        compaction.timestamp = events[3].timestamp + chrono::Duration::milliseconds(1);
+        compaction.actions.compaction = Some(crate::EventCompaction {
+            start_timestamp: events[0].timestamp,
+            end_timestamp: events[1].timestamp,
+            compacted_content: Content::new("model").with_text("summary"),
+        });
+        events.push(compaction);
         assert_eq!(held_call_compaction_limit(&events, events.len()), events.len());
     }
 

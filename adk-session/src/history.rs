@@ -649,15 +649,16 @@ fn event_not_found(identity: &AdkIdentity, event_id: &str) -> AdkError {
     crate::service::rewind_event_not_found(identity, event_id)
 }
 
-/// Fails while `events` hold a call for a decision.
+/// Fails while `events` hold a call for a decision or for its late result.
 fn refuse_held_calls(identity: &AdkIdentity, events: &[Event], verb: &str) -> Result<()> {
     if adk_core::held_call_compaction_limit(events, events.len()) < events.len() {
         return Err(history_error(
             ErrorCategory::Conflict,
             "session.history.held_call",
             format!(
-                "session '{}' holds a tool call waiting for a decision, so its history cannot be \
-                 {verb}; approve or reject the call first, or fork at an event before it",
+                "session '{}' holds a tool call waiting for a decision or a late result, so its \
+                 history cannot be {verb}; approve or reject the call, or deliver its result, \
+                 first, or fork at an event before it",
                 identity.session_id
             ),
         ));

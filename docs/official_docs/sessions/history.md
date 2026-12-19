@@ -38,7 +38,7 @@ Three rules hold on every backend, whoever calls the method:
 | Rule | Error |
 |------|-------|
 | A result never keeps a tool call without its response, or a response without its call, when the history held both | `session.history.splits_tool_call` (`InvalidInput`) |
-| A rewind or edit of a session that holds a tool call waiting for a decision fails; a fork that would copy such a call fails; a fork at an earlier event succeeds | `session.history.held_call` (`Conflict`) |
+| A rewind or edit of a session that holds a tool call waiting for a decision, or a long-running call waiting for its late result, fails; a fork that would copy such a call fails; a fork at an earlier event succeeds | `session.history.held_call` (`Conflict`) |
 | A rewrite with `expected_version` applies only while the history's `version()` is still that value | `session.history.version_mismatch` (`Conflict`) |
 
 A rewrite reads, checks, and writes the session in one transaction, or in one guarded script
@@ -236,7 +236,7 @@ backend's transaction and a fork with `SessionHistory::fork`, so the rules above
 | `session.not_found` | `NotFound` | The session, or the fork's source, does not exist |
 | `session.event_not_found` | `NotFound` | The target event is not in the session |
 | `session.already_exists` | `Conflict` | The fork's or import's session ID is taken |
-| `session.history.held_call` | `Conflict` | A tool call waits for a decision |
+| `session.history.held_call` | `Conflict` | A tool call waits for a decision, or a long-running call for its late result |
 | `session.history.version_mismatch` | `Conflict` | The history changed since the expected version |
 | `session.history.splits_tool_call` | `InvalidInput` | The result would separate a tool call from its response |
 | `session.history.ambiguous_event` | `InvalidInput` | Two stored events share the target ID |
