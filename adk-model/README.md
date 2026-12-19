@@ -793,7 +793,9 @@ where the vendor publishes them. The catalog carries Gemini, OpenAI, Anthropic, 
 Meta Muse, xAI, and Mistral list prices, verified on `pricing::PRICING_EFFECTIVE_DATE`; local
 Ollama models cost zero, and unpriced models keep `cost: None`. Built-in tool uses the provider reports (web
 search, file search, Google Search grounding) land in `UsageMetadata::builtin_tool_uses`, and their
-published per-use fees are added to `cost`.
+published per-use fees are added to `cost`: Muse web search at $2.50 per 1,000 queries, and Muse
+`code_interpreter` at $0 until its pilot ends at 23:59 UTC on 2027-01-15
+(`PricingCatalog::builtin_tool_fee_ends`).
 
 A token count a provider reports as `null` or leaves out reads as zero (`None` for the
 breakdowns), and a missing total is the sum of the reported counts. `UsageMetadata::provider_usage`

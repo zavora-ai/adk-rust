@@ -1199,9 +1199,10 @@ maps `GenerateContentConfig::effort` to the API's `reasoning_effort`.
 
 Settings Meta's Chat Completions rejects fail with `model.unsupported_config` before any
 request is sent: stop sequences, `frequency_penalty`, `presence_penalty`, `top_logprobs`, and
-an `extensions["muse"]` `tool_choice` other than `"auto"`. `seed` is sent. A `response_schema`
-with an optional property, at any depth, is sent with `strict: false`; its `required` lists are
-sent as given.
+an `extensions["muse"]` `tool_choice` other than `"auto"`, and a built-in tool (web search, code
+interpreter, computer use), which Meta offers on Responses only. `seed` is sent. A
+`response_schema` with an optional property, at any depth, is sent with `strict: false`; its
+`required` lists are sent as given.
 
 ### Beyond Chat Completions
 
@@ -1228,14 +1229,24 @@ realtime WebSocket; `adk_audio::MuseStt` (feature `muse` of `adk-audio`) wraps i
 
 | Behaviour | Detail |
 |-----------|--------|
-| Handshake | One frame carries the key (`authorization.accessToken`), encoding, model, mode and hints; no audio is sent before the server's `sessionId` acknowledgement, within 10 s |
-| Audio | Binary frames, held while more than the lead window (2 s by default; Meta allows 5 s) is ahead of the audio the server reports processed |
+| Handshake | One frame carries the key (`authorization.accessToken`), encoding, model, mode, partial mode, progress events, speaker-label emission when set, and hints; no audio is sent before the server's `sessionId` acknowledgement, within 10 s |
+| Audio | Binary frames, held while more than the lead window (2 s by default; Meta allows 5 s) is ahead of the audio the server reports processed. Ogg Opus audio is measured by its pages' granule positions |
+| No progress events | With `with_audio_progress(false)`, audio is held within the lead window of real time since the session started, and the session is billed for the larger of the audio reported processed and the audio sent |
 | End | `endStream` when the audio ends; trailing events are read until close `1000` |
 | Turns | A `transcript` belongs to the latest `speechStart`; `speechComplete` gives each turn's final text in `ENDPOINTING` and `DIARIZATION` mode |
 | Close codes | `1008` → `InvalidInput`; `1011` → `Unavailable`, `model.muse.session_limit` when the 60-minute limit ended it; `1013` → `RateLimited`; no close frame → `model.muse.realtime_incomplete` |
 | Reconnect | Never: Meta has no resume token, and a new session would bill the audio again |
 | Spend | A full 60-minute session ($0.18) is held before the socket opens; the audio processed is committed in whole seconds when the session ends, and nothing when it ends before a transcript |
 | Drop | Dropping the event stream stops sending, closes the socket and releases the audio |
+
+| `RealtimeAsrOptions` | Handshake field | Values |
+|----------------------|-----------------|--------|
+| `with_encoding` | `audioEncoding` | `AsrEncoding::Pcm16Khz` (default), `Pcm24Khz`, `OggOpus` |
+| `with_mode` | `mode` | `AsrMode::PushToTalk`, `Endpointing` (default), `Diarization` |
+| `with_partial_mode` | `partialMode` | `AsrPartialMode::Cumulative` (default, each partial is the turn so far), `Delta` (each partial is the text added since the previous one) |
+| `with_speaker_label_emission` | `speakerLabelEmissionMode` | `AsrSpeakerLabelEmission::Fast`, `Moderate`, `Slow`; not sent unless set |
+| `with_audio_progress` | `emitAudioProgress` | `true` by default |
+| `with_language_bias`, `with_keywords` | `languageBias`, `keywords` | BCP-47 languages; domain vocabulary |
 
 ```rust
 use adk_model::muse::{AsrEvent, AsrMode, MuseConfig, MuseRealtimeAsrClient, RealtimeAsrOptions};
@@ -1324,6 +1335,26 @@ else `GenerateContentConfig::effort` — is checked against the model's
 and Responses alike. `max` reaches the Responses wire as `reasoning.effort: "max"` on Wonder,
 Spark 1.3 and Ember; on Spark 1.2 and 1.1 it runs as `xhigh`, or fails with
 `model.muse.effort_unsupported` under `EffortPolicy::Refuse`.
+
+#### Built-in tools
+
+Responses mode runs Meta's built-in tools; Chat Completions refuses them before sending. Each
+tool is declared through its `x-adk-openai-tool` configuration, so the run's tool policy sees it.
+
+| Tool | Declaration | Metered as | Fee in `PricingCatalog::standard()` |
+|------|-------------|-----------|--------------------------------------|
+| Web search | `{"type": "web_search"}` | `web_search`, one query per `web_search_call` item | $2.50 per 1,000 queries |
+| Code interpreter | `{"type": "code_interpreter", "container": {"type": "auto"}}` | `code_execution`, one use per `code_interpreter_call` item | $0 until the pilot ends at 23:59 UTC on 2027-01-15 (`builtin_tool_fee_ends`), unpriced after it |
+| Computer use | `adk_computer_use::OpenAIComputerTool` (`{"type": "computer"}`) | Tokens only; the client performs the actions | None |
+
+Every Muse reasoning model's [capability row](#model-capabilities) marks `web_search`,
+`code_execution` and `computer_use` as `Supported`. A spend hold covers web search only when the
+request caps its built-in tool calls with `extensions["muse"]["max_tool_calls"]`; without the cap
+the call cannot be bounded, so a cost cap refuses it. See
+[Built-in tool uses and fees](#built-in-tool-uses-and-fees).
+
+> **Note:** ADK has no client for Meta's Containers API yet; a file a `code_interpreter` call
+> cites (`container_file_citation`) is fetched through that API directly.
 
 `muse-wonder-1.0` (preview flagship, $4/$20/$0.20 cached per 1M) works through
 `MuseConfig::wonder`. `sam-3.1` is catalogued for Responses-based segmentation;
@@ -1557,12 +1588,17 @@ kind to the token cost.
 | `file_search` | OpenAI Responses `file_search_call` items | $2.50 per 1,000 calls |
 | `code_execution` | OpenAI Responses `code_interpreter_call` items | Unpriced (billed per container session) |
 | `image_generation`, `mcp` | OpenAI Responses `image_generation_call`, `mcp_call` items | Unpriced |
+| `web_search` | Muse Responses `web_search_call` items | $2.50 per 1,000 queries |
+| `code_execution` | Muse Responses `code_interpreter_call` items | $0 until 23:59 UTC on 2027-01-15, the end of Meta's pilot; unpriced after it |
 | `google_search` | Gemini `groundingMetadata.webSearchQueries`, one per distinct query | Gemini 3 and newer: $14 per 1,000 queries. Gemini 2.5 Pro and Flash: $35 per 1,000 grounded prompts |
 | `google_maps` | Gemini grounding chunks with a Maps source, one per response | Gemini 2.5 Pro and Flash: $25 per 1,000 grounded prompts. Gemini 3: unpriced (billed per Maps query, which responses do not report) |
 | `code_execution` | Gemini `executableCode` parts | None — token cost only |
 
 - **Vendor API only**: fees apply when the provider is the vendor's own API (`gemini`, `openai`,
-  `anthropic`); Bedrock, Azure and other gateways keep the token cost only.
+  `anthropic`, `muse`); Bedrock, Azure and other gateways keep the token cost only.
+- **Fees with an end**: `PricingCatalog::with_builtin_tool_fee_until` records a pilot or
+  promotional price; from its end the kind is unpriced, and `builtin_tool_fee_ends` returns the
+  end as the date to read the price again.
 - **Free allowances are not tracked**: Gemini's monthly search allowance and similar quotas are
   ignored, so a run inside an allowance is over-estimated.
 - **Unpriced kinds add nothing**: the uses still count against the tool-call budget.
@@ -1725,6 +1761,7 @@ model, or `None` for a model without one. A dated snapshot (`gpt-6.3-astra-2026-
 | `async_tools`, `persistent_reasoning`, `config_change`, `compaction` | A `CapabilitySupport`: `Supported`, `Beta`, `Unsupported` or `Unknown` |
 | `cached_instructions` | Whether top-level instructions are part of the cached prompt prefix; `Unsupported` on OpenAI 6.2 and later, which append them after the input, so `OpenAIResponsesClient` sends system text as a leading `developer` message |
 | `message_phases` | Whether assistant messages sent back carry a phase (OpenAI `commentary` or `final_answer`) |
+| `web_search`, `code_execution`, `computer_use` | Built-in tools on the API that carries them (Responses for OpenAI and Muse); recorded for Muse, `Unknown` elsewhere |
 | `context_window_tokens`, `max_output_tokens` | The model's limits, read from `PricingCatalog::standard()` |
 
 An empty list or `None` means the provider documents nothing ADK uses. The rows cover:

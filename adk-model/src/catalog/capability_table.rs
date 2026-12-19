@@ -125,6 +125,15 @@ pub struct ModelCapabilities {
     /// Phase labels on assistant messages that a follow-up request sends back (OpenAI
     /// `phase`: `commentary` or `final_answer`).
     pub message_phases: CapabilitySupport,
+    /// Provider-hosted web search (`web_search`), on the API that carries built-in tools:
+    /// Responses for OpenAI and Muse, whose Chat Completions has none. Its fee, if any, is in
+    /// the standard pricing catalog ([`PricingCatalog::builtin_tool_fee`]).
+    pub web_search: CapabilitySupport,
+    /// Provider-hosted code execution (`code_interpreter` on OpenAI and Muse Responses).
+    pub code_execution: CapabilitySupport,
+    /// The provider's computer-use tool (`computer` on OpenAI and Muse Responses), whose
+    /// actions the client performs.
+    pub computer_use: CapabilitySupport,
     /// The most tokens a request may carry, from the standard pricing catalog
     /// ([`PricingCatalog::context_window`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -206,6 +215,9 @@ const UNDOCUMENTED: ModelCapabilities = ModelCapabilities {
     compaction: CapabilitySupport::Unknown,
     cached_instructions: CapabilitySupport::Unknown,
     message_phases: CapabilitySupport::Unknown,
+    web_search: CapabilitySupport::Unknown,
+    code_execution: CapabilitySupport::Unknown,
+    computer_use: CapabilitySupport::Unknown,
     context_window_tokens: None,
     max_output_tokens: None,
 };
@@ -312,7 +324,9 @@ const GEMINI_4: ModelCapabilities = ModelCapabilities {
 };
 
 /// Meta Muse reasoning models: `stop`, the penalties and any tool choice but `auto` return 400,
-/// one standard tier, and compaction left to the client.
+/// one standard tier, compaction left to the client, and `web_search`, `code_interpreter` and
+/// `computer` on Responses only (https://dev.meta.ai/docs/search-grounding, /docs/code-execution
+/// and /docs/computer-use, fetched 2026-12-19).
 const MUSE: ModelCapabilities = ModelCapabilities {
     rejects: &[
         RequestParameter::StopSequences,
@@ -324,6 +338,9 @@ const MUSE: ModelCapabilities = ModelCapabilities {
     async_tools: CapabilitySupport::Unsupported,
     config_change: CapabilitySupport::Unsupported,
     compaction: CapabilitySupport::Unsupported,
+    web_search: CapabilitySupport::Supported,
+    code_execution: CapabilitySupport::Supported,
+    computer_use: CapabilitySupport::Supported,
     ..UNDOCUMENTED
 };
 
@@ -903,6 +920,9 @@ mod tests {
                 compaction: Supported,
                 cached_instructions: Unsupported,
                 message_phases: Supported,
+                web_search: Unknown,
+                code_execution: Unknown,
+                computer_use: Unknown,
                 context_window_tokens: Some(922_000),
                 max_output_tokens: Some(128_000),
             })
@@ -927,6 +947,9 @@ mod tests {
                 compaction: Beta,
                 cached_instructions: Unknown,
                 message_phases: Unknown,
+                web_search: Unknown,
+                code_execution: Unknown,
+                computer_use: Unknown,
                 context_window_tokens: Some(1_000_000),
                 max_output_tokens: Some(128_000),
             })
@@ -950,6 +973,9 @@ mod tests {
                 compaction: Unsupported,
                 cached_instructions: Unknown,
                 message_phases: Unknown,
+                web_search: Unknown,
+                code_execution: Unknown,
+                computer_use: Unknown,
                 context_window_tokens: Some(1_048_576),
                 max_output_tokens: Some(65_536),
             })
@@ -983,6 +1009,9 @@ mod tests {
             compaction: CapabilitySupport::Unsupported,
             cached_instructions: CapabilitySupport::Unknown,
             message_phases: CapabilitySupport::Unknown,
+            web_search: CapabilitySupport::Unknown,
+            code_execution: CapabilitySupport::Unknown,
+            computer_use: CapabilitySupport::Unknown,
             context_window_tokens: Some(1_048_576),
             max_output_tokens: Some(65_536),
         });
@@ -1133,6 +1162,9 @@ mod tests {
                 "compaction": "unsupported",
                 "cachedInstructions": "unknown",
                 "messagePhases": "unknown",
+                "webSearch": "supported",
+                "codeExecution": "supported",
+                "computerUse": "supported",
                 "contextWindowTokens": 1_048_576,
                 "maxOutputTokens": 524_288,
             })

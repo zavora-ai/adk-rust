@@ -3,8 +3,8 @@
 //!
 //! | Step | Client | Server |
 //! |------|--------|--------|
-//! | Handshake | One JSON text frame carrying the key in `authorization.accessToken`, the encoding, model, mode and hints | `{"sessionId": …}`, within 10 s |
-//! | Audio | Raw PCM16LE mono binary frames, at most the lead window ahead of the audio processed | `speechStart`, `transcript`, `speechEnd`, `speechComplete`, `speaker`, `audioProgress` |
+//! | Handshake | One JSON text frame carrying the key in `authorization.accessToken`, the encoding, model, mode, partial mode, progress events, speaker-label emission and hints | `{"sessionId": …}`, within 10 s |
+//! | Audio | Raw PCM16LE mono or Ogg Opus binary frames, at most the lead window ahead of the audio processed | `speechStart`, `transcript`, `speechEnd`, `speechComplete`, `speaker`, `audioProgress` |
 //! | End | `{"type":"endStream"}` when the audio ends | Trailing events, then close `1000` |
 //!
 //! The key travels only in the handshake frame: never in the URL, a header or a log. No
@@ -26,6 +26,8 @@
 //! Meta does not bill it.
 
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use adk_core::{
@@ -70,15 +72,19 @@ impl AsrMode {
     }
 }
 
-/// The encoding of the audio frames: raw 16-bit little-endian mono PCM.
+/// The encoding of the audio frames: raw 16-bit little-endian mono PCM, or an Ogg Opus
+/// stream.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AsrEncoding {
-    /// 16 kHz.
+    /// 16 kHz PCM.
     #[default]
     Pcm16Khz,
-    /// 24 kHz.
+    /// 24 kHz PCM.
     Pcm24Khz,
+    /// An Ogg Opus stream, sent as it is produced. The client reads how much audio it has
+    /// sent from the granule positions of the Ogg pages.
+    OggOpus,
 }
 
 impl AsrEncoding {
@@ -87,14 +93,62 @@ impl AsrEncoding {
         match self {
             Self::Pcm16Khz => "PCM_16KHZ",
             Self::Pcm24Khz => "PCM_24KHZ",
+            Self::OggOpus => "OGG_OPUS",
         }
     }
 
-    /// Bytes of audio per millisecond.
+    /// Bytes of audio per millisecond; zero for [`OggOpus`](Self::OggOpus), whose bit rate
+    /// varies.
     pub const fn bytes_per_ms(self) -> u64 {
         match self {
             Self::Pcm16Khz => 32,
             Self::Pcm24Khz => 48,
+            Self::OggOpus => 0,
+        }
+    }
+}
+
+/// How `transcript` events carry a turn's partial text, fixed at the handshake.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AsrPartialMode {
+    /// Each partial is the turn's text so far.
+    #[default]
+    Cumulative,
+    /// Each partial is the text added since the previous one.
+    Delta,
+}
+
+impl AsrPartialMode {
+    /// The mode's wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cumulative => "CUMULATIVE",
+            Self::Delta => "DELTA",
+        }
+    }
+}
+
+/// How soon the server emits speaker labels in [`AsrMode::Diarization`]
+/// (`speakerLabelEmissionMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AsrSpeakerLabelEmission {
+    /// Soonest.
+    Fast,
+    /// Between the two.
+    Moderate,
+    /// Latest.
+    Slow,
+}
+
+impl AsrSpeakerLabelEmission {
+    /// The mode's wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "FAST",
+            Self::Moderate => "MODERATE",
+            Self::Slow => "SLOW",
         }
     }
 }
@@ -115,6 +169,23 @@ impl AsrEncoding {
 /// assert_eq!(options.mode, AsrMode::Diarization);
 /// assert_eq!(RealtimeAsrOptions::default().lead_window, Duration::from_secs(2));
 /// ```
+///
+/// Partials, speaker labels and progress events are chosen at the handshake:
+///
+/// ```
+/// use adk_model::muse::{
+///     AsrEncoding, AsrMode, AsrPartialMode, AsrSpeakerLabelEmission, RealtimeAsrOptions,
+/// };
+///
+/// let options = RealtimeAsrOptions::default()
+///     .with_encoding(AsrEncoding::OggOpus)
+///     .with_mode(AsrMode::Diarization)
+///     .with_partial_mode(AsrPartialMode::Delta)
+///     .with_speaker_label_emission(AsrSpeakerLabelEmission::Fast)
+///     .with_audio_progress(false);
+/// assert_eq!(options.partial_mode, AsrPartialMode::Delta);
+/// assert!(RealtimeAsrOptions::default().audio_progress);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RealtimeAsrOptions {
@@ -122,6 +193,18 @@ pub struct RealtimeAsrOptions {
     pub encoding: AsrEncoding,
     /// When turn boundaries are reported.
     pub mode: AsrMode,
+    /// How partial transcripts carry their text; [`AsrPartialMode::Cumulative`] by default.
+    pub partial_mode: AsrPartialMode,
+    /// How soon speaker labels are emitted in [`AsrMode::Diarization`]; the server's default
+    /// when unset, and not sent.
+    pub speaker_label_emission: Option<AsrSpeakerLabelEmission>,
+    /// Whether the server sends `audioProgress` events; on by default.
+    ///
+    /// The lead window is kept against the audio the server reports processed. With progress
+    /// events off, the client keeps the audio it sends within the lead window of real time
+    /// since the session started, and the session is billed for the larger of the audio
+    /// reported processed and the audio sent.
+    pub audio_progress: bool,
     /// BCP-47 languages the audio is likely in.
     pub language_bias: Vec<String>,
     /// Domain vocabulary to favour.
@@ -140,6 +223,9 @@ impl Default for RealtimeAsrOptions {
         Self {
             encoding: AsrEncoding::default(),
             mode: AsrMode::default(),
+            partial_mode: AsrPartialMode::default(),
+            speaker_label_emission: None,
+            audio_progress: true,
             language_bias: Vec::new(),
             keywords: Vec::new(),
             lead_window: Duration::from_secs(2),
@@ -161,6 +247,28 @@ impl RealtimeAsrOptions {
     #[must_use]
     pub fn with_mode(mut self, mode: AsrMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Sets how partial transcripts carry their text.
+    #[must_use]
+    pub fn with_partial_mode(mut self, partial_mode: AsrPartialMode) -> Self {
+        self.partial_mode = partial_mode;
+        self
+    }
+
+    /// Sets how soon speaker labels are emitted in [`AsrMode::Diarization`].
+    #[must_use]
+    pub fn with_speaker_label_emission(mut self, emission: AsrSpeakerLabelEmission) -> Self {
+        self.speaker_label_emission = Some(emission);
+        self
+    }
+
+    /// Sets whether the server sends `audioProgress` events; see
+    /// [`audio_progress`](Self::audio_progress) for how the lead window and billing follow.
+    #[must_use]
+    pub fn with_audio_progress(mut self, audio_progress: bool) -> Self {
+        self.audio_progress = audio_progress;
         self
     }
 
@@ -219,8 +327,9 @@ pub enum AsrEvent {
         /// Audio processed when it began, in milliseconds.
         audio_processed_ms: Option<u64>,
     },
-    /// A transcript of the current turn: cumulative partial text, or the turn's final text in
-    /// [`AsrMode::PushToTalk`].
+    /// A transcript of the current turn: partial text — the turn so far, or under
+    /// [`AsrPartialMode::Delta`] the text added since the previous partial — or the turn's
+    /// final text in [`AsrMode::PushToTalk`].
     Transcript {
         /// The turn of the latest `SpeechStart`, `None` before one.
         turn_id: Option<u32>,
@@ -376,8 +485,15 @@ impl MuseRealtimeAsrClient {
             }
             None => None,
         };
-        let meter =
-            SessionMeter { hold, model: model.clone(), processed_ms: 0, transcribed: false };
+        // Without progress events the audio sent is the billing floor.
+        let sent = (!self.options.audio_progress).then(|| Arc::new(AtomicU64::new(0)));
+        let meter = SessionMeter {
+            hold,
+            model: model.clone(),
+            processed_ms: 0,
+            sent_ms: sent.clone(),
+            transcribed: false,
+        };
         let span = tracing::info_span!(
             "muse.asr_realtime",
             gen_ai.provider.name = "muse",
@@ -393,16 +509,19 @@ impl MuseRealtimeAsrClient {
             .map_err(|error| connect_error(&error))?;
         let (mut sink, mut source) = socket.split();
 
-        let handshake = json!({
+        let mut handshake = json!({
             "authorization": { "accessToken": format!("Bearer {}", self.config.api_key) },
             "audioEncoding": self.options.encoding.as_str(),
             "model": model,
             "mode": self.options.mode.as_str(),
-            "partialMode": "CUMULATIVE",
-            "emitAudioProgress": true,
+            "partialMode": self.options.partial_mode.as_str(),
+            "emitAudioProgress": self.options.audio_progress,
             "languageBias": self.options.language_bias,
             "keywords": self.options.keywords,
         });
+        if let Some(emission) = self.options.speaker_label_emission {
+            handshake["speakerLabelEmissionMode"] = Value::from(emission.as_str());
+        }
         sink.send(Message::Text(handshake.to_string().into()))
             .await
             .map_err(|error| connect_error(&error))?;
@@ -446,7 +565,9 @@ impl MuseRealtimeAsrClient {
 
         let (processed_tx, processed_rx) = watch::channel(0_u64);
         let lead_ms = u64::try_from(self.options.lead_window.as_millis()).unwrap_or(u64::MAX);
-        let bytes_per_ms = self.options.encoding.bytes_per_ms();
+        let encoding = self.options.encoding;
+        // Without progress events the server is taken to keep pace with real time.
+        let paced_from = sent.is_some().then(tokio::time::Instant::now);
         let sender_span = span.clone();
         // The sender lives as long as the event stream: dropping the stream aborts it, which
         // releases `audio` and closes the socket.
@@ -454,15 +575,40 @@ impl MuseRealtimeAsrClient {
             let mut processed = processed_rx;
             let mut audio = std::pin::pin!(audio);
             let mut sent_ms = 0_u64;
+            let mut ogg = OggClock::default();
             while let Some(chunk) = audio.next().await {
                 // Hold the chunk until the server is within the lead window of the audio sent.
-                while sent_ms > processed.borrow().saturating_add(lead_ms) {
-                    if processed.changed().await.is_err() {
+                loop {
+                    let elapsed = paced_from.map_or(0, |start| {
+                        u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+                    });
+                    let reached = (*processed.borrow()).max(elapsed);
+                    if sent_ms <= reached.saturating_add(lead_ms) {
+                        break;
+                    }
+                    let changed = match paced_from {
+                        Some(start) => {
+                            let due = start + Duration::from_millis(sent_ms - lead_ms);
+                            tokio::time::timeout_at(due, processed.changed())
+                                .await
+                                .unwrap_or(Ok(()))
+                        }
+                        None => processed.changed().await,
+                    };
+                    if changed.is_err() {
                         return;
                     }
                 }
                 let chunk: Bytes = chunk.into();
-                sent_ms += (chunk.len() as u64).div_ceil(bytes_per_ms);
+                sent_ms = match encoding {
+                    AsrEncoding::OggOpus => ogg.feed(&chunk),
+                    AsrEncoding::Pcm16Khz | AsrEncoding::Pcm24Khz => {
+                        sent_ms + (chunk.len() as u64).div_ceil(encoding.bytes_per_ms())
+                    }
+                };
+                if let Some(sent) = &sent {
+                    sent.store(sent_ms, Ordering::Relaxed);
+                }
                 if sink.send(Message::Binary(chunk)).await.is_err() {
                     return;
                 }
@@ -491,7 +637,7 @@ impl MuseRealtimeAsrClient {
                         }
                         span.record("asr.audio_processed_ms", meter.processed_ms);
                         if code.is_none_or(|code| code == 1000) {
-                            yield Ok(AsrEvent::Usage { audio_ms: meter.processed_ms });
+                            yield Ok(AsrEvent::Usage { audio_ms: meter.billed_ms() });
                         } else {
                             yield Err(close_error(frame.as_ref()));
                         }
@@ -563,10 +709,19 @@ struct SessionMeter {
     hold: Option<UsageHold>,
     model: String,
     processed_ms: u64,
+    /// The audio sent, when the session has no progress events to report what was processed.
+    sent_ms: Option<Arc<AtomicU64>>,
     transcribed: bool,
 }
 
 impl SessionMeter {
+    /// The audio the session is billed for: the audio processed, and at least the audio sent
+    /// when no progress events report it.
+    fn billed_ms(&self) -> u64 {
+        let sent = self.sent_ms.as_ref().map_or(0, |sent| sent.load(Ordering::Relaxed));
+        self.processed_ms.max(sent)
+    }
+
     async fn settle(&mut self) {
         let Some(hold) = self.hold.take() else { return };
         // Meta bills no session that failed before a transcript.
@@ -574,7 +729,7 @@ impl SessionMeter {
             hold.release().await;
             return;
         }
-        let units = UsageVector::new().with(UsageUnit::AudioMillis, self.processed_ms);
+        let units = UsageVector::new().with(UsageUnit::AudioMillis, self.billed_ms());
         let cost =
             PricingCatalog::standard().unit_cost_micro_usd(Some("muse"), &self.model, &units);
         let usage = MeteredUsage::new(units);
@@ -595,11 +750,56 @@ impl Drop for SessionMeter {
             hold: self.hold.take(),
             model: std::mem::take(&mut self.model),
             processed_ms: self.processed_ms,
+            sent_ms: self.sent_ms.take(),
             transcribed: self.transcribed,
         };
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move { meter.settle().await });
         }
+    }
+}
+
+/// How much audio an Ogg Opus stream holds so far, read from its pages' granule positions —
+/// 48 kHz samples for Opus (RFC 7845) — as the stream arrives in chunks of any size.
+#[derive(Debug, Default)]
+struct OggClock {
+    /// The header of the page being read: 27 fixed bytes, then the segment table.
+    header: Vec<u8>,
+    /// Body bytes of the current page still to skip.
+    body: usize,
+    /// The end of the latest page that completes a packet, in milliseconds.
+    end_ms: u64,
+}
+
+impl OggClock {
+    /// Reads `bytes` and returns the audio the stream holds so far, in milliseconds.
+    fn feed(&mut self, mut bytes: &[u8]) -> u64 {
+        while !bytes.is_empty() {
+            if self.body > 0 {
+                let skipped = self.body.min(bytes.len());
+                self.body -= skipped;
+                bytes = &bytes[skipped..];
+                continue;
+            }
+            let wanted = self.header.get(26).map_or(27, |segments| 27 + usize::from(*segments));
+            let taken = (wanted - self.header.len()).min(bytes.len());
+            self.header.extend_from_slice(&bytes[..taken]);
+            bytes = &bytes[taken..];
+            let Some(segments) = self.header.get(26) else { continue };
+            if self.header.len() < 27 + usize::from(*segments) {
+                continue;
+            }
+            if self.header.starts_with(b"OggS") {
+                let granule = self.header[6..14].try_into().map_or(u64::MAX, u64::from_le_bytes);
+                // All ones marks a page on which no packet ends.
+                if granule != u64::MAX {
+                    self.end_ms = self.end_ms.max(granule / 48);
+                }
+            }
+            self.body = self.header[27..].iter().map(|size| usize::from(*size)).sum();
+            self.header.clear();
+        }
+        self.end_ms
     }
 }
 
@@ -697,4 +897,47 @@ fn read_error(error: &tungstenite::Error) -> AdkError {
         format!("the Muse realtime session failed: {error}"),
     )
     .with_provider("muse")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One Ogg page ending at `granule` with a body of `body` bytes.
+    fn page(granule: u64, body: usize) -> Vec<u8> {
+        let segments: Vec<u8> = (0..body.div_ceil(255))
+            .map(|index| u8::try_from((body - index * 255).min(255)).unwrap())
+            .collect();
+        let mut page = b"OggS".to_vec();
+        page.extend([0, 0]);
+        page.extend(granule.to_le_bytes());
+        page.extend([0; 12]);
+        page.push(u8::try_from(segments.len()).unwrap());
+        page.extend(&segments);
+        page.extend(vec![0xAB; body]);
+        page
+    }
+
+    #[test]
+    fn the_ogg_clock_reads_granule_positions_across_any_chunking() {
+        // Two header pages, then 20 ms Opus pages; a page with no packet end in between.
+        let mut stream = [page(0, 19), page(0, 60)].concat();
+        let mut ends = Vec::new();
+        for (index, granule) in [960_u64, 1_920, u64::MAX, 48_000].into_iter().enumerate() {
+            stream.extend(page(granule, 300 + index * 7));
+            ends.push(stream.len());
+        }
+        for chunk in [1, 2, 7, 27, 28, 300, stream.len()] {
+            let mut clock = OggClock::default();
+            let mut read = Vec::new();
+            for piece in stream.chunks(chunk) {
+                read.push(clock.feed(piece));
+            }
+            assert_eq!(read.last(), Some(&1_000), "chunks of {chunk}");
+        }
+        let mut clock = OggClock::default();
+        assert_eq!(clock.feed(&stream[..ends[0]]), 20);
+        assert_eq!(clock.feed(&stream[ends[0]..ends[2]]), 40);
+        assert_eq!(clock.feed(&stream[ends[2]..]), 1_000);
+    }
 }
