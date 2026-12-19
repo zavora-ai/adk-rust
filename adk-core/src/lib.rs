@@ -27,6 +27,8 @@
 //!   Named, bounded questions answered with probabilities, a typed confidence, a readout
 //!   provenance and a receipt; [`PromptedDecisionModel`] answers them with any [`Llm`], and
 //!   [`Decider`] asks its typed decisions through it
+//! - [`DecisionTurn`] / [`Receipted`] - One typed turn of structured output over any [`Llm`],
+//!   images in, repaired by the caller's validator within a budget, with a receipt per call
 //! - [`AgentId`] / [`AgentPrincipal`] / [`ActingContext`] / [`ActingConfig`] - Agent identity
 //! - [`LeaseStore`] / [`DurableRunStore`] / [`ScheduleStore`] / [`GovernanceStateStore`] -
 //!   Durable runtime contracts: fenced leases, the run queue, schedules, and freeze state
@@ -167,6 +169,9 @@ pub mod decision;
 /// Decision models: named, bounded questions answered with probability vectors, a typed
 /// confidence, a readout provenance, and a receipt.
 pub mod decision_model;
+/// Typed decision turns: structured output over any model, images in, validator-driven
+/// repair, and a receipt for every call.
+pub mod decision_turn;
 pub mod egress;
 /// Unified structured error type and result alias.
 pub mod error;
@@ -312,6 +317,10 @@ pub use decision_model::{
     DecisionModel, DecisionOptions, DecisionOutcome, DecisionProfile, DecisionRequest,
     DecisionResponse, NamedAnswer, NamedQuestion, PROBABILITY_TOLERANCE, QuestionKind, Readout,
     ScoreLevel, normalize_probabilities,
+};
+pub use decision_turn::{
+    DECISION_TURN_INVALID_INPUT_CODE, DECISION_TURN_RECEIPTS_KEY, DECISION_TURN_REJECTED_CODE,
+    DEFAULT_REPAIR_BUDGET, DecisionTurn, Receipted,
 };
 pub use error::{
     AdkError, ErrorCategory, ErrorComponent, ErrorDetails, ErrorDiagnostics, Result, RetryHint,
