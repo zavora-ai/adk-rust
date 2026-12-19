@@ -526,7 +526,7 @@ dependencies = [
  "hex",
  "reqwest 0.13.5",
  "serde",
- "serde-saphyr 2.1.1",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "sha2 0.10.9",
  "tar",
@@ -738,7 +738,7 @@ dependencies = [
  "reqwest 0.13.5",
  "schemars 1.2.3",
  "serde",
- "serde-saphyr 2.1.1",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "sha2 0.10.9",
  "similar",
@@ -1044,7 +1044,7 @@ dependencies = [
  "proptest",
  "regex",
  "serde",
- "serde-saphyr 2.1.1",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
@@ -1328,7 +1328,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "serde",
- "serde-saphyr 2.1.1",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
@@ -1412,7 +1412,7 @@ dependencies = [
  "reqwest 0.13.5",
  "scraper",
  "serde",
- "serde-saphyr 2.1.1",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
@@ -1440,7 +1440,7 @@ dependencies = [
  "google-cloud-auth 1.19.0",
  "reqwest 0.13.5",
  "serde",
- "serde-saphyr 2.1.1",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -1621,7 +1621,7 @@ dependencies = [
  "reqwest 0.13.5",
  "retina",
  "serde",
- "serde-saphyr 2.1.1",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -4413,7 +4413,7 @@ dependencies = [
  "hex",
  "proptest",
  "serde",
- "serde-saphyr 2.1.1",
+ "serde-saphyr 3.1.0",
  "serde_json",
  "sha2 0.10.9",
  "syn 2.0.119",
@@ -8789,11 +8789,10 @@ dependencies = [
 
 [[package]]
 name = "granit-parser"
-version = "2.1.0"
+version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05f05586d4d4df3d47123207826c40b252728b438a1a07bad3c01ee6bea401df"
+checksum = "0c0c9c8d86604ffb2ea33fd74af1c56902afeabd6570996f27088cd56cbcdaec"
 dependencies = [
- "arraydeque",
  "smallvec 1.16.5",
 ]
 
@@ -16904,9 +16903,9 @@ dependencies = [
 
 [[package]]
 name = "serde-saphyr"
-version = "2.1.1"
+version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d43fb82d550b07e6f929a58d7d0935182602f48ddead875f5ee313c41c8f07fe"
+checksum = "5587fbafefea75483aab6909a20bb990d235b20b98e9d021e41c761cc9b38d02"
 dependencies = [
  "annotate-snippets",
  "base64 0.23.1",
