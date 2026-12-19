@@ -574,7 +574,7 @@ fn uri_content(mime_type: &str, uri: &str) -> IxContent {
             channels: None,
         })
     } else if mime_type.starts_with("video/") {
-        IxContent::video_uri(uri)
+        IxContent::video_uri_with_mime(uri, mime_type)
     } else {
         IxContent::Document(DocumentContent {
             data: None,

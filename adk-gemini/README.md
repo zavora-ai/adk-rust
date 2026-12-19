@@ -488,7 +488,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let interaction = client
         .create_interaction()
-        .model(Model::Gemini35Flash)
+        .model(Model::gemini_helium())
         .input_text("What is the capital of France?")
         .thinking_level(ThinkingLevel::Low)
         .send()

@@ -69,11 +69,44 @@ impl Content {
         })
     }
 
-    /// Create a video content block referencing a URI (e.g. a YouTube URL).
+    /// Create a video content block referencing a URI (e.g. a YouTube URL), with the MIME
+    /// type inferred from the URI's extension.
+    ///
+    /// Vertex AI rejects a video block without a MIME type. An extension Gemini lists among
+    /// its video formats gives that type; any other URI, a YouTube URL included, is sent as
+    /// `video/mp4`, as Google's own examples do. [`Content::video_uri_with_mime`] sets the type.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_gemini::interactions::Content;
+    ///
+    /// let Content::Video(video) = Content::video_uri("https://example.com/clip.webm") else {
+    ///     unreachable!()
+    /// };
+    /// assert_eq!(video.mime_type.as_deref(), Some("video/webm"));
+    /// ```
     pub fn video_uri(uri: impl Into<String>) -> Self {
+        let uri = uri.into();
+        let mime_type = video_mime_type(&uri);
+        Self::video_uri_with_mime(uri, mime_type)
+    }
+
+    /// Create a video content block referencing a URI with an explicit MIME type.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_gemini::interactions::Content;
+    ///
+    /// let block = Content::video_uri_with_mime("gs://bucket/clip", "video/quicktime");
+    /// let Content::Video(video) = block else { unreachable!() };
+    /// assert_eq!(video.mime_type.as_deref(), Some("video/quicktime"));
+    /// ```
+    pub fn video_uri_with_mime(uri: impl Into<String>, mime_type: impl Into<String>) -> Self {
         Content::Video(VideoContent {
             data: None,
-            mime_type: None,
+            mime_type: Some(mime_type.into()),
             uri: Some(uri.into()),
             resolution: None,
         })
@@ -85,6 +118,27 @@ impl Content {
             Content::Text(t) => Some(&t.text),
             _ => None,
         }
+    }
+}
+
+/// The MIME type Gemini's video formats give the extension of `uri`'s path, else `video/mp4`.
+fn video_mime_type(uri: &str) -> &'static str {
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let extension = path
+        .rsplit_once('/')
+        .map_or(path, |(_, name)| name)
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("mpeg") => "video/mpeg",
+        Some("mpg") => "video/mpg",
+        Some("mov") => "video/mov",
+        Some("avi") => "video/avi",
+        Some("flv") => "video/x-flv",
+        Some("webm") => "video/webm",
+        Some("wmv") => "video/wmv",
+        Some("3gp" | "3gpp") => "video/3gpp",
+        _ => "video/mp4",
     }
 }
 
@@ -738,10 +792,37 @@ struct UsageWire {
     total_tool_use_tokens: i64,
     #[serde(default, deserialize_with = "adk_core::nullable_count")]
     total_tokens: i64,
-    #[serde(default, deserialize_with = "adk_core::nullable_count")]
+    #[serde(default, deserialize_with = "known_modalities")]
     input_tokens_by_modality: Vec<ModalityTokens>,
-    #[serde(default, deserialize_with = "adk_core::nullable_count")]
+    #[serde(default, deserialize_with = "known_modalities")]
     output_tokens_by_modality: Vec<ModalityTokens>,
+}
+
+/// A by-modality token list without the entries whose modality [`ResponseModality`] does not
+/// name; [`Usage::raw`] keeps them, so a modality Google adds later does not fail the
+/// interaction.
+fn known_modalities<'de, D>(deserializer: D) -> Result<Vec<ModalityTokens>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries: Vec<serde_json::Value> = adk_core::nullable_count(deserializer)?;
+    let mut known = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match ModalityTokens::deserialize(&entry) {
+            Ok(tokens) => known.push(tokens),
+            Err(error) => {
+                if entry.get("modality").is_some_and(serde_json::Value::is_string) {
+                    tracing::warn!(
+                        usage.modality = %entry["modality"],
+                        "skipping usage for a modality this version does not know"
+                    );
+                } else {
+                    return Err(serde::de::Error::custom(error));
+                }
+            }
+        }
+    }
+    Ok(known)
 }
 
 impl TryFrom<serde_json::Value> for Usage {
