@@ -4,8 +4,9 @@ use crate::openai::{OpenAIReasoningEffort, convert};
 use crate::retry::{RetryConfig, execute_with_retry, is_retryable_model_error};
 use crate::sse::take_line;
 use adk_core::{
-    AdkError, Content, ErrorCategory, ErrorComponent, FinishReason, GenericSchemaAdapter, Llm,
-    LlmRequest, LlmResponse, LlmResponseStream, Part, SchemaAdapter, SchemaCache, UsageMetadata,
+    AdkError, Content, EffortLevel, ErrorCategory, ErrorComponent, FinishReason,
+    GenericSchemaAdapter, Llm, LlmRequest, LlmResponse, LlmResponseStream, Part, SchemaAdapter,
+    SchemaCache, UsageMetadata,
 };
 use async_openai::types::chat::{
     CreateChatCompletionRequestArgs, ReasoningEffort as OaiReasoningEffort, ResponseFormat,
@@ -765,30 +766,27 @@ pub(crate) fn build_request_json(
         request_builder.parallel_tool_calls(capabilities.parallel_tool_calls);
     }
 
-    // Mistral Large 4 always reasons and takes only low, medium and high
-    // (https://docs.mistral.ai/inference/conversations/reasoning).
+    // Mistral Large 4 always reasons and takes only the effort levels of its capability row.
     let mistral_large_4 = capabilities.dialect == ChatDialect::Mistral
-        && matches!(
-            bare_model,
-            "mistral-large-4" | "mistral-large-4-0" | "mistral-large-latest" | "mistral-large"
-        );
+        && crate::catalog::capability_table::MISTRAL_LARGE_4_MODELS.contains(&bare_model);
     let reasoning_effort = match request.config.as_ref().and_then(|config| config.effort) {
         Some(level) if mistral_large_4 => Some(OpenAIReasoningEffort::from(level)),
         _ => crate::openai::request_reasoning_effort(model, *reasoning_effort, request),
     };
     if mistral_large_4 {
-        let refused = match reasoning_effort {
-            Some(OpenAIReasoningEffort::None) => Some("none"),
-            Some(OpenAIReasoningEffort::Minimal) => Some("minimal"),
-            Some(OpenAIReasoningEffort::XHigh) => Some("xhigh"),
-            Some(OpenAIReasoningEffort::Max) => Some("max"),
-            Some(
-                OpenAIReasoningEffort::Low
-                | OpenAIReasoningEffort::Medium
-                | OpenAIReasoningEffort::High,
-            )
-            | None => None,
-        };
+        let refused = reasoning_effort
+            .map(|effort| match effort {
+                OpenAIReasoningEffort::None => EffortLevel::None,
+                OpenAIReasoningEffort::Minimal => EffortLevel::Minimal,
+                OpenAIReasoningEffort::Low => EffortLevel::Low,
+                OpenAIReasoningEffort::Medium => EffortLevel::Medium,
+                OpenAIReasoningEffort::High => EffortLevel::High,
+                OpenAIReasoningEffort::XHigh => EffortLevel::XHigh,
+                OpenAIReasoningEffort::Max => EffortLevel::Max,
+            })
+            .filter(|level| {
+                !crate::catalog::capability_table::MISTRAL_LARGE_4.accepts_effort(*level)
+            });
         if let Some(refused) = refused {
             return Err(AdkError::new(
                 ErrorComponent::Model,

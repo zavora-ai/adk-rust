@@ -1365,6 +1365,83 @@ fn config() -> GenerateContentConfig {
 }
 ```
 
+### Model Capabilities
+
+`adk_model::catalog::capabilities(provider, model)` returns the capability row of a known
+model, or `None` for a model without one. A dated snapshot (`gpt-6.3-astra-2026-12-11`,
+`claude-opus-5-5-20261101`) resolves to its model, and Gemini's `models/` prefix is ignored.
+
+| Field | Holds |
+|-------|-------|
+| `effort_levels`, `default_effort` | The `EffortLevel`s the model accepts, least reasoning first, and the level it runs at when a request sets none |
+| `rejects`, `ignores` | The `RequestParameter`s the provider refuses with an error, and those it accepts without effect |
+| `tiers` | The `ServiceTier`s the model is served at; `Priority` stands for OpenAI Fast and Anthropic `speed: "fast"` |
+| `async_tools`, `persistent_reasoning`, `config_change`, `compaction` | A `CapabilitySupport`: `Supported`, `Beta`, `Unsupported` or `Unknown` |
+| `context_window_tokens`, `max_output_tokens` | The model's limits, read from `PricingCatalog::standard()` |
+
+An empty list or `None` means the provider documents nothing ADK uses. The rows cover:
+
+| Provider | Models | Effort levels (default) |
+|----------|--------|-------------------------|
+| `openai` | `gpt-6.3-astra` | `low` to `max` (`medium`) |
+| `openai` | `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6.1-sol` | `low` to `max` |
+| `openai` | `gpt-6-sol`, `gpt-6.1-terra`, `gpt-6-luna`, GPT-5.6 | `none`, then `low` to `max` |
+| `anthropic` | `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` | `low` to `max` (`high`, `medium`, `high`, `medium`) |
+| `gemini` | `gemini-4-hydrogen`, `gemini-4-neon` | `low` to `xhigh` (`high`) |
+| `gemini` | `gemini-4-carbon`, `gemini-4-argon`, `gemini-3.8-flash` | `low` to `high` (`medium` on Carbon and 3.8 Flash) |
+| `gemini` | `gemini-3.5-flash-lite` | `minimal` to `high` (`minimal`) |
+| `deepseek` | `deepseek-flash`, `deepseek-v4-pro` | `none`, `low`, `high`, `max` (`high`) |
+| `muse` | `muse-wonder-1.0`, `muse-spark-1.3`, `muse-ember-1.1`, `muse-ember-1.0` | `minimal` to `max` (`max`; `high` on Spark) |
+| `muse` | `muse-spark-1.2`, `muse-spark-1.1` | `minimal` to `xhigh` (`high`) |
+| `mistral` | `mistral-large-4`, `mistral-large-4-0`, `mistral-large-latest`, `mistral-large` | `low` to `high` (`high`) |
+| `mistral` | `mistral-small-2603`, `mistral-small-latest`, `mistral-medium-3-5` | `none`, `high` |
+
+`catalog::validate_effort(provider, model, effort, policy)` checks an effort against the row and
+returns the level to send:
+
+| Row | `EffortPolicy::Clamp` (default) | `EffortPolicy::Refuse` |
+|-----|---------------------------------|------------------------|
+| No row, or no levels listed | The level asked for | The level asked for |
+| The level is listed | The level asked for | The level asked for |
+| The level is not listed | The nearest listed level, logged at debug level | `InvalidInput`, code `model.<provider>.effort_unsupported` |
+
+Of two listed levels equally near, the one nearer the model's default wins, then the higher, so
+DeepSeek runs `minimal` as `low` and `medium` and `xhigh` as `high`, as its API does.
+
+```rust
+use adk_core::{EffortLevel, EffortPolicy, RequestOptions, Result, ServiceTier};
+use adk_model::catalog::{RequestParameter, capabilities, validate_effort};
+
+fn effort_for(
+    provider: &str,
+    model: &str,
+    options: &RequestOptions,
+) -> Result<Option<EffortLevel>> {
+    options
+        .effort
+        .map(|effort| validate_effort(provider, model, effort, options.effort_policy))
+        .transpose()
+}
+
+fn main() -> Result<()> {
+    let options = RequestOptions::new().with_effort(EffortLevel::Max);
+    // Gemini 4 Carbon stops at high.
+    assert_eq!(effort_for("gemini", "gemini-4-carbon", &options)?, Some(EffortLevel::High));
+
+    let refusing = options.with_effort_policy(EffortPolicy::Refuse);
+    let error = effort_for("gemini", "gemini-4-carbon", &refusing).unwrap_err();
+    assert_eq!(error.code, "model.gemini.effort_unsupported");
+
+    let opus = capabilities("anthropic", "claude-opus-5-5").expect("a catalogued model");
+    assert!(opus.rejects.contains(&RequestParameter::ForcedToolChoice));
+    assert!(opus.tiers.contains(&ServiceTier::Priority));
+    Ok(())
+}
+```
+
+Mistral Large 4 requests sent through `OpenAICompatible` refuse a level outside the Large 4 row
+before sending, whatever the policy, with code `model.mistral.reasoning_effort_unsupported`.
+
 ### Stream Termination
 
 A streamed response is complete only when the provider sends its terminal event. A stream

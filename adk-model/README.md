@@ -36,6 +36,14 @@ catalog also records lifecycle: `catalog::validate_model_selection` rejects mode
 be retired, such as `gemini-2.0-flash` or `deepseek-chat`, and accepts unknown IDs so new,
 private, and fine-tuned models stay usable.
 
+`catalog::capabilities(provider, model)` returns a model's capability row: the reasoning effort
+levels it accepts and its default, the request parameters it refuses or ignores, its service
+tiers, whether it offers async tools, persistent reasoning, configuration changes and
+compaction, and its context and output limits from the pricing catalog. `catalog::validate_effort`
+checks an `EffortLevel` against the row: it sends the nearest accepted level, or refuses with
+`model.<provider>.effort_unsupported` under `EffortPolicy::Refuse`. See
+[Model capabilities](../docs/official_docs/models/providers.md#model-capabilities).
+
 ### Provider identifiers
 
 `ModelProvider` is the canonical list of these providers: one variant for each provider with
