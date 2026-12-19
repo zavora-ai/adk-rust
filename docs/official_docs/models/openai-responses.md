@@ -171,7 +171,8 @@ Responses mode uses it to bill at Meta's rates ([Meta Muse](providers.md#respons
 
 ### Reasoning Models
 
-For GPT-5.6 reasoning models, configure reasoning effort and summary:
+For reasoning models, configure reasoning effort and summary. [OpenAI GPT-6](openai-gpt6.md)
+lists the effort levels each GPT-6 model takes:
 
 ```rust
 use adk_model::openai::{
@@ -179,7 +180,7 @@ use adk_model::openai::{
 };
 
 fn build() -> Result<OpenAIResponsesClient, adk_core::AdkError> {
-    let config = OpenAIResponsesConfig::new("sk-...", "gpt-5.6-terra")
+    let config = OpenAIResponsesConfig::new("sk-...", "gpt-6.2-sol")
         .with_reasoning_summary(ReasoningSummary::Detailed);
     OpenAIResponsesClient::new_with_reasoning_effort(config, OpenAIReasoningEffort::Max)
 }
@@ -310,7 +311,8 @@ fn build(api_key: String) -> Result<OpenAIResponsesClient, adk_core::AdkError> {
 | `gpt-5.6-luna` | Economy |
 
 The client sends any other model ID as given, such as `gpt-4.1-mini` in
-`examples/openai_responses`.
+`examples/openai_responses`. [OpenAI GPT-6](openai-gpt6.md) compares the GPT-6 models and
+lists what changes when moving from GPT-5.6.
 
 ---
 
@@ -578,6 +580,80 @@ response ID as the request ID in an `adk_core::ProviderEcho`. A metered call's `
 carries them as `served_model`, `tier_served` and `request_id`, and its cost is priced at the
 served tier's rates: a `priority` response costs the Priority rate card.
 
+### Client-Executed Calls
+
+Some output items ask the application to act: run a shell command, apply a patch, act on a
+computer, call a custom tool, search its own tools, or approve a call to a remote MCP server.
+Each becomes a `Part::FunctionCall` to the declared tool that runs it, placed after the item, so
+`LlmAgent` runs it on the governed tool path — policy, guardrails, confirmation and the action
+ledger — like any function call. The answer goes back as the matching item, and the item
+replays in place of the function call.
+
+| Item | Declared tool (`x-adk-openai-tool`) | Call arguments | Answer |
+|------|-------------------------------------|----------------|--------|
+| `shell_call` | `{"type": "shell"}` | the item's `action` | `shell_call_output` |
+| `apply_patch_call` | `{"type": "apply_patch"}` | the item's `operation` | `apply_patch_call_output` |
+| `computer_call` | `{"type": "computer"}` or `computer_use_preview` | `actions`, and `pending_safety_checks` when there are any | `computer_call_output` |
+| `custom_tool_call` | `{"type": "custom", "name": name}` | `{"input": input}` | `custom_tool_call_output` |
+| `tool_search_call` with `execution: "client"` | `{"type": "tool_search", "execution": "client"}` | the item's `arguments` | `tool_search_output` |
+| `mcp_approval_request` | `OpenAIMcpTool` with the request's `server_label` | `server_label`, `name`, `arguments` | `mcp_approval_response` |
+
+A call is left as the item alone when the same response carries its answer (a hosted shell),
+when it is not `completed`, or when no declared tool runs it. A call names the tool by its
+`Tool::name`, so a tool that runs calls declares itself with `is_builtin()` false; the `adk-tool`
+wrappers (`OpenAIShellTool`, `OpenAIApplyPatchTool`, ...) are built-in declarations and run
+nothing.
+
+| Answer | Read from the tool's result |
+|--------|-----------------------------|
+| `shell_call_output` | an `output` array as given; else `stdout`, `stderr`, `exit_code` and `timed_out`; else the result as `stdout` (as `stderr` with exit code 1 for a refused or failed call). `max_output_length` is echoed from the call |
+| `apply_patch_call_output` | `status` (`completed` or `failed`, else from the call's outcome) and `output` (else the result text) |
+| `computer_call_output` | an `output` screenshot object as given; else the first image in `inline_data` (as a data URL) or `file_data` (a `file-` ID or URL). `acknowledged_safety_checks` is sent only when the result carries it |
+| `custom_tool_call_output` | the result text |
+| `tool_search_output` | `tools` |
+| `mcp_approval_response` | `approve: true` when the call was authorized; `approve: false` with the refusal as `reason` otherwise; nothing while the call is held for a decision |
+
+A `caller` on the call item is echoed on its answer. A computer call answered without a
+screenshot is refused before sending with `model.openai_responses.computer_screenshot_required`.
+
+```rust
+use adk_core::{Result, Tool, ToolContext};
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// Runs the model's `apply_patch_call` items in the application.
+struct ApplyPatch;
+
+#[async_trait]
+impl Tool for ApplyPatch {
+    fn name(&self) -> &str {
+        "apply_patch"
+    }
+    fn description(&self) -> &str {
+        "Applies the model's file patches"
+    }
+    fn declaration(&self) -> Value {
+        json!({
+            "name": self.name(),
+            "description": self.description(),
+            "x-adk-openai-tool": { "type": "apply_patch" },
+        })
+    }
+    async fn execute(&self, _ctx: Arc<dyn ToolContext>, operation: Value) -> Result<Value> {
+        // `operation` is `{"type": "update_file", "path": ..., "diff": ...}`.
+        let path = operation["path"].as_str().unwrap_or_default();
+        Ok(json!({ "status": "completed", "output": format!("patched {path}") }))
+    }
+}
+```
+
+An `mcp_approval_request` is a call to the `OpenAIMcpTool` with the request's server label. The
+agent authorizes it like any call and, once authorized, answers it without running the
+built-in tool, so the provider makes the approved MCP call. With no policy every request is
+approved; `require_tool_confirmation` with the tool's name puts each request before a person.
+See [Tool Authorization](../security/tool-authorization.md#provider-client-calls).
+
 ### Configuration Changes
 
 An `adk_core::ConfigChange` in a model turn of the history — recorded with
@@ -610,6 +686,51 @@ fn raise_effort_and_add_refunds(history: &mut Vec<Content>) {
     history.push(Content { role: "model".to_string(), parts: vec![change.to_part()] });
 }
 ```
+
+### Async Tools
+
+On a model whose capability row offers async tools (GPT-6 Astra and later), a long-running
+tool — `Tool::is_long_running()` true — runs asynchronously: the model goes on while the tool
+runs, and the result arrives in a later request on the call's original `call_id`.
+
+| Step | Sent |
+|------|------|
+| Declaration | The function tool with `async: true`; a hosted tool is never async |
+| The call in the history | A `function_call` with `async: true` |
+| The tool's immediate answer, a `PendingToolResult` | Nothing, while the call runs |
+| The result, from `Runner::deliver_tool_result` | A `function_call_output` on the original `call_id` |
+
+`LlmAgent` records a long-running tool's immediate answer as an `adk_core::PendingToolResult`
+and the turn goes on. When the work finishes, `Runner::deliver_tool_result` sends the result
+under the call's ID as the session's next message and runs the agent on it; a call whose
+latest answer is not pending fails with `agent.deliver_tool_result.not_pending`. A model
+without async tools receives the long-running tool as an ordinary function tool and the
+immediate answer as its output, as in 3.0.
+
+```rust
+use adk_core::{SessionId, UserId};
+use adk_runner::Runner;
+use futures::StreamExt;
+use serde_json::json;
+
+async fn render_finished(runner: &Runner, call_id: &str, url: &str) -> adk_core::Result<()> {
+    let mut events = runner
+        .deliver_tool_result(
+            UserId::try_from("alice")?,
+            SessionId::try_from("session-1")?,
+            call_id,
+            json!({ "url": url }),
+        )
+        .await?;
+    while let Some(event) = events.next().await {
+        event?;
+    }
+    Ok(())
+}
+```
+
+> **Note:** deliver a result once the run that made the call has finished; a delivery during
+> that run starts a second run on the session.
 
 ### Persistent Reasoning
 
@@ -1084,6 +1205,7 @@ These examples live in [adk-playground](https://github.com/zavora-ai/adk-playgro
 
 ## Related
 
+- [OpenAI GPT-6](./openai-gpt6.md) — Model selection and migration from GPT-5.6
 - [Cloud Model Providers](./providers.md) — All supported LLM providers
 - [Ollama (Local)](./ollama.md) — Run models locally
 - [LlmAgent](../agents/llm-agent.md) — Using models with agents

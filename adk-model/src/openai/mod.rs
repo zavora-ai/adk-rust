@@ -14,9 +14,11 @@
 //! })?;
 //! ```
 
+mod async_tools;
 mod azure;
 mod background;
 mod client;
+mod client_calls;
 mod compaction;
 mod config;
 #[cfg(feature = "openai-conversations")]

@@ -103,6 +103,7 @@
 mod acting_agent_context;
 #[cfg(feature = "ambient")]
 pub mod ambient;
+mod async_tools;
 
 #[cfg(feature = "coding")]
 pub mod coding;
@@ -116,6 +117,7 @@ mod grounding;
 pub mod guardrails;
 mod invocation_hooks;
 mod llm_agent;
+mod provider_approval;
 mod requested_call;
 mod skill_shim;
 pub mod subagents;

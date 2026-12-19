@@ -693,7 +693,7 @@ impl ToolSetup {
         let map = tools.iter().map(|tool| (tool.name().to_string(), tool.clone())).collect();
         let mut declarations = tools
             .iter()
-            .map(|tool| (tool.name().to_string(), tool.declaration()))
+            .map(|tool| (tool.name().to_string(), crate::async_tools::declaration(tool.as_ref())))
             .collect::<adk_core::ToolDeclarations>();
         let mut transfer_targets: Vec<String> = if ctx.authoritative_transfer_targets() {
             Vec::new()
@@ -3829,7 +3829,12 @@ impl ToolExecutor<'_> {
                 executed_tool_response = Some(final_function_response.clone());
                 let cause =
                     last_error.as_deref().filter(|_| status != Some(ToolResultStatus::Held));
-                response_content = Some(answer(final_function_response, status, cause));
+                let mut content = answer(final_function_response, status, cause);
+                // A long-running tool's answer says its call is running; the result follows.
+                if status.is_none() && tool.is_long_running() {
+                    crate::async_tools::mark_pending(&mut content, &function_call_id);
+                }
+                response_content = Some(content);
             } else {
                 response_content = Some(not_run(format!("Tool {name} not found"), None));
             }
@@ -5575,8 +5580,10 @@ impl Agent for LlmAgent {
                             if call.name == "transfer_to_agent" {
                                 return false;
                             }
+                            // A provider's approval request is governed here like any call.
                             if let Some(tool) = tool_map.get(&call.name)
                                 && tool.is_builtin()
+                                && !crate::provider_approval::is_request(&call.args)
                             {
                                 adk_telemetry::debug!(tool.name = %call.name, "skipping built-in tool execution");
                                 return false;
@@ -5969,6 +5976,10 @@ async fn execute_tool(
     ctx: Arc<dyn ToolContext>,
     args: serde_json::Value,
 ) -> Result<serde_json::Value> {
+    // An authorized approval request runs nothing: the provider makes the call it approves.
+    if tool.is_builtin() && crate::provider_approval::is_request(&args) {
+        return Ok(crate::provider_approval::approved());
+    }
     let runtime = tokio::runtime::Handle::try_current().ok().filter(|_| tool.is_agent_delegation());
     // The run's scope is current inside the tool, so media calls it makes count against the run.
     let Some(runtime) = runtime else {

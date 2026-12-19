@@ -336,6 +336,30 @@ After the response, the uses the provider reports are counted in
 `UsageMetadata::cost` — see [Run Budgets](../core/runner.md#run-budgets) and
 [Usage Attribution and Cost](../models/providers.md#usage-attribution-and-cost).
 
+### Provider Client Calls
+
+OpenAI Responses output items the application runs — `shell_call`, `apply_patch_call`,
+`computer_call`, `custom_tool_call` and client `tool_search_call` — reach `LlmAgent` as function
+calls to the declared tool that runs them, so they take the governed call path like any function
+call: the policy sees the tool's name and the item's arguments, and confirmation, guardrails,
+the decision gate and the action ledger apply. See
+[Client-Executed Calls](../models/openai-responses.md#client-executed-calls).
+
+An `mcp_approval_request`, OpenAI's request to approve an MCP call it makes itself, is a call to
+the `OpenAIMcpTool` named by the request's server label, with the arguments `server_label`,
+`name` and `arguments` (the MCP tool's arguments as JSON). It takes the governed call path
+although the tool is built-in:
+
+| Outcome | Answer sent to OpenAI |
+|---------|-----------------------|
+| Authorized | `mcp_approval_response` with `approve: true`; the built-in tool is not run |
+| Refused (policy, guardrail, a person's denial) or not run | `approve: false`, with the refusal as `reason` |
+| Held for a decision | Nothing until the held call resumes and is decided |
+
+The tool was attached under the rules above, so a policy that withholds it means no approval
+request arrives. `CodeActAgent` declares no provider tools, so provider client calls do not
+reach it.
+
 ## Tool Confirmation Policy
 
 The built-in human-in-the-loop mechanism. When a tool requiring confirmation is called, the agent asks the run's `ToolConfirmationHandler` and waits for its `Approve` or `Deny`. Without a handler, it pauses, emits a `ToolConfirmationRequest` event, and ends the run.

@@ -705,6 +705,34 @@ let status_tool = FunctionTool::new(
   it has already returned some intermediate or pending status."
 - The tool spawns work with `tokio::spawn()` and returns immediately
 - Provide a status check tool so users can poll progress
+- `LlmAgent` records the immediate answer as an `adk_core::PendingToolResult`, keeping the
+  tool's own answer; its handle is the answer's `handle` or `task_id`, or else the call ID
+- When the work finishes, `Runner::deliver_tool_result` delivers the result under the call's ID
+  and runs the agent on it, so the model reads the result without a status check. A model with
+  async tools, such as GPT-6.3 Astra, runs the tool asynchronously
+  ([Async Tools](../models/openai-responses.md#async-tools))
+
+```rust
+use adk_core::{SessionId, UserId};
+use adk_runner::Runner;
+use futures::StreamExt;
+use serde_json::json;
+
+async fn report_ready(runner: &Runner, call_id: &str) -> adk_core::Result<()> {
+    let mut events = runner
+        .deliver_tool_result(
+            UserId::try_from("alice")?,
+            SessionId::try_from("session-1")?,
+            call_id,
+            json!({"result": "Report on rust complete"}),
+        )
+        .await?;
+    while let Some(event) = events.next().await {
+        event?;
+    }
+    Ok(())
+}
+```
 
 ---
 

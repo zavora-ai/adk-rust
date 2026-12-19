@@ -325,6 +325,7 @@ cargo run --manifest-path examples/gemini_ws_outcomes/Cargo.toml
 
 `OpenAIClient` calls Chat Completions. [`OpenAIResponsesClient`](./openai-responses.md) calls
 the Responses API directly, for reasoning summaries, built-in tools, and server-side state.
+[OpenAI GPT-6](./openai-gpt6.md) compares the GPT-6 models and covers migration from GPT-5.6.
 
 ### Complete Example
 
@@ -2092,6 +2093,7 @@ are in the [adk-playground](https://github.com/zavora-ai/adk-playground) reposit
 ## Related
 
 - [OpenAI Responses API](./openai-responses.md) - The dedicated Responses client
+- [OpenAI GPT-6](./openai-gpt6.md) - Model selection and migration from GPT-5.6
 - [Anthropic](./anthropic.md) - The `adk-anthropic` client
 - [Gemini Interactions API](./gemini-interactions.md) - Stateful Gemini transport
 - [Gemini Decisions](./gemini-decisions.md) - Calibrated decision questions on AI Studio and Google Cloud
