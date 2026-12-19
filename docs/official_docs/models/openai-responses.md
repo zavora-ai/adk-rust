@@ -419,6 +419,57 @@ The wrappers are `OpenAIWebSearchTool` (`.preview()` selects `web_search_preview
 each request and leaves out the ones it denies; see
 [Tool Authorization](../security/tool-authorization.md).
 
+A tool declaration's `x-adk-openai-tool` object is sent as declared, on HTTP and WebSocket
+alike. A type the SDK does not model, such as a newer hosted tool, and a known type carrying
+fields the SDK does not hold, reach the API with every field; neither becomes a function tool.
+
+### Media Inputs
+
+`Part::InlineData` and `Part::FileData` in a message map to Responses input content, or the
+request fails before it is sent:
+
+| Part | Sent as |
+|------|---------|
+| Image, inline | `input_image` with a data URL |
+| Image, `FileData` | `input_image` with `file_id` for a Files API ID (`file-...`), otherwise `image_url` |
+| Document of a `file_input::SUPPORTED_FILE_MIME_TYPES` type, inline | `input_file` with a data URL and a file name: the last segment of the part's URI, or `document.<extension>` |
+| Document, `FileData` | `input_file` with `file_id` (`file-...`), `file_data` (`data:` URL) or `file_url` (HTTP(S)) |
+| Audio or video | Refused: `model.openai_responses.unsupported_media`, `InvalidInput` |
+| Any other type | Refused: `model.openai_responses.unsupported_file_type`, `InvalidInput` |
+| `FileData` with another URI, such as `gs://`, `s3://` or a path | Refused: `model.openai_responses.unsupported_file_uri`, `InvalidInput` |
+
+Images a tool returns go to the model in a user message after the tool results.
+
+### Output Items and Replay
+
+Each output item is read on its own. A message, function call, custom tool call or reasoning
+item that does not match its schema fails the turn with `model.openai_responses.parse`. A hosted
+or client tool call the client maps (web and file search, computer, image generation, code
+interpreter, local shell, shell, apply patch and MCP items) becomes a `Part::ServerToolCall` or
+`Part::ServerToolResponse`; one that does not read, such as an MCP call carrying a typed error
+object, is kept opaque instead.
+
+Every other item — a type this release does not know, and `compaction`, `tool_search_call`,
+`tool_search_output` and the `*_output` items — becomes an `adk_core::OpaqueItem` part: the
+provider `openai` (or the client's `with_provider_name`), the item's `type`, and the item as
+received. Sent back in a model turn, an opaque item reaches the API unchanged and in its place;
+an opaque `message` goes back only in the assistant's role. `history::retain_replayable` keeps
+opaque items away from every other provider; see [History items](../core/core.md#history-items).
+
+```rust
+use adk_core::{LlmResponse, OpaqueItem};
+
+fn opaque_types(response: &LlmResponse) -> Vec<String> {
+    response
+        .content
+        .iter()
+        .flat_map(|content| &content.parts)
+        .filter_map(OpaqueItem::from_part)
+        .map(|item| item.item_type)
+        .collect()
+}
+```
+
 ### Previous Response ID
 
 For server-side conversation state (bypassing local session history), pass `previous_response_id`:
@@ -447,6 +498,7 @@ fn build(model: Arc<dyn Llm>) -> anyhow::Result<LlmAgent> {
 | Reasoning summaries and raw reasoning (`response.reasoning_text.*`) | `Part::Thinking` deltas |
 | Refusals | The response text, streamed or not |
 | Function calls | In the final response, from the terminal event or, when the terminal response leaves them out, from the `response.output_item.done` events |
+| Opaque items | In the final response, the same way as function calls |
 | Final response | `turn_complete: true`, usage, and finish reason |
 | Unknown event types | Skipped; a known event with missing fields fails the turn |
 
@@ -513,6 +565,16 @@ The generation config fields the API has no place for (`stop_sequences`, `seed`,
 `frequency_penalty`, `presence_penalty`) fail with `model.unsupported_config` before the
 request is sent; see [Generation Config Fields](./providers.md#generation-config-fields).
 
+### Policy stops
+
+A request OpenAI stops under a safety policy — `misalignment_policy_violation` (HTTP 403,
+possibly mid-stream) or `cyber_policy` — fails with `AdkError::policy_stop`: code
+`model.policy_stop`, `Forbidden`, never retried, the policy's code in
+`details.metadata["policy"]` and `details.metadata["provider_error_code"]`. The same error
+comes from an HTTP error, a `response.failed` event or `failed` body, and an `error` event on
+SSE or WebSocket. The provider's message and `misalignment` details are not kept. OpenAI
+may not resume a conversation stopped this way.
+
 ### Refusals
 
 A completed response whose message carries a `refusal` content part returns the refusal as
@@ -529,10 +591,22 @@ and non-streaming mode alike:
 |---------|------------|----------|
 | `failed` status, `response.failed`, or an `error` event | `model.openai_responses.response_failed` | From the provider code, below |
 | `cancelled` status or `response.cancelled` | `model.openai_responses.cancelled` | `Cancelled` |
-| `incomplete` for a reason other than `max_output_tokens` or `content_filter` | `model.openai_responses.incomplete` | `Internal` |
+| `incomplete` for a reason not in the table below | `model.openai_responses.incomplete` | `Internal` |
 | Stream ends without a terminal event | `model.openai_responses.unfinished_stream` | `Unavailable` (retryable) |
 | Terminal response that lacks a tool call the stream announced | `model.openai_responses.unfinished_stream` | `Internal` |
 | Unfinished, duplicate, or unnamed tool call | `model.openai_responses.invalid_terminal` or `invalid_identity` | `Internal` |
+
+An `incomplete` response for these reasons ends the turn with a finish reason instead. Tool
+calls the model finished before the stop stand; an unfinished one is still
+`invalid_terminal`.
+
+| `incomplete_details.reason` | `FinishReason` |
+|-----------------------------|----------------|
+| `max_output_tokens` | `MaxTokens` |
+| `content_filter` | `Safety` |
+| `steered` | `Steered` |
+| `reasoning_deadline_exceeded` | `DeadlineExceeded` |
+| `max_messages` | `Other` |
 
 A failure whose code is one of OpenAI's documented `response.error.code` values keeps it
 in `details.metadata["provider_error_code"]` and in the message, and sets the category:
@@ -617,10 +691,10 @@ async fn main() -> anyhow::Result<()> {
 | A failure after the request frame was written | `model.openai_responses.ws_send`, `Unavailable`, not retryable: the server may be generating it, so it is never resent |
 | No event within `with_read_timeout` (default 600 s) | `model.openai_responses.ws_timeout`, `Timeout`, not retryable; the connection is discarded |
 | Close or end of the connection before a terminal event | `model.openai_responses.unfinished_stream`, `Unavailable` |
-| `response.incomplete` at `max_output_tokens` or `content_filter` | A final chunk with `FinishReason::MaxTokens` or `FinishReason::Safety` |
+| `response.incomplete` for a reason in [Failed and unfinished responses](#failed-and-unfinished-responses) | A final chunk with that finish reason |
 | Other `incomplete`, `response.cancelled`, or `response.failed` | The errors in [Failed and unfinished responses](#failed-and-unfinished-responses) |
 | An event, including a completed response, that does not match the Responses schema | `model.openai_responses.parse` |
-| `error` event | `model.openai_responses.ws_error`, categorized by the event's documented code or its `status` |
+| `error` event | `model.openai_responses.ws_error`, categorized by the event's documented code or its `status`; a policy stop is `model.policy_stop` ([Policy stops](#policy-stops)) |
 | Event type this version does not know, carrying a terminal `response.status` | Ends the response by that status |
 | Handshake | Sends the API key, and the organization and project when set; retried under `RetryConfig` for network errors, 408, 429, and 5xx, each attempt bounded by `with_connect_timeout` (default 30 s); any other 4xx (for example 401) and an invalid URL fail at once with the status's category |
 

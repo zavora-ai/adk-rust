@@ -3,7 +3,7 @@
 // Reference fixtures: earendil-works/pi b06c1f2c (Responses consumed fields,
 // raw reasoning, terminal/tool guards); Wei-Shaw/sub2api 92c9433d (wire field
 // presence, terminal aliases and authoritative done-item recovery).
-use adk_core::{AdkError, Content, FinishReason, Llm, LlmRequest, LlmResponse, Part};
+use adk_core::{AdkError, Content, FinishReason, Llm, LlmRequest, LlmResponse, OpaqueItem, Part};
 use adk_model::{
     openai::{OpenAIResponsesClient, OpenAIResponsesConfig},
     retry::RetryConfig,
@@ -101,24 +101,24 @@ async fn ignores_echoed_metadata_schemas() {
 }
 
 #[tokio::test]
-async fn tolerates_progress_but_rejects_unknown_output() {
+async fn keeps_unknown_items_opaque_but_rejects_unknown_answer_content() {
     let progress = json!({"type":"response.vendor.progress", "metadata":SECRET});
     assert!(events(&[progress, terminal(response(json!([])))]).await.is_ok());
-    for output in [
-        json!([{"type":"future_tool_call", "arguments":SECRET}]),
-        json!([{"type":"message", "id":"msg", "role":"assistant", "status":"completed",
-            "content":[{"type":"future_content", "text":SECRET}]}]),
-    ] {
-        let value = response(output);
-        for result in [unary(&value).await, events(&[terminal(value.clone())]).await] {
-            let error = result.unwrap_err();
-            safe(&error);
-            assert_eq!(error.code, "model.openai_responses.parse");
-            assert_eq!(
-                error.details.metadata["openai_responses_parse"]["cause"],
-                "unknown_variant"
-            );
-        }
+    let item = json!({"type":"future_tool_call", "arguments":SECRET});
+    let value = response(json!([item]));
+    for result in [unary(&value).await, events(&[terminal(value.clone())]).await] {
+        assert_eq!(
+            result.unwrap().pop().unwrap().content.unwrap().parts,
+            vec![OpaqueItem::new("openai", "future_tool_call", item.clone()).to_part()]
+        );
+    }
+    let value = response(json!([{"type":"message", "id":"msg", "role":"assistant",
+        "status":"completed", "content":[{"type":"future_content", "text":SECRET}]}]));
+    for result in [unary(&value).await, events(&[terminal(value.clone())]).await] {
+        let error = result.unwrap_err();
+        safe(&error);
+        assert_eq!(error.code, "model.openai_responses.parse");
+        assert_eq!(error.details.metadata["openai_responses_parse"]["cause"], "unknown_variant");
     }
 }
 

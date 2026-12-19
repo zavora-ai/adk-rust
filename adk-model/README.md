@@ -284,6 +284,14 @@ pooled `openai::WsTransport` for streamed generations; `with_websocket_fallback(
 HTTP only when the WebSocket failed before writing the request. `ResponsesTransport` and
 `OpenAIResponsesConfig::with_transport` were removed in 3.0: the option was never read.
 
+| Responses behaviour | Result |
+|---------------------|--------|
+| Output item the client does not model (a new type, `compaction`, `tool_search_*`, `*_output`) | An `adk_core::OpaqueItem` part, sent back unchanged when the model turn is replayed |
+| `x-adk-openai-tool` declaration | Sent as declared, never rewritten as a function tool |
+| `misalignment_policy_violation` or `cyber_policy` | `model.policy_stop`, never retried |
+| `incomplete` for `steered`, `reasoning_deadline_exceeded` or `max_messages` | `FinishReason::Steered`, `DeadlineExceeded` or `Other` |
+| Image and document parts | `input_image` and `input_file`; audio, video, other files and unfetchable URIs are refused before sending |
+
 #### Background mode
 
 `extensions["openai"]["background"] = true` submits the response in the background.
