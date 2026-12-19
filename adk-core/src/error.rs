@@ -229,7 +229,9 @@ pub struct ErrorDetails {
     ///
     /// Model providers in `adk-model` store the provider's own error code, such as
     /// `RATE_LIMIT_EXCEEDED` or `context_length_exceeded`, as a string under
-    /// `"provider_error_code"`.
+    /// `"provider_error_code"`, and the usage of a response the provider billed before the
+    /// client rejected it under [`AdkError::USAGE_METADATA_KEY`]
+    /// ([`AdkError::with_usage_metadata`]).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub metadata: HashMap<String, Value>,
 }
@@ -369,6 +371,57 @@ impl AdkError {
     pub fn with_provider(mut self, provider: impl Into<String>) -> Self {
         self.details.provider = Some(provider.into());
         self
+    }
+
+    /// The [`ErrorDetails::metadata`] key that holds the usage of a response the provider
+    /// billed before the client rejected it ([`with_usage_metadata`](Self::with_usage_metadata)).
+    pub const USAGE_METADATA_KEY: &'static str = "usage_metadata";
+
+    /// Records the usage the provider reported for a response it billed before the client
+    /// rejected it, such as one that ends in an unfinished tool call.
+    ///
+    /// The usage travels in `details.metadata` under
+    /// [`USAGE_METADATA_KEY`](Self::USAGE_METADATA_KEY). A
+    /// [`ModelCallScope`](crate::ModelCallScope) and
+    /// [`generate_with_budget`](crate::generate_with_budget) count it against the run budget
+    /// once, commit its cost in the spend ledger and store the call's
+    /// [`Receipt`](crate::Receipt), as they do for a response's usage.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_core::{AdkError, ErrorCategory, ErrorComponent, UsageMetadata};
+    ///
+    /// let usage = UsageMetadata {
+    ///     prompt_token_count: 7,
+    ///     candidates_token_count: 3,
+    ///     total_token_count: 10,
+    ///     cost: Some(0.001),
+    ///     ..Default::default()
+    /// };
+    /// let error = AdkError::new(
+    ///     ErrorComponent::Model,
+    ///     ErrorCategory::Internal,
+    ///     "model.openrouter.invalid_tool_call",
+    ///     "OpenRouter returned an unfinished tool call",
+    /// )
+    /// .with_usage_metadata(usage);
+    /// let reported = error.usage_metadata().unwrap();
+    /// assert_eq!((reported.total_token_count, reported.cost), (10, Some(0.001)));
+    /// ```
+    pub fn with_usage_metadata(mut self, usage: crate::UsageMetadata) -> Self {
+        // Serializing `UsageMetadata` cannot fail: every map key is a string.
+        if let Ok(value) = serde_json::to_value(usage) {
+            self.details.metadata.insert(Self::USAGE_METADATA_KEY.to_string(), value);
+        }
+        self
+    }
+
+    /// The usage the provider reported for the failed call, when the error carries it
+    /// ([`with_usage_metadata`](Self::with_usage_metadata)).
+    pub fn usage_metadata(&self) -> Option<crate::UsageMetadata> {
+        let value = self.details.metadata.get(Self::USAGE_METADATA_KEY)?;
+        serde_json::from_value(value.clone()).ok()
     }
 }
 

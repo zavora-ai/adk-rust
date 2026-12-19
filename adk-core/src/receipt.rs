@@ -25,6 +25,12 @@
 //!   `Runner::builder().receipt_sink(..)`, and any added with
 //!   [`ModelCallScope::with_receipt_sink`](crate::ModelCallScope::with_receipt_sink).
 //!
+//! A response the provider billed and the client rejected, such as one that ends in an
+//! unfinished tool call, reports its usage on the error
+//! ([`AdkError::usage_metadata`](crate::AdkError::usage_metadata)) and its provider in
+//! `ErrorDetails::provider`; the scope takes them from there and stores the receipt before the
+//! caller sees the error.
+//!
 //! A call billed in units ([`ModelCallScope::meter`](crate::ModelCallScope::meter)) stores the
 //! receipt its client attached to the [`MeteredUsage`](crate::MeteredUsage), or one the scope
 //! builds from the call, in the same sinks.
@@ -97,7 +103,7 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 
 use crate::{
-    AgentId, EmbeddedResource, InvocationHooks, LlmRequest, LlmResponse, Part, Result,
+    AdkError, AgentId, EmbeddedResource, InvocationHooks, LlmRequest, LlmResponse, Part, Result,
     UsageMetadata, usd_to_micro_usd,
 };
 
@@ -839,6 +845,21 @@ impl ReceiptDraft {
             current.request_id = echo.request_id.or(current.request_id.take());
             current.usage = echo.usage.or(current.usage.take());
         }
+    }
+
+    /// Records the usage and provider an error reports for a response the provider billed
+    /// before the client rejected it ([`AdkError::usage_metadata`]). Returns `true` when the
+    /// error reports usage; an error without usage changes nothing.
+    pub(crate) fn observe_error(&mut self, error: &AdkError) -> bool {
+        let Some(usage) = error.usage_metadata() else {
+            return false;
+        };
+        let observed = self.observed.get_or_insert_with(Observed::default);
+        observed.usage = Some(usage);
+        if let Some(provider) = &error.details.provider {
+            observed.provider = Some(provider.clone());
+        }
+        true
     }
 
     /// The call's receipt, or `None` when no response arrived. A draft finishes once.

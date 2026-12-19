@@ -320,12 +320,24 @@ async fn build_chat_llm_stream(
             let mut finished = false;
             // The model declined in `delta.refusal`.
             let mut refused = false;
+            // A response rejected for its tool calls fails when the stream ends, so the error
+            // reports the usage trailer that follows the finish chunk.
+            let mut rejected = None;
 
             while let Some(item) = native_stream.next().await {
-                match item? {
+                let item = match item {
+                    // A read that fails after the rejection still ends with the rejection.
+                    Err(_) if rejected.is_some() => break,
+                    item => item?,
+                };
+                match item {
                     super::stream::OpenRouterChatStreamItem::Chunk(chunk) => {
                         if let Some(usage_metadata) = chunk.usage.as_ref().map(chat_usage_to_metadata) {
                             final_usage_metadata = Some(usage_metadata);
+                        }
+                        // Nothing more of a rejected response reaches the caller.
+                        if rejected.is_some() {
+                            continue;
                         }
 
                         if let Some(choice) = chunk.choices.first() {
@@ -382,7 +394,10 @@ async fn build_chat_llm_stream(
                                         &Value::Null,
                                     ))?;
                                 }
-                                final_parts.extend(state.drain_chat_tool_calls()?);
+                                match state.drain_chat_tool_calls() {
+                                    Ok(parts) => final_parts.extend(parts),
+                                    Err(error) => rejected = Some(error),
+                                }
                                 final_finish_reason =
                                     Some(chat_finish_reason(choice, finish_reason, refused));
                                 finished = true;
@@ -391,7 +406,10 @@ async fn build_chat_llm_stream(
                     }
                     super::stream::OpenRouterChatStreamItem::Done => {
                         if state.has_pending_tool_calls() {
-                            Err(chat_stream_incomplete("its tool calls finished"))?;
+                            rejected = Some(chat_stream_incomplete("its tool calls finished"));
+                        }
+                        if rejected.is_some() {
+                            break;
                         }
                         finished = true;
                         if let Some(response) = llm_stream_response(
@@ -407,6 +425,13 @@ async fn build_chat_llm_stream(
                     }
                     super::stream::OpenRouterChatStreamItem::Error(_) => unreachable!(),
                 }
+            }
+
+            if let Some(error) = rejected {
+                Err(match final_usage_metadata.take() {
+                    Some(usage) => error.with_usage_metadata(usage),
+                    None => error,
+                })?;
             }
 
             if !finished {
@@ -515,8 +540,12 @@ async fn build_responses_llm_stream(
                                     }
                             }
                             "response.failed" => {
-                                Err(super::error::response_failed_to_adk_error(
-                                    event.response.as_ref().and_then(|response| response.error.as_ref()),
+                                let failed = event.response.as_ref();
+                                Err(with_response_usage(
+                                    super::error::response_failed_to_adk_error(
+                                        failed.and_then(|response| response.error.as_ref()),
+                                    ),
+                                    failed,
                                 ))?;
                             }
                             "response.completed" | "response.incomplete" => {
@@ -575,24 +604,21 @@ async fn build_responses_llm_stream(
 
 /// Maps a finished Responses API payload, failing for a status that is not a finished
 /// answer: `failed`, `cancelled`, or `incomplete` for a reason other than the output limit
-/// or a content filter.
+/// or a content filter, and for an unfinished or unnamed tool call. An error carries the
+/// payload's usage, since the provider billed the response.
 fn responses_terminal_to_llm_response(
     response: &OpenRouterResponse,
 ) -> Result<Option<LlmResponse>> {
     let failure = |category: ErrorCategory, code: &'static str, message: &'static str| {
         AdkError::new(ErrorComponent::Model, category, code, message).with_provider("openrouter")
     };
-    match response.status.as_deref() {
-        Some("failed") => {
-            return Err(super::error::response_failed_to_adk_error(response.error.as_ref()));
-        }
-        Some("cancelled") => {
-            return Err(failure(
-                ErrorCategory::Cancelled,
-                "model.openrouter.response_cancelled",
-                "OpenRouter response was cancelled",
-            ));
-        }
+    let mapped = match response.status.as_deref() {
+        Some("failed") => Err(super::error::response_failed_to_adk_error(response.error.as_ref())),
+        Some("cancelled") => Err(failure(
+            ErrorCategory::Cancelled,
+            "model.openrouter.response_cancelled",
+            "OpenRouter response was cancelled",
+        )),
         Some("incomplete")
             if !matches!(
                 response
@@ -603,15 +629,24 @@ fn responses_terminal_to_llm_response(
                 Some("max_output_tokens" | "content_filter")
             ) =>
         {
-            return Err(failure(
+            Err(failure(
                 ErrorCategory::Internal,
                 "model.openrouter.response_incomplete",
                 "OpenRouter response is incomplete",
-            ));
+            ))
         }
-        _ => {}
+        _ => responses_response_to_llm_response(response),
+    };
+    mapped.map_err(|error| with_response_usage(error, Some(response)))
+}
+
+/// Adds the usage `response` reports to `error`, so a run meters what the provider billed
+/// for a response the adapter rejects.
+fn with_response_usage(error: AdkError, response: Option<&OpenRouterResponse>) -> AdkError {
+    match response.and_then(|response| response.usage.as_ref()) {
+        Some(usage) => error.with_usage_metadata(responses_usage_to_metadata(usage)),
+        None => error,
     }
-    responses_response_to_llm_response(response)
 }
 
 fn build_chat_request(
@@ -1817,5 +1852,283 @@ mod tests {
                 vec![Part::Text { text: "I can't help with that.".into() }]
             )
         );
+    }
+
+    #[tokio::test]
+    async fn rejected_openrouter_usage() {
+        use adk_core::{BudgetTracker, Content, ModelCallScope, RunBudget};
+        use std::sync::Arc;
+
+        let server = MockServer::start().await;
+        let body = json!({
+            "id": "r", "object": "response", "model": "test/model",
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [{
+                "type": "function_call", "name": "read", "call_id": "c",
+                "status": "incomplete", "arguments": "{}"
+            }],
+            "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10, "cost": 0.001}
+        });
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config = OpenRouterConfig::new("test", "test/model")
+            .with_base_url(server.uri())
+            .with_default_api_mode(OpenRouterApiMode::Responses);
+        let client = OpenRouterClient::new(config).unwrap();
+        let mut req = LlmRequest::new("test/model", vec![Content::new("user").with_text("read")]);
+        req.tools.insert("read".into(), json!({"name":"read","parameters":{"type":"object"}}));
+
+        let tracker = Arc::new(BudgetTracker::new(RunBudget::new().max_total_tokens(10)));
+        let scope = ModelCallScope::new().with_budget(tracker.clone());
+        let err = match scope.generate(&client, req, false).await {
+            Err(err) => err,
+            Ok(mut replies) => replies.next().await.unwrap().unwrap_err(),
+        };
+        assert_eq!(err.code, "model.openrouter.invalid_tool_call");
+
+        let usage = tracker.usage();
+        assert_eq!((usage.model_calls, usage.total_tokens, usage.cost_micro_usd), (1, 10, 1000));
+    }
+
+    /// What one metered call delivered and recorded.
+    #[derive(Debug)]
+    struct Metered {
+        /// The responses the caller received.
+        received: Vec<adk_core::LlmResponse>,
+        /// The code of the error that ended the call, if one did.
+        error: Option<&'static str>,
+        /// The budget's model calls, tokens and micro-USD.
+        budget: (u64, u64, u64),
+        /// The micro-USD the spend ledger committed.
+        spent: u64,
+        /// The cost of each receipt the call stored.
+        receipts: Vec<Option<u64>>,
+    }
+
+    /// A client for `server` that calls `api_mode`.
+    fn billed_client(server: &MockServer, api_mode: OpenRouterApiMode) -> OpenRouterClient {
+        OpenRouterClient::new(
+            OpenRouterConfig::new("sk-or-test", "test/model")
+                .with_base_url(server.uri())
+                .with_default_api_mode(api_mode),
+        )
+        .unwrap()
+    }
+
+    /// A Responses payload reporting 10 tokens at $0.001; an `incomplete` one stopped at the
+    /// output limit.
+    fn billed_response(status: &str, output: serde_json::Value) -> serde_json::Value {
+        let mut payload = json!({
+            "id": "r", "object": "response", "model": "test/model",
+            "status": status,
+            "output": output,
+            "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10, "cost": 0.001}
+        });
+        if status == "incomplete" {
+            payload["incomplete_details"] = json!({"reason": "max_output_tokens"});
+        }
+        payload
+    }
+
+    /// `payload` as a Responses stream ending in the terminal event of its status.
+    fn responses_sse(payload: &serde_json::Value) -> String {
+        let event = format!("response.{}", payload["status"].as_str().unwrap_or_default());
+        let terminal = json!({"type": event, "sequence_number": 1, "response": payload});
+        format!("data: {terminal}\n\ndata: [DONE]\n\n")
+    }
+
+    /// `payload` as the reply to a streamed or unary Responses request.
+    fn responses_reply(payload: &serde_json::Value, stream: bool) -> ResponseTemplate {
+        if stream {
+            ResponseTemplate::new(200).set_body_string(responses_sse(payload))
+        } else {
+            ResponseTemplate::new(200).set_body_json(payload)
+        }
+    }
+
+    /// Calls `client` once under a budget, a spend ledger and a receipt sink and reads the
+    /// reply to its end.
+    async fn metered_call(client: &OpenRouterClient, stream: bool) -> Metered {
+        use adk_core::{
+            BudgetTracker, InMemoryReceiptSink, InMemorySpendLedger, ModelCallScope, RunBudget,
+            SpendKey, SpendLedger, SpendPeriod,
+        };
+        use std::sync::Arc;
+
+        let tracker = Arc::new(BudgetTracker::new(RunBudget::new()));
+        let ledger = Arc::new(InMemorySpendLedger::default());
+        let sink = Arc::new(InMemoryReceiptSink::new());
+        let scope = ModelCallScope::new()
+            .with_budget(tracker.clone())
+            .with_spend_ledger(ledger.clone(), "acme")
+            .with_receipt_sink(sink.clone());
+        let mut request =
+            LlmRequest::new("test/model", vec![adk_core::Content::new("user").with_text("read")]);
+        request
+            .tools
+            .insert("read".into(), json!({"name": "read", "parameters": {"type": "object"}}));
+
+        let mut received = Vec::new();
+        let mut error = None;
+        match scope.generate(client, request, stream).await {
+            Err(err) => error = Some(err.code),
+            Ok(mut replies) => {
+                while let Some(item) = replies.next().await {
+                    match item {
+                        Ok(response) => received.push(response),
+                        Err(err) => {
+                            error = Some(err.code);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let usage = tracker.usage();
+        Metered {
+            received,
+            error,
+            budget: (usage.model_calls, usage.total_tokens, usage.cost_micro_usd),
+            spent: ledger.spent(&SpendKey::org("acme"), SpendPeriod::Day).await.unwrap(),
+            receipts: sink.receipts().await.iter().map(|receipt| receipt.cost_micro_usd).collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_responses_tool_call_records_its_usage_once() {
+        let unfinished = json!([{
+            "type": "function_call", "name": "read", "call_id": "c",
+            "status": "incomplete", "arguments": "{}"
+        }]);
+        let unnamed = json!([{
+            "type": "function_call", "call_id": "c", "status": "completed", "arguments": "{}"
+        }]);
+        for (payload, stream) in [
+            (billed_response("incomplete", unfinished.clone()), false),
+            (billed_response("incomplete", unfinished), true),
+            (billed_response("completed", unnamed.clone()), false),
+            (billed_response("completed", unnamed), true),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/responses"))
+                .respond_with(responses_reply(&payload, stream))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let call =
+                metered_call(&billed_client(&server, OpenRouterApiMode::Responses), stream).await;
+
+            assert_eq!(call.error, Some("model.openrouter.invalid_tool_call"), "{payload}");
+            assert!(call.received.is_empty(), "{payload}: {:?}", call.received);
+            assert_eq!(
+                (call.budget, call.spent, call.receipts),
+                ((1, 10, 1_000), 1_000, vec![Some(1_000)]),
+                "{payload}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_cancelled_response_records_its_usage() {
+        let mut failed = billed_response("failed", json!([]));
+        failed["error"] = json!({"code": "server_error", "message": "upstream failed"});
+        for (payload, stream) in [
+            (billed_response("cancelled", json!([])), false),
+            (failed.clone(), false),
+            (failed, true),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/responses"))
+                .respond_with(responses_reply(&payload, stream))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let call =
+                metered_call(&billed_client(&server, OpenRouterApiMode::Responses), stream).await;
+
+            assert!(call.error.is_some(), "{payload}: {call:?}");
+            assert!(call.received.is_empty(), "{payload}: {call:?}");
+            assert_eq!(
+                (call.budget, call.spent, call.receipts),
+                ((1, 10, 1_000), 1_000, vec![Some(1_000)]),
+                "{payload}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_chat_stream_tool_call_records_its_usage_once() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test/model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"arguments\":\"{}\"}}]}}]}\n\n\
+                 data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test/model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+                 data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test/model\",\"choices\":[{\"index\":0,\"delta\":{}}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10,\"cost\":0.001}}\n\n\
+                 data: [DONE]\n\n",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let call =
+            metered_call(&billed_client(&server, OpenRouterApiMode::ChatCompletions), true).await;
+
+        assert_eq!(call.error, Some("model.openrouter.invalid_tool_call"));
+        assert!(call.received.is_empty(), "{:?}", call.received);
+        assert_eq!(
+            (call.budget, call.spent, call.receipts),
+            ((1, 10, 1_000), 1_000, vec![Some(1_000)])
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answered_tool_call_records_its_usage_once() {
+        let payload = billed_response(
+            "completed",
+            json!([{
+                "type": "function_call", "name": "read", "call_id": "c",
+                "status": "completed", "arguments": "{}"
+            }]),
+        );
+        for stream in [false, true] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/responses"))
+                .respond_with(responses_reply(&payload, stream))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let call =
+                metered_call(&billed_client(&server, OpenRouterApiMode::Responses), stream).await;
+
+            assert_eq!(call.error, None, "stream {stream}");
+            let calls: Vec<_> = call
+                .received
+                .iter()
+                .flat_map(|response| response.content.iter().flat_map(|c| c.parts.iter()))
+                .filter_map(|part| match part {
+                    Part::FunctionCall { name, .. } => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(calls, ["read"], "stream {stream}");
+            assert_eq!(
+                (call.budget, call.spent, call.receipts),
+                ((1, 10, 1_000), 1_000, vec![Some(1_000)]),
+                "stream {stream}"
+            );
+        }
     }
 }

@@ -152,6 +152,7 @@ let runner = Runner::builder()
 | What the call returned | Ledger action |
 |------------------------|---------------|
 | A response reporting `usage_metadata.cost` | Commit that cost at the turn-complete response |
+| An error reporting usage (`AdkError::usage_metadata`), such as a response rejected for an unfinished tool call | Commit the cost it reports, under `details.provider`, before the caller sees the error |
 | Responses, but no cost | Commit the bound (or, for an unbounded call, the estimate) and log a warning |
 | No response (the call failed) | Release |
 
@@ -338,6 +339,7 @@ a spend ledger or a receipt sink, and stores it in each `ReceiptSink` the scope 
 | A turn-complete response | Attached to that response at `provider_metadata["adk"]["receipt"]`, then stored |
 | Responses, but none turn-complete | Stored when the stream ends |
 | The stream dropped mid-call | Stored on the current Tokio runtime |
+| An error reporting usage (`AdkError::usage_metadata`), such as a response rejected for an unfinished tool call | Built from the usage and `details.provider` the error reports, and stored before the caller sees the error |
 | Refused, or failed before any response | None |
 | A call billed in units (`ModelCallScope::meter`) | `MeteredUsage::receipt` when the client attaches one, else one naming the call's model, vendor and cost with an empty input digest |
 
