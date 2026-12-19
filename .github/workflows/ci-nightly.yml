@@ -200,6 +200,9 @@ jobs:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     env:
       FEATURE_COVERAGE_TESTS: isolated
+      # No debug info, as in ci.yml: each pair links a full set of test binaries, and with line
+      # tables shard 9 filled the runner's disk before its last pairs.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
