@@ -1162,6 +1162,7 @@ impl BuiltinToolUse {
 /// | `AnthropicWebSearch` | `WebSearchTool` | Messages `web_search_20250305` server tool |
 /// | `OpenAiWebSearch` | `OpenAIWebSearchTool` | Responses `{"type": "web_search"}` |
 /// | `DeepSeekWebSearch` | `DeepSeekWebSearchTool` | DeepSeek Responses `{"type": "web_search"}` |
+/// | `DeepSeekHostedWebSearch` | `DeepSeekHostedWebTool::web_search` | DeepSeek Chat Completions `{"type": "deepseek_web_search"}` |
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -1174,6 +1175,9 @@ pub enum NativeWebSearchTool {
     OpenAiWebSearch,
     /// The `web_search` tool of DeepSeek's Responses endpoint.
     DeepSeekWebSearch,
+    /// DeepSeek's hosted `deepseek_web_search` tool on Chat Completions, served on
+    /// `deepseek-flash`.
+    DeepSeekHostedWebSearch,
 }
 
 /// The provider-executed web search a model's transport serves (spec 3.1 §7.20), as

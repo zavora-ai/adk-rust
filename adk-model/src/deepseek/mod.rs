@@ -99,9 +99,29 @@
 //!
 //! # Web search
 //!
-//! The Chat Completions endpoint this client uses accepts function tools only, so
-//! [`Llm::native_web_search`](adk_core::Llm::native_web_search) reports none. DeepSeek runs
-//! web search on its Responses endpoint for `deepseek-v4-pro` (an
+//! On `deepseek-flash` this client declares DeepSeek's hosted web tools,
+//! `adk_tool::DeepSeekHostedWebTool::web_search()` (`deepseek_web_search`) and
+//! `adk_tool::DeepSeekHostedWebTool::read_url()` (`deepseek_read_url`), which DeepSeek runs on
+//! its side (<https://api-docs.deepseek.com/guides/web_tools>):
+//!
+//! - The steps the model took (`server_tool_calls`) are kept in the response as an
+//!   [`OpaqueItem`](adk_core::OpaqueItem) part and sent back unchanged with the assistant
+//!   message, so each read page's `signature` restores it in the next turn.
+//! - The `url_citation` annotations become the response's `citation_metadata`.
+//! - `usage.server_tool_use` becomes `builtin_tool_uses` (`web_search`, `web_fetch`,
+//!   `image_search`); DeepSeek bills the tokens, not the calls.
+//! - The request is refused before sending, with `model.deepseek.<reason>`, for what DeepSeek
+//!   answers with HTTP 400: a hosted tool declared twice (`duplicate_hosted_tool`), one
+//!   declared with an option such as `allowed_domains` (`hosted_tool_option`), and a
+//!   `tool_choice` naming one (`tool_choice_unsupported`); and for a hosted tool on another
+//!   model (`hosted_tool_unsupported`).
+//!
+//! A streamed response returns no `server_tool_calls` or citations yet: DeepSeek documents
+//! them only as arriving in the last chunk, not where in it.
+//! [`Llm::native_web_search`](adk_core::Llm::native_web_search) still reports none for this
+//! client.
+//!
+//! DeepSeek also runs web search on its Responses endpoint for `deepseek-v4-pro` (an
 //! `OpenAIResponsesClient` with base URL [`DEEPSEEK_API_BASE`] and
 //! `adk_tool::DeepSeekWebSearchTool`) and on its Anthropic-compatible endpoint (below, with
 //! `adk_tool::WebSearchTool`); both clients report it. See

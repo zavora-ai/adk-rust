@@ -43,8 +43,9 @@
 //!
 //! [`MuseResponsesClient`] drives the stateful Responses API (reasoning carried
 //! across turns, stored responses, background runs). [`MuseImagesClient`],
-//! [`MuseFilesClient`], and [`MuseAsrClient`] cover `muse-image-1.0` generation
-//! and edits, the Files API, and `muse-voice-transcribe-1.0` transcription;
+//! [`MuseVideosClient`], [`MuseFilesClient`], and [`MuseAsrClient`] cover `muse-image-1.0`
+//! and `muse-image-2.0` generation and edits, `muse-video-2.0` video generation, the Files
+//! API, and `muse-voice-transcribe-1.0` transcription;
 //! `MuseRealtimeAsrClient` (feature `muse-realtime`) transcribes live audio over the
 //! realtime WebSocket.
 //!
@@ -72,7 +73,9 @@ mod config;
 mod convert;
 mod files;
 mod images;
+mod media;
 mod responses;
+mod videos;
 
 pub use asr::{MUSE_VOICE_MODEL, MuseAsrClient, TranscribeOptions, Transcript, TranscriptSegment};
 #[cfg(feature = "muse-realtime")]
@@ -82,7 +85,15 @@ pub use asr_realtime::{
 pub use client::MuseClient;
 pub use config::{MUSE_API_BASE, MuseApi, MuseConfig};
 pub use files::{FileObject, MuseFilesClient};
-pub use images::{ImageData, ImageOptions, ImagesResponse, MUSE_IMAGE_MODEL, MuseImagesClient};
+pub use images::{
+    ImageData, ImageOptions, ImageOutputFormat, ImageRequest, ImageResult, ImagesResponse,
+    MUSE_IMAGE_2_MODEL, MUSE_IMAGE_MODEL, MuseImagesClient,
+};
+pub use media::MuseMediaReference;
 pub use responses::{
     FunctionCallItem, MuseResponsesClient, ResponseItem, ResponseObject, ResponseRequest,
+};
+pub use videos::{
+    MuseVideo, MuseVideoError, MuseVideosClient, VideoBlockReason, VideoDuration, VideoModeration,
+    VideoRatio, VideoRequest, VideoStatus,
 };

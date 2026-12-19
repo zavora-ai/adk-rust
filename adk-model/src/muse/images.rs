@@ -1,22 +1,51 @@
-//! Image generation and editing via the Meta Model API (`muse-image-1.0`).
+//! Image generation and editing via the Meta Model API (`muse-image-1.0`, `muse-image-2.0`).
 //!
 //! OpenAI Images-compatible endpoints:
 //! - `POST /v1/images/generations` (text-to-image)
-//! - `POST /v1/images/edits` (image edit/compose, multipart)
+//! - `POST /v1/images/edits` (image edit/compose: multipart, or JSON `images` on Image 2)
+//!
+//! [`MuseImagesClient::generate`] and [`MuseImagesClient::edit`] take [`ImageOptions`].
+//! [`MuseImagesClient::generate_image`] and [`MuseImagesClient::edit_images`] take an
+//! [`ImageRequest`] carrying Image 2's fields — an exact size, the output format, up to ten
+//! input images and `safety_identifier` — and return an [`ImageResult`].
 //!
 //! Every call is metered against the current run ([`adk_core::meter_usage`]): the spend
 //! hold covers the requested image count at the catalog's per-image price, and the images
 //! returned are committed. A call refused by the run's budget or spend ledger is not sent.
+//! When an [`ImageRequest`] call's successful answer cannot be read, the requested count is
+//! committed and the error carries the call's receipt under `details.metadata["receipts"]`.
+//! Every request is bounded at ten minutes in total.
+
+use std::time::Duration;
 
 use super::config::MuseConfig;
+use super::media::{self, MuseMediaReference};
 use crate::pricing::PricingCatalog;
 use crate::retry::{RetryConfig, execute_with_retry, is_retryable_model_error};
-use adk_core::{AdkError, ErrorComponent, MeteredUsage, UsageCall, UsageUnit, UsageVector};
+use adk_core::{
+    AdkError, EndUser, ErrorCategory, ErrorComponent, MeteredUsage, UsageCall, UsageUnit,
+    UsageVector,
+};
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 /// Model served by the Images endpoints.
 pub const MUSE_IMAGE_MODEL: &str = "muse-image-1.0";
+
+/// Muse Image 2: exact sizes, up to ten input images and `webp`, `png` or `jpeg` output, at
+/// $0.01 per image returned. It is served on the Images endpoints only.
+pub const MUSE_IMAGE_2_MODEL: &str = "muse-image-2.0";
+
+/// The total bound on one Images request, upload and generation included.
+const IMAGES_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The most images one request returns, and the most input images one edit takes.
+const MAX_IMAGES: usize = 10;
+
+/// The pixel count Image 2 takes for an exact size, after rounding each side up to a multiple
+/// of 16.
+const IMAGE_2_PIXELS: std::ops::RangeInclusive<u64> = 262_144..=4_608_000;
 
 /// One generated or edited image.
 #[derive(Debug, Clone, Deserialize)]
@@ -79,15 +108,155 @@ pub struct ImageOptions {
     pub response_format: Option<String>,
 }
 
-/// Client for `muse-image-1.0` generation and edits.
+/// The encoding of the images Image 2 returns.
+///
+/// # Example
+///
+/// ```
+/// use adk_model::muse::ImageOutputFormat;
+///
+/// assert_eq!(serde_json::to_value(ImageOutputFormat::Webp).unwrap(), "webp");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum ImageOutputFormat {
+    /// WebP.
+    Webp,
+    /// PNG.
+    Png,
+    /// JPEG.
+    Jpeg,
+}
+
+/// One Image 2 generation or edit: the prompt, the input images of an edit, and the options
+/// Image 2 adds over [`ImageOptions`].
+///
+/// A prompt names input images as `@Image1`, `@Image2` and so on, in the order they are added.
+/// Results are always base64 (`b64_json`).
+///
+/// # Example
+///
+/// ```
+/// use adk_core::EndUser;
+/// use adk_model::muse::{ImageOutputFormat, ImageRequest, MuseMediaReference};
+///
+/// let request = ImageRequest::new("Put the cat from @Image1 on the sofa from @Image2")
+///     .with_image(MuseMediaReference::file_id("file-cat"))
+///     .with_image(MuseMediaReference::url("https://example.com/sofa.png"))
+///     .with_size(1536, 1024)
+///     .with_n(2)
+///     .with_output_format(ImageOutputFormat::Png)
+///     .with_end_user(EndUser::hashed(b"salt", "user-42"));
+/// assert_eq!(request.size.as_deref(), Some("1536x1024"));
+/// assert_eq!(request.images.len(), 2);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct ImageRequest {
+    /// The prompt.
+    pub prompt: String,
+    /// The input images of an edit, one to ten; empty for a generation.
+    pub images: Vec<MuseMediaReference>,
+    /// The number of images, 1 to 10 (one when unset); each image returned is billed.
+    pub n: Option<u32>,
+    /// `WxH` or `auto`. On Image 2 the sides are rounded up to multiples of 16, and the size
+    /// must lie between 1:4 and 4:1 and cover 262,144 to 4,608,000 pixels.
+    pub size: Option<String>,
+    /// The encoding of the returned images.
+    pub output_format: Option<ImageOutputFormat>,
+    /// The end user, sent as `safety_identifier` (1 to 64 characters).
+    pub end_user: Option<EndUser>,
+}
+
+impl ImageRequest {
+    /// A request for `prompt` with every option unset.
+    pub fn new(prompt: impl Into<String>) -> Self {
+        Self { prompt: prompt.into(), ..Self::default() }
+    }
+
+    /// Adds an input image, which the prompt names `@Image<n>` in the order added.
+    pub fn with_image(mut self, image: MuseMediaReference) -> Self {
+        self.images.push(image);
+        self
+    }
+
+    /// Sets the number of images, 1 to 10.
+    pub fn with_n(mut self, n: u32) -> Self {
+        self.n = Some(n);
+        self
+    }
+
+    /// Sets an exact size of `width` by `height` pixels.
+    pub fn with_size(mut self, width: u32, height: u32) -> Self {
+        self.size = Some(format!("{width}x{height}"));
+        self
+    }
+
+    /// Lets the model choose the size.
+    pub fn with_auto_size(mut self) -> Self {
+        self.size = Some("auto".to_string());
+        self
+    }
+
+    /// Sets the encoding of the returned images.
+    pub fn with_output_format(mut self, output_format: ImageOutputFormat) -> Self {
+        self.output_format = Some(output_format);
+        self
+    }
+
+    /// Sets the end user Meta's safety systems attribute the request to.
+    pub fn with_end_user(mut self, end_user: EndUser) -> Self {
+        self.end_user = Some(end_user);
+        self
+    }
+}
+
+/// The images an [`ImageRequest`] returned, with the format and size Image 2 reports.
+///
+/// # Example
+///
+/// ```
+/// use adk_model::muse::ImageResult;
+///
+/// let result: ImageResult = serde_json::from_value(serde_json::json!({
+///     "created": 1_765_800_000,
+///     "data": [{"b64_json": "aGVsbG8="}],
+///     "output_format": "webp",
+///     "size": "1024x1024",
+/// }))?;
+/// assert_eq!(result.data[0].bytes()?, b"hello");
+/// assert_eq!(result.size.as_deref(), Some("1024x1024"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+#[non_exhaustive]
+pub struct ImageResult {
+    /// Unix creation timestamp.
+    pub created: u64,
+    /// The images, base64-encoded.
+    #[serde(default)]
+    pub data: Vec<ImageData>,
+    /// The encoding of the images (`webp`, `png` or `jpeg`).
+    #[serde(default)]
+    pub output_format: Option<String>,
+    /// The size of the images, `WxH`.
+    #[serde(default)]
+    pub size: Option<String>,
+}
+
+/// Client for `muse-image-1.0` and `muse-image-2.0` generation and edits.
 ///
 /// # Example
 ///
 /// ```rust,ignore
-/// use adk_model::muse::{MuseConfig, MuseImagesClient};
+/// use adk_model::muse::{ImageRequest, MUSE_IMAGE_2_MODEL, MuseConfig, MuseImagesClient};
 ///
 /// let images = MuseImagesClient::new(MuseConfig::new(api_key, "muse-image-1.0"))?;
 /// let response = images.generate("a red barn at dawn", Default::default()).await?;
+///
+/// let image_2 = MuseImagesClient::new(MuseConfig::new(api_key, MUSE_IMAGE_2_MODEL))?;
+/// let result = image_2.generate_image(ImageRequest::new("a red barn").with_size(1536, 1024)).await?;
 /// ```
 pub struct MuseImagesClient {
     client: Client,
@@ -104,6 +273,7 @@ impl MuseImagesClient {
         }
         let client = crate::HttpTimeouts::default()
             .apply(Client::builder())
+            .timeout(IMAGES_REQUEST_TIMEOUT)
             .build()
             .map_err(|e| AdkError::model(format!("Failed to create HTTP client: {e}")))?;
         Ok(Self { client, config, retry_config: RetryConfig::default() })
@@ -130,8 +300,8 @@ impl MuseImagesClient {
             "response_format": options.response_format,
         });
         adk_core::meter_usage(call, async {
-            let response = self.post_json(&url, body).await?;
-            let usage = self.usage(&response);
+            let response = parse_images(&self.post_json(&url, body).await?)?;
+            let usage = self.usage(response.data.len());
             Ok((response, usage))
         })
         .await
@@ -194,24 +364,190 @@ impl MuseImagesClient {
                     .multipart(form)
                     .send()
                     .await
-                    .map_err(|e| {
-                        AdkError::new(
-                            ErrorComponent::Model,
-                            crate::http_timeouts::transport_category(&e),
-                            "model.muse.request",
-                            format!("Muse images request failed: {e}"),
-                        )
-                        .with_provider("muse")
-                    })?;
-                Self::read_response(response).await
+                    .map_err(|e| media::transport_error("images", &e))?;
+                media::read_text(response, "images").await
             }
         });
         adk_core::meter_usage(call, async {
-            let response = edited.await?;
-            let usage = self.usage(&response);
+            let response = parse_images(&edited.await?)?;
+            let usage = self.usage(response.data.len());
             Ok((response, usage))
         })
         .await
+    }
+
+    /// Generates images from an [`ImageRequest`] without input images.
+    ///
+    /// # Errors
+    ///
+    /// Before sending, `model.muse.invalid_image_request` for input images (send them with
+    /// [`edit_images`](Self::edit_images)) or an image count outside 1 to 10,
+    /// `model.muse.invalid_image_size` for an Image 2 size outside its range, and
+    /// `model.muse.invalid_safety_identifier` for an end user Meta does not accept; the
+    /// current run's refusal (spend limit, budget); then the API error (`model.muse.api_error`)
+    /// or `model.muse.unreadable_response` with the call's receipt.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use adk_model::muse::{ImageOutputFormat, ImageRequest};
+    ///
+    /// let result = images
+    ///     .generate_image(ImageRequest::new("a red barn at dawn").with_output_format(ImageOutputFormat::Png))
+    ///     .await?;
+    /// let png = result.data[0].bytes()?;
+    /// ```
+    pub async fn generate_image(&self, request: ImageRequest) -> Result<ImageResult, AdkError> {
+        if !request.images.is_empty() {
+            return Err(media::invalid(
+                "model.muse.invalid_image_request",
+                "a generation takes no input images; send them with MuseImagesClient::edit_images"
+                    .to_string(),
+            ));
+        }
+        let body = self.image_body(&request, None)?;
+        self.send_image_request("generations", body, request.n).await
+    }
+
+    /// Edits or composes one to ten input images as an [`ImageRequest`] describes, sent as
+    /// JSON `images` (`{"image_url": …}` or `{"file_id": …}`).
+    ///
+    /// # Errors
+    ///
+    /// As [`generate_image`](Self::generate_image), with `model.muse.invalid_image_request`
+    /// for no input image, more than ten, or a video ID among them.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use adk_model::muse::{ImageRequest, MuseMediaReference};
+    ///
+    /// let request = ImageRequest::new("Make @Image1 a watercolour")
+    ///     .with_image(MuseMediaReference::file_id("file-photo"));
+    /// let result = images.edit_images(request).await?;
+    /// ```
+    pub async fn edit_images(&self, request: ImageRequest) -> Result<ImageResult, AdkError> {
+        if request.images.is_empty() || request.images.len() > MAX_IMAGES {
+            return Err(media::invalid(
+                "model.muse.invalid_image_request",
+                format!(
+                    "an edit takes 1 to {MAX_IMAGES} input images, not {}",
+                    request.images.len()
+                ),
+            ));
+        }
+        let images = request
+            .images
+            .iter()
+            .map(|image| {
+                image.to_wire("image").ok_or_else(|| {
+                    media::invalid(
+                        "model.muse.invalid_image_request",
+                        "an input image is a URL or a Files API ID, not a video ID".to_string(),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let body = self.image_body(&request, Some(images))?;
+        self.send_image_request("edits", body, request.n).await
+    }
+
+    /// The JSON body of an [`ImageRequest`], checked against the documented limits.
+    fn image_body(
+        &self,
+        request: &ImageRequest,
+        images: Option<Vec<Value>>,
+    ) -> Result<Value, AdkError> {
+        if let Some(n) = request.n
+            && !(1..=MAX_IMAGES as u32).contains(&n)
+        {
+            return Err(media::invalid(
+                "model.muse.invalid_image_request",
+                format!("Muse returns 1 to {MAX_IMAGES} images per request, not {n}"),
+            ));
+        }
+        if let Some(size) = &request.size
+            && size != "auto"
+            && self.config.model.starts_with("muse-image-2")
+        {
+            let sides = size.split_once('x').and_then(|(width, height)| {
+                Some((width.parse::<u64>().ok()?, height.parse::<u64>().ok()?))
+            });
+            let fits = sides.is_some_and(|(width, height)| {
+                let rounded = |side: u64| side.div_ceil(16).saturating_mul(16);
+                width > 0
+                    && height > 0
+                    && width <= height.saturating_mul(4)
+                    && height <= width.saturating_mul(4)
+                    && IMAGE_2_PIXELS.contains(&rounded(width).saturating_mul(rounded(height)))
+            });
+            if !fits {
+                return Err(media::invalid(
+                    "model.muse.invalid_image_size",
+                    format!(
+                        "Image 2 takes `auto` or a `WxH` size between 1:4 and 4:1 covering \
+                         262,144 to 4,608,000 pixels, not `{size}`; 1024x1024 and 1536x1024 fit"
+                    ),
+                ));
+            }
+        }
+        let mut body = json!({"model": self.config.model, "prompt": request.prompt});
+        let fields = [
+            ("images", images.map(Value::Array)),
+            ("n", request.n.map(Value::from)),
+            ("size", request.size.clone().map(Value::from)),
+            ("output_format", request.output_format.map(|format| json!(format))),
+            (
+                "safety_identifier",
+                request.end_user.as_ref().map(media::safety_identifier).transpose()?,
+            ),
+        ];
+        if let Some(body) = body.as_object_mut() {
+            body.extend(
+                fields
+                    .into_iter()
+                    .filter_map(|(key, value)| value.map(|value| (key.to_string(), value))),
+            );
+        }
+        Ok(body)
+    }
+
+    /// Sends an [`ImageRequest`] body to `/images/{endpoint}` under the current run's meter.
+    async fn send_image_request(
+        &self,
+        endpoint: &str,
+        body: Value,
+        n: Option<u32>,
+    ) -> Result<ImageResult, AdkError> {
+        let url = format!("{}/images/{endpoint}", self.base());
+        let call = self.usage_call(n);
+        adk_core::meter_usage(call, async {
+            let text = self.post_json(&url, body).await?;
+            Ok(match serde_json::from_str::<ImageResult>(&text) {
+                Ok(result) => {
+                    let usage = self.usage(result.data.len());
+                    (Ok(result), usage)
+                }
+                Err(error) => {
+                    // The answer was billed for images nobody can count, so the requested
+                    // count is committed.
+                    let usage = self.usage(n.unwrap_or(1) as usize);
+                    let receipt = media::receipt(&self.config.model, &usage);
+                    let error = AdkError::new(
+                        ErrorComponent::Model,
+                        ErrorCategory::Internal,
+                        "model.muse.unreadable_response",
+                        format!(
+                            "Muse returned images that cannot be read: {}",
+                            adk_core::json_error_summary(&error)
+                        ),
+                    )
+                    .with_provider("muse");
+                    (Err(media::with_receipt(error, &receipt)), usage.with_receipt(receipt))
+                }
+            })
+        })
+        .await?
     }
 
     /// The metered call for `n` images (one when unset), bounded at the catalog price.
@@ -228,9 +564,9 @@ impl MuseImagesClient {
         }
     }
 
-    /// The images a response returned, which are the ones billed.
-    fn usage(&self, response: &ImagesResponse) -> MeteredUsage {
-        let returned = UsageVector::new().with(UsageUnit::Images, response.data.len() as u64);
+    /// The usage of `returned` images, which are the ones billed.
+    fn usage(&self, returned: usize) -> MeteredUsage {
+        let returned = UsageVector::new().with(UsageUnit::Images, returned as u64);
         let cost = PricingCatalog::standard().unit_cost_micro_usd(
             Some("muse"),
             &self.config.model,
@@ -247,11 +583,7 @@ impl MuseImagesClient {
         self.config.effective_base_url().trim_end_matches('/').to_string()
     }
 
-    async fn post_json(
-        &self,
-        url: &str,
-        body: serde_json::Value,
-    ) -> Result<ImagesResponse, AdkError> {
+    async fn post_json(&self, url: &str, body: Value) -> Result<String, AdkError> {
         let client = self.client.clone();
         let api_key = self.config.api_key.clone();
         let retry_config = self.retry_config.clone();
@@ -269,55 +601,22 @@ impl MuseImagesClient {
                     .json(&body)
                     .send()
                     .await
-                    .map_err(|e| {
-                        AdkError::new(
-                            ErrorComponent::Model,
-                            crate::http_timeouts::transport_category(&e),
-                            "model.muse.request",
-                            format!("Muse images request failed: {e}"),
-                        )
-                        .with_provider("muse")
-                    })?;
-                Self::read_response(response).await
+                    .map_err(|e| media::transport_error("images", &e))?;
+                media::read_text(response, "images").await
             }
         })
         .await
     }
+}
 
-    async fn read_response(response: reqwest::Response) -> Result<ImagesResponse, AdkError> {
-        if !response.status().is_success() {
-            let status = response.status();
-            let status_code = status.as_u16();
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(crate::retry::parse_retry_after);
-            let error_text = response.text().await.unwrap_or_default();
-            let error = AdkError::new(
-                ErrorComponent::Model,
-                crate::retry::category_for_status_code(status_code),
-                "model.muse.api_error",
-                format!(
-                    "Muse images API error (HTTP {status}): {}",
-                    adk_core::upstream_excerpt(&error_text)
-                ),
-            )
-            .with_upstream_status(status_code)
-            .with_provider("muse");
-            return Err(crate::retry::with_retry_after(error, retry_after));
-        }
-        let text = response
-            .text()
-            .await
-            .map_err(|e| AdkError::model(format!("Failed to read images response: {e}")))?;
-        serde_json::from_str(&text).map_err(|e| {
-            AdkError::model(format!(
-                "Failed to parse images response: {}",
-                adk_core::json_error_summary(&e)
-            ))
-        })
-    }
+/// An [`ImagesResponse`] from the text of a successful answer.
+fn parse_images(text: &str) -> Result<ImagesResponse, AdkError> {
+    serde_json::from_str(text).map_err(|e| {
+        AdkError::model(format!(
+            "Failed to parse images response: {}",
+            adk_core::json_error_summary(&e)
+        ))
+    })
 }
 
 #[cfg(test)]

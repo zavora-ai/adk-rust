@@ -1076,8 +1076,51 @@ fn build() -> anyhow::Result<LlmAgent> {
 
 ### Web search
 
-`DeepSeekClient` speaks Chat Completions, which accepts function tools only. DeepSeek runs
-web search on its other endpoints:
+On `deepseek-flash`, `DeepSeekClient` declares DeepSeek's hosted web tools on Chat Completions
+([guide](https://api-docs.deepseek.com/guides/web_tools)): `DeepSeekHostedWebTool::web_search()`
+sends `{"type": "deepseek_web_search"}`, and `DeepSeekHostedWebTool::read_url()` sends
+`{"type": "deepseek_read_url"}`, which reads the first ten distinct URLs of the last user
+message. DeepSeek runs both on its side.
+
+| Response field | What the client returns |
+|---|---|
+| `message.server_tool_calls` | An `OpaqueItem` part (`provider` `deepseek`, `item_type` `server_tool_calls`), sent back unchanged on the assistant message of the next request, so each read page's `signature` restores it |
+| `message.annotations` of type `url_citation` | `LlmResponse::citation_metadata`, offsets in characters |
+| `usage.server_tool_use` | `UsageMetadata::builtin_tool_uses`: `web_search`, `web_fetch`, `image_search`; DeepSeek bills the tokens, not the calls |
+
+The client refuses before sending what DeepSeek answers with HTTP 400, and a hosted tool on a
+model that does not serve it:
+
+| Code | Refused |
+|---|---|
+| `model.deepseek.duplicate_hosted_tool` | The same hosted tool declared twice |
+| `model.deepseek.hosted_tool_option` | A hosted tool declared with any option, such as `allowed_domains`, `blocked_domains` or `user_location` |
+| `model.deepseek.tool_choice_unsupported` | An `extensions["deepseek"]["tool_choice"]` naming a hosted tool |
+| `model.deepseek.hosted_tool_unsupported` | A hosted tool on a model other than `deepseek-flash`, or a hosted type other than these two |
+
+> **Note:** a streamed response carries no `server_tool_calls` or citations yet: DeepSeek
+> documents them as arriving in the last chunk without the field they arrive in. Run with
+> `StreamingMode::None` in `RunConfig` to keep the read pages in history.
+
+```rust
+use adk_rust::prelude::*;
+use adk_rust::model::deepseek::{DeepSeekClient, DeepSeekConfig};
+use adk_tool::DeepSeekHostedWebTool;
+use std::sync::Arc;
+
+fn build() -> anyhow::Result<LlmAgent> {
+    let api_key = std::env::var("DEEPSEEK_API_KEY")?;
+    let model = DeepSeekClient::new(DeepSeekConfig::v4_flash(api_key))?;
+    Ok(LlmAgentBuilder::new("researcher")
+        .model(Arc::new(model))
+        .tool(Arc::new(DeepSeekHostedWebTool::web_search()))
+        .tool(Arc::new(DeepSeekHostedWebTool::read_url()))
+        .build()?)
+}
+```
+
+`DeepSeekClient` reports no search from `Llm::native_web_search()`, so the harness does not
+attach the hosted tools. DeepSeek also runs web search on its other endpoints:
 
 | Endpoint | Client | Tool | Models |
 |---|---|---|---|
@@ -1087,6 +1130,8 @@ web search on its other endpoints:
 
 Neither endpoint documents a domain allowlist for the tool. Both clients report the search
 from `Llm::native_web_search()`, which the harness reads to attach it by default.
+`DeepSeekWebSearchTool` is a different tool from `DeepSeekHostedWebTool::web_search()`,
+although both are named `deepseek_web_search`.
 
 ```rust
 use adk_rust::prelude::*;
@@ -1209,7 +1254,8 @@ sent as given.
 |--------|----------|--------|
 | `MuseClient` | `/chat/completions` | Native image/audio/video/file parts, `response_format` from `response_schema`, `prompt_cache_key`, `prompt_cache_retention`, `parallel_tool_calls` and `tool_choice` (`"auto"` only) via `extensions["muse"]` |
 | `MuseResponsesClient` | `/responses` (+get/delete/cancel/input_tokens) | Stateful turns: `previous_response_id`, `store`, `background` — the only cross-turn reasoning carrier |
-| `MuseImagesClient` | `/images/generations`, `/images/edits` | `muse-image-1.0` ($0.01/image) |
+| `MuseImagesClient` | `/images/generations`, `/images/edits` | `muse-image-1.0` and `muse-image-2.0` ($0.01/image) |
+| `MuseVideosClient` | `/videos`, `/videos/{id}`, `/videos/{id}/content` | `muse-video-2.0` ($0.08 per second): create, poll, download |
 | `MuseFilesClient` | `/files` CRUD + content | Uploads to 1GiB, referenced by `input_file` parts |
 | `MuseAsrClient` | `/asr/transcribe` | `muse-voice-transcribe-1.0` ($0.18/hour, diarization) |
 | `MuseRealtimeAsrClient` (`muse-realtime`) | `wss://…/asr/realtime` | Live `muse-voice-transcribe-1.0`: turns, partials, finals, speakers, progress |
@@ -1218,6 +1264,61 @@ sent as given.
 hold covers the call before it is sent, and the images returned or the audio transcribed are
 committed at the catalog's per-unit price. See
 [Calls billed in units](../security/spend-ledger.md#calls-billed-in-units).
+
+### Image 2 and Video 2
+
+`MuseImagesClient::generate_image` and `edit_images` take an `ImageRequest` with Image 2's
+fields; `generate` and `edit` keep taking `ImageOptions`. `MuseVideosClient` creates a Video 2
+job, polls it and downloads the MP4.
+
+| Request | Sent as | Refused before sending |
+|---------|---------|------------------------|
+| `ImageRequest::with_size(w, h)`, `with_auto_size` | `size`: `WxH` or `auto` | On `muse-image-2.0`, a size outside 1:4 to 4:1 or 262,144 to 4,608,000 pixels (`model.muse.invalid_image_size`) |
+| `ImageRequest::with_n` | `n` | Outside 1 to 10 (`model.muse.invalid_image_request`) |
+| `ImageRequest::with_output_format` | `output_format`: `webp`, `png`, `jpeg` | — |
+| `ImageRequest::with_image` (edits) | `images: [{"image_url"} \| {"file_id"}]`, JSON | None, more than 10, or a video ID (`model.muse.invalid_image_request`) |
+| `VideoRequest::with_reference_image`, `_video`, `_audio` | `reference_images` (up to 20), `reference_videos` (up to 5, also `{"video_id"}`), `reference_audios` (up to 5) | More, or a video ID outside the reference videos (`model.muse.invalid_video_request`) |
+| `VideoRequest::with_duration` | `duration`: 4 to 30 seconds or `"auto"` | Outside 4 to 30 (`model.muse.invalid_video_request`) |
+| `VideoRequest::with_ratio`, `with_moderation` | `ratio` (`16:9`, `4:3`, `1:1`, `3:4`, `9:16`, `21:9`, `auto`), `moderation` (`low`, `auto`) | — |
+| `with_end_user` on either request | `safety_identifier` | Empty or over 64 characters (`model.muse.invalid_safety_identifier`) |
+
+A video is billed on its requested duration: `create` holds and commits $0.08 per second (10
+seconds when unset, 30 for `auto`); input video is billed by Meta at the same rate but is not
+metered, since its length is not known before sending. `create` is sent once, never retried.
+`wait` polls every 15 seconds (`with_poll_interval`; Meta asks for 10 to 20). A failed video
+whose `error` carries `block_reasons` is a content-policy block: `MuseVideoError::to_adk_error`
+returns `AdkError::policy_stop` (`model.policy_stop`, never retried) with the rules as its
+policy and `details.metadata["blockReasons"]`; any other failure is `model.muse.video_failed`,
+retryable when Meta says so. `generate` runs `create` and `wait`, and an error after the job
+was accepted carries the creation's receipt in `details.metadata["receipts"]`, as does a
+successful answer that cannot be read. Every Videos request has a 60-second total timeout,
+ten minutes for a download; every Images request has a ten-minute total timeout.
+
+```rust,ignore
+use std::time::Duration;
+
+use adk_model::catalog::MUSE_VIDEO_DEFAULT;
+use adk_model::muse::{
+    ImageRequest, MUSE_IMAGE_2_MODEL, MuseConfig, MuseImagesClient, MuseMediaReference,
+    MuseVideosClient, VideoDuration, VideoRequest,
+};
+
+async fn storyboard(api_key: &str) -> adk_core::Result<Vec<u8>> {
+    let images = MuseImagesClient::new(MuseConfig::new(api_key, MUSE_IMAGE_2_MODEL))?;
+    let frame = images.generate_image(ImageRequest::new("a paper boat").with_size(1536, 1024)).await?;
+    let _png = frame.data[0].bytes()?;
+
+    let videos = MuseVideosClient::new(MuseConfig::new(api_key, MUSE_VIDEO_DEFAULT))?;
+    let request = VideoRequest::new("@Image1 drifts down a rainy street")
+        .with_reference_image(MuseMediaReference::file_id("file-boat"))
+        .with_duration(VideoDuration::Seconds(4));
+    let video = videos.generate(request, Duration::from_secs(600)).await?;
+    videos.content(&video.id).await
+}
+```
+
+Not covered yet: listing videos (`GET /v1/videos`, whose page shape the docs do not give),
+`previous_video`, streamed image edits (`ImageEditStreamEvent`) and multipart multi-image edits.
 
 ### Realtime transcription
 
@@ -1725,6 +1826,7 @@ model, or `None` for a model without one. A dated snapshot (`gpt-6.3-astra-2026-
 | `async_tools`, `persistent_reasoning`, `config_change`, `compaction` | A `CapabilitySupport`: `Supported`, `Beta`, `Unsupported` or `Unknown` |
 | `cached_instructions` | Whether top-level instructions are part of the cached prompt prefix; `Unsupported` on OpenAI 6.2 and later, which append them after the input, so `OpenAIResponsesClient` sends system text as a leading `developer` message |
 | `message_phases` | Whether assistant messages sent back carry a phase (OpenAI `commentary` or `final_answer`) |
+| `audio_input`, `video_input` | Whether the model takes audio and video parts; `Supported` on `gpt-6.3-astra`, `Unsupported` on the other GPT-6 models, so `OpenAIResponsesClient` refuses the part before sending |
 | `context_window_tokens`, `max_output_tokens` | The model's limits, read from `PricingCatalog::standard()` |
 
 An empty list or `None` means the provider documents nothing ADK uses. The rows cover:
