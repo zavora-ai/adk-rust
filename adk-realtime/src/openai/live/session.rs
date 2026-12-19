@@ -8,7 +8,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::StreamExt;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async_with_config;
@@ -34,6 +34,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
 /// Bound on a send waiting for queue space; a queue full this long means a stalled peer.
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
+/// Events a [`LiveSession::subscribe`] receiver can fall behind by.
+const TAP_CAPACITY: usize = 64;
 /// Most characters of an `event_id` or a `delegation_id`.
 const ID_LIMIT: usize = 512;
 /// Most bytes of a fixture clip: 30 s of 24 kHz PCM16, 1,920,000 characters of base64.
@@ -184,6 +186,7 @@ impl LiveSessions {
             writer: Mutex::new(Some(writer)),
             abort,
             source: Mutex::new(source),
+            tap: broadcast::channel(TAP_CAPACITY).0,
             closing: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             ending: std::sync::Mutex::new(Ending::default()),
@@ -258,6 +261,7 @@ pub struct LiveSession {
     writer: Mutex<Option<JoinHandle<()>>>,
     abort: AbortHandle,
     source: Mutex<WsSource>,
+    tap: broadcast::Sender<LiveEvent>,
     closing: AtomicBool,
     ended: AtomicBool,
     ending: std::sync::Mutex<Ending>,
@@ -493,12 +497,21 @@ impl LiveSession {
             return Err(RealtimeError::SessionClosed);
         }
         let mut source = self.source.lock().await;
+        // Another reader may have seen the end while this one waited for the lock.
+        if self.ended.load(Ordering::SeqCst) {
+            return Err(RealtimeError::SessionClosed);
+        }
         loop {
             match source.next().await {
                 Some(Ok(Message::Text(text))) => {
                     let event = parse(&text, true)?;
                     if let LiveEvent::Closed { reason, usage, .. } = &event {
                         self.end(*reason, *usage);
+                    }
+                    if self.tap.receiver_count() > 0
+                        && !matches!(event, LiveEvent::OutputAudio { .. })
+                    {
+                        let _ = self.tap.send(event.clone());
                     }
                     return Ok(event);
                 }
@@ -516,6 +529,15 @@ impl LiveSession {
                 }
             }
         }
+    }
+
+    /// Every event a reader of this session takes from then on, output audio excepted, so a
+    /// delegation handler or a logger sees delegations,
+    /// transcripts and usage while another task drives the session, including through the
+    /// [`RealtimeSession`](crate::RealtimeSession) interface, which has no place for them. A
+    /// subscriber that falls more than 64 events behind loses the oldest.
+    pub fn subscribe(&self) -> broadcast::Receiver<LiveEvent> {
+        self.tap.subscribe()
     }
 
     fn end(&self, reason: Option<CloseReason>, usage: Option<LiveUsage>) {

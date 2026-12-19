@@ -10,6 +10,7 @@
 //! | [`LiveSessions`] | Opens sessions for one API key, on the default or a residency endpoint |
 //! | [`LiveConfig`] | The startup configuration, sent once as `session.start`: model, voice ([`Voice`]), audio format ([`LiveAudioFormat`]), startup history ([`LiveMessage`]), safety identifier, storage and delegation mode ([`LiveDelegationMode`], [`ResponsesBackend`]) |
 //! | [`LiveSession`] | Streams input audio, sends context appends, mutes input, plays fixture clips, updates delegation settings and reads [`LiveEvent`]s |
+//! | [`OpenAILiveModel`] | GPT-Live as a [`RealtimeModel`](crate::RealtimeModel); [`LiveSession`] implements [`RealtimeSession`](crate::RealtimeSession) |
 //! | [`estimate_tokens`] | The conservative estimate the 500-token append limit is checked against |
 //!
 //! No tool runs inside this transport. A delegated task needs an application decision and the
@@ -43,6 +44,7 @@
 
 mod config;
 mod events;
+mod realtime;
 mod session;
 mod tokens;
 
@@ -51,6 +53,7 @@ pub use config::{
     LiveDelegationMode, LiveMessage, LiveRole, ResponsesBackend, Voice,
 };
 pub use events::{CloseReason, LiveContext, LiveDelegation, LiveEvent, LiveSessionInfo, LiveUsage};
+pub use realtime::{OPENAI_LIVE_VOICES, OpenAILiveModel};
 pub use session::{LiveSession, LiveSessions};
 pub use tokens::{
     APPEND_TOKEN_LIMIT, INPUT_TOKEN_LIMIT, INSTRUCTIONS_TOKEN_LIMIT, estimate_tokens,
