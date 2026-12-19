@@ -556,6 +556,18 @@ fn main() {
 }
 ```
 
+### Calibration Thresholds
+
+`ThresholdStore` keeps the caller's thresholds under a `ThresholdKey` — provider, model version
+(the served model, else the requested one), question fingerprint and batch fingerprint, each
+`sha256:<hex>` — so a threshold tuned on one model or one batch shape never applies to another.
+A `Threshold` holds the lowest admitted confidence, the `ConfidenceKind` and `Readout` it was
+tuned on, and its reliability curve (`ReliabilityBin`). `apply_thresholds` and
+`ThresholdedDecisionModel` turn each `Answered` answer below its threshold into `Unsure`; an
+answer with no stored threshold stays `Answered`, and a threshold of another kind or readout is
+not applied. `InMemoryThresholdStore` keeps thresholds in memory; `adk_eval::CalibrationRun`
+chooses them from labelled examples.
+
 ## Audit Records
 
 `AuditRecorder` (module `audit_log`) receives a record for every governed tool decision, approval decision, kill-switch change, and `outcome_unknown` answer; `InMemoryAuditRecorder` keeps them in memory and `FileAuditRecorder` appends them to a JSON Lines file that survives a restart. Each record names the acting agent and the subject it acts for and carries an argument digest, never the arguments. Under `AuditFailureMode::Block` (the default) an action whose record cannot be written does not happen. `AuditLogStore` and `InMemoryAuditLogStore` hold append-only logs with a compare-and-swap on the log size; `adk-auth`'s `signed_audit::AuditLog` signs them. `AuditLogStore::redact` drops chosen record bodies and keeps their hashes; `subject::PseudonymousRecorder` names visitors (or every subject) by registry pseudonym, and `subject::AuditLogSubjectData` redacts the records that name a subject being erased.
