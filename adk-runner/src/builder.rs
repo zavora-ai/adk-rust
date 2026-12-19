@@ -23,7 +23,7 @@ use adk_artifact::ArtifactService;
 use adk_core::audit_log::{AuditFailureMode, AuditRecorder, AuditTrail};
 use adk_core::{
     ActionLedger, Agent, ApprovalStore, CacheCapable, ContextCacheConfig, GovernanceControl,
-    Memory, Result, RunBudget, RunConfig, SpendLedger, ToolPolicy,
+    Memory, ReceiptSink, Result, RunBudget, RunConfig, SpendLedger, ToolPolicy,
 };
 #[cfg(feature = "plugins")]
 use adk_plugin::PluginManager;
@@ -89,6 +89,7 @@ pub struct RunnerConfigBuilder<A, G, S> {
     audit_failure_mode: AuditFailureMode,
     identity_source: Option<Arc<dyn adk_core::IdentitySource>>,
     subject_delegation: Option<Arc<dyn adk_core::SubjectDelegationPolicy>>,
+    receipt_sinks: Vec<Arc<dyn ReceiptSink>>,
     _marker: PhantomData<(A, G, S)>,
 }
 
@@ -127,6 +128,7 @@ impl RunnerConfigBuilder<NoAppName, NoAgent, NoSessionService> {
             audit_failure_mode: AuditFailureMode::Block,
             identity_source: None,
             subject_delegation: None,
+            receipt_sinks: Vec::new(),
             _marker: PhantomData,
         }
     }
@@ -177,6 +179,7 @@ impl<A, G, S> RunnerConfigBuilder<A, G, S> {
             audit_failure_mode: self.audit_failure_mode,
             identity_source: self.identity_source,
             subject_delegation: self.subject_delegation,
+            receipt_sinks: self.receipt_sinks,
             _marker: PhantomData,
         }
     }
@@ -215,6 +218,7 @@ impl<A, G, S> RunnerConfigBuilder<A, G, S> {
             audit_failure_mode: self.audit_failure_mode,
             identity_source: self.identity_source,
             subject_delegation: self.subject_delegation,
+            receipt_sinks: self.receipt_sinks,
             _marker: PhantomData,
         }
     }
@@ -256,6 +260,7 @@ impl<A, G, S> RunnerConfigBuilder<A, G, S> {
             audit_failure_mode: self.audit_failure_mode,
             identity_source: self.identity_source,
             subject_delegation: self.subject_delegation,
+            receipt_sinks: self.receipt_sinks,
             _marker: PhantomData,
         }
     }
@@ -513,6 +518,31 @@ impl<A, G, S> RunnerConfigBuilder<A, G, S> {
         self
     }
 
+    /// Store the [`Receipt`](adk_core::Receipt) of every model call the runner's runs meter
+    /// in `sink` (optional; may be called more than once).
+    ///
+    /// Each run's agents, compaction summaries, MCP sampling and agent tools store their
+    /// receipts in it, whether the run uses the runner's config or its own. See
+    /// [`Runner::with_receipt_sink`](crate::Runner::with_receipt_sink).
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use adk_core::InMemoryReceiptSink;
+    ///
+    /// let receipts = Arc::new(InMemoryReceiptSink::new());
+    /// let runner = Runner::builder()
+    ///     .app_name("studio")
+    ///     .agent(agent)
+    ///     .session_service(sessions)
+    ///     .receipt_sink(receipts.clone())
+    ///     .build()?;
+    /// ```
+    pub fn receipt_sink(mut self, sink: Arc<dyn ReceiptSink>) -> Self {
+        self.receipt_sinks.push(sink);
+        self
+    }
+
     /// Set the durable run queue shared by every replica (optional).
     ///
     /// [`Runner::interrupt`](crate::Runner::interrupt) then also requests cancellation of
@@ -659,7 +689,8 @@ impl RunnerConfigBuilder<HasAppName, HasAgent, HasSessionService> {
     ///
     /// Use this when you need the raw config (e.g. to wrap in `Arc` for A2A handlers).
     pub fn build_config(self) -> RunnerConfig {
-        let run_config = merge_budget(self.run_config, self.budget);
+        let run_config =
+            merge_receipt_sinks(merge_budget(self.run_config, self.budget), self.receipt_sinks);
         RunnerConfig {
             app_name: self.app_name.expect("typestate guarantees app_name is set"),
             agent: self.agent.expect("typestate guarantees agent is set"),
@@ -704,7 +735,8 @@ impl RunnerConfigBuilder<HasAppName, HasAgent, HasSessionService> {
     ///
     /// Returns an error if `Runner::new()` fails (e.g. invalid `app_name`).
     pub fn build(self) -> Result<Runner> {
-        let run_config = merge_budget(self.run_config, self.budget);
+        let run_config =
+            merge_receipt_sinks(merge_budget(self.run_config, self.budget), self.receipt_sinks);
         let config = RunnerConfig {
             // SAFETY: typestate guarantees these are `Some`.
             app_name: self.app_name.expect("typestate guarantees app_name is set"),
@@ -746,6 +778,22 @@ impl RunnerConfigBuilder<HasAppName, HasAgent, HasSessionService> {
             None => runner,
         })
     }
+}
+
+/// Adds the builder's receipt sinks to the runner's run config, from which [`Runner::new`]
+/// installs them on every run.
+fn merge_receipt_sinks(
+    run_config: Option<RunConfig>,
+    sinks: Vec<Arc<dyn ReceiptSink>>,
+) -> Option<RunConfig> {
+    if sinks.is_empty() {
+        return run_config;
+    }
+    let mut config = run_config.unwrap_or_default();
+    for sink in sinks {
+        config.add_receipt_sink(sink);
+    }
+    Some(config)
 }
 
 /// Applies a builder-level budget on top of the configured run config.

@@ -13,28 +13,72 @@ use futures::StreamExt;
 use reqwest::Client;
 use serde_json::Value;
 
-/// Strict structured-output format for Muse, named after the model (Meta JSON
-/// Schema mode guarantees schema-conformant JSON). Mirrors the OpenAI pattern.
-fn response_format_for(model: &str, schema: &Value) -> convert::ResponseFormat {
-    /// Strict mode requires `additionalProperties: false` on every object schema.
-    fn close_objects(value: &mut Value) {
-        match value {
-            Value::Object(object) => {
-                if object.get("type").and_then(Value::as_str) == Some("object") {
-                    object
-                        .entry("additionalProperties".to_string())
-                        .or_insert(serde_json::json!(false));
-                }
-                for child in object.values_mut() {
-                    close_objects(child);
-                }
+/// Closes every object schema in `value` with `additionalProperties: false` and returns whether
+/// every object lists all of its `properties` in `required`.
+///
+/// Meta's strict mode rejects a schema with an optional property (HTTP 400), so such a schema is
+/// sent with `strict: false`, which the API still constrains the output to. The caller's
+/// `required` lists are never rewritten.
+fn fit_strict_mode(value: &mut Value) -> bool {
+    match value {
+        Value::Object(object) => {
+            if object.get("type").and_then(Value::as_str) == Some("object") {
+                object.entry("additionalProperties".to_string()).or_insert(Value::Bool(false));
             }
-            Value::Array(items) => items.iter_mut().for_each(close_objects),
-            _ => {}
+            let lists_every_property = match object.get("properties") {
+                Some(Value::Object(properties)) => {
+                    let required = object.get("required").and_then(Value::as_array);
+                    properties.keys().all(|key| {
+                        required.is_some_and(|required| {
+                            required.iter().any(|name| name.as_str() == Some(key.as_str()))
+                        })
+                    })
+                }
+                _ => true,
+            };
+            // `&=` does not short-circuit, so every object is closed even after an optional one.
+            let mut strict = lists_every_property;
+            for child in object.values_mut() {
+                strict &= fit_strict_mode(child);
+            }
+            strict
         }
+        Value::Array(items) => {
+            let mut strict = true;
+            for item in items {
+                strict &= fit_strict_mode(item);
+            }
+            strict
+        }
+        _ => true,
     }
+}
+
+/// Refuses an `extensions["muse"]["tool_choice"]` other than `auto`, the only value the Meta
+/// Model API accepts on Chat Completions and Responses; `none`, `required` and named functions
+/// return HTTP 400.
+fn refuse_forced_tool_choice(options: Option<&Value>) -> Result<(), AdkError> {
+    match options.and_then(|options| options.get("tool_choice")) {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(choice)) if choice == "auto" => Ok(()),
+        Some(choice) => Err(AdkError::new(
+            ErrorComponent::Model,
+            ErrorCategory::InvalidInput,
+            "model.unsupported_config",
+            format!(
+                "the Meta Model API accepts only `auto` for `tool_choice`, not `{choice}`; \
+                 remove `tool_choice` from extensions[\"muse\"] or set it to \"auto\""
+            ),
+        )
+        .with_provider("muse")),
+    }
+}
+
+/// Structured-output format for Muse, named after the model: strict when the schema fits Meta's
+/// strict mode (see `fit_strict_mode`), otherwise non-strict.
+fn response_format_for(model: &str, schema: &Value) -> convert::ResponseFormat {
     let mut schema = schema.clone();
-    close_objects(&mut schema);
+    let strict = fit_strict_mode(&mut schema);
     let mut name: String = model
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
@@ -45,7 +89,7 @@ fn response_format_for(model: &str, schema: &Value) -> convert::ResponseFormat {
     }
     convert::ResponseFormat {
         format_type: "json_schema".to_string(),
-        json_schema: convert::JsonSchema { name, schema, strict: true },
+        json_schema: convert::JsonSchema { name, schema, strict },
     }
 }
 
@@ -106,17 +150,34 @@ impl MuseClient {
         #[cfg(feature = "muse-responses")]
         let responses = match config.api {
             MuseApi::ChatCompletions => None,
-            MuseApi::Responses => Some(
-                crate::openai::OpenAIResponsesClient::new(
-                    crate::openai::OpenAIResponsesConfig::new(
-                        config.api_key.clone(),
-                        config.model.clone(),
-                    )
-                    .with_base_url(config.effective_base_url().trim_end_matches('/'))
-                    .with_open_responses_mode(true),
-                )?
-                .with_provider_name("muse"),
-            ),
+            MuseApi::Responses => {
+                // The engine sends every `text.format` schema as strict with only its root
+                // closed; Meta's strict mode needs every object closed and fully required.
+                let strict_fit: crate::openai::RequestAdapter =
+                    std::sync::Arc::new(|body, _headers| {
+                        if let Some(format) =
+                            body.pointer_mut("/text/format").and_then(Value::as_object_mut)
+                            && format.get("type").and_then(Value::as_str) == Some("json_schema")
+                            && let Some(schema) = format.get_mut("schema")
+                        {
+                            let strict = fit_strict_mode(schema);
+                            format.insert("strict".to_string(), Value::Bool(strict));
+                        }
+                        Ok(())
+                    });
+                Some(
+                    crate::openai::OpenAIResponsesClient::new(
+                        crate::openai::OpenAIResponsesConfig::new(
+                            config.api_key.clone(),
+                            config.model.clone(),
+                        )
+                        .with_base_url(config.effective_base_url().trim_end_matches('/'))
+                        .with_open_responses_mode(true),
+                    )?
+                    .with_provider_name("muse")
+                    .with_request_adapter(strict_fit),
+                )
+            }
         };
         #[cfg(not(feature = "muse-responses"))]
         if config.api == MuseApi::Responses {
@@ -252,6 +313,7 @@ impl MuseClient {
                 "the Meta Responses API rejects reasoning effort `none`; use `low`",
             ));
         }
+        refuse_forced_tool_choice(options.as_ref())?;
         let encrypted = option("include").and_then(Value::as_array).is_some_and(|include| {
             include.iter().any(|item| item.as_str() == Some("reasoning.encrypted_content"))
         });
@@ -282,8 +344,9 @@ impl MuseClient {
     ///
     /// # Errors
     ///
-    /// Returns `model.unsupported_config` when the config sets `top_logprobs`, which the
-    /// Meta Model API does not document for Chat Completions.
+    /// Returns `model.unsupported_config` when the config sets stop sequences or penalties,
+    /// which Meta's Chat Completions rejects, or `top_logprobs`, which it does not document,
+    /// or when `extensions["muse"]` sets a `tool_choice` other than `auto`.
     fn build_request(
         &self,
         request: &LlmRequest,
@@ -294,12 +357,14 @@ impl MuseClient {
             "muse",
             config,
             crate::generation_config::Supports {
-                stop_sequences: true,
+                stop_sequences: false,
                 seed: true,
-                penalties: true,
+                penalties: false,
                 top_logprobs: false,
             },
         )?;
+        let options = config.and_then(|c| c.extensions.get("muse"));
+        refuse_forced_tool_choice(options)?;
         // A tool message carries only text, so images a tool returned follow it.
         let messages: Vec<_> = crate::tool_result::with_images(&request.contents)
             .iter()
@@ -323,7 +388,6 @@ impl MuseClient {
             .map(|cap| cap.max(super::config::MUSE_MIN_MAX_TOKENS));
         let reasoning_effort =
             config.and_then(|c| c.effort).map(|level| level.as_str().to_string());
-        let options = config.and_then(|c| c.extensions.get("muse"));
         let response_format = config
             .and_then(|c| c.response_schema.as_ref())
             .map(|schema| response_format_for(&self.config.model, schema));
@@ -336,13 +400,13 @@ impl MuseClient {
             max_tokens,
             stream: Some(stream),
             tools,
-            stop: config.map(|c| c.stop_sequences.clone()).filter(|stop| !stop.is_empty()),
             seed: config.and_then(|c| c.seed),
-            frequency_penalty: config.and_then(|c| c.frequency_penalty),
-            presence_penalty: config.and_then(|c| c.presence_penalty),
             reasoning_effort,
             response_format,
-            tool_choice: options.and_then(|options| options.get("tool_choice").cloned()),
+            tool_choice: options
+                .and_then(|options| options.get("tool_choice"))
+                .filter(|choice| !choice.is_null())
+                .cloned(),
             parallel_tool_calls: options
                 .and_then(|options| options.get("parallel_tool_calls"))
                 .and_then(Value::as_bool),
@@ -706,34 +770,229 @@ mod tests {
         request
     }
 
-    #[test]
-    fn stop_seed_and_penalties_are_sent_and_logprobs_are_rejected() {
+    fn muse_options(options: Value) -> GenerateContentConfig {
+        let mut config = GenerateContentConfig::default();
+        config.extensions.insert("muse".to_string(), options);
+        config
+    }
+
+    fn response_format(schema: Value) -> Value {
         let client = MuseClient::new(MuseConfig::new("test-key", "muse-spark-1.3")).unwrap();
         let built = client
             .build_request(
                 &request(GenerateContentConfig {
-                    stop_sequences: vec!["END".to_string()],
-                    seed: Some(42),
-                    presence_penalty: Some(0.5),
-                    frequency_penalty: Some(0.25),
+                    response_schema: Some(schema),
                     ..Default::default()
                 }),
                 false,
             )
             .unwrap();
-        let wire = serde_json::to_value(built).unwrap();
-        assert_eq!(wire["stop"], serde_json::json!(["END"]));
-        assert_eq!(wire["seed"], 42);
-        assert_eq!(wire["presence_penalty"], 0.5);
-        assert_eq!(wire["frequency_penalty"], 0.25);
+        serde_json::to_value(built).unwrap()["response_format"].clone()
+    }
 
-        let error = client
+    #[test]
+    fn seed_is_sent_and_stop_penalties_and_logprobs_are_refused() {
+        let client = MuseClient::new(MuseConfig::new("test-key", "muse-spark-1.3")).unwrap();
+        let built = client
             .build_request(
-                &request(GenerateContentConfig { top_logprobs: Some(2), ..Default::default() }),
+                &request(GenerateContentConfig { seed: Some(42), ..Default::default() }),
                 false,
             )
-            .expect_err("Muse Chat Completions does not document log probabilities");
-        assert_eq!(error.code, "model.unsupported_config");
+            .unwrap();
+        let wire = serde_json::to_value(built).unwrap();
+        assert_eq!(wire["seed"], 42);
+        for field in ["stop", "frequency_penalty", "presence_penalty"] {
+            assert!(wire.get(field).is_none(), "{field} is never sent: {wire}");
+        }
+
+        // Meta's Chat Completions answers `stop` with HTTP 400, and documents that penalties
+        // can fail the request.
+        let refused = [
+            (
+                "stop_sequences",
+                GenerateContentConfig {
+                    stop_sequences: vec!["END".to_string()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "frequency_penalty",
+                GenerateContentConfig { frequency_penalty: Some(0.25), ..Default::default() },
+            ),
+            (
+                "presence_penalty",
+                GenerateContentConfig { presence_penalty: Some(0.5), ..Default::default() },
+            ),
+            ("top_logprobs", GenerateContentConfig { top_logprobs: Some(2), ..Default::default() }),
+        ];
+        for (field, config) in refused {
+            let error = client
+                .build_request(&request(config), false)
+                .expect_err("Muse Chat Completions cannot honour the field");
+            assert_eq!(error.code, "model.unsupported_config");
+            assert_eq!(error.category, ErrorCategory::InvalidInput);
+            assert_eq!(error.details.provider.as_deref(), Some("muse"));
+            assert!(error.message.contains(&format!("`{field}`")), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn tool_choice_other_than_auto_is_refused_before_sending() {
+        let client = MuseClient::new(MuseConfig::new("test-key", "muse-spark-1.3")).unwrap();
+        for choice in [
+            serde_json::json!("none"),
+            serde_json::json!("required"),
+            serde_json::json!({"type": "function", "function": {"name": "lookup"}}),
+        ] {
+            let error = client
+                .build_request(
+                    &request(muse_options(serde_json::json!({ "tool_choice": choice }))),
+                    false,
+                )
+                .expect_err("Meta accepts only `auto`");
+            assert_eq!(error.code, "model.unsupported_config", "{choice}");
+            assert_eq!(error.category, ErrorCategory::InvalidInput);
+            assert_eq!(error.details.provider.as_deref(), Some("muse"));
+            assert!(error.message.contains("accepts only `auto`"), "{}", error.message);
+        }
+
+        let auto = client
+            .build_request(
+                &request(muse_options(serde_json::json!({ "tool_choice": "auto" }))),
+                false,
+            )
+            .unwrap();
+        assert_eq!(auto.tool_choice, Some(serde_json::json!("auto")));
+
+        let unset = client
+            .build_request(
+                &request(muse_options(serde_json::json!({ "tool_choice": null }))),
+                false,
+            )
+            .unwrap();
+        assert_eq!(unset.tool_choice, None);
+    }
+
+    #[test]
+    fn a_fully_required_schema_is_strict_and_left_as_given() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "card": {
+                    "type": "object",
+                    "properties": {"x": {"type": "string"}},
+                    "required": ["x"],
+                },
+            },
+            "required": ["title", "card"],
+        });
+        assert_eq!(
+            response_format(schema),
+            serde_json::json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "muse_spark_1_3",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string"},
+                            "card": {
+                                "type": "object",
+                                "properties": {"x": {"type": "string"}},
+                                "required": ["x"],
+                                "additionalProperties": false,
+                            },
+                        },
+                        "required": ["title", "card"],
+                        "additionalProperties": false,
+                    },
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn an_optional_property_at_any_depth_turns_strict_off() {
+        // Each schema is sent with its `required` lists as given and every object closed.
+        let cases = [
+            (
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {"title": {"type": "string"}, "note": {"type": "string"}},
+                    "required": ["title"],
+                }),
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {"title": {"type": "string"}, "note": {"type": "string"}},
+                    "required": ["title"],
+                    "additionalProperties": false,
+                }),
+            ),
+            (
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "card": {
+                            "type": "object",
+                            "properties": {"x": {"type": "string"}, "y": {"type": "string"}},
+                            "required": ["x"],
+                        },
+                    },
+                    "required": ["card"],
+                }),
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "card": {
+                            "type": "object",
+                            "properties": {"x": {"type": "string"}, "y": {"type": "string"}},
+                            "required": ["x"],
+                            "additionalProperties": false,
+                        },
+                    },
+                    "required": ["card"],
+                    "additionalProperties": false,
+                }),
+            ),
+            (
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "cards": {
+                            "type": "array",
+                            "items": {"type": "object", "properties": {"x": {"type": "string"}}},
+                        },
+                    },
+                    "required": ["cards"],
+                }),
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "cards": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {"x": {"type": "string"}},
+                                "additionalProperties": false,
+                            },
+                        },
+                    },
+                    "required": ["cards"],
+                    "additionalProperties": false,
+                }),
+            ),
+        ];
+        for (schema, sent) in cases {
+            assert_eq!(
+                response_format(schema),
+                serde_json::json!({
+                    "type": "json_schema",
+                    "json_schema": {"name": "muse_spark_1_3", "strict": false, "schema": sent},
+                })
+            );
+        }
     }
 
     #[test]
@@ -796,22 +1055,27 @@ mod tests {
             serde_json::json!({
                 "prompt_cache_key": "ideate",
                 "prompt_cache_retention": "24h",
-                "tool_choice": "required",
+                "tool_choice": "auto",
                 "parallel_tool_calls": false,
             }),
         );
         let built = client.build_request(&request(config), false).unwrap();
         let wire = serde_json::to_value(built).unwrap();
         assert_eq!(wire["response_format"]["type"], "json_schema");
-        assert_eq!(wire["response_format"]["json_schema"]["strict"], true);
+        // `card` is optional, which Meta's strict mode rejects.
+        assert_eq!(wire["response_format"]["json_schema"]["strict"], false);
         assert_eq!(wire["response_format"]["json_schema"]["schema"]["additionalProperties"], false);
         assert_eq!(
             wire["response_format"]["json_schema"]["schema"]["properties"]["card"]["additionalProperties"],
             false
         );
+        assert_eq!(
+            wire["response_format"]["json_schema"]["schema"]["required"],
+            serde_json::json!(["title"])
+        );
         assert_eq!(wire["prompt_cache_key"], "ideate");
         assert_eq!(wire["prompt_cache_retention"], "24h");
-        assert_eq!(wire["tool_choice"], "required");
+        assert_eq!(wire["tool_choice"], "auto");
         assert_eq!(wire["parallel_tool_calls"], false);
         assert_eq!(wire["max_completion_tokens"], 1024);
         assert!(wire.get("max_tokens").is_none());

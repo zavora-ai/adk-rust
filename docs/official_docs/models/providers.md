@@ -130,7 +130,8 @@ control. No client turns it into a forced tool call.
 | `OpenAIClient`, `AzureOpenAIClient`, `OpenAICompatible` | strict `response_format` (`json_schema`) on Chat Completions; `text.format` on the Responses API |
 | `AnthropicClient` | `output_config.format` (`json_schema`): every object closed with `additionalProperties: false`, numeric and length bounds dropped; a schema with an open map is not sent |
 | `GroqClient`, `AzureAIClient` | `response_format` (`json_schema`) |
-| `OpenRouterClient`, `MuseClient` | `response_format` (`json_schema`) |
+| `OpenRouterClient` | `response_format` (`json_schema`) |
+| `MuseClient` | `response_format` (`json_schema`) on Chat Completions; `text.format` in Responses mode. Every object is closed with `additionalProperties: false`; `strict` is `true` only when every object lists all its properties in `required`, and `false` otherwise, which Meta still constrains the output to |
 | `DeepSeekClient` | `response_format` `json_object`; the schema joins the prompt as a system message unless the prompt already mentions JSON |
 | `OllamaModel` | `format` |
 | `BedrockClient`, `MistralRsModel` | not sent; the prompt asks for the format and the caller validates the reply |
@@ -412,14 +413,16 @@ support on the server.
 
 #### Reasoning History
 
-Reasoning replay is disabled by default. `Part::Thinking` stays separate from visible message
-text regardless of the replay setting.
+Reasoning replay is disabled by default, except for provider `mistral` (see
+[Mistral AI](#mistral-ai)). `Part::Thinking` stays separate from visible message text regardless
+of the replay setting.
 
 | Client setting | Assistant history field |
 |---|---|
-| Default or `with_reasoning_replay(false)` | Neither field |
+| Default or `with_reasoning_replay(false)` | None |
 | `with_reasoning_replay(true)` | `reasoning_content` |
 | `with_reasoning_replay_field(ReasoningReplayField::Reasoning)` | `reasoning` |
+| `with_reasoning_replay_field(ReasoningReplayField::ContentChunks)`, the default for provider `mistral` | `content`, as a list of `thinking` chunks, each with its signature, followed by a `text` chunk |
 
 ```rust
 use adk_model::{OpenAICompatible, OpenAICompatibleConfig, ReasoningReplayField};
@@ -496,6 +499,40 @@ use adk_model::{OpenAICompatible, OpenAICompatibleConfig};
 fn build() -> anyhow::Result<OpenAICompatible> {
     let api_key = std::env::var("API_ROUTE_API_KEY")?;
     Ok(OpenAICompatible::new(OpenAICompatibleConfig::api_route(api_key, "gpt-6.1-sol"))?)
+}
+```
+
+#### Mistral AI
+
+`OpenAICompatibleConfig::mistral` targets Mistral's native Chat Completions endpoint,
+`https://api.mistral.ai/v1`, whose request schema refuses fields it does not define. A client
+whose provider name is `mistral` follows that schema:
+
+| Request or reply | Provider `mistral` | Other compatible providers |
+|---|---|---|
+| `max_output_tokens` | `max_tokens` | `max_completion_tokens` |
+| `seed` | `random_seed` | `seed` |
+| Streamed request | No `stream_options`; usage arrives on the final chunk | `stream_options: {"include_usage": true}` |
+| Reasoning in history | `thinking` chunks in the assistant `content`, replayed by default | Not replayed unless enabled |
+
+While a model reasons, Mistral returns `content` as a list of `thinking` and `text` chunks, in a
+reply and in stream deltas. Each `thinking` chunk becomes a `Part::Thinking` with its signature,
+and `text` chunks become the reply text, in the order they arrive. Every compatible provider
+reads list-shaped `content` this way; a provider that returns a string is read as before.
+
+Mistral Large 4 (`mistral-large-4`, `mistral-large-4-0`, `mistral-large-latest`,
+`mistral-large`) always reasons and takes reasoning effort `low`, `medium` or `high`. A request's
+`effort` reaches it without a client-level setting, and `none`, `minimal`, `xhigh` and `max`
+fail before sending with `model.mistral.reasoning_effort_unsupported`.
+
+```rust
+use adk_model::{OpenAICompatible, OpenAICompatibleConfig};
+
+fn build() -> anyhow::Result<OpenAICompatible> {
+    let api_key = std::env::var("MISTRAL_API_KEY")?;
+    let config = OpenAICompatibleConfig::mistral(api_key, "mistral-large-latest");
+    // Thinking is replayed by default, as Mistral asks; this sends answer text only.
+    Ok(OpenAICompatible::new(config)?.with_reasoning_replay(false))
 }
 ```
 
@@ -629,8 +666,8 @@ fn build() -> Result<AnthropicClient, adk_core::AdkError> {
 | `claude-sonnet-5`, `claude-sonnet-4-6` | Balanced |
 | `claude-haiku-4-5` | Economy |
 
-`claude-sonnet-4-5` is deprecated and retires on 2026-11-30; Claude Opus 4.1, Opus 4, Sonnet 4
-and the Claude 3 models are retired.
+`claude-opus-4-5` is deprecated and retires on 2027-01-22; Claude Sonnet 4.5, Opus 4.1, Opus 4,
+Sonnet 4 and the Claude 3 models are retired.
 
 ---
 
@@ -793,11 +830,17 @@ Spark reasoning counts toward `max_tokens`, so the client raises smaller output 
 to 1,024 (`MUSE_MIN_MAX_TOKENS`) instead of returning empty `length` responses, and
 maps `GenerateContentConfig::effort` to the API's `reasoning_effort`.
 
+Settings Meta's Chat Completions rejects fail with `model.unsupported_config` before any
+request is sent: stop sequences, `frequency_penalty`, `presence_penalty`, `top_logprobs`, and
+an `extensions["muse"]` `tool_choice` other than `"auto"`. `seed` is sent. A `response_schema`
+with an optional property, at any depth, is sent with `strict: false`; its `required` lists are
+sent as given.
+
 ### Beyond Chat Completions
 
 | Client | Endpoint | Covers |
 |--------|----------|--------|
-| `MuseClient` | `/chat/completions` | Native image/audio/video/file parts, strict `response_format` from `response_schema`, `prompt_cache_key`/`tool_choice` via `extensions["muse"]` |
+| `MuseClient` | `/chat/completions` | Native image/audio/video/file parts, `response_format` from `response_schema`, `prompt_cache_key`, `prompt_cache_retention`, `parallel_tool_calls` and `tool_choice` (`"auto"` only) via `extensions["muse"]` |
 | `MuseResponsesClient` | `/responses` (+get/delete/cancel/input_tokens) | Stateful turns: `previous_response_id`, `store`, `background` — the only cross-turn reasoning carrier |
 | `MuseImagesClient` | `/images/generations`, `/images/edits` | `muse-image-1.0` ($0.01/image) |
 | `MuseFilesClient` | `/files` CRUD + content | Uploads to 1GiB, referenced by `input_file` parts |
@@ -887,7 +930,9 @@ fn responses_client(api_key: &str) -> adk_core::Result<(MuseClient, GenerateCont
 
 Settings the Meta Responses API rejects fail with `model.unsupported_config` before any request
 is sent: `background` with streaming, `top_logprobs`, reasoning effort `none`,
-`reasoning.encrypted_content` with `previous_response_id`, stop sequences, penalties and `seed`.
+`reasoning.encrypted_content` with `previous_response_id`, stop sequences, penalties, `seed`, and
+a `tool_choice` other than `"auto"`. A `response_schema` reaches `text.format` under the same
+strict rule as on Chat Completions.
 Output caps under 1,024 tokens are raised to `MUSE_MIN_MAX_TOKENS`, as on Chat Completions. An
 `extensions["openai"]` namespace is not sent to Meta.
 
@@ -1094,6 +1139,7 @@ OpenAI-compatible, Azure OpenAI, Azure AI Inference, Anthropic, DeepSeek, Groq).
 |-----------|------|
 | Transient upstream errors | HTTP 500, 502, 503, 504, and 529 map to `ErrorCategory::Unavailable` with the upstream status recorded, so `RetryConfig` retries them |
 | Quota and credit | An account out of quota or credit maps to `ErrorCategory::ResourceExhausted`, which is not retried, and the message says to add credit or raise the limit: HTTP 402 from any client, an error `code` or `type` of `insufficient_quota`, `credit_balance_exhausted`, `billing_hard_limit_reached`, `organization_spend_limit_exceeded` or `project_spend_limit_exceeded` (OpenAI sends these with HTTP 429), and Anthropic's `billing_error`. Gemini's `RESOURCE_EXHAUSTED` stays `RateLimited`: its quotas reset, and `retryDelay` says when |
+| Policy stops | A policy stop (`AdkError::is_policy_stop`, code `model.policy_stop`) is never retried, whatever the retry classifier or the error's retry hint says, and `FallbackLlm` never sends the request to another model |
 | `Retry-After` | A delay in seconds or an HTTP-date is attached to the error and used for the next retry. A delay above `RetryConfig::max_server_delay` (default 60 seconds) is not waited: the error is returned with the delay on `AdkError::retry` |
 | Gemini `RetryInfo` | Without a `Retry-After` header, Gemini (AI Studio and Vertex AI) takes the delay from the `retryDelay` of a `google.rpc.RetryInfo` error detail (`"37s"`, `"1.5s"`), which is how the API reports the wait a 429 quota error needs, under the same bound |
 | Mid-stream Anthropic `error` event | Fails the stream with the category of the equivalent HTTP error, so `overloaded_error` and `rate_limit_error` are retryable |

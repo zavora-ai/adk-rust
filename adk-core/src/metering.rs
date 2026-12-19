@@ -44,6 +44,21 @@
 //! Units are counted in the budget ([`BudgetTracker::units`]) and never in the ledger,
 //! whose amounts are micro-USD only. A unit call is not a model call.
 //!
+//! # Receipts
+//!
+//! Every call a scope meters produces one [`Receipt`]: the model requested and served, the
+//! tier served, usage by modality with cache reads and writes, the cost, the provider's
+//! request id, a digest of the input and the acting agent ([`crate::receipt`] lists where each
+//! comes from). A scope meters when it has a budget, a spend ledger or a [`ReceiptSink`].
+//!
+//! | Call | Receipt built from | Delivered |
+//! |------|--------------------|-----------|
+//! | Model call ([`generate_one_call`](ModelCallScope::generate_one_call)) | the request, before it is sent, and the call's responses | attached to the turn-complete response at `provider_metadata["adk"]["receipt"]`, then stored in each of the scope's sinks; a stream that ends without one, or is dropped, stores it only |
+//! | Call billed in units ([`meter`](ModelCallScope::meter)) | [`MeteredUsage::receipt`], or the [`UsageCall`] and its [`MeteredUsage`] | stored in each of the scope's sinks |
+//! | A call that never reached the provider | — | nothing |
+//!
+//! A sink that fails is logged at `warn`; the call's response is delivered unchanged.
+//!
 //! # Example
 //!
 //! ```
@@ -67,9 +82,13 @@ use async_trait::async_trait;
 use futures::StreamExt;
 
 use crate::{
-    BudgetTracker, GovernanceControl, Llm, LlmRequest, LlmResponse, LlmResponseStream,
-    ReservationId, Result, RunConfig, SpendKey, SpendLedger, ToolContext, UsageVector,
-    budget::meter_stream, schema_adapter::SchemaAdapter, usd_to_micro_usd,
+    AgentId, BudgetTracker, GovernanceControl, Llm, LlmRequest, LlmResponse, LlmResponseStream,
+    Receipt, ReceiptSink, ReservationId, Result, RunConfig, SpendKey, SpendLedger, ToolContext,
+    UsageVector,
+    budget::meter_stream,
+    receipt::{ReceiptDraft, record_receipt},
+    schema_adapter::SchemaAdapter,
+    usd_to_micro_usd,
 };
 
 /// Hold reserved for a model call whose cost cannot be bounded.
@@ -459,6 +478,8 @@ pub struct ModelCallScope {
     budget: Option<Arc<BudgetTracker>>,
     spend: Option<SpendScope>,
     governance: Vec<GovernanceControl>,
+    receipt_sinks: Vec<Arc<dyn ReceiptSink>>,
+    acting_agent: Option<AgentId>,
 }
 
 impl fmt::Debug for ModelCallScope {
@@ -468,6 +489,8 @@ impl fmt::Debug for ModelCallScope {
             .field("spend_org", &self.spend.as_ref().map(|spend| spend.org.as_str()))
             .field("spend_agent", &self.spend.as_ref().and_then(|spend| spend.agent.as_deref()))
             .field("governance", &self.governance.len())
+            .field("receipt_sinks", &self.receipt_sinks.len())
+            .field("acting_agent", &self.acting_agent)
             .finish()
     }
 }
@@ -486,22 +509,27 @@ impl ModelCallScope {
     ///
     /// Uses the run's [`budget_tracker`](RunConfig::budget_tracker), its
     /// [`spend_ledger`](RunConfig::spend_ledger),
-    /// [`llm_spend_estimate`](RunConfig::llm_spend_estimate) and kill switches
-    /// ([`governance`](RunConfig::governance)). Spend is attributed to
-    /// `org` (the runner passes its app name) and the [`AgentId`](crate::AgentId) the
+    /// [`llm_spend_estimate`](RunConfig::llm_spend_estimate), kill switches
+    /// ([`governance`](RunConfig::governance)) and receipt sinks
+    /// ([`receipt_sinks`](RunConfig::receipt_sinks)). Spend is attributed to
+    /// `org` (the runner passes its app name) and the [`AgentId`] the
     /// agent named `agent_name` acts as
     /// ([`ActingConfig::principal_for`](crate::ActingConfig::principal_for): the
-    /// configured principal, or `urn:adk:agent:{org}/{agent_name}`).
+    /// configured principal, or `urn:adk:agent:{org}/{agent_name}`), which each call's
+    /// [`Receipt`] names as its acting agent.
     pub fn for_run(config: &RunConfig, org: &str, agent_name: &str) -> Self {
+        let acting_agent = config.acting.principal_for(org, agent_name).id;
         Self {
             budget: config.budget_tracker.clone(),
             spend: config.spend_ledger.clone().map(|ledger| SpendScope {
                 ledger,
                 org: org.to_string(),
-                agent: Some(config.acting.principal_for(org, agent_name).id.into()),
+                agent: Some(acting_agent.clone().into()),
                 estimate: config.llm_spend_estimate.unwrap_or_default(),
             }),
             governance: config.governance.clone(),
+            receipt_sinks: config.receipt_sinks(),
+            acting_agent: Some(acting_agent),
         }
     }
 
@@ -576,14 +604,84 @@ impl ModelCallScope {
         self
     }
 
+    /// Stores the [`Receipt`] of every call the scope meters in `sink` as well.
+    ///
+    /// A scope with a sink meters its calls even without a budget or spend ledger.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use adk_core::{InMemoryReceiptSink, ModelCallScope};
+    ///
+    /// let scope = ModelCallScope::new().with_receipt_sink(Arc::new(InMemoryReceiptSink::new()));
+    /// assert!(!scope.is_unmetered());
+    /// assert_eq!(scope.receipt_sinks().len(), 1);
+    /// ```
+    pub fn with_receipt_sink(mut self, sink: Arc<dyn ReceiptSink>) -> Self {
+        if !self.receipt_sinks.iter().any(|existing| Arc::ptr_eq(existing, &sink)) {
+            self.receipt_sinks.push(sink);
+        }
+        self
+    }
+
+    /// Names `agent` as the acting agent of every [`Receipt`] the scope makes.
+    ///
+    /// [`for_run`](Self::for_run) sets the agent the run's agent acts as.
+    pub fn with_acting_agent(mut self, agent: AgentId) -> Self {
+        self.acting_agent = Some(agent);
+        self
+    }
+
     /// The budget tracker calls count against.
     pub fn budget(&self) -> Option<&Arc<BudgetTracker>> {
         self.budget.as_ref()
     }
 
-    /// Returns `true` when the scope has neither a budget nor a spend ledger.
+    /// The sinks the scope stores receipts in.
+    pub fn receipt_sinks(&self) -> &[Arc<dyn ReceiptSink>] {
+        &self.receipt_sinks
+    }
+
+    /// The agent the scope's receipts name as acting agent.
+    pub fn acting_agent(&self) -> Option<&AgentId> {
+        self.acting_agent.as_ref()
+    }
+
+    /// Stores `receipt` in each of the scope's sinks and returns it.
+    ///
+    /// Names the scope's [acting agent](Self::acting_agent) on a receipt that names none.
+    /// Calls the scope meters store their receipts themselves; use this for a call the scope
+    /// does not see, such as a decision model's.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use adk_core::{AgentId, InMemoryReceiptSink, ModelCallScope, Receipt};
+    ///
+    /// # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+    /// let sink = Arc::new(InMemoryReceiptSink::new());
+    /// let scope = ModelCallScope::new()
+    ///     .with_receipt_sink(sink.clone())
+    ///     .with_acting_agent(AgentId::new("urn:adk:agent:desk/router")?);
+    /// let receipt = scope.record_receipt(Receipt::new("gpt-6-luna", "sha256:5e")).await;
+    /// assert_eq!(receipt.acting_agent.as_ref().map(AgentId::as_str), Some("urn:adk:agent:desk/router"));
+    /// assert_eq!(sink.receipts().await, vec![receipt]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn record_receipt(&self, mut receipt: Receipt) -> Receipt {
+        if receipt.acting_agent.is_none() {
+            receipt.acting_agent = self.acting_agent.clone();
+        }
+        record_receipt(&self.receipt_sinks, &receipt).await;
+        receipt
+    }
+
+    /// Returns `true` when the scope has no budget, no spend ledger and no receipt sink.
     pub fn is_unmetered(&self) -> bool {
-        self.budget.is_none() && self.spend.is_none()
+        self.budget.is_none() && self.spend.is_none() && self.receipt_sinks.is_empty()
     }
 
     /// The key a call to `model` reserves under, when the scope has a spend ledger.
@@ -718,6 +816,10 @@ impl ModelCallScope {
     /// vendor of `request.model` ([`vendor_for_model`]) and committed under the provider
     /// the response reports.
     ///
+    /// The call's [`Receipt`] is attached to the turn-complete response at
+    /// `provider_metadata["adk"]["receipt"]` and stored in the scope's sinks before the
+    /// response is yielded; see [`crate::receipt`].
+    ///
     /// This is what [`Llm::generate_content_metered`] does unless a model overrides it.
     ///
     /// # Errors
@@ -734,6 +836,15 @@ impl ModelCallScope {
         if self.is_unmetered() {
             return model.generate_content(request, stream).await;
         }
+        let requested_model =
+            if request.model.is_empty() { model.name().to_string() } else { request.model.clone() };
+        // Digested before the request moves into the call.
+        let receipt = ReceiptDraft::new(
+            requested_model,
+            Receipt::digest_request(&request),
+            self.acting_agent.clone(),
+            self.receipt_sinks.clone(),
+        );
         let hold = match (&self.spend, self.spend_key(&request.model)) {
             (Some(spend), Some(key)) => Some(match model.max_cost_micro_usd(&request) {
                 Some(bound) => ModelSpendHold::reserve(spend.ledger.clone(), key, bound).await?,
@@ -770,10 +881,11 @@ impl ModelCallScope {
             Some(meter) => meter_stream(responses, meter),
             None => responses,
         };
-        Ok(match hold {
+        let responses = match hold {
             Some(hold) => commit_on_completion(responses, hold),
             None => responses,
-        })
+        };
+        Ok(receipt_on_completion(responses, receipt))
     }
 }
 
@@ -820,7 +932,10 @@ impl ModelCallScope {
             spend,
             budget: self.budget.clone(),
             model: call.model.clone(),
+            vendor: call.vendor.clone(),
             held: call.units.clone(),
+            receipt_sinks: self.receipt_sinks.clone(),
+            acting_agent: self.acting_agent.clone(),
         })
     }
 
@@ -828,8 +943,9 @@ impl ModelCallScope {
     ///
     /// `future` is the call: it returns its value with the [`MeteredUsage`] it incurred.
     /// The budget is checked and the spend reserved before `future` is polled
-    /// ([`begin_usage`](Self::begin_usage)), the usage is committed when it succeeds, and
-    /// the hold is released when it fails. An unmetered scope runs `future` as is.
+    /// ([`begin_usage`](Self::begin_usage)), the usage is committed and its receipt stored
+    /// when it succeeds ([`UsageHold::commit`]), and the hold is released when it fails. An
+    /// unmetered scope runs `future` as is.
     ///
     /// # Errors
     ///
@@ -959,12 +1075,16 @@ pub struct MeteredUsage {
     pub units: UsageVector,
     /// Cost in micro-USD, or `None` when no price is known.
     pub cost_micro_usd: Option<u64>,
+    /// The call's receipt, when its client makes one: it sees the request, so it can give
+    /// the input digest, the served model and the request id. `None` has the scope build one
+    /// from the [`UsageCall`] ([`UsageHold::commit`]).
+    pub receipt: Option<Receipt>,
 }
 
 impl MeteredUsage {
     /// Usage of `units` at an unknown cost.
     pub fn new(units: UsageVector) -> Self {
-        Self { units, cost_micro_usd: None }
+        Self { units, cost_micro_usd: None, receipt: None }
     }
 
     /// Sets the cost.
@@ -972,21 +1092,41 @@ impl MeteredUsage {
         self.cost_micro_usd = Some(cost_micro_usd);
         self
     }
+
+    /// Sets the call's receipt.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_core::{MeteredUsage, Receipt, UsageUnit, UsageVector};
+    ///
+    /// let usage = MeteredUsage::new(UsageVector::new().with(UsageUnit::Images, 1))
+    ///     .with_cost_micro_usd(40_000)
+    ///     .with_receipt(Receipt::new("muse-image-1.0", "sha256:9a").with_request_id("req_4"));
+    /// assert_eq!(usage.receipt.unwrap().request_id.as_deref(), Some("req_4"));
+    /// ```
+    pub fn with_receipt(mut self, receipt: Receipt) -> Self {
+        self.receipt = Some(receipt);
+        self
+    }
 }
 
 /// The open budget check and spend hold of one call billed in units, from
 /// [`ModelCallScope::begin_usage`].
 ///
-/// | Settled with | Spend ledger | Budget |
-/// |--------------|--------------|--------|
-/// | [`commit`](Self::commit) | the reported cost, or the reserved bound (the scope's per-call estimate for an unpriced call) when none is reported | cost, tokens and units counted in place of the units held; an unknown cost under a cost cap stops the run |
-/// | [`release`](Self::release), or dropped | hold released | nothing counted; the units held are returned |
+/// | Settled with | Spend ledger | Budget | Receipt sinks |
+/// |--------------|--------------|--------|---------------|
+/// | [`commit`](Self::commit) | the reported cost, or the reserved bound (the scope's per-call estimate for an unpriced call) when none is reported | cost, tokens and units counted in place of the units held; an unknown cost under a cost cap stops the run | the call's receipt |
+/// | [`release`](Self::release), or dropped | hold released | nothing counted; the units held are returned | nothing |
 #[must_use = "an unsettled usage hold records nothing"]
 pub struct UsageHold {
     spend: Option<ModelSpendHold>,
     budget: Option<Arc<BudgetTracker>>,
     model: String,
+    vendor: String,
     held: UsageVector,
+    receipt_sinks: Vec<Arc<dyn ReceiptSink>>,
+    acting_agent: Option<AgentId>,
 }
 
 impl fmt::Debug for UsageHold {
@@ -1000,14 +1140,32 @@ impl fmt::Debug for UsageHold {
 }
 
 impl UsageHold {
-    /// Records what the call used, in place of the units it held.
-    pub async fn commit(mut self, usage: MeteredUsage) {
+    /// Records what the call used, in place of the units it held, and stores its receipt in
+    /// the scope's sinks.
+    ///
+    /// The receipt is [`MeteredUsage::receipt`], or one built from the call: its model as the
+    /// requested model, its vendor as the provider, the usage's cost and no input digest.
+    /// Either way it names the scope's acting agent and the usage's cost when it names none.
+    pub async fn commit(mut self, mut usage: MeteredUsage) {
         if let Some(tracker) = self.budget.take() {
             tracker.record_units(&self.model, &self.held, &usage.units, usage.cost_micro_usd);
         }
         if let Some(mut hold) = self.spend.take() {
             hold.observe_cost(usage.cost_micro_usd);
             hold.settle().await;
+        }
+        if !self.receipt_sinks.is_empty() {
+            let mut receipt = usage.receipt.take().unwrap_or_else(|| {
+                Receipt::new(std::mem::take(&mut self.model), String::new())
+                    .with_provider(std::mem::take(&mut self.vendor))
+            });
+            if receipt.acting_agent.is_none() {
+                receipt.acting_agent = self.acting_agent.take();
+            }
+            if receipt.cost_micro_usd.is_none() {
+                receipt.cost_micro_usd = usage.cost_micro_usd;
+            }
+            record_receipt(&self.receipt_sinks, &receipt).await;
         }
     }
 
@@ -1094,6 +1252,41 @@ fn commit_on_completion(responses: LlmResponseStream, hold: ModelSpendHold) -> L
                 None
             }
         }
+    }))
+}
+
+/// Attaches the call's receipt to its turn-complete response and stores it in the draft's
+/// sinks; a stream that ends without one stores the receipt when it ends.
+fn receipt_on_completion(responses: LlmResponseStream, draft: ReceiptDraft) -> LlmResponseStream {
+    // Dropping the stream early drops the draft, which stores the receipt on the runtime.
+    Box::pin(futures::stream::unfold(Some((responses, Some(draft))), |state| async move {
+        let (mut responses, mut draft) = state?;
+        let item = match responses.next().await {
+            Some(Ok(mut response)) => {
+                if let Some(open) = draft.as_mut() {
+                    open.observe(&response);
+                }
+                if response.turn_complete
+                    && !response.partial
+                    && let Some(mut open) = draft.take()
+                    && let Some(receipt) = open.finish()
+                {
+                    receipt.attach(&mut response.provider_metadata);
+                    open.record(&receipt).await;
+                }
+                Ok(response)
+            }
+            Some(Err(error)) => Err(error),
+            None => {
+                if let Some(mut open) = draft
+                    && let Some(receipt) = open.finish()
+                {
+                    open.record(&receipt).await;
+                }
+                return None;
+            }
+        };
+        Some((item, Some((responses, draft))))
     }))
 }
 
@@ -1642,5 +1835,305 @@ mod tests {
         assert!(scope.check_governance().is_ok());
         control.freeze("incident");
         assert_eq!(scope.check_governance().unwrap_err().code, crate::GOVERNANCE_FROZEN_CODE);
+    }
+
+    /// Streams a partial chunk carrying the request id, then the responses in `last`.
+    struct Streaming {
+        last: Vec<LlmResponse>,
+    }
+
+    impl Streaming {
+        /// A partial chunk, then a turn-complete response served by a dated snapshot on the
+        /// `flex` tier, with cached and cache-written prompt tokens.
+        fn complete() -> Self {
+            let mut last = LlmResponse::new(crate::Content::new("model").with_text("done"));
+            last.model = Some("gpt-6.3-astra-2026-12-11".to_string());
+            last.provider = Some("openai".to_string());
+            last.usage_metadata = Some(crate::UsageMetadata {
+                prompt_token_count: 1_000,
+                candidates_token_count: 200,
+                total_token_count: 1_200,
+                thinking_token_count: Some(50),
+                cache_read_input_token_count: Some(600),
+                cache_creation_input_token_count: Some(100),
+                cost: Some(0.0125),
+                ..Default::default()
+            });
+            crate::ProviderEcho::new()
+                .with_service_tier("flex")
+                .attach(&mut last.provider_metadata);
+            Self { last: vec![last] }
+        }
+    }
+
+    #[async_trait]
+    impl Llm for Streaming {
+        fn name(&self) -> &str {
+            "gpt-6.3-astra"
+        }
+
+        async fn generate_content(&self, _: LlmRequest, _: bool) -> Result<LlmResponseStream> {
+            let mut first = LlmResponse {
+                content: Some(crate::Content::new("model").with_text("do")),
+                partial: true,
+                ..Default::default()
+            };
+            crate::ProviderEcho::new()
+                .with_request_id("req_42")
+                .attach(&mut first.provider_metadata);
+            let responses = std::iter::once(first).chain(self.last.clone()).map(Ok);
+            Ok(Box::pin(futures::stream::iter(responses.collect::<Vec<_>>())))
+        }
+
+        fn max_cost_micro_usd(&self, _: &LlmRequest) -> Option<u64> {
+            Some(50_000)
+        }
+    }
+
+    fn painting_request() -> LlmRequest {
+        LlmRequest::new(
+            "gpt-6.3-astra",
+            vec![
+                crate::Content::new("user")
+                    .with_text("paint the harbour")
+                    .with_inline_data("image/png", vec![0x89, 0x50, 0x4e, 0x47]),
+            ],
+        )
+    }
+
+    async fn drain(mut responses: LlmResponseStream) -> Vec<LlmResponse> {
+        let mut drained = Vec::new();
+        while let Some(response) = responses.next().await {
+            drained.push(response.unwrap());
+        }
+        drained
+    }
+
+    #[tokio::test]
+    async fn a_metered_call_attaches_its_receipt_and_stores_it() {
+        let sink = Arc::new(crate::InMemoryReceiptSink::new());
+        let ledger = capped(1_000_000);
+        let tracker = Arc::new(BudgetTracker::new(RunBudget::new()));
+        let mut config =
+            RunConfig::builder().spend_ledger(ledger.clone()).receipt_sink(sink.clone()).build();
+        config.budget_tracker = Some(tracker.clone());
+        let scope = ModelCallScope::for_run(&config, "studio", "painter");
+        let request = painting_request();
+        let digest = Receipt::digest_request(&request);
+
+        let responses =
+            drain(scope.generate(&Streaming::complete(), request, true).await.unwrap()).await;
+
+        assert_eq!(responses.len(), 2);
+        assert_eq!(Receipt::of_response(responses[0].provider_metadata.as_ref()), None);
+        let attached = Receipt::of_response(responses[1].provider_metadata.as_ref()).unwrap();
+        let stored = sink.receipts().await;
+        assert_eq!(stored, vec![attached.clone()]);
+
+        let expected = Receipt {
+            id: attached.id.clone(),
+            at: attached.at,
+            usage: crate::ModalityUsage {
+                input_text: 1_000,
+                output_text: 150,
+                reasoning: 50,
+                cache_read: 600,
+                cache_write_short: 100,
+                ..Default::default()
+            },
+            ..Receipt::new("gpt-6.3-astra", digest)
+                .with_served_model("gpt-6.3-astra-2026-12-11")
+                .with_tier_served("flex")
+                .with_provider("openai")
+                .with_cost_micro_usd(12_500)
+                .with_request_id("req_42")
+                .with_acting_agent(AgentId::new("urn:adk:agent:studio/painter").unwrap())
+        };
+        assert_eq!(attached, expected);
+        // The ledger and the budget count the cost the receipt records.
+        assert_eq!(ledger.spent(&SpendKey::org("studio"), SpendPeriod::Day).await.unwrap(), 12_500);
+        assert_eq!(tracker.usage().cost_micro_usd, 12_500);
+    }
+
+    #[tokio::test]
+    async fn a_scope_with_only_a_sink_meters_its_calls() {
+        let sink = Arc::new(crate::InMemoryReceiptSink::new());
+        let scope = ModelCallScope::new().with_receipt_sink(sink.clone());
+        assert!(!scope.is_unmetered());
+
+        let responses =
+            drain(scope.generate(&Streaming::complete(), painting_request(), true).await.unwrap())
+                .await;
+
+        let attached = Receipt::of_response(responses[1].provider_metadata.as_ref()).unwrap();
+        assert_eq!(attached.acting_agent, None);
+        assert_eq!(sink.receipts().await, vec![attached]);
+    }
+
+    #[tokio::test]
+    async fn an_unmetered_scope_makes_no_receipt() {
+        let responses = drain(
+            ModelCallScope::new()
+                .generate(&Streaming::complete(), painting_request(), true)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            responses.iter().all(|r| Receipt::of_response(r.provider_metadata.as_ref()).is_none())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_refused_or_failed_before_any_response_stores_no_receipt() {
+        struct Failing;
+
+        #[async_trait]
+        impl Llm for Failing {
+            fn name(&self) -> &str {
+                "failing"
+            }
+
+            async fn generate_content(&self, _: LlmRequest, _: bool) -> Result<LlmResponseStream> {
+                Err(crate::AdkError::model("provider unavailable"))
+            }
+        }
+
+        let sink = Arc::new(crate::InMemoryReceiptSink::new());
+        let scope = ModelCallScope::new().with_receipt_sink(sink.clone());
+        assert!(scope.generate(&Failing, painting_request(), false).await.is_err());
+
+        let spent = Arc::new(BudgetTracker::new(RunBudget::new().max_model_calls(0)));
+        let refused = scope.clone().with_budget(spent);
+        assert!(refused.generate(&Streaming::complete(), painting_request(), false).await.is_err());
+
+        tokio::task::yield_now().await;
+        assert!(sink.receipts().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_a_complete_response_stores_its_receipt_when_it_ends() {
+        let sink = Arc::new(crate::InMemoryReceiptSink::new());
+        let scope = ModelCallScope::new().with_receipt_sink(sink.clone());
+        let unfinished = Streaming { last: Vec::new() };
+
+        let responses =
+            drain(scope.generate(&unfinished, painting_request(), true).await.unwrap()).await;
+
+        assert!(
+            responses.iter().all(|r| Receipt::of_response(r.provider_metadata.as_ref()).is_none())
+        );
+        let stored = sink.receipts().await;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].request_id.as_deref(), Some("req_42"));
+        assert_eq!(stored[0].cost_micro_usd, None);
+    }
+
+    #[tokio::test]
+    async fn a_stream_dropped_mid_call_stores_its_receipt_on_the_runtime() {
+        let sink = Arc::new(crate::InMemoryReceiptSink::new());
+        let scope = ModelCallScope::new().with_receipt_sink(sink.clone());
+        let mut responses =
+            scope.generate(&Streaming::complete(), painting_request(), true).await.unwrap();
+        assert!(responses.next().await.unwrap().unwrap().partial);
+        drop(responses);
+
+        for _ in 0..50 {
+            if !sink.receipts().await.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let stored = sink.receipts().await;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].request_id.as_deref(), Some("req_42"));
+    }
+
+    #[tokio::test]
+    async fn a_failing_sink_leaves_the_response_unchanged() {
+        #[derive(Debug)]
+        struct Offline;
+
+        #[async_trait]
+        impl ReceiptSink for Offline {
+            async fn record(&self, _: &Receipt) -> Result<()> {
+                Err(crate::AdkError::model("receipt store offline"))
+            }
+        }
+
+        let scope = ModelCallScope::new().with_receipt_sink(Arc::new(Offline));
+        let responses =
+            drain(scope.generate(&Streaming::complete(), painting_request(), true).await.unwrap())
+                .await;
+        assert_eq!(responses.len(), 2);
+        assert!(Receipt::of_response(responses[1].provider_metadata.as_ref()).is_some());
+    }
+
+    #[tokio::test]
+    async fn each_provider_call_of_a_self_metering_model_has_its_own_receipt() {
+        let sink = Arc::new(crate::InMemoryReceiptSink::new());
+        let scope = ModelCallScope::new().with_receipt_sink(sink.clone());
+        let model = BothModels {
+            first: Arc::new(Priced::new("gpt-6.1-sol", "openai", 0.001)),
+            second: Arc::new(Priced::new("claude-haiku-5-5", "anthropic", 0.002)),
+        };
+
+        drain(scope.generate(&model, LlmRequest::new("both", vec![]), false).await.unwrap()).await;
+
+        let stored: Vec<(String, Option<String>, Option<u64>)> = sink
+            .receipts()
+            .await
+            .into_iter()
+            .map(|receipt| (receipt.requested_model, receipt.provider, receipt.cost_micro_usd))
+            .collect();
+        assert_eq!(
+            stored,
+            vec![
+                ("gpt-6.1-sol".to_string(), Some("openai".to_string()), Some(1_000)),
+                ("claude-haiku-5-5".to_string(), Some("anthropic".to_string()), Some(2_000)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_unit_call_stores_the_receipt_its_client_attached() {
+        let sink = Arc::new(crate::InMemoryReceiptSink::new());
+        let scope = ModelCallScope::new()
+            .with_receipt_sink(sink.clone())
+            .with_acting_agent(AgentId::new("urn:adk:agent:studio/painter").unwrap());
+        let attached = Receipt::new("muse-image-1.0", "sha256:ab").with_request_id("req_7");
+
+        scope
+            .meter(image_call(1), {
+                let attached = attached.clone();
+                async move { Ok(((), images(1).with_receipt(attached))) }
+            })
+            .await
+            .unwrap();
+
+        let expected = attached
+            .with_cost_micro_usd(10_000)
+            .with_acting_agent(AgentId::new("urn:adk:agent:studio/painter").unwrap());
+        assert_eq!(sink.receipts().await, vec![expected]);
+    }
+
+    #[tokio::test]
+    async fn a_unit_call_without_a_receipt_gets_one_built_from_the_call() {
+        let sink = Arc::new(crate::InMemoryReceiptSink::new());
+        let scope = ModelCallScope::new().with_receipt_sink(sink.clone());
+
+        scope.meter(image_call(2), async { Ok(((), images(2))) }).await.unwrap();
+        let failed: Result<()> =
+            scope.meter(image_call(1), async { Err(crate::AdkError::model("refused")) }).await;
+        assert!(failed.is_err());
+
+        let stored = sink.receipts().await;
+        assert_eq!(stored.len(), 1, "a failed call stores no receipt");
+        let expected = Receipt {
+            id: stored[0].id.clone(),
+            at: stored[0].at,
+            ..Receipt::new("muse-image-1.0", "").with_provider("muse").with_cost_micro_usd(20_000)
+        };
+        assert_eq!(stored[0], expected);
     }
 }

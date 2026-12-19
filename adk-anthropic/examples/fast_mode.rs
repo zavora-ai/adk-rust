@@ -1,15 +1,16 @@
-//! Fast mode (beta) with the Anthropic Messages API.
+//! Fast mode with the Anthropic Messages API.
 //!
-//! Fast mode delivers up to 2.5× higher output tokens per second on
-//! Claude Opus 4.6 at 6× standard pricing. The beta header
-//! `fast-mode-2026-02-01` is injected automatically when `speed` is set.
+//! Fast mode delivers up to 2.5× higher output tokens per second on Claude
+//! Opus 5.5, Fable 5.2 and Mythos 5.2 at twice the standard rates, and on
+//! Claude Opus 5 as a research preview. The client adds the
+//! `fast-mode-2026-02-01` beta header when `speed` is set.
 //!
-//! Requires waitlist access — if you don't have it, the API returns an error
-//! and the example falls back to standard speed to show the comparison.
+//! A fast-mode rate limit or a model without fast mode returns an error, and
+//! the example reports it after the standard-speed baseline.
 //!
 //! Run: `ANTHROPIC_API_KEY=sk-... cargo run -p adk-anthropic --example fast_mode`
 
-use adk_anthropic::{Anthropic, KnownModel, MessageCreateParams, SpeedMode};
+use adk_anthropic::{Anthropic, MessageCreateParams, Model, SpeedMode};
 use std::time::Instant;
 
 #[tokio::main]
@@ -25,7 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ── 1. Standard speed (baseline) ─────────────────────────────
     println!("=== Standard Speed (baseline) ===\n");
 
-    let params = MessageCreateParams::simple(prompt, KnownModel::ClaudeOpus46);
+    let params = MessageCreateParams::simple(prompt, Model::claude_opus_5_5());
 
     let start = Instant::now();
     let r_std = client.send(params).await?;
@@ -40,9 +41,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     print_preview(&r_std);
 
     // ── 2. Fast mode ─────────────────────────────────────────────
-    println!("\n=== Fast Mode (beta) ===\n");
+    println!("\n=== Fast Mode ===\n");
 
-    let mut params = MessageCreateParams::simple(prompt, KnownModel::ClaudeOpus46);
+    let mut params = MessageCreateParams::simple(prompt, Model::claude_opus_5_5());
     params.speed = Some(SpeedMode::Fast);
 
     // Show the serialized speed field
@@ -70,11 +71,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Err(e) => {
             println!("Fast mode not available: {e}");
-            println!("\nFast mode is in beta (research preview).");
-            println!("Join the waitlist at https://console.anthropic.com to request access.");
-            println!("\nThe `speed: \"fast\"` field and `fast-mode-2026-02-01` beta header");
-            println!("were sent correctly — the API rejected because your account");
-            println!("doesn't have fast mode enabled yet.");
+            println!("\nFast mode has its own rate limit; a 429 means that limit is spent.");
         }
     }
 

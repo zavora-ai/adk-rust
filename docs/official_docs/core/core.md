@@ -436,6 +436,39 @@ error by everything but its message, for log lines that must not carry request c
 See [Development Guidelines](../development/development-guidelines.md#error-handling) for the
 full guide.
 
+### Policy stops
+
+A policy stop is the error for a request a provider stopped under its safety policy, such as
+OpenAI's 403 `misalignment_policy_violation` or `cyber_policy`. It is final:
+
+| Property | Value |
+|----------|-------|
+| Constructor | `AdkError::policy_stop(provider, policy, message)` |
+| Category and code | `Forbidden`, `model.policy_stop` (`AdkError::POLICY_STOP_CODE`) |
+| Provider's reason | `details.metadata["policy"]` (`AdkError::POLICY_METADATA_KEY`), e.g. `"cyber_policy"` |
+| Check | `AdkError::is_policy_stop()`, true for any error with the code |
+| Retry | `is_retryable()` is false even when the retry hint is overridden; `RetryConfig` never retries it |
+| Fallback | Matches no `FallbackTrigger`, so `FallbackLlm` never sends the request to another model |
+
+```rust
+use adk_core::{AdkError, ErrorCategory};
+
+fn main() {
+    let err = AdkError::policy_stop(
+        "openai",
+        "misalignment_policy_violation",
+        "OpenAI stopped the response under its misalignment policy; review the request with \
+         an operator before sending it again",
+    )
+    .with_upstream_status(403);
+
+    assert!(err.is_policy_stop());
+    assert!(!err.is_retryable());
+    assert_eq!(err.category, ErrorCategory::Forbidden);
+    assert_eq!(err.details.metadata["policy"], "misalignment_policy_violation");
+}
+```
+
 ---
 
 ## Identity
@@ -535,6 +568,7 @@ The governed path and its stores live in `adk-core`, so every runtime — `LlmAg
 | `ApprovalStore`, `ApprovalService` | Recorded decisions for held calls, bound to the call's fingerprint | [Approval Service](../security/approval-service.md) |
 | `RunBudget`, `BudgetTracker` | Per-run limits on model calls, tokens, cost, tool calls, and wall time | [Run Budgets](runner.md#run-budgets) |
 | `SpendLedger`, `ModelCallScope` | Hard spend caps across runs, reserved before each model call | [Spend Ledger](../security/spend-ledger.md) |
+| `Receipt`, `ModalityUsage`, `ReceiptSink` | A record of each metered model call: requested and served model, tier, usage by modality, cost, request id, input digest, acting agent | [Receipts](../security/spend-ledger.md#receipts) |
 | `ActionLedger` | Records non-idempotent calls so a resumed run never repeats one | [Durable Stores](../security/durable-stores.md) |
 
 ```rust
@@ -647,6 +681,52 @@ fn main() {
 | `provider_metadata` | Provider-specific details (grounding, log probabilities, response ids) |
 | `model`, `provider` | Which model and provider produced the response |
 | `interaction_id`, `citation_metadata`, `interrupted` | Interactions continuity, citations, and realtime interruption |
+
+### Request Options
+
+`RequestOptions` (module `request_options`) names the controls current models share once, for
+every provider. It travels in `GenerateContentConfig::extensions["adk"]`: `apply` writes it,
+replacing any options there, and `from_config` or `from_request` reads it back.
+
+| Option | Type | Holds |
+|--------|------|-------|
+| `effort` | `EffortLevel` | `None`, `Minimal`, `Low`, `Medium`, `High`, `XHigh` or `Max`; wins over `GenerateContentConfig::effort` (`effective_effort`) |
+| `effort_policy` | `EffortPolicy` | `Clamp` (default) sends the nearest level the model accepts; `Refuse` fails the call with `model.<provider>.effort_unsupported` |
+| `tool_choice` | `ToolChoice` | `Auto`, `None`, `Required`, or `Only(names)`: the model may call only the named tools, while every tool stays declared |
+| `service_tier` | `ServiceTier` | `Auto`, `Standard`, `Priority`, `Ultrafast`, `Flex`, `Batch` or `Scale` |
+| `cache` | `CachePolicy` | A cache routing `key`, a `ttl` (`CacheTtl::Short` or `Long`), `breakpoints` after content indexes, and `diagnostics` |
+| `end_user` | `EndUser` | An opaque end-user identifier; `EndUser::hashed(salt, user_id)` makes one from a salted SHA-256 of the user ID |
+| `compaction` | `CompactionPolicy` | `Auto { threshold_tokens }`, `OnDemand`, or `Standalone` |
+| `model` | `String` | A model of the same provider for this call only; a wrapper holding one client per model honours it |
+
+| Rule | Behaviour |
+|------|-----------|
+| Unset options | Every option is unset by default, and an unset option keeps the client's configuration |
+| Precedence | A provider's own extension key for the same control, such as `extensions["openai"]["service_tier"]`, wins over the neutral option |
+| Unmapped options | A client sends only the options it maps for its provider and model; [Model Providers](../models/providers.md) lists each client's mapping, and a client the page does not list ignores the options |
+| Invalid entry | An `adk` entry that does not parse fails `from_config` with `InvalidInput` and code `request_options.invalid` |
+
+```rust
+use adk_core::{
+    CachePolicy, CacheTtl, EffortLevel, EndUser, LlmRequest, RequestOptions, Result, ServiceTier,
+    ToolChoice,
+};
+
+fn main() -> Result<()> {
+    let mut request = LlmRequest::new("gpt-6.2-sol", vec![]);
+    RequestOptions::new()
+        .with_effort(EffortLevel::XHigh)
+        .with_tool_choice(ToolChoice::Only(vec!["search".to_string()]))
+        .with_service_tier(ServiceTier::Flex)
+        .with_cache(CachePolicy::new().with_key("tenant-7").with_ttl(CacheTtl::Long))
+        .with_end_user(EndUser::hashed(b"application salt", "user-42"))
+        .apply_to_request(&mut request);
+
+    let options = RequestOptions::from_request(&request)?;
+    assert_eq!(options.effort, Some(EffortLevel::XHigh));
+    Ok(())
+}
+```
 
 Clients for each provider are in `adk-model`; see [Model Providers](../models/providers.md).
 

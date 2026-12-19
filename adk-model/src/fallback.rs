@@ -47,7 +47,9 @@ pub const FALLBACK_METADATA_KEY: &str = "fallback";
 /// A condition that moves a [`FallbackLlm`] on to its next model.
 ///
 /// Only a failure the model reports counts: an error from the run's budget, spend ledger or
-/// kill switch is never a reason to try another model, and is returned as is.
+/// kill switch is never a reason to try another model, and is returned as is. Nor is a
+/// provider's policy stop ([`AdkError::is_policy_stop`]): it matches no trigger, so the
+/// request never goes to another model after one.
 ///
 /// | Trigger | Default | Matches |
 /// |---------|---------|---------|
@@ -108,7 +110,8 @@ impl FallbackTrigger {
     /// The trigger `error` matches, if any.
     ///
     /// Only an error from the model ([`ErrorComponent::Model`]) matches, so a refusal by the
-    /// run's budget, spend ledger or kill switch never moves a chain on.
+    /// run's budget, spend ledger or kill switch never moves a chain on. A policy stop
+    /// matches nothing, even with [`AuthFailure`](Self::AuthFailure) configured.
     ///
     /// # Example
     ///
@@ -131,9 +134,12 @@ impl FallbackTrigger {
     ///     "the run's model-call budget is spent",
     /// );
     /// assert_eq!(FallbackTrigger::for_error(&budget), None);
+    ///
+    /// let stop = AdkError::policy_stop("openai", "cyber_policy", "stopped by the cyber policy");
+    /// assert_eq!(FallbackTrigger::for_error(&stop), None);
     /// ```
     pub fn for_error(error: &AdkError) -> Option<Self> {
-        if error.component != ErrorComponent::Model {
+        if error.component != ErrorComponent::Model || error.is_policy_stop() {
             return None;
         }
         if is_context_limit_error(error) {
@@ -710,6 +716,41 @@ mod tests {
                 .build();
             assert_eq!(text(collect(&model, false).await[0].as_ref().unwrap()), "ok");
         }
+    }
+
+    #[tokio::test]
+    async fn a_policy_stop_never_moves_the_chain_on_whatever_the_triggers() {
+        let policy_stop =
+            || AdkError::policy_stop("openai", "misalignment_policy_violation", "stopped");
+        let every_trigger = [
+            FallbackTrigger::Retryable,
+            FallbackTrigger::ModelNotFound,
+            FallbackTrigger::QuotaExhausted,
+            FallbackTrigger::Refusal,
+            FallbackTrigger::ContextOverflow,
+            FallbackTrigger::AuthFailure,
+        ];
+        assert_eq!(FallbackTrigger::for_error(&policy_stop()), None);
+
+        let primary = scripted("gpt-6.3-astra", [ScriptedResponse::error(policy_stop())]);
+        let backup = scripted("claude-sonnet-5-5", [ScriptedResponse::text("ok")]);
+        let model =
+            FallbackLlm::builder(primary).fallback(backup.clone()).triggers(every_trigger).build();
+        let failed = model.generate_content(request(), false).await.err().unwrap();
+        assert!(failed.is_policy_stop());
+        assert!(backup.requests().is_empty());
+
+        let primary = scripted(
+            "gpt-6.3-astra",
+            [ScriptedResponse::stream(Vec::<LlmResponse>::new()).then_error(policy_stop())],
+        );
+        let backup = scripted("claude-sonnet-5-5", [ScriptedResponse::text("ok")]);
+        let model =
+            FallbackLlm::builder(primary).fallback(backup.clone()).triggers(every_trigger).build();
+        let responses = collect(&model, true).await;
+        assert_eq!(responses.len(), 1);
+        assert!(responses[0].as_ref().unwrap_err().is_policy_stop());
+        assert!(backup.requests().is_empty());
     }
 
     #[tokio::test]

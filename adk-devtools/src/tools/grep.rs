@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use walkdir::WalkDir;
 
 use crate::error::DevToolError;
+use crate::tools::bound::{self, LINE_BYTES};
 use crate::tools::read::require_str;
 use crate::workspace::Workspace;
 
@@ -19,6 +20,11 @@ const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv", "dist", 
 /// Searches file contents for a regular expression, returning `path:line: text`
 /// matches. Skips common build/VCS directories, binary/oversized files and files
 /// matching the workspace's exclusion patterns ([`Workspace::exclude_globs`]).
+///
+/// The result carries at most 500 matches and [`INLINE_RESULT_BYTES`](crate::INLINE_RESULT_BYTES)
+/// bytes as JSON, or [`Workspace::max_output_bytes`] when that is smaller. A cut result keeps
+/// whole matches from the start, each line clipped to its first 2,000 bytes, and adds
+/// `truncated: true`, `total_matches` and a `hint` to narrow the search.
 pub struct GrepTool {
     workspace: Workspace,
 }
@@ -88,15 +94,67 @@ impl Tool for GrepTool {
             None => self.workspace.root().to_path_buf(),
         };
 
-        let (matches, truncated) = search(&base, &re, name_glob.as_ref(), &self.workspace);
+        let max_bytes = bound::result_limit(&self.workspace);
+        let Found { matches, total } =
+            search(&base, &re, name_glob.as_ref(), &self.workspace, max_bytes);
 
-        Ok(json!({
-            "pattern": pattern,
-            "matches": matches,
-            "count": matches.len(),
-            "truncated": truncated,
+        if total == matches.len() && matches.iter().all(|found| found.text.len() == found.len) {
+            let whole: Vec<String> =
+                matches.iter().map(|found| format!("{}{}", found.location, found.text)).collect();
+            let result = json!({
+                "pattern": pattern,
+                "matches": whole,
+                "count": whole.len(),
+                "truncated": false,
+            });
+            if bound::json_len(&result) <= max_bytes {
+                return Ok(result);
+            }
+        }
+        let clipped = matches
+            .iter()
+            .map(|found| {
+                if found.len <= LINE_BYTES {
+                    return format!("{}{}", found.location, found.text);
+                }
+                let mut end = LINE_BYTES.min(found.text.len());
+                while !found.text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!(
+                    "{}{}…[{} bytes left out]",
+                    found.location,
+                    &found.text[..end],
+                    found.len - end
+                )
+            })
+            .collect();
+        Ok(bound::cut_list(&pattern, clipped, total, max_bytes, |shown| {
+            format!(
+                "Showing {shown} of {total} matching lines: a grep result holds at most \
+                 {MAX_MATCHES} lines and {max_bytes} bytes, and a cut result shows the first \
+                 {LINE_BYTES} bytes of each line. Narrow the pattern, or pass `path` or `glob` \
+                 to search fewer files."
+            )
         }))
     }
+}
+
+/// One matching line.
+struct Match {
+    /// `path:line: `.
+    location: String,
+    /// The line without trailing whitespace, or its first `LINE_BYTES` bytes once the
+    /// matches before it outgrew the result.
+    text: String,
+    /// The bytes of the whole line without trailing whitespace.
+    len: usize,
+}
+
+/// The first `MAX_MATCHES` matching lines, and how many lines matched in all.
+struct Found {
+    matches: Vec<Match>,
+    total: usize,
 }
 
 fn search(
@@ -104,8 +162,13 @@ fn search(
     re: &Regex,
     name_glob: Option<&glob::Pattern>,
     ws: &Workspace,
-) -> (Vec<String>, bool) {
-    let mut out = Vec::new();
+    max_bytes: usize,
+) -> Found {
+    let mut matches = Vec::new();
+    let mut total = 0;
+    // Once the matches kept whole outgrow `max_bytes` the result is cut, so later lines are
+    // kept only as far as a cut result shows them.
+    let mut kept_bytes = 0;
     let walker = WalkDir::new(base).into_iter().filter_entry(|e| {
         !e.file_name().to_str().map(|n| SKIP_DIRS.contains(&n)).unwrap_or(false)
             && !ws.is_excluded(e.path())
@@ -130,13 +193,25 @@ fn search(
         };
         let display = ws.display(path);
         for (idx, line) in contents.lines().enumerate() {
-            if re.is_match(line) {
-                out.push(format!("{}:{}: {}", display, idx + 1, line.trim_end()));
-                if out.len() >= MAX_MATCHES {
-                    return (out, true);
+            if !re.is_match(line) {
+                continue;
+            }
+            total += 1;
+            if matches.len() >= MAX_MATCHES {
+                continue;
+            }
+            let location = format!("{display}:{}: ", idx + 1);
+            let line = line.trim_end();
+            kept_bytes += bound::json_str_len(&location) + bound::json_str_len(line);
+            let mut end = line.len();
+            if kept_bytes > max_bytes {
+                end = LINE_BYTES.min(end);
+                while !line.is_char_boundary(end) {
+                    end -= 1;
                 }
             }
+            matches.push(Match { location, text: line[..end].to_string(), len: line.len() });
         }
     }
-    (out, false)
+    Found { matches, total }
 }

@@ -527,17 +527,17 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ),
     ModelCatalogEntry::obsolete(
         "anthropic",
-        "claude-sonnet-4-5",
+        "claude-opus-4-5",
         ModelLifecycle::Deprecated,
-        ANTHROPIC_DEFAULT,
-        Some("2026-11-30"),
+        "claude-opus-5-5",
+        Some("2027-01-22"),
     ),
     ModelCatalogEntry::obsolete(
         "anthropic",
-        "claude-sonnet-4-5-20250929",
+        "claude-opus-4-5-20251101",
         ModelLifecycle::Deprecated,
-        ANTHROPIC_DEFAULT,
-        Some("2026-11-30"),
+        "claude-opus-5-5",
+        Some("2027-01-22"),
     ),
     ModelCatalogEntry::obsolete(
         "anthropic",
@@ -762,6 +762,20 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         ModelLifecycle::Retired,
         "gpt-5.6-sol",
         Some("2026-10-23"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "anthropic",
+        "claude-sonnet-4-5",
+        ModelLifecycle::Retired,
+        ANTHROPIC_DEFAULT,
+        Some("2026-11-30"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "anthropic",
+        "claude-sonnet-4-5-20250929",
+        ModelLifecycle::Retired,
+        ANTHROPIC_DEFAULT,
+        Some("2026-11-30"),
     ),
     ModelCatalogEntry::obsolete(
         "anthropic",
@@ -1148,11 +1162,19 @@ mod tests {
             ("gemini", "gemini-3.7-flash", ModelLifecycle::Deprecated, "gemini-3.8-flash"),
             ("openai", "gpt-5", ModelLifecycle::Deprecated, "gpt-6.1-sol"),
             ("openai", "o4-mini", ModelLifecycle::Retired, "gpt-5.6-terra"),
+            ("anthropic", "claude-sonnet-4-5", ModelLifecycle::Retired, "claude-sonnet-5-5"),
             (
                 "anthropic",
                 "claude-sonnet-4-5-20250929",
-                ModelLifecycle::Deprecated,
+                ModelLifecycle::Retired,
                 "claude-sonnet-5-5",
+            ),
+            ("anthropic", "claude-opus-4-5", ModelLifecycle::Deprecated, "claude-opus-5-5"),
+            (
+                "anthropic",
+                "claude-opus-4-5-20251101",
+                ModelLifecycle::Deprecated,
+                "claude-opus-5-5",
             ),
             ("anthropic", "claude-opus-4-1-20250805", ModelLifecycle::Retired, "claude-opus-4-8"),
             (
@@ -1238,6 +1260,43 @@ mod tests {
         let error = validate_model_selection("gemini", "models/gemini-2.0-flash")
             .expect_err("retired model must be rejected by explicit validation");
         assert!(error.to_string().contains("gemini-3.6-flash"));
+    }
+
+    /// Anthropic retired Claude Sonnet 4.5 on 2026-11-30 and retires Claude Opus 4.5 on
+    /// 2027-01-22; both the alias and the dated snapshot carry the lifecycle.
+    #[test]
+    fn anthropic_lifecycles_follow_the_published_retirements() {
+        for model in ["claude-sonnet-4-5", "claude-sonnet-4-5-20250929"] {
+            assert_eq!(
+                lookup_model("anthropic", model),
+                Some(&ModelCatalogEntry::obsolete(
+                    "anthropic",
+                    model,
+                    ModelLifecycle::Retired,
+                    "claude-sonnet-5-5",
+                    Some("2026-11-30"),
+                )),
+                "{model}"
+            );
+            let error = validate_model_selection("anthropic", model)
+                .expect_err("a retired Claude model is rejected by explicit validation");
+            assert_eq!(error.code, "model.catalog.retired_model");
+            assert!(error.message.contains("claude-sonnet-5-5"), "{}", error.message);
+        }
+        for model in ["claude-opus-4-5", "claude-opus-4-5-20251101"] {
+            assert_eq!(
+                lookup_model("anthropic", model),
+                Some(&ModelCatalogEntry::obsolete(
+                    "anthropic",
+                    model,
+                    ModelLifecycle::Deprecated,
+                    "claude-opus-5-5",
+                    Some("2027-01-22"),
+                )),
+                "{model}"
+            );
+            assert!(validate_model_selection("anthropic", model).is_ok(), "{model}");
+        }
     }
 
     #[test]

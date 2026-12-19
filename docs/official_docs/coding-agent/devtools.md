@@ -23,7 +23,7 @@ any `LlmAgent` (the [harness](../harness/index.md) wires it for you).
 | `grep` | `pattern`, `path?`, `glob?`, `case_insensitive?` | Regex content search |
 | `bash` | `command`, `timeout_secs?` | Run a shell command in the workspace root |
 
-Three safety behaviors worth knowing:
+Four safety behaviors worth knowing:
 
 - **`edit_file` requires a prior `read_file`** of that file by the same session
   and agent, **and the file must be unchanged since**; by default the target string
@@ -32,6 +32,9 @@ Three safety behaviors worth knowing:
   [Read records and the before-hash](#read-records-and-the-before-hash)).
 - **`grep`** skips common build/VCS dirs (`target`, `.git`, `node_modules`, …)
   and binary/oversized files.
+- **Results stay within a byte bound.** A `read_file`, `grep` or `glob` result
+  takes at most `INLINE_RESULT_BYTES` (120,000) bytes as JSON, so a long result
+  cannot produce a request the provider refuses (see [Result size](#result-size)).
 - **Secret files are excluded.** `grep` and `glob` skip files matching the
   workspace's exclusion patterns and `read_file` refuses them (see
   [Secret files](#secret-files)).
@@ -43,6 +46,30 @@ terminal. Each chunk arrives as a partial event on the agent's `EventStream`
 returned as the tool's final result. See the
 [`streaming_bash` example](../events/events.md#streaming-tool-progress) and
 [Streaming Progress from a Tool](../tools/function-tools.md#streaming-progress-from-a-tool).
+
+### Result size
+
+A `read_file`, `grep` or `glob` result takes at most `adk_devtools::INLINE_RESULT_BYTES`
+(120,000 bytes, what `bash`'s 30,000 characters take at four bytes each) as JSON, or
+`Workspace::max_output_bytes` when that is smaller. A result within the bound is returned
+unchanged. A longer one is cut on whole units:
+
+| Tool | Count cap | A cut result keeps | Fields added when cut |
+|------|-----------|--------------------|-----------------------|
+| `grep` | 500 lines | Whole matches from the start, each line clipped to its first 2,000 bytes | `truncated: true`, `total_matches`, `hint` |
+| `glob` | 1,000 paths | Whole paths from the start; a path is never cut | `truncated: true`, `total_matches`, `hint` |
+| `read_file` | the call's `limit` | Whole lines from the start; a first line too long to fit on its own is clipped, so each call makes progress | `truncated: true`, `hint` |
+
+- **`truncated`** — `true` on a cut result, the field `bash` sets on cut output.
+- **`count` / `returned_lines`** — the matches, paths or lines the result shows.
+- **`total_matches`** — how many lines or paths matched in all; `grep` and `glob` count
+  past the count cap.
+- **`hint`** — what to do next: narrow the pattern, pass `path` or `glob`, or call
+  `read_file` again with the `offset` it names.
+
+A clipped line ends in `…[N bytes left out]`, the marker `bash` uses, and no cut falls
+inside a UTF-8 character. Image and PDF reads are bounded by `max_inline_bytes` instead
+(see [Images and PDFs](#images-and-pdfs)).
 
 ## The `Workspace`
 
@@ -130,10 +157,14 @@ let ws = Workspace::new("./my-repo")
 - **`bash` timeout + output caps** — long or chatty commands are bounded. A timed-out
   command is killed as a **process group**, so anything it started is killed too. Dropping
   the tool call's future (for example when the run is cancelled) kills the group the
-  same way. Each stream keeps at most `max_output_bytes` (default 1 MiB) as it is
-  read; output past the cap is drained and discarded, so the command still runs to
-  completion and reports its exit code, and the result sets `truncated: true`. The
-  cut falls on a UTF-8 character boundary.
+  same way. The result carries at most `INLINE_OUTPUT_CHARS` (30,000) characters of
+  output: a longer stream keeps its first third and last two thirds around a marker
+  naming the bytes left out, and the result sets `truncated: true`. With an
+  `OutputStore`, the whole output up to `max_output_bytes` (default 64 MiB) goes to a
+  file the result names as `output_id`; output past either bound is drained, so the
+  command still runs to completion and reports its exit code. Cuts fall on UTF-8
+  character boundaries. `max_output_bytes` also lowers the `read_file`, `grep` and
+  `glob` result bound when it is under 120,000 bytes (see [Result size](#result-size)).
 - **`bash` leaves nothing behind** — the command's standard input is `/dev/null`, so
   `read` sees end of file instead of the agent's terminal, and it starts in a new
   session (`setsid`) with no controlling terminal, leading its own process group.

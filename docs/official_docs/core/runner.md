@@ -94,6 +94,7 @@ fn build(agent: Arc<dyn adk_core::Agent>) -> adk_core::Result<Runner> {
 | `action_ledger` | `ActionLedger` | Records non-idempotent tool calls so a resumed run never repeats one |
 | `approval_store` | `ApprovalStore` | Decisions for held tool calls |
 | `spend_ledger` | `SpendLedger` | Spend caps across runs (see [Spend ledger](#spend-ledger)) |
+| `receipt_sink` | `ReceiptSink` | Stores a `Receipt` for every metered model call of every run; see [Receipts](../security/spend-ledger.md#receipts) |
 | `durable_run_store` | `DurableRunStore` | Lets `interrupt` cancel the session's durable runs; see [Durable Runtime](durable-runtime.md) |
 | `audit_log`, `audit_failure_mode` | `AuditRecorder` | The runtime audit trail; `AuditFailureMode::Block` (default) refuses an action that cannot be recorded |
 | `agent_principal`, `identity_source`, `subject_delegation` | Agent identity | See [Agent identity](#agent-identity) |
@@ -509,6 +510,12 @@ estimate in the ledger before each model call and commits the call's reported
 `UsageMetadata::cost` once the final chunk arrives; a reservation the ledger refuses fails
 the call with `spend.limit_exceeded`. `Runner::with_llm_spend_estimate` sizes the hold. See
 [Spend Ledger](../security/spend-ledger.md).
+
+A receipt sink (`Runner::builder().receipt_sink`, `RunConfig::builder().receipt_sink`)
+stores a `Receipt` for every metered model call — requested and served model, tier served,
+usage by modality, cost, request id, input digest and acting agent — and the turn-complete
+model event carries it at `provider_metadata["adk"]["receipt"]`. See
+[Receipts](../security/spend-ledger.md#receipts).
 
 ### ToolExecutionStrategy
 
