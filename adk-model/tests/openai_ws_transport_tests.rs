@@ -595,6 +595,77 @@ mod client {
         );
     }
 
+    /// The same request goes over the WebSocket and over HTTP as one body: the `max` effort
+    /// rewrite, the request adapter and the fields the SDK's types lack apply to both.
+    #[tokio::test]
+    async fn websocket_and_http_send_the_same_body() {
+        use adk_core::GenerateContentConfig;
+        use adk_model::openai::{OpenAIReasoningEffort, RequestAdapter};
+
+        let adapter: RequestAdapter = Arc::new(|body, _headers| {
+            body["metadata"] = json!({"application": "support-bot"});
+            Ok(())
+        });
+        let build = |base_url: &str| {
+            OpenAIResponsesClient::new_with_reasoning_effort(
+                OpenAIResponsesConfig::new("sk-test", "gpt-6.3-astra").with_base_url(base_url),
+                OpenAIReasoningEffort::Max,
+            )
+            .unwrap()
+            .with_retry_config(no_retry_delay())
+            .with_request_adapter(adapter.clone())
+        };
+        let mut config = GenerateContentConfig { temperature: Some(0.5), ..Default::default() };
+        config.extensions.insert("openai".to_string(), json!({"auto_compaction": true}));
+        let request = LlmRequest::new(
+            "gpt-6.3-astra",
+            vec![
+                Content::new("system").with_text("Be brief."),
+                Content::new("user").with_text("q1"),
+            ],
+        )
+        .with_config(config);
+        let stream = |client: OpenAIResponsesClient, request: LlmRequest| async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                client.generate_content(request, true).await?.try_collect::<Vec<_>>().await
+            })
+            .await
+            .expect("the stream must end")
+            .unwrap()
+        };
+
+        let ws = Server::start(Arc::new(|_| answer("from-ws")), accept_all()).await;
+        let transport = WsTransport::new(&ws.config()).unwrap().with_retry_config(no_retry_delay());
+        stream(build("http://127.0.0.1:9/v1").with_websocket(transport), request.clone()).await;
+        let http = http_answering("from-http").await;
+        stream(build(&http.uri()), request).await;
+
+        let mut frame = ws.requests.lock().unwrap()[0].clone();
+        let frame_fields = frame.as_object_mut().unwrap();
+        assert_eq!(frame_fields.remove("type"), Some(json!("response.create")));
+        frame_fields.remove("__conn");
+        let mut body: Value =
+            serde_json::from_slice(&http.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(body.as_object_mut().unwrap().remove("stream"), Some(json!(true)));
+        assert_eq!(frame, body);
+        assert_eq!(
+            (
+                &frame["reasoning"]["effort"],
+                &frame["metadata"],
+                &frame["input"][0]["role"],
+                frame.get("temperature"),
+                &frame["context_management"]
+            ),
+            (
+                &json!("max"),
+                &json!({"application": "support-bot"}),
+                &json!("developer"),
+                None,
+                &json!([{"type": "compaction"}])
+            )
+        );
+    }
+
     #[tokio::test]
     async fn a_request_the_server_received_never_falls_back() {
         let http = http_answering("from-http").await;

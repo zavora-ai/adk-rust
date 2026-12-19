@@ -39,7 +39,11 @@ private, and fine-tuned models stay usable.
 `catalog::capabilities(provider, model)` returns a model's capability row: the reasoning effort
 levels it accepts and its default, the request parameters it refuses or ignores, its service
 tiers, whether it offers async tools, persistent reasoning, configuration changes and
-compaction, and its context and output limits from the pricing catalog. `catalog::validate_effort`
+compaction, whether its top-level instructions are cached and its assistant messages carry
+phases, and its context and output limits from the pricing catalog. `OpenAIResponsesClient`
+shapes each request by the row: it leaves out the sampling parameters a model refuses, sends
+system text as a leading `developer` message where `instructions` are uncached, and labels
+replayed assistant text with its phase. `catalog::validate_effort`
 checks an `EffortLevel` against the row: it sends the nearest accepted level, or refuses with
 `model.<provider>.effort_unsupported` under `EffortPolicy::Refuse`. See
 [Model capabilities](../docs/official_docs/models/providers.md#model-capabilities).

@@ -354,6 +354,8 @@
 4 adk-model muse-responses
 # Muse realtime transcription over the realtime WebSocket.
 4 adk-model muse-realtime
+# The Responses WebSocket transport, which must send the body HTTP sends.
+4 adk-model openai-ws
 4 adk-skill vertex-skill-registry
 
 # adk-realtime, adk-session, adk-memory, adk-eval, adk-deploy, adk-bench, cargo-adk (shard 1).
