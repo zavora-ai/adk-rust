@@ -783,6 +783,38 @@ fn build_request(
             ),
         ));
     }
+    // Audio and video input: refused before sending on a model whose row rules them out.
+    if let Some(row) = &capabilities {
+        let carries = |prefix: &str| {
+            request.contents.iter().flat_map(|content| &content.parts).any(|part| match part {
+                Part::InlineData { mime_type, .. } | Part::FileData { mime_type, .. } => {
+                    mime_type.starts_with(prefix)
+                }
+                Part::FunctionResponse { function_response, .. } => {
+                    function_response.inline_data.iter().any(|d| d.mime_type.starts_with(prefix))
+                        || function_response
+                            .file_data
+                            .iter()
+                            .any(|f| f.mime_type.starts_with(prefix))
+                }
+                _ => false,
+            })
+        };
+        for (kind, support, code) in [
+            ("audio", row.audio_input, "model.openai_responses.audio_input_unsupported"),
+            ("video", row.video_input, "model.openai_responses.video_input_unsupported"),
+        ] {
+            if support == CapabilitySupport::Unsupported && carries(&format!("{kind}/")) {
+                return Err(refuse(
+                    code,
+                    format!(
+                        "{model} does not take {kind} input; send the {kind} to a model whose \
+                         capability row supports it, such as gpt-6.3-astra, or remove the part"
+                    ),
+                ));
+            }
+        }
+    }
     if let Some(route) = &options.model {
         tracing::debug!(
             model.name = model,
