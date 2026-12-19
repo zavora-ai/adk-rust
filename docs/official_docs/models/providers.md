@@ -580,6 +580,89 @@ The catalog keys OpenAI's other endpoints as providers of their own:
 | `openai-live` | `gpt-live-1.2` | `gpt-live-1.1`, the model with documented US and EU data residency; `gpt-live-1` deprecated to 2027-06-01 |
 | `openai-decisions` | `gpt-6-luna` | — |
 
+### OpenAI Decisions
+
+`OpenAIDecisionModel` (feature `openai`) is a [`DecisionModel`](../core/core.md#decision-models)
+over OpenAI's Decisions API, `POST /v1/decisions`, whose one model is `gpt-6-luna`. It answers
+up to 400 questions about one input in a single call that bills input tokens only.
+
+```rust
+use adk_core::{
+    AnswerStatus, DecisionModel, DecisionOptions, DecisionRequest, EndUser, NamedQuestion, Part,
+    QuestionKind,
+};
+use adk_model::OpenAIDecisionModel;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = OpenAIDecisionModel::new(std::env::var("OPENAI_API_KEY")?)?;
+    let request = DecisionRequest::new("gpt-6-luna")
+        .with_instruction(Part::text_part("Answer about the support ticket."))
+        .with_state(Part::text_part("The package arrived with a broken screen."))
+        .with_question(NamedQuestion::new(
+            "damaged",
+            "Does the customer report a damaged item?",
+            QuestionKind::binary(),
+        ))
+        .with_question(NamedQuestion::new(
+            "route",
+            "Which queue?",
+            QuestionKind::described_choice([
+                ("billing", ""),
+                ("technical", "device faults"),
+                ("other", ""),
+            ]),
+        ))
+        .with_question(NamedQuestion::new(
+            "urgency",
+            "How urgent?",
+            QuestionKind::score(["low", "medium", "high"]),
+        ))
+        .with_options(
+            DecisionOptions::new()
+                .with_cache_key("ticket-triage")
+                .with_end_user(EndUser::hashed(b"application salt", "user-42")),
+        );
+
+    let response = model.decide(request).await?;
+    for answer in &response.answers {
+        match &answer.status {
+            AnswerStatus::Refused { reason, .. } => println!("{}: refused ({reason})", answer.name),
+            status => println!("{}: {:?}", answer.name, status.answer()),
+        }
+    }
+    println!("{:?} micro-USD, request {:?}", response.receipt.cost_micro_usd, response.receipt.request_id);
+    Ok(())
+}
+```
+
+| Neutral request | Sent as |
+|-----------------|---------|
+| `instructions` | a `developer` message of `input_text` parts |
+| `state` | a `user` message of `input_text` and `input_image` parts; text alone, with no instructions, is the `input` string |
+| `Binary` | a `predicate` question; the true and false descriptions are appended to its `instructions` |
+| `Choice` | a `choice` question with `choices` of `{value, description?}`, text or boolean |
+| `Score` | a `score` question with `levels` of `{label, description?}`, lowest first |
+| `Extension` for `openai` or `openai-decisions` | the body as given, with `name` set; an extension question for another provider is not sent and is answered `Unavailable` |
+| `cache_key`, `end_user` | `prompt_cache_key` (at most 64 characters), `safety_identifier` (at most 128) |
+| `extensions["openai"]`, `extensions["openai-decisions"]` | merged into the body after the neutral options, so they win; they may not set `model`, `input` or `questions` (`model.openai_decisions.invalid_extension`) |
+| `priority` | not sent: the Decisions API documents no priority tier |
+
+| Response | Read as |
+|----------|---------|
+| `predicate` answer | `Answer::Binary`, confidence `max(p, 1 - p)` (`MaxProbability`) |
+| `choice`, `score` answers | `Answer::Choice` and `Answer::Score` in request order, matched by `value` (a score by `label`, else its level index); the provider's `confidence` as `ProviderDefined` |
+| `refusal` answer | `AnswerStatus::Refused`; the other questions keep their answers |
+| `model`, `usage`, `x-request-id` | the receipt's served model, usage (cache reads, and cache writes from `cache_write_tokens`) and request id; its cost comes from the `openai-decisions` rate card |
+
+| Rule | Behaviour |
+|------|-----------|
+| Profile | 400 questions, 255 options, 10 score levels, images, per-question refusal, `Readout::Native`, caches |
+| Input checked before sending | audio, video, documents, files, function calls and thinking fail with `decision.profile`; an image is sent inline as a base64 data URL or by its `http`, `https` or `data` URL, never by file id |
+| Metering | the call runs under the current `ModelCallScope`: the spend hold covers the request's input-token bound at the card's highest input rate (an image sent by URL leaves the call unpriced), and the cost is committed |
+| A billed response that cannot be read | fails with `model.openai_decisions.parse` and the call's `UsageMetadata` attached; its cost is still committed |
+| HTTP errors | `model.openai_decisions.api_error` with the upstream status, request id, provider code and `Retry-After`; an account out of credit is `model.openai_decisions.quota_exhausted` and is not retried |
+
 ---
 
 ## Anthropic

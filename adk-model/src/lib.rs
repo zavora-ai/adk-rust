@@ -11,6 +11,7 @@
 //! | `OpenAIClient` | OpenAI Chat Completions | `openai` |
 //! | `openai::OpenAIResponsesClient` | OpenAI Responses API | `openai` |
 //! | `AzureOpenAIClient` | Azure OpenAI | `openai` |
+//! | `OpenAIDecisionModel` | OpenAI Decisions on `gpt-6-luna`: an [`adk_core::DecisionModel`], not an `Llm` | `openai` |
 //! | `OpenAICompatible` | Any OpenAI-compatible endpoint, with presets for xAI, Fireworks AI, Together AI, Mistral AI, Perplexity, Cerebras, SambaNova, OrcaRouter, Vultr Serverless Inference, API Route, MiniMax, Zhipu AI, Baidu, Cohere, ByteDance, and Gemini | `openai` |
 //! | `AnthropicClient` | Anthropic Claude | `anthropic` |
 //! | `DeepSeekClient` | DeepSeek | `deepseek` |
@@ -177,6 +178,8 @@ pub mod ollama;
 pub mod openai;
 #[cfg(feature = "openai")]
 pub mod openai_compatible;
+#[cfg(feature = "openai")]
+pub mod openai_decisions;
 #[cfg(feature = "opencode")]
 pub mod opencode;
 #[cfg(feature = "openrouter")]
@@ -274,6 +277,8 @@ pub use openai::{
 };
 #[cfg(feature = "openai")]
 pub use openai_compatible::{OpenAICompatible, OpenAICompatibleConfig, ReasoningReplayField};
+#[cfg(feature = "openai")]
+pub use openai_decisions::{OPENAI_DECISIONS_PROVIDER, OpenAIDecisionModel};
 #[cfg(feature = "opencode")]
 pub use opencode::{OpenCodeApi, OpenCodeClient, OpenCodeConfig, OpenCodeService};
 #[cfg(feature = "openrouter")]
