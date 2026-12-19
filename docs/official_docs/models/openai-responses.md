@@ -428,6 +428,7 @@ counterpart.
 | `service_tier` | `auto`, `default` (`Standard`), `priority`, `ultrafast`, `flex`, `scale`; wins over the client's tier | A tier the row does not list, and `Batch`, fail with `model.openai_responses.service_tier_unsupported` |
 | `cache.key` | `prompt_cache_key` | More than 64 characters fails with `model.openai_responses.invalid_prompt_cache_key` |
 | `cache.ttl` | `prompt_cache_options: {"mode": "implicit", "ttl": "30m"}` (`Short`) or `"12h"` (`Long`) | — |
+| `cache.diagnostics` | `prompt_cache_options.comparison_response_id`: the request's `previous_response_id`; the response's `prompt_cache_diagnostics` (`cache_hit`, `cache_miss` with its reason, ...) is in `provider_metadata["openai"]` | Without a `previous_response_id`, nothing is asked |
 | `cache.breakpoints` | `prompt_cache_breakpoint: {"mode": "explicit", "ttl"?}` on the last input block of each indexed content: a user message, a tool result, or system text sent as a leading `developer` message | An index past the request's contents fails with `model.openai_responses.invalid_cache_breakpoint`; an assistant turn, and system text sent as `instructions`, take none |
 | `end_user` | `safety_identifier` | More than 128 characters fails with `model.openai_responses.invalid_safety_identifier`; `EndUser::hashed` derives a short, stable one |
 | `model` | Not sent; logged at debug level | — |
@@ -527,6 +528,12 @@ fn opaque_types(response: &LlmResponse) -> Vec<String> {
         .collect()
 }
 ```
+
+Every final response names the model that served it (`LlmResponse::model`, a dated snapshot
+such as `gpt-6.3-astra-2026-12-11`) and records it, the tier served (`service_tier`) and the
+response ID as the request ID in an `adk_core::ProviderEcho`. A metered call's `Receipt`
+carries them as `served_model`, `tier_served` and `request_id`, and its cost is priced at the
+served tier's rates: a `priority` response costs the Priority rate card.
 
 ### Configuration Changes
 
@@ -654,6 +661,7 @@ fn response_id(response: &LlmResponse) -> Option<&str> {
 
 The `openai` object also carries `status`, `service_tier` when the response names one,
 `reasoning_deadline` under [persistent reasoning](#persistent-reasoning),
+`prompt_cache_diagnostics` when the request asked for [cache diagnostics](#request-options),
 `encrypted_content` from reasoning items, `built_in_tool_outputs`, and `logprobs` when the
 request set `top_logprobs`.
 

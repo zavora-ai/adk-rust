@@ -869,3 +869,111 @@ mod persistent_reasoning {
         assert_eq!(responses.last().unwrap().finish_reason, Some(FinishReason::DeadlineExceeded));
     }
 }
+
+mod served_tier {
+    use super::*;
+    use adk_core::{InMemoryReceiptSink, ModelCallScope, usd_to_micro_usd};
+    use adk_model::PricingCatalog;
+    use adk_model::pricing::PriceContext;
+    use std::sync::Arc;
+
+    fn served(model: &str, tier: &str) -> Value {
+        completed(
+            model,
+            json!({
+                "id": "resp_tier",
+                "service_tier": tier,
+                "usage": {
+                    "input_tokens": 120_000, "input_tokens_details": {"cached_tokens": 20_000},
+                    "output_tokens": 8_000, "output_tokens_details": {"reasoning_tokens": 2_000},
+                    "total_tokens": 128_000
+                },
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_receipt_names_the_served_model_and_tier_and_prices_the_tier() {
+        let server = server_answering(served("gpt-6.3-astra-2026-12-11", "priority")).await;
+        let model = client(&server, "gpt-6.3-astra");
+        let sink = Arc::new(InMemoryReceiptSink::new());
+        let scope = ModelCallScope::new().with_receipt_sink(sink.clone());
+        let responses = scope
+            .generate(&model, hello("gpt-6.3-astra"), false)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let response = responses.last().unwrap();
+        let receipt = sink.receipts().await.pop().expect("one receipt");
+        assert_eq!(
+            (
+                receipt.served_model.as_deref(),
+                receipt.tier_served.as_deref(),
+                receipt.request_id.as_deref(),
+                response.model.as_deref(),
+            ),
+            (
+                Some("gpt-6.3-astra-2026-12-11"),
+                Some("priority"),
+                Some("resp_tier"),
+                Some("gpt-6.3-astra-2026-12-11"),
+            )
+        );
+
+        let mut usage = response.usage_metadata.clone().unwrap();
+        usage.cost = None;
+        let price = |tier: &str| {
+            PricingCatalog::standard()
+                .cost_usd_with(
+                    Some("openai"),
+                    "gpt-6.3-astra",
+                    &usage,
+                    &PriceContext::new().with_served_tier(tier),
+                )
+                .unwrap()
+        };
+        assert!(price("priority") > price("default"), "priority costs more than standard");
+        assert_eq!(receipt.cost_micro_usd, usd_to_micro_usd(price("priority")));
+    }
+
+    #[tokio::test]
+    async fn diagnostics_compare_with_the_previous_response_and_come_back_in_metadata() {
+        let diagnostics = json!({"type": "cache_miss", "reason": "tools_changed",
+            "comparison_reusable_tokens": 5_629, "cache_missed_tokens": 5_629});
+        let server = server_answering(completed(
+            "gpt-6.2-sol",
+            json!({"prompt_cache_diagnostics": diagnostics}),
+        ))
+        .await;
+        let request = with_openai(
+            with_options(
+                hello("gpt-6.2-sol"),
+                RequestOptions::new()
+                    .with_cache(CachePolicy::new().with_ttl(CacheTtl::Short).with_diagnostics()),
+            ),
+            json!({"previous_response_id": "resp_1"}),
+        );
+        let responses = client(&server, "gpt-6.2-sol")
+            .generate_content(request, false)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let body: Value =
+            serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(
+            body["prompt_cache_options"],
+            json!({"mode": "implicit", "ttl": "30m", "comparison_response_id": "resp_1"})
+        );
+        let metadata = responses.last().unwrap().provider_metadata.clone().unwrap();
+        assert_eq!(metadata["openai"]["prompt_cache_diagnostics"], diagnostics);
+
+        // Without a previous response there is nothing to compare with.
+        let options = RequestOptions::new().with_cache(CachePolicy::new().with_diagnostics());
+        let body = sent_body("gpt-6.2-sol", with_options(hello("gpt-6.2-sol"), options)).await;
+        assert_eq!(body.get("prompt_cache_options"), None);
+    }
+}

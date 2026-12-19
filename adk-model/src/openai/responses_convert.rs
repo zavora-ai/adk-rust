@@ -7,7 +7,8 @@ use crate::attachment;
 use adk_core::{
     AdkError, CacheTtl, CitationMetadata, CitationSource, CompactionPolicy, ConfigChange, Content,
     EffortLevel, EffortPolicy, ErrorCategory, ErrorComponent, FinishReason, LlmRequest,
-    LlmResponse, OpaqueItem, Part, RequestOptions, ToolChoice, ToolSetChange, UsageMetadata,
+    LlmResponse, OpaqueItem, Part, ProviderEcho, RequestOptions, ToolChoice, ToolSetChange,
+    UsageMetadata,
 };
 use async_openai::types::responses::{
     Annotation, ApplyPatchToolCallItemParam, ApplyPatchToolCallOutputItemParam, ConversationParam,
@@ -953,6 +954,7 @@ fn build_request(
 /// | `service_tier` | `service_tier`: `auto`, `default`, `priority`, `ultrafast`, `flex`, `scale` | `extensions["openai"]["service_tier"]` wins; a tier the model's row does not list, and `batch`, are refused |
 /// | `cache.key` | `prompt_cache_key`, at most 64 characters | `extensions["openai"]["prompt_cache_key"]` wins |
 /// | `cache.ttl` | `prompt_cache_options: {mode: "implicit", ttl: "30m" or "12h"}` | `extensions["openai"]["prompt_cache_options"]` wins |
+/// | `cache.diagnostics` | `prompt_cache_options.comparison_response_id`: the request's `previous_response_id`; the response's `prompt_cache_diagnostics` is in `provider_metadata["openai"]` | without a previous response, nothing is asked |
 /// | `cache.breakpoints` | `prompt_cache_breakpoint: {mode: "explicit", ttl?}` on the content's last input block | a content with no input block, or system text sent as `instructions`, takes none |
 /// | `end_user` | `safety_identifier`, at most 128 characters | `extensions["openai"]["safety_identifier"]` wins |
 /// | `compaction` | `Auto`: `context_management`; `OnDemand`: a trailing `compaction_trigger` item; `Standalone`: nothing | `auto_compaction` and `compact_threshold` win; refused when the model's row lists no compaction |
@@ -1334,6 +1336,17 @@ fn apply_request_options(
         cache_options.insert("mode".to_string(), json!("implicit"));
         cache_options.insert("ttl".to_string(), json!(ttl));
     }
+    // Diagnostics compare this request's cache use with the response it continues.
+    if cache.is_some_and(|cache| cache.diagnostics) {
+        match fields.get("previous_response_id").and_then(Value::as_str) {
+            Some(previous) => {
+                cache_options.insert("comparison_response_id".to_string(), json!(previous));
+            }
+            None => tracing::debug!(
+                "cache diagnostics need a previous response to compare with; none asked for"
+            ),
+        }
+    }
     match own("prompt_cache_options") {
         Some(own) => {
             fields.insert("prompt_cache_options".to_string(), own.clone());
@@ -1453,7 +1466,16 @@ pub(super) fn from_projection(response: &Projection) -> LlmResponse {
         UsageMetadata { builtin_tool_uses: builtin_tool_uses(&response.output), ..usage }
     });
     let finish_reason = terminal_error.is_none().then(|| map_finish_reason(response)).flatten();
-    let provider_metadata = projection_metadata(response);
+    let mut provider_metadata = projection_metadata(response);
+    // The receipt takes the served model and tier from the echo alone.
+    let mut echo = ProviderEcho::new().with_request_id(response.id.clone());
+    if let Some(model) = &response.model {
+        echo = echo.with_model(model.clone());
+    }
+    if let Some(tier) = response.service_tier.as_ref().and_then(Value::as_str) {
+        echo = echo.with_service_tier(tier);
+    }
+    echo.attach(&mut provider_metadata);
     let mut citation_sources = Vec::new();
     let mut offset = 0usize;
     for item in response.output.iter().filter_map(ProjectedItem::known) {
@@ -1512,7 +1534,7 @@ pub(super) fn from_projection(response: &Projection) -> LlmResponse {
         error_message: terminal_error.map(|error| error.message),
         provider_metadata,
         interaction_id: None,
-        model: None,
+        model: response.model.clone(),
         provider: None,
     }
 }
@@ -2008,6 +2030,10 @@ fn projection_metadata(response: &Projection) -> Option<serde_json::Value> {
         .collect();
     if !logprobs.is_empty() {
         openai.insert("logprobs".to_string(), serde_json::Value::Array(logprobs));
+    }
+
+    if let Some(diagnostics) = &response.prompt_cache_diagnostics {
+        openai.insert("prompt_cache_diagnostics".to_string(), diagnostics.clone());
     }
 
     // The latest deadline is the one in force: a renewal or a new turn moves it.
