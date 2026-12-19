@@ -11,7 +11,10 @@
 //! 1. runs it from a private copy of the runtime — `msys-2.0.dll` and the interpreters
 //!    scripts name, copied for the call into an owner-only, Medium-integrity directory and
 //!    compared with the installation's files before use — whose `etc\fstab` roots it at the
-//!    installation, so the call's MSYS2 processes share a namespace with no other process;
+//!    installation, so the call's MSYS2 processes share a namespace with no other process.
+//!    The copy of `msys-2.0.dll` is relocated to the address the installation's runtime is
+//!    mapped at, with ASLR off, so the installation's programs the call starts, which load
+//!    that runtime, find their parent's Cygwin heap pointing into a runtime at the same address;
 //! 2. holds the user's namespace of every MSYS2 installation it can reach — the program's and
 //!    those on `PATH` — with a keeper, an unconfined `cat` of that installation started before
 //!    the call, so the Low token can neither create nor write it.
@@ -202,6 +205,117 @@ fn shown(name: &OsStr) -> String {
     name.to_string_lossy().into_owned()
 }
 
+/// `IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA` and `IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE`.
+const ASLR_CHARACTERISTICS: u16 = 0x0020 | 0x0040;
+
+/// The `N` bytes of `image` at `at`.
+fn field<const N: usize>(image: &[u8], at: usize) -> Result<[u8; N], String> {
+    image
+        .get(at..at.saturating_add(N))
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| format!("it ends before offset {at:#x}"))
+}
+
+/// `image`, a PE32+ DLL, relocated to `base` with ASLR off, so it loads at `base`.
+///
+/// Every process of a Cygwin tree must map the runtime at one address: a child takes over its
+/// parent's Cygwin heap, which points into the runtime. An ASLR runtime is mapped where Windows
+/// placed that file's image, so a private copy, another file, would land elsewhere than the
+/// installation's runtime that the installation's other programs load; relocated to the
+/// installation runtime's address, it lands there too.
+///
+/// # Errors
+///
+/// Returns a description of what this relocation does not handle when `image` is not a PE32+
+/// image, a relocation lies outside its sections' data, or a relocation is of a type other
+/// than 64-bit, 32-bit or padding.
+pub(super) fn rebase(image: &[u8], base: u64) -> Result<Vec<u8>, String> {
+    let header = usize::try_from(u32::from_le_bytes(field(image, 0x3c)?))
+        .map_err(|_| "its header offset does not fit".to_string())?;
+    if field::<4>(image, header)? != *b"PE\0\0" {
+        return Err("it has no PE signature".to_string());
+    }
+    let sections = usize::from(u16::from_le_bytes(field(image, header + 6)?));
+    let optional = header + 24;
+    let table = optional + usize::from(u16::from_le_bytes(field(image, header + 20)?));
+    if u16::from_le_bytes(field(image, optional)?) != 0x20b {
+        return Err("it is not a PE32+ image".to_string());
+    }
+    let old_base = u64::from_le_bytes(field(image, optional + 24)?);
+    let characteristics = u16::from_le_bytes(field(image, optional + 70)?);
+    let mut rebased = image.to_vec();
+    rebased[optional + 24..optional + 32].copy_from_slice(&base.to_le_bytes());
+    rebased[optional + 70..optional + 72]
+        .copy_from_slice(&(characteristics & !ASLR_CHARACTERISTICS).to_le_bytes());
+    let delta = base.wrapping_sub(old_base);
+    if delta == 0 {
+        return Ok(rebased);
+    }
+
+    // The file offset of `len` bytes at `rva`, within a section's data.
+    let offset = |rva: u32, len: u32| -> Result<usize, String> {
+        for index in 0..sections {
+            let section = table + index * 40;
+            let address = u32::from_le_bytes(field(image, section + 12)?);
+            let size = u32::from_le_bytes(field(image, section + 16)?);
+            let data = u32::from_le_bytes(field(image, section + 20)?);
+            if let Some(within) = rva.checked_sub(address)
+                && u64::from(within) + u64::from(len) <= u64::from(size)
+            {
+                return usize::try_from(u64::from(data) + u64::from(within))
+                    .map_err(|_| format!("the offset of {rva:#x} does not fit"));
+            }
+        }
+        Err(format!("{rva:#x} is outside its sections' data"))
+    };
+    let directories = u32::from_le_bytes(field(image, optional + 108)?);
+    let (relocations, size) = if directories > 5 {
+        (
+            u32::from_le_bytes(field(image, optional + 152)?),
+            u32::from_le_bytes(field(image, optional + 156)?),
+        )
+    } else {
+        (0, 0)
+    };
+    if size == 0 {
+        return Err("it has no relocations".to_string());
+    }
+    let start = offset(relocations, size)?;
+    let end = start + size as usize;
+    let mut block = start;
+    while block + 8 <= end {
+        let page = u32::from_le_bytes(field(image, block)?);
+        let length = u32::from_le_bytes(field(image, block + 4)?) as usize;
+        if length < 8 || block + length > end {
+            return Err(format!("its relocation block at {block:#x} is malformed"));
+        }
+        for entry in (block + 8..block + length).step_by(2) {
+            let entry = u16::from_le_bytes(field(image, entry)?);
+            let rva = page.wrapping_add(u32::from(entry & 0x0fff));
+            match entry >> 12 {
+                // IMAGE_REL_BASED_ABSOLUTE pads a block.
+                0 => {}
+                // IMAGE_REL_BASED_HIGHLOW
+                3 => {
+                    let at = offset(rva, 4)?;
+                    let value = u32::from_le_bytes(field(&rebased, at)?);
+                    rebased[at..at + 4]
+                        .copy_from_slice(&value.wrapping_add(delta as u32).to_le_bytes());
+                }
+                // IMAGE_REL_BASED_DIR64
+                10 => {
+                    let at = offset(rva, 8)?;
+                    let value = u64::from_le_bytes(field(&rebased, at)?);
+                    rebased[at..at + 8].copy_from_slice(&value.wrapping_add(delta).to_le_bytes());
+                }
+                other => return Err(format!("it has a relocation of type {other}")),
+            }
+        }
+        block += length;
+    }
+    Ok(rebased)
+}
+
 #[cfg(all(target_os = "windows", feature = "sandbox-windows"))]
 pub(super) use os::{Keeper, PrivateRuntime};
 
@@ -214,7 +328,12 @@ mod os {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, SystemTime};
 
-    use super::{Installation, Program, fstab, private_files, shown, within};
+    use std::os::windows::ffi::OsStrExt as _;
+
+    use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows_sys::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
+
+    use super::{Installation, Program, RUNTIME_DLL, fstab, private_files, rebase, shown, within};
     use crate::error::SandboxError;
     use crate::process_tree::JobObject;
     use crate::sandbox::windows::ENFORCER_NAME;
@@ -251,6 +370,41 @@ mod os {
             .join("msys2")
     }
 
+    /// An installation's `msys-2.0.dll` mapped into this process without running it, which
+    /// keeps its image, and the address every process of the installation maps it at, while
+    /// the call runs.
+    #[derive(Debug)]
+    struct MappedRuntime {
+        /// The module handle, which is the image's base address.
+        module: usize,
+    }
+
+    impl MappedRuntime {
+        fn map(dll: &Path) -> Result<Self, SandboxError> {
+            let wide: Vec<u16> = dll.as_os_str().encode_wide().chain(Some(0)).collect();
+            // SAFETY: `wide` is a NUL-terminated path; DONT_RESOLVE_DLL_REFERENCES maps the
+            // image without calling its entry point or loading its imports.
+            let module = unsafe {
+                LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), DONT_RESOLVE_DLL_REFERENCES)
+            };
+            if module.is_null() {
+                return Err(failed(format!(
+                    "cannot map {}: {}",
+                    dll.display(),
+                    std::io::Error::last_os_error()
+                )));
+            }
+            Ok(Self { module: module as usize })
+        }
+    }
+
+    impl Drop for MappedRuntime {
+        fn drop(&mut self) {
+            // SAFETY: `module` came from LoadLibraryExW and is freed once.
+            unsafe { FreeLibrary(self.module as HMODULE) };
+        }
+    }
+
     /// A call's private copy of an MSYS2 runtime, removed when the call's processes end.
     #[derive(Debug)]
     pub(crate) struct PrivateRuntime {
@@ -259,6 +413,8 @@ mod os {
         pub(crate) bin: PathBuf,
         /// The held marker, so no other call removes the runtime while it is in use.
         in_use: Option<std::fs::File>,
+        /// The installation's runtime, whose address the copy is relocated to.
+        installed: Option<MappedRuntime>,
     }
 
     impl PrivateRuntime {
@@ -306,14 +462,29 @@ mod os {
                 .create_new(true)
                 .share_mode(FILE_SHARE_READ)
                 .open(dir.join(IN_USE));
-            let runtime = Self { dir, bin, in_use: in_use.ok() };
+            let mut runtime = Self { dir, bin, in_use: in_use.ok(), installed: None };
             if runtime.in_use.is_none() {
                 return Err(failed(format!("cannot mark {} in use", runtime.dir.display())));
             }
             let installation = &program.installation;
+            let installed = MappedRuntime::map(&installation.bin.join(RUNTIME_DLL))?;
             for file in private_files(program) {
-                copy_verified(&installation.bin.join(&file), &runtime.bin.join(&file))?;
+                let from = installation.bin.join(&file);
+                let bytes = std::fs::read(&from)
+                    .map_err(|error| failed(format!("cannot read {}: {error}", from.display())))?;
+                let bytes = if file.eq_ignore_ascii_case(RUNTIME_DLL) {
+                    rebase(&bytes, installed.module as u64).map_err(|reason| {
+                        failed(format!(
+                            "cannot relocate a private copy of {}: {reason}",
+                            from.display()
+                        ))
+                    })?
+                } else {
+                    bytes
+                };
+                write_verified(&bytes, &from, &runtime.bin.join(&file))?;
             }
+            runtime.installed = Some(installed);
             let installed = std::fs::read_to_string(installation.root.join("etc").join("fstab"))
                 .unwrap_or_default();
             std::fs::write(
@@ -362,12 +533,10 @@ mod os {
         }
     }
 
-    /// Copies `from` to `to`, then reads the copy back and refuses it unless it is
-    /// byte-for-byte the installation's file.
-    fn copy_verified(from: &Path, to: &Path) -> Result<(), SandboxError> {
-        let bytes = std::fs::read(from)
-            .map_err(|error| failed(format!("cannot read {}: {error}", from.display())))?;
-        std::fs::write(to, &bytes)
+    /// Writes `bytes`, read from the installation's `from`, to `to`, then reads the copy back
+    /// and refuses it unless it is byte-for-byte `bytes`.
+    fn write_verified(bytes: &[u8], from: &Path, to: &Path) -> Result<(), SandboxError> {
+        std::fs::write(to, bytes)
             .map_err(|error| failed(format!("cannot write {}: {error}", to.display())))?;
         let copied = std::fs::read(to)
             .map_err(|error| failed(format!("cannot read {}: {error}", to.display())))?;
@@ -533,6 +702,88 @@ mod tests {
         let mut pairs: Vec<(OsString, OsString)> = Vec::new();
         environment(&mut pairs, Path::new(r"C:\private\usr\bin"), &direct);
         assert_eq!(pairs, vec![(OsString::from("PATH"), OsString::from(r"C:\private\usr\bin;"))]);
+    }
+
+    /// A PE32+ DLL based at `0x1_8000_0000` with ASLR on, whose `.data` holds two pointers into
+    /// the image — one at RVA `0x1010` relocated as `DIR64`, one at `0x1020` that no
+    /// relocation names — and whose `.reloc` has one block with `relocations`.
+    fn dll(relocations: &[u16]) -> Vec<u8> {
+        fn put(image: &mut [u8], at: usize, bytes: &[u8]) {
+            image[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        let mut image = vec![0u8; 0x800];
+        put(&mut image, 0, b"MZ");
+        put(&mut image, 0x3c, &0x80u32.to_le_bytes());
+        put(&mut image, 0x80, b"PE\0\0");
+        put(&mut image, 0x84, &0x8664u16.to_le_bytes());
+        put(&mut image, 0x86, &2u16.to_le_bytes());
+        put(&mut image, 0x94, &0xf0u16.to_le_bytes());
+        let optional = 0x98;
+        put(&mut image, optional, &0x20bu16.to_le_bytes());
+        put(&mut image, optional + 24, &0x1_8000_0000u64.to_le_bytes());
+        // NX_COMPAT, DYNAMIC_BASE and HIGH_ENTROPY_VA.
+        put(&mut image, optional + 70, &0x0160u16.to_le_bytes());
+        put(&mut image, optional + 108, &16u32.to_le_bytes());
+        let block = 8 + 2 * relocations.len();
+        put(&mut image, optional + 152, &0x2000u32.to_le_bytes());
+        put(&mut image, optional + 156, &(block as u32).to_le_bytes());
+        let table = optional + 0xf0;
+        for (index, (name, address, data)) in
+            [(b".data\0\0\0", 0x1000u32, 0x400u32), (b".reloc\0\0", 0x2000, 0x600)]
+                .into_iter()
+                .enumerate()
+        {
+            let section = table + index * 40;
+            put(&mut image, section, name);
+            put(&mut image, section + 8, &0x200u32.to_le_bytes());
+            put(&mut image, section + 12, &address.to_le_bytes());
+            put(&mut image, section + 16, &0x200u32.to_le_bytes());
+            put(&mut image, section + 20, &data.to_le_bytes());
+        }
+        put(&mut image, 0x410, &0x1_8000_1234u64.to_le_bytes());
+        put(&mut image, 0x420, &0x1_8000_5678u64.to_le_bytes());
+        put(&mut image, 0x600, &0x1000u32.to_le_bytes());
+        put(&mut image, 0x604, &(block as u32).to_le_bytes());
+        for (index, entry) in relocations.iter().enumerate() {
+            put(&mut image, 0x608 + 2 * index, &entry.to_le_bytes());
+        }
+        image
+    }
+
+    #[test]
+    fn a_runtime_is_relocated_to_the_installations_address_with_aslr_off() {
+        let image = dll(&[0xa010, 0x0000]);
+        let mut expected = image.clone();
+        expected[0x98 + 24..0x98 + 32].copy_from_slice(&0x7ff8_1234_0000u64.to_le_bytes());
+        expected[0x98 + 70..0x98 + 72].copy_from_slice(&0x0100u16.to_le_bytes());
+        expected[0x410..0x418].copy_from_slice(&0x7ff8_1234_1234u64.to_le_bytes());
+
+        assert_eq!(rebase(&image, 0x7ff8_1234_0000), Ok(expected));
+    }
+
+    #[test]
+    fn a_runtime_already_at_the_address_only_has_aslr_turned_off() {
+        let image = dll(&[0xa010, 0x0000]);
+        let mut expected = image.clone();
+        expected[0x98 + 70..0x98 + 72].copy_from_slice(&0x0100u16.to_le_bytes());
+
+        assert_eq!(rebase(&image, 0x1_8000_0000), Ok(expected));
+    }
+
+    #[test]
+    fn a_runtime_that_cannot_be_relocated_exactly_is_refused() {
+        assert_eq!(
+            rebase(&dll(&[0x4010, 0x0000]), 0x7ff8_1234_0000),
+            Err("it has a relocation of type 4".to_string())
+        );
+        assert_eq!(
+            rebase(&dll(&[0xaff8]), 0x7ff8_1234_0000),
+            Err("0x1ff8 is outside its sections' data".to_string())
+        );
+        assert_eq!(rebase(b"MZ", 0), Err("it ends before offset 0x3c".to_string()));
+        let mut not_pe = dll(&[]);
+        not_pe[0x80] = b'X';
+        assert_eq!(rebase(&not_pe, 0), Err("it has no PE signature".to_string()));
     }
 
     #[test]
