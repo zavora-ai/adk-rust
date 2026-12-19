@@ -977,3 +977,202 @@ mod served_tier {
         assert_eq!(body.get("prompt_cache_options"), None);
     }
 }
+
+mod audio_input {
+    use super::*;
+    use adk_core::{FileDataPart, InMemoryReceiptSink, InlineDataPart, ModelCallScope};
+    use adk_model::PricingCatalog;
+    use std::sync::Arc;
+
+    fn pcm(seconds: usize) -> Vec<u8> {
+        vec![0; 32_000 * seconds]
+    }
+
+    /// One second of 16 kHz mono 16-bit WAV.
+    fn wav() -> Vec<u8> {
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36u32 + 32_000).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(16_000u32.to_le_bytes());
+        wav.extend(32_000u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(32_000u32.to_le_bytes());
+        wav.extend(vec![0; 32_000]);
+        wav
+    }
+
+    fn user(parts: Vec<Part>) -> Content {
+        Content { role: "user".to_string(), parts }
+    }
+
+    #[tokio::test]
+    async fn audio_parts_become_input_audio_blocks() {
+        let request = LlmRequest::new(
+            "gpt-6.3-astra",
+            vec![user(vec![
+                Part::inline_data("audio/pcm;rate=16000", vec![0; 8]),
+                Part::FileData {
+                    mime_type: "audio/mpeg".to_string(),
+                    file_uri: "file-abc123".to_string(),
+                    annotations: None,
+                },
+                Part::Text { text: "What is said?".to_string() },
+            ])],
+        );
+        let options = RequestOptions::new().with_cache(CachePolicy::new().with_breakpoint(0));
+        let body = sent_body("gpt-6.3-astra", with_options(request, options)).await;
+        assert_eq!(
+            body["input"],
+            json!([
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_audio", "audio_url": "data:audio/pcm;base64,AAAAAAAAAAA=",
+                     "format": {"type": "audio/pcm", "sample_rate": 16_000}}]},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_audio", "file_id": "file-abc123",
+                     "format": {"type": "audio/mpeg"}}]},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "What is said?",
+                     "prompt_cache_breakpoint": {"mode": "explicit"}}]},
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_breakpoint_marks_the_last_audio_block() {
+        let request = LlmRequest::new(
+            "gpt-6.3-astra",
+            vec![user(vec![Part::inline_data("audio/ogg", vec![1, 2, 3])])],
+        );
+        let options = RequestOptions::new().with_cache(CachePolicy::new().with_breakpoint(0));
+        let body = sent_body("gpt-6.3-astra", with_options(request, options)).await;
+        assert_eq!(
+            body["input"][0]["content"][0],
+            json!({"type": "input_audio", "audio_url": "data:audio/ogg;base64,AQID",
+                   "format": {"type": "audio/ogg"},
+                   "prompt_cache_breakpoint": {"mode": "explicit"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_a_tool_returns_goes_back_in_its_output() {
+        let mut response = FunctionResponseData::new("record", json!({"ok": true}));
+        response.inline_data.push(InlineDataPart {
+            mime_type: "audio/webm".to_string(),
+            data: vec![1, 2, 3],
+            uri: None,
+            annotations: None,
+        });
+        response.file_data.push(FileDataPart {
+            mime_type: "audio/mp4".to_string(),
+            file_uri: "file-voice".to_string(),
+            annotations: None,
+        });
+        let request = LlmRequest::new(
+            "gpt-6.3-astra",
+            vec![user(vec![Part::FunctionResponse {
+                function_response: response,
+                id: Some("call_1".to_string()),
+                annotations: None,
+            }])],
+        );
+        let body = sent_body("gpt-6.3-astra", request).await;
+        assert_eq!(
+            body["input"],
+            json!([{"type": "function_call_output", "call_id": "call_1", "output": [
+                {"type": "input_text", "text": "{\"ok\":true}"},
+                {"type": "input_audio", "audio_url": "data:audio/webm;base64,AQID",
+                 "format": {"type": "audio/webm"}},
+                {"type": "input_audio", "file_id": "file-voice", "format": {"type": "audio/mp4"}},
+            ]}])
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_the_api_does_not_take_is_refused() {
+        for (contents, code) in [
+            (
+                vec![user(vec![Part::inline_data("audio/pcm", vec![0; 4])])],
+                "model.openai_responses.unsupported_audio_format",
+            ),
+            (
+                vec![user(vec![Part::FileData {
+                    mime_type: "audio/wav".to_string(),
+                    file_uri: "https://example.com/call.wav".to_string(),
+                    annotations: None,
+                }])],
+                "model.openai_responses.unsupported_file_uri",
+            ),
+            (
+                vec![Content {
+                    role: "model".to_string(),
+                    parts: vec![Part::inline_data("audio/wav", wav())],
+                }],
+                "model.openai_responses.unsupported_media",
+            ),
+            (
+                // Seven 10 MiB clips over the history: 70 MiB in one request.
+                (0..7)
+                    .map(|_| {
+                        user(vec![Part::InlineData {
+                            mime_type: "audio/pcm;rate=16000".to_string(),
+                            data: vec![0; 10 << 20],
+                            uri: None,
+                            annotations: None,
+                        }])
+                    })
+                    .collect(),
+                "model.openai_responses.audio_too_large",
+            ),
+        ] {
+            let error = refused("gpt-6.3-astra", LlmRequest::new("gpt-6.3-astra", contents)).await;
+            assert_eq!(error.code, code);
+        }
+    }
+
+    #[tokio::test]
+    async fn audio_is_counted_at_1200_tokens_a_minute_and_billed_as_input() {
+        let server = server_answering(completed(
+            "gpt-6.3-astra",
+            json!({"usage": {
+                "input_tokens": 1_300, "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 10, "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 1_310
+            }}),
+        ))
+        .await;
+        let request = LlmRequest::new(
+            "gpt-6.3-astra",
+            vec![user(vec![
+                Part::inline_data("audio/pcm;rate=16000", pcm(59)),
+                Part::inline_data("audio/wav", wav()),
+                Part::Text { text: "Summarize the call.".to_string() },
+            ])],
+        );
+        let sink = Arc::new(InMemoryReceiptSink::new());
+        let scope = ModelCallScope::new().with_receipt_sink(sink.clone());
+        let responses = scope
+            .generate(&client(&server, "gpt-6.3-astra"), request, false)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let receipt = sink.receipts().await.pop().expect("one receipt");
+        assert_eq!((receipt.usage.input_audio, receipt.usage.input_text), (1_200, 100));
+
+        let mut usage = responses.last().unwrap().usage_metadata.clone().unwrap();
+        assert_eq!(usage.audio_input_token_count, Some(1_200));
+        let billed = usage.cost;
+        usage.cost = None;
+        // Audio tokens are billed at the input rate, so the split prices as billed.
+        assert_eq!(
+            billed,
+            PricingCatalog::standard().cost_usd(Some("openai"), "gpt-6.3-astra", &usage)
+        );
+    }
+}

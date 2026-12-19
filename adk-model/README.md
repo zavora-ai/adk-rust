@@ -304,7 +304,7 @@ HTTP only when the WebSocket failed before writing the request. `ResponsesTransp
 | `adk_core::RequestOptions` | `reasoning.effort` (`max` included), `tool_choice` (`allowed_tools` for `Only`), `service_tier`, `prompt_cache_key`, `prompt_cache_options`, `prompt_cache_breakpoint`, `safety_identifier`; an effort, tool choice or tier the model's capability row lacks is clamped or refused before sending |
 | `misalignment_policy_violation` or `cyber_policy` | `model.policy_stop`, never retried |
 | `incomplete` for `steered`, `reasoning_deadline_exceeded` or `max_messages` | `FinishReason::Steered`, `DeadlineExceeded` or `Other` |
-| Image and document parts | `input_image` and `input_file`; audio, video, other files and unfetchable URIs are refused before sending |
+| Image, document and audio parts | `input_image`, `input_file` and `input_audio` (audio also in tool results); video, other files and unfetchable URIs are refused before sending |
 
 #### Background mode
 

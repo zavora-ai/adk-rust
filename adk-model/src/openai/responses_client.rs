@@ -1112,18 +1112,46 @@ impl Llm for OpenAIResponsesClient {
         request: LlmRequest,
         stream: bool,
     ) -> Result<LlmResponseStream, AdkError> {
-        let responses = self.generate(request, stream).await;
-        let Some(provider) = self.provider_name.clone() else {
-            return responses;
-        };
-        let responses = responses.map_err(|error| error.with_provider(provider.clone()))?;
+        // The API bills audio by duration inside `input_tokens`; the rate card states how many
+        // of them the request's audio is, so the receipt can count them as audio.
+        let audio_millis = responses_convert::request_audio_millis(&request);
+        let audio_tokens = (audio_millis > 0)
+            .then(|| {
+                crate::pricing::PricingCatalog::standard()
+                    .rate_card(
+                        Some(self.provider_name.as_deref().unwrap_or("openai")),
+                        &self.model,
+                    )?
+                    .audio_input_tokens(audio_millis)
+            })
+            .flatten()
+            .and_then(|tokens| i32::try_from(tokens).ok());
+        let provider = self.provider_name.clone();
+        if provider.is_none() && audio_tokens.is_none() {
+            return self.generate(request, stream).await;
+        }
+        let responses = self.generate(request, stream).await.map_err(|error| match &provider {
+            Some(provider) => error.with_provider(provider.clone()),
+            None => error,
+        })?;
         Ok(Box::pin(responses.map(move |item| match item {
-            // Opaque items replay only to the provider that decoded them.
             Ok(mut response) => {
-                responses_convert::own_opaque_items(&mut response, &provider);
+                // Opaque items replay only to the provider that decoded them.
+                if let Some(provider) = &provider {
+                    responses_convert::own_opaque_items(&mut response, provider);
+                }
+                if let (Some(tokens), Some(usage)) =
+                    (audio_tokens, response.usage_metadata.as_mut())
+                    && usage.audio_input_token_count.is_none()
+                {
+                    usage.audio_input_token_count = Some(tokens.min(usage.prompt_token_count));
+                }
                 Ok(response)
             }
-            Err(error) => Err(error.with_provider(provider.clone())),
+            Err(error) => Err(match &provider {
+                Some(provider) => error.with_provider(provider.clone()),
+                None => error,
+            }),
         })))
     }
 }

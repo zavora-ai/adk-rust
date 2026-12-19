@@ -36,6 +36,11 @@ const MAX_PROMPT_CACHE_KEY_CHARS: usize = 64;
 /// The longest `safety_identifier` the Responses API takes.
 const MAX_SAFETY_IDENTIFIER_CHARS: usize = 128;
 
+/// The longest audio data URL the Responses API takes, prefix included.
+const MAX_AUDIO_URL_CHARS: usize = 52_428_800;
+/// The most decoded audio one Responses request may carry, history and tool results included.
+const MAX_REQUEST_AUDIO_BYTES: usize = 64 * 1024 * 1024;
+
 /// An `InvalidInput` error of the Responses client, for a request refused before sending.
 fn refuse(code: &'static str, message: String) -> AdkError {
     AdkError::new(ErrorComponent::Model, ErrorCategory::InvalidInput, code, message)
@@ -96,7 +101,10 @@ fn input_items_by_content(contents: &[Content]) -> Result<(Vec<InputItem>, Vec<u
 /// `item` with a `prompt_cache_breakpoint` on its last block that takes one, or `None` when it
 /// has none: an assistant message, a call, or an item carried verbatim.
 fn with_cache_breakpoint(item: &InputItem, breakpoint: &Value) -> Option<InputItem> {
-    let mut value = serde_json::to_value(item).ok()?;
+    // A verbatim item, such as a message carrying audio, is marked in the JSON it carries.
+    let mut placed = json!({"input": [serde_json::to_value(item).ok()?]});
+    wire::splice_raw(&mut placed);
+    let mut value = placed["input"][0].take();
     let blocks = match value.get("type").and_then(Value::as_str)? {
         "message" if value.get("role").and_then(Value::as_str) != Some("assistant") => {
             value.get_mut("content")?
@@ -147,6 +155,146 @@ enum Media<'a> {
     Reference(&'a str),
 }
 
+/// The `input_audio` block for an audio part: a data URL of inline bytes or of a `data:`
+/// reference, or a Files API ID (`file-...`), with its format. PCM needs its sample rate in
+/// the MIME type, as `audio/pcm;rate=16000`.
+///
+/// # Errors
+///
+/// Returns an `InvalidInput` error coded `model.openai_responses.unsupported_audio_format` for
+/// a format the API does not take or PCM without a rate from 8,000 to 48,000 Hz,
+/// `model.openai_responses.audio_too_large` for a data URL over 50 MiB, and
+/// `model.openai_responses.unsupported_file_uri` for any other reference, which the API does
+/// not fetch.
+fn input_audio(mime_type: &str, media: Media<'_>) -> Result<Value, AdkError> {
+    let mut parameters = mime_type.split(';').map(str::trim);
+    let base = parameters.next().unwrap_or_default().to_ascii_lowercase();
+    let unsupported =
+        |message: String| refuse("model.openai_responses.unsupported_audio_format", message);
+    let format = match base.as_str() {
+        "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => {
+            json!({"type": "audio/wav"})
+        }
+        "audio/mpeg" | "audio/mp3" => json!({"type": "audio/mpeg"}),
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => json!({"type": "audio/mp4"}),
+        "audio/webm" => json!({"type": "audio/webm"}),
+        "audio/ogg" => json!({"type": "audio/ogg"}),
+        "audio/pcm" | "audio/l16" => {
+            let rate = parameters
+                .find_map(|parameter| {
+                    parameter
+                        .strip_prefix("rate=")
+                        .or_else(|| parameter.strip_prefix("sample_rate="))
+                })
+                .and_then(|rate| rate.parse::<u32>().ok())
+                .filter(|rate| (8_000..=48_000).contains(rate))
+                .ok_or_else(|| {
+                    unsupported(format!(
+                        "PCM audio `{mime_type}` names no sample rate from 8,000 to 48,000 Hz; \
+                         give it as `audio/pcm;rate=16000`"
+                    ))
+                })?;
+            json!({"type": "audio/pcm", "sample_rate": rate})
+        }
+        _ => {
+            return Err(unsupported(format!(
+                "OpenAI Responses takes WAV, MP3, MP4, WebM, Ogg or PCM audio, not \
+                 `{mime_type}`; convert the audio first"
+            )));
+        }
+    };
+    let (key, source) = match media {
+        Media::Inline { data, .. } => {
+            ("audio_url", format!("data:{base};base64,{}", attachment::encode_base64(data)))
+        }
+        Media::Reference(reference) if reference.starts_with("file-") => {
+            ("file_id", reference.to_owned())
+        }
+        Media::Reference(reference) if reference.starts_with("data:") => {
+            ("audio_url", reference.to_owned())
+        }
+        Media::Reference(_) => {
+            return Err(refuse(
+                "model.openai_responses.unsupported_file_uri",
+                "OpenAI Responses fetches no audio URL; upload the audio to the Files API and \
+                 give its `file-...` ID, or send the bytes inline"
+                    .to_string(),
+            ));
+        }
+    };
+    if key == "audio_url" && source.len() > MAX_AUDIO_URL_CHARS {
+        return Err(refuse(
+            "model.openai_responses.audio_too_large",
+            "the audio's data URL is over 50 MiB; upload it to the Files API and give its \
+             `file-...` ID, or split it into shorter clips"
+                .to_string(),
+        ));
+    }
+    let mut block = json!({"type": "input_audio", "format": format});
+    block[key] = source.into();
+    Ok(block)
+}
+
+/// The duration in milliseconds of the inline PCM and WAV audio in `request`, tool results
+/// included: the audio whose length the bytes state. The API bills audio by duration but
+/// reports it only inside `input_tokens`.
+pub(super) fn request_audio_millis(request: &LlmRequest) -> u64 {
+    let millis = |mime_type: &str, data: &[u8]| -> Option<u64> {
+        let mut parameters = mime_type.split(';').map(str::trim);
+        let base = parameters.next()?.to_ascii_lowercase();
+        let bytes_per_second = match base.as_str() {
+            "audio/pcm" | "audio/l16" => {
+                let rate = parameters.find_map(|parameter| {
+                    parameter
+                        .strip_prefix("rate=")
+                        .or_else(|| parameter.strip_prefix("sample_rate="))
+                })?;
+                // Mono 16-bit samples.
+                rate.parse::<u64>().ok()? * 2
+            }
+            "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => {
+                if data.get(..4)? != b"RIFF" || data.get(8..12)? != b"WAVE" {
+                    return None;
+                }
+                let le =
+                    |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+                let (mut offset, mut byte_rate) = (12usize, None);
+                loop {
+                    let size = usize::try_from(le(offset + 4)?).ok()?;
+                    match data.get(offset..offset + 4)? {
+                        b"fmt " => byte_rate = le(offset + 16).map(u64::from),
+                        b"data" => {
+                            let rate = byte_rate.filter(|rate| *rate > 0)?;
+                            return Some(u64::try_from(size).ok()? * 1_000 / rate);
+                        }
+                        _ => {}
+                    }
+                    offset = offset.checked_add(8 + size + size % 2)?;
+                }
+            }
+            _ => return None,
+        };
+        (bytes_per_second > 0)
+            .then(|| u64::try_from(data.len()).ok().map(|bytes| bytes * 1_000 / bytes_per_second))
+            .flatten()
+    };
+    request
+        .contents
+        .iter()
+        .flat_map(|content| &content.parts)
+        .flat_map(|part| match part {
+            Part::InlineData { mime_type, data, .. } => vec![millis(mime_type, data)],
+            Part::FunctionResponse { function_response, .. } => function_response
+                .inline_data
+                .iter()
+                .map(|data| millis(&data.mime_type, &data.data))
+                .collect(),
+            _ => Vec::new(),
+        })
+        .flatten()
+        .sum()
+}
+
 /// The Responses input content for a media part (OA-D14).
 ///
 /// An image becomes `input_image` and a document of a
@@ -155,8 +303,8 @@ enum Media<'a> {
 ///
 /// # Errors
 ///
-/// Returns an `InvalidInput` error coded `model.openai_responses.unsupported_media` for audio
-/// or video, `model.openai_responses.unsupported_file_type` for another type, and
+/// Returns an `InvalidInput` error coded `model.openai_responses.unsupported_media` for video,
+/// `model.openai_responses.unsupported_file_type` for another type, and
 /// `model.openai_responses.unsupported_file_uri` for a reference OpenAI cannot fetch.
 fn media_content(mime_type: &str, media: Media<'_>) -> Result<InputContent, AdkError> {
     let refuse = |code: &'static str, message: String| {
@@ -165,12 +313,12 @@ fn media_content(mime_type: &str, media: Media<'_>) -> Result<InputContent, AdkE
     };
     let image = mime_type.starts_with("image/");
     if !image && !SUPPORTED_FILE_MIME_TYPES.contains(&mime_type) {
-        return Err(if mime_type.starts_with("audio/") || mime_type.starts_with("video/") {
+        return Err(if mime_type.starts_with("video/") {
             refuse(
                 "model.openai_responses.unsupported_media",
                 format!(
-                    "OpenAI Responses input has no place for a `{mime_type}` part; send audio as \
-                     a transcript and video as frames in images"
+                    "OpenAI Responses input has no place for a `{mime_type}` part; send video \
+                     as frames in images"
                 ),
             )
         } else {
@@ -284,6 +432,20 @@ fn content_to_input_items(content: &Content) -> Result<Vec<InputItem>, AdkError>
             ..Default::default()
         })
     };
+    // The API takes audio only from the user and from tool results.
+    let audio_message = |mime_type: &str, media: Media<'_>| {
+        if matches!(role, "model" | "assistant") {
+            return Err(refuse(
+                "model.openai_responses.unsupported_media",
+                format!(
+                    "OpenAI Responses takes audio only in user messages and tool results, not \
+                     a `{mime_type}` part in a model turn"
+                ),
+            ));
+        }
+        let audio = input_audio(mime_type, media)?;
+        Ok(wire::raw_input_item(&json!({"type": "message", "role": "user", "content": [audio]})))
+    };
 
     for part in &content.parts {
         match part {
@@ -329,21 +491,60 @@ fn content_to_input_items(content: &Content) -> Result<Vec<InputItem>, AdkError>
                 let call_id = id.clone().unwrap_or_else(|| "unknown".to_string());
                 let output_text =
                     crate::tool_result::serialize_tool_result(&function_response.response);
-                items.push(InputItem::Item(Item::FunctionCallOutput(
-                    FunctionCallOutputItemParam {
-                        call_id,
-                        output: FunctionCallOutput::Text(output_text),
-                        id: None,
-                        status: None,
-                    },
-                )));
+                // Audio a tool returns goes back in its output, after the result's text.
+                let audio = function_response
+                    .inline_data
+                    .iter()
+                    .filter(|data| data.mime_type.starts_with("audio/"))
+                    .map(|data| {
+                        input_audio(
+                            &data.mime_type,
+                            Media::Inline { data: &data.data, uri: data.uri.as_deref() },
+                        )
+                    })
+                    .chain(
+                        function_response
+                            .file_data
+                            .iter()
+                            .filter(|file| file.mime_type.starts_with("audio/"))
+                            .map(|file| {
+                                input_audio(&file.mime_type, Media::Reference(&file.file_uri))
+                            }),
+                    )
+                    .collect::<Result<Vec<_>, _>>()?;
+                if audio.is_empty() {
+                    items.push(InputItem::Item(Item::FunctionCallOutput(
+                        FunctionCallOutputItemParam {
+                            call_id,
+                            output: FunctionCallOutput::Text(output_text),
+                            id: None,
+                            status: None,
+                        },
+                    )));
+                } else {
+                    let mut output = vec![json!({"type": "input_text", "text": output_text})];
+                    output.extend(audio);
+                    items.push(wire::raw_input_item(&json!({
+                        "type": "function_call_output", "call_id": call_id, "output": output,
+                    })));
+                }
             }
 
-            Part::InlineData { mime_type, data, uri, .. } => items.push(media_message(
-                media_content(mime_type, Media::Inline { data, uri: uri.as_deref() })?,
-            )),
+            Part::InlineData { mime_type, data, uri, .. } => {
+                let media = Media::Inline { data, uri: uri.as_deref() };
+                items.push(if mime_type.starts_with("audio/") {
+                    audio_message(mime_type, media)?
+                } else {
+                    media_message(media_content(mime_type, media)?)
+                });
+            }
             Part::FileData { mime_type, file_uri, .. } => {
-                items.push(media_message(media_content(mime_type, Media::Reference(file_uri))?));
+                let media = Media::Reference(file_uri);
+                items.push(if mime_type.starts_with("audio/") {
+                    audio_message(mime_type, media)?
+                } else {
+                    media_message(media_content(mime_type, media)?)
+                });
             }
 
             // Reasoning goes back only as the reasoning items the history keeps beside the
@@ -547,6 +748,32 @@ fn build_request(
     }
     let options = RequestOptions::from_request(request)
         .map_err(|error| error.with_provider("openai-responses"))?;
+    let audio_bytes = request
+        .contents
+        .iter()
+        .flat_map(|content| &content.parts)
+        .flat_map(|part| match part {
+            Part::InlineData { mime_type, data, .. } => vec![(mime_type.as_str(), data.len())],
+            Part::FunctionResponse { function_response, .. } => function_response
+                .inline_data
+                .iter()
+                .map(|data| (data.mime_type.as_str(), data.data.len()))
+                .collect(),
+            _ => Vec::new(),
+        })
+        .filter(|(mime_type, _)| mime_type.starts_with("audio/"))
+        .map(|(_, bytes)| bytes)
+        .sum::<usize>();
+    if audio_bytes > MAX_REQUEST_AUDIO_BYTES {
+        return Err(refuse(
+            "model.openai_responses.audio_too_large",
+            format!(
+                "the request carries {audio_bytes} bytes of audio, over the 64 MiB the API \
+                 takes in one request, history and tool results included; drop or shorten \
+                 earlier audio, or start a new conversation with notes"
+            ),
+        ));
+    }
     if let Some(route) = &options.model {
         tracing::debug!(
             model.name = model,
@@ -2237,8 +2464,12 @@ mod tests {
 
         for (part, code) in [
             (
-                Part::inline_data("audio/wav", vec![0; 4]),
-                "model.openai_responses.unsupported_media",
+                Part::inline_data("audio/flac", vec![0; 4]),
+                "model.openai_responses.unsupported_audio_format",
+            ),
+            (
+                file("audio/wav", "https://example.com/call.wav"),
+                "model.openai_responses.unsupported_file_uri",
             ),
             (
                 file("video/mp4", "https://example.com/clip.mp4"),

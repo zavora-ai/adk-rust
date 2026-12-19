@@ -493,11 +493,47 @@ request fails before it is sent:
 | Image, `FileData` | `input_image` with `file_id` for a Files API ID (`file-...`), otherwise `image_url` |
 | Document of a `file_input::SUPPORTED_FILE_MIME_TYPES` type, inline | `input_file` with a data URL and a file name: the last segment of the part's URI, or `document.<extension>` |
 | Document, `FileData` | `input_file` with `file_id` (`file-...`), `file_data` (`data:` URL) or `file_url` (HTTP(S)) |
-| Audio or video | Refused: `model.openai_responses.unsupported_media`, `InvalidInput` |
+| Audio, inline or a `data:` URL | `input_audio` with `audio_url` and its `format` (GPT-6.3 Astra) |
+| Audio, `FileData` with a Files API ID (`file-...`) | `input_audio` with `file_id` and its `format` |
+| Video | Refused: `model.openai_responses.unsupported_media`, `InvalidInput` |
 | Any other type | Refused: `model.openai_responses.unsupported_file_type`, `InvalidInput` |
 | `FileData` with another URI, such as `gs://`, `s3://` or a path | Refused: `model.openai_responses.unsupported_file_uri`, `InvalidInput` |
 
 Images a tool returns go to the model in a user message after the tool results.
+
+Audio goes in user messages and tool results only: a tool's audio is sent in its
+`function_call_output`, after the result's text. The format comes from the MIME type —
+`audio/wav`, `audio/mpeg`, `audio/mp4`, `audio/webm`, `audio/ogg`, or PCM (mono 16-bit) with
+its rate, as `audio/pcm;rate=16000`. A request is refused before sending when:
+
+| Condition | Code |
+|-----------|------|
+| Another audio type, or PCM without a rate from 8,000 to 48,000 Hz | `model.openai_responses.unsupported_audio_format` |
+| An HTTP(S) or other audio URI, which the API does not fetch | `model.openai_responses.unsupported_file_uri` |
+| Audio in a model turn | `model.openai_responses.unsupported_media` |
+| A data URL over 50 MiB, or more than 64 MiB of inline audio in the request, history and tool results included | `model.openai_responses.audio_too_large` |
+
+Audio is billed as input tokens, 1,200 a minute on GPT-6.3 Astra, inside `input_tokens`. For
+inline PCM and WAV, whose length the bytes state, the response's
+`UsageMetadata::audio_input_token_count` holds those tokens, so a `Receipt` counts them as
+`input_audio`; the cost is unchanged.
+
+```rust
+use adk_core::{Content, LlmRequest, Part};
+
+fn transcribe(pcm_16khz: Vec<u8>) -> LlmRequest {
+    LlmRequest::new(
+        "gpt-6.3-astra",
+        vec![Content {
+            role: "user".to_string(),
+            parts: vec![
+                Part::inline_data("audio/pcm;rate=16000", pcm_16khz),
+                Part::Text { text: "Transcribe the call.".to_string() },
+            ],
+        }],
+    )
+}
+```
 
 ### Output Items and Replay
 
