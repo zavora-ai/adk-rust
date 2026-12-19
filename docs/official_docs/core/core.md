@@ -936,6 +936,46 @@ async fn main() -> Result<()> {
 }
 ```
 
+### Calibration thresholds
+
+A threshold says how confident an answer must be to count as answered. Thresholds belong to the
+caller: `adk_eval::CalibrationRun` chooses them from labelled examples, the caller stores them,
+and nothing in the framework sets one (module `decision_threshold`).
+
+| Item | Behaviour |
+|------|-----------|
+| `ThresholdKey` | `(provider, model_version, question_fingerprint, batch_fingerprint)`; `ThresholdKey::for_questions` builds one per question from a response's receipt |
+| Question fingerprint | `sha256:<hex>` over the canonical question — name, text and kind, object keys sorted |
+| Batch fingerprint | `sha256:<hex>` over the ordered question fingerprints, so a threshold tuned on one batch shape never applies to another; Gemini Decision 2 answers depend on the batch |
+| Model version | The receipt's served model, otherwise the requested model |
+| `Threshold` | `min_confidence`, the `ConfidenceKind` and `Readout` it was tuned on, and its reliability curve (`ReliabilityBin`s) |
+| `ThresholdStore` | `get` and `put` by key; `InMemoryThresholdStore` keeps thresholds in memory |
+| `apply_thresholds`, `ThresholdedDecisionModel` | An `Answered` answer below its threshold becomes `Unsure` with the same probabilities; an answer with no stored threshold stays `Answered`; a threshold of another kind or readout is not applied and is logged at `warn` |
+
+```rust
+use std::sync::Arc;
+
+use adk_core::{
+    ConfidenceKind, DecisionModel, InMemoryThresholdStore, NamedQuestion, QuestionKind, Readout,
+    Receipt, Result, Threshold, ThresholdKey, ThresholdStore, ThresholdedDecisionModel,
+};
+
+async fn guarded(model: Arc<dyn DecisionModel>) -> Result<ThresholdedDecisionModel> {
+    let questions = [
+        NamedQuestion::new("is_command", "Is this a command?", QuestionKind::binary()),
+        NamedQuestion::new("grave", "Is the action grave?", QuestionKind::binary()),
+    ];
+    // The receipt names the provider and model version the threshold was tuned on.
+    let tuned_on = Receipt::new("gpt-6-luna", "").with_provider("openai");
+    let keys = ThresholdKey::for_questions(&questions, &tuned_on);
+
+    let store = Arc::new(InMemoryThresholdStore::new());
+    let threshold = Threshold::new(0.92, ConfidenceKind::MaxProbability, Readout::Native);
+    store.put(keys[0].clone(), threshold).await?;
+    Ok(ThresholdedDecisionModel::new(model, store))
+}
+```
+
 Clients for each provider are in `adk-model`; see [Model Providers](../models/providers.md).
 
 ---

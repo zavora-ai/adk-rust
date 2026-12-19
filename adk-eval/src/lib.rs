@@ -26,6 +26,9 @@
 //! - **Vision**: eval cases show the agent image fixtures pinned by digest
 //!   ([`ImageFixture`]), and [`vision`] scores regions, masks, OCR text, document fields,
 //!   detections and click targets in source pixels against each turn's expectations
+//! - **Decision calibration**: [`CalibrationRun`] sends labelled examples to a decision model,
+//!   draws a reliability curve per question and chooses the thresholds an
+//!   [`adk_core::ThresholdStore`] keeps, keyed by model version and question batch
 //! - **Online evaluation**: [`online::OnlineEvaluator`] judges a seeded sample of finished
 //!   production runs on a background worker, under its own budget and the kill switch, and
 //!   records the verdicts in an [`online::OnlineEvalStore`] and as `gen_ai.evaluation.result`
@@ -82,6 +85,7 @@ pub mod outcome;
 // New unconditional modules
 pub mod annotation;
 pub mod baseline;
+pub mod calibration;
 pub mod conversation_scorer;
 pub mod cost_tracker;
 pub mod ledger;
@@ -136,6 +140,10 @@ pub use optimizer::{
 // New module re-exports
 pub use annotation::{AnnotationRecord, AnnotationStore, HumanVerdict};
 pub use baseline::{Baseline, BaselineStore, Regression};
+pub use calibration::{
+    CalibrationExample, CalibrationLabel, CalibrationReport, CalibrationRun, DEFAULT_MIN_SAMPLES,
+    DEFAULT_RELIABILITY_BINS, DEFAULT_TARGET_ACCURACY, QuestionCalibration,
+};
 pub use conversation_scorer::{ConversationMetrics, ConversationScorer, ConversationScorerConfig};
 pub use cost_tracker::{CostMetrics, CostTracker};
 pub use ledger::{
