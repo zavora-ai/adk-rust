@@ -39,8 +39,8 @@ takes one agent from a scaffold to running on its own.
 
 | Provider | Feature | Catalog default model |
 |----------|---------|-----------------------|
-| Gemini | `gemini` (in every tier) | `gemini-3.8-flash` |
-| OpenAI | `openai` | `gpt-6.1-sol` |
+| Gemini | `gemini` (in every tier) | `gemini-4-hydrogen` |
+| OpenAI | `openai` | `gpt-6.2-sol` |
 | Anthropic | `anthropic` | `claude-sonnet-5-5` |
 | DeepSeek | `deepseek` | `deepseek-flash` |
 | Groq | `groq` | `openai/gpt-oss-120b` |

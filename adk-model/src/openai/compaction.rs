@@ -12,8 +12,8 @@ use super::config::OpenAIReasoningEffort;
 use super::responses_client::{self, OpenAIResponsesClient};
 use super::responses_convert;
 use adk_core::{
-    AdkError, Content, ErrorCategory, ErrorComponent, Llm, LlmRequest, LlmResponse, Part,
-    UsageMetadata,
+    AdkError, Content, ErrorCategory, ErrorComponent, Llm, LlmRequest, LlmResponse, OpaqueItem,
+    Part, UsageMetadata,
 };
 
 /// The request fields `POST /responses/compact` accepts from a generation request.
@@ -48,8 +48,9 @@ pub struct CompactedHistory {
     /// `previous_response_id`.
     pub id: String,
     /// The window in order: user messages as user turns, developer and system messages as
-    /// system turns, and every other item — the encrypted `compaction` item among them — as a
-    /// native part of a model turn. Send it, unpruned, as the history of the next request.
+    /// system turns, and every other item — the encrypted `compaction` item among them — as an
+    /// opaque part ([`OpaqueItem`]) of a model turn, which replays as received. Send it,
+    /// unpruned, as the history of the next request.
     pub contents: Vec<Content>,
     /// Token use of the compaction pass, which is billed.
     pub usage: Option<UsageMetadata>,
@@ -92,6 +93,8 @@ impl OpenAIResponsesClient {
         let mut body = serde_json::to_value(&create).map_err(|error| {
             parse_error(format!("failed to serialize the compaction request: {error}"))
         })?;
+        // The endpoint is outside the generation transport, which replaces placeholders.
+        responses_client::wire::splice_raw(&mut body);
         if let Some(fields) = body.as_object_mut() {
             // A stored conversation is compacted by `previous_response_id` alone.
             fields.retain(|key, value| {
@@ -160,7 +163,7 @@ impl OpenAIResponsesClient {
         };
         Ok(CompactedHistory {
             id: id.to_string(),
-            contents: window_contents(output),
+            contents: window_contents(output, defaults.provider),
             usage: value.get("usage").and_then(responses_convert::convert_usage),
         })
     }
@@ -223,8 +226,8 @@ fn parse_error(message: String) -> AdkError {
     .with_provider("openai-responses")
 }
 
-/// Converts a compacted window to history, keeping its order.
-fn window_contents(output: &[Value]) -> Vec<Content> {
+/// Converts a compacted window to history, keeping its order; `provider` owns its opaque items.
+fn window_contents(output: &[Value], provider: &str) -> Vec<Content> {
     let mut contents: Vec<Content> = Vec::new();
     for item in output {
         let role = match (
@@ -236,7 +239,8 @@ fn window_contents(output: &[Value]) -> Vec<Content> {
             _ => "model",
         };
         if role == "model" {
-            let part = Part::ServerToolCall { server_tool_call: item.clone() };
+            let kind = item.get("type").and_then(Value::as_str).unwrap_or("unknown");
+            let part = OpaqueItem::new(provider, kind, item.clone()).to_part();
             match contents.last_mut() {
                 Some(last) if last.role == "model" => last.parts.push(part),
                 _ => contents.push(Content { role: role.to_string(), parts: vec![part] }),
@@ -303,7 +307,7 @@ mod tests {
              "phase": "final_answer",
              "content": [{"type": "output_text", "text": "Done.", "annotations": []}]}
         ]);
-        let contents = window_contents(output.as_array().unwrap());
+        let contents = window_contents(output.as_array().unwrap(), "openai");
         assert_eq!(
             contents,
             vec![
@@ -326,8 +330,8 @@ mod tests {
                 Content {
                     role: "model".to_string(),
                     parts: vec![
-                        Part::ServerToolCall { server_tool_call: output[2].clone() },
-                        Part::ServerToolCall { server_tool_call: output[3].clone() },
+                        OpaqueItem::new("openai", "compaction", output[2].clone()).to_part(),
+                        OpaqueItem::new("openai", "message", output[3].clone()).to_part(),
                     ],
                 },
             ]
@@ -335,18 +339,27 @@ mod tests {
     }
 
     #[test]
-    fn the_compaction_item_replays_as_a_compaction_input_item() {
+    fn the_window_replays_as_received() {
         let output = serde_json::json!([
+            {"id": "msg_1", "type": "message", "role": "user", "status": "completed",
+             "content": [{"type": "input_text", "text": "Plan the launch."}]},
             {"id": "cmp_1", "type": "compaction", "encrypted_content": "gAAAA",
              "created_by": "server"}
         ]);
-        let items = serde_json::to_value(responses_convert::contents_to_input_items(
-            &window_contents(output.as_array().unwrap()),
-        ))
-        .unwrap();
+        let request =
+            LlmRequest::new("gpt-6.3-astra", window_contents(output.as_array().unwrap(), "openai"));
+        let defaults =
+            responses_convert::RequestDefaults { provider: "openai", ..Default::default() };
+        let create =
+            responses_convert::build_create_response_with("gpt-6.3-astra", &request, &defaults)
+                .unwrap();
+        let body = responses_convert::request_body(&create, &request).unwrap();
         assert_eq!(
-            items,
-            serde_json::json!([{"type": "compaction", "id": "cmp_1", "encrypted_content": "gAAAA"}])
+            body["input"],
+            serde_json::json!([
+                {"type": "message", "role": "user", "content": "Plan the launch."},
+                output[1],
+            ])
         );
     }
 }

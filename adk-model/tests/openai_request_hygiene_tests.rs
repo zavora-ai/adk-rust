@@ -5,7 +5,7 @@
 
 #![cfg(feature = "openai")]
 
-use adk_core::{Content, ErrorCategory, GenerateContentConfig, Llm, LlmRequest, Part};
+use adk_core::{Content, ErrorCategory, GenerateContentConfig, Llm, LlmRequest, OpaqueItem};
 use adk_model::openai::{
     OpenAIResponsesClient, OpenAIResponsesConfig, PromptCacheRetention, ServiceTier,
 };
@@ -234,9 +234,10 @@ async fn compact_history_posts_the_history_to_the_compact_endpoint() {
                 Content::new("user").with_text("Hi"),
                 Content {
                     role: "model".to_string(),
-                    parts: vec![Part::ServerToolCall {
-                        server_tool_call: compaction()["output"][1].clone()
-                    }],
+                    parts: vec![
+                        OpaqueItem::new("openai", "compaction", compaction()["output"][1].clone())
+                            .to_part()
+                    ],
                 },
             ],
             Some(577)
@@ -258,9 +259,10 @@ async fn compact_response_compacts_a_stored_conversation_without_chaining_from_i
         (
             Some(Content {
                 role: "model".to_string(),
-                parts: vec![Part::ServerToolCall {
-                    server_tool_call: compaction()["output"][1].clone()
-                }],
+                parts: vec![
+                    OpaqueItem::new("openai", "compaction", compaction()["output"][1].clone())
+                        .to_part()
+                ],
             }),
             Some(json!({"openai": {"compaction_id": "cmp_resp_1"}})),
             true

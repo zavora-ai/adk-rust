@@ -85,7 +85,7 @@ pub enum Model {
     #[serde(rename = "models/gemini-3-pro-image-preview")]
     Gemini3ProImagePreview,
     /// Gemini 3 Flash preview (deprecated). Use [`Model::gemini_3_6_flash`] or the default
-    /// [`Model::gemini_3_8_flash`] instead.
+    /// [`Model::gemini_4_hydrogen`] instead.
     #[serde(rename = "models/gemini-3-flash-preview")]
     Gemini3FlashPreview,
 
@@ -141,15 +141,34 @@ pub enum Model {
 
 impl Default for Model {
     fn default() -> Self {
-        Self::gemini_3_8_flash()
+        Self::gemini_4_hydrogen()
     }
 }
 
 impl Model {
-    /// Return Gemini 3.8 Flash, the current balanced Gemini default.
+    /// Return Gemini 4 Hydrogen, the balanced Gemini default.
     ///
-    /// This factory avoids adding a new enum variant whenever Google releases a
-    /// model while preserving exhaustive matches for existing callers.
+    /// The Gemini 4 models take no `minimal` thinking level, sampling parameters or explicit
+    /// context caching, and Hydrogen thinks at `high` unless a request sets a level. This
+    /// factory avoids adding a new enum variant whenever Google releases a model while
+    /// preserving exhaustive matches for existing callers.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_gemini::Model;
+    ///
+    /// assert_eq!(Model::gemini_4_hydrogen(), Model::default());
+    /// assert_eq!(Model::gemini_4_hydrogen().as_str(), "models/gemini-4-hydrogen");
+    /// ```
+    pub fn gemini_4_hydrogen() -> Self {
+        Self::Custom("models/gemini-4-hydrogen".to_string())
+    }
+
+    /// Return Gemini 3.8 Flash, the previous-generation Flash model and the default before
+    /// [`Model::gemini_4_hydrogen`].
+    ///
+    /// It supports explicit context caching, which the Gemini 4 models refuse.
     pub fn gemini_3_8_flash() -> Self {
         Self::Custom("models/gemini-3.8-flash".to_string())
     }
@@ -1097,11 +1116,14 @@ struct GoogleCloudConfig {
 
 #[cfg(feature = "vertex")]
 impl GoogleCloudConfig {
+    // The `us` and `eu` multi-regions are served only by the `.rep` hosts; their
+    // `{location}-aiplatform` form answers 404 or 501.
     fn endpoint(&self) -> String {
-        if self.location == "global" {
-            "https://aiplatform.googleapis.com".to_string()
-        } else {
-            format!("https://{}-aiplatform.googleapis.com", self.location)
+        match self.location.as_str() {
+            "global" => "https://aiplatform.googleapis.com".to_string(),
+            "us" => "https://aiplatform.us.rep.googleapis.com".to_string(),
+            "eu" => "https://aiplatform.eu.rep.googleapis.com".to_string(),
+            location => format!("https://{location}-aiplatform.googleapis.com"),
         }
     }
 }
@@ -1368,7 +1390,8 @@ pub struct Gemini {
 }
 
 impl Gemini {
-    /// Create a new client with the specified API key
+    /// Create a new client with the specified API key on the default model,
+    /// [`Model::gemini_4_hydrogen`].
     pub fn new<K: AsRef<str>>(api_key: K) -> Result<Self, Error> {
         Self::with_model(api_key, Model::default())
     }
@@ -2028,6 +2051,44 @@ mod client_tests {
             location: "europe-west4".to_string(),
         };
         assert_eq!(config.endpoint(), "https://europe-west4-aiplatform.googleapis.com");
+    }
+
+    #[test]
+    fn vertex_endpoint_table_maps_each_location_to_its_host() {
+        let table = [
+            ("global", "https://aiplatform.googleapis.com"),
+            ("us", "https://aiplatform.us.rep.googleapis.com"),
+            ("eu", "https://aiplatform.eu.rep.googleapis.com"),
+            ("us-central1", "https://us-central1-aiplatform.googleapis.com"),
+            ("europe-west4", "https://europe-west4-aiplatform.googleapis.com"),
+            ("us-east5", "https://us-east5-aiplatform.googleapis.com"),
+        ];
+        let resolved: Vec<(&str, String)> = table
+            .iter()
+            .map(|(location, _)| {
+                let config = GoogleCloudConfig {
+                    project_id: "my-project".to_string(),
+                    location: (*location).to_string(),
+                };
+                (*location, config.endpoint())
+            })
+            .collect();
+        let expected: Vec<(&str, String)> =
+            table.iter().map(|(location, host)| (*location, (*host).to_string())).collect();
+        assert_eq!(resolved, expected);
+    }
+
+    #[test]
+    fn vertex_multi_region_never_reaches_a_location_prefixed_host() {
+        for location in ["us", "eu"] {
+            let config = GoogleCloudConfig {
+                project_id: "my-project".to_string(),
+                location: location.to_string(),
+            };
+            let endpoint = config.endpoint();
+            assert_eq!(endpoint, format!("https://aiplatform.{location}.rep.googleapis.com"));
+            assert!(!endpoint.contains(&format!("{location}-aiplatform")));
+        }
     }
 }
 

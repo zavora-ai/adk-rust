@@ -84,7 +84,9 @@ fn test_model_deserialization() {
 #[test]
 fn current_default_uses_future_proof_custom_model() {
     let model = Model::default();
-    assert_eq!(model.as_str(), "models/gemini-3.8-flash");
+    assert_eq!(model, Model::gemini_4_hydrogen());
+    assert_eq!(model.as_str(), "models/gemini-4-hydrogen");
+    assert_eq!(Model::gemini_3_8_flash().as_str(), "models/gemini-3.8-flash");
     assert_eq!(Model::gemini_3_6_flash().as_str(), "models/gemini-3.6-flash");
 }
 
@@ -92,6 +94,7 @@ fn current_default_uses_future_proof_custom_model() {
 fn gemini_37_rejects_removed_generation_parameters() {
     use crate::client::validate_generation_config_for_model;
 
+    let flash = Model::gemini_3_8_flash();
     for config in [
         GenerationConfig { temperature: Some(0.7), ..Default::default() },
         GenerationConfig { top_p: Some(0.9), ..Default::default() },
@@ -102,12 +105,12 @@ fn gemini_37_rejects_removed_generation_parameters() {
             ..Default::default()
         },
     ] {
-        assert!(validate_generation_config_for_model(&Model::default(), &config).is_err());
+        assert!(validate_generation_config_for_model(&flash, &config).is_err());
     }
 
     assert!(
         validate_generation_config_for_model(
-            &Model::default(),
+            &flash,
             &GenerationConfig {
                 thinking_config: Some(
                     ThinkingConfig::new()

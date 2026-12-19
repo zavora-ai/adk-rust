@@ -634,7 +634,10 @@ mod tests {
         assert!(main_rs.contains("#[tokio::main]"));
         assert!(main_rs.contains("dotenvy::dotenv().ok();"));
         assert!(main_rs.contains("tracing_subscriber::fmt()"));
-        assert!(main_rs.contains("GeminiModel::new(&api_key, \"gemini-3.8-flash\")?"));
+        assert!(main_rs.contains(&format!(
+            "GeminiModel::new(&api_key, \"{}\")?",
+            adk_model::catalog::GEMINI_DEFAULT
+        )));
         assert!(main_rs.contains("anyhow::Result<()>"));
     }
 
@@ -1061,6 +1064,8 @@ mod tests {
         };
 
         let main_rs = file("src/main.rs");
+        let gemini_model =
+            format!("GeminiModel::new(&api_key, \"{}\")?", adk_model::catalog::GEMINI_DEFAULT);
         for expected in [
             "use adk_rust::prelude::*;",
             "use adk_rust::harness::{",
@@ -1077,7 +1082,7 @@ mod tests {
             "HarnessLauncher::new(harness)",
             ".with_session_service(sessions)",
             "`cargo run -- up` runs it as the agent kernel",
-            "GeminiModel::new(&api_key, \"gemini-3.8-flash\")?",
+            gemini_model.as_str(),
             "adk_rust::telemetry::init_with_adk_exporter(\"demo\")?;",
         ] {
             assert!(main_rs.contains(expected), "missing `{expected}` in:\n{main_rs}");

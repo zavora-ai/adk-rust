@@ -1,6 +1,6 @@
 # Vertex-Only Deployments
 
-Guarantee that Gemini traffic reaches only Vertex AI (`{location}-aiplatform.googleapis.com`) and never the Gemini API Studio endpoint (`generativelanguage.googleapis.com`). Regulated workloads — HIPAA, data-residency, VPC Service Controls — require this: the Studio endpoint is not covered by a Google Cloud BAA, while Vertex AI is.
+Guarantee that Gemini traffic reaches only Vertex AI (`{location}-aiplatform.googleapis.com`, `aiplatform.googleapis.com` for `global`, or `aiplatform.{us,eu}.rep.googleapis.com` for the `us` and `eu` multi-regions) and never the Gemini API Studio endpoint (`generativelanguage.googleapis.com`). Regulated workloads — HIPAA, data-residency, VPC Service Controls — require this: the Studio endpoint is not covered by a Google Cloud BAA, while Vertex AI is.
 
 ## Endpoint Decision
 

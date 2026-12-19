@@ -108,7 +108,7 @@ VAD demo complete.
 The crown jewel — a fully conversational voice agent. You speak naturally, the agent listens, thinks, and responds with synthesized speech through your speaker. Uses real Gemini cloud providers for everything:
 
 - **GeminiStt** (`gemini-3.8-flash`, its default) — real cloud speech-to-text
-- **LlmAgent** (`gemini-3.8-flash`, `adk_model::catalog::GEMINI_DEFAULT`) — real conversational reasoning
+- **LlmAgent** (`gemini-4-hydrogen`, `adk_model::catalog::GEMINI_DEFAULT`) — real conversational reasoning
 - **GeminiTts** (`gemini-3.8-flash-tts`) — real cloud text-to-speech at 24kHz
 
 ```bash
@@ -124,7 +124,7 @@ The agent runs for 60 seconds. Speak into your microphone and it will respond th
 
 ✅ Gemini STT initialized (gemini-3.8-flash)
 ✅ Gemini TTS initialized (gemini-3.8-flash-tts)
-✅ LlmAgent initialized (gemini-3.8-flash)
+✅ LlmAgent initialized (gemini-4-hydrogen)
 ✅ Runner initialized
 
 🎤 Input:  Built-in Microphone

@@ -311,8 +311,8 @@ enum AdkCommand {
 
     /// Run performance benchmarks against real LLM APIs
     Bench {
-        /// LLM model identifier (e.g., "gemini-3.8-flash")
-        #[arg(long, default_value = "gemini-3.8-flash")]
+        /// LLM model identifier; defaults to the catalog's Gemini default
+        #[arg(long, default_value = adk_model::catalog::GEMINI_DEFAULT)]
         model: String,
 
         /// Number of measurement iterations per workload
@@ -1764,7 +1764,7 @@ fn get_builtin_templates() -> Vec<TemplateInfo> {
         },
         TemplateInfo {
             name: "openai",
-            description: "OpenAI-powered agent (gpt-6.1-sol)",
+            description: "OpenAI-powered agent (gpt-6.2-sol)",
             default_provider: "openai",
             features: vec!["agents", "models", "openai", "runner", "sessions"],
         },
@@ -2277,25 +2277,32 @@ fn adk_rust_dep(features: &[&str]) -> String {
     )
 }
 
-fn provider_dep(provider: &str) -> (String, &str, &str) {
+fn provider_dep(provider: &str) -> (String, String, &'static str) {
+    use adk_model::catalog::{ANTHROPIC_DEFAULT, GEMINI_DEFAULT, OPENAI_DEFAULT};
     match provider {
         "openai" => (
             adk_rust_dep(&provider_features(provider)),
-            r#"let model = adk_rust::model::openai::OpenAIClient::new(
-        adk_rust::model::openai::OpenAIConfig::new(&api_key, "gpt-6.1-sol"),
-    )?;"#,
+            format!(
+                r#"let model = adk_rust::model::openai::OpenAIClient::new(
+        adk_rust::model::openai::OpenAIConfig::new(&api_key, "{OPENAI_DEFAULT}"),
+    )?;"#
+            ),
             "OPENAI_API_KEY",
         ),
         "anthropic" => (
             adk_rust_dep(&provider_features(provider)),
-            r#"let model = adk_rust::model::anthropic::AnthropicClient::new(
-        adk_rust::model::anthropic::AnthropicConfig::new(&api_key, "claude-sonnet-5-5"),
-    )?;"#,
+            format!(
+                r#"let model = adk_rust::model::anthropic::AnthropicClient::new(
+        adk_rust::model::anthropic::AnthropicConfig::new(&api_key, "{ANTHROPIC_DEFAULT}"),
+    )?;"#
+            ),
             "ANTHROPIC_API_KEY",
         ),
         _ => (
             adk_rust_dep(&provider_features("gemini")),
-            r#"let model = adk_rust::model::GeminiModel::new(&api_key, "gemini-3.8-flash")?;"#,
+            format!(
+                r#"let model = adk_rust::model::GeminiModel::new(&api_key, "{GEMINI_DEFAULT}")?;"#
+            ),
             "GOOGLE_API_KEY",
         ),
     }
@@ -3025,7 +3032,9 @@ mod tests {
             fs::read_to_string(tmp.join("yaml-agent/agents/yaml-agent.yaml")).unwrap();
         assert!(yaml_content.contains("name: yaml-agent"));
         assert!(yaml_content.contains("provider: gemini"));
-        assert!(yaml_content.contains("model_id: gemini-3.8-flash"));
+        assert!(
+            yaml_content.contains(&format!("model_id: {}", adk_model::catalog::GEMINI_DEFAULT))
+        );
         assert!(yaml_content.contains("- name: greet"));
 
         let _ = fs::remove_dir_all(&tmp);
@@ -3065,20 +3074,40 @@ mod tests {
         assert_eq!(templates[2].name, "rag");
         assert_eq!(templates[3].name, "api");
         assert_eq!(templates[4].name, "openai");
+        assert!(templates[4].description.contains(adk_model::catalog::OPENAI_DEFAULT));
         assert_eq!(templates[5].name, "a2a");
         assert_eq!(templates[6].name, "managed-agents");
     }
 
     #[test]
     fn yaml_generation_providers() {
+        use adk_model::catalog::{ANTHROPIC_DEFAULT, GEMINI_DEFAULT, OPENAI_DEFAULT};
+
         let gemini_yaml = generate_yaml_definition("test", "gemini", "basic", None);
-        assert!(gemini_yaml.contains("model_id: gemini-3.8-flash"));
+        assert!(gemini_yaml.contains(&format!("model_id: {GEMINI_DEFAULT}")));
 
         let openai_yaml = generate_yaml_definition("test", "openai", "basic", None);
-        assert!(openai_yaml.contains("model_id: gpt-6.1-sol"));
+        assert!(openai_yaml.contains(&format!("model_id: {OPENAI_DEFAULT}")));
 
         let anthropic_yaml = generate_yaml_definition("test", "anthropic", "basic", None);
-        assert!(anthropic_yaml.contains("model_id: claude-sonnet-5-5"));
+        assert!(anthropic_yaml.contains(&format!("model_id: {ANTHROPIC_DEFAULT}")));
+    }
+
+    #[test]
+    fn generated_main_uses_the_catalog_defaults() {
+        use adk_model::catalog::{ANTHROPIC_DEFAULT, GEMINI_DEFAULT, OPENAI_DEFAULT};
+
+        for (provider, model) in [
+            ("gemini", GEMINI_DEFAULT),
+            ("openai", OPENAI_DEFAULT),
+            ("anthropic", ANTHROPIC_DEFAULT),
+        ] {
+            let (_, main_rs, _) = generate_basic("assistant", provider);
+            assert!(
+                main_rs.contains(&format!("(&api_key, \"{model}\")")),
+                "{provider}:\n{main_rs}"
+            );
+        }
     }
 
     #[test]

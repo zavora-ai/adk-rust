@@ -1,4 +1,5 @@
-//! Conformance suites for the durable stores behind safe actions and the durable runtime.
+//! Conformance suites for the durable stores behind safe actions and the durable runtime, and
+//! for decision-model backends.
 //!
 //! Every store backend — the in-memory ones here, the SQL, Redis, MongoDB, Neo4j, and
 //! Firestore ones in `adk-session`, and any third-party one — proves its contract by
@@ -19,6 +20,7 @@
 //! | [`SubjectRegistry`](crate::subject::SubjectRegistry) | [`SubjectRegistryHarness`](crate::conformance::SubjectRegistryHarness) | [`subject_registry_conformance_tests!`](crate::subject_registry_conformance_tests) | [`subject_registry`](crate::conformance::subject_registry) |
 //! | [`ConsentStore`](crate::subject::ConsentStore) | [`ConsentStoreHarness`](crate::conformance::ConsentStoreHarness) | [`consent_store_conformance_tests!`](crate::consent_store_conformance_tests) | [`consent_store`](crate::conformance::consent_store) |
 //! | [`SubjectDataStore`](crate::subject::SubjectDataStore) adapters | [`SubjectDataStoreHarness`](crate::conformance::SubjectDataStoreHarness) | [`subject_data_store_conformance_tests!`](crate::subject_data_store_conformance_tests) | [`subject_data_store`](crate::conformance::subject_data_store) |
+//! | [`DecisionModel`](crate::DecisionModel) backends | [`DecisionModelHarness`](crate::conformance::DecisionModelHarness) | [`decision_model_conformance_tests!`](crate::decision_model_conformance_tests) | [`decision_model`](crate::conformance::decision_model) |
 //!
 //! The harnesses of time-dependent stores receive the [`Clock`](crate::Clock) to read,
 //! and the suites drive it as a [`ManualClock`](crate::ManualClock), so lease expiry,
@@ -34,6 +36,10 @@
 //! the calling crate needs `tokio` with the `macros` and `rt-multi-thread` features.
 //! Attributes written before `harness =` are applied to every generated test, which is
 //! how a live-database suite is marked `#[ignore]`.
+//!
+//! A decision-model harness opens the backend against recorded responses or a live provider and
+//! supplies the requests the suite sends; the suite derives the requests a backend must refuse
+//! from them.
 //!
 //! Enable the `conformance` feature of `adk-core` in `[dev-dependencies]`.
 //!
@@ -69,6 +75,7 @@ pub mod approval_service;
 pub mod approval_store;
 pub mod audit_log_store;
 pub mod consent_store;
+pub mod decision_model;
 pub mod governance_state_store;
 pub mod lease_store;
 pub mod queue_source;
@@ -82,6 +89,7 @@ pub use action_ledger::ActionLedgerHarness;
 pub use approval_store::ApprovalStoreHarness;
 pub use audit_log_store::AuditLogStoreHarness;
 pub use consent_store::ConsentStoreHarness;
+pub use decision_model::DecisionModelHarness;
 pub use governance_state_store::GovernanceStateStoreHarness;
 pub use lease_store::LeaseStoreHarness;
 pub use queue_source::QueueSourceHarness;
@@ -789,6 +797,52 @@ macro_rules! subject_data_store_conformance_tests {
         #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn subject_data_erase_stays_in_its_applications() {
             $crate::conformance::subject_data_store::erase_stays_in_its_applications(&$harness).await;
+        }
+    };
+}
+
+/// Generates one test per [`decision_model`] case for a [`DecisionModelHarness`].
+///
+/// See the [module documentation](crate::conformance) for an example.
+#[macro_export]
+macro_rules! decision_model_conformance_tests {
+    ($(#[$attr:meta])* harness = $harness:expr $(,)?) => {
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn decision_model_profile_is_coherent() {
+            $crate::conformance::decision_model::profile_is_coherent(&$harness).await;
+        }
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn decision_model_answers_come_back_in_request_order() {
+            $crate::conformance::decision_model::answers_come_back_in_request_order(&$harness)
+                .await;
+        }
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn decision_model_probabilities_normalise() {
+            $crate::conformance::decision_model::probabilities_normalise(&$harness).await;
+        }
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn decision_model_requests_beyond_the_profile_are_refused_before_sending() {
+            $crate::conformance::decision_model::requests_beyond_the_profile_are_refused_before_sending(
+                &$harness,
+            )
+            .await;
+        }
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn decision_model_blocks_are_outcomes_and_refusals_are_answers() {
+            $crate::conformance::decision_model::blocks_are_outcomes_and_refusals_are_answers(
+                &$harness,
+            )
+            .await;
+        }
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn decision_model_receipts_name_the_request() {
+            $crate::conformance::decision_model::receipts_name_the_request(&$harness).await;
         }
     };
 }
