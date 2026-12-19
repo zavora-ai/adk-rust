@@ -26,8 +26,7 @@ pub(in crate::openai) const PROVIDER: &str = "openai";
 const SETTLED_REASONS: &[&str] = &["steered", "reasoning_deadline_exceeded", "max_messages"];
 
 /// Failure codes of OpenAI's safety stops (OA-D4), which are final.
-pub(in crate::openai) const POLICY_STOP_CODES: &[&str] =
-    &["misalignment_policy_violation", "cyber_policy"];
+pub(in crate::openai) use crate::retry::POLICY_STOP_CODES;
 
 /// Prefix of the ID of an input-item placeholder that carries an item verbatim.
 const RAW_ITEM: &str = "x-adk-raw-item:";

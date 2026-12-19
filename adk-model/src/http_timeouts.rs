@@ -55,6 +55,11 @@ impl Default for HttpTimeouts {
     }
 }
 
+/// The default bound on one attempt of a decision call, from sending the request to reading
+/// the whole reply; the decision backends take another through `with_request_timeout`.
+#[cfg(any(feature = "openai", feature = "gemini-decisions", feature = "systemone"))]
+pub(crate) const DECISION_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[cfg(any(
     feature = "openai",
     feature = "gemini",
