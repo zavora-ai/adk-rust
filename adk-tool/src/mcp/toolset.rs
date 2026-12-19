@@ -18,8 +18,8 @@ use super::schema_limits::McpSchemaLimits;
 use super::task::{McpTaskConfig, TaskError};
 use super::{ConnectionFactory, RefreshConfig, should_refresh_connection};
 use adk_core::{
-    AdkError, ErrorCategory, ErrorComponent, ReadonlyContext, Result, Tool, ToolContext,
-    ToolEffect, Toolset,
+    AdkError, EffectClass, ErrorCategory, ErrorComponent, ReadonlyContext, Result, Tool,
+    ToolContext, ToolEffect, Toolset,
 };
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -419,6 +419,19 @@ fn mcp_tool_effect(annotations: Option<&ToolAnnotations>) -> ToolEffect {
         Some(hints) if hints.read_only_hint == Some(true) => ToolEffect::ReadOnly,
         Some(hints) if hints.idempotent_hint == Some(true) => ToolEffect::Idempotent,
         _ => ToolEffect::NonIdempotent,
+    }
+}
+
+/// The effect class a tool's annotations declare: [`EffectClass::Read`] for `readOnlyHint`,
+/// [`EffectClass::Delete`] for `destructiveHint: true`, and [`EffectClass::Other`], the
+/// gravest, for every other tool, since what it changes is not declared. An unannotated tool
+/// is `Other` even though MCP defaults `destructiveHint` to true, so the default never lowers
+/// a tool from `Other` to `Delete`.
+fn mcp_tool_effect_class(annotations: Option<&ToolAnnotations>) -> EffectClass {
+    match annotations {
+        Some(hints) if hints.read_only_hint == Some(true) => EffectClass::Read,
+        Some(hints) if hints.destructive_hint == Some(true) => EffectClass::Delete,
+        _ => EffectClass::Other,
     }
 }
 
@@ -2846,6 +2859,10 @@ where
         mcp_tool_effect(self.annotations.as_ref())
     }
 
+    fn effect_class(&self) -> EffectClass {
+        mcp_tool_effect_class(self.annotations.as_ref())
+    }
+
     fn annotations(&self) -> Option<&Value> {
         self.annotations_json.as_ref()
     }
@@ -3300,6 +3317,7 @@ mod tests {
                 (
                     tool.name(),
                     tool.effect(),
+                    tool.effect_class(),
                     tool.is_read_only(),
                     tool.is_concurrency_safe(),
                     tool.annotations().cloned(),
@@ -3312,6 +3330,7 @@ mod tests {
                 (
                     "set_thermostat",
                     ToolEffect::Idempotent,
+                    EffectClass::Other,
                     false,
                     true,
                     Some(json!({
@@ -3324,6 +3343,7 @@ mod tests {
                 (
                     "read_temperature",
                     ToolEffect::ReadOnly,
+                    EffectClass::Read,
                     true,
                     true,
                     Some(json!({ "readOnlyHint": true }))
@@ -3331,11 +3351,12 @@ mod tests {
                 (
                     "delete_logs",
                     ToolEffect::NonIdempotent,
+                    EffectClass::Delete,
                     false,
                     false,
                     Some(json!({ "destructiveHint": true })),
                 ),
-                ("plain", ToolEffect::NonIdempotent, false, false, None),
+                ("plain", ToolEffect::NonIdempotent, EffectClass::Other, false, false, None),
             ]
         );
     }

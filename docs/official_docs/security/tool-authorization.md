@@ -94,6 +94,8 @@ The governed path asks a policy through `ToolPolicy::evaluate_call`, which recei
 |-------|-------|
 | `origin` | The called tool's `ToolOrigin`: `source` (`static` for a tool attached to the agent, `mcp:<toolset>` for one an MCP server publishes, `builtin` for a provider-executed tool declared without a `Tool` of its own, `graph:<agent>` for a governed graph node, `realtime` for a native handler registered on a `RealtimeRunner`) and `declaration_digest`, the SHA-256 of its declaration and annotations. `None` when the call was evaluated without its tool |
 | `function_call_id` | The model's ID for the call. `None` for a [built-in tool](#built-in-tools), which is decided before any call exists |
+| `effect_class` | The called tool's `EffectClass` ([Effect Classes](#effect-classes)). The governed path does not set it yet; `None` reads as `other` |
+| `declared_effect` | The `EffectClass` the model declared for the call. The governed path does not set it yet |
 
 The default `evaluate_call` returns `evaluate(request)`, so a policy that implements only
 `evaluate` decides as before. Override `evaluate_call` to bind a decision to the tool's
@@ -132,6 +134,49 @@ impl ToolPolicy for BlockUntrustedServer {
         Some("origin-guard".to_string())
     }
 }
+```
+
+### Effect Classes
+
+`EffectClass` names what a tool does to the world, ordered by gravity, lowest first:
+
+| Class | Meaning | Never auto-allowed |
+|-------|---------|--------------------|
+| `read` | Reads without changing anything | |
+| `write_local` | Changes the user's own data, such as a draft | |
+| `execute` | Runs a program or code | |
+| `schedule_with_others` | Schedules something that involves other people | |
+| `send_external` | Sends something to someone outside | |
+| `publish_public` | Publishes something anyone can see | Yes |
+| `financial` | Moves money | Yes |
+| `delete` | Deletes something | |
+| `system_change` | Changes settings, installed software or accounts | |
+| `other` | Anything else, and every effect nobody declared | |
+
+`Tool::effect_class()` reports a tool's class. The default derives it from `Tool::effect()`:
+`read` for a read-only tool, `other` for every other, so a tool that declares nothing is never
+treated as lighter than it may be. MCP tools report `read` for `readOnlyHint`, `delete` for
+`destructiveHint: true` and `other` otherwise; wrapper toolsets forward their inner tool's
+class. `adk_kernel::drivers::EffectClass` is the same type, so a driver manifest's classes and a
+tool's class compare directly.
+
+A model's declared effect only raises the class. `PolicyCall::effective_effect()` is the graver
+of `effect_class` and `declared_effect`, and `PolicyCall::is_never_auto_allowed()` holds when
+either class is `publish_public` or `financial`, so declaring a graver class never lifts that
+rule from a financial tool.
+
+```rust
+use adk_core::{EffectClass, PolicyCall};
+
+let call = PolicyCall::new().with_effect_class(EffectClass::WriteLocal);
+assert_eq!(
+    call.with_declared_effect(EffectClass::SendExternal).effective_effect(),
+    EffectClass::SendExternal
+);
+assert_eq!(
+    call.with_declared_effect(EffectClass::Read).effective_effect(),
+    EffectClass::WriteLocal
+);
 ```
 
 ### Composing Policies

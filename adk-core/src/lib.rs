@@ -187,6 +187,8 @@ pub mod decision_threshold;
 /// Typed decision turns: structured output over any model, images in, validator-driven
 /// repair, and a receipt for every call.
 pub mod decision_turn;
+/// Effect classes: what a tool does to the world, ordered by gravity.
+pub mod effect;
 pub mod egress;
 /// Unified structured error type and result alias.
 pub mod error;
@@ -355,6 +357,7 @@ pub use decision_turn::{
     DECISION_TURN_REPLAY_UNREADABLE_CODE, DECISION_TURN_TRUNCATED_CODE,
     DECISION_TURN_UNCERTAIN_CODE, DEFAULT_REPAIR_BUDGET, DecisionTurn, Receipted,
 };
+pub use effect::{EffectClass, UnknownEffectClass};
 pub use error::{
     AdkError, ErrorCategory, ErrorComponent, ErrorDetails, ErrorDiagnostics, Result, RetryHint,
     UPSTREAM_EXCERPT_BYTES, json_error_summary, upstream_excerpt,

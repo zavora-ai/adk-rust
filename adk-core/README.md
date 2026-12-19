@@ -121,6 +121,7 @@ impl Tool for GetWeather {
 | `is_concurrency_safe()` | `false` | The call can run beside other calls |
 | `is_agent_delegation()` | `false` | The tool delegates to another agent |
 | `effect()` | `ReadOnly` when `is_read_only()`, else `NonIdempotent` | Governs retries, the action ledger, and `DeclarativePolicy` effect rules |
+| `effect_class()` | `Read` when `effect()` is `ReadOnly`, else `Other` | The `EffectClass` policies decide on; a model's declared effect only raises it (`PolicyCall::effective_effect`) |
 | `timeout_override()` | `None` (the agent's tool timeout) | `Some(None)` removes the timeout; `Some(Some(d))` sets one |
 | `origin()` | `STATIC_TOOL_ORIGIN` (`"static"`) | Where the tool came from; MCP tools report `mcp:{toolset name}` |
 | `annotations()` | `None` | Behaviour annotations the tool's publisher declared |
