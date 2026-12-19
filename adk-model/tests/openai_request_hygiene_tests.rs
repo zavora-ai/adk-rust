@@ -143,13 +143,13 @@ async fn a_chained_gpt_6_3_astra_request_keeps_instructions_and_the_request_tier
 }
 
 #[tokio::test]
-async fn a_model_without_a_capability_row_is_sent_as_before() {
-    let config = OpenAIResponsesConfig::new("test-key", "gpt-4.1-mini");
-    let body = sent_body(config, conversation("gpt-4.1-mini", json!({}))).await;
+async fn a_fine_tune_without_a_capability_row_is_sent_as_before() {
+    let config = OpenAIResponsesConfig::new("test-key", "ft:gpt-6.1-sol:acme:support");
+    let body = sent_body(config, conversation("ft:gpt-6.1-sol:acme:support", json!({}))).await;
     assert_eq!(
         body,
         json!({
-            "model": "gpt-4.1-mini",
+            "model": "ft:gpt-6.1-sol:acme:support",
             "instructions": "Be brief.",
             "input": [
                 user("Hi"),
