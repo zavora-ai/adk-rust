@@ -20,7 +20,7 @@ The table below assigns one stability tier to every public `adk-*` crate in the 
 |-------|------|-------|
 | `adk-core` | **Stable** | Core traits: Agent, Tool, Llm, Session, Event, Content, State |
 | `adk-agent` | **Stable** | Agent implementations: LlmAgent, workflows |
-| `adk-model` | **Stable** | LLM provider facade (Gemini, OpenAI, Anthropic, etc.) |
+| `adk-model` | **Stable** | LLM provider facade (Gemini, OpenAI, Anthropic, etc.); the `gemini-decisions` Google Cloud path is Experimental ([Feature Carve-Outs](#feature-carve-outs)) |
 | `adk-gemini` | **Stable** | Dedicated Gemini client with Studio + Vertex AI backends; the `decisions` Google Cloud path is Experimental ([Feature Carve-Outs](#feature-carve-outs)) |
 | `adk-tool` | **Stable** | Tool system: FunctionTool, MCP integration; `mcp-server` and `code-embedded-python` are Experimental ([Feature Carve-Outs](#feature-carve-outs)) |
 | `adk-runner` | **Stable** | Agent execution runtime with event streaming |
@@ -115,6 +115,7 @@ carve-outs.
 | `adk-tool` | Stable | `mcp-server` | **Experimental** | Publishes the MCP Server Card extension, which is experimental upstream | The Server Card extension is final upstream |
 | `adk-tool` | Stable | `code-embedded-python` | **Experimental** | `MontyPythonCodeTool` runs on `adk-code`'s `embedded-python` | Follows `embedded-python` |
 | `adk-gemini` | Stable | `decisions` with `vertex` (the Google Cloud path) | **Experimental** | Gemini Decisions on Google Cloud is in Preview under Pre-GA terms | The Google Cloud Decisions API leaves Preview |
+| `adk-model` | Stable | `gemini-decisions` on Google Cloud (`GeminiDecisionModel::from_google_cloud_client`) | **Experimental** | Runs on `adk-gemini`'s Experimental Google Cloud Decisions path | Follows that path |
 | `adk-code` | Stable | `embedded-python` | **Experimental** | Runs on the Monty interpreter at `0.0.21`, the base of Experimental `adk-codeact-monty` | Monty reaches a stable release and the executors hold their API for a release |
 | `adk-code` | Stable | `vertex-sandbox` | **Beta** | Calls the Agent Engine `sandboxEnvironments` API at `v1beta1` | The upstream API reaches `v1` |
 | `adk-sandbox` | Stable | `sandbox-windows` | **Beta** | The restricted-token enforcer confines only through `WindowsEnforcer::run_confined` and `spawn_contained`, enforces no network policy, and `probe` reports the generic `sandboxed_command` path unavailable | Network enforcement and the generic path, or one release without breaking changes to the enforcer |

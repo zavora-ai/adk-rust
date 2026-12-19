@@ -74,6 +74,8 @@ azure-ai = ["dep:reqwest"]
 # Decision backends: System One servers, vLLM `/v1/decisions`, and a logprob readout over any
 # OpenAI-compatible chat endpoint.
 systemone = ["dep:reqwest"]
+# `GeminiDecisionModel`: Gemini Decisions as a `DecisionModel`, on AI Studio and Google Cloud.
+gemini-decisions = ["gemini", "adk-gemini/decisions"]
 all-providers = ["gemini", "openai", "anthropic", "deepseek", "ollama", "groq", "muse", "openrouter", "opencode", "bedrock", "azure-ai"]
 
 [dev-dependencies]
