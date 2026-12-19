@@ -14,6 +14,7 @@
 //! })?;
 //! ```
 
+mod async_tools;
 mod azure;
 mod background;
 mod client;

@@ -684,6 +684,51 @@ fn raise_effort_and_add_refunds(history: &mut Vec<Content>) {
 }
 ```
 
+### Async Tools
+
+On a model whose capability row offers async tools (GPT-6 Astra and later), a long-running
+tool — `Tool::is_long_running()` true — runs asynchronously: the model goes on while the tool
+runs, and the result arrives in a later request on the call's original `call_id`.
+
+| Step | Sent |
+|------|------|
+| Declaration | The function tool with `async: true`; a hosted tool is never async |
+| The call in the history | A `function_call` with `async: true` |
+| The tool's immediate answer, a `PendingToolResult` | Nothing, while the call runs |
+| The result, from `Runner::deliver_tool_result` | A `function_call_output` on the original `call_id` |
+
+`LlmAgent` records a long-running tool's immediate answer as an `adk_core::PendingToolResult`
+and the turn goes on. When the work finishes, `Runner::deliver_tool_result` sends the result
+under the call's ID as the session's next message and runs the agent on it; a call whose
+latest answer is not pending fails with `agent.deliver_tool_result.not_pending`. A model
+without async tools receives the long-running tool as an ordinary function tool and the
+immediate answer as its output, as in 3.0.
+
+```rust
+use adk_core::{SessionId, UserId};
+use adk_runner::Runner;
+use futures::StreamExt;
+use serde_json::json;
+
+async fn render_finished(runner: &Runner, call_id: &str, url: &str) -> adk_core::Result<()> {
+    let mut events = runner
+        .deliver_tool_result(
+            UserId::try_from("alice")?,
+            SessionId::try_from("session-1")?,
+            call_id,
+            json!({ "url": url }),
+        )
+        .await?;
+    while let Some(event) = events.next().await {
+        event?;
+    }
+    Ok(())
+}
+```
+
+> **Note:** deliver a result once the run that made the call has finished; a delivery during
+> that run starts a second run on the session.
+
 ### Persistent Reasoning
 
 On GPT-6.3 Astra (beta), `persistent_reasoning: true` in the `openai` extension lets the model

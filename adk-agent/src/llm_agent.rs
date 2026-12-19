@@ -693,7 +693,7 @@ impl ToolSetup {
         let map = tools.iter().map(|tool| (tool.name().to_string(), tool.clone())).collect();
         let mut declarations = tools
             .iter()
-            .map(|tool| (tool.name().to_string(), tool.declaration()))
+            .map(|tool| (tool.name().to_string(), crate::async_tools::declaration(tool.as_ref())))
             .collect::<adk_core::ToolDeclarations>();
         let mut transfer_targets: Vec<String> = if ctx.authoritative_transfer_targets() {
             Vec::new()
@@ -3829,7 +3829,12 @@ impl ToolExecutor<'_> {
                 executed_tool_response = Some(final_function_response.clone());
                 let cause =
                     last_error.as_deref().filter(|_| status != Some(ToolResultStatus::Held));
-                response_content = Some(answer(final_function_response, status, cause));
+                let mut content = answer(final_function_response, status, cause);
+                // A long-running tool's answer says its call is running; the result follows.
+                if status.is_none() && tool.is_long_running() {
+                    crate::async_tools::mark_pending(&mut content, &function_call_id);
+                }
+                response_content = Some(content);
             } else {
                 response_content = Some(not_run(format!("Tool {name} not found"), None));
             }

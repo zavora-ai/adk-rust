@@ -103,6 +103,7 @@
 mod acting_agent_context;
 #[cfg(feature = "ambient")]
 pub mod ambient;
+mod async_tools;
 
 #[cfg(feature = "coding")]
 pub mod coding;
