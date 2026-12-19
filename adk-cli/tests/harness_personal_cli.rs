@@ -41,15 +41,45 @@ fn up_args(kernel: &Path, port: u16) -> Vec<String> {
     .collect()
 }
 
-/// Waits until `up` or `serve` listens and offers Ctrl+C, which then stops it.
-fn wait_listening(port: u16, terminal: &Terminal) {
+/// Waits until `up` or `serve` listens and offers Ctrl+C, which then stops it; `false` when
+/// it exited because another process bound `port` first.
+fn wait_listening(port: u16, terminal: &Terminal) -> bool {
     let started = Instant::now();
-    while TcpStream::connect(("127.0.0.1", port)).is_err()
-        || !terminal.text().contains("Press Ctrl+C to")
-    {
-        assert!(started.elapsed() < common::TIMEOUT, "up did not listen:\n{}", terminal.text());
+    loop {
+        let text = terminal.text();
+        if text.contains("Press Ctrl+C to") && TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return true;
+        }
+        if text.contains("Address already in use") {
+            return false;
+        }
+        assert!(started.elapsed() < common::TIMEOUT, "up did not listen:\n{text}");
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Starts `adk-rust` with the arguments `args` gives for a port, in `cwd`, and waits until it
+/// listens. [`free_port`] frees the port it found, so a test running beside this one can bind
+/// it first; the binary then exits saying so, and starts again on another port.
+fn listening(args: impl Fn(u16) -> Vec<String>, home: &Path, cwd: &Path) -> Terminal {
+    for _ in 0..5 {
+        let port = free_port();
+        let args = args(port);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let terminal = Terminal::spawn_in(&args, home, cwd);
+        if wait_listening(port, &terminal) {
+            return terminal;
+        }
+    }
+    panic!("five ports were taken before adk-rust bound them");
+}
+
+/// The arguments of `serve --preset personal` on `port`.
+fn serve_args(port: u16) -> Vec<String> {
+    ["serve", "--preset", "personal", "--port", &port.to_string(), "--model-script", "[]"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 #[test]
@@ -67,7 +97,7 @@ fn up_with_the_personal_preset_asks_once_and_works_outside_the_repository() {
     first.expect("Daily spending limit — ");
     first.send("\r");
     first.expect("quiet time 22:30–06:30 · daily spending limit $5.00 a day");
-    wait_listening(port, &first);
+    assert!(wait_listening(port, &first), "up did not listen:\n{}", first.text());
     // The kernel's banner names no shell (the port listens before it prints).
     first.expect("· shell none");
     first.send("\x03");
@@ -97,12 +127,8 @@ fn up_with_the_personal_preset_asks_once_and_works_outside_the_repository() {
         std::fs::write(config.join("harness.toml"), "[kernel]\nquiet_hours = \"23:00-06:00\"\n")
             .unwrap();
     }
-    let port = free_port();
-    let args = up_args(&kernel, port);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let mut second = Terminal::spawn_in(&args, home.path(), repo.path());
+    let mut second = listening(|port| up_args(&kernel, port), home.path(), repo.path());
     second.expect("quiet time 23:00–06:00 · daily spending limit $5.00 a day");
-    wait_listening(port, &second);
     second.send("\x03");
     let (_, shown) = second.wait();
     assert!(!shown.contains("Quiet time — "), "asked again:\n{shown}");
@@ -171,12 +197,8 @@ fn a_workspace_file_never_raises_the_first_run_limit() {
             format!("[kernel.quotas]\ndaily_spend_cap_usd = {cap}\n"),
         )
         .unwrap();
-        let port = free_port();
-        let args = up_args(&kernel, port);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mut terminal = Terminal::spawn_in(&args, home.path(), repo.path());
+        let mut terminal = listening(|port| up_args(&kernel, port), home.path(), repo.path());
         terminal.expect(&format!("quiet time 22:00–07:00 · daily spending limit {shown}"));
-        wait_listening(port, &terminal);
         terminal.send("\x03");
         terminal.wait();
     }
@@ -193,11 +215,7 @@ fn the_current_directorys_kernel_config_does_not_stop_the_personal_preset() {
         .unwrap();
     let kernel = home.path().join("k");
     answered(&kernel);
-    let port = free_port();
-    let args = up_args(&kernel, port);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let mut terminal = Terminal::spawn_in(&args, home.path(), repo.path());
-    wait_listening(port, &terminal);
+    let mut terminal = listening(|port| up_args(&kernel, port), home.path(), repo.path());
     terminal.send("\x03");
     terminal.wait();
 
@@ -245,17 +263,11 @@ fn serve_with_the_personal_preset_shows_both_limits() {
     for config in config_dirs(home.path()) {
         answered(&config);
     }
-    let port = free_port();
-    let mut terminal = Terminal::spawn_in(
-        &["serve", "--preset", "personal", "--port", &port.to_string(), "--model-script", "[]"],
-        home.path(),
-        repo.path(),
-    );
+    let mut terminal = listening(serve_args, home.path(), repo.path());
     terminal.expect("Quiet time: 22:00–07:00 (kept by adk-rust up)");
     terminal.expect("Spending: daily spending limit $5.00 a day (kept by adk-rust up)");
     // Wave 2 review finding 4: its banner names no shell.
     terminal.expect("· shell none");
-    wait_listening(port, &terminal);
     terminal.send("\x03");
     terminal.wait();
 }
@@ -265,14 +277,8 @@ fn serve_with_the_personal_preset_shows_both_limits() {
 #[test]
 fn serve_reads_the_kernel_home_and_starts_despite_a_kernel_error() {
     let serve = |home: &Path, repo: &Path, shown: &str| {
-        let port = free_port();
-        let mut terminal = Terminal::spawn_in(
-            &["serve", "--preset", "personal", "--port", &port.to_string(), "--model-script", "[]"],
-            home,
-            repo,
-        );
+        let mut terminal = listening(serve_args, home, repo);
         terminal.expect(&format!("Spending: daily spending limit {shown} (kept by adk-rust up)"));
-        wait_listening(port, &terminal);
         terminal.send("\x03");
         let (_, text) = terminal.wait();
         assert!(!text.contains("Daily spending limit —"), "asked again: {text}");
@@ -336,12 +342,8 @@ fn up_with_its_own_home_says_where_the_other_commands_read() {
     let repo = repository();
     let kernel = home.path().join("k");
     answered(&kernel);
-    let port = free_port();
-    let args = up_args(&kernel, port);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let mut terminal = Terminal::spawn_in(&args, home.path(), repo.path());
+    let mut terminal = listening(|port| up_args(&kernel, port), home.path(), repo.path());
     terminal.expect("is this kernel's alone");
-    wait_listening(port, &terminal);
     terminal.send("\x03");
     terminal.wait();
 
@@ -354,11 +356,7 @@ fn up_with_its_own_home_says_where_the_other_commands_read() {
         )
         .unwrap();
     }
-    let port = free_port();
-    let args = up_args(&kernel, port);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let mut terminal = Terminal::spawn_in(&args, home.path(), repo.path());
-    wait_listening(port, &terminal);
+    let mut terminal = listening(|port| up_args(&kernel, port), home.path(), repo.path());
     terminal.send("\x03");
     let (_, shown) = terminal.wait();
     assert!(!shown.contains("is this kernel's alone"), "{shown}");
