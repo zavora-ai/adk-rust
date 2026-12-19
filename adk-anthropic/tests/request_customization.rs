@@ -200,6 +200,27 @@ async fn fallback_stream_decodes_handoff_markers() {
 }
 
 #[tokio::test]
+async fn budget_thinking_sends_temperature_one_only_before_2026_10_21() {
+    for (version, temperature) in
+        [("2023-06-01", Some(serde_json::json!(1.0))), ("2026-10-21", None)]
+    {
+        let (base_url, server) = serve_once("application/json", STANDARD_RESPONSE).await;
+        let client = Anthropic::new(Some("test-key".to_string()))
+            .unwrap()
+            .with_api_version(version)
+            .unwrap()
+            .with_base_url(base_url)
+            .unwrap();
+        let params = MessageCreateParams::simple("hello", KnownModel::ClaudeHaiku45)
+            .with_thinking(adk_anthropic::ThinkingConfig::enabled(1024));
+        client.send(params).await.unwrap();
+
+        let body = request_body(&server.await.unwrap());
+        assert_eq!(body.get("temperature").cloned(), temperature, "{version}");
+    }
+}
+
+#[tokio::test]
 async fn a_raw_body_reaches_the_wire_unchanged_and_returns_the_typed_message() {
     let (base_url, server) = serve_once("application/json", STANDARD_RESPONSE).await;
     let client =

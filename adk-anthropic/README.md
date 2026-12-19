@@ -228,6 +228,9 @@ fn main() -> Result<(), adk_anthropic::Error> {
 | Unknown SSE event type | Logged at `debug` and surfaced as `MessageStreamEvent::Unknown` with its JSON payload |
 | Unknown content block, delta, or stop reason | Deserialized to `ContentBlock::Unknown`, `ContentBlockDelta::Unknown`, or `StopReason::Unknown` with the raw value; the message still parses |
 | Request validation | Text is capped at 1 MB per message and 100 KB for the system prompt; base64 images at 5 MB and PDFs at 32 MB each; base64 media plus text at 128 MB per request on `api.anthropic.com` and 32 MB on any other base URL |
+| Retries | Up to `with_max_retries` (default 3) for 408, 409, 429, 5xx, timeouts and connection failures; an error response's `x-should-retry: true` or `false` overrides the status |
+| Long server delays | A `retry-after` longer than `with_max_retry_after` (default 60 seconds) returns the error, with `Error::retry_after()`, instead of waiting |
+| API version `2026-10-21` and later | Budget thinking (`ThinkingConfig::Enabled`) is sent without the `temperature: 1.0` earlier versions take, since these versions reject sampling parameters on every model |
 
 ```rust
 use std::time::Duration;

@@ -45,6 +45,8 @@ pub struct AnthropicClient {
     pub(super) max_tokens: u32,
     retry_config: RetryConfig,
     request_adapter: Option<RequestAdapter>,
+    /// Supplies a fresh bearer token before each attempt, when set.
+    pub(super) token_provider: Option<Arc<dyn super::credentials::AnthropicTokenProvider>>,
     /// Latest rate-limit information from the most recent API response.
     latest_rate_limit: Arc<RwLock<RateLimitInfo>>,
     /// The tools each conversation started with, for inline tool changes.
@@ -275,6 +277,9 @@ impl AnthropicClient {
                 config.request_timeout_secs.unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECS),
             ))
             .map_err(|e| AdkError::model(format!("Failed to create Anthropic client: {e}")))?;
+        if let Some(version) = &config.api_version {
+            client = client.with_api_version(version.clone()).map_err(convert_anthropic_error)?;
+        }
 
         Ok(Self {
             client,
@@ -285,6 +290,7 @@ impl AnthropicClient {
             config,
             retry_config: RetryConfig::default(),
             request_adapter: None,
+            token_provider: None,
             latest_rate_limit: Arc::new(RwLock::new(RateLimitInfo::default())),
             tool_ledgers: Arc::default(),
             threads: Arc::default(),
@@ -294,6 +300,106 @@ impl AnthropicClient {
     /// Create a client with just an API key (uses default model).
     pub fn from_api_key(api_key: impl Into<String>) -> Result<Self, AdkError> {
         Self::new(AnthropicConfig::new(api_key, crate::catalog::ANTHROPIC_DEFAULT))
+    }
+
+    /// Creates a client for `model` from the environment: `ANTHROPIC_API_KEY` when set,
+    /// otherwise `ANTHROPIC_AUTH_TOKEN`, sent as `Authorization: Bearer <token>`.
+    ///
+    /// `ANTHROPIC_BASE_URL` sets the endpoint, as for [`AnthropicClient::new`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InvalidInput` error with code `model.anthropic.missing_credentials` when
+    /// neither variable holds a value, and the errors of [`AnthropicClient::new`].
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_model::anthropic::AnthropicClient;
+    ///
+    /// let client = AnthropicClient::from_env("claude-sonnet-5-5")?;
+    /// # let _ = client;
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// ```
+    pub fn from_env(model: impl Into<String>) -> Result<Self, AdkError> {
+        let read = |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
+        if let Some(api_key) = read("ANTHROPIC_API_KEY") {
+            return Self::new(AnthropicConfig::new(api_key, model));
+        }
+        let Some(token) = read("ANTHROPIC_AUTH_TOKEN") else {
+            return Err(AdkError::new(
+                ErrorComponent::Model,
+                ErrorCategory::InvalidInput,
+                "model.anthropic.missing_credentials",
+                "neither ANTHROPIC_API_KEY nor ANTHROPIC_AUTH_TOKEN is set; set one, or pass \
+                 a key to AnthropicConfig::new",
+            )
+            .with_provider("anthropic"));
+        };
+        Self::new(AnthropicConfig::new(String::new(), model))?.with_auth_token(token)
+    }
+
+    /// Authenticates with a bearer token in place of the API key.
+    ///
+    /// Requests carry `Authorization: Bearer <token>` and no `x-api-key`. For a token that
+    /// expires, use [`with_token_provider`](Self::with_token_provider).
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InvalidInput` error when the token is empty or is not a valid header value.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_model::anthropic::{AnthropicClient, AnthropicConfig};
+    ///
+    /// let client = AnthropicClient::new(AnthropicConfig::new("", "claude-sonnet-5-5"))?
+    ///     .with_auth_token("oauth-access-token")?;
+    /// # let _ = client;
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// ```
+    pub fn with_auth_token(mut self, token: impl Into<String>) -> Result<Self, AdkError> {
+        self.client = self.client.with_auth_token(token).map_err(convert_anthropic_error)?;
+        Ok(self)
+    }
+
+    /// Asks `provider` for a bearer token before every HTTP attempt, retries included.
+    ///
+    /// Each Messages request, token count and prewarm then carries
+    /// `Authorization: Bearer <token>` in place of the API key. A request adapter runs after
+    /// the token is set and can still replace it. [`inner`](Self::inner) keeps the client's
+    /// own credentials.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use adk_core::AdkError;
+    /// use adk_model::anthropic::{AnthropicClient, AnthropicConfig, AnthropicTokenProvider};
+    /// use async_trait::async_trait;
+    ///
+    /// struct Fixed;
+    ///
+    /// #[async_trait]
+    /// impl AnthropicTokenProvider for Fixed {
+    ///     async fn token(&self) -> Result<String, AdkError> {
+    ///         Ok("oauth-access-token".to_string())
+    ///     }
+    /// }
+    ///
+    /// let client = AnthropicClient::new(AnthropicConfig::new("", "claude-sonnet-5-5"))?
+    ///     .with_token_provider(Arc::new(Fixed));
+    /// # let _ = client;
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// ```
+    #[must_use]
+    pub fn with_token_provider(
+        mut self,
+        provider: Arc<dyn super::credentials::AnthropicTokenProvider>,
+    ) -> Self {
+        self.token_provider = Some(provider);
+        self
     }
 
     /// Access the underlying `adk_anthropic::Anthropic` HTTP client.
@@ -335,6 +441,12 @@ impl AnthropicClient {
     /// ```
     #[must_use]
     pub fn with_default_headers(mut self, headers: adk_anthropic::HeaderMap) -> Self {
+        // The sampling guard reads the version the client sends.
+        if let Some(version) =
+            headers.get("anthropic-version").and_then(|value| value.to_str().ok())
+        {
+            self.config.api_version = Some(version.to_string());
+        }
         self.client = self.client.with_default_headers(headers);
         self
     }
@@ -520,6 +632,33 @@ impl AnthropicClient {
                 .with_provider("anthropic"));
             }
         }
+        // From `2026-10-21` the API rejects sampling parameters on every model.
+        let version_rejects_sampling =
+            anthropic_config.api_version.as_deref().map(str::trim).is_some_and(|version| {
+                let bytes = version.as_bytes();
+                bytes.len() == 10
+                    && bytes.iter().enumerate().all(|(index, byte)| match index {
+                        4 | 7 => *byte == b'-',
+                        _ => byte.is_ascii_digit(),
+                    })
+                    && version >= "2026-10-21"
+            });
+        if version_rejects_sampling
+            && request.config.as_ref().is_some_and(|config| {
+                config.temperature.is_some() || config.top_p.is_some() || config.top_k.is_some()
+            })
+        {
+            let version = anthropic_config.api_version.as_deref().unwrap_or_default();
+            return Err(AdkError::new(
+                ErrorComponent::Model,
+                ErrorCategory::InvalidInput,
+                "model.anthropic.sampling_unsupported",
+                format!(
+                    "anthropic-version {version} rejects temperature, top_p and top_k on every model; remove the sampling parameters, or set an earlier version with AnthropicConfig::with_api_version"
+                ),
+            )
+            .with_provider("anthropic"));
+        }
         if anthropic_config.fast_mode && !Self::supports_fast_mode(model) {
             return Err(AdkError::new(
                 ErrorComponent::Model,
@@ -619,7 +758,7 @@ impl AnthropicClient {
         let (thinking, effort) = Self::request_posture(model, request, anthropic_config);
 
         // Requirement 7.3: Force temperature to 1.0 when thinking is enabled
-        let temperature = if Self::rejects_sampling(model) {
+        let temperature = if Self::rejects_sampling(model) || version_rejects_sampling {
             None
         } else if thinking.is_some() {
             Some(1.0)
@@ -1129,7 +1268,11 @@ impl Llm for AnthropicClient {
     /// Opens the pooled connections of the request and stream clients with a `GET
     /// /v1/models` each; no tokens are spent.
     async fn prewarm(&self) -> Result<(), AdkError> {
-        self.inner().prewarm().await.map_err(convert_anthropic_error)
+        super::credentials::authorize(&self.client, self.token_provider.as_deref())
+            .await?
+            .prewarm()
+            .await
+            .map_err(convert_anthropic_error)
     }
 
     #[tracing::instrument(
@@ -1160,6 +1303,7 @@ impl Llm for AnthropicClient {
         let request_for_retry = request.clone();
         let anthropic_config = self.config.clone();
         let request_adapter = self.request_adapter.clone();
+        let token_provider = self.token_provider.clone();
         let tool_ledgers = self.inline_tool_ledgers();
         let threads = self.thread_store();
 
@@ -1172,11 +1316,14 @@ impl Llm for AnthropicClient {
                     let request = request_for_retry.clone();
                     let cfg = &anthropic_config;
                     let adapter = request_adapter.as_ref();
+                    let provider = token_provider.as_deref();
                     let ledgers = tool_ledgers.as_deref();
                     let threads = threads.as_deref();
                     async move {
                         let mut params = Self::build_message_params(model_ref, max_tokens, &request, cfg)?;
                         let unmodelled_tools = Self::built_in_tools(&request)?.1;
+                        let client = super::credentials::authorize(client_ref, provider).await?;
+                        let client_ref = client.as_ref();
                         params.stream = true;
                         let forms = super::toolsets::ToolsetForms::of(params.tools.as_deref().unwrap_or_default());
                         if let Some(ledgers) = ledgers {
@@ -1234,11 +1381,14 @@ impl Llm for AnthropicClient {
                     let request = request_for_retry.clone();
                     let cfg = &anthropic_config;
                     let adapter = request_adapter.as_ref();
+                    let provider = token_provider.as_deref();
                     let ledgers = tool_ledgers.as_deref();
                     let threads = threads.as_deref();
                     async move {
                         let mut params = Self::build_message_params(model_ref, max_tokens, &request, cfg)?;
                         let unmodelled_tools = Self::built_in_tools(&request)?.1;
+                        let client = super::credentials::authorize(client_ref, provider).await?;
+                        let client_ref = client.as_ref();
                         let forms = super::toolsets::ToolsetForms::of(params.tools.as_deref().unwrap_or_default());
                         // A compaction request remembers its tools for the conversation that
                         // continues from the summary.
@@ -1638,6 +1788,56 @@ mod tests {
         assert!(native("claude-haiku-4-5", None).is_none());
         assert!(native("claude-sonnet-5-5", Some("https://api.anthropic.com")).is_some());
         assert!(native("claude-sonnet-5-5", Some("https://api.deepseek.com/anthropic")).is_none());
+    }
+
+    #[test]
+    fn api_version_2026_10_21_refuses_sampling_on_every_model() {
+        let mut request = make_request(vec![Content::new("user").with_text("hello")]);
+        request.config =
+            Some(GenerateContentConfig { temperature: Some(0.5), ..Default::default() });
+        let current = AnthropicConfig::default().with_api_version("2026-10-21");
+
+        let error =
+            AnthropicClient::build_message_params("claude-haiku-4-5", 4096, &request, &current)
+                .expect_err("2026-10-21 rejects sampling on every model");
+        assert_eq!(error.code, "model.anthropic.sampling_unsupported");
+        assert_eq!(error.category, ErrorCategory::InvalidInput);
+
+        for version in ["2023-06-01", "fixture-version"] {
+            let params = AnthropicClient::build_message_params(
+                "claude-haiku-4-5",
+                4096,
+                &request,
+                &AnthropicConfig::default().with_api_version(version),
+            )
+            .expect("earlier versions take sampling on Claude Haiku 4.5");
+            assert_eq!(params.temperature, Some(0.5), "{version}");
+        }
+
+        // Budget thinking otherwise sends temperature 1.0; this version takes none.
+        let request = make_request(vec![Content::new("user").with_text("hello")]);
+        let thinking =
+            current.with_thinking_mode(super::super::ThinkingMode::Enabled { budget_tokens: 1024 });
+        let params =
+            AnthropicClient::build_message_params("claude-haiku-4-5", 4096, &request, &thinking)
+                .unwrap();
+        assert_eq!(params.temperature, None);
+    }
+
+    #[test]
+    fn the_configured_api_version_reaches_the_client_and_its_header_reaches_the_guard() {
+        let client = AnthropicClient::new(
+            AnthropicConfig::new("test-key", "claude-haiku-4-5").with_api_version("2026-10-21"),
+        )
+        .unwrap();
+        assert_eq!(client.inner().default_headers_for_request()["anthropic-version"], "2026-10-21");
+
+        let mut headers = adk_anthropic::HeaderMap::new();
+        headers.insert("anthropic-version", adk_anthropic::HeaderValue::from_static("2026-10-21"));
+        let client = AnthropicClient::new(AnthropicConfig::new("test-key", "claude-haiku-4-5"))
+            .unwrap()
+            .with_default_headers(headers);
+        assert_eq!(client.anthropic_config().api_version.as_deref(), Some("2026-10-21"));
     }
 
     #[test]

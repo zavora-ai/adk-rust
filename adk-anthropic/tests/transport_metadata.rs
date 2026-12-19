@@ -242,3 +242,65 @@ async fn returns_long_delays_without_retrying() {
         }
     }
 }
+
+const FIXTURE_FAILURE: &str = r#"{"error":{"type":"api_error","message":"Fixture failure"}}"#;
+
+#[tokio::test]
+async fn x_should_retry_overrides_the_status() {
+    // `false` stops a status that is otherwise retried.
+    let (url, requests) =
+        endpoint_responding(503, "X-Should-Retry: false\r\n".to_string(), FIXTURE_FAILURE).await;
+    let client = Anthropic::new_with_base_url("fixture-key", url).unwrap().with_max_retries(2);
+    let error = client
+        .send(MessageCreateParams::simple("Hello", KnownModel::ClaudeSonnet46))
+        .await
+        .unwrap_err();
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert_eq!(error.status_code(), Some(503));
+
+    // `true` retries a status that otherwise is not.
+    let (url, requests) =
+        endpoint_responding(400, "X-Should-Retry: true\r\n".to_string(), FIXTURE_FAILURE).await;
+    let client = Anthropic::new_with_base_url("fixture-key", url).unwrap().with_max_retries(2);
+    let error = client
+        .send(MessageCreateParams::simple("Hello", KnownModel::ClaudeSonnet46))
+        .await
+        .unwrap_err();
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    assert_eq!(error.status_code(), Some(400));
+
+    // Any other value leaves the decision to the status.
+    let (url, requests) =
+        endpoint_responding(400, "X-Should-Retry: maybe\r\n".to_string(), FIXTURE_FAILURE).await;
+    let client = Anthropic::new_with_base_url("fixture-key", url).unwrap().with_max_retries(2);
+    client
+        .send(MessageCreateParams::simple("Hello", KnownModel::ClaudeSonnet46))
+        .await
+        .unwrap_err();
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn the_retry_after_cap_is_configurable() {
+    // Under the default 60-second cap a one-second delay is waited for and retried.
+    let (url, requests) = endpoint_with_count(503, "1").await;
+    let client = Anthropic::new_with_base_url("fixture-key", url).unwrap().with_max_retries(1);
+    client
+        .send(MessageCreateParams::simple("Hello", KnownModel::ClaudeSonnet46))
+        .await
+        .unwrap_err();
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+    // A lower cap returns the error at once, with the delay.
+    let (url, requests) = endpoint_with_count(503, "1").await;
+    let client = Anthropic::new_with_base_url("fixture-key", url)
+        .unwrap()
+        .with_max_retries(1)
+        .with_max_retry_after(Duration::ZERO);
+    let error = client
+        .send(MessageCreateParams::simple("Hello", KnownModel::ClaudeSonnet46))
+        .await
+        .unwrap_err();
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert_eq!(error.retry_after(), Some(1));
+}

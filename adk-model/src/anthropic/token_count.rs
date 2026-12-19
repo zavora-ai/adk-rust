@@ -62,8 +62,11 @@ impl AnthropicClient {
             count_params = count_params.with_thinking(thinking);
         }
 
-        let result =
-            self.client.count_tokens(count_params).await.map_err(convert_anthropic_error)?;
+        let result = super::credentials::authorize(&self.client, self.token_provider.as_deref())
+            .await?
+            .count_tokens(count_params)
+            .await
+            .map_err(convert_anthropic_error)?;
 
         Ok(TokenCount { input_tokens: result.input_tokens })
     }

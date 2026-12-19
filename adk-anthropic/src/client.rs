@@ -90,6 +90,36 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 /// also let an unreachable host hold a request for minutes.
 const MAX_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const SERVER_FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+/// The longest `retry-after` delay a retry waits for unless
+/// [`Anthropic::with_max_retry_after`] sets another.
+const DEFAULT_MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// The first API version that rejects `temperature`, `top_p` and `top_k` on every model.
+const SAMPLING_REMOVED_VERSION: &str = "2026-10-21";
+
+tokio::task_local! {
+    /// The `x-should-retry` header of the error response an attempt of
+    /// [`Anthropic::retry_with_backoff`] read: `true` retries, `false` does not, and its
+    /// absence leaves the decision to the status.
+    static SHOULD_RETRY: std::cell::Cell<Option<bool>>;
+}
+
+/// Whether `headers` select an API version that rejects sampling parameters on every model.
+/// Only a `YYYY-MM-DD` version is compared.
+fn version_rejects_sampling(headers: &HeaderMap) -> bool {
+    headers
+        .get("anthropic-version")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|version| {
+            let bytes = version.as_bytes();
+            bytes.len() == 10
+                && bytes.iter().enumerate().all(|(index, byte)| match index {
+                    4 | 7 => *byte == b'-',
+                    _ => byte.is_ascii_digit(),
+                })
+                && version >= SAMPLING_REMOVED_VERSION
+        })
+}
 /// Opt-in named when a base URL given in code is rejected for plain HTTP.
 const CODE_INSECURE_HTTP_OPT_IN: &str =
     "call `allow_insecure_http()` on the client before setting the base URL";
@@ -128,6 +158,8 @@ pub struct Anthropic {
     allow_insecure_http: bool,
     /// Whether every HTTP error response is returned as `Error::Api`.
     detailed_errors: bool,
+    /// The longest `retry-after` delay a retry waits for; a longer one returns the error.
+    max_retry_after: Duration,
 }
 
 impl std::fmt::Debug for Anthropic {
@@ -145,6 +177,7 @@ impl std::fmt::Debug for Anthropic {
             .field("cached_headers", &self.cached_headers)
             .field("allow_insecure_http", &self.allow_insecure_http)
             .field("detailed_errors", &self.detailed_errors)
+            .field("max_retry_after", &self.max_retry_after)
             .finish()
     }
 }
@@ -355,6 +388,7 @@ impl Anthropic {
             cached_headers,
             allow_insecure_http: false,
             detailed_errors: false,
+            max_retry_after: DEFAULT_MAX_RETRY_AFTER,
         })
     }
 
@@ -619,6 +653,28 @@ impl Anthropic {
         self
     }
 
+    /// Sets the longest `retry-after` delay a retry waits for (default 60 seconds).
+    ///
+    /// When a retryable error response asks for a longer delay, the client returns the error
+    /// instead of waiting, and [`Error::retry_after`] carries the delay.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use adk_anthropic::Anthropic;
+    ///
+    /// let client = Anthropic::new(Some("placeholder-api-key".to_string()))?
+    ///     .with_max_retry_after(Duration::from_secs(300));
+    /// # let _ = client;
+    /// # Ok::<(), adk_anthropic::Error>(())
+    /// ```
+    #[must_use]
+    pub fn with_max_retry_after(mut self, max_retry_after: Duration) -> Self {
+        self.max_retry_after = max_retry_after;
+        self
+    }
+
     /// Returns every HTTP error response as [`Error::Api`] when `detailed` is true.
     ///
     /// By default a response is mapped by status to `BadRequest`, `Authentication`,
@@ -799,7 +855,10 @@ impl Anthropic {
         format!("{}/v1/{}", base, endpoint)
     }
 
-    /// Retry wrapper that implements exponential backoff with header-based retry-after
+    /// Retry wrapper that implements exponential backoff with header-based retry-after.
+    ///
+    /// An error response's `x-should-retry` header decides whether it is retried; without
+    /// the header, [`Error::is_retryable`] decides.
     async fn retry_with_backoff<F, Fut, T>(&self, operation: F) -> Result<T>
     where
         F: Fn() -> Fut,
@@ -809,11 +868,16 @@ impl Anthropic {
         let mut last_error = None;
 
         for attempt in 0..=self.max_retries {
-            match operation().await {
+            let (result, should_retry) = SHOULD_RETRY
+                .scope(std::cell::Cell::new(None), async {
+                    let result = operation().await;
+                    (result, SHOULD_RETRY.with(std::cell::Cell::get))
+                })
+                .await;
+            match result {
                 Ok(result) => return Ok(result),
                 Err(error) => {
-                    // Check if error is retryable
-                    if !error.is_retryable() {
+                    if !should_retry.unwrap_or_else(|| error.is_retryable()) {
                         return Err(error);
                     }
 
@@ -824,7 +888,10 @@ impl Anthropic {
                     }
 
                     // Return the original error rather than retrying before a long server delay.
-                    if error.retry_after().is_some_and(|seconds| seconds > 60) {
+                    if error
+                        .retry_after()
+                        .is_some_and(|seconds| Duration::from_secs(seconds) > self.max_retry_after)
+                    {
                         return Err(error);
                     }
 
@@ -870,6 +937,18 @@ impl Anthropic {
             .get("retry-after")
             .and_then(|val| val.to_str().ok())
             .and_then(retry_after);
+
+        let should_retry = response
+            .headers()
+            .get("x-should-retry")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| match value.trim() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            });
+        // Outside `retry_with_backoff` there is no attempt to inform.
+        let _ = SHOULD_RETRY.try_with(|slot| slot.set(should_retry));
 
         // Try to parse error response body
         #[derive(Deserialize)]
@@ -1170,15 +1249,17 @@ impl Anthropic {
         // Ensure stream is disabled
         params.stream = false;
 
-        // Task 8.1: When thinking is Enabled, force temperature to 1.0
-        if matches!(params.thinking, Some(ThinkingConfig::Enabled { .. })) {
-            params.temperature = Some(1.0);
-        }
-
         let headers = match replacement_headers {
             Some(headers) => headers,
             None => self.message_headers(&params, &[], false)?,
         };
+
+        // Budget thinking takes temperature 1.0, except under a version that takes none.
+        if matches!(params.thinking, Some(ThinkingConfig::Enabled { .. }))
+            && !version_rejects_sampling(&headers)
+        {
+            params.temperature = Some(1.0);
+        }
 
         let result = self
             .retry_with_backoff(|| async {
@@ -1276,15 +1357,17 @@ impl Anthropic {
         let mut params = params.clone();
         params.stream = true;
 
-        // Task 8.1: When thinking is Enabled, force temperature to 1.0
-        if matches!(params.thinking, Some(ThinkingConfig::Enabled { .. })) {
-            params.temperature = Some(1.0);
-        }
-
         let headers = match replacement_headers {
             Some(headers) => headers,
             None => self.message_headers(&params, &[], true)?,
         };
+
+        // Budget thinking takes temperature 1.0, except under a version that takes none.
+        if matches!(params.thinking, Some(ThinkingConfig::Enabled { .. }))
+            && !version_rejects_sampling(&headers)
+        {
+            params.temperature = Some(1.0);
+        }
 
         let response = self
             .retry_with_backoff(|| async {
@@ -1639,10 +1722,12 @@ impl Anthropic {
         }
 
         request.params.stream = false;
-        if matches!(request.params.thinking, Some(ThinkingConfig::Enabled { .. })) {
+        let headers = self.message_headers(&request.params, &[SERVER_FALLBACK_BETA], false)?;
+        if matches!(request.params.thinking, Some(ThinkingConfig::Enabled { .. }))
+            && !version_rejects_sampling(&headers)
+        {
             request.params.temperature = Some(1.0);
         }
-        let headers = self.message_headers(&request.params, &[SERVER_FALLBACK_BETA], false)?;
         let result = self
             .retry_with_backoff(|| async {
                 let url = self.build_url("messages");
@@ -1677,10 +1762,12 @@ impl Anthropic {
 
         let mut request = request.clone();
         request.params.stream = true;
-        if matches!(request.params.thinking, Some(ThinkingConfig::Enabled { .. })) {
+        let headers = self.message_headers(&request.params, &[SERVER_FALLBACK_BETA], true)?;
+        if matches!(request.params.thinking, Some(ThinkingConfig::Enabled { .. }))
+            && !version_rejects_sampling(&headers)
+        {
             request.params.temperature = Some(1.0);
         }
-        let headers = self.message_headers(&request.params, &[SERVER_FALLBACK_BETA], true)?;
         let response = self
             .retry_with_backoff(|| async {
                 let url = self.build_url("messages");
@@ -2247,6 +2334,7 @@ mod tests {
             cached_headers: Arc::new(HeaderMap::new()),
             allow_insecure_http: false,
             detailed_errors: false,
+            max_retry_after: DEFAULT_MAX_RETRY_AFTER,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));
@@ -2286,6 +2374,7 @@ mod tests {
             cached_headers: Arc::new(HeaderMap::new()),
             allow_insecure_http: false,
             detailed_errors: false,
+            max_retry_after: DEFAULT_MAX_RETRY_AFTER,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));
@@ -2323,6 +2412,7 @@ mod tests {
             cached_headers: Arc::new(HeaderMap::new()),
             allow_insecure_http: false,
             detailed_errors: false,
+            max_retry_after: DEFAULT_MAX_RETRY_AFTER,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));
@@ -2361,6 +2451,7 @@ mod tests {
             cached_headers: Arc::new(HeaderMap::new()),
             allow_insecure_http: false,
             detailed_errors: false,
+            max_retry_after: DEFAULT_MAX_RETRY_AFTER,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));
@@ -2902,6 +2993,7 @@ mod tests {
             cached_headers: Arc::new(HeaderMap::new()),
             allow_insecure_http: false,
             detailed_errors: false,
+            max_retry_after: DEFAULT_MAX_RETRY_AFTER,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));

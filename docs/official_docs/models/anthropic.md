@@ -79,6 +79,42 @@ fn build() -> Result<AnthropicClient, Box<dyn std::error::Error>> {
 of every request, and leaves the conversation's first user message a user message. See
 [Model Providers](./providers.md#anthropic) for the request defaults and a complete agent.
 
+### Credentials
+
+| Source | Method | Sends |
+|--------|--------|-------|
+| API key | `AnthropicConfig::new(api_key, model)` | `x-api-key` |
+| Fixed bearer token | `AnthropicClient::with_auth_token(token)` | `Authorization: Bearer <token>`, no `x-api-key` |
+| Environment | `AnthropicClient::from_env(model)` | `ANTHROPIC_API_KEY` when set, otherwise `ANTHROPIC_AUTH_TOKEN` as a bearer token; neither fails with `model.anthropic.missing_credentials` |
+| Expiring token | `AnthropicClient::with_token_provider(provider)` | The token an `AnthropicTokenProvider` returns before every attempt, retries included; the provider's error fails the request before sending |
+
+```rust
+use std::sync::Arc;
+
+use adk_core::AdkError;
+use adk_model::anthropic::{AnthropicClient, AnthropicConfig, AnthropicTokenProvider};
+use async_trait::async_trait;
+use tokio::sync::RwLock;
+
+struct Refreshing {
+    current: RwLock<String>,
+}
+
+#[async_trait]
+impl AnthropicTokenProvider for Refreshing {
+    async fn token(&self) -> Result<String, AdkError> {
+        // Refresh here when the cached token nears expiry.
+        Ok(self.current.read().await.clone())
+    }
+}
+
+fn build(token: String) -> Result<AnthropicClient, AdkError> {
+    let provider = Refreshing { current: RwLock::new(token) };
+    Ok(AnthropicClient::new(AnthropicConfig::new("", "claude-sonnet-5-5"))?
+        .with_token_provider(Arc::new(provider)))
+}
+```
+
 ## Custom base URL (gateways, proxies, compatible endpoints)
 
 Point the client at a different endpoint to route through a corporate proxy or a
@@ -269,7 +305,7 @@ path; an entry with neither a string `type` nor a string `name` still fails with
 
 | Behaviour | Rule |
 |-----------|------|
-| Retries | `AnthropicClient` sets the SDK's own retries to zero; `RetryConfig` on the `adk-model` client is the only retry policy |
+| Retries | `AnthropicClient` sets the SDK's own retries to zero; `RetryConfig` on the `adk-model` client is the only retry policy. On the `adk-anthropic` client, an error response's `x-should-retry` header overrides the status, and `with_max_retry_after` (default 60 seconds) is the longest `retry-after` a retry waits for |
 | Redirects | The client returns a 3xx response as an error instead of following it |
 | Stream end | A stream must end with `message_stop` and a stop reason; otherwise it fails |
 | Final snapshot | The last streamed response carries the complete message with `provider_metadata.content_complete` set to `true`; replace the earlier text and thinking deltas with it |
@@ -282,6 +318,7 @@ path; an entry with neither a string `type` nor a string `name` still fails with
 | Tool errors | A `tool_result` is sent with `is_error: true` when the agent answered the call as `refused`, `not_run` or `failed` ([tool result status](../tools/function-tools.md#tool-result-status)); a tool's own result, including one with an `error` field, is sent without it |
 | Generation config | `stop_sequences` is sent; `seed`, `frequency_penalty`, `presence_penalty`, and `top_logprobs` fail with `model.unsupported_config` |
 | Claude 5 and Opus 4.7/4.8 sampling | For `claude-opus-5*`, `claude-sonnet-5*`, `claude-haiku-5*`, `claude-fable-5*`, `claude-mythos-5*`, `claude-mythos-preview`, `claude-opus-4-8`, and `claude-opus-4-7`, a request with `temperature`, `top_p`, or `top_k` fails with `model.anthropic.claude5_sampling_unsupported`, and `ThinkingMode::Enabled` with `model.anthropic.claude5_manual_thinking_unsupported`, before anything is sent |
+| API version `2026-10-21` and later | `AnthropicConfig::with_api_version`, or an `anthropic-version` header given to `with_default_headers`, sets the version; from `2026-10-21` a request with `temperature`, `top_p`, or `top_k` fails on every model with `model.anthropic.sampling_unsupported` before anything is sent, and budget thinking is sent without `temperature`. The default version stays `2023-06-01` |
 | Platform model IDs | A platform-prefixed ID such as `anthropic.claude-sonnet-5-5` or `us.anthropic.claude-opus-4-7-v1` follows the sampling and fast-mode rules of the first-party model it names |
 | Refusals | A classifier refusal (`stop_reason: "refusal"`) ends the turn with `FinishReason::Refusal`, `error_code` `"refusal"`, an `error_message` naming the `stop_details` category and explanation, and `provider_metadata.stop_details` as sent; `LlmAgent` reports it as a failed turn, never as an answer |
 | Fast mode | `with_fast_mode(true)` is accepted for `claude-opus-5-5`, `claude-fable-5-2`, `claude-mythos-5-2`, and `claude-opus-5` (research preview); other models, `claude-opus-4-8` among them since 2026-11-30, fail with `model.anthropic.fast_mode_unsupported` before anything is sent |
