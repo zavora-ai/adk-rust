@@ -1000,7 +1000,7 @@ mod tests {
                     "inputText": 10, "inputImage": 0, "inputAudio": 0, "inputVideo": 0,
                     "outputText": 0, "outputAudio": 0, "reasoning": 0, "cacheRead": 0,
                     "cacheWriteShort": 0, "cacheWriteLong": 4,
-                    "durationActiveMs": 0, "durationStandbyMs": 0,
+                    "durationActiveMs": 0, "durationStandbyMs": 0, "durationVideoMs": 0,
                 },
                 "costMicroUsd": 4_100,
                 "requestId": "req_1",
