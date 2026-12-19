@@ -495,11 +495,17 @@ request fails before it is sent:
 | Document, `FileData` | `input_file` with `file_id` (`file-...`), `file_data` (`data:` URL) or `file_url` (HTTP(S)) |
 | Audio, inline or a `data:` URL | `input_audio` with `audio_url` and its `format` (GPT-6.3 Astra) |
 | Audio, `FileData` with a Files API ID (`file-...`) | `input_audio` with `file_id` and its `format` |
-| Video | Refused: `model.openai_responses.unsupported_media`, `InvalidInput` |
+| Video, `FileData` with a Files API ID (`file-...`) | `input_video_reference` with `execution: "server"` and the `file_id`; the request gains the hosted `{"type": "video_read", "execution": "server"}` tool unless it declares one (GPT-6.3 Astra) |
+| Video, inline or by URL | Refused: `model.openai_responses.video_upload_required`, `InvalidInput`; upload it with purpose `user_data` |
 | Any other type | Refused: `model.openai_responses.unsupported_file_type`, `InvalidInput` |
 | `FileData` with another URI, such as `gs://`, `s3://` or a path | Refused: `model.openai_responses.unsupported_file_uri`, `InvalidInput` |
 
 Images a tool returns go to the model in a user message after the tool results.
+
+The hosted `video_read` tool reads the referenced video during the response; its
+`video_metadata_call`, `video_read_call` and output items become
+[opaque items](#output-items-and-replay) and replay in order. Video in a model turn is refused
+with `model.openai_responses.unsupported_media`.
 
 Audio goes in user messages and tool results only: a tool's audio is sent in its
 `function_call_output`, after the result's text. The format comes from the MIME type —

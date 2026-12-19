@@ -303,8 +303,8 @@ pub(super) fn request_audio_millis(request: &LlmRequest) -> u64 {
 ///
 /// # Errors
 ///
-/// Returns an `InvalidInput` error coded `model.openai_responses.unsupported_media` for video,
-/// `model.openai_responses.unsupported_file_type` for another type, and
+/// Returns an `InvalidInput` error coded `model.openai_responses.unsupported_file_type` for a
+/// type other than an image or a supported document, and
 /// `model.openai_responses.unsupported_file_uri` for a reference OpenAI cannot fetch.
 fn media_content(mime_type: &str, media: Media<'_>) -> Result<InputContent, AdkError> {
     let refuse = |code: &'static str, message: String| {
@@ -313,24 +313,14 @@ fn media_content(mime_type: &str, media: Media<'_>) -> Result<InputContent, AdkE
     };
     let image = mime_type.starts_with("image/");
     if !image && !SUPPORTED_FILE_MIME_TYPES.contains(&mime_type) {
-        return Err(if mime_type.starts_with("video/") {
-            refuse(
-                "model.openai_responses.unsupported_media",
-                format!(
-                    "OpenAI Responses input has no place for a `{mime_type}` part; send video \
-                     as frames in images"
-                ),
-            )
-        } else {
-            refuse(
-                "model.openai_responses.unsupported_file_type",
-                format!(
-                    "OpenAI Responses input has no place for a `{mime_type}` file; send an image \
-                     or one of: {}",
-                    SUPPORTED_FILE_MIME_TYPES.join(", ")
-                ),
-            )
-        });
+        return Err(refuse(
+            "model.openai_responses.unsupported_file_type",
+            format!(
+                "OpenAI Responses input has no place for a `{mime_type}` file; send an image, \
+                 audio, a video file ID or one of: {}",
+                SUPPORTED_FILE_MIME_TYPES.join(", ")
+            ),
+        ));
     }
     let (source, uri) = match media {
         Media::Inline { data, uri } => {
@@ -432,19 +422,38 @@ fn content_to_input_items(content: &Content) -> Result<Vec<InputItem>, AdkError>
             ..Default::default()
         })
     };
-    // The API takes audio only from the user and from tool results.
-    let audio_message = |mime_type: &str, media: Media<'_>| {
+    // The API takes audio and video only from the user, and audio also from tool results.
+    let user_media = |mime_type: &str, media: Media<'_>| {
         if matches!(role, "model" | "assistant") {
             return Err(refuse(
                 "model.openai_responses.unsupported_media",
                 format!(
-                    "OpenAI Responses takes audio only in user messages and tool results, not \
-                     a `{mime_type}` part in a model turn"
+                    "OpenAI Responses takes audio and video only from the user, not a \
+                     `{mime_type}` part in a model turn"
                 ),
             ));
         }
-        let audio = input_audio(mime_type, media)?;
-        Ok(wire::raw_input_item(&json!({"type": "message", "role": "user", "content": [audio]})))
+        let block = if mime_type.starts_with("video/") {
+            // The hosted `video_read` tool reads the video; `request_body` declares it.
+            match media {
+                Media::Reference(file_id) if file_id.starts_with("file-") => json!({
+                    "type": "input_video_reference", "execution": "server", "file_id": file_id,
+                }),
+                _ => {
+                    return Err(refuse(
+                        "model.openai_responses.video_upload_required",
+                        format!(
+                            "OpenAI Responses reads video only from the Files API; upload the \
+                             `{mime_type}` video with purpose `user_data` and give its \
+                             `file-...` ID"
+                        ),
+                    ));
+                }
+            }
+        } else {
+            input_audio(mime_type, media)?
+        };
+        Ok(wire::raw_input_item(&json!({"type": "message", "role": "user", "content": [block]})))
     };
 
     for part in &content.parts {
@@ -532,16 +541,16 @@ fn content_to_input_items(content: &Content) -> Result<Vec<InputItem>, AdkError>
 
             Part::InlineData { mime_type, data, uri, .. } => {
                 let media = Media::Inline { data, uri: uri.as_deref() };
-                items.push(if mime_type.starts_with("audio/") {
-                    audio_message(mime_type, media)?
+                items.push(if mime_type.starts_with("audio/") || mime_type.starts_with("video/") {
+                    user_media(mime_type, media)?
                 } else {
                     media_message(media_content(mime_type, media)?)
                 });
             }
             Part::FileData { mime_type, file_uri, .. } => {
                 let media = Media::Reference(file_uri);
-                items.push(if mime_type.starts_with("audio/") {
-                    audio_message(mime_type, media)?
+                items.push(if mime_type.starts_with("audio/") || mime_type.starts_with("video/") {
+                    user_media(mime_type, media)?
                 } else {
                     media_message(media_content(mime_type, media)?)
                 });
@@ -1207,6 +1216,22 @@ pub(super) fn request_body(
     apply_request_options(&mut body, model, request, &built)?;
     apply_config_changes(&mut body, model, request, defaults, &built)?;
     apply_persistent_reasoning(&mut body, model, request, &built)?;
+    let references_video =
+        body.get("input").and_then(Value::as_array).is_some_and(|items| {
+            items.iter().filter_map(|item| item.get("content")?.as_array()).flatten().any(|block| {
+                block.get("type").and_then(Value::as_str) == Some("input_video_reference")
+            })
+        });
+    if references_video && let Some(fields) = body.as_object_mut() {
+        let tools = fields.entry("tools").or_insert_with(|| json!([]));
+        if let Some(tools) = tools.as_array_mut()
+            && !tools
+                .iter()
+                .any(|tool| tool.get("type").and_then(Value::as_str) == Some("video_read"))
+        {
+            tools.push(json!({"type": "video_read", "execution": "server"}));
+        }
+    }
 
     let policy = built.options.compaction.as_ref();
     if policy.is_some()
@@ -2473,7 +2498,7 @@ mod tests {
             ),
             (
                 file("video/mp4", "https://example.com/clip.mp4"),
-                "model.openai_responses.unsupported_media",
+                "model.openai_responses.video_upload_required",
             ),
             (
                 Part::inline_data("application/zip", vec![0; 4]),

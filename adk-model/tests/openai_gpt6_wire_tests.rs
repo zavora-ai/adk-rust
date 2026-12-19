@@ -1176,3 +1176,113 @@ mod audio_input {
         );
     }
 }
+
+mod video_input {
+    use super::*;
+
+    fn video(file_uri: &str) -> Part {
+        Part::FileData {
+            mime_type: "video/mp4".to_string(),
+            file_uri: file_uri.to_string(),
+            annotations: None,
+        }
+    }
+
+    fn asking_about(part: Part) -> LlmRequest {
+        LlmRequest::new(
+            "gpt-6.3-astra",
+            vec![Content {
+                role: "user".to_string(),
+                parts: vec![part, Part::Text { text: "When does the door open?".to_string() }],
+            }],
+        )
+    }
+
+    #[tokio::test]
+    async fn a_video_file_is_referenced_and_read_by_the_hosted_tool() {
+        let options = RequestOptions::new().with_cache(CachePolicy::new().with_breakpoint(0));
+        let request = with_options(asking_about(video("file-vid1")), options);
+        let body = sent_body("gpt-6.3-astra", request).await;
+        assert_eq!(
+            (&body["input"], &body["tools"]),
+            (
+                &json!([
+                    {"type": "message", "role": "user", "content": [
+                        {"type": "input_video_reference", "execution": "server",
+                         "file_id": "file-vid1"}]},
+                    {"type": "message", "role": "user", "content": [
+                        {"type": "input_text", "text": "When does the door open?",
+                         "prompt_cache_breakpoint": {"mode": "explicit"}}]},
+                ]),
+                &json!([{"type": "video_read", "execution": "server"}]),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_declared_video_read_tool_is_kept() {
+        let mut request = asking_about(video("file-vid1"));
+        request.tools.insert(
+            "video_read".to_string(),
+            json!({"name": "video_read",
+                   "x-adk-openai-tool": {"type": "video_read", "execution": "server"}}),
+        );
+        let body = sent_body("gpt-6.3-astra", request).await;
+        assert_eq!(body["tools"], json!([{"type": "video_read", "execution": "server"}]));
+    }
+
+    #[tokio::test]
+    async fn video_without_a_file_id_or_from_the_model_is_refused() {
+        for (request, code) in [
+            (
+                asking_about(Part::inline_data("video/mp4", vec![0; 8])),
+                "model.openai_responses.video_upload_required",
+            ),
+            (
+                asking_about(video("https://example.com/door.mp4")),
+                "model.openai_responses.video_upload_required",
+            ),
+            (
+                LlmRequest::new(
+                    "gpt-6.3-astra",
+                    vec![Content { role: "model".to_string(), parts: vec![video("file-vid1")] }],
+                ),
+                "model.openai_responses.unsupported_media",
+            ),
+        ] {
+            let error = refused("gpt-6.3-astra", request).await;
+            assert_eq!(error.code, code);
+        }
+    }
+
+    #[tokio::test]
+    async fn video_read_items_replay_in_order() {
+        let output = vec![
+            json!({"type": "video_metadata_call", "id": "vm_1", "call_id": "call_v1",
+                   "execution": "server", "file_id": "file-vid1"}),
+            json!({"type": "video_metadata_call_output", "id": "vmo_1", "call_id": "call_v1",
+                   "output": {"duration_seconds": 12.0, "width": 1280, "height": 720,
+                              "has_audio": true}}),
+            json!({"type": "video_read_call", "id": "vr_1", "call_id": "call_v2",
+                   "status": "completed", "execution": "server", "start_seconds": 0,
+                   "end_seconds": 2, "modalities": ["frames"]}),
+            json!({"type": "video_read_call_output", "id": "vro_1", "call_id": "call_v2",
+                   "output": {"frames": [{"timestamp_seconds": 1,
+                                          "image_url": "data:image/jpeg;base64,AA=="}]}}),
+        ];
+        let server = server_answering(completed("gpt-6.3-astra", json!({"output": output}))).await;
+        let turn = client(&server, "gpt-6.3-astra")
+            .generate_content(asking_about(video("file-vid1")), false)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut request = asking_about(video("file-vid1"));
+        request.contents.push(turn.content.unwrap());
+        let body = sent_body("gpt-6.3-astra", request).await;
+        assert_eq!(body["input"].as_array().unwrap()[2..], output[..]);
+    }
+}
