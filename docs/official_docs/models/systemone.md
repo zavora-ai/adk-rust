@@ -208,7 +208,7 @@ byte of the reply, 60 seconds unless `with_request_timeout` sets another, and an
 | `model.systemone.api_error` | The server answered an HTTP error other than vLLM's 501 |
 | `model.systemone.response` | A successful response could not be read or has no `answers` |
 | `model.policy_stop` | The server stopped the request under a usage policy |
-| `model.logprob.label_tokens` | Labels that cannot be told apart by their first token |
+| `model.logprob.label_tokens` | Labels that cannot be told apart by their first character (case-insensitive), a label of several words, or with `LabelStyle::Names` a label whose first character is not ASCII |
 
 ---
 

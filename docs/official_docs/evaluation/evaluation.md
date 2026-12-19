@@ -228,9 +228,11 @@ fn evaluator(model: Arc<dyn Llm>, decisions: Arc<dyn DecisionModel>) -> Evaluato
 
 - **Score**: the probability-weighted mean of the levels' scores, so a backend that reads probabilities scores between levels; a tie goes to the lower level.
 - **Reasoning**: the answer's rationale; for a failed safety or hallucination verdict it is also the one issue.
-- **Untrusted input**: what is judged travels as untrusted state, never as instructions. A `SemanticMatchConfig::custom_prompt` becomes the instruction, its `{expected}` and `{actual}` naming the responses in that state.
+- **Untrusted input**: what is judged travels as untrusted state, never as instructions. A `SemanticMatchConfig::custom_prompt` replaces the instruction, its `{expected}` and `{actual}` naming the responses in that state. It describes only the criterion: the decision model fixes the reply's form, so a prompt that asks for `EQUIVALENT:` and `SCORE:` lines conflicts with it.
+- **Scale range**: rubric levels and scale points are scored from 0.0 to 1.0; a judge on a decision model refuses a rubric with one outside that range with `EvalError::ConfigError` before any call.
 - **No answer**: a blocked request, or an answer refused, unsure, unavailable or of another form, is a judge error for `LlmJudge` and a `fail` verdict with score 0.0 for `StructuredJudge`; it never passes.
 - **Metering**: the decision model meters its own calls; `PromptedDecisionModel` meters against the current scope, as the prompted judge does.
+- **Calibration**: `LlmJudge::semantic_match_request`, `rubric_request`, `safety_request` and `hallucination_request`, and `StructuredJudge::judge_request` and `rubric_request`, return the request each judgement sends. A [calibration run](#decision-calibration) over them stores thresholds for the judges' own questions, and a judge over a `ThresholdedDecisionModel` then reads an answer below its threshold as unsure.
 
 ### Rubric-Based Evaluation
 
@@ -615,9 +617,10 @@ its stored threshold `Unsure`.
 
 | Step | Behaviour |
 |------|-----------|
-| Examples | `CalibrationExample::new(request).with_label(question, label)`: a boolean labels a binary question, an option or level label a choice or score question; a label that names no question, or does not fit its kind, fails the run with `EvalError::ConfigError` |
+| Examples | `CalibrationExample::new(request).with_label(question, label)`: a boolean labels a binary question or a choice among boolean options, an option or level label a choice or score question. Every label is checked before the first request: one that names no question, or does not fit its kind, fails the run with `EvalError::ConfigError` and nothing is sent |
+| Failed requests | An example whose request fails is listed in `CalibrationReport::failed` (`FailedExample`: index, error code and message) and the run goes on with the next one; a budget, spend-cap or kill-switch refusal ends the run with `EvalError::Refused`, and a run in which every request fails returns the first error |
 | Right answers | A binary answer is right when `p_true >= 0.5` matches its label; a choice or score answer when its most likely option or level is the label |
-| Key | `adk_core::ThresholdKey`: the receipt's provider, the served model (or the requested one), the question fingerprint and the batch fingerprint — SHA-256 over the ordered question fingerprints |
+| Key | `adk_core::ThresholdKey`: the receipt's provider, the served model (or the requested one), the question fingerprint and the batch fingerprint — SHA-256 over the ordered question fingerprints. The instructions and the state are not in the key, and a model alias keeps its key across a provider's model update, so calibrate again when either changes ([Calibration thresholds](../core/core.md#calibration-thresholds)) |
 | Reliability curve | `with_bins` equal-width confidence bins (default 10), each with its count, correct answers and mean confidence |
 | Threshold | The lowest observed confidence at which the answers at or above it are right at least `with_target_accuracy` of the time (default 0.9); none with fewer than `with_min_samples` answers (default 20) or when no confidence reaches the target |
 | Provenance | A threshold records the confidence kind and readout it was tuned on, and applies only to answers of the same kind and readout; one question answered with two kinds fails the run with `EvalError::ScoringError` |

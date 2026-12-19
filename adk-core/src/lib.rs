@@ -320,8 +320,8 @@ pub use credential::{
 };
 pub use decision::{Choice, ChoiceOption, Decider, Decision, PromptedDecisionModel, decide};
 pub use decision_gate::{
-    DECISION_GATE_INVALID_RULE_CODE, DecisionGate, DecisionModelGate, GateAdvice, GateCall,
-    GateRule,
+    DECISION_GATE_INVALID_RULE_CODE, DEFAULT_DECISION_GATE_TIMEOUT, DecisionGate,
+    DecisionModelGate, GateAdvice, GateCall, GateRule,
 };
 pub use decision_model::{
     Answer, AnswerStatus, ChoiceKey, Confidence, ConfidenceKind,
@@ -336,7 +336,7 @@ pub use decision_threshold::{
 };
 pub use decision_turn::{
     DECISION_TURN_INVALID_INPUT_CODE, DECISION_TURN_RECEIPTS_KEY, DECISION_TURN_REJECTED_CODE,
-    DEFAULT_REPAIR_BUDGET, DecisionTurn, Receipted,
+    DECISION_TURN_TRUNCATED_CODE, DEFAULT_REPAIR_BUDGET, DecisionTurn, Receipted,
 };
 pub use error::{
     AdkError, ErrorCategory, ErrorComponent, ErrorDetails, ErrorDiagnostics, Result, RetryHint,

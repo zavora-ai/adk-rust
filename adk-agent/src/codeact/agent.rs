@@ -230,6 +230,9 @@ fn run_codeact(mut input: LoopInputs) -> impl Stream<Item = adk_core::Result<Eve
     stream! {
         let mut hold = None;
         let mut waiting = None;
+        // The held request a decided call resumes, so the governed path answers it with its
+        // decision, never with a fresh decision-gate answer (spec 3.8 §9.2 V-I1).
+        let mut resumes = None;
         if let Some(cp) = input.pending.clone()
             && cp.disposition == Disposition::AwaitingConfirmation
             && let Some(tool) = input.tools.iter().find(|tool| tool.name() == cp.call.tool)
@@ -255,7 +258,7 @@ fn run_codeact(mut input: LoopInputs) -> impl Stream<Item = adk_core::Result<Eve
                     .with_acting_context(gate.acting_context().clone())
             });
             match adk_core::confirmation_decision_available(&gate, &request).await {
-                Ok(true) => {}
+                Ok(true) => resumes = Some(request),
                 Ok(false) if input.incoming.carries_user_input() => waiting = Some((cp, request)),
                 Ok(false) => hold = Some(request),
                 Err(error) => {
@@ -291,7 +294,8 @@ fn run_codeact(mut input: LoopInputs) -> impl Stream<Item = adk_core::Result<Eve
         let ctx = input.invocation_ctx.clone();
         let (invocation_id, agent_name) = (input.invocation_id.clone(), input.agent_name.clone());
         let waiting_call = waiting.as_ref().map(|(cp, _)| cp.call.clone());
-        let mut inner = Box::pin(drive_codeact(input, hold, waiting.map(|(_, request)| request)));
+        let mut inner =
+            Box::pin(drive_codeact(input, hold, waiting.map(|(_, request)| request), resumes));
         while let Some(mut item) = inner.next().await {
             // The turn that answered the message ends; the waiting call's checkpoint stays,
             // unless an identical call this turn made was decided: that closed the call's
@@ -340,11 +344,13 @@ fn run_codeact(mut input: LoopInputs) -> impl Stream<Item = adk_core::Result<Eve
 }
 
 /// The CodeAct loop. `hold` re-holds a pending checkpoint's call without asking about it
-/// again; `waiting` is the call that waits while this turn answers a new message.
+/// again; `waiting` is the call that waits while this turn answers a new message; `resumes`
+/// is the held request of a pending checkpoint's call that has a decision.
 fn drive_codeact(
     input: LoopInputs,
     mut hold: Option<ToolConfirmationRequest>,
     waiting: Option<ToolConfirmationRequest>,
+    mut resumes: Option<ToolConfirmationRequest>,
 ) -> impl Stream<Item = adk_core::Result<Event>> {
     stream! {
         let LoopInputs {
@@ -505,13 +511,14 @@ fn drive_codeact(
                             invocation_ctx.clone(), &run_id, cp.iteration, cp.call.call_id,
                         ));
                         match execute_for_resume(
-                            &tool_map, tool_ctx, &cp.call, &mut pending_actions,
-                            &mut retrieved, &tool_policy, &mut circuit,
+                            &tool_map, tool_ctx, &cp.call, resumes.take(), &tool_policy,
+                            &mut circuit,
                         )
                         .await
                         {
-                            Resumed::Ready(with, control, status) => {
-                                resume_control = control;
+                            Resumed::Ready(with, actions, status) => {
+                                resume_control =
+                                    capture_actions(&mut pending_actions, &mut retrieved, *actions);
                                 resolved_status = status;
                                 Some(resume_to_record(with))
                             }
@@ -770,7 +777,7 @@ fn drive_codeact(
                                 Arc::new(CodeToolContext::new(
                                     invocation_ctx.clone(), &run_id, iteration, call_id,
                                 ));
-                            let exec = match run_tool(&tool, &tool_ctx, args, &tool_policy, &mut circuit).await {
+                            let exec = match run_tool(&tool, &tool_ctx, args, None, &tool_policy, &mut circuit).await {
                                 ToolRun::Finished(exec, _) => exec,
                                 ToolRun::Held(request) => {
                                     let cp = mk_checkpoint(
@@ -873,7 +880,7 @@ fn drive_codeact(
                                 Arc::new(CodeToolContext::new(
                                     invocation_ctx.clone(), &run_id, iteration, call_id,
                                 ));
-                            let exec = match run_tool(&tool, &tool_ctx, args, &tool_policy, &mut circuit).await {
+                            let exec = match run_tool(&tool, &tool_ctx, args, None, &tool_policy, &mut circuit).await {
                                 ToolRun::Finished(exec, _) => exec,
                                 ToolRun::Held(request) => {
                                     // Supersedes the SAVE-BEFORE checkpoint: the tool did not run.
@@ -941,7 +948,7 @@ fn drive_codeact(
                                 Arc::new(CodeToolContext::new(
                                     invocation_ctx.clone(), &run_id, iteration, call_id,
                                 ));
-                            let exec = match run_tool(&tool, &tool_ctx, args, &tool_policy, &mut circuit).await {
+                            let exec = match run_tool(&tool, &tool_ctx, args, None, &tool_policy, &mut circuit).await {
                                 ToolRun::Finished(exec, _) => exec,
                                 ToolRun::Held(request) => match &waiting {
                                     // This turn answers a message while another call waits
@@ -1126,9 +1133,9 @@ fn drive_codeact(
 
 /// How a resumed or recovered call ended.
 enum Resumed {
-    /// The value or error to feed back, with any terminal signal the tool raised and the
-    /// status of an answer the agent wrote.
-    Ready(ResumeWith, ToolControl, Option<ToolResultStatus>),
+    /// The value or error to feed back, with the actions the tool set and the status of an
+    /// answer the agent wrote.
+    Ready(ResumeWith, Box<EventActions>, Option<ToolResultStatus>),
     /// The call still needs a confirmation decision.
     Held(ToolConfirmationRequest),
     /// The run must end.
@@ -1138,35 +1145,41 @@ enum Resumed {
 /// Execute a tool to produce the value/error fed back into a resumed
 /// continuation (used on recovery for `PendingResult`/confirmed calls).
 ///
-/// Any state/artifact deltas the tool sets are captured into `pending` so they
-/// ride on the next persisted event, just like inline execution. The returned
-/// [`ToolControl`] carries any terminal signal (escalate / skip-summarization /
-/// transfer) the tool raised, so the caller can end the run before resuming the
+/// `resumes` is the held request of a confirmed call, so the governed path answers the call
+/// with the decision recorded for that request. The returned actions are the tool's, which
+/// the caller captures so their deltas ride on the next persisted event and any terminal
+/// signal (escalate / skip-summarization / transfer) ends the run before resuming the
 /// interpreter, exactly as the inline path does.
 async fn execute_for_resume(
     tools: &ToolMap,
     tool_ctx: Arc<dyn ToolContext>,
     call: &PendingToolCall,
-    pending: &mut EventActions,
-    retrieved: &mut Vec<GroundingSource>,
+    resumes: Option<ToolConfirmationRequest>,
     policy: &ToolPolicy<'_>,
     circuit: &mut Option<CircuitBreaker>,
 ) -> Resumed {
     match tools.get(&call.tool) {
         Some(tool) => {
-            let (result, status) =
-                match run_tool(tool, &tool_ctx, call.args.clone(), policy, circuit).await {
-                    ToolRun::Finished(Ok(v), status) => (ResumeWith::Value(v), status),
-                    ToolRun::Finished(Err(msg), status) => (ResumeWith::Raise(msg), status),
-                    ToolRun::Held(request) => return Resumed::Held(request),
-                    ToolRun::Abort(error) => return Resumed::Abort(error),
-                };
-            let control = capture_actions(pending, retrieved, tool_ctx.actions());
-            Resumed::Ready(result, control, status)
+            let (result, status) = match run_tool(
+                tool,
+                &tool_ctx,
+                call.args.clone(),
+                resumes,
+                policy,
+                circuit,
+            )
+            .await
+            {
+                ToolRun::Finished(Ok(v), status) => (ResumeWith::Value(v), status),
+                ToolRun::Finished(Err(msg), status) => (ResumeWith::Raise(msg), status),
+                ToolRun::Held(request) => return Resumed::Held(request),
+                ToolRun::Abort(error) => return Resumed::Abort(error),
+            };
+            Resumed::Ready(result, Box::new(tool_ctx.actions()), status)
         }
         None => Resumed::Ready(
             ResumeWith::Raise(unknown_tool_message(&call.tool)),
-            ToolControl::default(),
+            Box::default(),
             Some(ToolResultStatus::NotRun),
         ),
     }
@@ -1190,11 +1203,13 @@ enum ToolRun {
 /// path (policy, guardrails, confirmation) authorizes the final arguments; the tool
 /// runs under a timeout, retrying per its [`RetryBudget`]; the circuit breaker
 /// records success/failure; and on ultimate failure the `on_tool_error` callbacks
-/// are tried for a fallback value.
+/// are tried for a fallback value. `resumes` is the held request the call resumes, if it
+/// is one.
 async fn run_tool(
     tool: &Arc<dyn Tool>,
     tool_ctx: &Arc<dyn ToolContext>,
     args: Value,
+    resumes: Option<ToolConfirmationRequest>,
     policy: &ToolPolicy<'_>,
     circuit: &mut Option<CircuitBreaker>,
 ) -> ToolRun {
@@ -1212,7 +1227,7 @@ async fn run_tool(
         );
     }
 
-    match run_authorized_tool(tool, tool_ctx, args, policy, circuit).await {
+    match run_authorized_tool(tool, tool_ctx, args, resumes, policy, circuit).await {
         Ok(outcome) => outcome,
         Err((message, status)) => ToolRun::Finished(Err(message), Some(status)),
     }
@@ -1224,6 +1239,7 @@ async fn run_authorized_tool(
     tool: &Arc<dyn Tool>,
     tool_ctx: &Arc<dyn ToolContext>,
     args: Value,
+    resumes: Option<ToolConfirmationRequest>,
     policy: &ToolPolicy<'_>,
     circuit: &mut Option<CircuitBreaker>,
 ) -> Result<ToolRun, (String, ToolResultStatus)> {
@@ -1267,11 +1283,17 @@ async fn run_authorized_tool(
 
     // The governed path sees the final arguments, after every rewrite above.
     let invocation_ctx = policy.invocation_ctx;
-    let call = GovernedCall::for_tool(tool.as_ref(), tool_ctx.function_call_id(), args)
+    let mut call = GovernedCall::for_tool(tool.as_ref(), tool_ctx.function_call_id(), args)
         .requiring_confirmation(
             policy.confirmation.requires_confirmation(&name)
                 || invocation_ctx.requires_tool_confirmation(&name),
         );
+    // A resumed call is answered by the decision recorded for its held request, as in
+    // `LlmAgent`: the decision gate is not asked again, so a fresh answer cannot run a call a
+    // person declined.
+    if let Some(held) = resumes.filter(|held| held.tool_name == name) {
+        call = call.resuming(held);
+    }
     let mut gate = ToolGate::for_context(invocation_ctx.as_ref());
     if let Some(decision_gate) = policy.decision_gate {
         gate = gate.with_decision_gate(decision_gate);
@@ -5488,6 +5510,55 @@ mod tests {
         let request = events.last().unwrap().actions.tool_confirmation.clone();
         assert_eq!(request.map(|request| request.tool_name), Some("echo".to_string()));
         assert_eq!(rt.last_value(), None, "the held call must not run");
+    }
+
+    /// Lets every call proceed.
+    struct Calm;
+
+    #[async_trait]
+    impl DecisionGate for Calm {
+        async fn assess(
+            &self,
+            _call: &adk_core::GateCall<'_>,
+        ) -> adk_core::Result<adk_core::GateAdvice> {
+            Ok(adk_core::GateAdvice::Proceed)
+        }
+    }
+
+    /// A person declined the call the gate held. When it resumes, a gate now answering that
+    /// it may proceed must not run it: the decision answers it, as in `LlmAgent`.
+    #[tokio::test]
+    async fn a_resumed_call_the_gate_held_runs_on_its_decision_not_a_fresh_answer() {
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("echo", json!({"msg": "x"}), 1),
+            Planned::Complete(json!({"type": "final_result", "value": "after"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt, user("go"));
+        input.tools = vec![echo_tool()];
+        input.decision_gate = Some(Arc::new(HoldsEcho));
+        let held = collect(input).await;
+        let last = held.last().unwrap();
+        let request = last.actions.tool_confirmation.clone().expect("the gate held the call");
+        let cp = pending_in(last).expect("checkpoint persisted");
+
+        let resumed_rt = Arc::new(ScriptedRuntime::with_suspension(vec![]));
+        let resume = Content::new("user");
+        let mut input = base_inputs(FakeLlm::new("noop"), resumed_rt.clone(), resume.clone());
+        input.tools = vec![echo_tool()];
+        input.decision_gate = Some(Arc::new(Calm));
+        input.pending = Some(cp);
+        input.invocation_ctx = Arc::new(
+            MockInvocationContext::new(resume).with_run_config(
+                adk_core::RunConfig::builder()
+                    .tool_approval(request.fingerprint(), adk_core::ToolApproval::deny())
+                    .build(),
+            ),
+        );
+        let events = collect(input).await;
+
+        assert_eq!(resumed_rt.last_value(), None, "the declined call must not run");
+        assert_eq!(resumed_rt.last_raise(), Some(denied_message("echo")));
+        assert_eq!(final_text(events.last().unwrap()).as_deref(), Some("after"));
     }
 
     #[tokio::test]

@@ -228,8 +228,11 @@ parameters. `LlmJudge::with_config(model, config)` applies them.
 a `DecisionModel` as a score question — `equivalence`, `rubric`, `safety`, `grounding` or
 `verdict` — instead of prompting for `SCORE:` lines or a JSON verdict; the prompted path stays
 the default. The score is the probability-weighted mean of the levels' scores, the verdict the
-most likely level, and an answer that is refused, unsure or unavailable never passes.
-`Evaluator::set_judge` puts such a judge in an evaluator.
+most likely level, and an answer that is refused, unsure or unavailable never passes. Rubric
+levels and scale points are scored from 0.0 to 1.0; one outside that range fails with
+`EvalError::ConfigError` before any call. `LlmJudge::safety_request` and its siblings return the
+request each judgement sends, so a calibration run can tune thresholds for the judges'
+questions. `Evaluator::set_judge` puts such a judge in an evaluator.
 
 ```rust
 use std::sync::Arc;
@@ -590,9 +593,11 @@ of equal-width confidence bins, and the threshold — the lowest observed confid
 answers at or above it reach the target accuracy (`DEFAULT_TARGET_ACCURACY` is 0.9), chosen only
 with at least `DEFAULT_MIN_SAMPLES` answers. Each question is keyed by provider, model version,
 question fingerprint and batch fingerprint (`adk_core::ThresholdKey`), so a threshold tuned on
-one batch of questions never applies to another. Nothing is stored until
-`CalibrationReport::write`; `adk_core::ThresholdedDecisionModel` then marks answers below their
-threshold `Unsure`, and a question without a threshold stays answered.
+one batch of questions never applies to another. Every label is checked before the first
+request, and an example whose request fails is listed in `CalibrationReport::failed` while the
+run goes on. Nothing is stored until `CalibrationReport::write`;
+`adk_core::ThresholdedDecisionModel` then marks answers below their threshold `Unsure`, and a
+question without a threshold stays answered.
 
 ```rust,no_run
 use std::sync::Arc;

@@ -788,8 +788,10 @@ fn main() -> Result<()> {
 A `DecisionTurn<T>` (module `decision_turn`) asks any `Llm` for one structured value of type
 `T` — a plan, a review, a verdict with a payload — and returns it as a `Receipted<T>`: the
 value, one `Receipt` per call, how many repairs it took, and whether it was replayed.
-`DecisionTurn::new` takes the model and the JSON Schema of `T`: `schemars::schema_for!(T)` for
-a type that derives `schemars::JsonSchema`, or a `serde_json::Value` written by hand.
+`DecisionTurn::new` takes the model and the JSON Schema of `T` as anything that converts into a
+`serde_json::Value`: `schemars::schema_for!(T)` for a type that derives `schemars::JsonSchema`
+with schemars 1.x, whose `Schema` converts into a `Value`, or a `Value` written by hand. With
+schemars 0.8, pass `serde_json::to_value(schemars::schema_for!(T))?`.
 
 | Step | Behaviour |
 |------|-----------|
@@ -798,15 +800,25 @@ a type that derives `schemars::JsonSchema`, or a `serde_json::Value` written by 
 | Tools | None are declared and `tool_choice` is never forced, which Claude 5.x models reject |
 | Reading | The reply's text, or the JSON inside one Markdown code fence around it, deserialized into `T` |
 | Validation | `with_validator` takes `Fn(&T) -> Result<(), String>`: `Ok(())` accepts the value, `Err(message)` rejects it |
-| Repair | A reply that does not deserialize, or that the validator rejects, is followed by a `user` message carrying the reason, and the model is asked again — at most `with_repair_budget` times (`DEFAULT_REPAIR_BUDGET` is 1; 0 makes one call) |
+| Repair | A reply the validator rejects is followed by a `user` message carrying the validator's message, and one that does not deserialize by a `user` message naming the kind and position of the error — never the reply's text, which can carry injected instructions — and the model is asked again, at most `with_repair_budget` times (`DEFAULT_REPAIR_BUDGET` is 1; 0 makes one call) |
+| No repair | A refusal (`FinishReason::Refusal`) or a filtered reply (`FinishReason::Safety`) ends the turn with `model.refusal` (`Forbidden`), and a reply cut at the output limit (`FinishReason::MaxTokens`) that does not deserialize ends it with `decision_turn.truncated` |
 | Metering | Every call runs in `with_scope` or the current `ModelCallScope`, so run budgets, the spend ledger and receipt sinks apply |
 | Receipts | One per call, in call order: the scope's receipt when the call was metered, otherwise one built from the call's responses; `input_digest` is `Receipt::digest_request` of that call's request |
 
 `DecisionTurn::input_digest` is the digest of the first request for an input — the model,
-instruction, schema, settings and every part, images included — and equals the first
-receipt's `input_digest`. An empty input is refused with `decision_turn.invalid_input` before
-any call. A reply still rejected when the budget is spent fails with `decision_turn.rejected`,
-naming the last reason, with every call's receipt under `details.metadata["receipts"]`.
+instruction, schema, settings and every part, images included. It equals the first receipt's
+`input_digest` when the model sends the request unchanged; a wrapper that rewrites the request,
+such as `RoutedLlm` or `FallbackLlm` under a metered scope, makes the receipt digest the rewritten
+one, so key a record of the turn on `input_digest`, not on a receipt. An empty input is refused
+with `decision_turn.invalid_input` before any call. A reply still rejected when the budget is
+spent fails with `decision_turn.rejected`, naming the last reason. Every error after the first
+call — a rejection, a refusal, a truncation, a failed or refused later call — carries the
+receipt of each call made so far under `details.metadata["receipts"]`
+(`DECISION_TURN_RECEIPTS_KEY`). A validator's message is sent with the user's authority, so it
+must not quote the value or the input.
+
+A `TurnJournal` or another store outside `adk-core` builds a `Receipted<T>` with
+`Receipted::new(value, receipts)`, `with_repaired` and `with_replayed`.
 
 ```rust
 use std::sync::Arc;
@@ -883,8 +895,9 @@ trait, so a router or a gate reads the readout before applying a threshold.
 
 | Rule | Behaviour |
 |------|-----------|
-| Checked before sending | `DecisionProfile::check` fails with `InvalidInput` and `decision.invalid_request` for a malformed request (no questions, a repeated or empty name, a choice with fewer than two distinct options, a score with fewer than two levels), and `decision.profile` naming the first limit the request breaks |
+| Checked before sending | `DecisionProfile::check` fails with `InvalidInput` and `decision.invalid_request` for a malformed request (no questions, a repeated or empty name, a choice with fewer than two options or with options that read alike, such as `true` and `"true"`, a score with fewer than two levels or a repeated level label), and `decision.profile` naming the first limit the request breaks |
 | Probabilities | `Answer::choice` and `Answer::score` normalise non-negative weights to sum to 1 within `PROBABILITY_TOLERANCE` (1e-6); `Answer::binary` refuses a probability outside 0..=1; both fail with `decision.invalid_probabilities` (`normalize_probabilities` is the same rule on its own) |
+| Deserialised answers | Deserialising skips the constructors; `Answer::is_normalized` says whether an answer meets their rule, and the decision gate holds, the model approver escalates and the `Decider` fails with `decision.invalid_choice` on one that does not |
 | Block and refusal | A whole-request block is `DecisionOutcome::Blocked` with every question `Refused` (`DecisionResponse::blocked`); a refusal of one question is that answer's status |
 | Receipt | `requested_model`, `input_digest` from `DecisionRequest::input_digest` (SHA-256 over the canonical request, media included), and the served model and request id the provider reports |
 | Metering | A backend calls its provider inside the current `ModelCallScope` (`meter_usage`), so run budgets and the spend ledger apply |
@@ -1023,12 +1036,38 @@ and nothing in the framework sets one (module `decision_threshold`).
 | Item | Behaviour |
 |------|-----------|
 | `ThresholdKey` | `(provider, model_version, question_fingerprint, batch_fingerprint)`; `ThresholdKey::for_questions` builds one per question from a response's receipt |
+| Provider | The receipt's `provider`, as the backend sets it (the table below), never the spend vendor |
 | Question fingerprint | `sha256:<hex>` over the canonical question — name, text and kind, object keys sorted |
 | Batch fingerprint | `sha256:<hex>` over the ordered question fingerprints, so a threshold tuned on one batch shape never applies to another; Gemini Decision 2 answers depend on the batch |
-| Model version | The receipt's served model, otherwise the requested model |
+| Not in the key | The request's instructions, state and options: a threshold tuned under one set of instructions also applies under another, so calibrate again when they change |
+| Model version | The receipt's served model, otherwise the requested model. Gemini Decisions reports no served model, so its key names the requested model; a provider that echoes an alias such as `gpt-6-luna` instead of a dated snapshot gives the same. Such a key survives a provider-side model update: pin a dated model ID where the provider offers one, and calibrate again when the model changes |
 | `Threshold` | `min_confidence`, the `ConfidenceKind` and `Readout` it was tuned on, and its reliability curve (`ReliabilityBin`s) |
 | `ThresholdStore` | `get` and `put` by key; `InMemoryThresholdStore` keeps thresholds in memory |
 | `apply_thresholds`, `ThresholdedDecisionModel` | An `Answered` answer below its threshold becomes `Unsure` with the same probabilities; an answer with no stored threshold stays `Answered`; a threshold of another kind or readout is not applied and is logged at `warn` |
+
+A stored key matches only when its provider and model version are the ones the backend's
+receipts carry. Keys taken from a `CalibrationReport`, or from `ThresholdKey::for_questions` over
+a real response's receipt, always do; a key built by hand uses the backend's provider string:
+
+| Backend | `DecisionModel::name()` | `Receipt::provider` | Spend vendor |
+|---------|-------------------------|---------------------|--------------|
+| `OpenAIDecisionModel` | `openai-decisions` | `openai-decisions` (`OPENAI_DECISIONS_PROVIDER`) | `openai` |
+| `GeminiDecisionModel` | `gemini-decisions` | `gemini-decisions` (`GEMINI_DECISIONS_PROVIDER`) | `gemini` |
+| `SystemOneDecisionModel::new` | `systemone` | `systemone` | `systemone` |
+| `SystemOneDecisionModel::vllm_decisions` | `vllm-decisions` | `vllm` | `vllm` |
+| `LogprobDecisionModel` | `logprob` | `with_provider`, else `adk_core::vendor_for_model` of the model id (`unknown` for an open model) | the same as the provider |
+| `PromptedDecisionModel` | the wrapped model's name | the provider the last call's receipt names | the wrapped model's |
+
+An `Unsure` answer is never acted on as a confident one:
+
+| Consumer | On `Unsure` |
+|----------|-------------|
+| `DecisionModelGate` | Holds the call for a person |
+| `ModelApprover` | Escalates to a person |
+| `RoutedLlm` | Escalates to the next route |
+| Decision judges | Fail the case |
+| `Decider` | Returns the most probable option with `Decision::unsure` set |
+| `DecisionNode`, `DecisionAgent` | Route to the fallback, as below `min_confidence`; without a fallback, fail; the state record carries `"unsure": true` |
 
 ```rust
 use std::sync::Arc;
@@ -1043,8 +1082,11 @@ async fn guarded(model: Arc<dyn DecisionModel>) -> Result<ThresholdedDecisionMod
         NamedQuestion::new("is_command", "Is this a command?", QuestionKind::binary()),
         NamedQuestion::new("grave", "Is the action grave?", QuestionKind::binary()),
     ];
-    // The receipt names the provider and model version the threshold was tuned on.
-    let tuned_on = Receipt::new("gpt-6-luna", "").with_provider("openai");
+    // The provider and model version an `OpenAIDecisionModel` receipt carries: its provider
+    // string, and the model the reply names as the served model.
+    let tuned_on = Receipt::new("gpt-6-luna", "")
+        .with_provider("openai-decisions")
+        .with_served_model("gpt-6-luna");
     let keys = ThresholdKey::for_questions(&questions, &tuned_on);
 
     let store = Arc::new(InMemoryThresholdStore::new());

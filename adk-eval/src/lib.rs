@@ -143,7 +143,7 @@ pub use annotation::{AnnotationRecord, AnnotationStore, HumanVerdict};
 pub use baseline::{Baseline, BaselineStore, Regression};
 pub use calibration::{
     CalibrationExample, CalibrationLabel, CalibrationReport, CalibrationRun, DEFAULT_MIN_SAMPLES,
-    DEFAULT_RELIABILITY_BINS, DEFAULT_TARGET_ACCURACY, QuestionCalibration,
+    DEFAULT_RELIABILITY_BINS, DEFAULT_TARGET_ACCURACY, FailedExample, QuestionCalibration,
 };
 pub use conversation_scorer::{ConversationMetrics, ConversationScorer, ConversationScorerConfig};
 pub use cost_tracker::{CostMetrics, CostTracker};

@@ -167,6 +167,11 @@ pub struct Decision<T> {
     pub rationale: String,
     /// The model's confidence from 0.0 to 1.0; 0.0 when it stated none.
     pub confidence: f64,
+    /// Whether a decision model answered below the threshold stored for its question
+    /// ([`AnswerStatus::Unsure`]): the option is the most probable, but not one to act on as a
+    /// confident answer. A router routes it as it routes a decision below its least confidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsure: bool,
 }
 
 impl<T> Decision<T> {
@@ -177,6 +182,7 @@ impl<T> Decision<T> {
             option: self.option,
             rationale: self.rationale,
             confidence: self.confidence,
+            unsure: self.unsure,
         }
     }
 }
@@ -389,6 +395,7 @@ impl Decider {
                     option: only.name.clone(),
                     rationale: String::new(),
                     confidence: 1.0,
+                    unsure: false,
                 });
             }
             (Some(decision_model), _) => match &self.scope {
@@ -539,10 +546,16 @@ impl PromptedDecisionModel {
     }
 
     /// Answers every question of `request` without checking it against the profile.
+    ///
+    /// An error after a call was paid for carries the receipt of every call made so far, summed
+    /// as the response's receipt would be, under
+    /// [`DECISION_TURN_RECEIPTS_KEY`](crate::DECISION_TURN_RECEIPTS_KEY) in its metadata.
     pub(crate) async fn respond(&self, request: &DecisionRequest) -> Result<DecisionResponse> {
         let model =
             if request.model.is_empty() { self.model.name() } else { request.model.as_str() };
         let mut receipt = Receipt::new(model, request.input_digest());
+        let mut calls = Vec::new();
+        let mut paid = false;
         let mut answers = Vec::with_capacity(request.questions.len());
         for question in &request.questions {
             let (kind, options) = match &question.kind {
@@ -583,7 +596,18 @@ impl PromptedDecisionModel {
                     continue;
                 }
             };
-            let decision = self.ask(request, model, &question.text, &options, &mut receipt).await?;
+            let asked = self.ask(request, model, &question.text, &options, &mut calls).await;
+            paid |= !calls.is_empty();
+            for call in calls.drain(..) {
+                receipt.absorb(call);
+            }
+            let decision = match asked {
+                Ok(decision) => decision,
+                Err(error) if paid => {
+                    return Err(crate::decision_turn::with_receipts(error, &[receipt]));
+                }
+                Err(error) => return Err(error),
+            };
             let picked: Vec<f64> = options
                 .iter()
                 .map(|option| if option.name == decision.option { 1.0 } else { 0.0 })
@@ -604,27 +628,27 @@ impl PromptedDecisionModel {
         Ok(DecisionResponse::new(DecisionOutcome::Answered, answers, receipt))
     }
 
-    /// Asks `question` about `request`'s state as a choice among `options`, adds the call to
-    /// `receipt`, and reads the option the reply names.
+    /// Asks `question` about `request`'s state as a choice among `options`, adds the call's
+    /// receipt to `calls` once a response of it arrives, and reads the option the reply names.
+    ///
+    /// The request's text instructions are a `system` content, apart from the state, which
+    /// the `user` content holds inside `<input>` with every closing `</input` escaped, so state
+    /// text cannot end the block and pass as instructions.
     async fn ask(
         &self,
         request: &DecisionRequest,
         model: &str,
         question: &str,
         options: &[ChoiceOption],
-        receipt: &mut Receipt,
+        calls: &mut Vec<Receipt>,
     ) -> Result<Decision<String>> {
         validate(options)?;
         let mut listed = String::new();
         for option in options {
             listed.push_str(&format!("- `{}`: {}\n", option.name, option.description));
         }
-        let mut lead = String::new();
-        for text in request.instructions.iter().filter_map(Part::text) {
-            lead.push_str(text);
-            lead.push_str("\n\n");
-        }
-        lead.push_str(question);
+        let instructions =
+            request.instructions.iter().filter_map(Part::text).collect::<Vec<_>>().join("\n\n");
         let attachments: Vec<Part> = request
             .instructions
             .iter()
@@ -632,8 +656,17 @@ impl PromptedDecisionModel {
             .filter(|part| part.text().is_none())
             .cloned()
             .collect();
-        let mut input =
-            request.state.iter().filter_map(Part::text).collect::<Vec<_>>().join("\n\n");
+        let state = request.state.iter().filter_map(Part::text).collect::<Vec<_>>().join("\n\n");
+        let mut input = String::with_capacity(state.len());
+        let mut copied = 0;
+        for (at, _) in state.match_indices("</") {
+            if state.get(at..at + 7).is_some_and(|tag| tag.eq_ignore_ascii_case("</input")) {
+                input.push_str(&state[copied..at]);
+                input.push_str("<\\/");
+                copied = at + 2;
+            }
+        }
+        input.push_str(&state[copied..]);
         if !attachments.is_empty() {
             if !input.is_empty() {
                 input.push_str("\n\n");
@@ -641,12 +674,17 @@ impl PromptedDecisionModel {
             input.push_str("The files attached after this message are part of the input.");
         }
         let prompt = format!(
-            "{lead}\n\nOptions:\n{listed}\n<input>\n{input}\n</input>\n\nReply with only a JSON \
-             object: {{\"choice\": \"<the name of one option>\", \"rationale\": \"<why, in one \
-             or two sentences>\", \"confidence\": <a number from 0 to 1>}}."
+            "{question}\n\nOptions:\n{listed}\n<input>\n{input}\n</input>\n\nReply with only a \
+             JSON object: {{\"choice\": \"<the name of one option>\", \"rationale\": \"<why, in \
+             one or two sentences>\", \"confidence\": <a number from 0 to 1>}}."
         );
+        let mut contents = Vec::with_capacity(2);
+        if !instructions.is_empty() {
+            contents.push(Content::new("system").with_text(instructions));
+        }
         let mut content = Content::new("user").with_text(prompt);
         content.parts.extend(attachments);
+        contents.push(content);
         let mut config = GenerateContentConfig {
             response_schema: Some(decision_schema(options)),
             max_output_tokens: self.max_output_tokens,
@@ -667,7 +705,7 @@ impl PromptedDecisionModel {
         if neutral != RequestOptions::default() {
             neutral.apply(&mut config);
         }
-        let llm_request = LlmRequest::new(model, vec![content]).with_config(config);
+        let llm_request = LlmRequest::new(model, contents).with_config(config);
         let mut stream = match &self.scope {
             Some(scope) => scope.generate(self.model.as_ref(), llm_request, false).await?,
             None => crate::generate_metered(self.model.as_ref(), llm_request, false).await?,
@@ -675,7 +713,14 @@ impl PromptedDecisionModel {
         let mut call = ReceiptDraft::new(model.to_string(), String::new(), None, Vec::new());
         let mut reply = String::new();
         while let Some(response) = stream.next().await {
-            let response = response?;
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    call.observe_error(&error);
+                    calls.extend(call.finish());
+                    return Err(error);
+                }
+            };
             call.observe(&response);
             if response.partial {
                 continue;
@@ -684,9 +729,7 @@ impl PromptedDecisionModel {
                 reply.extend(content.parts.iter().filter_map(Part::text));
             }
         }
-        if let Some(call) = call.finish() {
-            receipt.absorb(call);
-        }
+        calls.extend(call.finish());
         read_decision(&reply, options)
     }
 }
@@ -738,7 +781,9 @@ fn read_answer(response: &DecisionResponse, options: &[ChoiceOption]) -> Result<
         AnswerStatus::Answered { answer, confidence, .. }
         | AnswerStatus::Unsure { answer, confidence, .. } => {
             let option = match answer {
-                Answer::Choice { probabilities } if probabilities.len() == options.len() => {
+                Answer::Choice { probabilities }
+                    if probabilities.len() == options.len() && answer.is_normalized() =>
+                {
                     answer.most_likely().and_then(|index| options.get(index))
                 }
                 Answer::Binary { .. }
@@ -751,8 +796,8 @@ fn read_answer(response: &DecisionResponse, options: &[ChoiceOption]) -> Result<
                     ErrorCategory::Internal,
                     INVALID_CHOICE,
                     format!(
-                        "the decision model's answer is not one probability for each of the {} \
-                         options; its answer: {answer:?}",
+                        "the decision model's answer is not a probability distribution over the \
+                         {} options; its answer: {answer:?}",
                         options.len()
                     ),
                 ));
@@ -762,6 +807,7 @@ fn read_answer(response: &DecisionResponse, options: &[ChoiceOption]) -> Result<
                 option: option.name.clone(),
                 rationale: named.rationale.clone().unwrap_or_default(),
                 confidence: confidence.value,
+                unsure: matches!(named.status, AnswerStatus::Unsure { .. }),
             })
         }
         AnswerStatus::Refused { reason } => Err(failed(
@@ -892,7 +938,13 @@ fn read_decision(reply: &str, options: &[ChoiceOption]) -> Result<Decision<Strin
             ),
         )
     })?;
-    Ok(Decision { choice: option.name.clone(), option: option.name.clone(), rationale, confidence })
+    Ok(Decision {
+        choice: option.name.clone(),
+        option: option.name.clone(),
+        rationale,
+        confidence,
+        unsure: false,
+    })
 }
 
 fn truncate(text: &str, max: usize) -> &str {
@@ -931,6 +983,7 @@ mod tests {
                 option: "billing".to_string(),
                 rationale: "double charge".to_string(),
                 confidence: 1.0,
+                unsure: false,
             }
         );
     }

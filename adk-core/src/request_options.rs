@@ -427,8 +427,9 @@ pub struct RequestOptions {
     /// How the provider compacts the conversation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<CompactionPolicy>,
-    /// A model of the same provider for this call only. A model wrapper that holds one client
-    /// per model honours it; a single provider client ignores it and logs at debug level.
+    /// The model for this call only. A model wrapper that holds several models honours it — a
+    /// `RoutedLlm` matches it against its route names and its routes' model names, across
+    /// providers; a single provider client ignores it and logs at debug level.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 }
@@ -488,7 +489,7 @@ impl RequestOptions {
         self
     }
 
-    /// Sends this call to `model`, a model of the same provider.
+    /// Sends this call to `model`, which a model wrapper resolves; see [`model`](Self::model).
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
         self

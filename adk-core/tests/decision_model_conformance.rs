@@ -147,6 +147,77 @@ mod suite {
     adk_core::decision_model_conformance_tests!(harness = super::ScriptedHarness::default());
 }
 
+/// The scripted model with a profile that may declare no per-question refusal, marking every
+/// answer unsure when `unsure` is set.
+#[derive(Default)]
+struct Wrapped {
+    inner: Scripted,
+    unsure: bool,
+    no_refusal: bool,
+}
+
+#[async_trait]
+impl DecisionModel for Wrapped {
+    fn name(&self) -> &str {
+        "wrapped"
+    }
+
+    fn profile(&self) -> DecisionProfile {
+        self.inner.profile().with_per_question_refusal(!self.no_refusal)
+    }
+
+    async fn decide(&self, request: DecisionRequest) -> Result<DecisionResponse> {
+        let mut response = self.inner.decide(request).await?;
+        for named in &mut response.answers {
+            if let (true, AnswerStatus::Answered { answer, confidence, readout, .. }) =
+                (self.unsure, &named.status)
+            {
+                named.status = AnswerStatus::unsure(answer.clone(), *confidence, *readout);
+            }
+        }
+        Ok(response)
+    }
+}
+
+struct WrappedHarness(Arc<Wrapped>);
+
+#[async_trait]
+impl DecisionModelHarness for WrappedHarness {
+    async fn open(&self) -> Arc<dyn DecisionModel> {
+        self.0.clone()
+    }
+
+    fn answered_request(&self) -> DecisionRequest {
+        batch(&[])
+    }
+
+    fn provider_refusal_request(&self) -> Option<DecisionRequest> {
+        Some(batch(&["refuse_me"]))
+    }
+}
+
+#[tokio::test]
+#[should_panic(expected = "a backend has no stored threshold")]
+async fn an_unsure_answer_from_a_bare_backend_is_caught() {
+    let harness = WrappedHarness(Arc::new(Wrapped { unsure: true, ..Wrapped::default() }));
+    adk_core::conformance::decision_model::probabilities_normalise(&harness).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "declares no per-question refusal")]
+async fn a_provider_refusal_the_profile_does_not_declare_is_caught() {
+    let harness = WrappedHarness(Arc::new(Wrapped { no_refusal: true, ..Wrapped::default() }));
+    adk_core::conformance::decision_model::blocks_are_outcomes_and_refusals_are_answers(&harness)
+        .await;
+}
+
+#[tokio::test]
+async fn a_provider_refusal_the_profile_declares_conforms() {
+    let harness = WrappedHarness(Arc::new(Wrapped::default()));
+    adk_core::conformance::decision_model::blocks_are_outcomes_and_refusals_are_answers(&harness)
+        .await;
+}
+
 /// The scripted model's answer to the support-ticket batch.
 async fn answered() -> (DecisionRequest, DecisionProfile, DecisionResponse) {
     let model = Scripted::default();

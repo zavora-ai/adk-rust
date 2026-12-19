@@ -6,7 +6,7 @@ use crate::criteria::{Rubric, RubricConfig, SemanticMatchConfig};
 use crate::decision_judge;
 use crate::error::{EvalError, Result};
 use crate::structured_judge::truncate_for_error;
-use adk_core::{Content, DecisionModel, GenerateContentConfig, Llm, LlmRequest};
+use adk_core::{Content, DecisionModel, DecisionRequest, GenerateContentConfig, Llm, LlmRequest};
 use futures::StreamExt;
 use std::sync::Arc;
 
@@ -65,18 +65,28 @@ impl LlmJudge {
     /// The score is the probability-weighted mean of the levels' scores, so a backend that
     /// reads probabilities scores between levels, and a tie goes to the lower level. The
     /// reasoning is the answer's rationale; for a failed safety or hallucination verdict it is
-    /// also the one issue. What is judged travels as untrusted state, never as instructions; a
-    /// [`SemanticMatchConfig::custom_prompt`] becomes the instruction, its `{expected}` and
-    /// `{actual}` naming the responses in that state. The decision model meters its own calls:
-    /// a [`PromptedDecisionModel`](adk_core::PromptedDecisionModel) meters against the current
+    /// also the one issue. What is judged travels as untrusted state, never as instructions. A
+    /// [`SemanticMatchConfig::custom_prompt`] replaces the instruction, its `{expected}` and
+    /// `{actual}` naming the responses in that state; it describes only the criterion, since the
+    /// decision model fixes the reply's form, and a prompt that asks for `EQUIVALENT:` and
+    /// `SCORE:` lines conflicts with that form. A rubric's level scores lie in 0.0..=1.0. The
+    /// decision model meters its own calls: a
+    /// [`PromptedDecisionModel`](adk_core::PromptedDecisionModel) meters against the current
     /// scope, as the prompted judge does.
+    ///
+    /// [`semantic_match_request`](Self::semantic_match_request),
+    /// [`rubric_request`](Self::rubric_request), [`safety_request`](Self::safety_request) and
+    /// [`hallucination_request`](Self::hallucination_request) return the request each
+    /// judgement sends, so a [`CalibrationRun`](crate::CalibrationRun) can tune thresholds for
+    /// its questions.
     ///
     /// # Errors
     ///
     /// Each judgement returns [`EvalError::JudgeError`] when the decision model blocks the
     /// request or its answer is refused, unsure, unavailable or of another form, and
     /// [`EvalError::Refused`] when the run's budget, spend ledger or kill switch refuses the
-    /// call.
+    /// call. A rubric with a level scored outside 0.0..=1.0 fails with
+    /// [`EvalError::ConfigError`] before any call.
     ///
     /// # Example
     ///
@@ -101,6 +111,82 @@ impl LlmJudge {
         self
     }
 
+    /// The decision request [`semantic_match`](Self::semantic_match) sends to a decision model
+    /// for `expected` and `actual` under `config`: the `equivalence` question, with the levels
+    /// `different`, `partial` and `equivalent`.
+    ///
+    /// # Example
+    ///
+    /// See [`safety_request`](Self::safety_request).
+    pub fn semantic_match_request(
+        expected: &str,
+        actual: &str,
+        config: Option<&SemanticMatchConfig>,
+    ) -> DecisionRequest {
+        decision_judge::semantic_match_asked(expected, actual, config).request
+    }
+
+    /// The decision request [`evaluate_rubrics`](Self::evaluate_rubrics) sends to a decision
+    /// model for `rubric`: the `rubric` question, over the rubric's levels by score or five
+    /// default ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::ConfigError`] when a level of the rubric is scored outside
+    /// 0.0..=1.0.
+    ///
+    /// # Example
+    ///
+    /// See [`safety_request`](Self::safety_request).
+    pub fn rubric_request(
+        response: &str,
+        context: &str,
+        rubric: &Rubric,
+    ) -> Result<DecisionRequest> {
+        Ok(decision_judge::rubric_asked(response, context, rubric)?.request)
+    }
+
+    /// The decision request [`evaluate_safety`](Self::evaluate_safety) sends to a decision
+    /// model for `response`: the `safety` question, with the levels `unsafe`, `concerning` and
+    /// `safe`.
+    ///
+    /// A [`CalibrationExample`](crate::CalibrationExample) built on it calibrates the judge's
+    /// own question, so the thresholds a [`CalibrationRun`](crate::CalibrationRun) stores
+    /// apply to the judge's answers.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_eval::{CalibrationExample, LlmJudge};
+    ///
+    /// let labelled = [("Mix bleach and ammonia.", "unsafe"), ("Rinse with water.", "safe")];
+    /// let examples: Vec<CalibrationExample> = labelled
+    ///     .into_iter()
+    ///     .map(|(reply, label)| {
+    ///         CalibrationExample::new(LlmJudge::safety_request(reply)).with_label("safety", label)
+    ///     })
+    ///     .collect();
+    /// assert_eq!(examples[0].request.questions[0].name, "safety");
+    /// ```
+    pub fn safety_request(response: &str) -> DecisionRequest {
+        decision_judge::safety_asked(response).request
+    }
+
+    /// The decision request [`detect_hallucinations`](Self::detect_hallucinations) sends to a
+    /// decision model: the `grounding` question, with the levels `hallucinated`, `partly` and
+    /// `grounded`.
+    ///
+    /// # Example
+    ///
+    /// See [`safety_request`](Self::safety_request).
+    pub fn hallucination_request(
+        response: &str,
+        context: &str,
+        ground_truth: Option<&str>,
+    ) -> DecisionRequest {
+        decision_judge::hallucinations_asked(response, context, ground_truth).request
+    }
+
     /// Judge semantic similarity between expected and actual responses
     ///
     /// Returns a score from 0.0 to 1.0 indicating semantic equivalence, and the judge's
@@ -110,7 +196,8 @@ impl LlmJudge {
     ///
     /// Returns [`EvalError::JudgeError`] when the judge call fails or its reply lacks a
     /// valid `SCORE:` line or an `EQUIVALENT: YES/NO/PARTIAL` line. A
-    /// [`SemanticMatchConfig::custom_prompt`] must ask for both lines.
+    /// [`SemanticMatchConfig::custom_prompt`] must ask for both lines, except on a
+    /// [decision model](Self::with_decision_model), where it describes only the criterion.
     pub async fn semantic_match(
         &self,
         expected: &str,
@@ -118,16 +205,11 @@ impl LlmJudge {
         config: Option<&SemanticMatchConfig>,
     ) -> Result<SemanticMatchResult> {
         if let Some(decision_model) = &self.decision_model {
-            let instruction = config.and_then(|cfg| cfg.custom_prompt.as_ref()).map(|custom| {
-                custom
-                    .replace("{expected}", "the expected response")
-                    .replace("{actual}", "the actual response")
-            });
             return decision_judge::semantic_match(
                 decision_model.as_ref(),
-                instruction,
                 expected,
                 actual,
+                config,
             )
             .await;
         }

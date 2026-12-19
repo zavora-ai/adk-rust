@@ -9,7 +9,7 @@
 
 use crate::decision_judge;
 use crate::error::{EvalError, Result};
-use adk_core::{Content, DecisionModel, GenerateContentConfig, Llm, LlmRequest};
+use adk_core::{Content, DecisionModel, DecisionRequest, GenerateContentConfig, Llm, LlmRequest};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -51,7 +51,9 @@ pub struct JudgeRubric {
 /// A single point on a rubric scoring scale.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScalePoint {
-    /// Numeric score for this level.
+    /// Numeric score for this level, from 0.0 to 1.0. A judge on a
+    /// [decision model](StructuredJudge::with_decision_model) refuses a rubric with a point
+    /// outside that range.
     pub score: f64,
     /// Short label (e.g., "Excellent", "Poor").
     pub label: String,
@@ -117,11 +119,16 @@ impl StructuredJudge {
     /// answer's when it has none. A response that holds no judgement — a blocked request, or
     /// an answer refused, unsure, unavailable or of another form — is a [`Verdict::Fail`] with
     /// score 0.0 and the reason in its reasoning, as an unparseable prompted reply is.
+    /// [`judge_request`](Self::judge_request) and [`rubric_request`](Self::rubric_request)
+    /// return the request each judgement sends, so a [`CalibrationRun`](crate::CalibrationRun)
+    /// can tune thresholds for its questions.
     ///
     /// # Errors
     ///
     /// Returns [`EvalError::JudgeError`] when the decision model's call fails, and
     /// [`EvalError::Refused`] when the run's budget, spend ledger or kill switch refuses it.
+    /// [`judge_with_rubric`](Self::judge_with_rubric) returns [`EvalError::ConfigError`],
+    /// before any call, for a rubric with a scale point scored outside 0.0..=1.0.
     ///
     /// # Example
     ///
@@ -146,6 +153,41 @@ impl StructuredJudge {
         self
     }
 
+    /// The decision request [`judge`](Self::judge) sends to a decision model: the `verdict`
+    /// question, with the levels `fail`, `partial` and `pass`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_eval::{CalibrationExample, StructuredJudge};
+    ///
+    /// let request = StructuredJudge::judge_request("Paris", "The capital is Paris.", "accuracy");
+    /// let example = CalibrationExample::new(request).with_label("verdict", "pass");
+    /// assert_eq!(example.request.questions[0].name, "verdict");
+    /// ```
+    pub fn judge_request(expected: &str, actual: &str, criterion: &str) -> DecisionRequest {
+        decision_judge::structured_match_asked(expected, actual, criterion).request
+    }
+
+    /// The decision request [`judge_with_rubric`](Self::judge_with_rubric) sends to a decision
+    /// model: a `score` question over the rubric's scale points when it has two or more, then
+    /// the `verdict` question.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalError::ConfigError`] when a scale point is scored outside 0.0..=1.0.
+    ///
+    /// # Example
+    ///
+    /// See [`judge_request`](Self::judge_request).
+    pub fn rubric_request(
+        response: &str,
+        context: &str,
+        rubric: &JudgeRubric,
+    ) -> Result<DecisionRequest> {
+        Ok(decision_judge::structured_rubric_asked(response, context, rubric)?.request)
+    }
+
     /// Judge a response against expected output with a specific criterion.
     ///
     /// Tries function calling first, falls back to JSON extraction.
@@ -157,13 +199,8 @@ impl StructuredJudge {
         criterion: &str,
     ) -> Result<StructuredVerdict> {
         if let Some(decision_model) = &self.decision_model {
-            return decision_judge::structured_match(
-                decision_model.as_ref(),
-                expected,
-                actual,
-                criterion,
-            )
-            .await;
+            let asked = decision_judge::structured_match_asked(expected, actual, criterion);
+            return decision_judge::structured(decision_model.as_ref(), asked).await;
         }
         let system_prompt = format!(
             r#"You are an evaluation judge. Evaluate the actual response against the expected response for the given criterion.
@@ -197,13 +234,8 @@ Example response:
         rubric: &JudgeRubric,
     ) -> Result<StructuredVerdict> {
         if let Some(decision_model) = &self.decision_model {
-            return decision_judge::structured_rubric(
-                decision_model.as_ref(),
-                response,
-                context,
-                rubric,
-            )
-            .await;
+            let asked = decision_judge::structured_rubric_asked(response, context, rubric)?;
+            return decision_judge::structured(decision_model.as_ref(), asked).await;
         }
         let mut scale_description = String::new();
         for point in &rubric.scale {
