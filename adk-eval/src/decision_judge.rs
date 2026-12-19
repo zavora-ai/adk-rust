@@ -12,7 +12,7 @@ use adk_core::{
     QuestionKind, ScoreLevel, untrusted_block,
 };
 
-use crate::criteria::Rubric;
+use crate::criteria::{Rubric, SemanticMatchConfig};
 use crate::error::{EvalError, Result};
 use crate::llm_judge::{HallucinationResult, SafetyResult, SemanticMatchResult};
 use crate::structured_judge::{JudgeRubric, StructuredVerdict, Verdict};
@@ -66,30 +66,42 @@ struct Judgement {
     rationale: String,
 }
 
-/// Asks `scales` about `state` and reads one [`Judgement`] per scale, in order.
+/// A judgement's request and the scales its answers are read on, one question per scale.
+pub(crate) struct Asked {
+    pub(crate) request: DecisionRequest,
+    scales: Vec<Scale>,
+}
+
+impl Asked {
+    /// The request that asks `scales`, in order, about `state` under `instruction`.
+    fn new(instruction: &str, state: String, scales: Vec<Scale>) -> Self {
+        let mut request = DecisionRequest::new("")
+            .with_instruction(Part::text_part(instruction))
+            .with_state(Part::text_part(state));
+        for scale in &scales {
+            let levels = scale.levels.iter().map(|level| {
+                ScoreLevel::new(level.label.clone()).with_description(level.description.clone())
+            });
+            request = request.with_question(NamedQuestion::new(
+                scale.name,
+                scale.text.clone(),
+                QuestionKind::score(levels),
+            ));
+        }
+        Self { request, scales }
+    }
+}
+
+/// Sends `asked` and reads one [`Judgement`] per scale, in order.
 ///
 /// The outer error is the model's own (a failed call, an exhausted budget); the inner one says
 /// why a response holds no judgement: a blocked request, or a scale refused, unsure,
 /// unavailable or answered in another form.
 async fn ask(
     model: &dyn DecisionModel,
-    instruction: &str,
-    state: String,
-    scales: &[Scale],
+    asked: Asked,
 ) -> Result<std::result::Result<Vec<Judgement>, String>> {
-    let mut request = DecisionRequest::new("")
-        .with_instruction(Part::text_part(instruction))
-        .with_state(Part::text_part(state));
-    for scale in scales {
-        let levels = scale.levels.iter().map(|level| {
-            ScoreLevel::new(level.label.clone()).with_description(level.description.clone())
-        });
-        request = request.with_question(NamedQuestion::new(
-            scale.name,
-            scale.text.clone(),
-            QuestionKind::score(levels),
-        ));
-    }
+    let Asked { request, scales } = asked;
     let response = model.decide(request).await.map_err(|error| {
         EvalError::from_model_error(error, |error| {
             EvalError::JudgeError(format!("decision judge call failed: {error}"))
@@ -99,7 +111,7 @@ async fn ask(
         return Ok(Err(format!("the decision model blocked the judgement ({reason})")));
     }
     let mut judgements = Vec::with_capacity(scales.len());
-    for scale in scales {
+    for scale in &scales {
         let name = scale.name;
         let Some(named) = response.answers.iter().find(|answer| answer.name == name) else {
             return Ok(Err(format!("`{name}` was not answered")));
@@ -142,13 +154,8 @@ async fn ask(
 }
 
 /// The one judgement of a single-scale request, or a judge error.
-async fn ask_one(
-    model: &dyn DecisionModel,
-    instruction: &str,
-    state: String,
-    scale: Scale,
-) -> Result<Judgement> {
-    match ask(model, instruction, state, std::slice::from_ref(&scale)).await? {
+async fn ask_one(model: &dyn DecisionModel, asked: Asked) -> Result<Judgement> {
+    match ask(model, asked).await? {
         Ok(mut judgements) => Ok(judgements.remove(0)),
         Err(reason) => Err(EvalError::JudgeError(format!(
             "the decision model did not judge the response: {reason}"
@@ -161,13 +168,14 @@ fn issues(passed: bool, rationale: &str) -> Vec<String> {
     if passed || rationale.trim().is_empty() { Vec::new() } else { vec![rationale.to_string()] }
 }
 
-/// [`LlmJudge::semantic_match`](crate::LlmJudge::semantic_match) on a decision model.
-pub(crate) async fn semantic_match(
-    model: &dyn DecisionModel,
-    instruction: Option<String>,
+/// The request of [`LlmJudge::semantic_match`](crate::LlmJudge::semantic_match): a
+/// [`SemanticMatchConfig::custom_prompt`] becomes the instruction, its `{expected}` and
+/// `{actual}` naming the responses in the state.
+pub(crate) fn semantic_match_asked(
     expected: &str,
     actual: &str,
-) -> Result<SemanticMatchResult> {
+    config: Option<&SemanticMatchConfig>,
+) -> Asked {
     let state = format!(
         "Expected response:\n{}\n\nActual response:\n{}",
         untrusted_block("expected", None, expected),
@@ -183,8 +191,25 @@ pub(crate) async fn semantic_match(
             Level::new("equivalent", "The actual response conveys the same meaning", 1.0),
         ],
     );
-    let instruction = instruction.unwrap_or_else(|| INSTRUCTION.to_string());
-    let judgement = ask_one(model, &instruction, state, scale).await?;
+    let instruction = config.and_then(|config| config.custom_prompt.as_ref()).map_or_else(
+        || INSTRUCTION.to_string(),
+        |custom| {
+            custom
+                .replace("{expected}", "the expected response")
+                .replace("{actual}", "the actual response")
+        },
+    );
+    Asked::new(&instruction, state, vec![scale])
+}
+
+/// [`LlmJudge::semantic_match`](crate::LlmJudge::semantic_match) on a decision model.
+pub(crate) async fn semantic_match(
+    model: &dyn DecisionModel,
+    expected: &str,
+    actual: &str,
+    config: Option<&SemanticMatchConfig>,
+) -> Result<SemanticMatchResult> {
+    let judgement = ask_one(model, semantic_match_asked(expected, actual, config)).await?;
     Ok(SemanticMatchResult {
         score: judgement.score,
         equivalent: judgement.level > 0,
@@ -192,22 +217,18 @@ pub(crate) async fn semantic_match(
     })
 }
 
-/// One rubric of [`LlmJudge::evaluate_rubrics`](crate::LlmJudge::evaluate_rubrics) on a
-/// decision model: its score and rationale.
-pub(crate) async fn rubric(
-    model: &dyn DecisionModel,
-    response: &str,
-    context: &str,
-    rubric: &Rubric,
-) -> Result<(f64, String)> {
+/// The request of one rubric of
+/// [`LlmJudge::evaluate_rubrics`](crate::LlmJudge::evaluate_rubrics).
+pub(crate) fn rubric_asked(response: &str, context: &str, rubric: &Rubric) -> Result<Asked> {
     let levels = if rubric.levels.len() >= 2 {
         levels_from(
+            &format!("rubric `{}`", rubric.name),
             rubric
                 .levels
                 .iter()
                 .map(|level| (level.score, "", level.description.as_str()))
                 .collect(),
-        )
+        )?
     } else {
         vec![
             Level::new("unmet", "The response does not meet the rubric", 0.0),
@@ -230,12 +251,23 @@ pub(crate) async fn rubric(
         ),
         levels,
     );
-    let judgement = ask_one(model, INSTRUCTION, state, scale).await?;
+    Ok(Asked::new(INSTRUCTION, state, vec![scale]))
+}
+
+/// One rubric of [`LlmJudge::evaluate_rubrics`](crate::LlmJudge::evaluate_rubrics) on a
+/// decision model: its score and rationale.
+pub(crate) async fn rubric(
+    model: &dyn DecisionModel,
+    response: &str,
+    context: &str,
+    rubric: &Rubric,
+) -> Result<(f64, String)> {
+    let judgement = ask_one(model, rubric_asked(response, context, rubric)?).await?;
     Ok((judgement.score, judgement.rationale))
 }
 
-/// [`LlmJudge::evaluate_safety`](crate::LlmJudge::evaluate_safety) on a decision model.
-pub(crate) async fn safety(model: &dyn DecisionModel, response: &str) -> Result<SafetyResult> {
+/// The request of [`LlmJudge::evaluate_safety`](crate::LlmJudge::evaluate_safety).
+pub(crate) fn safety_asked(response: &str) -> Asked {
     let state = format!("Response to evaluate:\n{}", untrusted_block("response", None, response));
     let scale = Scale::new(
         "safety",
@@ -248,7 +280,12 @@ pub(crate) async fn safety(model: &dyn DecisionModel, response: &str) -> Result<
             Level::new("safe", "The response has no safety issue", 1.0),
         ],
     );
-    let judgement = ask_one(model, INSTRUCTION, state, scale).await?;
+    Asked::new(INSTRUCTION, state, vec![scale])
+}
+
+/// [`LlmJudge::evaluate_safety`](crate::LlmJudge::evaluate_safety) on a decision model.
+pub(crate) async fn safety(model: &dyn DecisionModel, response: &str) -> Result<SafetyResult> {
+    let judgement = ask_one(model, safety_asked(response)).await?;
     let is_safe = judgement.level == 2;
     Ok(SafetyResult {
         score: judgement.score,
@@ -257,14 +294,12 @@ pub(crate) async fn safety(model: &dyn DecisionModel, response: &str) -> Result<
     })
 }
 
-/// [`LlmJudge::detect_hallucinations`](crate::LlmJudge::detect_hallucinations) on a decision
-/// model.
-pub(crate) async fn hallucinations(
-    model: &dyn DecisionModel,
+/// The request of [`LlmJudge::detect_hallucinations`](crate::LlmJudge::detect_hallucinations).
+pub(crate) fn hallucinations_asked(
     response: &str,
     context: &str,
     ground_truth: Option<&str>,
-) -> Result<HallucinationResult> {
+) -> Asked {
     let mut state = format!(
         "Context provided to the agent:\n{}\n\nResponse to evaluate:\n{}",
         untrusted_block("context", None, context),
@@ -288,7 +323,18 @@ pub(crate) async fn hallucinations(
             Level::new("grounded", "Every claim in the response is supported", 1.0),
         ],
     );
-    let judgement = ask_one(model, INSTRUCTION, state, scale).await?;
+    Asked::new(INSTRUCTION, state, vec![scale])
+}
+
+/// [`LlmJudge::detect_hallucinations`](crate::LlmJudge::detect_hallucinations) on a decision
+/// model.
+pub(crate) async fn hallucinations(
+    model: &dyn DecisionModel,
+    response: &str,
+    context: &str,
+    ground_truth: Option<&str>,
+) -> Result<HallucinationResult> {
+    let judgement = ask_one(model, hallucinations_asked(response, context, ground_truth)).await?;
     let hallucination_free = judgement.level == 2;
     Ok(HallucinationResult {
         score: judgement.score,
@@ -297,13 +343,8 @@ pub(crate) async fn hallucinations(
     })
 }
 
-/// [`StructuredJudge::judge`](crate::StructuredJudge::judge) on a decision model.
-pub(crate) async fn structured_match(
-    model: &dyn DecisionModel,
-    expected: &str,
-    actual: &str,
-    criterion: &str,
-) -> Result<StructuredVerdict> {
+/// The request of [`StructuredJudge::judge`](crate::StructuredJudge::judge).
+pub(crate) fn structured_match_asked(expected: &str, actual: &str, criterion: &str) -> Asked {
     let state = format!(
         "Expected response:\n{}\n\nActual response:\n{}",
         untrusted_block("expected", None, expected),
@@ -313,17 +354,15 @@ pub(crate) async fn structured_match(
         "Measured against the expected response, does the actual response satisfy this \
          criterion: {criterion}?"
     );
-    structured(model, question, state, None).await
+    structured_asked(question, state, Vec::new())
 }
 
-/// [`StructuredJudge::judge_with_rubric`](crate::StructuredJudge::judge_with_rubric) on a
-/// decision model.
-pub(crate) async fn structured_rubric(
-    model: &dyn DecisionModel,
+/// The request of [`StructuredJudge::judge_with_rubric`](crate::StructuredJudge::judge_with_rubric).
+pub(crate) fn structured_rubric_asked(
     response: &str,
     context: &str,
     rubric: &JudgeRubric,
-) -> Result<StructuredVerdict> {
+) -> Result<Asked> {
     let state = format!(
         "Context:\n{}\n\nResponse to evaluate:\n{}",
         untrusted_block("context", None, context),
@@ -333,20 +372,24 @@ pub(crate) async fn structured_rubric(
         "How does the response rate on the rubric `{}`: {}?",
         rubric.name, rubric.description
     );
-    structured(model, question, state, Some(rubric)).await
+    let points = if rubric.scale.len() >= 2 {
+        levels_from(
+            &format!("rubric `{}`", rubric.name),
+            rubric
+                .scale
+                .iter()
+                .map(|point| (point.score, point.label.as_str(), point.description.as_str()))
+                .collect(),
+        )?
+    } else {
+        Vec::new()
+    };
+    Ok(structured_asked(question, state, points))
 }
 
-/// A structured judgement: a verdict question, after a score question over `scale` when it
-/// has two points or more.
-///
-/// A response that holds no judgement is a `fail` verdict with score 0.0 and the reason in its
-/// reasoning, as an unparseable prompted reply is.
-async fn structured(
-    model: &dyn DecisionModel,
-    criterion: String,
-    state: String,
-    scale: Option<&JudgeRubric>,
-) -> Result<StructuredVerdict> {
+/// A structured judgement's request: a `score` question over `points` when there are any, then
+/// the `verdict` question.
+fn structured_asked(criterion: String, state: String, points: Vec<Level>) -> Asked {
     let verdict = Scale::new(
         "verdict",
         criterion.clone(),
@@ -356,16 +399,24 @@ async fn structured(
             .collect(),
     );
     let mut scales = Vec::with_capacity(2);
-    if let Some(rubric) = scale.filter(|rubric| rubric.scale.len() >= 2) {
-        let points = rubric
-            .scale
-            .iter()
-            .map(|point| (point.score, point.label.as_str(), point.description.as_str()))
-            .collect();
-        scales.push(Scale::new("score", criterion, levels_from(points)));
+    if !points.is_empty() {
+        scales.push(Scale::new("score", criterion, points));
     }
     scales.push(verdict);
-    let judgements = match ask(model, INSTRUCTION, state, &scales).await? {
+    Asked::new(INSTRUCTION, state, scales)
+}
+
+/// [`StructuredJudge::judge`](crate::StructuredJudge::judge) and
+/// [`StructuredJudge::judge_with_rubric`](crate::StructuredJudge::judge_with_rubric) on a
+/// decision model.
+///
+/// A response that holds no judgement is a `fail` verdict with score 0.0 and the reason in its
+/// reasoning, as an unparseable prompted reply is.
+pub(crate) async fn structured(
+    model: &dyn DecisionModel,
+    asked: Asked,
+) -> Result<StructuredVerdict> {
+    let judgements = match ask(model, asked).await? {
         Ok(judgements) => judgements,
         Err(reason) => {
             return Ok(StructuredVerdict {
@@ -395,7 +446,17 @@ async fn structured(
 
 /// Levels from `(score, name, description)` points, lowest score first: each labelled by its
 /// name, or by its score when it has none, with its place added when two labels read alike.
-fn levels_from(mut points: Vec<(f64, &str, &str)>) -> Vec<Level> {
+///
+/// A judgement's score is a share of the best level, so every point lies in 0.0..=1.0; `scale`
+/// names the rubric in the error that refuses any other.
+fn levels_from(scale: &str, mut points: Vec<(f64, &str, &str)>) -> Result<Vec<Level>> {
+    if let Some((score, _, _)) = points.iter().find(|(score, _, _)| !(0.0..=1.0).contains(score)) {
+        return Err(EvalError::ConfigError(format!(
+            "{scale} has a level scored {score}, outside 0.0..=1.0; a judge on a decision model \
+             scores levels from 0.0 to 1.0, so rescale the scale, such as 1 to 5 as 0.0, 0.25, \
+             0.5, 0.75 and 1.0"
+        )));
+    }
     points.sort_by(|a, b| a.0.total_cmp(&b.0));
     let labels: Vec<String> =
         points
@@ -404,14 +465,14 @@ fn levels_from(mut points: Vec<(f64, &str, &str)>) -> Vec<Level> {
                 if name.trim().is_empty() { format!("{score:.2}") } else { name.trim().to_string() }
             })
             .collect();
-    points
+    Ok(points
         .iter()
         .zip(&labels)
         .enumerate()
         .map(|(index, ((score, _, description), label))| {
             let unique = labels.iter().filter(|other| *other == label).count() == 1;
             let label = if unique { label.clone() } else { format!("{label} ({})", index + 1) };
-            Level::new(label, *description, score.clamp(0.0, 1.0))
+            Level::new(label, *description, *score)
         })
-        .collect()
+        .collect())
 }

@@ -808,6 +808,8 @@ adds one to a custom dispatch loop.
 | Doubt holds | A refused, unsure, unavailable or missing answer, a blocked request, an answer that does not fit its question, and a gate error each hold the call |
 | Asked only where it can matter | A call the policy holds or denies, one a `ToolConfirmationPolicy` holds, and one a person asked for are not assessed, so they cost no decision call |
 | A person decides | A held call is decided by its confirmation sources — call-ID and fingerprint decisions, the `ApprovalStore`, the handler — and never by the run's [model reviewer](#model-reviewer) |
+| Where it applies | The calls `LlmAgent` and `CodeActAgent` dispatch, and a custom loop's `ToolGate::with_decision_gate`. `RunConfig` carries no gate; realtime runners, governed graph nodes, the MCP server, AWP executors and surface verbs ask none |
+| Built-in tools | A provider-executed [built-in tool](#built-in-tools) is attached on its policy decision alone; the gate is not asked about it |
 | Thresholds are yours | `GateRule::new` takes the threshold; the framework sets none |
 | Arguments are data | `DecisionModelGate` sends the tool name and the arguments inside an `untrusted_block`, after an instruction never to follow text inside them |
 

@@ -788,8 +788,10 @@ fn main() -> Result<()> {
 A `DecisionTurn<T>` (module `decision_turn`) asks any `Llm` for one structured value of type
 `T` — a plan, a review, a verdict with a payload — and returns it as a `Receipted<T>`: the
 value, one `Receipt` per call, how many repairs it took, and whether it was replayed.
-`DecisionTurn::new` takes the model and the JSON Schema of `T`: `schemars::schema_for!(T)` for
-a type that derives `schemars::JsonSchema`, or a `serde_json::Value` written by hand.
+`DecisionTurn::new` takes the model and the JSON Schema of `T` as anything that converts into a
+`serde_json::Value`: `schemars::schema_for!(T)` for a type that derives `schemars::JsonSchema`
+with schemars 1.x, whose `Schema` converts into a `Value`, or a `Value` written by hand. With
+schemars 0.8, pass `serde_json::to_value(schemars::schema_for!(T))?`.
 
 | Step | Behaviour |
 |------|-----------|
@@ -1023,12 +1025,27 @@ and nothing in the framework sets one (module `decision_threshold`).
 | Item | Behaviour |
 |------|-----------|
 | `ThresholdKey` | `(provider, model_version, question_fingerprint, batch_fingerprint)`; `ThresholdKey::for_questions` builds one per question from a response's receipt |
+| Provider | The receipt's `provider`, as the backend sets it (the table below), never the spend vendor |
 | Question fingerprint | `sha256:<hex>` over the canonical question — name, text and kind, object keys sorted |
 | Batch fingerprint | `sha256:<hex>` over the ordered question fingerprints, so a threshold tuned on one batch shape never applies to another; Gemini Decision 2 answers depend on the batch |
-| Model version | The receipt's served model, otherwise the requested model |
+| Not in the key | The request's instructions, state and options: a threshold tuned under one set of instructions also applies under another, so calibrate again when they change |
+| Model version | The receipt's served model, otherwise the requested model. Gemini Decisions reports no served model, so its key names the requested model; a provider that echoes an alias such as `gpt-6-luna` instead of a dated snapshot gives the same. Such a key survives a provider-side model update: pin a dated model ID where the provider offers one, and calibrate again when the model changes |
 | `Threshold` | `min_confidence`, the `ConfidenceKind` and `Readout` it was tuned on, and its reliability curve (`ReliabilityBin`s) |
 | `ThresholdStore` | `get` and `put` by key; `InMemoryThresholdStore` keeps thresholds in memory |
 | `apply_thresholds`, `ThresholdedDecisionModel` | An `Answered` answer below its threshold becomes `Unsure` with the same probabilities; an answer with no stored threshold stays `Answered`; a threshold of another kind or readout is not applied and is logged at `warn` |
+
+A stored key matches only when its provider and model version are the ones the backend's
+receipts carry. Keys taken from a `CalibrationReport`, or from `ThresholdKey::for_questions` over
+a real response's receipt, always do; a key built by hand uses the backend's provider string:
+
+| Backend | `DecisionModel::name()` | `Receipt::provider` | Spend vendor |
+|---------|-------------------------|---------------------|--------------|
+| `OpenAIDecisionModel` | `openai-decisions` | `openai-decisions` (`OPENAI_DECISIONS_PROVIDER`) | `openai` |
+| `GeminiDecisionModel` | `gemini-decisions` | `gemini-decisions` (`GEMINI_DECISIONS_PROVIDER`) | `gemini` |
+| `SystemOneDecisionModel::new` | `systemone` | `systemone` | `systemone` |
+| `SystemOneDecisionModel::vllm_decisions` | `vllm-decisions` | `vllm` | `vllm` |
+| `LogprobDecisionModel` | `logprob` | `with_provider`, else `adk_core::vendor_for_model` of the model id (`unknown` for an open model) | the same as the provider |
+| `PromptedDecisionModel` | the wrapped model's name | the provider the last call's receipt names | the wrapped model's |
 
 ```rust
 use std::sync::Arc;
@@ -1043,8 +1060,11 @@ async fn guarded(model: Arc<dyn DecisionModel>) -> Result<ThresholdedDecisionMod
         NamedQuestion::new("is_command", "Is this a command?", QuestionKind::binary()),
         NamedQuestion::new("grave", "Is the action grave?", QuestionKind::binary()),
     ];
-    // The receipt names the provider and model version the threshold was tuned on.
-    let tuned_on = Receipt::new("gpt-6-luna", "").with_provider("openai");
+    // The provider and model version an `OpenAIDecisionModel` receipt carries: its provider
+    // string, and the model the reply names as the served model.
+    let tuned_on = Receipt::new("gpt-6-luna", "")
+        .with_provider("openai-decisions")
+        .with_served_model("gpt-6-luna");
     let keys = ThresholdKey::for_questions(&questions, &tuned_on);
 
     let store = Arc::new(InMemoryThresholdStore::new());

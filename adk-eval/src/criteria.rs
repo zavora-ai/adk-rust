@@ -259,6 +259,11 @@ pub struct SemanticMatchConfig {
     /// `{expected}` and `{actual}` are replaced with the two responses. The prompt must
     /// ask for an `EQUIVALENT: YES/NO/PARTIAL` line and a `SCORE:` line from 0.0 to 1.0;
     /// a reply without either is a judge error.
+    ///
+    /// On a judge with a [decision model](crate::LlmJudge::with_decision_model) the prompt
+    /// replaces the decision request's instruction, with `{expected}` and `{actual}` naming
+    /// the responses in its state. It describes only the criterion: the decision model fixes
+    /// the reply's form, and asking for `EQUIVALENT:` and `SCORE:` lines conflicts with it.
     pub custom_prompt: Option<String>,
 }
 

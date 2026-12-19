@@ -88,9 +88,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | A question the response does not answer | `AnswerStatus::Unavailable` |
 | `model`, `usage`, `x-inference-id` header | The receipt's served model, usage and request id |
 
-Every confidence is `1 - H(p) / ln(N)` over the answer's normalised probabilities, the System One
-definition. The default profile takes 64 questions, 255 options and 10 score levels, text state
-only; `with_profile` sets a server's own limits and readout:
+Every choice, score and binary confidence is `1 - H(p) / ln(N)` over the answer's normalised
+probabilities, the System One definition; an extension answer carries the confidence the server
+reports, as `ConfidenceKind::ProviderDefined`. The default profile takes 64 questions, 255
+options and 10 score levels, text state only; `with_profile` sets a server's own limits and
+readout:
 
 ```rust
 use adk_core::{DecisionModel, DecisionProfile, Readout};
@@ -196,7 +198,7 @@ bearer token and redacted from `Debug` output.
 | `model.systemone.extension_conflict` | A request extension is not an object or sets a field the backend builds |
 | `model.systemone.api_error` | The server answered an HTTP error other than vLLM's 501 |
 | `model.systemone.response` | The response body could not be read |
-| `model.logprob.label_tokens` | Labels that cannot be told apart by their first token |
+| `model.logprob.label_tokens` | Labels that cannot be told apart by their first character (case-insensitive), or a label of several words |
 
 ---
 

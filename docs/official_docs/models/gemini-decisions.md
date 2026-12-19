@@ -213,7 +213,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `adk-core` | Gemini Decisions |
 |------------|------------------|
 | `state` | the shared input: text alone as a string, else content blocks chosen by MIME type (`image`, `audio`, `video`, otherwise `document`); adjacent text parts are joined with a blank line |
-| `instructions` | text only; the API takes no request-level instructions, so they open every question's instructions |
+| `instructions` | text only; the API takes no request-level instructions, so they open every question's instructions, except an extension question's, which is sent as given |
 | question name | the question key; when any name is not 1 to 64 characters of `[A-Za-z0-9_-]`, every question is keyed by position (`q0`, `q1`, …) and answered under its own name |
 | `QuestionKind::Binary` | `noul`, the true and false descriptions as `criteria` |
 | `QuestionKind::Choice` | `choice`; text options only, each with its description or `""` |

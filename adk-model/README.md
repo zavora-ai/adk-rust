@@ -900,7 +900,7 @@ The `systemone` feature adds three `adk_core::DecisionModel` backends, each chec
 |---------|----------|---------|
 | `SystemOneDecisionModel::new` | System One `POST /v1/systemone`: state, positional images, questions keyed by name | `Native`, normalised-entropy confidence |
 | `SystemOneDecisionModel::vllm_decisions` | vLLM's text-only `POST /v1/decisions`; a `refusal` answer is `Refused`, HTTP 501 leaves every question `Unavailable` | `LogprobReadout`, normalised-entropy confidence |
-| `LogprobDecisionModel` | Any OpenAI-compatible chat endpoint with `top_logprobs`, one call per question; labels sharing a first token fail with `LOGPROB_LABEL_TOKENS_CODE` | `LogprobReadout`, softmax over the option labels |
+| `LogprobDecisionModel` | Any OpenAI-compatible chat endpoint with `top_logprobs`, one call per question; labels sharing a first character (case-insensitive) fail with `LOGPROB_LABEL_TOKENS_CODE` | `LogprobReadout`, softmax over the option labels |
 
 ```rust,no_run
 use adk_core::{DecisionModel, DecisionRequest, NamedQuestion, Part, QuestionKind};
