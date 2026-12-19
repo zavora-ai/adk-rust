@@ -10,12 +10,19 @@
 //! - [`crate::catalog::validate_model_selection`] accepts unknown IDs so private, fine-tuned,
 //!   newly released, and deployment-scoped models remain usable, but rejects
 //!   identifiers known to be retired.
+//! - [`crate::catalog::capabilities`] describes what a known model accepts and offers, and
+//!   [`crate::catalog::validate_effort`] checks a reasoning effort against it.
 //!
 //! Azure AI, Amazon Bedrock, and Volcano Engine Ark intentionally have no
 //! universal default. Their model or deployment identifiers vary by resource,
 //! region, account, or endpoint and must be supplied explicitly.
 
 use serde::{Deserialize, Serialize};
+
+pub(crate) mod capability_table;
+pub use capability_table::{
+    CapabilitySupport, ModelCapabilities, RequestParameter, capabilities, validate_effort,
+};
 
 /// Date on which the bundled catalog was verified against provider documentation.
 pub const CATALOG_AS_OF: &str = "2026-11-17";
