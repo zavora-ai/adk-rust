@@ -118,7 +118,7 @@ async fn update_memory_posts_to_the_memory() {
         .await
         .unwrap();
 
-    let Captured { request_line, betas, body } = sent.await.unwrap();
+    let Captured { request_line, betas, body, .. } = sent.await.unwrap();
     assert_eq!(request_line, "POST /v1/memory_stores/memstore_1/memories/mem_1 HTTP/1.1");
     assert_eq!(betas, ["agent-memory-2026-07-22"]);
     assert_eq!(body, json!({"path": "/archive/notes.md"}));
@@ -134,7 +134,7 @@ async fn memory_store_calls_send_only_the_agent_memory_beta() {
         .await
         .unwrap();
 
-    let Captured { request_line, betas, body } = sent.await.unwrap();
+    let Captured { request_line, betas, body, .. } = sent.await.unwrap();
     assert_eq!(request_line, "POST /v1/memory_stores HTTP/1.1");
     assert_eq!(betas, ["agent-memory-2026-07-22"]);
     assert_eq!(body, json!({"name": "notes"}));
@@ -152,7 +152,7 @@ async fn default_cloud_environment_denies_network_egress() {
 
     client(&base_url).create_environment(CreateEnvironmentParams::cloud("sandbox")).await.unwrap();
 
-    let Captured { request_line, betas, body } = sent.await.unwrap();
+    let Captured { request_line, betas, body, .. } = sent.await.unwrap();
     assert_eq!(request_line, "POST /v1/environments HTTP/1.1");
     assert_eq!(betas, ["managed-agents-2026-04-01"]);
     assert_eq!(
