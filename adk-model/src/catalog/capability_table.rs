@@ -978,6 +978,8 @@ mod tests {
             persistent_reasoning: CapabilitySupport::Unknown,
             config_change: CapabilitySupport::Unknown,
             compaction: CapabilitySupport::Unsupported,
+            cached_instructions: CapabilitySupport::Unknown,
+            message_phases: CapabilitySupport::Unknown,
             context_window_tokens: Some(1_048_576),
             max_output_tokens: Some(65_536),
         });
