@@ -16,7 +16,7 @@ use async_openai::types::responses::{
     InputItem, InputParam, Item, MessageItem, MessagePhase, OutputItem, OutputMessageContent,
     Prompt, PromptCacheRetention as OaiPromptCacheRetention, Reasoning,
     ReasoningEffort as OaiReasoningEffort, ReasoningItemContent,
-    ReasoningSummary as OaiReasoningSummary, Response, ResponseTextParam, Role,
+    ReasoningSummary as OaiReasoningSummary, ResponseTextParam, Role,
     ServiceTier as OaiServiceTier, Status, SummaryPart, TextResponseFormatConfiguration, Tool,
     Truncation,
 };
@@ -820,7 +820,8 @@ pub(super) fn request_body(
 /// Iterates `Response.output` items, converts each via [`output_item_to_parts`],
 /// collects all parts into a single `Content`, and maps usage, finish reason,
 /// and provider metadata.
-pub fn from_response(response: &Response) -> LlmResponse {
+#[cfg(test)]
+fn from_response(response: &async_openai::types::responses::Response) -> LlmResponse {
     from_projection(&Projection::from(response))
 }
 
@@ -1255,7 +1256,9 @@ fn extract_tool_search_selected(
 /// `encrypted_content` from reasoning items, and `built_in_tool_outputs` from web search,
 /// file search, code interpreter, image generation, MCP, shell, and skill calls.
 #[cfg(test)]
-fn build_provider_metadata(response: &Response) -> Option<serde_json::Value> {
+fn build_provider_metadata(
+    response: &async_openai::types::responses::Response,
+) -> Option<serde_json::Value> {
     projection_metadata(&Projection::from(response))
 }
 
@@ -1390,7 +1393,7 @@ mod tests {
     use super::*;
     use adk_core::{GenerateContentConfig, LlmRequest};
     use async_openai::types::responses::{
-        ConversationParam, PromptCacheRetention as OaiPromptCacheRetention,
+        ConversationParam, PromptCacheRetention as OaiPromptCacheRetention, Response,
         ServiceTier as OaiServiceTier, WebSearchActionSearch, WebSearchToolCall,
         WebSearchToolCallAction, WebSearchToolCallStatus,
     };
