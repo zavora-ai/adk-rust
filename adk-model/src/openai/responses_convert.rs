@@ -75,6 +75,9 @@ pub fn contents_to_input_items(contents: &[Content]) -> Result<Vec<InputItem>, A
 /// Converts `contents` to input items, with the number of items converted up to and including
 /// each content, so a cache breakpoint can be placed after any of them.
 fn input_items_by_content(contents: &[Content]) -> Result<(Vec<InputItem>, Vec<usize>), AdkError> {
+    // A client call's answer is read whole, before images move out of tool results.
+    let (client_calls, contents) = super::client_calls::Replay::of(contents)?;
+    let contents = contents.as_ref();
     let expanded = crate::tool_result::with_images(contents);
     // `with_images` keeps every content in order, taking images out of tool results, and
     // inserts user turns holding those images, which carry no function response.
@@ -82,7 +85,7 @@ fn input_items_by_content(contents: &[Content]) -> Result<(Vec<InputItem>, Vec<u
     let mut items = Vec::new();
     let mut ends = Vec::with_capacity(contents.len());
     for content in expanded.iter() {
-        items.extend(content_to_input_items(content)?);
+        items.extend(content_to_input_items(content, &client_calls)?);
         let original = !inserted_turns
             || contents.get(ends.len()).is_some_and(|next| {
                 next == content
@@ -411,7 +414,10 @@ fn request_uses_computer_use_tool(request: &LlmRequest) -> bool {
 }
 
 /// Convert a single ADK `Content` to one or more `InputItem`s.
-fn content_to_input_items(content: &Content) -> Result<Vec<InputItem>, AdkError> {
+fn content_to_input_items(
+    content: &Content,
+    client_calls: &super::client_calls::Replay,
+) -> Result<Vec<InputItem>, AdkError> {
     let role = content.role.as_str();
     let mut items = Vec::new();
     let mut reasoning_items = 0;
@@ -483,6 +489,8 @@ fn content_to_input_items(content: &Content) -> Result<Vec<InputItem>, AdkError>
                 }
             },
 
+            // A client call's item replays in place of the call that ran it.
+            Part::FunctionCall { id, .. } if client_calls.replaces_call(id.as_deref()) => {}
             Part::FunctionCall { name, args, id, .. } => {
                 let call_id = id.clone().unwrap_or_else(|| format!("call_{name}"));
                 let arguments = serde_json::to_string(args).unwrap_or_default();
@@ -496,6 +504,10 @@ fn content_to_input_items(content: &Content) -> Result<Vec<InputItem>, AdkError>
                 })));
             }
 
+            Part::FunctionResponse { id, .. } if client_calls.answer(id.as_deref()).is_some() => {
+                items
+                    .extend(client_calls.answer(id.as_deref()).flatten().map(wire::raw_input_item));
+            }
             Part::FunctionResponse { function_response, id, .. } => {
                 let call_id = id.clone().unwrap_or_else(|| "unknown".to_string());
                 let output_text =

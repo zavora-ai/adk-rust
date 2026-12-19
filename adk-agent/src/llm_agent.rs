@@ -5575,8 +5575,10 @@ impl Agent for LlmAgent {
                             if call.name == "transfer_to_agent" {
                                 return false;
                             }
+                            // A provider's approval request is governed here like any call.
                             if let Some(tool) = tool_map.get(&call.name)
                                 && tool.is_builtin()
+                                && !crate::provider_approval::is_request(&call.args)
                             {
                                 adk_telemetry::debug!(tool.name = %call.name, "skipping built-in tool execution");
                                 return false;
@@ -5969,6 +5971,10 @@ async fn execute_tool(
     ctx: Arc<dyn ToolContext>,
     args: serde_json::Value,
 ) -> Result<serde_json::Value> {
+    // An authorized approval request runs nothing: the provider makes the call it approves.
+    if tool.is_builtin() && crate::provider_approval::is_request(&args) {
+        return Ok(crate::provider_approval::approved());
+    }
     let runtime = tokio::runtime::Handle::try_current().ok().filter(|_| tool.is_agent_delegation());
     // The run's scope is current inside the tool, so media calls it makes count against the run.
     let Some(runtime) = runtime else {

@@ -116,6 +116,7 @@ mod grounding;
 pub mod guardrails;
 mod invocation_hooks;
 mod llm_agent;
+mod provider_approval;
 mod requested_call;
 mod skill_shim;
 pub mod subagents;
