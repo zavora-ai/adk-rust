@@ -26,7 +26,7 @@ static PROVIDERS: &[ProviderConfig] = &[
         name: "gemini",
         feature_flag: "gemini",
         env_var: "GOOGLE_API_KEY",
-        model_init_code: "adk_rust::model::GeminiModel::new(&api_key, \"gemini-4-hydrogen\")?",
+        model_init_code: "adk_rust::model::GeminiModel::new(&api_key, \"gemini-helium\")?",
         default_model: adk_model::catalog::GEMINI_DEFAULT,
         requires_api_key: true,
     },

@@ -137,7 +137,7 @@ cargo adk bench --format table --confirm-cost                         # terminal
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--model` | `gemini-4-hydrogen` | LLM model identifier |
+| `--model` | `gemini-helium` | LLM model identifier |
 | `--runs` | `5` | Measurement iterations per workload |
 | `--warmup` | `3` | Warm-up iterations (discarded) |
 | `--concurrency` | `1` | Agent concurrency level |

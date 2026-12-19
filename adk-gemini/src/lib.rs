@@ -24,7 +24,7 @@
 //! # }
 //! ```
 //!
-//! [`Gemini::new`] uses `gemini-4-hydrogen`; [`Gemini::with_model`] takes any [`Model`].
+//! [`Gemini::new`] uses `gemini-helium`; [`Gemini::with_model`] takes any [`Model`].
 //!
 //! ## Crate organization
 //!
