@@ -30,6 +30,7 @@ Every client implements the `adk_core::Llm` trait, so agents and runners accept 
 | Amazon Bedrock | `bedrock::BedrockClient` | `bedrock` | account- and region-specific |
 | Azure AI Inference | `azure_ai::AzureAIClient` | `azure-ai` | endpoint-specific |
 | Fallback chain over any of the above | `FallbackLlm` | always available | none |
+| Decision routing over any of the above | `RoutedLlm` | always available | none |
 | Test doubles | `ScriptedLlm`, `MockLlm` | always available | none |
 
 The catalog default is what `adk_model::catalog::recommended_model(provider)` returns. Role
@@ -810,6 +811,41 @@ fn main() {
         .fall_back_on(FallbackTrigger::Refusal)
         .build();
     assert_eq!(model.models().len(), 2);
+}
+```
+
+## Model routing
+
+`RoutedLlm` holds one client per route, ordered from the cheapest model to the most capable,
+and sends each request to one of them. See [Model routing](../docs/official_docs/models/routing.md).
+
+| Signal | Route |
+|--------|-------|
+| `RequestOptions::model` names a route or a route's model | That route alone; an unknown name fails with `model.routed.unknown_model` |
+| The `DecisionRouter`'s decision model answers the `route` choice question | The most likely route |
+| The answer is `Unsure`, or below `with_min_confidence` | The next route |
+| No answer, or no router | The default route |
+| The serving route fails on an escalation trigger before its first response | The next route, as in `FallbackLlm` |
+
+A policy stop (`model.policy_stop`) from a route or from the decision model is returned as is and
+never reaches another route. Every complete response carries `provider_metadata["routed"]`
+with the route, its model, the reason and the decision's confidence.
+
+```rust
+use std::sync::Arc;
+use adk_core::PromptedDecisionModel;
+use adk_model::{DecisionRouter, Route, RoutedLlm, ScriptedLlm, ScriptedResponse};
+
+fn main() -> adk_core::Result<()> {
+    let fast = Arc::new(ScriptedLlm::new("gemini-3.5-flash-lite", Vec::<ScriptedResponse>::new()));
+    let deep = Arc::new(ScriptedLlm::new("gemini-4-carbon", Vec::<ScriptedResponse>::new()));
+    let model = RoutedLlm::builder()
+        .route(Route::new("fast", fast.clone()).with_description("Short factual questions"))
+        .route(Route::new("deep", deep).with_description("Multi-step reasoning and code"))
+        .router(DecisionRouter::new(Arc::new(PromptedDecisionModel::new(fast))).with_min_confidence(0.7))
+        .build()?;
+    assert_eq!(model.routes().len(), 2);
+    Ok(())
 }
 ```
 

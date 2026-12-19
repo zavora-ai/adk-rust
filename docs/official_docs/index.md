@@ -33,6 +33,7 @@ Welcome to the official documentation for ADK-Rust (Agent Development Kit for Ru
 - [Gemini Decisions](models/gemini-decisions.md) - Calibrated answers to keyed yes-or-no, choice and score questions
 - [OpenCode Go and Zen](models/opencode.md) - Per-model routing across four wire APIs with conversation headers
 - [Model Fallback](models/fallback.md) - `FallbackLlm`: an ordered chain of models across providers, metered per attempt
+- [Model Routing](models/routing.md) - `RoutedLlm`: a decision model picks the route per request, escalating when unsure; `RequestOptions::model` overrides it
 - [System One, vLLM and Logprob Decision Backends](models/systemone.md) - `DecisionModel` backends for System One servers, vLLM `/v1/decisions`, and label-token readouts over OpenAI-compatible endpoints
 - [Ollama](models/ollama.md) - Local inference with Ollama
 - [mistral.rs Integration](models/mistralrs.md) - Native mistral.rs for high-performance local inference

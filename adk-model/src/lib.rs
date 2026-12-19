@@ -23,6 +23,7 @@
 //! | `BedrockClient` | Amazon Bedrock | `bedrock` |
 //! | `AzureAIClient` | Azure AI Inference | `azure-ai` |
 //! | [`FallbackLlm`] | An ordered chain of any of the above, each tried when the one before it fails | always |
+//! | [`RoutedLlm`] | Several of the above, one per request: chosen by a decision model or named in `RequestOptions::model`, escalating when unsure or failed | always |
 //! | [`ScriptedLlm`] | Test double that answers each call with the next scripted reply and records every request | always |
 //! | [`MockLlm`] | Test double that replays the same responses on every call | always |
 //!
@@ -196,6 +197,8 @@ pub mod pricing;
 pub mod provider;
 /// Retry logic with exponential backoff for transient provider errors.
 pub mod retry;
+/// Decision routing across several models, with per-request override and escalation.
+pub mod routed;
 /// Scripted LLM test double with per-call replies and request capture.
 pub mod scripted;
 #[cfg(any(
@@ -293,6 +296,7 @@ pub use pricing::PricingCatalog;
 pub use provider::ModelProvider;
 pub use retry::RetryConfig;
 pub use retry::ServerRetryHint;
+pub use routed::{DecisionRouter, Route, RouteReason, RoutedLlm, RoutedLlmBuilder};
 pub use scripted::{SCRIPT_EXHAUSTED_CODE, ScriptedLlm, ScriptedResponse};
 #[cfg(feature = "systemone")]
 pub use systemone::{

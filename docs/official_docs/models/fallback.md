@@ -163,6 +163,7 @@ provider origin, so native items such as thinking signatures are replayed only t
 | Mechanism | Scope | Page |
 |-----------|-------|------|
 | `FallbackLlm` | Any providers, any trigger above, client side | This page |
+| `RoutedLlm` | A decision model picks the starting model per request, then the triggers above escalate | [Model routing](routing.md) |
 | Anthropic server-side `fallbacks` | Claude refusals, inside one Messages request | [Anthropic client](anthropic.md) |
 | OpenRouter routing `models` | Models behind OpenRouter | [Model providers](providers.md) |
 | `on_model_error` plugin hook | Any failure the chain does not absorb; its response answers the turn | [Plugins](../core/plugins.md#model-fallback) |
