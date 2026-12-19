@@ -6,9 +6,9 @@
 | **Builds on** | [`spec-3.1-harness-agent.md`](spec-3.1-harness-agent.md) (the governed path, standing approvals, the computer-use pack, `Effort`), [`spec-3.2-agent-kernel.md`](spec-3.2-agent-kernel.md) (wake sources, drivers and their effect classes, quotas), [`spec-3.3-harness-ui.md`](spec-3.3-harness-ui.md) (the decision contract, approvals on surfaces), [`spec-3.7-vision.md`](spec-3.7-vision.md) (frames as a usage unit, approval evidence, the computer-use grounding work) |
 | **Target** | Release **3.1.0**: a minor release, additive only, with the semver gate at `minor` ([`.github/workflows/semver.yml:20`](../../.github/workflows/semver.yml)) |
 | **Grounding commit** | `origin/main` @ `77ec8a228` (2026-12-09) for every `file:line` reference. Files marked *not yet on main* are read from the working tree of the downstream integration branch and cited by path only |
-| **Evidence** | Eleven research reports dated 2026-12-17/18: OpenAI GPT-6 and GPT-6.3 Astra, GPT-Live, decision models, Gemini Decisions, Anthropic and Google, the official Anthropic Rust SDK, DeepSeek, Zarvis, Suave Art, and the state of the workspace. Where two reports disagree the later, deeper one wins ([§4.4](#44-conflicts-between-reports-and-how-they-resolve)). Provider claims carry the reports' tags: **[P]** primary source, **[S]** secondary source, **[N]** looked for and not found. A claim without a tag is a code fact at the grounding commit |
-| **Affected crates** | `adk-core` (request options, decision models, receipts, the turn journal, the budget tree, effect classes, policy verdicts); `adk-model` (OpenAI GPT-6 defects and surfaces, Anthropic and DeepSeek fixes, catalog, rate cards, decision backends, routing); `adk-gemini` (Decisions, regional endpoints); `adk-anthropic` (raw paths, Files and Skills GA, error detail); `adk-realtime` (GPT-Live under `openai-live`); `adk-agent`, `adk-graph`, `adk-runner` (decision consumers, async tools, lanes); `adk-session` (durable journal and budget stores); `adk-tool` (intent and hidden arguments, delegated MCP OAuth); `adk-computer-use` (OpenAI computer tool, accessibility targets); `adk-eval` (calibration, judges on the trait); `adk-kernel` (effect classes re-exported from core); `adk-payments` (auctions); NEW `adk-creative`; `cargo-adk` (template defaults); `adk-rust` (umbrella features) |
-| **Stability** | Every change passes `cargo-semver-checks --release-type minor`. New features `openai-live` (adk-realtime) and the Cloud path of `gemini-decisions` (Preview upstream) enter as **Experimental** carve-outs in `STABILITY.md`. `adk-creative`, if it ships ([Q8](#13-open-questions)), enters at **Experimental** |
+| **Evidence** | Fourteen research reports dated 2026-12-17/19: OpenAI GPT-6 and GPT-6.3 Astra, GPT-Live, GPT-Live 1.2, decision models, Gemini Decisions, Anthropic and Google, the official Anthropic Rust SDK, DeepSeek, Meta Muse, Mistral, Zarvis, Suave Art, and the state of the workspace. The Muse report ends with live checks run on 2026-12-19; the Mistral report rests on Mistral's published schema and docs, with no live call. Register entries FT, DT and SB come from CI runs and a live Zarvis run ([§8](#8-defect-register)). Where two reports disagree the later, deeper one wins ([§4.4](#44-conflicts-between-reports-and-how-they-resolve)). Provider claims carry the reports' tags: **[P]** primary source, **[S]** secondary source, **[N]** looked for and not found. A claim without a tag is a code fact at the grounding commit |
+| **Affected crates** | `adk-core` (request options, decision models, receipts, the turn journal, the budget tree, effect classes, policy verdicts, a standby usage unit); `adk-model` (OpenAI GPT-6 defects and surfaces, Anthropic, DeepSeek, Muse and Mistral fixes, catalog, rate cards, decision backends, routing, a Muse video client); `adk-gemini` (Decisions, regional endpoints); `adk-anthropic` (raw paths, Files and Skills GA, error detail); `adk-realtime` (GPT-Live under `openai-live`, Muse Realtime Voice under `muse-voice`); `adk-agent`, `adk-graph`, `adk-runner` (decision consumers, async tools, lanes); `adk-session` (durable journal and budget stores); `adk-tool` (intent and hidden arguments, delegated MCP OAuth); `adk-computer-use` (OpenAI computer tool, accessibility targets); `adk-eval` (calibration, judges on the trait); `adk-kernel` (effect classes re-exported from core; timing-sensitive tests); `adk-cli`, `adk-harness` (timing-sensitive tests); `adk-devtools` (size-bounded search results); `adk-payments` (auctions); NEW `adk-creative`; `cargo-adk` (template defaults); `adk-rust` (umbrella features) |
+| **Stability** | Every change passes `cargo-semver-checks --release-type minor`. New features `openai-live` and `muse-voice` (adk-realtime; the second name is [Q22](#13-open-questions)) and the Cloud path of `gemini-decisions` (Preview upstream) enter as **Experimental** carve-outs in `STABILITY.md`. `adk-creative`, if it ships ([Q8](#13-open-questions)), enters at **Experimental** |
 
 ---
 
@@ -18,7 +18,7 @@ A person at a desk says "send that to Ana and book the room", then changes their
 
 ADK-Rust 3.0.0 has the pieces but not the shapes. Typed decisions exist only as a prompted choice with a self-reported confidence ([`adk-core/src/decision.rs:151`](../../adk-core/src/decision.rs)); no type carries a probability vector, says how a confidence was produced, or reaches the decision endpoints OpenAI and Google now sell. Effort stops at `High` ([`adk-core/src/model.rs:757`](../../adk-core/src/model.rs)) while current models take `none` to `max`. The OpenAI catalog's newest flagship is `gpt-6-astra` ([`adk-model/src/catalog.rs:266`](../../adk-model/src/catalog.rs)); `gpt-6.3-astra` and `gpt-6.2-sol` are unpriced, so a cost cap refuses them outright ([`adk-core/src/metering.rs:79`](../../adk-core/src/metering.rs)). The Responses decoder fails on output items it does not know, classifies a policy stop as retryable, and calls a compaction endpoint that does not exist ([`adk-model/src/openai/compaction.rs:35`](../../adk-model/src/openai/compaction.rs)). GPT-Live sessions run outside the realtime traits, so no Live tool call reaches the governed path. Spend is capped per run ([`adk-core/src/budget.rs:128`](../../adk-core/src/budget.rs)), never per programme across processes, and no journal makes a model turn happen once.
 
-Release 3.1.0 closes those gaps without breaking a 3.0 caller. It adds a `DecisionModel` trait with five backends and a provenance tag on every answer; a receipt on every model call and a receipted typed decision turn; an exactly-once model-turn journal and a durable programme → batch → slot budget; a neutral vocabulary for effort, tool choice, service tiers, caching, end-user identity, configuration changes and compaction; correct and complete OpenAI GPT-6 support; GPT-Live as a governed provider; current Anthropic, DeepSeek and Gemini surfaces; one governance stack a desktop agent can adopt in place of its own; and current-generation models as the defaults, every one of them priced. The work ships as an ordered plan of small pull requests in six waves ([§12](#12-phased-delivery)).
+Release 3.1.0 closes those gaps without breaking a 3.0 caller. It adds a `DecisionModel` trait with five backends and a provenance tag on every answer; a receipt on every model call and a receipted typed decision turn; an exactly-once model-turn journal and a durable programme → batch → slot budget; a neutral vocabulary for effort, tool choice, service tiers, caching, end-user identity, configuration changes and compaction; correct and complete OpenAI GPT-6 support; GPT-Live as a governed provider, with `gpt-live-1.2` video from the browser; current Anthropic, DeepSeek, Gemini, Meta Muse and Mistral surfaces; one governance stack a desktop agent can adopt in place of its own; and current-generation models as the defaults, every one of them priced. The work ships as an ordered plan of small pull requests in six waves ([§12](#12-phased-delivery)).
 
 ---
 
@@ -30,12 +30,13 @@ Release 3.1.0 closes those gaps without breaking a 3.0 caller. It adds a `Decisi
 - **G4. Current-generation defaults.** Every provider default moves to the current model the research supports, each with a priced catalog entry; stale entries are retired or deprecated with dates.
 - **G5. A neutral vocabulary for current model controls.** An open effort scale validated per model, `ToolChoice`, `ServiceTier` metered by the tier served, cache policy and diagnostics, end-user identity, configuration changes, compaction policy, async-tool pending results, opaque provider items, two finish reasons and a policy-stop error — all additive.
 - **G6. OpenAI GPT-6, complete and correct.** Defects D1–D15 fixed, the 6.x catalog and rate cards, request hygiene for 6.2 and later, the GA `computer` tool, client-executed calls, audio and video input, async tools, persistent reasoning and steering.
-- **G7. GPT-Live as a governed provider.** Its own feature, the four client bugs fixed, delegation into a governed `Runner` run, Decisions triggers, WebRTC and sideband, telephony with DTMF, per-minute metering and reconnect.
+- **G7. GPT-Live as a governed provider.** Its own feature, the four client bugs fixed, delegation into a governed `Runner` run, Decisions triggers, WebRTC with `gpt-live-1.2` video from the browser, sideband, telephony with DTMF, per-minute metering including video time, and reconnect.
 - **G8. Anthropic's current API without exposing a 0.x SDK.** Errors classified with request IDs, raw-JSON escape hatches for new tools and fields, async tools, Files and Skills GA shapes, stale values corrected.
 - **G9. DeepSeek V4.1-Flash-1214 and Gemini Decisions.** DeepSeek correct by default with its 2026-11 application APIs; a Gemini Decisions client on Studio and Cloud; the Gemini client gaps closed.
 - **G10. One governance stack for desktop agents.** Effect classes in core, raise-only declared effects, a "returned unmade" outcome, expiring approvals, standing grants and pause per task, hidden and intent arguments, an exclusive desktop lane, and accessibility-first computer use.
 - **G11. Downstream code on main.** Delegated MCP OAuth, auctions and (if accepted) `adk-creative` land with tests, error mapping and changelog fragments; Zarvis and Suave Art get porting notes.
-- **G12. A clean release.** The nightly tier green again, ROADMAP and model tables current, live verification against real APIs, and the 3.1.0 release mechanics run as documented.
+- **G12. A clean release.** The nightly tier green again, six timing-sensitive tests deterministic, ROADMAP and model tables current, live verification against real APIs, and the 3.1.0 release mechanics run as documented.
+- **G13. Meta Muse and Mistral correct against current docs.** Muse: Ember 1.1, Image 2, Video 2 and Realtime Voice priced and reachable, the retired contributor IDs marked, and requests the API refuses stopped before sending. Mistral: Mistral 5 priced, reasoning replies read, and request fields named as Mistral's schema names them, on the existing OpenAI-compatible preset.
 
 ---
 
@@ -52,6 +53,8 @@ Release 3.1.0 closes those gaps without breaking a 3.0 caller. It adds a `Decisi
 | **N7.** DeepSeek OCR, TTS and STT providers | Standalone APIs outside the `Llm` path; prices are known, demand is not | 3.2, in `adk-audio` and `adk-rag` |
 | **N8.** Adopting the official Anthropic Rust SDK | Pre-1.0, and 0.2.0 broke the API four hours after 0.1.0 [P] | 4.0, after the SDK reaches 1.0 |
 | **N9.** Everything in [§3.1](#31-deferred-to-40) | Each needs a breaking change | 4.0 |
+| **N10.** Mistral Agents and Conversations, Voxtral speech-to-text, realtime transcription and text-to-speech, Voice Agents, OCR, and embeddings (Clipstral) | Outside the Chat Completions shape the OpenAI-compatible preset speaks; Voice Agents run their pipeline and tools at Mistral, outside the governed tool path [P] | 3.2 or later: a `mistral` module in `adk-model`, Voxtral in `adk-audio`, OCR and embeddings in `adk-rag`; Voice Agents in a later spec |
+| **N11.** Native video send from a Rust GPT-Live client | The workspace has no H.264 encoder; str0m 0.17 can packetize H.264, but its interop with Live is untested. Browsers send video through the SDP pass-through of [§7.7](#77-gpt-live) | A later native Live WebRTC client |
 
 ### 3.1 Deferred to 4.0
 
@@ -68,11 +71,14 @@ Each item reshapes an exhaustive public type. 3.1 ships the stand-in in the last
 | `PolicyDecision` and `ToolAuthorization` variants | Exhaustive ([`policy.rs:31`](../../adk-core/src/policy.rs), [`governance.rs:2216`](../../adk-core/src/governance.rs)) | `PolicyVerdict` and `ToolGateOutcome` beside them |
 | `SpendKey` hierarchy fields | Exhaustive ([`spend.rs:105`](../../adk-core/src/spend.rs)) | `BudgetPath` and `BudgetLedger` |
 | `MouseButton::{Back, Forward}` | Exhaustive ([`computer.rs:45`](../../adk-core/src/computer.rs)) | `ComputerAction::ExtraButton` |
-| `ModelRole::Decision`, `#[non_exhaustive]` on `ModelRole` and `ModelLifecycle` | Exhaustive ([`catalog.rs:104, 118`](../../adk-model/src/catalog.rs)) | Decision providers keyed `openai-decisions` and `gemini-decisions` |
+| `ModelRole::{Decision, Video}`, `#[non_exhaustive]` on `ModelRole` and `ModelLifecycle` | Exhaustive ([`catalog.rs:104, 118`](../../adk-model/src/catalog.rs)) | Decision providers keyed `openai-decisions` and `gemini-decisions`; the `muse-video-2.0` row per [Q19](#13-open-questions) |
 | Cache-write TTL fields on `ModelRates` | Exhaustive with public fields ([`pricing.rs:247`](../../adk-model/src/pricing.rs)) | `RateCard` beside it |
 | `DeepSeekConfig` `#[non_exhaustive]`; `ReasoningEffort::{None, Low}` | Exhaustive (`adk-model/src/deepseek/config.rs`) | `DeepSeekEffort` and `DeepSeekClient::with_effort` |
 | A catch-all variant on `adk-gemini`'s `ResponseModality` | Exhaustive (`adk-gemini/src/interactions/model.rs:462`) | A tolerant decoder that keeps an unknown modality in the interaction's raw JSON and logs at `warn` |
 | `RealtimeUsage` and `RealtimePricing` duration fields | Exhaustive with public fields ([`adk-realtime/src/metering.rs:55, 188`](../../adk-realtime/src/metering.rs)) | `DurationUsage` and `DurationPricing` |
+| A speech-eagerness field on `RealtimeConfig` | Exhaustive with public fields ([`adk-realtime/src/config.rs:248`](../../adk-realtime/src/config.rs)) | `SpeechEagerness` on the GPT-Live session configuration ([§7.7](#77-gpt-live)) |
+| Image 2 fields on Muse `ImageOptions` and `ImagesResponse` | Exhaustive with public fields ([`adk-model/src/muse/images.rs:63, 73`](../../adk-model/src/muse/images.rs)) | New `#[non_exhaustive]` request and result types ([§7.13](#713-meta-muse)) |
+| Mistral fields on `OpenAICompatibleConfig` | Exhaustive with public fields ([`adk-model/src/openai_compatible.rs:45`](../../adk-model/src/openai_compatible.rs)) | Rules keyed on provider `mistral` inside the client ([§7.14](#714-mistral)) |
 | `adk-anthropic` request types `#[non_exhaustive]`, `ToolUnionParam::Unknown`, an error struct, default API version `2026-10-21` | Exhaustive types; the new version rejects sampling values callers send today | Raw send and stream, typed constructors returning JSON |
 | `AnthropicConfig` new fields | 23 public fields | `AnthropicClient::with_*` methods |
 
@@ -115,14 +121,18 @@ Each item reshapes an exhaustive public type. 3.1 ships the stand-in in the last
 - OpenAI `POST /v1/decisions` is GA (2026-10-22) on `gpt-6-luna` only: 1–400 questions (64 inside GPT-Live), predicate, choice (2–255 options) and score (2–10 levels), a per-question refusal, input at $0.10 per million and output free.
 - Gemini Decision 2 (2026-12-15) answers up to 1,000 keyed questions with full-range probabilities and a spread-aware score confidence; it is sensitive to batch shape, has no per-question refusal, and blocks a whole request instead.
 - GPT-6.3 Astra (2026-12-11) rejects sampling parameters, appends `instructions` after `input` uncached on 6.2 and later, and adds persistent reasoning, `configuration_update`, three compaction modes, async tools and steering.
-- `gpt-live-1.1` is the only current Live snapshot; `gpt-live-1` shuts down on 2027-06-01. Live bills $0.05 per active minute and $0.02 per standby minute, per second.
+- `gpt-live-1.2` (2026-12-18) is the current Live model: audio, text and WebRTC video in. `gpt-live-1.1` stays active and is not deprecated; `gpt-live-1` shuts down on 2027-06-01. Live bills $0.05 per active minute, $0.07 while video is shared and $0.02 per standby minute, per second. US and EU data residency is published only for `gpt-live-1` and `gpt-live-1.1`.
+- Meta added `muse-ember-1.1` (2026-12-07/08), `muse-image-2.0` and `muse-video-2.0` (2026-12-15) and `muse-realtime-voice-1.0` (2026-12-17), and removed `muse-spark-1.3-contributor` and `muse-spark-1.2-contributor` on 2026-12-16. Live checks on 2026-12-19 confirmed that Muse Chat Completions refuses `stop`, accepts only `tool_choice: "auto"`, requires every property in `required` under strict output, and answers the contributor IDs with 404 `model_not_found`.
+- Mistral 5 Flash and Nano entered Public Preview on 2026-12-17; Codestral 25.08 retires on 2026-12-31 with no replacement named; `mistral-large-latest` resolves to Mistral Large 4, which always reasons.
 - Claude 5.x rejects `thinking: enabled`, non-default sampling values and forced `tool_choice` on Opus 5.5, Sonnet 5.5 and Fable 5.x; async tools (`wait_20261101`) are GA since 2026-12-09.
 - DeepSeek's `deepseek-flash` serves V4.1-Flash-1214 (2026-12-14), with real `low` effort, hosted web tools and a Files API.
 
 **Left open:**
 
 - Calibration of every decision endpoint is undocumented, and a peer-reviewed study shows typed decision probabilities can fail silently [P, arXiv 2611.40528]. The framework stores thresholds the user sets and makes no accuracy promise (D-3).
-- How video enters a GPT-Live session is not documented [N]; frames arrive only on client delegations.
+- Video enters a GPT-Live session only as an H.264 WebRTC track negotiated at creation [P]. The guide and the reference disagree on whether client delegations receive frames on `gpt-live-1.2` (R9). Unpublished for 1.2 [N]: residency, concurrency limits, whether speech eagerness and the new voices work on 1.1, the video billing unit and whether video shared in standby is charged, frame limits, video in stored recordings, and whether Instant Connect is public API.
+- Meta publishes no API changelog [N], so most Muse capabilities documented on 2026-12-19 cannot be dated; Image 2, Video 2 and Realtime Voice carry no GA or preview label.
+- The Mistral request defects MI-1…MI-4 rest on Mistral's published schema and docs; no Mistral key is available for a live call.
 - Four OpenAI questions recorded as [N] in the Astra report decide metering and defaults: the `fast` tier echo, the cache lookup rule, whether the code-execution recommendation covers 6.3, and async-tool limits ([§13](#13-open-questions)).
 - Gemini Live and `gemini-transcribe-1` prices are not in the research.
 
@@ -138,6 +148,7 @@ Each item reshapes an exhaustive public type. 3.1 ships the stand-in in the last
 | R6 | `AGENTS.md`: `gemini-4-argon` is "the efficient one" | Argon is deprecated since 2026-12-15 and routes to Carbon | Gemini Decisions report §11.5 [P] |
 | R7 | Gemini 4 sampling parameters are ignored, not rejected [P] | The code refuses them before sending ([`adk-gemini/src/client.rs:660`](../../adk-gemini/src/client.rs)), as it already does for `gemini-3.8-flash`; the default change therefore changes no sampling behaviour, and the refusal stays | Anthropic and Google report |
 | R8 | The 3.0 DeepSeek docs: effort `low` is served as `high` | `low` is a real level since 2026-08-13 | DeepSeek report §2.4 [P] |
+| R9 | The GPT-Live report: `gpt-live-1.1` is the only snapshot, and the voice model takes no image | `gpt-live-1.2` (2026-12-18) takes video as an H.264 WebRTC track and sends up to 8 sampled frames per Responses delegation. For client delegation the 1.2 guide says no frames are sent, while the reference still defines `session.delegation.video.delta`; 3.1 reassembles frames when they arrive and depends on none | GPT-Live 1.2 report §3, §7 [P] |
 
 ### 4.5 Semver facts that shape the design
 
@@ -147,7 +158,8 @@ The PR tier runs `cargo-semver-checks` strict against `minor` for Stable crates;
 |---|---|---|
 | `LlmRequest`, `GenerateContentConfig`, `UsageMetadata`, `LlmResponse`, `Event`, `EventActions`, `RunConfig`, `SpendKey`, `ApprovalScope` | Exhaustive structs, public fields | No new field; new data goes to `extensions`, `provider_metadata`, new types or builder methods |
 | `Effort`, `ErrorCategory`, `Part`, `PolicyDecision`, `ToolAuthorization`, `MouseButton`, `ModelRole`, `ModelLifecycle` | Exhaustive enums | No new variant; a new `#[non_exhaustive]` type sits beside each |
-| `FinishReason`, `ToolEffect`, `GovernanceScope`, `ComputerAction`, `ComputerActionKind`, `NativeWebSearchTool`, `ActionOutcome`, `ReviewVerdict`, `BudgetLimit`, `EffectClass` (kernel, Beta) | `#[non_exhaustive]` | New variants allowed |
+| `RealtimeConfig`, `RealtimeUsage`, `RealtimePricing`, `OpenAICompatibleConfig`, Muse `ImageOptions` and `ImagesResponse` | Exhaustive structs, public fields | No new field; new `#[non_exhaustive]` types, builder methods or provider-keyed rules ([§3.1](#31-deferred-to-40)) |
+| `FinishReason`, `ToolEffect`, `GovernanceScope`, `ComputerAction`, `ComputerActionKind`, `NativeWebSearchTool`, `ActionOutcome`, `ReviewVerdict`, `BudgetLimit`, `EffectClass` (kernel, Beta), `UsageUnit` ([`adk-core/src/usage.rs:53`](../../adk-core/src/usage.rs)), `ReasoningReplayField` ([`openai_compatible.rs:33`](../../adk-model/src/openai_compatible.rs)), `MuseApi`, `AsrEncoding` | `#[non_exhaustive]` | New variants allowed |
 | `PolicyCall`, `MeteredUsage`, `UsageCall`, `RunBudget`, `Decision<T>`, `ChoiceOption` | `#[non_exhaustive]` structs | New fields allowed |
 | `Tool`, `Llm`, `ToolPolicy`, `ApprovalStore`, `ComputerActuator`, `RealtimeSession`, `CallControl` | Traits | New methods only with default bodies |
 | `Decider`, `DeepSeekClient`, `Anthropic`, `AnthropicClient`, `OpenAIResponsesClient` | Private fields | New builder methods are free |
@@ -187,7 +199,7 @@ flowchart LR
     direction TB
     A1["LlmAgent / CodeActAgent"]
     A2["DecisionAgent / DecisionNode"]
-    A3["RealtimeRunner (GPT-Live, Gemini Live)"]
+    A3["RealtimeRunner (GPT-Live, Gemini Live, Muse Realtime Voice)"]
     A4["Applications: Zarvis, Suave Art"]
   end
   subgraph GOV["Governed path (adk-core)"]
@@ -200,7 +212,7 @@ flowchart LR
   end
   subgraph MODELS["Model layer (adk-model, adk-gemini, adk-anthropic)"]
     direction TB
-    M1["Llm clients: OpenAI Responses, Anthropic, Gemini, DeepSeek"]
+    M1["Llm clients: OpenAI Responses, Anthropic, Gemini, DeepSeek, Muse, OpenAI-compatible (Mistral)"]
     M2["RoutedLlm (escalate on low confidence, per-request override)"]
     M3["DecisionModel backends: OpenAI, Gemini, System One, logprob, prompted"]
     M4["Catalog + capability table + RateCard"]
@@ -249,14 +261,15 @@ flowchart LR
 | **D-5** | **Current-generation models become the defaults**, each priced; a changed default is a `changed` changelog entry with its price difference | [§7.5](#75-defaults-catalog-capability-table-and-rate-cards) |
 | **D-6** | **A neutral vocabulary in `adk-core`**, carried in `extensions["adk"]` and new types | [§7.2](#72-the-neutral-vocabulary-in-adk-core) |
 | **D-7** | **OpenAI GPT-6**: D1–D15 and the dead setters fixed first; catalog and rate cards; request hygiene; the GA `computer` tool on `ComputerActuator`; client-executed calls; audio then video input; async tools, persistent reasoning, steering; other OpenAI-only surfaces as optional later PRs | Astra 6.3 report §4 |
-| **D-8** | **GPT-Live as a governed provider** under its own `openai-live` feature with an Experimental carve-out, built in the GPT-Live report's order | GPT-Live report §17 |
+| **D-8** | **GPT-Live as a governed provider** under its own `openai-live` feature with an Experimental carve-out, built in the GPT-Live report's order. `gpt-live-1.2` is the Live default; a residency deployment sets `gpt-live-1.1`; speech eagerness, caller audio to the backend and browser video join the same steps | GPT-Live report §17; GPT-Live 1.2 report §6 |
 | **D-9** | **`adk-anthropic` stays the public Anthropic type layer** (hybrid option d); no official-SDK type is exposed; ranked items 1–11 ship; item 12 is [Q1](#13-open-questions) | Anthropic SDK report §3.3–3.4 |
 | **D-10** | **DeepSeek ranked items 1–12 and its defer list; a Gemini Decisions client** behind `decisions`, the client gaps and a catalog refresh | DeepSeek report §4; Gemini Decisions report §11 |
 | **D-11** | **Governance from Zarvis's gate**: effect classes in core, raise-only declared effects, returned unmade, expiring approvals, standing grants and pause per task, hidden and intent arguments, an exclusive desktop lane; computer use with accessibility-first targets, step batches and the OpenAI adapter | Zarvis report V1–V9 |
 | **D-12** | **Downstream code lands properly on main**: delegated MCP OAuth with tests and discovery, auctions with error mapping and a non-bool API, `adk-creative` as Experimental with open enums, porting notes | Workspace report §2; Suave Art report |
-| **D-13** | **Non-goals N1–N9** | [§3](#3-non-goals) |
-| **D-14** | **Release hygiene**: the three failing nightly jobs, stale ROADMAP rows, the `AGENTS.md` Gemini table, `CATALOG_AS_OF`, and the release mechanics of the workspace report §6 | [§10](#10-release-hygiene-and-changes-outside-the-provider-crates) |
-| **D-15** | **Live verification against real APIs**: OpenAI (Astra, Decisions, GPT-Live), Anthropic, Gemini Decisions, and DeepSeek where credit exists, as `#[ignore]`d nightly tests | [§11](#11-testing-and-live-verification) |
+| **D-13** | **Non-goals N1–N11** | [§3](#3-non-goals) |
+| **D-14** | **Release hygiene**: the three failing nightly jobs, the six timing-sensitive tests (FT-1…6), stale ROADMAP rows, the `AGENTS.md` Gemini table, `CATALOG_AS_OF`, and the release mechanics of the workspace report §6 | [§10](#10-release-hygiene-and-changes-outside-the-provider-crates) |
+| **D-15** | **Live verification against real APIs**: OpenAI (Astra, Decisions, GPT-Live), Anthropic, Gemini Decisions, Meta Muse, and DeepSeek and Mistral where credit exists, as `#[ignore]`d nightly tests | [§11](#11-testing-and-live-verification) |
+| **D-16** | **Meta Muse and Mistral on their existing paths.** Muse: catalog and rate rows for Ember 1.1, Image 2, Video 2 and Realtime Voice; the contributor IDs retired; refused requests stopped before sending; an async Video client; Realtime Voice as an Experimental `adk-realtime` feature on GPT-Live's delegation types. Mistral: the OpenAI-compatible preset stays the 3.1 path, with provider-keyed request and response rules; its other APIs wait (N10) | Muse report §6; Mistral report, proposed changes; [§7.13](#713-meta-muse), [§7.14](#714-mistral) |
 
 ## 7. Component specifications
 
@@ -273,7 +286,11 @@ Type and trait sketches in this section show shape and responsibility; names may
 | `adk-model` | (always) | `RoutedLlm`, `DecisionRouter`, capability table, `RateCard` | — | Stable |
 | `adk-gemini` | `decisions` (new) | `decisions::{model, builder, validate}`, `GeminiBackend::create_decision`, block decoder | — | Stable; Cloud path Experimental |
 | `adk-anthropic` | (always) | Raw send and stream, detailed API errors, GA Files and Skills, typed tool constructors returning JSON | — | Stable |
-| `adk-realtime` | `openai-live` (new; implies `openai`) | `LiveSession`, `LiveSessions` (WebRTC and SIP create), `LiveSideband`, `DelegationBridge`, `LiveResponsesDriver`, triggers, telephony, metering | `reqwest` (already optional) | **Experimental** carve-out |
+| `adk-model` | `muse`, `muse-responses`, `muse-realtime` (existing) | Muse request fixes, `safety_identifier`, the Ember 1.1 preset, Image 2 request types, `MuseVideosClient`, built-in tool metering, ASR options ([§7.13](#713-meta-muse)) | — | Stable |
+| `adk-model` | `openai` (existing; the Mistral preset) | Mistral rules keyed on provider `mistral` in `openai_compatible.rs` and `openai/convert.rs`; `ReasoningReplayField::ContentChunks` ([§7.14](#714-mistral)) | — | Stable |
+| `adk-realtime` | `openai-live` (new; implies `openai`) | `LiveSession`, `LiveSessions` (WebRTC and SIP create), `LiveSideband`, `DelegationBridge`, `LiveResponsesDriver`, triggers, telephony, metering, `SpeechEagerness`, video-sharing sync | `reqwest` (already optional) | **Experimental** carve-out |
+| `adk-realtime` | `muse-voice` (new; name per [Q22](#13-open-questions)) | Muse Realtime Voice session on the delegation types it shares with `openai-live` ([§7.13](#713-meta-muse)) | `tokio-tungstenite`, as `openai` uses | **Experimental** carve-out |
+| `adk-devtools` | (always) | `grep` and `glob` results bounded by size (DT-1) | — | Stable |
 | `adk-session` | `sqlite`, `postgres` (existing) | `TurnJournal` and `BudgetLedger` stores | — | Stable |
 | `adk-eval` | (always) | `CalibrationRun`, judges on `DecisionModel` | — | Stable |
 | `adk-computer-use` | `openai-computer` (new) | `OpenAIComputerTool`: `computer_call` batches through the governed path | `adk-model` with `openai` | Beta |
@@ -701,7 +718,9 @@ pub enum Charge { Known(u64), Uncertain }
 | `ANTHROPIC_DEFAULT`, [`catalog.rs:28`](../../adk-model/src/catalog.rs) | `claude-sonnet-5-5` | unchanged | Current Balanced model ($2 / $10 (0.10)) [P] |
 | `DEEPSEEK_DEFAULT`, [`catalog.rs:48`](../../adk-model/src/catalog.rs) | `deepseek-flash` | unchanged | The floating ID now serves V4.1-Flash-1214 [P] |
 | `OPENAI_REALTIME_DEFAULT`, [`catalog.rs:83`](../../adk-model/src/catalog.rs); `DEFAULT_MODEL`, [`adk-realtime/src/openai/mod.rs:61`](../../adk-realtime/src/openai/mod.rs) | `gpt-realtime-2.1` | unchanged | The Realtime path keeps its model; Live has its own constant |
-| `OPENAI_LIVE_DEFAULT` (new); `DEFAULT_LIVE_MODEL` in `adk-realtime/src/openai/live.rs:72` (*not yet on main*) | `gpt-live-1.1` in the working tree | `gpt-live-1.1`, in the catalog under provider `openai-live`; `gpt-live-1` deprecated, shutdown 2027-06-01 | Only current snapshot [P]; $0.05 / min active, $0.02 / min standby [P] |
+| `OPENAI_LIVE_DEFAULT` (new); `DEFAULT_LIVE_MODEL` in `adk-realtime/src/openai/live.rs:72` (*not yet on main*) | `gpt-live-1.1` in the working tree | `gpt-live-1.2`, in the catalog under provider `openai-live`; `gpt-live-1.1` active; `gpt-live-1` deprecated, replacement `gpt-live-1.1`, shutdown 2027-06-01 | Current model; OpenAI's quickstarts, reference examples and migration guide use it [P]; $0.05 / min active, $0.02 / min standby, plus $0.02 / min while video is shared [P]. US and EU residency is documented only for `gpt-live-1` and `gpt-live-1.1` [P], so a residency deployment sets `gpt-live-1.1` |
+| `MUSE_DEFAULT`, [`catalog.rs:52`](../../adk-model/src/catalog.rs) | `muse-spark-1.3` | unchanged | Meta still recommends it for new work [P]; new Muse constants and rows in [§7.13](#713-meta-muse) |
+| `MISTRAL_DEFAULT`, [`catalog.rs:64`](../../adk-model/src/catalog.rs) | `mistral-large-latest` | unchanged | Resolves to Mistral Large 4, priced at $0.70 / $2.10 (0.07) [P]; Mistral rows in [§7.14](#714-mistral) |
 | `GEMINI_LIVE_DEFAULT`, [`catalog.rs:85`](../../adk-model/src/catalog.rs); `DEFAULT_MODEL`, [`adk-realtime/src/gemini/mod.rs:65`](../../adk-realtime/src/gemini/mod.rs) | `gemini-3.1-flash-live-preview` (Preview) | `gemini-live-1` (GA 2026-12-16) | Google lists it as the replacement for 3.1 Flash Live Preview and 3.8 Live [P]; its price is not in the research, so the change waits on a priced entry ([Q13](#13-open-questions)) |
 | `GEMINI_TRANSCRIPTION_DEFAULT`, [`catalog.rs:89`](../../adk-model/src/catalog.rs) | `= GEMINI_DEFAULT` | open | `gemini-transcribe-1` exists (2026-12-10) [P], its price is not in the research ([Q13](#13-open-questions)); until settled the constant follows `GEMINI_DEFAULT` |
 | `OPENAI_DECISION_DEFAULT` (new) | — | `gpt-6-luna` under provider `openai-decisions` | The only Decisions model [P]; $0.10 (0.01) input, output free [P] |
@@ -714,7 +733,7 @@ pub enum Charge { Known(u64), Uncertain }
 | `adk-eval` price table, [`adk-eval/src/pricing.rs:107, 119`](../../adk-eval/src/pricing.rs) | A second hand-kept table | Derived from `PricingCatalog` | Duplicate tables drift (OA-C6) |
 | `AGENTS.md` model table, `AGENTS.md:361–368` | 3.8 Flash default; Argon "the efficient one"; 3.1 Flash Live Preview; 3.8 Live rows | The values above; a decision row; Argon removed; Live rows replaced | R6 |
 
-**Lifecycle corrections** ([`catalog.rs`](../../adk-model/src/catalog.rs)): `gemini-4-argon` (:255) → deprecated, replacement `gemini-4-carbon` [P]; `gemini-3.8-flash` → active, role note "previous generation"; `gemini-3.6-flash` (:256) and `gemini-3.1-pro-preview` (:259) gain the replacements Google's upgrade table names, `gemini-4-hydrogen` and `gemini-4-neon` [P], with the lifecycle Google lists; `gemini-3.8-live` and `-extended-thinking` (:336–340) → deprecated toward `gemini-live-1` [P]; `gemini-3.1-flash-tts-preview` (:418) → retired after 2026-12-18 [P]; `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5-pro`, `o3` (:446–474) → retired (shut down 2026-12-11) [P]; `claude-sonnet-4-5` (:530, :537) → retired 2026-11-30 [P]; `claude-opus-4-5` → new deprecated entry, retirement 2027-01-22 [P]; `deepseek-v4-flash` (:551) → retirement date 2026-09-10 and new `deepseek-v4-flash-vision-exp` deprecated entry [P]; new active rows `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-sol`, `gemini-live-1`, `gemini-4-live`, `gemini-decision-1`, `gemini-decision-2`, `gpt-live-1.1`.
+**Lifecycle corrections** ([`catalog.rs`](../../adk-model/src/catalog.rs)): `gemini-4-argon` (:255) → deprecated, replacement `gemini-4-carbon` [P]; `gemini-3.8-flash` → active, role note "previous generation"; `gemini-3.6-flash` (:256) and `gemini-3.1-pro-preview` (:259) gain the replacements Google's upgrade table names, `gemini-4-hydrogen` and `gemini-4-neon` [P], with the lifecycle Google lists; `gemini-3.8-live` and `-extended-thinking` (:336–340) → deprecated toward `gemini-live-1` [P]; `gemini-3.1-flash-tts-preview` (:418) → retired after 2026-12-18 [P]; `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5-pro`, `o3` (:446–474) → retired (shut down 2026-12-11) [P]; `claude-sonnet-4-5` (:530, :537) → retired 2026-11-30 [P]; `claude-opus-4-5` → new deprecated entry, retirement 2027-01-22 [P]; `deepseek-v4-flash` (:551) → retirement date 2026-09-10 and new `deepseek-v4-flash-vision-exp` deprecated entry [P]; new active rows `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-sol`, `gemini-live-1`, `gemini-4-live`, `gemini-decision-1`, `gemini-decision-2`, `gpt-live-1.2`, `gpt-live-1.1`; `gpt-live-1` → new deprecated entry, replacement `gpt-live-1.1`, shutdown 2027-06-01 [P]. Muse and Mistral rows are in [§7.13](#713-meta-muse) and [§7.14](#714-mistral).
 
 **A changed default** is a `changed` changelog fragment with its price difference, as `changelog.d/README.md` prescribes for user-facing changes.
 
@@ -778,23 +797,24 @@ pub fn computer_call_actions(item: &serde_json::Value) -> Result<Vec<ComputerAct
 
 **Crate and feature:** `adk-realtime`, `openai-live` (new; Experimental carve-out). **Starts from:** `adk-realtime/src/openai/live.rs` (*not yet on main*): a standalone primary-WebSocket client with client delegation only — URL at :68, `DEFAULT_LIVE_MODEL` at :72, `LiveUsage` at :142, `LiveDelegation` at :149, `#[non_exhaustive] LiveEvent` at :183, `LiveSession` at :283, the append check at :400. **Extends:** `RealtimeModel` ([`model.rs:37`](../../adk-realtime/src/model.rs)), `RealtimeSession` ([`session.rs:76`](../../adk-realtime/src/session.rs)), governed dispatch ([`runner.rs:1460–1472`](../../adk-realtime/src/runner.rs)), `CallControl::send_dtmf` ([`telephony/mod.rs:340`](../../adk-realtime/src/telephony/mod.rs)), `DtmfTones` ([`telephony/mod.rs:257`](../../adk-realtime/src/telephony/mod.rs)), `DialRequest` ([`telephony/mod.rs:375`](../../adk-realtime/src/telephony/mod.rs)), `Runner::steer` ([`adk-runner/src/runner.rs:2604`](../../adk-runner/src/runner.rs)).
 
-The build order is the GPT-Live report's (§17); numbers in brackets are rows of its gap table.
+The build order is the GPT-Live report's (§17); numbers in brackets are rows of its gap table, and `1.2/n` is row n of the GPT-Live 1.2 report's gap table (§5), whose additions join steps 1, 2, 3, 6 and 7.
 
 | Step | Change | Defects |
 |---|---|---|
-| 1. Feature and correctness | Move `live` from the Stable `openai` feature to `openai-live`; the append guard counts tokens and refuses over 500, and refuses a non-null `delegation_id` under Responses delegation [9]; `error` becomes `LiveEvent::Error { code, kind, param, client_event_id, fatal }`, and only a fatal error ends the loop [21]; `session.closed` yields `CloseReason` and duration usage [19, 20]; `with_base_url` for `us.api` and `eu.api` residency [3]; the telephony docs stop saying OpenAI has no outbound calls or DTMF [28] | GL-1…GL-6 |
-| 2. Configuration | Four audio formats [4]; `Voice::{Named, Custom { id }}` [5]; multi-role startup `input` within 128 messages and 8,192 tokens [7]; `safety_identifier` from `EndUser` and an instructions length check [8]; `store`; `acknowledgement_delay_ms` [10]; mute and unmute [16]; `play_fixture` with the 30 s and 1.92 M-character guard [17]; caller-supplied event IDs [34] | — |
-| 3. Production topology | `LiveSessions::create_webrtc(offer, config)` for browser apps (server-created session, `transport.dcid` in the body) [23]; `DataChannelPolicy` whose default lets the browser send only mute, unmute and close, so a page cannot change instructions, tools or what Live says [24]; `LiveSideband::attach(session_id)` with `event_id` dedupe over the 3 s replay and reflected audio [25]; standby `idle_timeout_s` and `wake_policy` [22] | — |
+| 1. Feature and correctness | Move `live` from the Stable `openai` feature to `openai-live`; the append guard counts tokens and refuses over 500, and refuses a non-null `delegation_id` under Responses delegation [9]; `error` becomes `LiveEvent::Error { code, kind, param, client_event_id, fatal }`, and only a fatal error ends the loop [21]; `session.closed` yields `CloseReason` and duration usage [19, 20]; `with_base_url` for `us.api` and `eu.api` residency [3], whose documented models are `gpt-live-1` and `gpt-live-1.1`, so a residency deployment sets `gpt-live-1.1` [P] [1.2/15]; the telephony docs stop saying OpenAI has no outbound calls or DTMF [28] | GL-1…GL-6 |
+| 2. Configuration | Four audio formats [4]; `Voice::{Named, Custom { id }}` [5]; multi-role startup `input` within 128 messages and 8,192 tokens [7]; `safety_identifier` from `EndUser` and an instructions length check [8]; `store`; `acknowledgement_delay_ms` [10]; mute and unmute [16]; `play_fixture` with the 30 s and 1.92 M-character guard [17]; caller-supplied event IDs [34]; `SpeechEagerness` (`low`, `medium` by default, `high`), startup-only: refused in `session.update` before sending, and read back from `session.started` as an `Option` that is `None` when an older snapshot omits it [P] [1.2/4, 1.2/14]; `ResponsesBackend::include_input_audio(bool)`, creation-only: each delegated request carries up to 15 s of the caller's latest turn to an audio-input backend model, and `update_delegation()` refuses a change [P] [1.2/5]; `OPENAI_LIVE_VOICES`, the 48 built-in names, returned by `available_voices()`, with `Voice::Named` kept an open string because the API accepts names outside the SDK's 23-value enum [P] [1.2/11] | — |
+| 3. Production topology | `LiveSessions::create_webrtc(offer, config)` for browser apps (server-created session, `transport.dcid` in the body) [23]; it forwards the browser's SDP offer unchanged, so ADK needs no codec, and logs at `warn` when the model is `gpt-live-1.2` and the offer has no H.264 `m=video` section, since video cannot be added to a session later [P] [1.2/6]; `LiveSession::video_sharing_changed(on)` sends the documented silent `session.instructions.append` (`delegation_id: null`) when sharing starts or stops, and repeats the state on `session.resumed` [P] [1.2/8]; `DataChannelPolicy` whose default lets the browser send only mute, unmute and close, so a page cannot change instructions, tools or what Live says [24]; `LiveSideband::attach(session_id)` with `event_id` dedupe over the 3 s replay and reflected audio [25]; standby `idle_timeout_s` and `wake_policy` [22]; only microphone speech wakes a session, and the first frame after a wake can be the last one received in standby [P] [1.2/12] | — |
 | 4. Delegation | `DelegationBridge` for client delegation [11]; `LiveResponsesDriver` for Responses delegation, with client-actioned items read from the inner `response.output_item.done` and run through the governed path [12–14]; Decisions delegation and transcript triggers on the shared decision types [15] | — |
 | 5. Telephony | `CallAnswerer`/`CallControl` for inbound SIP via `live.transport.incoming` (the deprecated `live.call.incoming` accepted) [26]; `OutboundDialer` for outbound SIP with a warning that a retry after 502 or 504 can dial twice [27]; DTMF send and receive and a neutral `CallProgress` event [28]; store, fork, recording and reconnect through `SessionContinuation` [29] | — |
-| 6. Media | Camera frames reassembled per delegation into image parts for the delegated run [30]; images to a Responses backend [31] | — |
-| 7. Metering and limits | `DurationUsage` and `DurationPricing` ($0.05 active, $0.02 standby, per second [P]) into the spend ledger; the 15 s WebRTC initialisation charge credited when the session reports [P]; a session-concurrency limiter honouring `Retry-After` [33] | — |
+| 6. Media | Video is an H.264 WebRTC track on `gpt-live-1.2`, sent by the browser through step 3; 3.1 sends no video from Rust (N11). Under Responses delegation Live forwards up to 8 sampled frames per delegation to an image-capable backend model, and `LiveResponsesDriver` meters their image tokens from the nested `response.event` usage [P] [1.2/9]. Client-delegation frames (`session.delegation.video.delta`) are reassembled per delegation into image parts for the delegated run when they arrive [30]; no code depends on their arriving (R9) [1.2/10]; images to a Responses backend [31] | — |
+| 7. Metering and limits | `DurationUsage` and `DurationPricing` ($0.05 active, $0.02 standby, and $0.02 more while video is shared, per second [P]) into the spend ledger; `video_ms` is measured on the client from the track turning on and off, because `session.usage.updated` reports no video time [P] [1.2/3]; standard-catalog `UnitPrice` rows for each `openai-live` row — `AudioMillis` at 50,000 µUSD per 60,000 ms, and `VideoMillis` at 20,000 µUSD per 60,000 ms on `gpt-live-1.2` — with a new `UsageUnit` variant for standby milliseconds at 20,000 per 60,000, and `PriceVendor::OpenAI` billing `openai-live` [1.2/2]; the 15 s WebRTC initialisation charge credited when the session reports [P]; a session-concurrency limiter honouring `Retry-After` [33] | — |
 | 8. Trait integration | `LiveSession` implements `RealtimeSession`; operations Live lacks (`commit_audio`, `create_response`, `interrupt`, `send_tool_response`) return `RealtimeError::Unsupported`, as LiveKit and Pydantic AI do [S] [1] | — |
 
 ```rust
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 use adk_core::{Agent, Result};
 use adk_runner::Runner;
@@ -827,7 +847,19 @@ pub trait DelegationHandler: Send + Sync {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[non_exhaustive]
-pub struct DurationPricing { pub active_per_minute_usd: f64, pub standby_per_minute_usd: f64 }
+pub struct DurationPricing { pub active_per_minute_usd: f64, pub standby_per_minute_usd: f64, pub video_per_minute_usd: f64 }
+
+/// Active and standby time come from the session's usage events; video time from the
+/// client, since the API reports none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DurationUsage { pub active_ms: u64, pub standby_ms: u64, pub video_ms: u64 }
+
+/// Fixed at session start; `session.update` and fork overrides are refused before sending.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum SpeechEagerness { Low, #[default] Medium, High }
 ```
 
 **Rules.**
@@ -836,9 +868,11 @@ pub struct DurationPricing { pub active_per_minute_usd: f64, pub standby_per_min
 - **Barge-in.** No API cancels a delegation [P]. A new user utterance during a run goes to `Runner::steer`; an explicit stop cancels the run; a result whose task revision is stale is discarded, never spoken.
 - **Triggers.** At most two, one per transcript event type [P]; each `decision.event` becomes a `DecisionResponse` with the trigger ID; the application's threshold decides whether to send `response.create`, which can force a delegation [P].
 - **Reconnect.** No resume handle exists [P]: reconnect forks a stored session, or creates a new one seeded with saved `input` history, and re-routes late delegation results.
-- **Camera frames.** Frames arrive only on client delegations as `session.delegation.video.delta` [P]; how video enters a session is undocumented [N], so 3.1 consumes frames and sends none.
+- **Video.** Video enters only on `gpt-live-1.2`, as an H.264 track negotiated in the WebRTC offer at creation; a session created without it is recreated to add video [P]. The design depends on no client-delegation frame arriving (R9).
+- **Fork immutability.** Forks inherit `speech_eagerness` and `include_input_audio` and reject overrides, even an explicit `false`, so `fork()` refuses both before sending [P].
+- **Visual facts.** Compaction carries text forward but no frames, and frames sent to a Responses backend are not replayed in later delegations [P]; the bridge keeps verified visual facts in application state, not in Live history.
 
-**Tests.** Recorded-session tests for every row; the append guard against a tokenizer fixture; property tests (100+ cases) for frame reassembly and sideband dedupe; telephony conformance through the existing call-trait suite; S1 and S2; `#[ignore]`d live tests: start a session, one client delegation round trip, a trigger, `session.closed` usage within one second of wall time.
+**Tests.** Recorded-session tests for every row; the append guard against a tokenizer fixture; property tests (100+ cases) for frame reassembly and sideband dedupe; telephony conformance through the existing call-trait suite; S1 and S2; wire snapshots of `session.start` carrying `speech_eagerness` and `include_input_audio`; an SDP fixture with an H.264 `m=video` section, and the warning for an audio-only offer on `gpt-live-1.2`; the guide's worked example as a unit test — 120 s active with 60 s of video costs $0.12 [P]; fork-override refusal; a recorded Responses delegation whose nested usage carries image tokens, counted by the cost cap; `#[ignore]`d live tests: start a `gpt-live-1.2` session with `speech_eagerness: "low"` and read the value back from `session.started`, one client delegation round trip, a trigger, `session.closed` usage within one second of wall time.
 
 ### 7.8 Anthropic
 
@@ -985,11 +1019,110 @@ pub struct StandingGrant {
 - **Suave Art** builds against commit `39c3a64ab` plus two private patches (`suave-adk.patch`, `suave-studio.patch`), whose content is now the uncommitted code above. On 3.1 it moves to crates.io versions; enables `adk-realtime/openai-live` where it used `openai` for Live (the module path `adk_realtime::openai::live` stays); replaces its eight hand-made receipt blocks with `DecisionTurn` and `Receipt`; replaces `If-None-Match: *` claims and "never refund" holds with `BudgetLedger`; and drops `with_request_adapter` uses for `store`, `max_tool_calls` and `tool_choice: "required"` in favour of `RequestOptions` and OpenAI builder methods.
 - **Zarvis** replaces the Gate (V1–V7, V13) with §7.11, its per-effort runners and keyword router (V10, V11) with `RoutedLlm` and `RequestOptions`, its raw Live HTTP and browser delegation loop (P1, P2) with `LiveSessions::create_webrtc` and `DelegationBridge`, its hard-coded model IDs (P6) with catalog constants, and its event-stream cost reading (V14) with receipts.
 
+### 7.13 Meta Muse
+
+**Crate and feature:** `adk-model`, `muse` with `muse-responses` and `muse-realtime` (existing); `adk-realtime`, `muse-voice` (new, Experimental; the name is [Q22](#13-open-questions)). **Constraint:** Muse `ImageOptions` and `ImagesResponse` ([`muse/images.rs:63, 73`](../../adk-model/src/muse/images.rs)) and `ModelRole` ([`catalog.rs:118`](../../adk-model/src/catalog.rs)) are exhaustive, so Image 2 takes new `#[non_exhaustive]` types and a video role waits for 4.0 ([§3.1](#31-deferred-to-40)). **Evidence:** Meta publishes no API changelog [N]; the capabilities below are documented on 2026-12-19, and only those with a dated blog post or notice carry a date.
+
+**Catalog and prices.** USD per million tokens (input / output, cached input in parentheses) unless stated [P].
+
+| Model | Kind, release | Lifecycle, role, constant | Price | Limits | At `77ec8a228` |
+|---|---|---|---|---|---|
+| `muse-spark-1.3` | Reasoning LLM | Active; `MUSE_DEFAULT`, unchanged | $1.25 / $4.25 (0.15) | Context 1,048,576 | Default, priced |
+| `muse-ember-1.1` | Reasoning LLM; 2026-12-07 on Meta's developer blog, 2026-12-08 on its research blog | Active, `Economy`; `MUSE_ECONOMY` per [Q21](#13-open-questions) | $0.07 / $0.35 (0.002), no long-context band | Context 1,048,576; output 524,288 | Missing; a cost cap refuses it (MU-6) |
+| `muse-image-2.0` | Image generation and editing; 2026-12-15 | Active, `Image`; the Images client default per [Q20](#13-open-questions) | $0.01 per image returned | 1–10 images per request; 262,144–4,608,000 px | Missing; [`pricing.rs:1637`](../../adk-model/src/pricing.rs) asserts it is unpriced |
+| `muse-video-2.0` | Video with audio; 2026-12-15 | Active, `Image` until a video role exists ([Q19](#13-open-questions)); `MUSE_VIDEO_DEFAULT` | $0.08 per second generated plus $0.08 per second of input video, billed on the requested duration | 4–30 s, 720p | Missing |
+| `muse-realtime-voice-1.0` | Speech to speech; 2026-12-17 | Active, `Realtime`; `MUSE_REALTIME_DEFAULT` | $0.02 per minute of session time, per second, silence included; the delegated model at its token rates, plus web search | 60-minute session | Missing |
+| `muse-spark-1.3-contributor`, `muse-spark-1.2-contributor` | — | `Retired` 2026-12-16; replacements `muse-spark-1.3` and `muse-spark-1.2`; price rows per [Q25](#13-open-questions) | — | — | Active and priced (MU-4) |
+
+Image 2, Video 2 and Realtime Voice carry no GA or preview label, and their rate limits are not published [N]. `muse-video-2.0` is a `UnitPrice` on `UsageUnit::VideoMillis` at 80,000 µUSD per 1,000 ms for generated and input video alike, with the spend hold at the requested `duration` (30 s for `"auto"`). `muse-realtime-voice-1.0` meters through §7.7's `DurationPricing`, with active and standby both at $0.02 per minute. `web_search` costs $2.50 per 1,000 queries; `code_interpreter` is free during a pilot that ends at 23:59 UTC on 2027-01-15 ([Q26](#13-open-questions)).
+
+**Capability rows** [P]:
+
+| Models | Effort levels | Default effort | Notes |
+|---|---|---|---|
+| `muse-wonder-1.0`, `muse-spark-1.3`, `muse-ember-1.1`, `muse-ember-1.0` | `minimal` … `max` | `max` on Wonder and Ember, `high` on Spark | `none` returns 400 and is refused before sending; per-model support for `xhigh` is not tabulated (unverified) |
+| `muse-spark-1.2`, `muse-spark-1.1` | `minimal` … `xhigh` | `high` | `max` refused before sending |
+| Every reasoning model | — | — | `tool_choice` `auto` only on Chat and Responses; computer use on Responses only; standard tier only; compaction client-side; audio input on Spark 1.3 "may be degraded" |
+
+**Changes.**
+
+| # | Change | Code at `77ec8a228` | Register |
+|---|---|---|---|
+| 1 | Correctness: Chat Completions stops sending `stop` and the penalties, and keeps `seed`, which is deprecated but accepted; `tool_choice` other than `auto` is refused with `model.unsupported_config`, and the test that sends `required` is fixed; strict structured output per [Q23](#13-open-questions); `max` effort reaches the Responses path through a parser arm and a per-request rewrite; built-in tools are refused before sending on Chat | [`muse/client.rs:18–49, 296–300, 345, 799`](../../adk-model/src/muse/client.rs); [`openai/responses_convert.rs:452–460`](../../adk-model/src/openai/responses_convert.rs); [`openai/responses_client.rs:139`](../../adk-model/src/openai/responses_client.rs) | MU-1, MU-2, MU-3, MU-5 |
+| 2 | Effort on the open scale: `EffortLevel` maps to Chat `reasoning_effort` and Responses `reasoning.effort`, checked against the capability rows | [`muse/client.rs:324`](../../adk-model/src/muse/client.rs) | — |
+| 3 | Request options: `safety_identifier` (at most 64 characters) from `EndUser` on Chat, Responses, Images and Videos; Responses mode also forwards `prompt_cache_key`, `prompt_cache_retention`, `max_tool_calls` and `parallel_tool_calls`; `MuseConfig::ember_1_1()` beside the existing presets | [`muse/client.rs:266`](../../adk-model/src/muse/client.rs); [`muse/config.rs:114–121`](../../adk-model/src/muse/config.rs) | — |
+| 4 | Catalog and prices: the rows above; OpenCode's Muse routes change only after OpenCode's own catalog is checked | [`catalog.rs:300–310`](../../adk-model/src/catalog.rs); [`pricing.rs:1226–1241, 1540–1560, 1637`](../../adk-model/src/pricing.rs); [`opencode/service.rs:51–52`](../../adk-model/src/opencode/service.rs) | MU-4, MU-6 |
+| 5 | Image 2: new `#[non_exhaustive]` request and result types carrying `output_format`, an exact `size`, `n` up to 10, multi-image JSON edits (`images: [{image_url \| file_id}]`) and `safety_identifier`; `ImageOptions` and `ImagesResponse` stay as they are | [`muse/images.rs:63, 73, 181`](../../adk-model/src/muse/images.rs) | — |
+| 6 | Video 2: `MuseVideosClient` in a new `muse/videos.rs` — create, get, list with cursor, content, and `wait` polling every 10–20 s; a typed error carrying `retryable` and `block_reasons`, where a content-policy block maps to `model.policy_stop`; metered through `meter_usage` | — | — |
+| 7 | Built-in tools: capability rows and metering for computer use (Responses only, through the GA `computer` mapping of [§7.6](#76-openai-gpt-6) and [§7.11](#711-governance-from-zarviss-gate-and-computer-use)), `code_interpreter` with a Containers file client in `muse/containers.rs`, and `web_search` | — | — |
+| 8 | Realtime ASR options: `AsrEncoding::OggOpus`, `with_partial_mode`, `with_speaker_label_emission`, `with_audio_progress` | [`muse/asr_realtime.rs:76, 401–402`](../../adk-model/src/muse/asr_realtime.rs) | — |
+
+**Neutral vocabulary on Muse:** `EffortLevel` → Chat `reasoning_effort` and Responses `reasoning.effort` per the capability rows, and Realtime Voice `session.delegation.responses.reasoning.effort` `low`…`max` [P]; `ToolChoice` other than `Auto` is refused before sending [P]; `ServiceTier` has no Muse field on Chat or Responses [N]; `CachePolicy` → `prompt_cache_key` and `prompt_cache_retention` (`in_memory`, `24h`) over automatic prefix caching [P]; `EndUser` → `safety_identifier` [P]; `CompactionPolicy` is client-side only, with no endpoint [P]; `OpaqueItem` rides the shared Responses engine; `ConfigChange` and `PendingToolResult` have no Muse equivalent [N].
+
+**Realtime Voice.** `muse-voice` implements `RealtimeModel` and `RealtimeSession` over `wss://api.meta.ai/v1/voice/realtime` [P]. It builds after GPT-Live, whose delegation types it reuses.
+
+| Aspect | Behaviour |
+|---|---|
+| Shared types | `DelegationHandler`, `DelegationBridge`, `CloseReason`, `DurationUsage` and `DurationPricing` from [§7.7](#77-gpt-live) move into a module both `openai-live` and `muse-voice` compile, so one governed path serves both providers |
+| Handshake | The first text frame carries `model`, `authorization.access_token`, `session.instructions` (at most 16,384 tokens) and PCM16 at 24 kHz in and out; audio travels base64-encoded inside JSON text frames [P] |
+| Voices | More than 200, default `jade`; an unknown ID falls back to `jade` [P] |
+| Responses delegation | `delegation.tool_call` → `authorize_tool_call` → `delegation.item.create {function_call_output}` → `delegation.response.create`; backend tools are `function` and `web_search` only, and any other type fails the handshake [P] |
+| Client delegation | `conversation.delegation.created` → a governed `Runner` run → `conversation.item.create {role: "delegation_output", type: "commentary"}` [P] |
+| Errors and limits | `safety_violation` → `model.policy_stop`; close code 1008 is fatal, 1011 is retried, 1013 is rate-limited; at the 60-minute limit the session reconnects seeded through `preseeded_history` (at most 8,192 tokens) [P] |
+| Transport and metering | No WebRTC, SIP or ephemeral tokens [P], so no telephony; browsers reach it through a server relay or the existing LiveKit bridge. Session time goes to the spend ledger at $0.02 per minute, and the delegated model is metered as an ordinary Muse call |
+
+Unverified: whether Realtime Voice events wrap their fields in a `message` object, and whether `response.done` carries usage; cost is therefore wall-clock session time.
+
+**Outside 3.1.** `MuseApi::Messages` ([Q24](#13-open-questions)). Muse Glimmer 1.5 and Muse Spark Open are open-weight models the Meta Model API does not serve; they stay on the Ollama and OpenAI-compatible paths.
+
+**Tests.** Wire tests for each refusal and each forwarded key; image and video request and response fixtures from Meta's documented shapes; a pricing test per new row; recorded-session tests for both Realtime Voice delegation types; `#[ignore]`d live tests: one Ember 1.1 turn with an output budget above its reasoning (the 2026-12-19 check spent all 20 output tokens on reasoning and returned no content), one Image 2 generation, one 4-second video, one Realtime Voice session.
+
+### 7.14 Mistral
+
+**Crate and feature:** `adk-model`, `openai` (the `OpenAICompatibleConfig` Mistral preset). **Path:** the OpenAI-compatible preset stays the 3.1 path. Mistral's request and response rules go into `openai_compatible.rs` and `openai/convert.rs`, keyed on provider `mistral` as the Gemini sampling check ([`openai_compatible.rs:671`](../../adk-model/src/openai_compatible.rs)) and the `native_pdf` capability (`:1020`) are keyed; `OpenAICompatibleConfig` gains no field ([§3.1](#31-deferred-to-40)). **Evidence:** MI-1…MI-4 come from Mistral's published schema, whose `ChatCompletionRequest` and `AssistantMessage` are `additionalProperties: false` [P]; none has run live, because no Mistral key is available.
+
+**Catalog and prices.** USD per million tokens (input / output, cached input in parentheses) [P].
+
+| Model and aliases | Lifecycle, role | Price | Limits | At `77ec8a228` |
+|---|---|---|---|---|
+| `mistral-large-latest` (Large 4); `mistral-large-4`, `mistral-large-4-0`, alias `mistral-large` | Active; `MISTRAL_DEFAULT`, unchanged; new row `mistral-large-4-0`, `Flagship` | $0.70 / $2.10 (0.07) | Context 1M | Active and priced; `mistral-large` unpriced; no `-4-0` row |
+| `mistral-5-flash`, `mistral-5-0-flash` | Preview (Public Preview 2026-12-17), `Balanced` | $0.21 / $0.60 (0.025) | Context 1M, output 256K; text and image in | Missing (MI-5) |
+| `mistral-5-nano`, `mistral-5-0-nano` | Preview (2026-12-17), `Economy`; the economy recommendation at GA per [Q31](#13-open-questions) | $0.105 / $0.30 (0.0125) | Context 1M, output 256K; text and image in | Missing (MI-5) |
+| `mistral-small-2603` (`mistral-small-latest`) | Active, `Economy` | $0.15 / $0.60 (0.015 under the 10 % cache rule) | Context 256K | Priced; no row for the dated ID |
+| `codestral-2508`, `codestral-latest` | `Retired` 2026-12-31; Mistral names no replacement, so ADK's is [Q29](#13-open-questions) | Price rows removed once retired, since retired dated Mistral IDs stay unpriced (`docs/official_docs/models/providers.md:980`) | — | Priced, no catalog row (MI-5) |
+
+Hosted third-party models, per [Q30](#13-open-questions): `zai-glm-5-4` $1.40 / $4.40 (0.18); `zai-glm-5-3` $1.40 / $4.40 (0.14); `zai-glm-5-3-flash` $0.15 / $0.50 (0.03); `deepseek-v4-1-flash-1017` $0.30 / $1.20 (0.007), whose ID differs between its model card and the pricing page (unverified); each has a 1M context and a 128K output limit. The Mistral `RateCard` [P]: priority at 1.75× on input, output and cached tokens, applied after the cache discount; batch at 50 % off; regional inference at +10 %.
+
+**Capability rows** [P]:
+
+| Models | Effort levels | Default effort | Notes |
+|---|---|---|---|
+| `mistral-large-4`, `-4-0`, `-latest` | `low`, `medium`, `high` | `high` | Always reasons; `none` returns 400; `none`, `minimal`, `xhigh` and `max` are refused before sending |
+| `mistral-small-2603`, `-latest` | `none`, `high` | unverified | Replies with a string at `none` |
+| `mistral-medium-3-5` | `none`, `high` | unverified | Deprecated, retires 2027-04-30 |
+| `mistral-5-flash`, `mistral-5-nano` | not documented [N] | — | Left unvalidated until documented |
+
+**Changes.**
+
+| # | Change | Code at `77ec8a228` | Register |
+|---|---|---|---|
+| 1 | Reasoning replies: read chunk-list `content` in `from_raw_openai_response` and in the streaming loop — `text` → `Part::Text`, `thinking` → `Part::Thinking` with its inner text joined and `signature` kept, other chunk types kept as provider metadata. The parser is generic, so any OpenAI-compatible provider that sends arrays benefits | [`openai/convert.rs:465, 475`](../../adk-model/src/openai/convert.rs); [`openai_compatible.rs:1190, 1305, 1337`](../../adk-model/src/openai_compatible.rs) | MI-1 |
+| 2 | Request fields for provider `mistral`: `max_tokens` in place of `max_completion_tokens`, `random_seed` in place of `seed`, and no `stream_options`; usage still arrives on the final chunk, which Mistral's `CompletionChunk` carries (unverified live) | [`openai_compatible.rs:731, 759, 1037`](../../adk-model/src/openai_compatible.rs) | MI-2 |
+| 3 | Thinking replay: `ReasoningReplayField::ContentChunks` replays `Part::Thinking` as a ThinkChunk, with its `signature`, inside the assistant `content` array; whether it is the default for `mistral` is [Q28](#13-open-questions) | [`openai_compatible.rs:33, 614–643`](../../adk-model/src/openai_compatible.rs) | MI-3 |
+| 4 | Per-request effort: the request's `EffortLevel` reaches Mistral models through the capability rows instead of `takes_reasoning_effort`, which matches OpenAI names only | [`openai/config.rs:85–120`](../../adk-model/src/openai/config.rs) | MI-4 |
+| 5 | Catalog, prices and the rate card above | [`catalog.rs:317–320`](../../adk-model/src/catalog.rs); [`pricing.rs:1260–1282, 1381–1389, 1506–1511`](../../adk-model/src/pricing.rs) | MI-5 |
+| 6 | Neutral vocabulary: `ServiceTier` → `service_tier` (`auto`, `standard_only`, `priority`, `fast`), with `usage.service_tier` on the receipt as the tier served; `CachePolicy::key` → `prompt_cache_key` | [`openai_compatible.rs:776–788`](../../adk-model/src/openai_compatible.rs) | — |
+| 7 | Documentation: reasoning output and replay, effort per model, `watermarking`, `guardrails` and `safe_prompt` through `extensions["openai"]`, and the Responses path through `OpenAIResponsesClient` (Open Responses mode, Mistral's base URL), marked untested | `docs/official_docs/models/providers.md`; `adk-model/README.md` | — |
+
+**Deferred.** N10 (Agents and Conversations, Voxtral, Voice Agents, OCR, embeddings); built-in server tools on Chat Completions (`image_generation`, `document_library`, `connector`) until an opaque-tool pass-through exists; a Mistral Responses preset. The live leg needs a funded key ([Q27](#13-open-questions)).
+
+**Tests.** The two documented chunk shapes — non-streamed, and the three-phase stream — as fixtures; wire snapshots of each renamed field and of a stream without `stream_options`; a replay snapshot with `signature`; effort refusals per capability row; a pricing test per new row; `#[ignore]`d live tests on `mistral-large-latest` (non-streamed, streamed, one tool call) and `mistral-5-nano`, which skip without `MISTRAL_API_KEY`.
+
 ---
 
 ## 8. Defect register
 
-Every defect the research found, verified at `77ec8a228` unless marked *not yet on main*. The PR column refers to [§12](#12-phased-delivery).
+Every defect the research, CI runs and a live Zarvis run found, verified at `77ec8a228` unless marked *not yet on main*. The PR column refers to [§12](#12-phased-delivery).
 
 | ID | Crate | File:line | Defect | Fix | PR |
 |---|---|---|---|---|---|
@@ -1018,7 +1151,7 @@ Every defect the research found, verified at `77ec8a228` unless marked *not yet 
 | GL-2 | `adk-realtime` | `live.rs:262–279` (*not yet on main*) | Every `error` ends the loop; moderation cuts and `responses_validation_failed` are nonfatal [P] | Errors as events | D1 |
 | GL-3 | `adk-realtime` | `live.rs:142–145, 245–250` (*not yet on main*) | Usage keeps `seconds` only; no close reason | Duration usage, `CloseReason` | D1 |
 | GL-4 | `adk-realtime` | `live.rs:68` (*not yet on main*) | Hard-coded URL; no residency hosts | `with_base_url` | D1 |
-| GL-5 | `adk-realtime` | [`openai/sip.rs:14–15`](../../adk-realtime/src/openai/sip.rs); [`docs/official_docs/realtime/telephony.md:221–223`](../../docs/official_docs/realtime/telephony.md) | States that `adk-realtime` implements no GPT-Live session and that OpenAI offers no outbound calls or DTMF; stale once Live ships | Rewrite with D8 | D13 |
+| GL-5 | `adk-realtime` | [`openai/sip.rs:14–15`](../../adk-realtime/src/openai/sip.rs); [`docs/official_docs/realtime/telephony.md:221–223`](../../docs/official_docs/realtime/telephony.md) | States that `adk-realtime` implements no GPT-Live session and that OpenAI offers no outbound calls or DTMF, and names `gpt-live-1`; stale once Live ships | Rewrite with D8, naming `gpt-live-1.2` and `gpt-live-1.1` | D13 |
 | GL-6 | `adk-realtime` | `adk-realtime/src/openai/mod.rs` (*not yet on main*, adds `pub mod live` under `openai`) | Live ships inside the Stable `openai` feature | `openai-live` with a carve-out | D1 |
 | AN-1 | `adk-model` | [`anthropic/client.rs:856, 967–969`](../../adk-model/src/anthropic/client.rs) | Non-HTTP errors become `client_error` with status 0, category `InvalidInput`, never retried | Real categories | A8 |
 | AN-2 | `adk-anthropic` | [`client.rs:812–883`](../../adk-anthropic/src/client.rs) | Request ID kept only for 500 and the generic variant; `error_type` dropped for 400 | Detailed errors | A8 |
@@ -1052,11 +1185,27 @@ Every defect the research found, verified at `77ec8a228` unless marked *not yet 
 | GM-4 | `adk-gemini` | [`backend/mod.rs:43–54`](../../adk-gemini/src/backend/mod.rs) | Error `code` read as `u64`; a Decisions block's string code is lost [P] | Accept both | B3 |
 | GM-5 | `adk-gemini` | [`interactions/mod.rs:32`](../../adk-gemini/src/interactions/mod.rs) | Module example uses deprecated `gemini-3.5-flash` | Current model | C23 |
 | GM-6 | `adk-model`, `adk-realtime` | [`catalog.rs:24, 85, 255, 336–340, 418`](../../adk-model/src/catalog.rs); [`adk-realtime/src/gemini/mod.rs:65`](../../adk-realtime/src/gemini/mod.rs) | Argon active after deprecation; Preview live default; TTS preview past shutdown; no Live 1, Decision or transcription rows | §7.5 | A12, A13 |
+| MU-1 | `adk-model` | [`muse/client.rs:296–300`](../../adk-model/src/muse/client.rs) | Chat Completions sends `stop` (`stop_sequences: true`); the API refuses it with HTTP 400 (confirmed live 2026-12-19). The penalties are sent too, which Meta documents as able to return an error [P] | `stop` and penalties off; `seed` kept, deprecated but accepted | C27 |
+| MU-2 | `adk-model` | [`muse/client.rs:345, 799`](../../adk-model/src/muse/client.rs) | Any `extensions["muse"]["tool_choice"]` is forwarded, and the test sends `"required"`; the API accepts only `"auto"` and refuses `"none"`, `"required"` and named choices with HTTP 400 (confirmed live 2026-12-19) | Refuse before sending with `model.unsupported_config`; fix the test | C27 |
+| MU-3 | `adk-model` | [`muse/client.rs:18–49`](../../adk-model/src/muse/client.rs) | Structured output is always `strict: true` and closes every object but leaves `required` as given; a strict schema with a property outside `required` returns HTTP 400 (confirmed live 2026-12-19) | Per [Q23](#13-open-questions) | C27 |
+| MU-4 | `adk-model` | [`catalog.rs:305–306`](../../adk-model/src/catalog.rs); [`pricing.rs:1233–1234`](../../adk-model/src/pricing.rs); [`opencode/service.rs:51–52`](../../adk-model/src/opencode/service.rs) | `muse-spark-1.3-contributor` and `muse-spark-1.2-contributor` are active and priced; Meta removed them on 2026-12-16 [P], and a request returns HTTP 404 `model_not_found` (confirmed live 2026-12-19) | `Retired`, shutdown 2026-12-16, replacements `muse-spark-1.3` and `muse-spark-1.2`; OpenCode routes after its own catalog is checked | C26 |
+| MU-5 | `adk-model` | [`openai/responses_convert.rs:452–460`](../../adk-model/src/openai/responses_convert.rs); [`openai/responses_client.rs:139`](../../adk-model/src/openai/responses_client.rs) | `"max"` in `extensions["muse"]["reasoning"]` has no parser arm and keeps the previous effort, and the Muse engine is built without an effort, so the `max` rewrite is never armed (from the documentation and code; not run live) | A `"max"` arm; the rewrite armed per request | C27 |
+| MU-6 | `adk-model` | [`catalog.rs:300–310`](../../adk-model/src/catalog.rs); [`pricing.rs:1226–1241, 1637`](../../adk-model/src/pricing.rs) | `muse-ember-1.1`, `muse-image-2.0`, `muse-video-2.0` and `muse-realtime-voice-1.0` absent; a cost cap refuses them | Rows and unit prices (§7.13) | C26 |
+| MI-1 | `adk-model` | [`openai/convert.rs:475`](../../adk-model/src/openai/convert.rs); [`openai_compatible.rs:1305, 1337`](../../adk-model/src/openai_compatible.rs) | A reasoning model's `content` is an array of `thinking` and `text` chunks, but only string `content` is read: a non-streamed reply from the default `mistral-large-latest` has no text, and a stream loses its thinking and first answer fragment (from Mistral's published schema, not run live — no Mistral key is available) | Read chunk lists | C32 |
+| MI-2 | `adk-model` | [`openai_compatible.rs:731, 759, 1037`](../../adk-model/src/openai_compatible.rs) | `max_completion_tokens`, `seed` and `stream_options` are sent; Mistral's schema expects `max_tokens` and `random_seed` and has no `stream_options` (from Mistral's published schema, not run live — no Mistral key is available) | Provider-keyed names; no `stream_options` | C32 |
+| MI-3 | `adk-model` | [`openai_compatible.rs:614–643`](../../adk-model/src/openai_compatible.rs) | Thinking replays only as `reasoning_content` or `reasoning` fields, which `AssistantMessage` does not accept; Mistral directs replay of the whole assistant message with its ThinkChunk (from Mistral's published schema, not run live — no Mistral key is available) | `ReasoningReplayField::ContentChunks` | C33 |
+| MI-4 | `adk-model` | [`openai/config.rs:85–120`](../../adk-model/src/openai/config.rs) | The request's effort is ignored for Mistral models, since `takes_reasoning_effort` matches only OpenAI names, and nothing stops `none`, `minimal` or `xhigh` reaching Large 4 (from Mistral's published schema, not run live — no Mistral key is available) | Capability rows | C33 |
+| MI-5 | `adk-model` | [`catalog.rs:317–320`](../../adk-model/src/catalog.rs); [`pricing.rs:1260–1282`](../../adk-model/src/pricing.rs) | `mistral-5-flash` and `mistral-5-nano` unpriced, so a cost cap refuses them; `codestral-2508` and `codestral-latest` priced with no catalog row, so selection is not refused after their 2026-12-31 retirement; the `mistral-large` alias unpriced | Rows (§7.14) | C31 |
 | DOC-1 | docs | `AGENTS.md:361–368` | Gemini table names Argon "the efficient one" and 3.1 Flash Live Preview as the live default | Rewrite | A13 |
 | DOC-2 | docs | `ROADMAP.md:32, 187–189` | "3.0.0 — Current"; the three refusal rows are stale (`FinishReason` gained refusal handling, [`model.rs:1306`](../../adk-core/src/model.rs)) | Update | F6 |
 | CI-1 | CI | [`.github/workflows/ci-nightly.yml:237`](../../.github/workflows/ci-nightly.yml) `supply-chain` | 17 cargo-audit advisories: `serde_json` 1.0.154 (×3, incl. RUSTSEC-2026-0659) and `wasmtime` 48.0.10 (×14); unmaintained warnings for `chrono`, `chrono-tz`, `humantime`, `ocipkg`, `pin-utils`, `http-types` | `serde_json` 1.0.157 is the workspace minimum in #1595; bump `wasmtime`, or record an audited exception | #1595, A14 |
 | CI-2 | CI | [`ci-nightly.yml:521`](../../.github/workflows/ci-nightly.yml) `website-wordpress` | WooCommerce PHP memory exhaustion | Raise the PHP memory limit in the job's container | A15 |
 | CI-3 | CI | [`ci-nightly.yml:192`](../../.github/workflows/ci-nightly.yml) `feature-coverage-isolated` | 9 of 11 shards end with an orphaned nextest (a timeout is inferred) | Per-shard timeout and nextest slow-test termination | A16 |
+| FT-1…3 | `adk-kernel` | [`tests/surface_routes.rs:878`](../../adk-kernel/tests/surface_routes.rs); [`tests/sleeper_cron_watermarks.rs:328`](../../adk-kernel/tests/sleeper_cron_watermarks.rs); [`tests/subagents.rs:203`](../../adk-kernel/tests/subagents.rs) | Timing-sensitive: `surface_routes::a_mode_tightened_in_the_home_holds_the_tidy_up_back`, `sleeper_cron_watermarks::a_restarted_kernel_fires_the_missed_occurrences_each_policy_picks_once` and `subagents::a_sub_agent_is_a_process_of_its_parent_and_its_finish_wakes_the_parent` each failed once in CI on an unrelated pull request and passed on rerun | Remove the dependence on timing | A18 |
+| FT-4…5 | `adk-cli` | [`tests/harness_plan_restart.rs:11`](../../adk-cli/tests/harness_plan_restart.rs); [`tests/harness_personal_cli.rs:266`](../../adk-cli/tests/harness_personal_cli.rs) | The same for `an_approved_plan_runs_in_the_next_process` and `serve_reads_the_kernel_home_and_starts_despite_a_kernel_error` | Remove the dependence on timing | A18 |
+| FT-6 | `adk-harness` | [`tests/work_stays_at_work.rs:508`](../../adk-harness/tests/work_stays_at_work.rs) | The same for `work_stays_at_work::work_stays_at_work_on_sqlite` | Remove the dependence on timing | A18 |
+| DT-1 | `adk-devtools` | [`workspace.rs:179`](../../adk-devtools/src/workspace.rs), read only by [`tools/bash.rs:178`](../../adk-devtools/src/tools/bash.rs); [`tools/grep.rs:15`](../../adk-devtools/src/tools/grep.rs); [`tools/glob.rs:15`](../../adk-devtools/src/tools/glob.rs) | `Workspace::max_output_bytes` bounds only `bash` output; `grep` caps 500 matches and `glob` 1,000 results by count, not bytes. In a live Zarvis run one tool result reached 1.35 MB and Anthropic refused the request (message text limit 1,000,000 bytes) | Bound `grep` and `glob` results by size, as `bash` results are bounded at `INLINE_OUTPUT_CHARS` ([`tools/output.rs:20`](../../adk-devtools/src/tools/output.rs)) | A19 |
+| SB-1 | `adk-sandbox` | [`sandbox/windows/msys2.rs:268`](../../adk-sandbox/src/sandbox/windows/msys2.rs) | Git for Windows 2.56.1(2) builds `msys-2.0.dll` with ASLR, so the restricted-token sandbox's private copy and the installation's runtime load at different addresses; every installation program a confined shell starts exits 127, and the PR-tier `windows` job fails `shell_sandbox_windows_tests::a_freeze_kills_a_sandboxed_command` | Write the private copy relocated to the installation runtime's address, with ASLR cleared | #1604 |
 | MCP-1…5 | `adk-tool` | `adk-tool/src/mcp/delegated.rs:52, 54, 188` (*not yet on main*) | Mock issuer blocked; loose error mapping; query-string authorize URLs rejected; no `expires_at`; no zeroize | §7.12 | F1 |
 | AU-1…3 | `adk-payments` | `adk-payments/src/domain/auction.rs:40, 98–110` (*not yet on main*) | No `AdkError` mapping; bare `bool`; no fragment or property tests | §7.12 | F2 |
 | CR-1…3 | `adk-creative` | `adk-creative/src/lib.rs:35, 58, 78`; `adk-creative/Cargo.toml:15` (*not yet on main*) | Exhaustive enums and public fields; direct `schemars`; release checks fail | §7.12 | F3 |
@@ -1072,7 +1221,7 @@ Every defect the research found, verified at `77ec8a228` unless marked *not yet 
 | T1 | A decision probability or trigger answer authorizes an action | `DecisionGate`, Live triggers, `RoutedLlm` | V-I1 |
 | T2 | A model declares a low effect to escape approval | Intent arguments, MCP annotations | V-I2 |
 | T3 | A journal replay repeats an approval, a tool call or a payment | `TurnJournal`, `DecisionTurn` | V-I4 |
-| T4 | A Live delegation, or the browser on the WebRTC data channel, acts outside the governed path | `DelegationBridge`, `LiveResponsesDriver`, data channel | V-I5, V-I6 |
+| T4 | A Live or Muse Realtime Voice delegation, or the browser on the WebRTC data channel, acts outside the governed path | `DelegationBridge`, `LiveResponsesDriver`, the Muse Realtime Voice session, data channel | V-I5, V-I6 |
 | T5 | An opaque provider item carries content into another provider's request | `OpaqueItem`, history processors | V-I7 |
 | T6 | An end-user identifier leaks personal data to a provider | `EndUser`, `safety_identifier`, `user_id` | V-I8 |
 | T7 | An uncertain charge is released and the ceiling exceeded | `BudgetLedger` | V-I9 |
@@ -1092,7 +1241,7 @@ Every defect the research found, verified at `77ec8a228` unless marked *not yet 
 | V-I2 | The effective effect class is `max(declared, tool's class)`; a declaration never lowers it | Property test |
 | V-I3 | An approval past `expires_at` is a denial; silence never approves | Fake-clock test |
 | V-I4 | The journal replays only a completed model turn with a matching input digest; it never replays an approval, a tool call or an action-ledger entry | Crash tests, S3 |
-| V-I5 | Every Live delegation runs as a `Runner` run with the session's acting agent, so `authorize_tool_call` decides each tool call; Responses-delegation items marked client-actioned go through the same path | S2 |
+| V-I5 | Every Live delegation — GPT-Live or Muse Realtime Voice — runs as a `Runner` run with the session's acting agent, so `authorize_tool_call` decides each tool call; Responses-delegation items marked client-actioned, and Muse `delegation.tool_call` events, go through the same path | S2; Muse recorded sessions |
 | V-I6 | The data-channel default lets a browser send only mute, unmute and close; the browser never receives an API key, and GPT-Live issues no client secret [P]; the sideband attaches with server credentials | Recorded-session tests |
 | V-I7 | An `OpaqueItem` replays only to the provider that produced it; for any other provider it is dropped and logged | Unit test |
 | V-I8 | `EndUser` is a salted SHA-256 of the session user ID and is sent only when the application opts in; no raw user ID or address is sent | Unit test |
@@ -1135,10 +1284,10 @@ Every defect the research found, verified at `77ec8a228` unless marked *not yet 
 | File | Change | PR |
 |---|---|---|
 | `ROADMAP.md:32, 187–189` | 3.1.0 becomes current; the stale refusal rows close; 3.1's deferred items (§3.1) get rows | F6 |
-| `AGENTS.md:361–368, 372–377` | Model table and deprecated list from §7.5; a decision-model row | A13 |
-| `STABILITY.md` carve-outs | `adk-realtime` `openai-live` Experimental (path: GPT-Live API stable for two releases); `adk-gemini` `decisions` Cloud path Experimental (path: the Cloud API leaves Preview); `adk-creative` row at Experimental if it ships | D1, B3, F3 |
+| `AGENTS.md:361–368, 372–377` | Model table and deprecated list from §7.5; a decision-model row; `muse-voice` in the `adk-realtime` feature list | A13, D17 |
+| `STABILITY.md` carve-outs | `adk-realtime` `openai-live` Experimental (path: GPT-Live API stable for two releases); `adk-realtime` `muse-voice` Experimental (path: Meta labels the model's status and publishes the Realtime Voice event schema); `adk-gemini` `decisions` Cloud path Experimental (path: the Cloud API leaves Preview); `adk-creative` row at Experimental if it ships | D1, D17, B3, F3 |
 | `docs/feature-surface.md` | Records for `decisions` and `openai-live` in the umbrella | B14, D13 |
-| `docs/official_docs/` | Decision models guide; GPT-Live guide; telephony corrections (GL-5); OpenAI GPT-6 guide and `openai-responses.md:163`; DeepSeek and `ollama.md:51`; governance reference; migration notes | per PR, F4 |
+| `docs/official_docs/` | Decision models guide; GPT-Live guide with the 1.2 model table, video rules and pricing in `realtime/providers.md`; telephony corrections (GL-5); OpenAI GPT-6 guide and `openai-responses.md:163`; DeepSeek and `ollama.md:51`; Muse models, the contributor retirement and the Spark 1.3 audio note, and Mistral reasoning, effort and field rules, in `models/providers.md` and `adk-model/README.md`; Muse Realtime Voice in `realtime/providers.md`; governance reference; migration notes | per PR, F4 |
 | `CATALOG_AS_OF` ([`catalog.rs:21`](../../adk-model/src/catalog.rs)) | Set to the date the catalog PR re-reads its sources; re-read in the release PR | A12, F8 |
 | `changelog.d/` | One fragment per user-facing PR; a changed default is a `changed` fragment with its price difference; Zarvis-only fragments stay in the Zarvis repository | every PR |
 
@@ -1163,7 +1312,7 @@ Downstream PRs (F1–F3) take only their owned files from the integration branch
 | Unit | Each neutral term's mapping per provider; error categories per variant; effort clamp per capability row; endpoint tables; append and frame guards |
 | Property (100+ cases) | Probability vectors normalise; the advisory gate and declared effects never lower a verdict; budgets never exceed a node under concurrency; replayed claims never double-charge; opaque items survive history processing; frame reassembly; sideband dedupe |
 | Conformance | A decision-model macro every backend passes; the realtime session and call-trait suites for GPT-Live; the existing `ComputerActuator` suite for the new actions |
-| Recorded | Wire snapshots per provider; the 35-item Responses fixture; Studio and Cloud Decisions blocks; GPT-Live sessions; DeepSeek 1214 streams |
+| Recorded | Wire snapshots per provider; the 35-item Responses fixture; Studio and Cloud Decisions blocks; GPT-Live sessions and 1.2 SDP offers; DeepSeek 1214 streams; Muse image, video and Realtime Voice shapes; Mistral chunk-list replies |
 | Durability | Turn-journal and budget-ledger crash tests on SQLite and PostgreSQL (`scripts/test-postgres.sh`) |
 | Scenario | S1–S8 in `examples/release_3_1`, recorded in the PR tier (`release-scenarios`), live in the nightly tier |
 | Live (`#[ignore]`) | The table below, in the nightly secrets tier; locally with keys from the repository `.env` |
@@ -1172,11 +1321,13 @@ Downstream PRs (F1–F3) take only their owned files from the integration branch
 |---|---|---|
 | OpenAI Responses | `gpt-6.3-astra`, `gpt-6.2-sol` | Decode of a real turn with `store: false` and replay; an async tool; compaction; a five-action `computer_call` against the fixture; receipt cost against the rate card |
 | OpenAI Decisions | `gpt-6-luna` | The twelve-question batch with an image; a refusal; request ID on the receipt |
-| GPT-Live | `gpt-live-1.1` | Session start; one client delegation round trip; a transcript trigger; `session.closed` usage within one second of wall time |
+| GPT-Live | `gpt-live-1.2` | Session start with `speech_eagerness: "low"`, echoed on `session.started`; one client delegation round trip; a transcript trigger; `session.closed` usage within one second of wall time |
 | Anthropic | `claude-sonnet-5-5` | An async tool; a forced 400 carrying a request ID; Files GA paging |
 | Gemini Decisions | `gemini-decision-2` (Studio) | The twelve-question batch; a whole-request block where one can be provoked safely |
 | Gemini | `gemini-4-hydrogen` | One turn under a $0.05 cap (S6) |
 | DeepSeek | `deepseek-flash` | Effort `low`; a hosted web tool; a tool-message image — where the account has credit |
+| Meta Muse | `muse-spark-1.3`, `muse-ember-1.1`, `muse-image-2.0`, `muse-video-2.0`, `muse-realtime-voice-1.0` | One turn on each LLM, Ember with an output budget above its reasoning; one Image 2 generation; one 4-second video; one Realtime Voice session with a delegation |
+| Mistral | `mistral-large-latest`, `mistral-5-nano` | Non-streamed, streamed and one tool call — only with a funded `MISTRAL_API_KEY`; none was available on 2026-12-19 ([Q27](#13-open-questions)) |
 
 Each live test skips when its key is absent. The release candidate runs the live suite once; a provider skipped for lack of credit is named in the release notes.
 
@@ -1206,7 +1357,9 @@ Six waves. Each PR is one or two engineer-days; at most six run in parallel; a w
 | A14 | `fix(ci): clear the supply-chain advisories` | workspace | — | — | Nightly `supply-chain` | S |
 | A15 | `fix(ci): raise the WordPress test container's PHP memory` | CI | — | — | Nightly `website-wordpress` | S |
 | A16 | `fix(ci): bound feature-coverage-isolated shards` | CI | — | — | Nightly run | S |
-| A17 | Wave A review fixes | as found | A1–A16 | — | — | S–M |
+| A18 | `test(kernel,cli,harness): remove the timing dependence of six tests` | adk-kernel, adk-cli, adk-harness | — | — | FT-1…6 under repeated runs | S |
+| A19 | `fix(devtools): bound grep and glob results by size` | adk-devtools | — | — | A result over the bound is cut with a marker | S |
+| A17 | Wave A review fixes | as found | A1–A16, A18, A19 | — | — | S–M |
 
 ### Wave B — decision models
 
@@ -1256,7 +1409,15 @@ Six waves. Each PR is one or two engineer-days; at most six run in parallel; a w
 | C22 | `feat(deepseek): list models and balance, drift test, computer-use recipe, docs` | adk-model, docs | A10 | — | `/models` fixture | M |
 | C23 | `fix(gemini): video MIME types, tolerant modalities, current examples` | adk-gemini | — | `adk-gemini interactions` | Unit | S |
 | C24 | `feat(gemini): map RequestOptions and add Interactions content fields` | adk-gemini, adk-model | A1 | — | Wire snapshots | M |
-| C25 | Wave C review fixes; S5 recorded | as found | C1–C24 | — | S5 | S–M |
+| C26 | `fix(model): Muse rows: Ember 1.1, Image 2, Video 2, Realtime Voice, retired contributors` | adk-model | A11, A12 | — | Catalog invariants, a pricing test per row | S |
+| C27 | `fix(muse): refuse stop and non-auto tool choice; fix strict output and max effort` | adk-model | A1, A5 | `adk-model all-providers`, `adk-model muse-responses` (existing) | Wire refusals, Responses `max` | M |
+| C28 | `feat(muse): send safety_identifier and cache keys; add the Ember 1.1 preset` | adk-model | C27 | `adk-model muse-responses` (existing) | Wire snapshots | S |
+| C29 | `feat(muse): add Image 2 request types and the Video 2 client` | adk-model | C26 | `adk-model all-providers` (existing) | Documented-shape fixtures, policy-stop block | M |
+| C30 | `feat(muse): meter built-in tools; add realtime ASR options` | adk-model | C26, C5 | `adk-model muse-realtime` (existing) | Metering per tool, handshake snapshot | M |
+| C31 | `fix(model): Mistral rows: Mistral 5, Small 4, Large alias, Codestral retirement` | adk-model | A11, A12 | — | Catalog invariants, rate card | S |
+| C32 | `fix(openai): read Mistral reasoning chunks and send Mistral's field names` | adk-model | A6 | `adk-model openai` (existing build) | Chunk fixtures (non-streamed, three-phase stream), wire snapshots | M |
+| C33 | `feat(openai): Mistral thinking replay, per-request effort, tiers and cache keys` | adk-model | C32, A1, A5 | — | Replay with `signature`, effort refusal | M |
+| C25 | Wave C review fixes; S5 recorded | as found | C1–C24, C26–C33 | — | S5 | S–M |
 
 ### Wave D — GPT-Live
 
@@ -1275,7 +1436,10 @@ Six waves. Each PR is one or two engineer-days; at most six run in parallel; a w
 | D11 | `feat(realtime): meter GPT-Live by active and standby duration` | adk-realtime | D1, A4 | — | Micro-dollar equality | M |
 | D12 | `feat(realtime): implement RealtimeSession for GPT-Live` | adk-realtime | D1 | — | Session-trait conformance | M |
 | D13 | `docs(realtime): GPT-Live guide, telephony corrections, umbrella feature` | adk-realtime, adk-rust, docs | D1–D12 | `adk-rust openai-live` (new) | S2 recorded | S |
-| D14 | Wave D review fixes | as found | D1–D13 | — | S1, S2 | S–M |
+| D15 | `feat(realtime): add GPT-Live 1.2 speech eagerness, caller audio and voices` | adk-realtime | D2, D6 | — | `session.start` snapshot, fork-override refusal | M |
+| D16 | `feat(realtime): add GPT-Live 1.2 video pass-through, sharing sync and metering` | adk-realtime, adk-model, adk-core | D3, D6, D11 | — | H.264 SDP fixture and warning, $0.12 worked example, image tokens counted | M |
+| D17 | `feat(realtime): add Muse Realtime Voice behind muse-voice` | adk-realtime, docs | D5, D11, D12 | `adk-realtime muse-voice` (new) | Recorded sessions for both delegation types | M |
+| D14 | Wave D review fixes | as found | D1–D13, D15–D17 | — | S1, S2 | S–M |
 
 ### Wave E — journal, budgets, governance, computer use
 
@@ -1309,7 +1473,7 @@ Six waves. Each PR is one or two engineer-days; at most six run in parallel; a w
 | F7 | `chore(release): open the 3.1.0 release candidate` | workspace | F6 | — | `check-release-consistency.sh`, examples gate | M |
 | F8 | `chore(release): release 3.1.0` | workspace | F7 | — | `check-publish-order.sh`, `cargo xtask publish --dry-run` | S |
 
-Waves C and D start when A merges; B and E share the dependency on A4 and run beside them, inside the limit of six open PRs. The critical path is A4 → B1 → B8 → E1 → E2 → F5 → F7 → F8; GPT-Live (A → D1 → D5 → D6) is the longest provider chain.
+Waves C and D start when A merges; B and E share the dependency on A4 and run beside them, inside the limit of six open PRs. The critical path is A4 → B1 → B8 → E1 → E2 → F5 → F7 → F8; GPT-Live (A → D1 → D5 → D6) is the longest provider chain. Muse Realtime Voice (D17) follows D5, D11 and D12, whose types it reuses; the GPT-Live 1.2 additions (D15, D16) follow the steps they extend.
 
 ---
 
@@ -1323,24 +1487,38 @@ Waves C and D start when A merges; B and E share the dependency on A4 and run be
 | Q4 | Naming of DeepSeek's hosted tools beside `DeepSeekWebSearchTool` | (a) Reuse the existing type; (b) a distinct type for the hosted tools | (b): the existing type means something else and keeps its meaning |
 | Q5 | Does the client send `user_id` automatically? | (a) Always, from the session; (b) only through `EndUser` when the application opts in | (b), per V-I8 |
 | Q6 | A `deepseek-pro` alias in the catalog | (a) Add it now; (b) add it when DeepSeek announces it | (b): no primary source names it |
-| Q7 | OpenAI roles | (a) General default `gpt-6.3-astra`; (b) general default `gpt-6.2-sol`, flagship `gpt-6.3-astra`, fast and computer use `gpt-6.1-terra`, economy and decisions `gpt-6-luna`, live `gpt-live-1.1` | (b): OpenAI names 6.2 Sol its everyday default and Astra for the hardest work [P]; Astra as the default would quadruple the default's price |
+| Q7 | OpenAI roles | (a) General default `gpt-6.3-astra`; (b) general default `gpt-6.2-sol`, flagship `gpt-6.3-astra`, fast and computer use `gpt-6.1-terra`, economy and decisions `gpt-6-luna`, live `gpt-live-1.2` (`gpt-live-1.1` for residency) | (b): OpenAI names 6.2 Sol its everyday default and Astra for the hardest work [P]; Astra as the default would quadruple the default's price |
 | Q8 | Does `adk-creative` ship in 3.1.0? | (a) Ship at Experimental; (b) keep it unpublished in the repository; (c) leave it downstream | (a) only if F3 passes every gate by the end of wave F; otherwise (b) |
 | Q9 | Does a `fast` request echo `priority`, and how is it metered? [N] | (a) Meter by the echoed tier, with `fast` and `priority` as one price key; (b) meter by the requested tier | (a): the receipt records what was served |
 | Q10 | The OpenAI cache lookup rule [N] | (a) Depend on a documented rule; (b) depend on none: prefix-stable ordering and diagnostics as the truth | (b) |
 | Q11 | Does OpenAI's code-execution recommendation cover 6.3? [N] | (a) Default it on for Astra; (b) an opt-in pattern | (b) |
 | Q12 | Cost of the Gemini default switch | (a) Switch in 3.1.0; (b) switch after 2026-12-31, when the prices meet | (a): Hydrogen is twice 3.8 Flash's price until 2026-12-31, then equal on input and output with cached input at half; from 2027-01-12 Gemini 4 also bills cache writes at 1.25× unless a request opts out [P]; the `changed` fragment states all three |
 | Q13 | Gemini Live and `gemini-transcribe-1` have no price in the research | (a) Change the defaults unpriced; (b) change each only with a priced catalog entry | (b): every default has a priced entry (D-5) |
-| Q14 | GPT-Live camera frames | (a) Consume frames on delegations only; (b) also send video into a session | (a): the session path is undocumented [N] |
+| Q14 | GPT-Live video | (a) Consume frames on delegations only; (b) browser video through SDP pass-through, frames to Responses delegations, no video sent from Rust; (c) (b) plus native H.264 send from Rust | Settled 2026-12-19: (b). `gpt-live-1.2` documents video as a WebRTC track [P]; native send is N11 |
 | Q15 | Decision models in the catalog | (a) `ModelRole::Decision` now (breaking); (b) provider keys `openai-decisions` and `gemini-decisions`, the role in 4.0 | (b) |
 | Q16 | Tier of `openai-live` | (a) Stable with `openai`; (b) Experimental carve-out | (b): the API is weeks old and its event names have already changed once (R2) |
 | Q17 | Gemini 4 rejects explicit caching; 3.8 Flash accepted it | (a) Keep the pre-send refusal with a changelog note; (b) silently drop the cache reference | (a) |
 | Q18 | Async-tool limits on OpenAI are undocumented [N] | (a) No limit; (b) a conservative, configurable cap on pending calls per turn | (b) |
+| Q19 | `ModelRole` has no video role before 4.0 | (a) The `muse-video-2.0` row enters as `Image` now; (b) it stays out of the catalog until 4.0 | (a), as the Muse report proposes; the row moves to a video role in 4.0 ([§3.1](#31-deferred-to-40)) |
+| Q20 | The Muse Images client default (`MUSE_IMAGE_MODEL = "muse-image-1.0"`, [`muse/images.rs:19`](../../adk-model/src/muse/images.rs)) | (a) Keep `muse-image-1.0`; (b) move to `muse-image-2.0` with a `changed` fragment | (a): Image 2 has no Responses path and no built-in search [P], and a changed default changes behaviour for existing callers |
+| Q21 | Muse role constants | (a) `MUSE_ECONOMY = muse-ember-1.1` now, `MUSE_FLAGSHIP = muse-wonder-1.0` once Wonder leaves Preview; (b) both now, with the §7.5 test relaxed for Preview rows; (c) neither | (a): §7.5's test requires a priced, active row for every role constant; template defaults stay on `MUSE_DEFAULT` |
+| Q22 | The `adk-realtime` feature name for Muse Realtime Voice | (a) `muse-voice`; (b) `muse` | (a): `muse` in `adk-model` and `adk-audio` already names other Muse surfaces |
+| Q23 | The Muse strict structured-output fix (MU-3) | (a) Send `strict: false`; (b) keep `strict: true`, list every property in `required` and make optional ones nullable | (a): Meta documents that output is constrained either way [P], and no caller schema changes |
+| Q24 | `MuseApi::Messages` in 3.1 | (a) Add it; (b) defer | (b): it duplicates Responses features except Messages-shaped `code_execution`, `tool_search` and `thinking` |
+| Q25 | Price rows of the retired Muse contributor IDs | (a) Keep them to price historical receipts; (b) remove them with the retirement | (b): the Mistral rule (`docs/official_docs/models/providers.md:980`) already keeps retired dated IDs unpriced |
+| Q26 | The `code_interpreter` pilot, free until 2027-01-15 | (a) $0 recorded with its expiry date; (b) unpriced | (a), as the Muse report proposes; the recorded expiry marks when the price must be re-read |
+| Q27 | A funded `MISTRAL_API_KEY` for the nightly secrets tier | (a) Provide one before the release candidate; (b) ship MI-1…MI-4 on schema evidence alone, named in the release notes | Settled 2026-12-19: (b). The available key reaches no chat model (HTTP 402 and 403), so MI-1…MI-4 ship on schema evidence and the release notes name them as not run live |
+| Q28 | ThinkChunk replay for provider `mistral` | (a) On by default, with a `changed` fragment; (b) opt-in | (a): Mistral directs replay of the full assistant message and states that stripping it degrades output quality [P]; the fragment states the larger requests |
+| Q29 | The replacement ADK records for Codestral 25.08, for which Mistral names none | (a) `mistral-small-latest`, since Small 4 unifies Devstral [P]; (b) `MISTRAL_DEFAULT` | (a) |
+| Q30 | Third-party models hosted on the Mistral API (GLM, DeepSeek) | (a) Priced rows with no role constant; (b) left out | (a): pricing keeps cost caps working, and no row recommends them |
+| Q31 | The Mistral economy recommendation when `mistral-5-nano` reaches GA | (a) Move it to `mistral-5-nano`; (b) keep `mistral-small-latest` | (a) at GA: $0.105 / $0.30 against $0.15 / $0.60 [P] |
 
 ### Revisions
 
 | Date | Change |
 |---|---|
 | 2026-12-18 | First draft from the eleven research reports, grounded at `77ec8a228` |
+| 2026-12-19 | GPT-Live 1.2, Meta Muse and Mistral reports folded in: `gpt-live-1.2` the Live default with video, speech eagerness and caller audio; §7.13 Meta Muse and §7.14 Mistral; N10 and N11; register entries MU-1…6, MI-1…5, FT-1…6, DT-1, SB-1; PRs A18, A19, C26–C33, D15–D17; Q19–Q31; Q7 and Q14 updated |
 
 ---
 
@@ -1361,7 +1539,10 @@ Waves C and D start when A merges; B and E share the dependency on A4 and run be
 | Steering and hooks | [`adk-runner/src/runner.rs:2604`](../../adk-runner/src/runner.rs); [`callbacks.rs:243, 255`](../../adk-core/src/callbacks.rs) | GPT-Live report (barge-in) |
 | Catalog and prices | [`catalog.rs:21–95, 249–294, 446–551`](../../adk-model/src/catalog.rs); [`pricing.rs:247, 465, 1081–1217`](../../adk-model/src/pricing.rs); [`openai/pricing.rs:14, 410`](../../adk-model/src/openai/pricing.rs) | All provider reports |
 | OpenAI Responses | §8 OA-D1…D15 | Astra 6.3 report §3 |
-| Realtime and telephony | [`model.rs:37`](../../adk-realtime/src/model.rs), [`session.rs:76`](../../adk-realtime/src/session.rs), [`runner.rs:1460`](../../adk-realtime/src/runner.rs), [`telephony/mod.rs:257–397`](../../adk-realtime/src/telephony/mod.rs), [`metering.rs:55, 188`](../../adk-realtime/src/metering.rs) | GPT-Live report |
+| Realtime and telephony | [`model.rs:37`](../../adk-realtime/src/model.rs), [`session.rs:76`](../../adk-realtime/src/session.rs), [`runner.rs:1460`](../../adk-realtime/src/runner.rs), [`telephony/mod.rs:257–397`](../../adk-realtime/src/telephony/mod.rs), [`metering.rs:55, 188`](../../adk-realtime/src/metering.rs), [`config.rs:248`](../../adk-realtime/src/config.rs); [`adk-core/src/usage.rs:53`](../../adk-core/src/usage.rs) | GPT-Live report; GPT-Live 1.2 report (2026-12-19) §5 |
+| Meta Muse | [`muse/client.rs:18–49, 266, 296–300, 324, 345`](../../adk-model/src/muse/client.rs); [`muse/images.rs:19, 63, 73`](../../adk-model/src/muse/images.rs); [`catalog.rs:52, 300–310`](../../adk-model/src/catalog.rs); [`pricing.rs:1226–1241, 1637`](../../adk-model/src/pricing.rs); [`openai/responses_convert.rs:452–460`](../../adk-model/src/openai/responses_convert.rs); §8 MU-1…MU-6 | Muse report (2026-12-19) §5, §6 and its live verification |
+| Mistral | [`openai_compatible.rs:33, 45, 614–643, 731, 759, 1037, 1305, 1337`](../../adk-model/src/openai_compatible.rs); [`openai/convert.rs:475`](../../adk-model/src/openai/convert.rs); [`openai/config.rs:85–120`](../../adk-model/src/openai/config.rs); [`catalog.rs:64, 317–320`](../../adk-model/src/catalog.rs); [`pricing.rs:1260–1282`](../../adk-model/src/pricing.rs); §8 MI-1…MI-5 | Mistral report (2026-12-19), gap table and proposed changes |
+| Tests and tool results | The six test files of §8 FT-1…6; [`adk-devtools/src/workspace.rs:179`](../../adk-devtools/src/workspace.rs); [`tools/grep.rs:15`](../../adk-devtools/src/tools/grep.rs); [`tools/glob.rs:15`](../../adk-devtools/src/tools/glob.rs); [`tools/output.rs:20`](../../adk-devtools/src/tools/output.rs); [`adk-sandbox/src/sandbox/windows/msys2.rs:268`](../../adk-sandbox/src/sandbox/windows/msys2.rs) | CI runs on unrelated pull requests; a live Zarvis run; PR #1604 |
 | Anthropic | §8 AN-1…AN-12 | Anthropic SDK report |
 | DeepSeek | §8 DS-1…DS-14 | DeepSeek report |
 | Gemini | [`adk-gemini/src/client.rs:142, 660, 1099`](../../adk-gemini/src/client.rs); §8 GM-1…GM-6 | Gemini Decisions report; Anthropic and Google report |
@@ -1375,13 +1556,16 @@ Waves C and D start when A merges; B and E share the dependency on A4 and run be
 | Provider | Decisions | Effort scale | Async tools | Config change | Compaction | Cache control | Tiers | Computer use | Live voice | Delegation | Triggers | Video in |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | OpenAI Responses | 3.1 (Decisions API) | 3.1 (none…max per model) | 3.1 | 3.1 | today, fixed in 3.1 | 3.1 | 3.1 | 3.1 (GA `computer`) | — | — | — | 3.1 |
-| GPT-Live | 3.1 (Decisions delegation) | 3.1 (delegated effort) | — | 3.1 | provider-managed | — | 3.1 (delegated tier) | via delegation | 3.1 | 3.1 | 3.1 | 3.1 (frames on delegations) |
+| GPT-Live | 3.1 (Decisions delegation) | 3.1 (delegated effort) | — | 3.1 | provider-managed | — | 3.1 (delegated tier) | via delegation | 3.1 | 3.1 | 3.1 | 3.1 (1.2: browser WebRTC track; up to 8 frames per Responses delegation) |
 | OpenAI Realtime | — | ? | — | ? | ? | — | ? | — | today | — | — | ? |
 | Anthropic | — (prompted adapter) | today (effort), 3.1 (neutral) | 3.1 | 3.1 (raw path) | later (`compact-2026-09-04`) | today | today (fast) | today (toolset) | — | — | — | ? |
 | Gemini | 3.1 (Decisions API) | today (`thinking_level`) | ? | ? | — [N] | today; Gemini 4 implicit only, 3.1 opt-out | 3.1 (flex, priority) | later (`computer_use`, browser) | — | — | — | today |
 | Gemini Live | — (side `DecisionModel`) | ? | today (non-blocking calls) | ? | provider (sliding window) | — | ? | — | today; `gemini-live-1` after Q13 | — [P] | — [P] | today |
 | DeepSeek | — | today, fixed in 3.1 | ? | later | — | — (automatic) | — | 3.1 (recipe over MCP) | — | — | — | ? |
 | System One, vLLM | 3.1 | — | — | — | — | — | — | — | — | — | — | — |
+| Meta Muse | — [N] | 3.1 (`minimal`…`max` per model) | — [N] | — [N] | — (client-side) | today (Chat), 3.1 (Responses) | — [N] | 3.1 (Responses only) | — | — | — | today (Chat `video_url`) |
+| Muse Realtime Voice | — [N] | 3.1 (delegated effort `low`…`max`) | ? | ? | ? | ? | ? | — [P] | 3.1 (Experimental) | 3.1 | ? | ? |
+| Mistral (OpenAI-compatible preset) | — [N] | 3.1 (per-model levels) | later (Responses `async`) | ? | ? | 3.1 (`prompt_cache_key`) | 3.1 (`service_tier`) | — [N] | later (Voice Agents, N10) | — | — | ? |
 
 ---
 
@@ -1409,6 +1593,14 @@ Waves C and D start when A merges; B and E share the dependency on A4 and run be
 - Deployment safety — https://deploymentsafety.openai.com/gpt-live
 - Live API reference — https://developers.openai.com/api/reference/resources/live/
 - `gpt-live-1.1` — https://developers.openai.com/api/docs/models/gpt-live-1.1
+- `gpt-live-1.2` — https://developers.openai.com/api/docs/models/gpt-live-1.2
+- Live conversations (speech eagerness, standby, visual context) — https://developers.openai.com/api/docs/guides/live-conversations
+- Live delegation (frames and caller audio to Responses) — https://developers.openai.com/api/docs/guides/live-delegation
+- WebRTC video — https://developers.openai.com/api/docs/guides/voice-webrtc?api=live#share-video
+- Voice latency and cost (video surcharge, worked example) — https://developers.openai.com/api/docs/guides/voice-latency-cost?api=live
+- Migration from GPT-Live-1.1 — https://developers.openai.com/api/docs/guides/live-migration
+- Data residency — https://developers.openai.com/api/docs/guides/data-residency
+- openai-python 3.74.0 (speech eagerness, audio delegation, WebRTC video) — https://github.com/openai/openai-python/releases/tag/v3.74.0
 - Session-duration pricing — https://developers.openai.com/api/docs/pricing#live-session-duration
 - Webhooks — https://developers.openai.com/api/reference/resources/webhooks
 - LiveKit GPT-Live plugin — https://docs.livekit.io/agents/models/realtime/gpt-live
@@ -1448,6 +1640,51 @@ Waves C and D start when A merges; B and E share the dependency on A4 and run be
 - Hosted tools and application APIs — https://api-docs.deepseek.com/news/news261113
 - Effort levels — https://api-docs.deepseek.com/news/news260813
 - Updates — https://api-docs.deepseek.com/updates
+
+**Meta Muse**
+
+- Models — https://dev.meta.ai/docs/models
+- Pricing and rate limits — https://dev.meta.ai/docs/pricing-rate-limits
+- Choose a model — https://dev.meta.ai/docs/choose-a-model
+- Muse Spark — https://dev.meta.ai/docs/muse-spark
+- Muse Ember — https://dev.meta.ai/docs/muse-ember
+- Muse Image — https://dev.meta.ai/docs/muse-image
+- Muse Video — https://dev.meta.ai/docs/muse-video and https://dev.meta.ai/docs/api-reference/videos/schemas
+- Muse Realtime Voice — https://dev.meta.ai/docs/muse-realtime-voice
+- Reasoning — https://dev.meta.ai/docs/reasoning
+- Chat Completions — https://dev.meta.ai/docs/protocols/chat-completions
+- Responses — https://dev.meta.ai/docs/protocols/responses
+- Tool calling — https://dev.meta.ai/docs/tool-calling
+- Structured output — https://dev.meta.ai/docs/structured-output
+- Prompt caching — https://dev.meta.ai/docs/prompt-caching
+- Computer use — https://dev.meta.ai/docs/computer-use
+- Code execution — https://dev.meta.ai/docs/code-execution
+- Search grounding — https://dev.meta.ai/docs/search-grounding
+- Speech to text — https://dev.meta.ai/docs/speech-to-text
+- Error handling — https://dev.meta.ai/docs/error-handling
+- Ember 1.1 — https://dev.meta.ai/resources/blog/build-with-muse-ember-1-1 and https://research.meta.ai/blog/muse-ember-1.1
+- Image 2 and Video 2 — https://dev.meta.ai/resources/blog/build-with-muse-image-2-and-muse-video-2
+- Realtime Voice — https://dev.meta.ai/resources/blog/introducing-muse-realtime-voice
+
+**Mistral**
+
+- Models overview and deprecations — https://docs.mistral.ai/getting-started/models/models_overview/
+- Mistral 5 announcement — https://mistral.ai/news/mistral-5/
+- Mistral 5 Public Preview release note — https://docs.mistral.ai/resources/release-notes/2026-12-17-mistral-5-nano-and-flash-public-preview
+- Mistral 5 Flash — https://docs.mistral.ai/models/mistral-5-flash
+- Mistral 5 Nano — https://docs.mistral.ai/models/mistral-5-nano
+- Mistral Large 4 — https://docs.mistral.ai/models/mistral-large-4-0
+- Mistral Small 4 — https://docs.mistral.ai/models/mistral-small-4-0-26-03
+- Reasoning — https://docs.mistral.ai/inference/conversations/reasoning
+- Large 4 reasoning-effort update — https://docs.mistral.ai/resources/release-notes/2026-10-29-mistral-large-4-reasoning-effort-update
+- OpenAPI document — https://docs.mistral.ai/openapi.yaml
+- Strict parameter validation — https://docs.mistral.ai/resources/release-notes/2024-01-11-strict-api-parameter-validation
+- Pricing — https://docs.mistral.ai/inference/pricing
+- Priority tier — https://docs.mistral.ai/inference/priority-tier
+- Batch processing — https://docs.mistral.ai/inference/batch-processing
+- Prompt caching — https://docs.mistral.ai/inference/conversations/advanced/prompt-caching
+- Hosted third-party models — https://docs.mistral.ai/models/zai-glm-5-4, https://docs.mistral.ai/models/zai-glm-5-3, https://docs.mistral.ai/models/zai-glm-5-3-flash, https://docs.mistral.ai/models/deepseek-v4-flash-1017
+- Deferred surfaces — Voxtral 3: https://docs.mistral.ai/resources/release-notes/2026-10-20-voxtral-3-audio-family-release; Voice Agents: https://docs.mistral.ai/studio/audio/voice-agents; OCR 4.1: https://docs.mistral.ai/models/ocr-4-1; Clipstral: https://docs.mistral.ai/resources/release-notes/2026-11-30-mistral-multimodal-embed-clipstral-release
 
 **ADK-Rust**
 
