@@ -44,6 +44,7 @@ use google_cloud_auth::credentials::Credentials;
 use reqwest::Client;
 use serde_json::json;
 use snafu::{OptionExt, ResultExt};
+use std::sync::OnceLock;
 use tracing::{debug, instrument};
 use url::Url;
 
@@ -58,6 +59,8 @@ pub struct VertexBackend {
     pub(crate) credentials: Credentials,
     pub(crate) endpoint: String,
     pub(crate) model: Model,
+    /// The REST client every call shares, built on first use.
+    http: OnceLock<Client>,
 }
 
 impl VertexBackend {
@@ -68,7 +71,21 @@ impl VertexBackend {
         credentials: Credentials,
         endpoint: String,
     ) -> Self {
-        Self { prediction, credentials, endpoint, model }
+        Self { prediction, credentials, endpoint, model, http: OnceLock::new() }
+    }
+
+    /// The REST client: the Studio backend's connect and read timeouts, so a stalled
+    /// connection fails instead of hanging, and no redirects, which would re-send the
+    /// credentials to another host.
+    fn http(&self) -> Result<&Client, Error> {
+        if let Some(client) = self.http.get() {
+            return Ok(client);
+        }
+        let client = super::studio::default_client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|source| Error::PerformRequestNew { source })?;
+        Ok(self.http.get_or_init(|| client))
     }
 
     /// Get auth headers from credentials.
@@ -210,10 +227,8 @@ impl VertexBackend {
 
         let auth_headers = self.auth_headers().await?;
 
-        let response = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|source| Error::PerformRequestNew { source })?
+        let response = self
+            .http()?
             .post(url.clone())
             .headers(auth_headers)
             .json(&request_value)
@@ -284,10 +299,8 @@ impl VertexBackend {
     /// GET a JSON resource with auth headers.
     async fn get_json<T: serde::de::DeserializeOwned>(&self, url: Url) -> Result<T, Error> {
         let auth_headers = self.auth_headers().await?;
-        let response = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|source| Error::PerformRequestNew { source })?
+        let response = self
+            .http()?
             .get(url.clone())
             .headers(auth_headers)
             .send()
@@ -304,10 +317,8 @@ impl VertexBackend {
         body: &Req,
     ) -> Result<Res, Error> {
         let auth_headers = self.auth_headers().await?;
-        let response = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|source| Error::PerformRequestNew { source })?
+        let response = self
+            .http()?
             .post(url.clone())
             .headers(auth_headers)
             .json(body)
@@ -323,6 +334,10 @@ impl VertexBackend {
 impl GeminiBackend for VertexBackend {
     fn endpoint(&self) -> Option<&str> {
         Some(&self.endpoint)
+    }
+
+    fn google_cloud_location(&self) -> Option<String> {
+        self.project_and_location().ok().map(|(_, location)| location)
     }
 
     async fn generate_content(
@@ -395,10 +410,8 @@ impl GeminiBackend for VertexBackend {
 
         let auth_headers = self.auth_headers().await?;
 
-        let response = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|source| Error::PerformRequestNew { source })?
+        let response = self
+            .http()?
             .post(url.clone())
             .headers(auth_headers)
             .query(&[("$alt", "json;enum-encoding=int")])
@@ -486,10 +499,8 @@ impl GeminiBackend for VertexBackend {
         debug!(cache.update_mask = update_mask, "updating cached content expiration");
 
         let auth_headers = self.auth_headers().await?;
-        let response = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|source| Error::PerformRequestNew { source })?
+        let response = self
+            .http()?
             .patch(url.clone())
             .headers(auth_headers)
             .json(&update_payload)
@@ -504,10 +515,8 @@ impl GeminiBackend for VertexBackend {
     async fn delete_cached_content(&self, name: &str) -> Result<(), Error> {
         let url = self.cache_url(Some(name))?;
         let auth_headers = self.auth_headers().await?;
-        let response = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|source| Error::PerformRequestNew { source })?
+        let response = self
+            .http()?
             .delete(url.clone())
             .headers(auth_headers)
             .send()
@@ -559,10 +568,8 @@ impl GeminiBackend for VertexBackend {
         }
 
         debug!(decision.priority = options.priority, "sending decision request");
-        let response = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|source| Error::PerformRequestNew { source })?
+        let response = self
+            .http()?
             .post(url.clone())
             .headers(headers)
             .json(&request)
@@ -632,6 +639,23 @@ mod tests {
             Model::Custom(format!("{PARENT}/publishers/google/models/gemini-2.5-flash")),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn every_rest_call_shares_one_client_with_timeouts() {
+        let backend = backend("https://us-central1-aiplatform.googleapis.com").await;
+        let first = backend.http().unwrap();
+
+        assert!(std::ptr::eq(first, backend.http().unwrap()));
+        // reqwest's `Debug` lists a read timeout only when one is set.
+        assert!(format!("{first:?}").contains("read_timeout"), "{first:?}");
+    }
+
+    #[tokio::test]
+    async fn the_location_comes_from_the_model_path() {
+        let backend = backend("https://us-central1-aiplatform.googleapis.com").await;
+
+        assert_eq!(backend.google_cloud_location().as_deref(), Some("us-central1"));
     }
 
     fn empty_request() -> GenerateContentRequest {

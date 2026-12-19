@@ -79,6 +79,12 @@ pub trait GeminiBackend: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// The Google Cloud location the backend serves, such as `global`, `us` or `us-central1`.
+    /// `None` for AI Studio and for a backend that does not say.
+    fn google_cloud_location(&self) -> Option<String> {
+        None
+    }
+
     // ── Core operations (required) ──────────────────────────────────────
 
     /// Generate content (non-streaming).

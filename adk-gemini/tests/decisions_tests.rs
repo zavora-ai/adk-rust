@@ -416,6 +416,14 @@ mod google_cloud {
     }
 
     #[tokio::test]
+    async fn a_cloud_client_reports_its_location_trimmed_and_lowercased() {
+        let server = MockServer::start().await;
+
+        assert_eq!(cloud(&server, " US ").google_cloud_location().as_deref(), Some("us"));
+        assert_eq!(Gemini::new("api-key").unwrap().google_cloud_location(), None);
+    }
+
+    #[tokio::test]
     async fn cloud_posts_to_the_location_path_with_priority_and_user_project() {
         let server = MockServer::start().await;
         let request = ticket_request();
