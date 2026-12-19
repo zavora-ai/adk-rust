@@ -211,7 +211,8 @@ async fn sandboxed_bash_writes_the_workspace_but_not_outside_it() {
 
 /// A Git Bash of the user's own holds the user's MSYS2 namespace, which the Low-integrity
 /// token cannot write; a sandboxed command and the processes it starts run beside it, in the
-/// namespace of the call's private runtime.
+/// namespace of the call's private runtime. `child.txt` is written only once the
+/// installation's `sleep` and `ls` have run.
 #[tokio::test(flavor = "multi_thread")]
 async fn sandboxed_bash_runs_beside_the_users_own_git_bash() {
     use std::io::Read as _;
@@ -237,7 +238,7 @@ async fn sandboxed_bash_runs_beside_the_users_own_git_bash() {
     users.stdout.take().expect("piped").read_exact(&mut up).expect("the user's bash is up");
     let f = fixture_in(
         tempfile::tempdir().unwrap(),
-        vec![call("sleep 1; ls -d / >/dev/null; echo child > child.txt; echo ran"), done()],
+        vec![call("sleep 1 && ls -d / >/dev/null && echo child > child.txt; echo ran"), done()],
         |b| {
             b.shell(ShellIsolation::OsSandbox(sandbox()))
                 .mode(HarnessMode::Auto)
