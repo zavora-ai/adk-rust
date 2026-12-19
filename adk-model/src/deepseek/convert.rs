@@ -383,6 +383,17 @@ pub fn content_to_message(content: &Content, images_beyond_user: bool) -> Messag
                     None => text_parts.push(attachment::inline_attachment_to_text(mime_type, data)),
                 }
             }
+            // A Files API ID is sent by reference: an image inside `file`, a document beside it.
+            Part::FileData { mime_type, file_uri, .. }
+                if takes_images && file_uri.starts_with("file-") =>
+            {
+                has_image = true;
+                content_parts.push(if mime_type.starts_with("image/") {
+                    serde_json::json!({"type": "file", "file": {"file_id": file_uri}})
+                } else {
+                    serde_json::json!({"type": "file", "file_id": file_uri})
+                });
+            }
             Part::FileData { mime_type, file_uri, .. } => {
                 text_parts.push(attachment::file_attachment_to_text(mime_type, file_uri));
             }
@@ -703,6 +714,30 @@ mod tests {
         let payload = message.content.unwrap_or_default();
         assert!(payload.contains("application/pdf"));
         assert!(payload.contains("encoding=\"base64\""));
+    }
+
+    #[test]
+    fn files_api_ids_are_sent_as_file_parts() {
+        let content = Content::new("user")
+            .with_text("Compare them.")
+            .with_file_uri("image/png", "file-api-img")
+            .with_file_uri("application/pdf", "file-api-doc");
+        let message = content_to_message(&content, false);
+        assert_eq!(
+            message.content_parts,
+            Some(vec![
+                serde_json::json!({"type": "text", "text": "Compare them."}),
+                serde_json::json!({"type": "file", "file": {"file_id": "file-api-img"}}),
+                serde_json::json!({"type": "file", "file_id": "file-api-doc"}),
+            ])
+        );
+
+        // An assistant message takes no file parts.
+        let replayed = content_to_message(
+            &Content::new("model").with_file_uri("image/png", "file-api-img"),
+            true,
+        );
+        assert_eq!(replayed.content_parts, None);
     }
 
     #[test]

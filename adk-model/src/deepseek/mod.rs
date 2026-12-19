@@ -30,6 +30,8 @@
 //!   `model.deepseek.blank_json_output`. For schema enforcement by the provider, use
 //!   `OpenAIResponsesClient` (feature `openai`) on `https://api.deepseek.com`, which sends the
 //!   schema as `text.format: {"type": "json_schema"}`
+//! - **Files**: [`DeepSeekFiles`] uploads, lists, retrieves and deletes files; a
+//!   `Part::FileData` whose `file_uri` is a file ID (`file-…`) is sent by reference
 //! - **Anthropic API**: Compatible endpoint at `https://api.deepseek.com/anthropic`
 //!
 //! # V4 Quick Start
@@ -120,9 +122,11 @@
 mod client;
 mod config;
 mod convert;
+mod files;
 
 pub use client::DeepSeekClient;
 pub use config::{
     DEEPSEEK_ANTHROPIC_API_BASE, DEEPSEEK_API_BASE, DEEPSEEK_BETA_API_BASE, DeepSeekConfig,
     DeepSeekEffort, DeepSeekSafety, ReasoningEffort, ThinkingMode,
 };
+pub use files::{DeepSeekFile, DeepSeekFilePurpose, DeepSeekFiles};

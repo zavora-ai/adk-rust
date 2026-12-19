@@ -918,6 +918,49 @@ fn build() -> anyhow::Result<LlmAgent> {
 stay in its `tool` message. `deepseek-v4-pro` receives them in a user message after the tool
 messages. Neither model accepts images in an assistant message.
 
+### Files
+
+`DeepSeekFiles` uploads, lists, retrieves and deletes files through `/files`. A
+`Part::FileData` whose `file_uri` is a file ID (`file-…`) is sent by reference in the messages
+that take images; any other `file_uri` is described in text, as before.
+
+| Part | Sent as |
+|------|---------|
+| `mime_type` `image/*` | `{"type": "file", "file": {"file_id": …}}`, read by `deepseek-flash` only |
+| Any other `mime_type` | `{"type": "file", "file_id": …}`, a document DeepSeek parsed on upload |
+
+| Upload setting | Behaviour |
+|----------------|-----------|
+| `DeepSeekFilePurpose` | `user_data`, `text_recognition` or `rich_layout_recognition`, sent before the file as DeepSeek requires |
+| `expires_after` | `expires_after[anchor]=created_at` and `expires_after[seconds]`; a lifetime outside one hour to thirty days fails with `model.deepseek.invalid_file_expiry` before sending |
+| Timeouts | 600 seconds in total for an upload, 60 seconds for a list, retrieve or delete |
+
+```rust
+use std::time::Duration;
+
+use adk_core::Content;
+use adk_model::deepseek::{DeepSeekConfig, DeepSeekFilePurpose, DeepSeekFiles};
+
+async fn ask_about(pdf: Vec<u8>, api_key: &str) -> adk_core::Result<Content> {
+    let files = DeepSeekFiles::new(DeepSeekConfig::v4_flash(api_key))?;
+    let stored = files
+        .upload(
+            pdf,
+            "report.pdf",
+            "application/pdf",
+            DeepSeekFilePurpose::UserData,
+            Some(Duration::from_secs(86_400)),
+        )
+        .await?;
+    Ok(Content::new("user")
+        .with_text("Summarise the report.")
+        .with_file_uri("application/pdf", stored.id))
+}
+```
+
+Documents are billed per page on upload, at most 20 document references and 8 MiB of parsed
+text go in one request, and neither originals nor parsed output can be downloaded.
+
 ### Failures after HTTP 200
 
 | DeepSeek sends | `DeepSeekClient` returns |
