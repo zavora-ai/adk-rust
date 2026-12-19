@@ -739,7 +739,7 @@ impl GenerateContentRequest {
     }
 }
 
-/// Native thinking level for Gemini 4 and Gemini 3 models.
+/// Native thinking level for Gemini Helium, Gemini 4 and Gemini 3 models.
 ///
 /// Controls the amount of reasoning effort the model applies. This is the
 /// Gemini 3 native thinking control — for Gemini 2.5 budget-based thinking,
@@ -751,16 +751,16 @@ impl GenerateContentRequest {
 /// Available levels (model support and defaults vary by model, see
 /// <https://aistudio.google.com/docs/thinking#thinking-levels>):
 /// - `Minimal` — matches "no thinking" for most queries; model may still
-///   think minimally for complex coding tasks. Not supported on Gemini 4 models,
-///   Gemini 3.8 Flash or Gemini 3.1 Pro.
+///   think minimally for complex coding tasks. Supported on Gemini Helium; not
+///   supported on Gemini 4 models, Gemini 3.8 Flash or Gemini 3.1 Pro.
 /// - `Low` — minimizes latency and cost; improved for code and agentic tasks
 ///   that require fewer steps.
 /// - `Medium` — balanced thinking for most tasks. Default for Gemini 4 Carbon,
 ///   Gemini 4 Argon and Gemini 3.8 Flash.
-/// - `High` — maximizes reasoning depth. Default for Gemini 4 Neon, Gemini 4
-///   Hydrogen and Gemini 3.1 Pro.
+/// - `High` — maximizes reasoning depth. Default for Gemini Helium, Gemini 4
+///   Neon, Gemini 4 Hydrogen and Gemini 3.1 Pro.
 /// - `XHigh` — the deepest reasoning, for hard multi-step problems. Supported on
-///   Gemini 4 Neon and Gemini 4 Hydrogen only.
+///   Gemini Helium, Gemini 4 Neon and Gemini 4 Hydrogen only.
 ///
 /// The enum is `#[non_exhaustive]`: Google adds levels.
 ///
@@ -772,18 +772,19 @@ impl GenerateContentRequest {
 #[non_exhaustive]
 pub enum ThinkingLevel {
     /// Minimal reasoning effort. Matches "no thinking" for most queries.
-    /// Not supported on Gemini 4 models, Gemini 3.8 Flash or Gemini 3.1 Pro.
+    /// Supported on Gemini Helium; not supported on Gemini 4 models, Gemini 3.8 Flash
+    /// or Gemini 3.1 Pro.
     Minimal,
     /// Low reasoning effort. Best for simple instruction following and chat.
     Low,
     /// Medium reasoning effort. Balanced thinking for most tasks.
     /// Default for Gemini 4 Carbon, Gemini 4 Argon and Gemini 3.8 Flash.
     Medium,
-    /// High reasoning effort — maximizes reasoning depth. Default for
-    /// Gemini 4 Neon, Gemini 4 Hydrogen and Gemini 3.1 Pro.
+    /// High reasoning effort — maximizes reasoning depth. Default for Gemini
+    /// Helium, Gemini 4 Neon, Gemini 4 Hydrogen and Gemini 3.1 Pro.
     High,
     /// Extra-high reasoning effort: the most tokens and the deepest reasoning.
-    /// Supported on Gemini 4 Neon and Gemini 4 Hydrogen only.
+    /// Supported on Gemini Helium, Gemini 4 Neon and Gemini 4 Hydrogen only.
     XHigh,
 }
 

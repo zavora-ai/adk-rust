@@ -39,6 +39,18 @@ pub struct GeminiPricing {
 }
 
 impl GeminiPricing {
+    /// Gemini Helium (GA), the default model. One rate at every prompt size; implicit caching
+    /// only, so there is no storage charge.
+    pub const GEMINI_HELIUM: Self = Self {
+        input: 1.50,
+        input_long: 1.50,
+        output: 7.50,
+        output_long: 7.50,
+        cache_input: 0.075,
+        cache_input_long: 0.075,
+        cache_storage_per_hour: 0.0,
+    };
+
     /// Gemini 4 Hydrogen (GA). One rate at every prompt size; implicit caching only, so there
     /// is no storage charge.
     pub const GEMINI_4_HYDROGEN: Self = Self {
@@ -485,6 +497,7 @@ impl GeminiPricing {
     pub fn for_model_id_on(model_id: &str, date: time::Date) -> Option<Self> {
         let bare = model_id.strip_prefix("models/").unwrap_or(model_id);
         let pricing = match bare {
+            "gemini-helium" => Self::GEMINI_HELIUM,
             "gemini-4-hydrogen" => Self::GEMINI_4_HYDROGEN,
             "gemini-4-neon" => Self::GEMINI_4_NEON,
             "gemini-4-carbon" | "gemini-4-argon" => {
@@ -647,6 +660,7 @@ mod tests {
     fn factory_models_all_resolve_to_pricing() {
         use crate::client::Model;
         for model in [
+            Model::gemini_helium(),
             Model::gemini_4_hydrogen(),
             Model::gemini_3_8_flash(),
             Model::gemini_3_7_flash(),
@@ -673,12 +687,14 @@ mod tests {
     }
 
     /// Anchor values from <https://aistudio.google.com/docs/pricing>
-    /// (paid tier, standard) verified 2026-11-29, as they stand from 2026-12-01. Update only
-    /// against the page.
+    /// (paid tier, standard) verified 2026-11-29, as they stand from 2026-12-01, and Gemini
+    /// Helium verified 2026-12-19. Update only against the page.
     #[test]
     fn published_rates_match_vendor_page() {
         let december = time::Date::from_calendar_date(2026, time::Month::December, 1).unwrap();
         for (id, input, output, cache) in [
+            ("gemini-helium", 1.50, 7.50, 0.075),
+            ("models/gemini-helium", 1.50, 7.50, 0.075),
             ("gemini-4-hydrogen", 1.50, 7.50, 0.075),
             ("gemini-4-neon", 3.00, 15.00, 0.15),
             ("gemini-4-carbon", 4.00, 20.00, 0.20),

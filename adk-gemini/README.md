@@ -75,14 +75,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`Gemini::new` uses the default model, `gemini-4-hydrogen` (`Model::gemini_4_hydrogen()`), on
-the `v1beta` API.
+`Gemini::new` uses the default model, `gemini-helium` (`Model::gemini_helium()`), on the
+`v1beta` API. `Model::gemini_4_hydrogen()` names Gemini 4 Hydrogen, for coding and agentic work.
 
 ## Client constructors
 
 | Constructor | Backend and model |
 |-------------|-------------------|
-| `Gemini::new(api_key)` | AI Studio, `gemini-4-hydrogen`, `v1beta` |
+| `Gemini::new(api_key)` | AI Studio, `gemini-helium`, `v1beta` |
 | `Gemini::pro(api_key)` | AI Studio, `gemini-3.1-pro-preview` |
 | `Gemini::with_model(api_key, model)` | AI Studio, any model |
 | `Gemini::with_v1(api_key)`, `Gemini::with_model_v1(api_key, model)` | AI Studio on the stable `v1` API |
@@ -229,14 +229,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `ThinkingLevel` has `Minimal`, `Low`, `Medium`, `High`, and `XHigh`; the Gemini 4 models,
-Gemini 3.8 Flash and Gemini 3.1 Pro do not support `Minimal`, and only `gemini-4-neon` and
-`gemini-4-hydrogen` support `XHigh`. `with_thinking_budget(tokens)` is the budget-based control of
-Gemini 2.5 models, and a config that sets both a budget and a level is rejected. For
-`gemini-3.6-flash` and `gemini-3.8-flash`, a request that sets `temperature`, `top_p`, `top_k`,
-`candidate_count`, or a thinking budget fails with `ClientError::InvalidGenerationConfig` before
-it is sent. For the Gemini 4 models (`gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`,
-`gemini-4-hydrogen`), sampling parameters, `candidate_count`, `Minimal`, and `XHigh` on Carbon or
-Argon fail the same way; a thinking budget maps to the nearest level.
+Gemini 3.8 Flash and Gemini 3.1 Pro do not support `Minimal`, and only `gemini-helium`,
+`gemini-4-neon` and `gemini-4-hydrogen` support `XHigh`. `with_thinking_budget(tokens)` is the
+budget-based control of Gemini 2.5 models, and a config that sets both a budget and a level is
+rejected. For `gemini-3.6-flash` and `gemini-3.8-flash`, a request that sets `temperature`,
+`top_p`, `top_k`, `candidate_count`, or a thinking budget fails with
+`ClientError::InvalidGenerationConfig` before it is sent. For the Gemini 4 models
+(`gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`, `gemini-4-hydrogen`), sampling
+parameters, `candidate_count`, `Minimal`, and `XHigh` on Carbon or Argon fail the same way; a
+thinking budget maps to the nearest level. For `gemini-helium`, the default, sampling parameters
+fail the same way, and every level from `Minimal` to `XHigh` is accepted.
 
 ### Thought signatures
 
@@ -399,7 +401,7 @@ use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // The Gemini 4 models, the default included, cache implicitly and refuse explicit caches.
+    // Gemini Helium and the Gemini 4 models cache implicitly and refuse explicit caches.
     let client = Gemini::with_model(std::env::var("GEMINI_API_KEY")?, Model::gemini_3_8_flash())?;
     let long_document = std::fs::read_to_string("novel.txt")?;
 

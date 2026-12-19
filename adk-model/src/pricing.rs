@@ -48,6 +48,7 @@
 //! | `gemini-decision-2` | priority 1.8× | input only: $0.10, output free; regional (`us`, `eu`) 1.1× |
 //! | `gemini-decision-1` | — | input only: $0.10, output free |
 //! | `gemini-4-hydrogen`, `-neon`, `-carbon`, `-argon` | priority 1.8×, flex and batch 0.5× | cache writes at 1.25× input from 2027-01-12 |
+//! | `gemini-helium` | priority 1.8×, flex and batch 0.5× | — |
 //! | `claude-opus-5-5`, `claude-fable-5-2` | priority (`speed: "fast"`) 2×, batch 0.5× | — |
 //! | `claude-sonnet-5-5`, `claude-haiku-5-5` | batch 0.5× | — |
 //!
@@ -1873,7 +1874,9 @@ fn standard_catalog() -> PricingCatalog {
         // ── Google Gemini ──
         // https://aistudio.google.com/docs/pricing, retrieved 2026-11-29. `gemini-3.7-flash`
         // is deprecated and not listed there; requests for it are routed to and reported as
-        // `gemini-3.8-flash` (https://aistudio.google.com/docs/deprecations).
+        // `gemini-3.8-flash` (https://aistudio.google.com/docs/deprecations). Gemini Helium
+        // from the same page, retrieved 2026-12-19: one rate at every prompt size.
+        gemini("gemini-helium", 1.50, 7.50, 0.075),
         gemini("gemini-4-hydrogen", 1.50, 7.50, 0.075),
         gemini("gemini-4-neon", 3.00, 15.00, 0.15),
         gemini("gemini-4-carbon", 2.00, 10.00, 0.10).with_change(gemini_4_december, gemini_4_rates),
@@ -2108,6 +2111,7 @@ fn standard_catalog() -> PricingCatalog {
         ("claude-sonnet-4-5", 64_000),
         ("claude-sonnet-4", 64_000),
         ("claude-haiku-4-5", 64_000),
+        ("gemini-helium", GEMINI_MAX_OUTPUT),
         ("gemini-4-hydrogen", GEMINI_MAX_OUTPUT),
         ("gemini-4-neon", GEMINI_MAX_OUTPUT),
         ("gemini-4-carbon", GEMINI_MAX_OUTPUT),
@@ -2226,6 +2230,7 @@ fn standard_catalog() -> PricingCatalog {
         ("claude-sonnet-4-5", 200_000),
         ("claude-sonnet-4", 200_000),
         ("claude-haiku-4-5", 200_000),
+        ("gemini-helium", GEMINI_INPUT),
         ("gemini-4-hydrogen", GEMINI_INPUT),
         ("gemini-4-neon", GEMINI_INPUT),
         ("gemini-4-carbon", GEMINI_INPUT),
@@ -2394,6 +2399,12 @@ fn standard_rate_cards(prices: &[ModelPrice]) -> Vec<RateCard> {
         card("gemini-4-neon", &gemini_4),
         card("gemini-4-carbon", &gemini_4),
         card("gemini-4-argon", &gemini_4),
+        // Gemini Helium (same page, retrieved 2026-12-19): priority $2.70 / $13.50 / $0.135,
+        // batch and flex $0.75 / $3.75 / $0.0375. The 2027-01-12 cache-write charge is stated
+        // for Gemini 4 without naming Helium, so its card carries none.
+        card("gemini-helium", &|card: RateCard| {
+            card.with_tier(Priority, 1.8).with_tier(Flex, 0.5).with_tier(Batch, 0.5)
+        }),
         // https://platform.claude.com/docs/en/about-claude/pricing, retrieved 2026-12-18:
         // `speed: "fast"` bills Opus 5.5 at $8/$40 and Fable 5.2 at $16/$80, twice the
         // standard rates; Message Batches bill 50%. Fast-mode cache rates are not published;
@@ -2666,7 +2677,7 @@ mod tests {
         // Every model with a recorded window is priced, so none is silently dropped.
         let recorded =
             catalog.prices().iter().filter(|p| p.context_window_tokens.is_some()).count();
-        assert_eq!(recorded, 107);
+        assert_eq!(recorded, 108);
     }
 
     #[test]
@@ -3377,6 +3388,40 @@ mod tests {
         );
     }
 
+    /// The published Gemini Helium rates (<https://aistudio.google.com/docs/pricing>,
+    /// 2026-12-19): one band, priority 1.8×, batch and flex 0.5×, and no cache-write charge
+    /// from 2027-01-12, which the page states for Gemini 4 without naming Helium.
+    #[test]
+    fn gemini_helium_tiers_match_the_published_table() {
+        let december = on(2026, 12, 19);
+        let after = on(2027, 1, 12);
+        let helium = card("gemini", "models/gemini-helium");
+        for (served, at, expected) in [
+            (PriceTier::Standard, december, [1.50, 0.075, 7.50, 1.50, 1.50]),
+            (PriceTier::Standard, after, [1.50, 0.075, 7.50, 1.50, 1.50]),
+            (PriceTier::Priority, december, [2.70, 0.135, 13.50, 2.70, 2.70]),
+            (PriceTier::Batch, december, [0.75, 0.0375, 3.75, 0.75, 0.75]),
+            (PriceTier::Flex, december, [0.75, 0.0375, 3.75, 0.75, 0.75]),
+        ] {
+            let what = format!("gemini-helium {served:?} {at}");
+            assert_rates(helium.rates_for(1_000, &tier(served, at)), expected, &what);
+        }
+        // No long-context band: a 1M-token prompt pays the same rates.
+        assert_rates(
+            helium.rates_for(1_000_000, &tier(PriceTier::Standard, december)),
+            [1.50, 0.075, 7.50, 1.50, 1.50],
+            "gemini-helium long prompt",
+        );
+        assert!(helium.rates_for(1, &tier(PriceTier::Ultrafast, december)).is_none());
+        let catalog = PricingCatalog::standard();
+        let price = catalog.lookup(Some("gemini"), "gemini-helium").expect("Helium is priced");
+        assert_eq!(
+            (price.max_output_tokens, catalog.context_window(Some("gemini"), "gemini-helium")),
+            (Some(65_536), Some(1_048_576))
+        );
+        assert_eq!(price, helium.standard());
+    }
+
     #[test]
     fn claude_fast_mode_and_batches() {
         let now = on(2026, 12, 18);
@@ -3461,6 +3506,7 @@ mod tests {
             ("openai-decisions", "gpt-6-luna"),
             ("gemini-decisions", "gemini-decision-1"),
             ("gemini-decisions", "gemini-decision-2"),
+            ("gemini", "gemini-helium"),
             ("gemini", "gemini-4-hydrogen"),
             ("gemini", "gemini-4-neon"),
             ("gemini", "gemini-4-carbon"),

@@ -279,7 +279,7 @@ impl OpenAICompatibleConfig {
     /// Google Gemini (OpenAI-compatible) preset.
     ///
     /// Targets Gemini's OpenAI-compatibility endpoint, letting you use a Gemini
-    /// API key and a Gemini model (e.g. `gemini-4-hydrogen`) through the OpenAI
+    /// API key and a Gemini model (e.g. `gemini-helium`) through the OpenAI
     /// Chat Completions wire format. Use a `GEMINI_API_KEY` for the `api_key`.
     ///
     /// For native Gemini features (thinking levels, server-side tools, the
@@ -288,7 +288,7 @@ impl OpenAICompatibleConfig {
     /// across providers.
     ///
     /// Default model suggestion: [`GEMINI_DEFAULT`](crate::catalog::GEMINI_DEFAULT)
-    /// (`gemini-4-hydrogen`).
+    /// (`gemini-helium`).
     pub fn gemini(api_key: impl Into<String>, model: impl Into<String>) -> Self {
         Self::new(api_key, model)
             .with_provider_name("gemini")
@@ -732,8 +732,9 @@ pub(crate) fn build_request_json(
     cache: &SchemaCache,
 ) -> Result<serde_json::Value, AdkError> {
     let bare_model = model.strip_prefix("models/").unwrap_or(model);
-    // Gemini 4 ignores sampling parameters rather than rejecting them; refusing them here
-    // matches `GeminiModel`, so a request behaves the same on either path.
+    // Gemini 4 and Gemini Helium ignore in-range sampling parameters rather than rejecting
+    // them; refusing them here matches `GeminiModel`, so a request behaves the same on either
+    // path.
     if matches!(
         bare_model,
         "gemini-3.6-flash"
@@ -743,6 +744,7 @@ pub(crate) fn build_request_json(
             | "gemini-4-neon"
             | "gemini-4-carbon"
             | "gemini-4-argon"
+            | "gemini-helium"
     ) && request.config.as_ref().is_some_and(|config| {
         config.temperature.is_some() || config.top_p.is_some() || config.top_k.is_some()
     }) {
@@ -1857,6 +1859,8 @@ mod tests {
             "gemini-3.7-flash",
             "gemini-3.8-flash",
             crate::catalog::GEMINI_DEFAULT,
+            "models/gemini-helium",
+            "gemini-4-hydrogen",
             "models/gemini-4-neon",
             "gemini-4-carbon",
             "gemini-4-argon",
@@ -1883,6 +1887,40 @@ mod tests {
 
             assert_eq!(error.code, "model.gemini.sampling_unsupported", "{model}");
         }
+    }
+
+    /// Gemini Helium refuses `temperature` and `top_k` as well as `top_p`, and a request
+    /// without them is built.
+    #[test]
+    fn gemini_helium_compatible_path_refuses_every_sampling_parameter() {
+        let build = |config: adk_core::GenerateContentConfig| {
+            let mut request =
+                LlmRequest::new("gemini-helium", vec![Content::new("user").with_text("hi")]);
+            request.config = Some(config);
+            let cache = SchemaCache::for_adapter(Arc::new(GenericSchemaAdapter));
+            build_request_json(
+                "gemini-helium",
+                &request,
+                &None,
+                ChatCapabilities {
+                    parallel_tool_calls: true,
+                    native_pdf: false,
+                    dialect: ChatDialect::OpenAi,
+                },
+                None,
+                &GenericSchemaAdapter,
+                &cache,
+            )
+        };
+        for config in [
+            adk_core::GenerateContentConfig { temperature: Some(0.2), ..Default::default() },
+            adk_core::GenerateContentConfig { top_k: Some(20), ..Default::default() },
+        ] {
+            let error = build(config).expect_err("sampling is refused before network I/O");
+            assert_eq!(error.code, "model.gemini.sampling_unsupported");
+        }
+        let body = build(adk_core::GenerateContentConfig::default()).expect("request builds");
+        assert!(body.get("temperature").is_none() && body.get("top_p").is_none(), "{body}");
     }
 
     #[test]

@@ -7,7 +7,7 @@ the `adk_core::Llm` trait, so an agent takes any of them without other changes.
 
 | Provider | Client | `adk-model` feature | Key the samples read | Catalog default |
 |----------|--------|---------------------|----------------------|-----------------|
-| Gemini | `GeminiModel` | `gemini` (default) | `GOOGLE_API_KEY` | `gemini-4-hydrogen` |
+| Gemini | `GeminiModel` | `gemini` (default) | `GOOGLE_API_KEY` | `gemini-helium` |
 | OpenAI | `OpenAIClient`, [`OpenAIResponsesClient`](./openai-responses.md) | `openai` | `OPENAI_API_KEY` | `gpt-6.2-sol` |
 | Anthropic | `AnthropicClient` ([details](./anthropic.md)) | `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-5-5` |
 | DeepSeek | `DeepSeekClient` | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` |
@@ -26,7 +26,7 @@ the other picks for the three first-party providers:
 
 | Role | Gemini | OpenAI | Anthropic |
 |------|--------|--------|-----------|
-| Default (`*_DEFAULT`) | `gemini-4-hydrogen` | `gpt-6.2-sol` | `claude-sonnet-5-5` |
+| Default (`*_DEFAULT`) | `gemini-helium` | `gpt-6.2-sol` | `claude-sonnet-5-5` |
 | Flagship (`*_FLAGSHIP`) | `gemini-4-carbon` | `gpt-6.3-astra` | `claude-fable-5-2` |
 | Fast (`OPENAI_FAST`) | — | `gpt-6.1-terra` | — |
 | Reasoning (`ANTHROPIC_REASONING`) | — | — | `claude-opus-5-5` |
@@ -41,7 +41,7 @@ and configs use. `adk-rust --provider` takes the same identifiers.
 
 | Identifier | Variant | `feature()` | `env_var()` | `default_model()` |
 |------------|---------|-------------|-------------|-------------------|
-| `gemini` | `Gemini` | `gemini` | `GOOGLE_API_KEY` (`alt_env_var()`: `GEMINI_API_KEY`) | `Some("gemini-4-hydrogen")` |
+| `gemini` | `Gemini` | `gemini` | `GOOGLE_API_KEY` (`alt_env_var()`: `GEMINI_API_KEY`) | `Some("gemini-helium")` |
 | `openai` | `Openai` | `openai` | `OPENAI_API_KEY` | `Some("gpt-6.2-sol")` |
 | `anthropic` | `Anthropic` | `anthropic` | `ANTHROPIC_API_KEY` | `Some("claude-sonnet-5-5")` |
 | `deepseek` | `Deepseek` | `deepseek` | `DEEPSEEK_API_KEY` | `Some("deepseek-flash")` |
@@ -192,7 +192,7 @@ async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
 
     let api_key = std::env::var("GOOGLE_API_KEY")?;
-    let model = GeminiModel::new(&api_key, "gemini-4-hydrogen")?;
+    let model = GeminiModel::new(&api_key, "gemini-helium")?;
 
     let agent = LlmAgentBuilder::new("gemini_assistant")
         .description("Gemini-powered assistant")
@@ -210,7 +210,8 @@ async fn main() -> anyhow::Result<()> {
 
 | Model | Catalog role |
 |-------|--------------|
-| `gemini-4-hydrogen` | Default, balanced |
+| `gemini-helium` | Default, balanced |
+| `gemini-4-hydrogen` | Balanced, for coding and agentic work; Google names `gemini-helium` as its successor |
 | `gemini-3.8-flash` | Balanced, previous generation; Google names `gemini-4-hydrogen` as its successor |
 | `gemini-4-neon` | Flagship |
 | `gemini-4-carbon` | Flagship |
@@ -239,6 +240,20 @@ models share these rules, which `GeminiModel` applies before anything is sent:
 
 A `thinking_budget` still works on Gemini 4: the API maps it to the nearest thinking level.
 
+Gemini Helium, the default, has its own rules
+([model page](https://aistudio.google.com/docs/models/gemini-helium)), which `GeminiModel`
+applies the same way:
+
+| Rule | Result |
+|------|--------|
+| `minimal` to `xhigh` thinking level | Accepted; the model thinks at `high` unless a request sets a level |
+| `cached_content` on a request, `GeminiModel::create_cached_content` | `model.gemini.explicit_cache_unsupported` (`Unsupported`); prompts of at least 4,096 tokens are cached implicitly, and `supports_explicit_cache()` reports `false` |
+| `temperature`, `top_p` or `top_k` | `model.gemini.sampling_unsupported` (`InvalidInput`) |
+| `max_output_tokens` | Up to the model's 65,536 output tokens on every call; no 32,768-token cap |
+
+Helium returns text only; its context window of 1,048,576 tokens is shared by input, thinking
+and output.
+
 `GeminiModel::new` logs a warning when the model is deprecated or retired in the catalog, naming
 its replacement.
 
@@ -264,7 +279,7 @@ fn build(api_key: &str) -> adk_core::Result<GeminiModel> {
 | Thought signatures | `thoughtSignature` values are kept on the parts that carry them and sent back on later turns |
 | `thinking_budget` | The token-budget control of earlier models; `ThinkingConfig::validate` rejects a config that sets it together with `thinking_level` |
 | `gemini-3.6-flash`, `gemini-3.7-flash`, `gemini-3.8-flash` | A request with `temperature`, `top_p`, or `top_k` fails with `model.gemini.sampling_unsupported`, and a `thinking_budget` with `model.gemini.thinking_budget_unsupported` (`InvalidInput`), before anything is sent |
-| `ThinkingLevel::XHigh` | The deepest level, for `gemini-4-neon` and `gemini-4-hydrogen`; `adk_core::Effort` has no level above `High`, so it is set through `ThinkingConfig::with_thinking_level` |
+| `ThinkingLevel::XHigh` | The deepest level, for `gemini-helium`, `gemini-4-neon` and `gemini-4-hydrogen`; `adk_core::Effort` has no level above `High`, so it is set through `ThinkingConfig::with_thinking_level` |
 
 ### Failed, Blocked, and Unfinished Responses
 
@@ -461,12 +476,12 @@ use adk_model::{OpenAICompatible, OpenAICompatibleConfig};
 
 fn build() -> anyhow::Result<OpenAICompatible> {
     let api_key = std::env::var("GEMINI_API_KEY")?;
-    Ok(OpenAICompatible::new(OpenAICompatibleConfig::gemini(api_key, "gemini-4-hydrogen"))?)
+    Ok(OpenAICompatible::new(OpenAICompatibleConfig::gemini(api_key, "gemini-helium"))?)
 }
 ```
 
-As on `GeminiModel`, a request to `gemini-3.6-flash`, `gemini-3.7-flash`, `gemini-3.8-flash` or a
-Gemini 4 model that sets `temperature`, `top_p` or `top_k` fails with
+As on `GeminiModel`, a request to `gemini-3.6-flash`, `gemini-3.7-flash`, `gemini-3.8-flash`,
+`gemini-helium` or a Gemini 4 model that sets `temperature`, `top_p` or `top_k` fails with
 `model.gemini.sampling_unsupported` before it is sent.
 
 Every key of a request's `extensions["openai"]` object is written into the request body as is,
@@ -1146,6 +1161,7 @@ uplift a card does not list leaves the cost `None`.
 | `gpt-live-1.2`, `gpt-live-1.1`, `gpt-live-1` | — | $0.05 per active minute, $0.02 per standby minute; `gpt-live-1.2`'s $0.02 per minute of shared video is not modelled |
 | `gemini-decision-2` | priority 1.8× | input $0.10, output free; regional (`us`, `eu`) 1.1× |
 | `gemini-decision-1` | — | input $0.10, output free |
+| `gemini-helium` | priority 1.8×, flex and batch 0.5× | — |
 | `gemini-4-hydrogen`, `-neon`, `-carbon`, `-argon` | priority 1.8×, flex and batch 0.5× | cache writes at 1.25× input from 2027-01-12 |
 | `claude-opus-5-5`, `claude-fable-5-2` | priority (`speed: "fast"`) 2×, batch 0.5× | — |
 | `claude-sonnet-5-5`, `claude-haiku-5-5` | batch 0.5× | — |
@@ -1415,6 +1431,7 @@ An empty list or `None` means the provider documents nothing ADK uses. The rows 
 | `openai` | `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6.1-sol` | `low` to `max` |
 | `openai` | `gpt-6-sol`, `gpt-6.1-terra`, `gpt-6-luna`, GPT-5.6 | `none`, then `low` to `max` |
 | `anthropic` | `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` | `low` to `max` (`high`, `medium`, `high`, `medium`) |
+| `gemini` | `gemini-helium` | `minimal` to `xhigh` (`high`) |
 | `gemini` | `gemini-4-hydrogen`, `gemini-4-neon` | `low` to `xhigh` (`high`) |
 | `gemini` | `gemini-4-carbon`, `gemini-4-argon`, `gemini-3.8-flash` | `low` to `high` (`medium` on Carbon and 3.8 Flash) |
 | `gemini` | `gemini-3.5-flash-lite` | `minimal` to `high` (`minimal`) |

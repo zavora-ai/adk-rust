@@ -85,7 +85,7 @@ pub enum Model {
     #[serde(rename = "models/gemini-3-pro-image-preview")]
     Gemini3ProImagePreview,
     /// Gemini 3 Flash preview (deprecated). Use [`Model::gemini_3_6_flash`] or the default
-    /// [`Model::gemini_4_hydrogen`] instead.
+    /// [`Model::gemini_helium`] instead.
     #[serde(rename = "models/gemini-3-flash-preview")]
     Gemini3FlashPreview,
 
@@ -141,24 +141,40 @@ pub enum Model {
 
 impl Default for Model {
     fn default() -> Self {
-        Self::gemini_4_hydrogen()
+        Self::gemini_helium()
     }
 }
 
 impl Model {
-    /// Return Gemini 4 Hydrogen, the balanced Gemini default.
+    /// Return Gemini Helium, the Gemini default, which Google says succeeds Gemini 4 Hydrogen.
     ///
-    /// The Gemini 4 models take no `minimal` thinking level, sampling parameters or explicit
-    /// context caching, and Hydrogen thinks at `high` unless a request sets a level. This
-    /// factory avoids adding a new enum variant whenever Google releases a model while
-    /// preserving exhaustive matches for existing callers.
+    /// Helium takes every thinking level from `minimal` to `xhigh` and thinks at `high` unless
+    /// a request sets a level; it takes no sampling parameters or explicit context caching,
+    /// and returns text only. This factory avoids adding a new enum variant whenever Google
+    /// releases a model while preserving exhaustive matches for existing callers.
     ///
     /// # Example
     ///
     /// ```
     /// use adk_gemini::Model;
     ///
-    /// assert_eq!(Model::gemini_4_hydrogen(), Model::default());
+    /// assert_eq!(Model::gemini_helium(), Model::default());
+    /// assert_eq!(Model::gemini_helium().as_str(), "models/gemini-helium");
+    /// ```
+    pub fn gemini_helium() -> Self {
+        Self::Custom("models/gemini-helium".to_string())
+    }
+
+    /// Return Gemini 4 Hydrogen, for coding and agentic work.
+    ///
+    /// The Gemini 4 models take no `minimal` thinking level, sampling parameters or explicit
+    /// context caching, and Hydrogen thinks at `high` unless a request sets a level.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_gemini::Model;
+    ///
     /// assert_eq!(Model::gemini_4_hydrogen().as_str(), "models/gemini-4-hydrogen");
     /// ```
     pub fn gemini_4_hydrogen() -> Self {
@@ -166,9 +182,10 @@ impl Model {
     }
 
     /// Return Gemini 3.8 Flash, the previous-generation Flash model and the default before
-    /// [`Model::gemini_4_hydrogen`].
+    /// [`Model::gemini_helium`].
     ///
-    /// It supports explicit context caching, which the Gemini 4 models refuse.
+    /// It supports explicit context caching, which the Gemini 4 models and Gemini Helium
+    /// refuse.
     pub fn gemini_3_8_flash() -> Self {
         Self::Custom("models/gemini-3.8-flash".to_string())
     }
@@ -673,7 +690,11 @@ pub(crate) fn validate_generation_config_for_model(
     let model = model.to_string();
     let model = model.rsplit('/').next().unwrap_or(&model);
     let gemini_4 = is_gemini_4(model);
-    if !gemini_4 && !matches!(model, "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash") {
+    let helium = model == GEMINI_HELIUM;
+    if !gemini_4
+        && !helium
+        && !matches!(model, "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash")
+    {
         return Ok(());
     }
 
@@ -683,6 +704,11 @@ pub(crate) fn validate_generation_config_for_model(
                 "{model} does not accept temperature, top_p, or top_k; remove explicit sampling parameters"
             ),
         });
+    }
+    // Gemini Helium takes every thinking level from minimal to xhigh
+    // (https://aistudio.google.com/docs/models/gemini-helium).
+    if helium {
+        return Ok(());
     }
     if config.candidate_count.is_some() {
         return Err(Error::InvalidGenerationConfig {
@@ -721,7 +747,9 @@ pub(crate) fn validate_interaction_generation_config_for_model(
         return Ok(());
     };
     let gemini_4 = is_gemini_4(model);
-    if (gemini_4 || matches!(model, "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash"))
+    if (gemini_4
+        || model == GEMINI_HELIUM
+        || matches!(model, "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash"))
         && (config.temperature.is_some() || config.top_p.is_some())
     {
         return Err(Error::InvalidGenerationConfig {
@@ -736,6 +764,9 @@ pub(crate) fn validate_interaction_generation_config_for_model(
 
     Ok(())
 }
+
+/// The bare model id of Gemini Helium.
+const GEMINI_HELIUM: &str = "gemini-helium";
 
 /// Whether `model`, a bare model id, is one of the Gemini 4 models.
 fn is_gemini_4(model: &str) -> bool {
@@ -752,14 +783,15 @@ fn validate_gemini_4_thinking_level(
     match level {
         Some(ThinkingLevel::Minimal) => Err(Error::InvalidGenerationConfig {
             message: format!(
-                "{model} does not accept thinking level minimal; set low, medium or high"
+                "{model} does not accept thinking level minimal; set low, medium or high, or use \
+                 gemini-helium for minimal"
             ),
         }),
         Some(ThinkingLevel::XHigh) if matches!(model, "gemini-4-carbon" | "gemini-4-argon") => {
             Err(Error::InvalidGenerationConfig {
                 message: format!(
                     "{model} does not accept thinking level xhigh; set low, medium or high, or use \
-                     gemini-4-neon or gemini-4-hydrogen for xhigh"
+                     gemini-4-neon, gemini-4-hydrogen or gemini-helium for xhigh"
                 ),
             })
         }
@@ -1416,7 +1448,7 @@ pub struct Gemini {
 
 impl Gemini {
     /// Create a new client with the specified API key on the default model,
-    /// [`Model::gemini_4_hydrogen`].
+    /// [`Model::gemini_helium`].
     pub fn new<K: AsRef<str>>(api_key: K) -> Result<Self, Error> {
         Self::with_model(api_key, Model::default())
     }

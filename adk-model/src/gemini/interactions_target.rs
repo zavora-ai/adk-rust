@@ -25,8 +25,10 @@ use adk_core::{AdkError, ErrorCategory, ErrorComponent};
 /// The list is Google's supported models
 /// (<https://aistudio.google.com/docs/interactions-overview#supported-models-agents>), plus
 /// `gemini-3.7-flash` and `gemini-3.5-flash`, deprecated ids whose endpoints route to
-/// `gemini-3.8-flash` and `gemini-3.6-flash`.
+/// `gemini-3.8-flash` and `gemini-3.6-flash`, and `gemini-helium`, which its model page lists
+/// on the Interactions API.
 pub const MODEL_TARGETS: &[&str] = &[
+    "gemini-helium",
     "gemini-4-carbon",
     "gemini-4-argon",
     "gemini-4-neon",
@@ -210,10 +212,11 @@ mod tests {
 
     /// Google's "Supported models & agents" table
     /// (<https://aistudio.google.com/docs/interactions-overview#supported-models-agents>),
-    /// checked 2026-11-29.
+    /// checked 2026-11-29, and Gemini Helium from its model page, 2026-12-19.
     #[test]
     fn documented_model_targets_present() {
         for expected in [
+            "gemini-helium",
             "gemini-4-carbon",
             "gemini-4-argon",
             "gemini-4-neon",

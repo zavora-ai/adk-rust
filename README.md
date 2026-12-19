@@ -153,7 +153,7 @@ environment, among those you compiled in.
 
 | Provider | Model Examples | Feature Flag |
 |----------|---------------|--------------|
-| Gemini | `gemini-4-hydrogen` (default), `gemini-4-neon`, `gemini-4-carbon`, `gemini-3.8-flash`, `gemini-3.5-flash-lite` | (default) |
+| Gemini | `gemini-helium` (default), `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-3.8-flash`, `gemini-3.5-flash-lite` | (default) |
 | OpenAI | `gpt-6.2-sol` (default), `gpt-6.3-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-luna`, `gpt-5.6-terra` | `openai` |
 | OpenAI Responses API | `gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-6.1-sol`, `gpt-6-luna`, `gpt-5.6-terra` | `openai` |
 | Anthropic | `claude-sonnet-5-5` (default), `claude-fable-5-2`, `claude-opus-5-5`, `claude-haiku-5-5` | `anthropic` |
