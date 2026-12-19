@@ -193,7 +193,7 @@ scripted = []
 openai = ["dep:tokio-tungstenite", "dep:getrandom"]
 # OpenAI GPT-Live (`openai::live`): the Live sessions protocol over the primary WebSocket,
 # client delegation and context appends. Experimental (STABILITY.md, Feature Carve-Outs).
-openai-live = ["openai"]
+openai-live = ["openai", "dep:reqwest"]
 # Enable Gemini Live API support
 gemini = ["dep:tokio-tungstenite", "dep:adk-gemini"]
 # Enable Vertex AI Live API support (requires gemini + OAuth2/ADC auth)

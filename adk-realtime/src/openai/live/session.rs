@@ -1,5 +1,6 @@
 //! The GPT-Live client and session over the primary WebSocket.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -35,6 +36,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
 /// Bound on a send waiting for queue space; a queue full this long means a stalled peer.
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
+/// Delegation IDs a session remembers for routing results.
+const DELEGATION_MEMORY: usize = 256;
 /// Events a [`LiveSession::subscribe`] receiver can fall behind by.
 const TAP_CAPACITY: usize = 64;
 /// Most characters of an `event_id` or a `delegation_id`.
@@ -90,6 +93,14 @@ impl LiveSessions {
         self
     }
 
+    pub(super) fn api_key(&self) -> Result<&str> {
+        let key = self.api_key.expose_secret();
+        if key.trim().is_empty() {
+            return Err(RealtimeError::AuthError("set an OpenAI API key for GPT-Live".into()));
+        }
+        Ok(key)
+    }
+
     /// The sessions endpoint.
     pub fn base_url(&self) -> &str {
         &self.base_url
@@ -124,10 +135,7 @@ impl LiveSessions {
     }
 
     pub(crate) async fn open(&self, url: &str, start: Value, shape: Shape) -> Result<LiveSession> {
-        let key = self.api_key.expose_secret();
-        if key.trim().is_empty() {
-            return Err(RealtimeError::AuthError("set an OpenAI API key for GPT-Live".into()));
-        }
+        let key = self.api_key()?;
         adk_core::ensure_crypto_provider();
         let mut request = url
             .into_client_request()
@@ -178,6 +186,15 @@ impl LiveSessions {
             }
         };
         tracing::debug!(session.id = %info.id, "gpt-live session started");
+        // The echo is authoritative, which matters for a fork that inherits its source's.
+        let shape = Shape {
+            format: info.audio_format.unwrap_or(shape.format),
+            delegation: match info.delegation_type.as_deref() {
+                Some("client") => "client",
+                Some("responses") => "responses",
+                _ => shape.delegation,
+            },
+        };
         Ok(LiveSession {
             info,
             shape,
@@ -192,6 +209,7 @@ impl LiveSessions {
             ended: AtomicBool::new(false),
             ending: std::sync::Mutex::new(Ending::default()),
             meter: std::sync::OnceLock::new(),
+            delegations: std::sync::Mutex::new(VecDeque::new()),
         })
     }
 }
@@ -268,6 +286,8 @@ pub struct LiveSession {
     ended: AtomicBool,
     ending: std::sync::Mutex<Ending>,
     meter: std::sync::OnceLock<Arc<LiveMeter>>,
+    /// The delegations this session created, newest last.
+    delegations: std::sync::Mutex<VecDeque<String>>,
 }
 
 impl std::fmt::Debug for LiveSession {
@@ -499,6 +519,14 @@ impl LiveSession {
     /// next minute, after which the session is closing and reads continue until it ends.
     pub async fn next_event(&self) -> Result<LiveEvent> {
         let event = self.read_event().await;
+        if let Ok(LiveEvent::DelegationCreated { delegation, .. }) = &event {
+            let mut seen =
+                self.delegations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if seen.len() == DELEGATION_MEMORY {
+                seen.pop_front();
+            }
+            seen.push_back(delegation.id.clone());
+        }
         if let Some(meter) = self.meter.get() {
             if self.ended.load(Ordering::SeqCst) {
                 meter.finish(self.final_usage()).await;
@@ -511,6 +539,34 @@ impl LiveSession {
             }
         }
         event
+    }
+
+    /// Whether this session created delegation `delegation_id`, among its last 256.
+    pub fn knows_delegation(&self, delegation_id: &str) -> bool {
+        self.delegations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|id| id == delegation_id)
+    }
+
+    /// Sends the result of a delegated task as a commentary append and returns its event ID.
+    ///
+    /// A result for a delegation this session created goes with its delegation ID. A late
+    /// result for a delegation of an earlier session, such as one that ended before a
+    /// [`reconnect`](LiveSessions::reconnect), goes session-wide (`delegation_id: null`),
+    /// since this session has no such delegation; so does every result under Responses
+    /// delegation.
+    ///
+    /// # Errors
+    ///
+    /// As [`append_context`](Self::append_context).
+    pub async fn append_result(&self, delegation_id: &str, content: &str) -> Result<String> {
+        let routed = self.shape.delegation == "client" && self.knows_delegation(delegation_id);
+        if !routed {
+            tracing::debug!(session.id = %self.info.id, "gpt-live result re-routed session-wide");
+        }
+        self.append_context(LiveContext::Commentary, content, routed.then_some(delegation_id)).await
     }
 
     /// Meters the session's time with `meter` from now on ([`LiveMeter`]).

@@ -197,6 +197,26 @@ pub struct LiveSessionInfo {
     /// Whether the session is stored for forking and recording download.
     #[serde(default)]
     pub store: Option<bool>,
+    /// The audio format the session echoed, which a fork inherits unless overridden.
+    #[serde(default, rename = "audio", deserialize_with = "echoed_format")]
+    pub audio_format: Option<super::LiveAudioFormat>,
+    /// The delegation type the session echoed: `client` or `responses`.
+    #[serde(default, rename = "delegation", deserialize_with = "echoed_delegation")]
+    pub delegation_type: Option<String>,
+}
+
+fn echoed_format<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<super::LiveAudioFormat>, D::Error> {
+    let audio = Option::<Value>::deserialize(deserializer)?;
+    Ok(audio.and_then(|audio| super::LiveAudioFormat::from_wire(&audio["format"])))
+}
+
+fn echoed_delegation<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let delegation = Option::<Value>::deserialize(deserializer)?;
+    Ok(delegation.and_then(|d| d["type"].as_str().map(|kind| sanitize(kind, 32))))
 }
 
 /// One server event of a GPT-Live session.

@@ -11,6 +11,8 @@
 //! | [`LiveConfig`] | The startup configuration, sent once as `session.start`: model, voice ([`Voice`]), audio format ([`LiveAudioFormat`]), startup history ([`LiveMessage`]), safety identifier, storage and delegation mode ([`LiveDelegationMode`], [`ResponsesBackend`]) |
 //! | [`LiveSession`] | Streams input audio, sends context appends, mutes input, plays fixture clips, updates delegation settings and reads [`LiveEvent`]s |
 //! | [`OpenAILiveModel`] | GPT-Live as a [`RealtimeModel`](crate::RealtimeModel); [`LiveSession`] implements [`RealtimeSession`](crate::RealtimeSession) |
+//! | [`LiveSessions::fork`], [`LiveSessions::reconnect`] | Continue a conversation: fork a stored session ([`ForkOptions`]), or seed a new one from a [`TranscriptBuffer`] ([`SessionContinuation`]); late delegation results go out with [`LiveSession::append_result`] |
+//! | [`LiveSessions::download_recording`] | A stored session's stereo WAV recording |
 //! | [`LiveMeter`] | Meters a session's active and standby time in the run's spend ledger and budget, with a receipt per commit |
 //! | [`estimate_tokens`] | The conservative estimate the 500-token append limit is checked against |
 //!
@@ -44,6 +46,7 @@
 //! ```
 
 mod config;
+mod continuation;
 mod events;
 mod meter;
 mod realtime;
@@ -54,6 +57,7 @@ pub use config::{
     DEFAULT_MODEL, DEFAULT_VOICE, INPUT_MESSAGE_LIMIT, LiveAudioFormat, LiveConfig,
     LiveDelegationMode, LiveMessage, LiveRole, ResponsesBackend, Voice,
 };
+pub use continuation::{ForkOptions, SessionContinuation, TranscriptBuffer};
 pub use events::{CloseReason, LiveContext, LiveDelegation, LiveEvent, LiveSessionInfo, LiveUsage};
 pub use meter::LiveMeter;
 pub use realtime::{OPENAI_LIVE_VOICES, OpenAILiveModel};

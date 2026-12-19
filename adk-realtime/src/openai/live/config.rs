@@ -83,6 +83,17 @@ impl LiveAudioFormat {
         }
     }
 
+    /// The format a `{type, rate}` wire object names.
+    pub(crate) fn from_wire(format: &Value) -> Option<Self> {
+        match (format["type"].as_str()?, format["rate"].as_u64()) {
+            ("audio/pcm", Some(24_000) | None) => Some(Self::Pcm24k),
+            ("audio/pcm", Some(16_000)) => Some(Self::Pcm16k),
+            ("audio/pcmu", _) => Some(Self::Pcmu),
+            ("audio/pcma", _) => Some(Self::Pcma),
+            _ => None,
+        }
+    }
+
     pub(crate) fn to_wire(self) -> Value {
         match self {
             Self::Pcm24k | Self::Pcm16k => {
