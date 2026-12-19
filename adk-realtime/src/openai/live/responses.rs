@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use adk_core::{
     AdkError, AdkIdentity, AppName, Content, ErrorCategory, ErrorComponent, Llm, LlmRequest,
-    LlmResponse, LlmResponseStream, Part, SessionId, ToolResultStatus, UserId,
+    LlmResponse, LlmResponseStream, MeteredUsage, ModelCallScope, Part, Receipt, SessionId,
+    ToolResultStatus, UsageCall, UsageUnit, UsageVector, UserId, vendor_for_model,
 };
 use adk_runner::Runner;
 use async_trait::async_trait;
@@ -588,6 +589,11 @@ impl Llm for LiveResponsesModel {
 ///
 /// The ADK session the runs use must exist before the first backend call.
 ///
+/// [`with_meter`](Self::with_meter) meters the backend's tokens: Live bills the session's
+/// time, and the backend's Responses calls separately. On `gpt-live-1.2`, Live sends the
+/// backend up to eight sampled camera frames per delegation, and their image tokens count in
+/// the backend's input tokens.
+///
 /// # Example
 ///
 /// ```no_run
@@ -628,6 +634,66 @@ pub struct LiveResponsesDriver {
     /// Items of each backend response in progress, by delegation.
     collecting: Mutex<HashMap<String, Vec<Value>>>,
     serial: tokio::sync::Mutex<()>,
+    meter: Option<Arc<BackendMeter>>,
+}
+
+/// Prices a backend response's receipt in micro-USD; `None` when the model is unpriced.
+type BackendPricer = dyn Fn(&Receipt) -> Option<u64> + Send + Sync;
+
+/// Meters the backend's Responses calls in the scope's spend ledger and budget.
+struct BackendMeter {
+    scope: ModelCallScope,
+    price: Box<BackendPricer>,
+}
+
+impl BackendMeter {
+    /// Commits the usage of the backend response `response`, which Live has already run.
+    /// When the scope refuses it, the receipt is still stored and the session asked to close,
+    /// so no further backend call is made.
+    async fn commit(&self, live: &LiveSession, model: &str, response: &Value) {
+        let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) else { return };
+        let modality = super::decisions::modality_usage(usage);
+        let count = |pointer: &str| usage.pointer(pointer).and_then(Value::as_u64).unwrap_or(0);
+        let (input, output) = (count("/input_tokens"), count("/output_tokens"));
+        let mut receipt = Receipt::new(model, String::new())
+            .with_provider(vendor_for_model(model))
+            .with_usage(modality);
+        if let Some(served) = response.get("model").and_then(Value::as_str) {
+            receipt = receipt.with_served_model(served);
+        }
+        if let Some(id) = response.get("id").and_then(Value::as_str) {
+            receipt = receipt.with_request_id(id);
+        }
+        let cost = (self.price)(&receipt);
+        if let Some(cost) = cost {
+            receipt = receipt.with_cost_micro_usd(cost);
+        }
+        let units = UsageVector::new()
+            .with(UsageUnit::InputTokens, input)
+            .with(UsageUnit::OutputTokens, output);
+        let mut call = UsageCall::new(vendor_for_model(model), model).with_units(units.clone());
+        if let Some(cost) = cost {
+            call = call.with_max_cost_micro_usd(cost);
+        }
+        match self.scope.begin_usage(&call).await {
+            Ok(hold) => {
+                let mut metered = MeteredUsage::new(units).with_receipt(receipt);
+                if let Some(cost) = cost {
+                    metered = metered.with_cost_micro_usd(cost);
+                }
+                hold.commit(metered).await;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    session.id = %live.id(),
+                    error.code = %error.code,
+                    "gpt-live backend spend refused; closing the session"
+                );
+                self.scope.record_receipt(receipt).await;
+                let _ = live.request_close().await;
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for LiveResponsesDriver {
@@ -659,7 +725,26 @@ impl LiveResponsesDriver {
             relay: Arc::clone(&model.relay),
             collecting: Mutex::new(HashMap::new()),
             serial: tokio::sync::Mutex::new(()),
+            meter: None,
         })
+    }
+
+    /// Meters the backend's token usage under `scope`, each backend response priced by
+    /// `price` — for example `adk_model`'s
+    /// `PricingCatalog::standard().receipt_cost_micro_usd(receipt)`.
+    ///
+    /// Live starts each backend call itself, so the meter commits a response's usage once its
+    /// nested `response.done` reports it, with a receipt naming the backend model and the
+    /// response's ID. When the scope's spend ledger or budget refuses that usage, the receipt
+    /// is still stored and the session is asked to close, so the backend is called no more.
+    #[must_use]
+    pub fn with_meter(
+        mut self,
+        scope: ModelCallScope,
+        price: impl Fn(&Receipt) -> Option<u64> + Send + Sync + 'static,
+    ) -> Self {
+        self.meter = Some(Arc::new(BackendMeter { scope, price: Box::new(price) }));
+        self
     }
 
     /// Serves `live` from now on. Returns the task that follows the session's events through
@@ -669,10 +754,16 @@ impl LiveResponsesDriver {
         let mut events = live.subscribe();
         let driver = Arc::clone(self);
         tokio::spawn(async move {
+            let mut tasks: Vec<JoinHandle<()>> = Vec::new();
             loop {
                 match events.recv().await {
                     Ok(LiveEvent::Closed { .. }) | Err(RecvError::Closed) => break,
-                    Ok(event) => drop(driver.observe(&live, &event)),
+                    Ok(event) => {
+                        if let Some(task) = driver.observe(&live, &event) {
+                            tasks.retain(|task| !task.is_finished());
+                            tasks.push(task);
+                        }
+                    }
                     Err(RecvError::Lagged(missed)) => {
                         tracing::warn!(
                             events.missed = missed,
@@ -681,12 +772,15 @@ impl LiveResponsesDriver {
                     }
                 }
             }
+            for task in tasks {
+                let _ = task.await;
+            }
         })
     }
 
     /// Takes one event of `live`, for an application that feeds the driver itself instead of
     /// [`attach`](Self::attach)ing it. When the event finishes a backend response that left
-    /// calls to the client, returns the task running them.
+    /// calls to the client or has usage to meter, returns the task doing so.
     pub fn observe(
         self: &Arc<Self>,
         live: &Arc<LiveSession>,
@@ -702,24 +796,38 @@ impl LiveResponsesDriver {
                 }
                 None
             }
-            "response.done" | "response.completed" => {
+            kind @ ("response.done"
+            | "response.completed"
+            | "response.failed"
+            | "response.incomplete"
+            | "response.cancelled") => {
                 let items = collecting.remove(&key).unwrap_or_default();
                 drop(collecting);
-                let calls = client_calls(items);
-                if calls.is_empty() {
+                // Only a finished response leaves calls to run; every one may have billed.
+                let calls = match kind {
+                    "response.done" | "response.completed" => client_calls(items),
+                    _ => Vec::new(),
+                };
+                let response = event.get("response").cloned().unwrap_or_default();
+                let meter = self
+                    .meter
+                    .clone()
+                    .filter(|_| response.get("usage").is_some_and(Value::is_object));
+                if calls.is_empty() && meter.is_none() {
                     return None;
                 }
-                let turn = Arc::new(Turn {
-                    session: Arc::clone(live),
-                    items: calls,
-                    outstanding: AtomicUsize::new(0),
-                });
                 let driver = Arc::clone(self);
-                Some(tokio::spawn(async move { driver.run_turn(turn).await }))
-            }
-            "response.failed" | "response.incomplete" | "response.cancelled" => {
-                collecting.remove(&key);
-                None
+                let live = Arc::clone(live);
+                Some(tokio::spawn(async move {
+                    if let Some(meter) = meter {
+                        meter.commit(&live, &driver.relay.model, &response).await;
+                    }
+                    if !calls.is_empty() {
+                        let outstanding = AtomicUsize::new(0);
+                        let turn = Arc::new(Turn { session: live, items: calls, outstanding });
+                        driver.run_turn(turn).await;
+                    }
+                }))
             }
             _ => None,
         }
@@ -977,6 +1085,105 @@ mod tests {
         assert!(
             matches!(stray, Err(error) if error.code == "realtime.openai_live.no_backend_turn")
         );
+    }
+
+    #[tokio::test]
+    async fn backend_tokens_count_against_the_cost_cap_frames_included() {
+        use adk_agent::LlmAgentBuilder;
+        use adk_core::{
+            Agent, InMemoryReceiptSink, InMemorySpendLedger, SpendKey, SpendLedger, SpendLimits,
+            SpendPeriod,
+        };
+        use adk_session::{CreateRequest, InMemorySessionService, SessionService};
+
+        // Each backend response reads eight camera frames, about 1,530 of its 1,600 input
+        // tokens; the nested usage counts them as input.
+        let done = |id: &str| {
+            json!({"type": "response.event", "delegation_id": null, "event": {
+                "type": "response.done", "response": {"id": id, "status": "completed",
+                    "model": "gpt-6-luna-2026-11-01", "usage": {"input_tokens": 1_600,
+                    "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 40,
+                    "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 1_640}}}})
+        };
+        let (url, server) = mock(move |mut peer, _| async move {
+            started(&mut peer).await;
+            reply(&mut peer, done("resp_1")).await;
+            reply(&mut peer, done("resp_2")).await;
+            // The second response does not fit the cap, so the session closes.
+            assert_eq!(receive(&mut peer).await["type"], "session.close");
+            reply(&mut peer, json!({"type": "session.closed", "reason": "close_requested"})).await;
+        })
+        .await;
+
+        let model = LiveResponsesModel::new("gpt-6-luna");
+        let agent = LlmAgentBuilder::new("backend").model(Arc::new(model.clone())).build().unwrap();
+        let sessions = Arc::new(InMemorySessionService::new());
+        sessions
+            .create(CreateRequest {
+                app_name: "desk".into(),
+                user_id: "caller".into(),
+                session_id: Some("call-1".into()),
+                state: HashMap::new(),
+            })
+            .await
+            .unwrap();
+        let runner = Arc::new(
+            Runner::builder()
+                .app_name("desk")
+                .agent(Arc::new(agent) as Arc<dyn Agent>)
+                .session_service(sessions as Arc<dyn SessionService>)
+                .build()
+                .unwrap(),
+        );
+        let limits = SpendLimits::new().limit(SpendKey::org("acme").per(SpendPeriod::Day), 5_000);
+        let ledger = Arc::new(InMemorySpendLedger::new(limits));
+        let sink = Arc::new(InMemoryReceiptSink::new());
+        let scope = ModelCallScope::new()
+            .with_spend_ledger(ledger.clone(), "acme")
+            .with_receipt_sink(sink.clone());
+        // $2 per million input tokens and $8 per million output tokens, in micro-USD.
+        let price = |receipt: &Receipt| {
+            let usage = &receipt.usage;
+            Some(usage.input_text * 2 + (usage.output_text + usage.reasoning) * 8)
+        };
+        let driver = Arc::new(
+            LiveResponsesDriver::new(
+                runner,
+                &model,
+                UserId::try_from("caller".to_string()).unwrap(),
+                SessionId::try_from("call-1".to_string()).unwrap(),
+            )
+            .unwrap()
+            .with_meter(scope, price),
+        );
+        let backend = ResponsesBackend::new("gpt-6-luna");
+        let live = Arc::new(
+            client(&url)
+                .connect(
+                    LiveConfig::new("Describe what the caller shows.")
+                        .with_delegation(LiveDelegationMode::Responses(backend)),
+                )
+                .await
+                .unwrap(),
+        );
+        let follower = driver.attach(live.clone());
+        while live.next_event().await.is_ok() {}
+        follower.await.unwrap();
+        server.await.unwrap();
+
+        // 1,600 input tokens at $2 and 40 output tokens at $8 per million: 3,520 micro-USD.
+        let spent = ledger.spent(&SpendKey::org("acme"), SpendPeriod::Day).await.unwrap();
+        assert_eq!(spent, 3_520);
+        let receipts = sink.receipts().await;
+        assert_eq!(receipts.len(), 2, "a refused response still leaves its receipt");
+        for receipt in &receipts {
+            assert_eq!(
+                (receipt.requested_model.as_str(), receipt.served_model.as_deref()),
+                ("gpt-6-luna", Some("gpt-6-luna-2026-11-01"))
+            );
+            assert_eq!((receipt.usage.input_text, receipt.usage.output_text), (1_600, 40));
+            assert_eq!(receipt.cost_micro_usd, Some(3_520));
+        }
     }
 
     #[test]

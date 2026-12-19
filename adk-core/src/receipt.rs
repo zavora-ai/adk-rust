@@ -279,6 +279,7 @@ impl Receipt {
             cache_write_long,
             duration_active_ms,
             duration_standby_ms,
+            duration_video_ms,
         } = call.usage;
         let usage = &mut self.usage;
         usage.input_text += input_text;
@@ -293,6 +294,7 @@ impl Receipt {
         usage.cache_write_long += cache_write_long;
         usage.duration_active_ms += duration_active_ms;
         usage.duration_standby_ms += duration_standby_ms;
+        usage.duration_video_ms += duration_video_ms;
     }
 
     /// The receipt attached to a response's `provider_metadata`, if any.
@@ -539,6 +541,7 @@ fn insert_adk_metadata(provider_metadata: &mut Option<Value>, key: &str, value: 
 /// | `cache_read` | prompt tokens read from a cache, a share of the input counts |
 /// | `cache_write_short`, `cache_write_long` | prompt tokens written to a cache with the short TTL (Anthropic 5 minutes, OpenAI 30 minutes) or the long one (Anthropic 1 hour, OpenAI 12 hours), a share of the input counts |
 /// | `duration_active_ms`, `duration_standby_ms` | billed session time of a live session, active and on standby |
+/// | `duration_video_ms` | time video was shared into a live session, billed on top of its session time |
 ///
 /// # Example
 ///
@@ -586,6 +589,9 @@ pub struct ModalityUsage {
     pub duration_active_ms: u64,
     /// Billed milliseconds of a live session on standby.
     pub duration_standby_ms: u64,
+    /// Milliseconds video was shared into a live session, measured by the client when the
+    /// provider reports none.
+    pub duration_video_ms: u64,
 }
 
 impl From<&UsageMetadata> for ModalityUsage {

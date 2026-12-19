@@ -44,7 +44,7 @@
 //! | `gpt-6-sol` | priority 2×, batch and flex 0.5× | regional 1.1× |
 //! | `gpt-6.1-terra`, `gpt-6-luna` | priority 2×, batch and flex 0.5× | background `2h` 0.7×, `8h` 0.6×; regional 1.1× |
 //! | `gpt-6-luna` on `openai-decisions` | — | input only: $0.10, cached $0.01, output free; regional 1.1× |
-//! | `gpt-live-1.2`, `gpt-live-1.1`, `gpt-live-1` | — | $0.05 per active minute, $0.02 per standby minute; `gpt-live-1.2`'s $0.02 per minute of shared video is not modelled |
+//! | `gpt-live-1.2`, `gpt-live-1.1`, `gpt-live-1` | — | $0.05 per active minute, $0.02 per standby minute; on `gpt-live-1.2`, $0.02 more per minute of shared video |
 //! | `gemini-decision-2` | priority 1.8× | input only: $0.10, output free; regional (`us`, `eu`) 1.1× |
 //! | `gemini-decision-1` | — | input only: $0.10, output free |
 //! | `gemini-4-hydrogen`, `-neon`, `-carbon`, `-argon` | priority 1.8×, flex and batch 0.5× | cache writes at 1.25× input from 2027-01-12 |
@@ -631,6 +631,9 @@ impl BackgroundWindow {
 /// let live = DurationRates::per_minute(0.05, 0.02);
 /// // 90 s active and 30 s on standby.
 /// assert!((live.cost_usd(90_000, 30_000) - 0.085).abs() < 1e-12);
+/// // GPT-Live 1.2: 120 s active with video shared for 60 s of it.
+/// let video = live.with_video_per_minute(0.02);
+/// assert!((video.cost_usd(120_000, 0) + video.video_cost_usd(60_000) - 0.12).abs() < 1e-12);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -639,12 +642,31 @@ pub struct DurationRates {
     pub active_per_minute_usd: f64,
     /// USD per minute while the session is on standby.
     pub standby_per_minute_usd: f64,
+    /// USD per minute while video is shared, on top of the session's time.
+    pub video_per_minute_usd: f64,
 }
 
 impl DurationRates {
-    /// `active` USD per active minute and `standby` USD per standby minute.
+    /// `active` USD per active minute and `standby` USD per standby minute, with no video
+    /// price.
     pub const fn per_minute(active: f64, standby: f64) -> Self {
-        Self { active_per_minute_usd: active, standby_per_minute_usd: standby }
+        Self {
+            active_per_minute_usd: active,
+            standby_per_minute_usd: standby,
+            video_per_minute_usd: 0.0,
+        }
+    }
+
+    /// Sets the price per minute of shared video.
+    #[must_use]
+    pub const fn with_video_per_minute(mut self, usd: f64) -> Self {
+        self.video_per_minute_usd = usd;
+        self
+    }
+
+    /// Cost in USD of `video_ms` milliseconds of shared video.
+    pub fn video_cost_usd(&self, video_ms: u64) -> f64 {
+        video_ms as f64 * self.video_per_minute_usd / 60_000.0
     }
 
     /// Cost in USD of `active_ms` active and `standby_ms` standby milliseconds.
@@ -936,17 +958,19 @@ impl RateCard {
     }
 
     /// Cost in USD of `usage` served as `context` describes: its tokens and, for a session,
-    /// its active and standby time. `None` when the card does not price the tier, window or
-    /// uplift, or the usage reports session time the card has no price for.
+    /// its active, standby and shared-video time. `None` when the card does not price the
+    /// tier, window or uplift, or the usage reports session time the card has no price for.
     pub fn cost_usd(&self, usage: &ModalityUsage, context: &PriceContext) -> Option<f64> {
         let at = context.at.unwrap_or_else(Utc::now);
         let factor = self.factor(context, at, true)?;
         let rates = self.base_rates(prompt_tokens(usage), at.date_naive()).scaled(factor);
         let session = match self.duration {
             Some(duration) => {
-                duration.cost_usd(usage.duration_active_ms, usage.duration_standby_ms) * factor
+                (duration.cost_usd(usage.duration_active_ms, usage.duration_standby_ms)
+                    + duration.video_cost_usd(usage.duration_video_ms))
+                    * factor
             }
-            None if usage.duration_active_ms > 0 || usage.duration_standby_ms > 0 => return None,
+            None if has_session_time(usage) => return None,
             None => 0.0,
         };
         Some(token_cost_usd(usage, &rates) + session)
@@ -1629,12 +1653,17 @@ impl PricingCatalog {
             return card.cost_usd(usage, context);
         }
         let price = self.lookup(provider, model)?;
-        if !context.is_standard() || usage.duration_active_ms > 0 || usage.duration_standby_ms > 0 {
+        if !context.is_standard() || has_session_time(usage) {
             return None;
         }
         let at = context.at.unwrap_or_else(Utc::now);
         Some(token_cost_usd(usage, &price.rates_at(prompt_tokens(usage), at)))
     }
+}
+
+/// Whether `usage` reports a live session's time, which only a session card prices.
+fn has_session_time(usage: &ModalityUsage) -> bool {
+    usage.duration_active_ms > 0 || usage.duration_standby_ms > 0 || usage.duration_video_ms > 0
 }
 
 /// The tier a request asks for: `extensions["openai"]["service_tier"]`, else
@@ -2499,8 +2528,12 @@ fn standard_rate_cards(prices: &[ModelPrice]) -> Vec<RateCard> {
         // GPT-Live sessions (https://developers.openai.com/api/docs/guides/live): $0.05 per
         // active minute and $0.02 per standby minute, billed per second; the Responses calls a
         // session makes are billed separately. gpt-live-1.2 adds $0.02 per minute while video
-        // is shared, which `DurationRates` does not yet carry.
-        RateCard::session(OpenAI, "gpt-live-1.2", DurationRates::per_minute(0.05, 0.02)),
+        // is shared (https://developers.openai.com/api/docs/pricing#live-session-duration).
+        RateCard::session(
+            OpenAI,
+            "gpt-live-1.2",
+            DurationRates::per_minute(0.05, 0.02).with_video_per_minute(0.02),
+        ),
         RateCard::session(OpenAI, "gpt-live-1.1", DurationRates::per_minute(0.05, 0.02)),
         RateCard::session(OpenAI, "gpt-live-1", DurationRates::per_minute(0.05, 0.02)),
         // Gemini Decisions (https://aistudio.google.com/docs/pricing and
@@ -3477,6 +3510,21 @@ mod tests {
             // 90.5 s × $0.05/min + 45 s × $0.02/min, billed per second without rounding.
             assert_eq!(catalog.receipt_cost_micro_usd(&receipt), Some(90_417), "{model}");
         }
+        // The published worked example: a two-minute active call with one minute of video
+        // costs $0.12 on gpt-live-1.2; 1.1 takes no video, so its card has no video price.
+        let mut video = ModalityUsage::default();
+        video.duration_active_ms = 120_000;
+        video.duration_video_ms = 60_000;
+        let priced = |model: &str| {
+            let receipt = Receipt::new(model, "sha256:00")
+                .with_provider("openai-live")
+                .with_usage(video.clone());
+            catalog.receipt_cost_micro_usd(&receipt)
+        };
+        assert_eq!(
+            (priced("gpt-live-1.2"), priced("gpt-live-1.1")),
+            (Some(120_000), Some(100_000))
+        );
         // A session's length is not bounded by its request.
         let request = text_request("gpt-live-1.1", "hi");
         assert_eq!(

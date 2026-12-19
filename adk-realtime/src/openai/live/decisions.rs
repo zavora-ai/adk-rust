@@ -556,7 +556,7 @@ pub(crate) fn read_decision_event(
 
 /// Decisions token usage, split as `ModalityUsage::from(&UsageMetadata)` splits it: cache
 /// reads stay counted in the input.
-fn modality_usage(usage: &Value) -> ModalityUsage {
+pub(crate) fn modality_usage(usage: &Value) -> ModalityUsage {
     let count = |pointer: &str| usage.pointer(pointer).and_then(Value::as_u64).unwrap_or(0);
     let input = count("/input_tokens");
     let output = count("/output_tokens");

@@ -76,9 +76,9 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
 |-------|--------------|
 | `LiveSessions` | Opens sessions on `wss://api.openai.com/v1/live/sessions`, or the `us.` and `eu.` residency hosts (`OPENAI_LIVE_US_URL`, `OPENAI_LIVE_EU_URL`) |
 | `LiveConfig` | `session.start`: model, instructions (at most 16,384 estimated tokens), voice (`Voice::Named` or `Voice::Custom`), audio format (`LiveAudioFormat`: PCM16 at 24 or 16 kHz, G.711 μ-law or A-law), startup history (`LiveMessage`, at most 128 messages and 8,192 estimated tokens), `safety_identifier` (`with_end_user`), `store`, client, Responses (`ResponsesBackend`) or Decisions (`DecisionsBackend`) delegation, transcript triggers (`TranscriptTrigger`), and `SpeechEagerness` |
-| `LiveSession` | Input audio, context appends (`append_context`, at most 500 estimated tokens each), `mute_input`, `play_fixture`, `update_delegation`, `request_close`, and `LiveEvent`s; `subscribe` taps every event but output audio |
+| `LiveSession` | Input audio, context appends (`append_context`, at most 500 estimated tokens each), `mute_input`, `play_fixture`, `update_delegation`, `video_sharing_changed`, `request_close`, and `LiveEvent`s; `subscribe` taps every event but output audio |
 | `OpenAILiveModel` | GPT-Live as a `RealtimeModel`, so `LiveSession` serves as a `RealtimeSession` |
-| `LiveMeter` | Meters active and standby time in the run's spend ledger and budget |
+| `LiveMeter` | Meters active, standby and shared-video time in the run's spend ledger and budget |
 | `LiveSessions::fork`, `reconnect`, `download_recording` | Continue a stored session, or seed a new one from a `TranscriptBuffer`; fetch a stored session's stereo WAV |
 | `DelegationBridge` | Runs each client delegation as a governed `Runner` run and speaks its result |
 | `LiveResponsesDriver`, `LiveResponsesModel` | Under Responses delegation, runs the calls the backend leaves to the client as governed `Runner` runs and sends each result back as its output item |
@@ -112,6 +112,10 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
   `response.create` follows the response's last answer. A held call stays open and reaches the
   backend when it is resumed; Live hears that the task waits for approval. Runs go one at a
   time. Images to the backend are not sent: the item that carries one is not documented.
+  `LiveResponsesDriver::with_meter` commits each backend response's token usage from its
+  nested `response.done`, with a receipt naming the backend model, and closes the session
+  when the scope refuses it; Live starts backend calls itself, so the usage is committed
+  after the fact.
 - **Decisions**: `LiveDelegationMode::Decisions` has OpenAI Decisions answer fixed
   questions for each delegation, and `LiveConfig::with_triggers` asks questions of the
   caller's or Live's transcript (at most two triggers, one per transcript;
@@ -138,10 +142,25 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
   session and otherwise starts a new one seeded with the transcript; a late result of the
   earlier session's delegation goes to the new session without a delegation ID
   (`LiveSession::append_result`).
-- **Metering**: $0.05 per active minute and $0.02 per standby minute, per second
-  (`DurationPricing::gpt_live`). `LiveMeter` reserves each next minute before it is used,
-  commits about once a minute with an `openai-live` receipt, and closes the session when a
-  minute is refused. `OpenAILiveModel` attaches one inside a metered `ModelCallScope`.
+- **Metering**: $0.05 per active minute and $0.02 per standby minute, per second, and on
+  `gpt-live-1.2` $0.02 more per minute while video is shared (`DurationPricing::gpt_live`;
+  two active minutes with one minute of video cost $0.12). `LiveMeter` reserves each next
+  minute before it is used, commits about once a minute with an `openai-live` receipt, and
+  closes the session when a minute is refused. Live reports no video time, so the meter
+  counts it from `video_sharing_changed(true)` to `video_sharing_changed(false)`, standby
+  included, into `ModalityUsage::duration_video_ms`. `OpenAILiveModel` attaches one inside a
+  metered `ModelCallScope`.
+- **Video** (`gpt-live-1.2`, WebRTC only): the browser adds a send-only video transceiver
+  before `createOffer()` and keeps H.264 enabled, so the first offer carries an H.264
+  `m=video` section; `create_webrtc` forwards it unchanged and logs a warning when a
+  `gpt-live-1.2` offer has none (`WebRtcOffer::carries_h264_video`), since video cannot be
+  added to a session later. The page attaches and detaches the track with
+  `sender.replaceTrack`, and the server calls `LiveSession::video_sharing_changed`, which
+  sends Live a silent instructions append — the camera is off, or sharing has resumed — and
+  repeats a change made on standby when the session resumes. Under Responses delegation Live
+  sends the backend up to eight sampled frames per delegation; the backend model must take
+  images, and the frames count as its input tokens. Only microphone speech wakes a session,
+  and compaction keeps no frames: keep verified visual facts in the application.
 - **Browsers**: GPT-Live has no ephemeral browser credentials. The server creates the
   session with `create_webrtc` and returns the SDP answer; the browser never holds the key.
   The default `DataChannelPolicy` lets the page mute, unmute and close, and nothing else:
