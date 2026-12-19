@@ -128,7 +128,7 @@ fn full_record(id: &str, sandbox: DriverSandbox, isolation: DriverIsolation) -> 
     let mut record = DriverRecord::new(manifest, "alice ü", instant(0));
     record.isolation = Some(isolation);
     record.process_tree = Some(DriverProcessTree::JobObject);
-    record.stale = [("tool_3_send_external".to_string(), "sha256:cc".to_string())].into();
+    record.stale = [("tool_4_send_external".to_string(), "sha256:cc".to_string())].into();
     record.updated_at = instant(60);
     record
 }
@@ -223,7 +223,7 @@ pub async fn put_replaces(harness: &dyn DriverStoreHarness) {
     let mut second = first.clone();
     second.stale.clear();
     second.approved_by = "bob".into();
-    second.manifest.declaration_digests.insert("tool_3_send_external".into(), "sha256:cc".into());
+    second.manifest.declaration_digests.insert("tool_4_send_external".into(), "sha256:cc".into());
     store.put(second.clone()).await.expect("put again");
     assert_eq!(store.get(&id).await.expect("get"), Some(second));
     let only = std::slice::from_ref(&id);

@@ -14,6 +14,7 @@
 //! | No repair | A refusal or a filtered reply ends the turn with `model.refusal`, and a reply cut at the output limit that does not deserialize with [`DECISION_TURN_TRUNCATED_CODE`] |
 //! | Metering | Every call runs in the [explicit scope](DecisionTurn::with_scope) or the current [`ModelCallScope`], so run budgets, the spend ledger and receipt sinks apply |
 //! | Receipts | One [`Receipt`] per call, in call order: the scope's receipt when the call was metered, otherwise one built from the call's responses; an error after the first call carries them under [`DECISION_TURN_RECEIPTS_KEY`] |
+//! | Exactly once | With [a journal](DecisionTurn::with_journal), the turn is claimed before the first call and its outcome recorded after; a recorded turn is answered from its record, never sent again ([`crate::turn_journal`]) |
 //!
 //! # Example
 //!
@@ -83,8 +84,9 @@ use serde_json::error::Category;
 
 use crate::receipt::ReceiptDraft;
 use crate::{
-    AdkError, Content, ErrorCategory, ErrorComponent, FinishReason, GenerateContentConfig, Llm,
-    LlmRequest, ModelCallScope, Part, Receipt, Result,
+    AdkError, Content, DEFAULT_TURN_LEASE, ErrorCategory, ErrorComponent, FinishReason,
+    GenerateContentConfig, Llm, LlmRequest, ModelCallScope, Part, Receipt, Result, TurnClaim,
+    TurnJournal, TurnKey, TurnOutcome, TurnRecord,
 };
 
 /// The error code of a [`DecisionTurn`] whose replies are still rejected when its repair
@@ -99,6 +101,23 @@ pub const DECISION_TURN_INVALID_INPUT_CODE: &str = "decision_turn.invalid_input"
 /// `details.metadata["receipts"]` holds the receipt of every call.
 pub const DECISION_TURN_TRUNCATED_CODE: &str = "decision_turn.truncated";
 
+/// The error code of a journaled [`DecisionTurn`] whose turn was recorded for other input
+/// ([`TurnClaim::DigestMismatch`]). Nothing is sent.
+pub const DECISION_TURN_DIGEST_MISMATCH_CODE: &str = "decision_turn.digest_mismatch";
+
+/// The error code of a journaled [`DecisionTurn`] whose turn another run claimed and has not
+/// finished ([`TurnClaim::InFlight`]): `Unavailable` within [`DEFAULT_TURN_LEASE`], `Conflict`
+/// past it. Nothing is sent.
+pub const DECISION_TURN_IN_FLIGHT_CODE: &str = "decision_turn.in_flight";
+
+/// The error code of a journaled [`DecisionTurn`] whose provider call has an unknown outcome
+/// ([`TurnClaim::Uncertain`]). Nothing is sent.
+pub const DECISION_TURN_UNCERTAIN_CODE: &str = "decision_turn.uncertain";
+
+/// The error code of a journaled [`DecisionTurn`] whose recorded value no longer deserializes
+/// into its type. Nothing is sent.
+pub const DECISION_TURN_REPLAY_UNREADABLE_CODE: &str = "decision_turn.replay_unreadable";
+
 /// The key of the receipts in the metadata of an error that follows a paid model call: every
 /// error of [`DecisionTurn::run`] after its first call, and of
 /// [`PromptedDecisionModel`](crate::PromptedDecisionModel) after its first question.
@@ -109,6 +128,25 @@ pub const DECISION_TURN_RECEIPTS_KEY: &str = "receipts";
 pub const DEFAULT_REPAIR_BUDGET: u32 = 1;
 
 type Validator<T> = Arc<dyn Fn(&T) -> std::result::Result<(), String> + Send + Sync>;
+
+/// The journal a turn is recorded in, and how its value is recorded.
+struct Journaled<T> {
+    journal: Arc<dyn TurnJournal>,
+    scope: String,
+    turn: String,
+    to_value: fn(&T) -> serde_json::Result<Value>,
+}
+
+impl<T> Clone for Journaled<T> {
+    fn clone(&self) -> Self {
+        Self {
+            journal: Arc::clone(&self.journal),
+            scope: self.scope.clone(),
+            turn: self.turn.clone(),
+            to_value: self.to_value,
+        }
+    }
+}
 
 /// One typed model turn: structured output of type `T` over any [`Llm`], images in, checked by
 /// the caller's validator and repaired within a budget.
@@ -150,6 +188,7 @@ pub struct DecisionTurn<T> {
     repair_budget: u32,
     config: GenerateContentConfig,
     scope: Option<ModelCallScope>,
+    journal: Option<Journaled<T>>,
 }
 
 impl<T> Clone for DecisionTurn<T> {
@@ -162,6 +201,7 @@ impl<T> Clone for DecisionTurn<T> {
             repair_budget: self.repair_budget,
             config: self.config.clone(),
             scope: self.scope.clone(),
+            journal: self.journal.clone(),
         }
     }
 }
@@ -174,6 +214,7 @@ impl<T> fmt::Debug for DecisionTurn<T> {
             .field("validated", &self.validator.is_some())
             .field("repair_budget", &self.repair_budget)
             .field("scoped", &self.scope.is_some())
+            .field("journaled", &self.journal.as_ref().map(|j| (&j.scope, &j.turn)))
             .finish_non_exhaustive()
     }
 }
@@ -216,6 +257,7 @@ impl<T> DecisionTurn<T> {
             repair_budget: DEFAULT_REPAIR_BUDGET,
             config: GenerateContentConfig::default(),
             scope: None,
+            journal: None,
         }
     }
 
@@ -313,6 +355,221 @@ impl<T> DecisionTurn<T> {
     }
 }
 
+impl<T: Serialize> DecisionTurn<T> {
+    /// Records the turn in `journal` as turn `turn` of `scope`, so it is made once: the turn
+    /// is claimed before its first call, under its [`input_digest`](Self::input_digest), and
+    /// its outcome is recorded after.
+    ///
+    /// | Outcome of the run | Recorded as |
+    /// |--------------------|-------------|
+    /// | A value | [`TurnOutcome::Answered`] with the receipts and repairs |
+    /// | `model.refusal`, [`DECISION_TURN_TRUNCATED_CODE`], [`DECISION_TURN_REJECTED_CODE`], or a provider's policy stop | [`TurnOutcome::Failed`]: repeating the turn would not change it |
+    /// | Refused before any call reached the provider: an invalid, unauthorized or forbidden request, a rate limit, an exhausted budget | Nothing: the claim is [released](TurnJournal::release), since the turn did not happen |
+    /// | Any other error, such as a dropped connection or a failed repair after a paid call | [Uncertain](TurnJournal::mark_uncertain): the caller resolves it |
+    ///
+    /// A later run of the same turn with the same input returns the recorded value — or the
+    /// recorded error — with `replayed: true` and makes no call. A run whose process stops
+    /// between the claim and the record leaves the turn in flight, and a later run fails with
+    /// [`DECISION_TURN_IN_FLIGHT_CODE`] rather than send it again. A failure to write the
+    /// record is logged and leaves the turn in flight; the run still returns its outcome.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use std::sync::Arc;
+    ///
+    /// use adk_core::{DecisionTurn, InMemoryTurnJournal, Llm, Part, TurnJournal};
+    /// use serde::{Deserialize, Serialize};
+    ///
+    /// #[derive(Serialize, Deserialize, schemars::JsonSchema)]
+    /// struct Artwork {
+    ///     title: String,
+    /// }
+    ///
+    /// async fn slot(model: Arc<dyn Llm>, journal: Arc<dyn TurnJournal>) -> adk_core::Result<String> {
+    ///     let artwork = DecisionTurn::<Artwork>::new(model, schemars::schema_for!(Artwork))
+    ///         .with_instruction("Title the artwork.")
+    ///         .with_journal(journal, "suave/series-1", "slot-03/title")
+    ///         .run(vec![Part::text_part("A harbour at dusk.")])
+    ///         .await?;
+    ///     // A second run with the same input returns the recorded title without a call.
+    ///     Ok(artwork.value.title)
+    /// }
+    /// # let _ = Arc::new(InMemoryTurnJournal::new());
+    /// ```
+    #[must_use]
+    pub fn with_journal(
+        mut self,
+        journal: Arc<dyn TurnJournal>,
+        scope: impl Into<String>,
+        turn: impl Into<String>,
+    ) -> Self {
+        self.journal = Some(Journaled {
+            journal,
+            scope: scope.into(),
+            turn: turn.into(),
+            to_value: |value| serde_json::to_value(value),
+        });
+        self
+    }
+}
+
+impl<T> Journaled<T> {
+    /// Records how a claimed turn ended. A journal that cannot record it leaves the claim in
+    /// flight, which a later run reports instead of sending the turn again.
+    async fn record(&self, key: &TurnKey, outcome: &Result<Receipted<T>>) {
+        let written = match outcome {
+            Ok(receipted) => match (self.to_value)(&receipted.value) {
+                Ok(value) => {
+                    let record = TurnRecord::answered(value, receipted.receipts.clone())
+                        .with_repaired(receipted.repaired);
+                    self.journal.complete(key, record).await
+                }
+                Err(error) => {
+                    tracing::error!(
+                        turn.scope = %key.scope,
+                        turn.id = %key.turn,
+                        error = %error,
+                        "decision turn value does not serialize; marking the turn uncertain"
+                    );
+                    self.journal.mark_uncertain(key).await
+                }
+            },
+            Err(error) => {
+                let receipts = receipts_of(error);
+                if final_code(error.code).is_some() {
+                    let repaired =
+                        u32::try_from(receipts.len().saturating_sub(1)).unwrap_or(u32::MAX);
+                    let record = TurnRecord::failed(error, receipts).with_repaired(repaired);
+                    self.journal.complete(key, record).await
+                } else if receipts.is_empty() && refused_before_sending(error.category) {
+                    self.journal.release(key).await
+                } else {
+                    self.journal.mark_uncertain(key).await
+                }
+            }
+        };
+        if let Err(error) = written {
+            tracing::error!(
+                turn.scope = %key.scope,
+                turn.id = %key.turn,
+                turn.input_digest = %key.input_digest,
+                error = %error,
+                "turn journal could not record the turn; a later run reports it in flight"
+            );
+        }
+    }
+}
+
+/// The static code of an error that ends a turn for good, so it is recorded and replayed.
+fn final_code(code: &str) -> Option<&'static str> {
+    [
+        "model.refusal",
+        DECISION_TURN_TRUNCATED_CODE,
+        DECISION_TURN_REJECTED_CODE,
+        AdkError::POLICY_STOP_CODE,
+    ]
+    .into_iter()
+    .find(|known| *known == code)
+}
+
+/// Whether an error the first call returned before any response means the provider refused
+/// the request, so the turn did not happen.
+fn refused_before_sending(category: ErrorCategory) -> bool {
+    match category {
+        ErrorCategory::InvalidInput
+        | ErrorCategory::Unauthorized
+        | ErrorCategory::Forbidden
+        | ErrorCategory::NotFound
+        | ErrorCategory::RateLimited
+        | ErrorCategory::Unsupported
+        | ErrorCategory::ResourceExhausted => true,
+        ErrorCategory::Timeout
+        | ErrorCategory::Unavailable
+        | ErrorCategory::Cancelled
+        | ErrorCategory::Internal
+        | ErrorCategory::Conflict => false,
+    }
+}
+
+/// The receipts an error of [`DecisionTurn::run`] carries.
+fn receipts_of(error: &AdkError) -> Vec<Receipt> {
+    error
+        .details
+        .metadata
+        .get(DECISION_TURN_RECEIPTS_KEY)
+        .and_then(|receipts| serde_json::from_value(receipts.clone()).ok())
+        .unwrap_or_default()
+}
+
+/// The error of a journaled turn the journal holds in a state that must not be sent.
+fn refused(
+    key: &TurnKey,
+    category: ErrorCategory,
+    code: &'static str,
+    message: String,
+    since: Option<chrono::DateTime<chrono::Utc>>,
+) -> AdkError {
+    tracing::warn!(
+        turn.scope = %key.scope,
+        turn.id = %key.turn,
+        turn.input_digest = %key.input_digest,
+        error.code = code,
+        "decision turn refused by its journal; nothing was sent"
+    );
+    let mut error = AdkError::new(ErrorComponent::Model, category, code, message);
+    let metadata = &mut error.details.metadata;
+    metadata.insert("turn_scope".to_string(), Value::String(key.scope.clone()));
+    metadata.insert("turn".to_string(), Value::String(key.turn.clone()));
+    metadata.insert("input_digest".to_string(), Value::String(key.input_digest.clone()));
+    if let Some(since) = since {
+        metadata.insert("since".to_string(), Value::String(since.to_rfc3339()));
+    }
+    error
+}
+
+/// Answers a turn from its record, with `replayed: true` and no call.
+fn replay<T: DeserializeOwned>(key: &TurnKey, record: TurnRecord) -> Result<Receipted<T>> {
+    tracing::info!(
+        turn.scope = %key.scope,
+        turn.id = %key.turn,
+        turn.input_digest = %key.input_digest,
+        turn.receipts = ?record.receipts.iter().map(|receipt| receipt.id.as_str()).collect::<Vec<_>>(),
+        "decision turn replayed from its journal record"
+    );
+    let TurnRecord { outcome, receipts, repaired, .. } = record;
+    let mut error = match outcome {
+        TurnOutcome::Answered { value } => match serde_json::from_value::<T>(value) {
+            Ok(value) => {
+                return Ok(Receipted::new(value, receipts)
+                    .with_repaired(repaired)
+                    .with_replayed(true));
+            }
+            Err(error) => AdkError::new(
+                ErrorComponent::Model,
+                ErrorCategory::Internal,
+                DECISION_TURN_REPLAY_UNREADABLE_CODE,
+                format!(
+                    "the turn's recorded value no longer deserializes ({error}); it is not sent \
+                     again. Name the new type's turns with new turn names"
+                ),
+            ),
+        },
+        TurnOutcome::Failed { code, category, message } => {
+            let mut error = AdkError::new(
+                ErrorComponent::Model,
+                category,
+                final_code(&code).unwrap_or("decision_turn.replayed_failure"),
+                message,
+            );
+            error.details.metadata.insert("recorded_code".to_string(), Value::String(code));
+            error
+        }
+    };
+    error.details.metadata.insert("replayed".to_string(), Value::Bool(true));
+    Err(with_receipts(error, &receipts))
+}
+
 impl<T: DeserializeOwned + Send> DecisionTurn<T> {
     /// Asks the model for a `T` about `input` and returns it with the receipt of every call.
     ///
@@ -335,6 +592,12 @@ impl<T: DeserializeOwned + Send> DecisionTurn<T> {
     ///   exhausted run budget.
     ///
     /// A metered call's receipt is in the scope's sinks whatever the outcome.
+    ///
+    /// A [journaled](Self::with_journal) turn also fails, before any call, with
+    /// [`DECISION_TURN_DIGEST_MISMATCH_CODE`], [`DECISION_TURN_IN_FLIGHT_CODE`] or
+    /// [`DECISION_TURN_UNCERTAIN_CODE`] when its journal holds the turn in that state, with the
+    /// journal's error when the journal cannot be read, and with the recorded error, its
+    /// receipts and `replayed: true` in the metadata when the recorded turn failed.
     pub async fn run(&self, input: Vec<Part>) -> Result<Receipted<T>> {
         if input.is_empty() {
             return Err(AdkError::new(
@@ -344,6 +607,75 @@ impl<T: DeserializeOwned + Send> DecisionTurn<T> {
                 "a decision turn needs input: pass at least one text, image or document part",
             ));
         }
+        let Some(journaled) = &self.journal else {
+            return self.attempt(input).await;
+        };
+        let key = TurnKey::new(&journaled.scope, &journaled.turn, self.input_digest(&input));
+        match journaled.journal.claim(&key).await? {
+            TurnClaim::Fresh => {}
+            TurnClaim::Completed(record) => return replay(&key, record),
+            TurnClaim::DigestMismatch => {
+                return Err(refused(
+                    &key,
+                    ErrorCategory::Conflict,
+                    DECISION_TURN_DIGEST_MISMATCH_CODE,
+                    "the turn was recorded for other input and is not sent again; name new input \
+                     with a new turn"
+                        .to_string(),
+                    None,
+                ));
+            }
+            TurnClaim::InFlight { since } => {
+                let lease =
+                    chrono::Duration::from_std(DEFAULT_TURN_LEASE).unwrap_or(chrono::Duration::MAX);
+                let (category, message) = if chrono::Utc::now() - since < lease {
+                    (
+                        ErrorCategory::Unavailable,
+                        format!(
+                            "another run claimed the turn at {since} and has not finished it; \
+                             retry once it has"
+                        ),
+                    )
+                } else {
+                    (
+                        ErrorCategory::Conflict,
+                        format!(
+                            "the turn was claimed at {since} and not finished within its lease, so \
+                             the run that claimed it may have called the provider before it \
+                             stopped. Check the provider's records, then record the turn with \
+                             `TurnJournal::complete` or release it with `TurnJournal::release`"
+                        ),
+                    )
+                };
+                return Err(refused(
+                    &key,
+                    category,
+                    DECISION_TURN_IN_FLIGHT_CODE,
+                    message,
+                    Some(since),
+                ));
+            }
+            TurnClaim::Uncertain { since } => {
+                return Err(refused(
+                    &key,
+                    ErrorCategory::Conflict,
+                    DECISION_TURN_UNCERTAIN_CODE,
+                    format!(
+                        "the turn's provider call has had an unknown outcome since {since}, so it \
+                         is not sent again. Check the provider's records, then record the turn \
+                         with `TurnJournal::complete` or release it with `TurnJournal::release`"
+                    ),
+                    Some(since),
+                ));
+            }
+        }
+        let outcome = self.attempt(input).await;
+        journaled.record(&key, &outcome).await;
+        outcome
+    }
+
+    /// Makes the turn's calls: the first request, then a repair for each rejected reply.
+    async fn attempt(&self, input: Vec<Part>) -> Result<Receipted<T>> {
         let mut request = self.first_request(input);
         let mut receipts = Vec::with_capacity(1);
         let mut repaired = 0;
@@ -585,7 +917,7 @@ mod tests {
     use super::*;
     use crate::{InMemoryReceiptSink, LlmResponse, LlmResponseStream, UsageMetadata};
 
-    #[derive(Debug, PartialEq, Deserialize, JsonSchema)]
+    #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
     struct Review {
         finished: bool,
         notes: String,
@@ -918,6 +1250,154 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, DECISION_TURN_INVALID_INPUT_CODE);
         assert!(model.requests().is_empty());
+    }
+
+    fn journaled(model: Arc<Scripted>, journal: Arc<dyn TurnJournal>) -> DecisionTurn<Review> {
+        DecisionTurn::<Review>::new(model, schemars::schema_for!(Review))
+            .with_validator(notes_required)
+            .with_journal(journal, "suave/series-1", "slot-03")
+    }
+
+    #[tokio::test]
+    async fn a_journaled_turn_is_made_once_and_replayed_from_its_record() {
+        let journal: Arc<dyn TurnJournal> = Arc::new(crate::InMemoryTurnJournal::new());
+        let model = Scripted::new(&[EMPTY_NOTES, VALID]);
+        let turn = journaled(model.clone(), journal.clone());
+        let input = vec![Part::text_part("pass twelve")];
+
+        let made = turn.run(input.clone()).await.unwrap();
+        let replayed = turn.run(input.clone()).await.unwrap();
+
+        assert_eq!(model.requests().len(), 2, "one call and one repair, none on replay");
+        assert!(!made.replayed && replayed.replayed);
+        assert_eq!(
+            (replayed.value, replayed.receipts, replayed.repaired),
+            (made.value, made.receipts, made.repaired)
+        );
+        let key = TurnKey::new("suave/series-1", "slot-03", turn.input_digest(&input));
+        assert!(matches!(journal.claim(&key).await.unwrap(), TurnClaim::Completed(_)));
+    }
+
+    #[tokio::test]
+    async fn a_journaled_turn_with_other_input_is_refused_without_a_call() {
+        let journal: Arc<dyn TurnJournal> = Arc::new(crate::InMemoryTurnJournal::new());
+        let model = Scripted::new(&[VALID, VALID]);
+        let turn = journaled(model.clone(), journal);
+        turn.run(vec![Part::text_part("pass twelve")]).await.unwrap();
+
+        let error = turn.run(vec![Part::text_part("pass thirteen")]).await.unwrap_err();
+
+        assert_eq!(
+            (error.code, error.category),
+            (DECISION_TURN_DIGEST_MISMATCH_CODE, ErrorCategory::Conflict)
+        );
+        assert_eq!(error.details.metadata["turn"], "slot-03");
+        assert_eq!(model.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_recorded_as_final_and_replayed_without_a_call() {
+        let journal: Arc<dyn TurnJournal> = Arc::new(crate::InMemoryTurnJournal::new());
+        let model = Scripted::steps(vec![
+            Step::Reply("", Some(FinishReason::Refusal)),
+            Step::Reply(VALID, None),
+        ]);
+        let turn = journaled(model.clone(), journal);
+        let input = vec![Part::text_part("pass fourteen")];
+
+        let first = turn.run(input.clone()).await.unwrap_err();
+        let replayed = turn.run(input).await.unwrap_err();
+
+        assert_eq!(model.requests().len(), 1);
+        assert_eq!((first.code, replayed.code), ("model.refusal", "model.refusal"));
+        assert_eq!(replayed.category, ErrorCategory::Forbidden);
+        assert_eq!(replayed.details.metadata["replayed"], json!(true));
+        assert_eq!(
+            replayed.details.metadata[DECISION_TURN_RECEIPTS_KEY],
+            first.details.metadata[DECISION_TURN_RECEIPTS_KEY]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_with_an_unknown_outcome_leaves_the_turn_uncertain() {
+        let journal: Arc<dyn TurnJournal> = Arc::new(crate::InMemoryTurnJournal::new());
+        let dropped = AdkError::new(
+            ErrorComponent::Model,
+            ErrorCategory::Unavailable,
+            "model.connection_reset",
+            "the connection closed before a response",
+        );
+        let model = Scripted::steps(vec![Step::Fails(dropped), Step::Reply(VALID, None)]);
+        let turn = journaled(model.clone(), journal);
+        let input = vec![Part::text_part("pass fifteen")];
+
+        assert_eq!(turn.run(input.clone()).await.unwrap_err().code, "model.connection_reset");
+        let error = turn.run(input).await.unwrap_err();
+
+        assert_eq!(
+            (error.code, error.category),
+            (DECISION_TURN_UNCERTAIN_CODE, ErrorCategory::Conflict)
+        );
+        assert!(error.details.metadata.contains_key("since"));
+        assert_eq!(model.requests().len(), 1, "an uncertain turn is never sent again");
+    }
+
+    #[tokio::test]
+    async fn a_request_refused_before_any_call_releases_the_claim() {
+        let journal: Arc<dyn TurnJournal> = Arc::new(crate::InMemoryTurnJournal::new());
+        let limited = AdkError::new(
+            ErrorComponent::Model,
+            ErrorCategory::RateLimited,
+            "model.rate_limited",
+            "429",
+        );
+        let model = Scripted::steps(vec![Step::Fails(limited), Step::Reply(VALID, None)]);
+        let turn = journaled(model.clone(), journal);
+        let input = vec![Part::text_part("pass sixteen")];
+
+        assert_eq!(turn.run(input.clone()).await.unwrap_err().code, "model.rate_limited");
+        let made = turn.run(input).await.unwrap();
+
+        assert!(!made.replayed);
+        assert_eq!(model.requests().len(), 2, "the refused request did not happen, so it is sent");
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_turn_is_busy_within_its_lease_and_a_conflict_past_it() {
+        let clock = crate::ManualClock::new(chrono::Utc::now());
+        let journal: Arc<dyn TurnJournal> =
+            Arc::new(crate::InMemoryTurnJournal::new().with_clock(Arc::new(clock.clone())));
+        let model = Scripted::new(&[VALID]);
+        let turn = journaled(model.clone(), journal.clone());
+        let input = vec![Part::text_part("pass seventeen")];
+        let key = TurnKey::new("suave/series-1", "slot-03", turn.input_digest(&input));
+        assert_eq!(journal.claim(&key).await.unwrap(), TurnClaim::Fresh);
+
+        let busy = turn.run(input.clone()).await.unwrap_err();
+        assert_eq!(
+            (busy.code, busy.category),
+            (DECISION_TURN_IN_FLIGHT_CODE, ErrorCategory::Unavailable)
+        );
+
+        journal.release(&key).await.unwrap();
+        clock.set(chrono::Utc::now() - chrono::Duration::hours(1));
+        assert_eq!(journal.claim(&key).await.unwrap(), TurnClaim::Fresh);
+        let abandoned = turn.run(input).await.unwrap_err();
+        assert_eq!(
+            (abandoned.code, abandoned.category),
+            (DECISION_TURN_IN_FLIGHT_CODE, ErrorCategory::Conflict)
+        );
+        assert!(model.requests().is_empty(), "a claimed turn is never sent by another run");
+    }
+
+    #[tokio::test]
+    async fn an_unjournaled_turn_is_sent_every_run() {
+        let model = Scripted::new(&[VALID, VALID]);
+        let turn = DecisionTurn::<Review>::new(model.clone(), schemars::schema_for!(Review));
+        let input = vec![Part::text_part("pass eighteen")];
+        turn.run(input.clone()).await.unwrap();
+        assert!(!turn.run(input).await.unwrap().replayed);
+        assert_eq!(model.requests().len(), 2);
     }
 
     #[test]

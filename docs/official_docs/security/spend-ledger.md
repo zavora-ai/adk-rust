@@ -395,6 +395,52 @@ The payment tools reserve each checkout total at completion under the key
 `app / agent id / merchant_id`, commit it when the checkout completes, and release it when the
 checkout fails. See [Payments and Commerce](payments.md#payment-policies).
 
+## Budget tree
+
+A `BudgetLedger` (module `budget_tree`) caps a programme → batch → slot tree across processes.
+`BudgetPath::new(["suave", "series-1", "slot-03"])` names a node; `BudgetCeilings` puts a ceiling
+on any node, over its whole life or per day or month in an IANA time zone
+(`BudgetWindow::month_in("Africa/Nairobi")`; zones other than UTC need `adk-core`'s `cron`
+feature).
+
+| Step | Behaviour |
+|------|-----------|
+| `reserve(path, claim, worst_case)` | Holds the worst case — `worst_case_micro_usd` prices the prompt and `max_output_tokens` at the highest applicable rate, times `1 + retries` — against every node on the path at once, or fails with `budget.ceiling_exceeded` naming the node |
+| Create-only claims | A second `reserve` with the same claim returns the first hold, in whatever state it is, and holds nothing more |
+| `charge(hold, Charge::Known(micro_usd))` | Settles the hold; charging it again at the same amount does nothing, so a replay never charges twice |
+| `charge(hold, Charge::Uncertain)` | The provider was called and the outcome is unknown: the hold keeps counting past `DEFAULT_RESERVATION_TTL` until reconciliation settles it; it is never released to make room |
+| `reconcile(statement)` | Matches `StatementLine`s to holds by request ID (`BudgetHold::with_request_id`, `with_receipts`), else by claim; matches charged holds, settles uncertain ones at the billed amount, and reports unexplained lines and still-unsettled holds; `ReconcileReport::unexplained_micro_usd` sums the difference |
+
+A held reservation that is never charged stops counting after its time to live, as a spend
+reservation does. `SpendMirroredBudgetLedger` also holds every reservation in a `SpendLedger`
+under one `SpendKey`, so run budgets, spend limits and the developer panel see the same spend.
+`InMemoryBudgetLedger` is process-local; `adk_session::SqliteBudgetLedger` and
+`adk_session::PostgresBudgetLedger` hold budgets across processes, and every backend passes
+`adk_core::budget_ledger_conformance_tests!`.
+
+```rust
+use adk_core::{
+    BudgetCeilings, BudgetLedger, BudgetPath, BudgetWindow, Charge, InMemoryBudgetLedger,
+    worst_case_micro_usd,
+};
+
+#[tokio::main]
+async fn main() -> adk_core::Result<()> {
+    let programme = BudgetPath::new(["suave"])?;
+    let batch = programme.child("series-1")?;
+    let ledger = InMemoryBudgetLedger::new(
+        BudgetCeilings::new()
+            .ceiling_per(programme.clone(), 300_000_000, BudgetWindow::month_in("UTC"))
+            .ceiling(batch.clone(), 20_000_000),
+    );
+
+    let worst_case = worst_case_micro_usd(12_000, 4_000, 3_000_000, 15_000_000, 2);
+    let hold = ledger.reserve(&batch.child("slot-03")?, "series-1/slot-03", worst_case).await?;
+    ledger.charge(hold.with_request_id("req_7f2"), Charge::Known(41_250)).await?;
+    Ok(())
+}
+```
+
 ## Error codes
 
 | Code | Category | Meaning |
@@ -403,3 +449,9 @@ checkout fails. See [Payments and Commerce](payments.md#payment-policies).
 | `spend.ledger_unavailable` | `Unavailable` | The backing store failed; nothing was reserved |
 | `spend.unknown_reservation` | `NotFound` | The reservation was never taken or was already settled |
 | `spend.amount_too_large` | `InvalidInput` | The amount does not fit the ledger's storage |
+| `budget.ceiling_exceeded` | `ResourceExhausted` | A budget-tree reservation would take a node past its ceiling; the details carry the node, ceiling, used and requested amounts |
+| `budget.claim_conflict` | `Conflict` | The claim is held at another path |
+| `budget.already_charged` | `Conflict` | The hold is charged at another amount; reconcile to correct it |
+| `budget.unknown_claim` | `NotFound` | No hold has the claim |
+| `budget.invalid_path`, `budget.time_zone` | `InvalidInput` | A path segment is empty or holds a control character; a window's time zone is unknown or needs the `cron` feature |
+| `budget.ledger_unavailable` | `Unavailable` | The budget ledger's store failed; nothing was reserved |

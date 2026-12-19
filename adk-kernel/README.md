@@ -346,7 +346,7 @@ approved by mounting it (spec 3.2 §7.7, K-I13, K-I14):
 
 | Piece | Behaviour |
 |---|---|
-| `DriverManifest`, `EffectClass` | Command, environment, partitions, sandbox, restart policy, and each tool's effect class; unknown tools are `other`; a workspace's manifest may only restrict (`restrict_with`, `load_manifests`) |
+| `DriverManifest`, `EffectClass` | Command, environment, partitions, sandbox, restart policy, and each tool's effect class; unknown tools are `other`; a workspace's manifest may only restrict (`restrict_with`, `load_manifests`). `EffectClass` is `adk_core::EffectClass`, re-exported |
 | Launcher | `sandbox = "os"` runs the server through `adk_sandbox::sandbox::sandboxed_command`, else records `Unsandboxed { reason }`; the environment is cleared to an allowlist; each `secret://` value is minted by the `CredentialBroker` into a `0600` file named by `<NAME>_FILE` |
 | Supervision | One `McpServerManager` per driver; its status channel becomes `KernelEvent::Driver` and `kernel.driver.*` records; crashes restart with backoff; the driver runs in a Job Object on Windows, and leads a session and process group of its own on macOS and Linux, that ends its whole process tree with it, recorded as `DriverRecord::process_tree` |
 | Pinning | The first listing after approval pins each tool's declaration digest; a differing one is stale: `NeedsReapproval`, the harness's rules pinned to it stop matching, `DriverPolicy` asks before every call; `reapprove` pins the new declarations and moves the re-approving person's rules |
