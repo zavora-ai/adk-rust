@@ -86,7 +86,8 @@ fn system_one_answers() -> Value {
                 "probabilities": { "0": 0.2, "1": 0.7, "2": 0.1 },
                 "confidence": 0.27
             },
-            "screen": { "type": "box", "box": [10, 20, 110, 60], "confidence": 0.8 }
+            "screen": { "type": "box", "box": [10, 20, 110, 60], "confidence": 0.8 },
+            "advice": { "type": "refusal" }
         },
         "usage": { "input_tokens": 120, "output_tokens": 0 }
     })
@@ -130,6 +131,14 @@ impl DecisionModelHarness for SystemOneHarness {
 
     fn answered_request(&self) -> DecisionRequest {
         ticket_request(SYSTEM_ONE_MODEL).with_question(screen_question())
+    }
+
+    fn provider_refusal_request(&self) -> Option<DecisionRequest> {
+        Some(ticket_request(SYSTEM_ONE_MODEL).with_question(NamedQuestion::new(
+            "advice",
+            "Should the customer stop paying?",
+            QuestionKind::binary(),
+        )))
     }
 
     async fn requests_sent(&self) -> Option<usize> {

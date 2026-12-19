@@ -413,9 +413,11 @@ impl DecisionRouter {
         }
         let last = routes.len().saturating_sub(1);
         let escalate = |index: usize| (index + 1).min(last);
-        // Only a choice over every route names one; any other answer is no answer.
+        // Only a normalised choice over every route names one; any other answer is no answer.
         let route_of = |answer: &Answer| match answer {
-            Answer::Choice { probabilities, .. } if probabilities.len() == routes.len() => {
+            Answer::Choice { probabilities, .. }
+                if probabilities.len() == routes.len() && answer.is_normalized() =>
+            {
                 answer.most_likely()
             }
             _ => {
@@ -1248,8 +1250,15 @@ mod tests {
             Reply::Status(AnswerStatus::unavailable("down")),
             Reply::Blocked,
             Reply::Missing,
-            // A choice over one route of three, a score, and a binary answer.
+            // A choice over one route of three, one that is not normalised, a score, and a
+            // binary answer.
             confident(Answer::choice(vec![1.0]).unwrap()),
+            confident(
+                serde_json::from_value(json!({
+                    "type": "choice", "value": { "probabilities": [0.9, 0.2, 0.2] }
+                }))
+                .unwrap(),
+            ),
             confident(Answer::score(vec![1.0, 0.0, 0.0]).unwrap()),
             confident(Answer::binary(1.0).unwrap()),
             Reply::Status(AnswerStatus::unsure(
