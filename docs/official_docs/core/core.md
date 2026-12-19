@@ -793,10 +793,6 @@ value, one `Receipt` per call, how many repairs it took, and whether it was repl
 with schemars 1.x, whose `Schema` converts into a `Value`, or a `Value` written by hand. With
 schemars 0.8, pass `serde_json::to_value(schemars::schema_for!(T))?`.
 
-> **Note:** Passing `schemars::schema_for!(T)` directly needs schemars 1.x, whose `Schema`
-> converts into a `serde_json::Value`. With schemars 0.8, pass
-> `serde_json::to_value(schemars::schema_for!(T))?`.
-
 | Step | Behaviour |
 |------|-----------|
 | Request | The instruction (`with_instruction`) as a `system` content, the input parts as one `user` content, and the schema as `GenerateContentConfig::response_schema`; `with_config` sets the rest of the generation settings |
