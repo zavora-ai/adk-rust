@@ -71,6 +71,9 @@ muse-realtime = ["muse", "dep:tokio-tungstenite", "tokio/rt"]
 openrouter = ["dep:reqwest"]
 bedrock = ["dep:aws-sdk-bedrockruntime", "dep:aws-config", "dep:aws-smithy-types"]
 azure-ai = ["dep:reqwest"]
+# Decision backends: System One servers, vLLM `/v1/decisions`, and a logprob readout over any
+# OpenAI-compatible chat endpoint.
+systemone = ["dep:reqwest"]
 all-providers = ["gemini", "openai", "anthropic", "deepseek", "ollama", "groq", "muse", "openrouter", "opencode", "bedrock", "azure-ai"]
 
 [dev-dependencies]

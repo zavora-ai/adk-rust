@@ -354,6 +354,8 @@
 4 adk-model muse-responses
 # Muse realtime transcription over the realtime WebSocket.
 4 adk-model muse-realtime
+# System One, vLLM decisions and logprob decision backends, and their conformance suites.
+4 adk-model systemone
 # The Responses WebSocket transport, which must send the body HTTP sends.
 4 adk-model openai-ws
 4 adk-skill vertex-skill-registry

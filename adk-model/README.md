@@ -813,6 +813,39 @@ fn main() {
 }
 ```
 
+## Decision backends
+
+The `systemone` feature adds three `adk_core::DecisionModel` backends, each checked against its
+`DecisionProfile` before sending and metered with a receipt. See
+[System One, vLLM and Logprob Decision Backends](../docs/official_docs/models/systemone.md).
+
+| Backend | Endpoint | Readout |
+|---------|----------|---------|
+| `SystemOneDecisionModel::new` | System One `POST /v1/systemone`: state, positional images, questions keyed by name | `Native`, normalised-entropy confidence |
+| `SystemOneDecisionModel::vllm_decisions` | vLLM's text-only `POST /v1/decisions`; a `refusal` answer is `Refused`, HTTP 501 leaves every question `Unavailable` | `LogprobReadout`, normalised-entropy confidence |
+| `LogprobDecisionModel` | Any OpenAI-compatible chat endpoint with `top_logprobs`, one call per question; labels sharing a first token fail with `LOGPROB_LABEL_TOKENS_CODE` | `LogprobReadout`, softmax over the option labels |
+
+```rust,no_run
+use adk_core::{DecisionModel, DecisionRequest, NamedQuestion, Part, QuestionKind};
+use adk_model::SystemOneDecisionModel;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = SystemOneDecisionModel::new("http://localhost:8000/v1", "jev-1.16")?;
+    let request = DecisionRequest::new("")
+        .with_state(Part::text_part("The export button does nothing since the update."))
+        .with_question(NamedQuestion::new("bug", "Is a bug reported?", QuestionKind::binary()))
+        .with_question(NamedQuestion::new(
+            "team",
+            "Which team should answer?",
+            QuestionKind::choice(["billing", "support"]),
+        ));
+    let response = model.decide(request).await?;
+    assert_eq!(response.answers.len(), 2);
+    Ok(())
+}
+```
+
 ## Test doubles
 
 `ScriptedLlm` answers each call with the next `ScriptedResponse` (text, function calls, streamed
@@ -857,6 +890,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `opencode` | `OpenCodeClient` (implies `openai`, `anthropic`, `gemini`) |
 | `bedrock` | `BedrockClient` |
 | `azure-ai` | `AzureAIClient` |
+| `systemone` | `SystemOneDecisionModel` (System One, vLLM `/v1/decisions`) and `LogprobDecisionModel`, decision backends |
 | `all-providers` | `gemini`, `openai`, `anthropic`, `deepseek`, `ollama`, `groq`, `muse`, `openrouter`, `opencode`, `bedrock`, `azure-ai` |
 
 The `openai` feature turns on `async-openai`'s `byot` feature. An application that also calls
