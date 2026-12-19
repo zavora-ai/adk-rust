@@ -130,7 +130,8 @@ control. No client turns it into a forced tool call.
 | `OpenAIClient`, `AzureOpenAIClient`, `OpenAICompatible` | strict `response_format` (`json_schema`) on Chat Completions; `text.format` on the Responses API |
 | `AnthropicClient` | `output_config.format` (`json_schema`): every object closed with `additionalProperties: false`, numeric and length bounds dropped; a schema with an open map is not sent |
 | `GroqClient`, `AzureAIClient` | `response_format` (`json_schema`) |
-| `OpenRouterClient`, `MuseClient` | `response_format` (`json_schema`) |
+| `OpenRouterClient` | `response_format` (`json_schema`) |
+| `MuseClient` | `response_format` (`json_schema`) on Chat Completions; `text.format` in Responses mode. Every object is closed with `additionalProperties: false`; `strict` is `true` only when every object lists all its properties in `required`, and `false` otherwise, which Meta still constrains the output to |
 | `DeepSeekClient` | `response_format` `json_object`; the schema joins the prompt as a system message unless the prompt already mentions JSON |
 | `OllamaModel` | `format` |
 | `BedrockClient`, `MistralRsModel` | not sent; the prompt asks for the format and the caller validates the reply |
@@ -793,11 +794,17 @@ Spark reasoning counts toward `max_tokens`, so the client raises smaller output 
 to 1,024 (`MUSE_MIN_MAX_TOKENS`) instead of returning empty `length` responses, and
 maps `GenerateContentConfig::effort` to the API's `reasoning_effort`.
 
+Settings Meta's Chat Completions rejects fail with `model.unsupported_config` before any
+request is sent: stop sequences, `frequency_penalty`, `presence_penalty`, `top_logprobs`, and
+an `extensions["muse"]` `tool_choice` other than `"auto"`. `seed` is sent. A `response_schema`
+with an optional property, at any depth, is sent with `strict: false`; its `required` lists are
+sent as given.
+
 ### Beyond Chat Completions
 
 | Client | Endpoint | Covers |
 |--------|----------|--------|
-| `MuseClient` | `/chat/completions` | Native image/audio/video/file parts, strict `response_format` from `response_schema`, `prompt_cache_key`/`tool_choice` via `extensions["muse"]` |
+| `MuseClient` | `/chat/completions` | Native image/audio/video/file parts, `response_format` from `response_schema`, `prompt_cache_key`, `prompt_cache_retention`, `parallel_tool_calls` and `tool_choice` (`"auto"` only) via `extensions["muse"]` |
 | `MuseResponsesClient` | `/responses` (+get/delete/cancel/input_tokens) | Stateful turns: `previous_response_id`, `store`, `background` — the only cross-turn reasoning carrier |
 | `MuseImagesClient` | `/images/generations`, `/images/edits` | `muse-image-1.0` ($0.01/image) |
 | `MuseFilesClient` | `/files` CRUD + content | Uploads to 1GiB, referenced by `input_file` parts |
@@ -887,7 +894,9 @@ fn responses_client(api_key: &str) -> adk_core::Result<(MuseClient, GenerateCont
 
 Settings the Meta Responses API rejects fail with `model.unsupported_config` before any request
 is sent: `background` with streaming, `top_logprobs`, reasoning effort `none`,
-`reasoning.encrypted_content` with `previous_response_id`, stop sequences, penalties and `seed`.
+`reasoning.encrypted_content` with `previous_response_id`, stop sequences, penalties, `seed`, and
+a `tool_choice` other than `"auto"`. A `response_schema` reaches `text.format` under the same
+strict rule as on Chat Completions.
 Output caps under 1,024 tokens are raised to `MUSE_MIN_MAX_TOKENS`, as on Chat Completions. An
 `extensions["openai"]` namespace is not sent to Meta.
 

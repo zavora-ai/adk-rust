@@ -164,7 +164,7 @@ pub struct JsonSchema {
     pub name: String,
     /// The JSON Schema.
     pub schema: Value,
-    /// Strict conformance.
+    /// Strict conformance, set only when every object lists all its properties in `required`.
     pub strict: bool,
 }
 
@@ -185,23 +185,16 @@ pub struct ChatCompletionRequest {
     pub stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<Tool>>,
-    /// Stop sequences.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stop: Option<Vec<String>>,
-    /// Sampling seed.
+    /// Sampling seed. Stop sequences and penalties have no field: the API rejects them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frequency_penalty: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub presence_penalty: Option<f32>,
     /// Reasoning effort the API accepts OpenAI-style (`low`, `medium`, `high`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     /// Structured output format.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_format: Option<ResponseFormat>,
-    /// Tool choice (`auto`, `none`, `required`, or a function object).
+    /// Tool choice; the API accepts only `auto`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<Value>,
     /// Whether tools may be called in parallel.
