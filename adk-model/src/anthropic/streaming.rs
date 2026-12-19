@@ -1,6 +1,7 @@
 //! Adapt native SSE events without rebuilding the SDK's message accumulator.
 
-use super::{client::convert_anthropic_error, convert};
+use super::client::{ErrorClass, classify_anthropic_error, convert_anthropic_error};
+use super::convert;
 use adk_anthropic::{
     AccumulatingStream, ContentBlock, ContentBlockDelta, MessageStreamEvent, ToolUseBlock,
 };
@@ -43,17 +44,27 @@ where
                     Err(convert_anthropic_error(error))?
                 }
                 Err(error) => {
-                    let error = super::client::to_anthropic_api_error(&error);
-                    if let Some(request_id) = &error.request_id {
-                        Span::current().record("anthropic.request_id", request_id.as_str());
-                    }
-                    // The message can echo the request, so only the content-free part is logged.
-                    tracing::error!(
-                        error.type_ = %error.error_type,
-                        error.status_code = error.status_code,
-                        "anthropic stream error"
-                    );
-                    yield convert::from_stream_error(&error.error_type, &error.message);
+                    let (code, message) = match classify_anthropic_error(&error) {
+                        ErrorClass::Http(error) => {
+                            if let Some(request_id) = &error.request_id {
+                                Span::current().record("anthropic.request_id", request_id.as_str());
+                            }
+                            // The message can echo the request, so only the content-free part
+                            // is logged.
+                            tracing::error!(
+                                error.type_ = %error.error_type,
+                                error.status_code = error.status_code,
+                                "anthropic stream error"
+                            );
+                            (error.error_type, error.message)
+                        }
+                        // A transport, decode or stream failure reports its own code.
+                        ErrorClass::Local { .. } => {
+                            let error = convert_anthropic_error(error);
+                            (error.code.to_string(), error.message)
+                        }
+                    };
+                    yield convert::from_stream_error(&code, &message);
                     return;
                 }
             };

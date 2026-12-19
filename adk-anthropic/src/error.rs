@@ -304,34 +304,48 @@ impl Error {
         Error::ToDo { message: message.into() }
     }
 
-    /// Returns true if this error is related to authentication.
+    /// Returns true if this error is related to authentication: `Authentication`, or
+    /// `Api` with status 401.
     pub fn is_authentication(&self) -> bool {
-        matches!(self, Error::Authentication { .. })
+        matches!(self, Error::Authentication { .. } | Error::Api { status_code: 401, .. })
     }
 
-    /// Returns true if this error is related to permissions.
+    /// Returns true if this error is related to permissions: `Permission`, or `Api` with
+    /// status 403.
     pub fn is_permission(&self) -> bool {
-        matches!(self, Error::Permission { .. })
+        matches!(self, Error::Permission { .. } | Error::Api { status_code: 403, .. })
     }
 
-    /// Returns true if this error is a "not found" error.
+    /// Returns true if this error is a "not found" error: `NotFound`, or `Api` with
+    /// status 404.
     pub fn is_not_found(&self) -> bool {
-        matches!(self, Error::NotFound { .. })
+        matches!(self, Error::NotFound { .. } | Error::Api { status_code: 404, .. })
     }
 
-    /// Returns true if this error is related to rate limiting.
+    /// Returns true if this error is related to rate limiting: `RateLimit`, or `Api` with
+    /// status 429 or 529.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_anthropic::Error;
+    ///
+    /// assert!(Error::rate_limit("Busy", None).is_rate_limit());
+    /// let detailed = Error::api(429, Some("rate_limit_error".into()), "Busy".into(), None);
+    /// assert!(detailed.is_rate_limit());
+    /// ```
     pub fn is_rate_limit(&self) -> bool {
-        matches!(self, Error::RateLimit { .. })
+        matches!(self, Error::RateLimit { .. } | Error::Api { status_code: 429 | 529, .. })
     }
 
-    /// Returns true if this error is a bad request.
+    /// Returns true if this error is a bad request: `BadRequest`, or `Api` with status 400.
     pub fn is_bad_request(&self) -> bool {
-        matches!(self, Error::BadRequest { .. })
+        matches!(self, Error::BadRequest { .. } | Error::Api { status_code: 400, .. })
     }
 
-    /// Returns true if this error is a timeout.
+    /// Returns true if this error is a timeout: `Timeout`, or `Api` with status 408.
     pub fn is_timeout(&self) -> bool {
-        matches!(self, Error::Timeout { .. })
+        matches!(self, Error::Timeout { .. } | Error::Api { status_code: 408, .. })
     }
 
     /// Returns true if this error is an abort.
@@ -344,9 +358,15 @@ impl Error {
         matches!(self, Error::Connection { .. })
     }
 
-    /// Returns true if this error is a server error.
+    /// Returns true if this error is a server error: `InternalServer`,
+    /// `ServiceUnavailable`, or `Api` with status 500, 502, 503 or 504.
     pub fn is_server_error(&self) -> bool {
-        matches!(self, Error::InternalServer { .. } | Error::ServiceUnavailable { .. })
+        matches!(
+            self,
+            Error::InternalServer { .. }
+                | Error::ServiceUnavailable { .. }
+                | Error::Api { status_code: 500 | 502..=504, .. }
+        )
     }
 
     /// Returns true if this error is retryable.
