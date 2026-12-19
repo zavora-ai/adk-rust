@@ -354,6 +354,8 @@
 4 adk-model muse-responses
 # Muse realtime transcription over the realtime WebSocket.
 4 adk-model muse-realtime
+# The Responses WebSocket transport, which must send the body HTTP sends.
+4 adk-model openai-ws
 4 adk-skill vertex-skill-registry
 # adk-gemini's Vertex AI backend and its location-to-host table: the workspace build leaves
 # `vertex` off, so no other job runs these tests.

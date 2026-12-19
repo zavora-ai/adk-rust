@@ -4,7 +4,10 @@
 pub(super) mod parse;
 #[path = "responses_wire.rs"]
 pub(super) mod wire;
-use super::config::{OpenAIReasoningEffort, OpenAIResponsesConfig, ReasoningSummary};
+use super::config::{
+    OpenAIReasoningEffort, OpenAIResponsesConfig, PromptCacheRetention, ReasoningSummary,
+    ServiceTier,
+};
 use super::responses_convert;
 use super::responses_stream::StreamState;
 use super::{responses_errors, responses_lines};
@@ -42,6 +45,10 @@ pub struct OpenAIResponsesClient {
     model: String,
     reasoning_effort: Option<OpenAIReasoningEffort>,
     reasoning_summary: Option<ReasoningSummary>,
+    /// Service tier sent when a request's `openai` extension names none.
+    service_tier: Option<ServiceTier>,
+    /// Prompt cache retention sent when a request's `openai` extension names none.
+    prompt_cache_retention: Option<PromptCacheRetention>,
     retry_config: RetryConfig,
     /// HTTP client for direct API calls (compaction, polling, etc.).
     http: reqwest::Client,
@@ -159,6 +166,8 @@ impl OpenAIResponsesClient {
             model: config.model,
             reasoning_effort,
             reasoning_summary: config.reasoning_summary,
+            service_tier: config.service_tier,
+            prompt_cache_retention: config.prompt_cache_retention,
             retry_config: RetryConfig::default(),
             http,
             transport,
@@ -445,6 +454,18 @@ impl OpenAIResponsesClient {
         &self.base_url
     }
 
+    /// The settings every request this client builds starts from, under the capability rows of
+    /// the provider that bills it.
+    pub(super) fn request_defaults(&self) -> responses_convert::RequestDefaults<'_> {
+        responses_convert::RequestDefaults {
+            provider: self.provider_name.as_deref().unwrap_or("openai"),
+            reasoning_effort: self.reasoning_effort,
+            reasoning_summary: self.reasoning_summary,
+            service_tier: self.service_tier,
+            prompt_cache_retention: self.prompt_cache_retention,
+        }
+    }
+
     /// Whether Open Responses mode is enabled.
     ///
     /// When `true`, the client relaxes strict OpenAI field validation for
@@ -535,16 +556,12 @@ fn with_transport(
                         // Placeholders become the JSON they carry before an adapter sees the body.
                         let spliced = wire::splice_raw(&mut value);
                         let customized = spliced || uses_max_reasoning || adapter.is_some();
-                        if uses_max_reasoning {
-                            set_max_reasoning_effort(&mut value)?;
-                        }
-                        if let Some(adapter) = adapter {
-                            adapter(&mut value, request.headers_mut()).map_err(|_| {
-                                OpenAIError::InvalidArgument(
-                                    "Responses request customization failed".into(),
-                                )
-                            })?;
-                        }
+                        customize_body(
+                            &mut value,
+                            uses_max_reasoning,
+                            adapter.as_ref(),
+                            request.headers_mut(),
+                        )?;
                         streaming.store(
                             value.get("stream").and_then(serde_json::Value::as_bool) == Some(true),
                             std::sync::atomic::Ordering::Relaxed,
@@ -957,7 +974,28 @@ fn add_open_responses_defaults(value: &mut serde_json::Value, message_status: &s
     }
 }
 
-fn set_max_reasoning_effort(
+/// Edits a generation body as every transport sends it: `max` effort restored from the SDK's
+/// `xhigh`, then the request adapter. HTTP runs it on each attempt, the WebSocket once.
+fn customize_body(
+    value: &mut serde_json::Value,
+    uses_max_reasoning: bool,
+    adapter: Option<&super::RequestAdapter>,
+    headers: &mut reqwest::header::HeaderMap,
+) -> Result<(), async_openai::error::OpenAIError> {
+    if uses_max_reasoning {
+        set_max_reasoning_effort(value)?;
+    }
+    if let Some(adapter) = adapter {
+        adapter(value, headers).map_err(|_| {
+            async_openai::error::OpenAIError::InvalidArgument(
+                "Responses request customization failed".into(),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) fn set_max_reasoning_effort(
     value: &mut serde_json::Value,
 ) -> Result<(), async_openai::error::OpenAIError> {
     let reasoning =
@@ -1134,21 +1172,32 @@ impl OpenAIResponsesClient {
         // Responses are priced under the provider that bills them.
         let billed_by = self.provider_name.as_deref().unwrap_or("openai");
 
-        let create_request = responses_convert::build_create_response(
+        let create_request = responses_convert::build_create_response_with(
             &self.model,
             &request,
-            self.reasoning_effort,
-            self.reasoning_summary,
+            &self.request_defaults(),
         )?;
+        let background = create_request.background == Some(true);
+        let mut body = responses_convert::request_body(&create_request, &request)?;
 
         let native_tools = responses_convert::request_uses_native_tools(&request);
 
         #[cfg(feature = "openai-ws")]
         if stream
-            && create_request.background != Some(true)
+            && !background
             && let Some(websocket) = &self.websocket
         {
-            match websocket.send_request(create_request.clone()).await {
+            // The WebSocket frame carries the body HTTP would send; its headers were fixed at
+            // the handshake, so header edits by the adapter do not apply.
+            let mut frame = body.clone();
+            customize_body(
+                &mut frame,
+                matches!(self.reasoning_effort, Some(OpenAIReasoningEffort::Max)),
+                self.adapter.as_ref(),
+                &mut self.default_headers.clone(),
+            )
+            .map_err(map_openai_error)?;
+            match websocket.send_body(frame).await {
                 Ok(response_stream) => {
                     return Ok(crate::usage_tracking::with_priced_usage_tracking(
                         response_stream,
@@ -1175,8 +1224,7 @@ impl OpenAIResponsesClient {
             // Explicitly set stream=true — async-openai's create_stream() does NOT
             // set this field automatically, causing the server to return JSON instead
             // of text/event-stream, which triggers an InvalidContentType error.
-            let mut create_request = create_request;
-            create_request.stream = Some(true);
+            body["stream"] = serde_json::Value::Bool(true);
 
             let idle_timeout = Arc::new(AtomicBool::new(false));
             let event_stream = STREAM_IDLE_TIMEOUT
@@ -1184,7 +1232,7 @@ impl OpenAIResponsesClient {
                     idle_timeout.clone(),
                     execute_with_retry(&self.retry_config, is_retryable_model_error, || {
                         let client = self.client.clone();
-                        let request = create_request.clone();
+                        let request = body.clone();
                         async move {
                             client
                                 .responses()
@@ -1248,7 +1296,7 @@ impl OpenAIResponsesClient {
             // Non-streaming path
             let client = self.client.clone();
             let retry_config = self.retry_config.clone();
-            let background = create_request.background == Some(true);
+            body["stream"] = serde_json::Value::Bool(false);
 
             let response_stream = try_stream! {
                 let response = execute_with_retry(
@@ -1256,8 +1304,7 @@ impl OpenAIResponsesClient {
                     is_retryable_model_error,
                     || {
                         let client = client.clone();
-                        let mut req = create_request.clone();
-                        req.stream = Some(false);
+                        let req = body.clone();
                         async move {
                             client
                                 .responses()

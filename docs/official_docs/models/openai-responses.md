@@ -160,8 +160,9 @@ fn configs() -> [OpenAIResponsesConfig; 3] {
 }
 ```
 
-`with_service_tier`, `with_prompt_cache_retention`, and `with_open_responses_mode` (for
-Open Responses servers) are also available.
+`with_service_tier` and `with_prompt_cache_retention` set the `service_tier` and
+`prompt_cache_retention` every request sends; a request's `openai` extension that names its
+own value wins. `with_open_responses_mode` (for Open Responses servers) is also available.
 
 `OpenAIResponsesClient::with_provider_name` names the provider behind an Open Responses
 endpoint: the name replaces `openai-responses` on the telemetry span, in the spend bound and
@@ -246,7 +247,22 @@ fn build(api_key: String) -> Result<OpenAIResponsesClient, adk_core::AdkError> {
 }
 ```
 
-The client does not follow HTTP redirects on generation requests.
+The client does not follow HTTP redirects on generation requests. A request sent over the
+[WebSocket transport](#websocket-transport) runs the adapter once on the same body; the handshake
+fixed the connection's headers, so header edits do not apply there.
+
+### Request Shaping by Model
+
+The client shapes each request by the model's row in the capability table
+(`adk_model::catalog::capabilities`), so one agent configuration works across the GPT-6 line:
+
+| Row field | Request |
+|-----------|---------|
+| `rejects` lists `Temperature` or `TopP` (`gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`) | `temperature` and `top_p` are left out, logged at debug level |
+| `cached_instructions` is `Unsupported` (`gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`) | System text goes first in `input` as a `developer` message, inside the cached prefix, instead of in `instructions`, which these models append after the input and bill uncached. A request chained with `previous_response_id` or `conversation_id` keeps `instructions` |
+| `message_phases` is `Supported` (GPT-6 and GPT-5.6) | Assistant text replayed from history carries `"phase": "final_answer"`; commentary already replays as its own item with `"phase": "commentary"` |
+
+A model without a row is sent the request unchanged.
 
 ### Response Header Observers
 
@@ -393,7 +409,9 @@ fn build(model: Arc<dyn Llm>) -> anyhow::Result<LlmAgent> {
 
 The `openai` extension also takes `previous_response_id`, `store`, `include`,
 `max_tool_calls`, `background`, `conversation_id`, `prompt_id`, `prompt_cache_retention`,
-`service_tier`, and `built_in_tools`.
+`service_tier`, `built_in_tools`, `webhook_url` (sent as `metadata.webhook_url`, a tag the
+response echoes), and the [server-side compaction](#compaction) keys `auto_compaction` and
+`compact_threshold`.
 
 ### Built-In Tools
 
@@ -800,6 +818,55 @@ async fn stop(client: &OpenAIResponsesClient, response_id: &str) -> anyhow::Resu
 |--------|---------|---------|
 | `poll_response` | `GET /responses/{id}` | A completed or incomplete response converted like any other; for `queued` and `in_progress`, a response with `response_id` and `status` in `provider_metadata["openai"]` and no content; for `failed`, `error_code` and `error_message` set |
 | `cancel_response` | `POST /responses/{id}/cancel` | A response with `status: "cancelled"` in `provider_metadata`; an error when the response is not a background response or already finished |
+
+---
+
+## Compaction
+
+([Compaction guide](https://developers.openai.com/api/docs/guides/compaction))
+
+**Server-side.** `auto_compaction: true` in the `openai` extension sends
+`context_management: [{"type": "compaction"}]`, and the server compacts the context once it
+crosses the threshold. `compact_threshold` sets that threshold in tokens (at least 1,000;
+anything else fails with `model.openai_responses.invalid_compact_threshold`) and, on its own,
+also turns compaction on. `auto_compaction: false` turns it off whatever the threshold.
+
+**Standalone.** `compact_history` sends a conversation to `POST /responses/compact` and returns
+a `CompactedHistory`: the shorter window that replaces it. The request is built as the
+generation request would be — history, system text, tools, reasoning, service tier and cache
+retention — keeping the fields the endpoint accepts. The window's user messages come back as
+user turns and every other item, the encrypted `compaction` item among them, as
+[opaque items](#output-items-and-replay) of a model turn, which replay as received. The next
+request sends the window unpruned, without `previous_response_id`: the compaction ID is not a
+response ID.
+
+```rust
+use adk_core::{Content, LlmRequest};
+use adk_model::openai::OpenAIResponsesClient;
+
+async fn compact(
+    client: &OpenAIResponsesClient,
+    history: Vec<Content>,
+) -> anyhow::Result<Vec<Content>> {
+    let window = client.compact_history(&LlmRequest::new("gpt-6.3-astra", history)).await?;
+    let mut next = window.contents;
+    next.push(Content::new("user").with_text("Now write the announcement."));
+    Ok(next)
+}
+```
+
+`compact_response(response_id)` compacts a stored conversation the same way, by
+`previous_response_id`. Its response holds the window's model turn, the compaction ID in
+`provider_metadata["openai"]["compaction_id"]`, and the pass's usage.
+
+| Outcome | Result |
+|---------|--------|
+| The stored conversation does not exist | `model.openai_responses.compaction_not_found`, `NotFound` |
+| Any other refusal | `model.openai_responses.compaction_failed`, categorized by the HTTP status |
+| A body that is not a compaction object | `model.openai_responses.parse`, `Internal` |
+
+Compaction is billed. Neither method runs inside an agent run, so neither is metered by a run
+budget or spend ledger ([Spend Ledger](../security/spend-ledger.md)).
 
 ---
 

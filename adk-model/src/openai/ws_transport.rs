@@ -12,7 +12,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use adk_core::{AdkError, ErrorCategory, ErrorComponent, LlmResponseStream, RetryHint};
-use async_openai::types::responses::{CreateResponse, Tool};
+use async_openai::types::responses::CreateResponse;
 use async_stream::try_stream;
 use futures::{FutureExt, SinkExt, StreamExt};
 use serde_json::Value;
@@ -404,10 +404,23 @@ impl WsTransport {
         &self,
         request: CreateResponse,
     ) -> Result<LlmResponseStream, AdkError> {
-        let native_tools = request.tools.iter().flatten().any(|tool| {
-            wire::is_raw_tool(tool) || !matches!(tool, Tool::Function(_) | Tool::Custom(_))
+        let body = serde_json::to_value(&request)
+            .map_err(|e| serialize_error(format!("Failed to serialize WebSocket request: {e}")))?;
+        self.send_body(body).await
+    }
+
+    /// Sends a generation request body, as the HTTP transport would post it, as a
+    /// `response.create` event; see [`send_request`](Self::send_request).
+    pub(crate) async fn send_body(&self, mut body: Value) -> Result<LlmResponseStream, AdkError> {
+        let frame = create_event(&mut body)?;
+        // Hosted tools are any but function and custom tools, verbatim ones included.
+        let native_tools = body.get("tools").and_then(Value::as_array).is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                !matches!(tool.get("type").and_then(Value::as_str), Some("function" | "custom"))
+            })
         });
-        let frame = create_event(&request)?;
+        let previous_response =
+            body.get("previous_response_id").and_then(Value::as_str).map(str::to_owned);
 
         let permit = tokio::time::timeout(
             self.acquire_timeout,
@@ -417,7 +430,7 @@ impl WsTransport {
         .map_err(|_| pool_timeout())?
         .map_err(|_| pool_timeout())?;
         let mut lease = Lease { socket: None, pool: Arc::clone(&self.pool), _permit: permit };
-        while let Some(mut socket) = self.pool.take(request.previous_response_id.as_deref()) {
+        while let Some(mut socket) = self.pool.take(previous_response.as_deref()) {
             if idle_and_open(&mut socket) {
                 lease.socket = Some(socket);
                 break;
@@ -519,20 +532,20 @@ impl WsTransport {
     }
 }
 
-/// Serializes a request as a WebSocket-mode `response.create` event.
-fn create_event(request: &CreateResponse) -> Result<String, AdkError> {
-    let serialize_error = |message: String| {
-        AdkError::new(
-            ErrorComponent::Model,
-            ErrorCategory::Internal,
-            "model.openai_responses.ws_serialize",
-            message,
-        )
-        .with_provider("openai-responses")
-    };
-    let mut event = serde_json::to_value(request)
-        .map_err(|e| serialize_error(format!("Failed to serialize WebSocket request: {e}")))?;
-    wire::splice_raw(&mut event);
+fn serialize_error(message: String) -> AdkError {
+    AdkError::new(
+        ErrorComponent::Model,
+        ErrorCategory::Internal,
+        "model.openai_responses.ws_serialize",
+        message,
+    )
+    .with_provider("openai-responses")
+}
+
+/// Turns a request body into a WebSocket-mode `response.create` event, leaving `event` as the
+/// frame carries it.
+fn create_event(event: &mut Value) -> Result<String, AdkError> {
+    wire::splice_raw(event);
     let Some(fields) = event.as_object_mut() else {
         return Err(serialize_error("WebSocket request is not a JSON object".into()));
     };
@@ -768,7 +781,8 @@ mod tests {
             .unwrap();
         request.stream = Some(true);
         request.background = Some(false);
-        let event: Value = serde_json::from_str(&create_event(&request).unwrap()).unwrap();
+        let mut body = serde_json::to_value(&request).unwrap();
+        let event: Value = serde_json::from_str(&create_event(&mut body).unwrap()).unwrap();
         assert_eq!(
             (
                 &event["type"],
@@ -903,7 +917,8 @@ mod tests {
             .tools(vec![wire::raw_tool(&raw)])
             .build()
             .unwrap();
-        let event: Value = serde_json::from_str(&create_event(&request).unwrap()).unwrap();
+        let mut body = serde_json::to_value(&request).unwrap();
+        let event: Value = serde_json::from_str(&create_event(&mut body).unwrap()).unwrap();
         assert_eq!(event["tools"], serde_json::json!([raw]));
     }
 
