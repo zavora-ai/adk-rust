@@ -1814,8 +1814,13 @@ Order of evaluation in `LlmAgent` and `CodeActAgent`:
    since `tool_error_response` always shows that code's message. Only `ReadOnly` and `Idempotent`
    tools are retried, after a retryable error or a timeout, with backoff; no retry starts once
    a freeze is observed, and the last attempt's failure stands
-8. Action ledger completion — the outcome is recorded; a non-idempotent call that timed out or
-   panicked keeps its begun record and is answered with an `outcome_unknown` response
+8. Post-condition check, then action ledger completion — when the agent has a
+   `PostCondition` and the call ran and names the state it should leave
+   (`CallIntent::expectation`), an unmet check, or one that fails to run, returns the step
+   unmade and steps 9 and 10 do not run (see [Post-Condition Checks](#post-condition-checks)).
+   The outcome is then recorded: a call returned unmade by its check as failed with the
+   check's note; a non-idempotent call that timed out or panicked keeps its begun record and
+   is answered with an `outcome_unknown` response
 9. `on_tool_error` callbacks (plugins first) — when the tool failed, including an RBAC denial
 10. The runner's plugin `after_tool` callbacks, then `AfterToolCallback`,
     `AfterToolCallbackFull`, and enhanced plugins (`after_tool_call`). The first one that fails
@@ -1888,6 +1893,56 @@ let runner = Runner::builder()
     .session_service(sessions)
     .resource_lanes(Arc::new(LaneRegistry::new()))
     .build()?;
+```
+
+### Post-Condition Checks
+
+A tool whose action can succeed without taking effect — a click that missed, a dialog that
+stayed open — states what each call should leave with `CallIntent::expecting` in
+`Tool::call_intent`. An agent given a `PostCondition` (`LlmAgentBuilder::post_condition`,
+`CodeActAgentBuilder::post_condition`) checks it after the call runs (spec 3.8 §7.11):
+
+| The check | The model, or the script, reads |
+|-----------|---------------------------------|
+| `PostConditionOutcome::Met` | The tool's result |
+| `PostConditionOutcome::Unmet`, or the check fails to run | `{"status": "unmade", "note": ...}`, with `ToolResultStatus::Unmade` |
+| No expectation, or the call failed | The answer as without a check; nothing is checked |
+
+An unmet check is the step's answer, as for a call the governed path returns unmade: the
+`on_tool_error` and after-tool stages do not replace it, an ordered batch
+(`Tool::batch_group`) answers its later calls with the halt text, and the action-ledger record
+is completed as failed with the note. The check runs while the call still holds its
+[resource lane](#resource-lanes), so another session's action cannot change the screen first.
+
+| Check | Does |
+|-------|------|
+| `DecisionPostCondition` | Takes a screenshot from a `ComputerActuator` and asks a `DecisionModel` a binary question about it; met when the probability of yes reaches `with_min_probability` (0.5 by default). A refused, unsure or unavailable answer, or no screenshot, is unmet |
+| An implementation of `PostCondition` | `capture` takes the screenshot, none by default; `check` reads it |
+| `adk_core::perform_checked` | Performs a batch of computer actions, each with an optional expectation, and stops at the first action that fails or check that is unmet; its `BatchActuation::failure` is `post_condition.unmet` |
+
+```rust
+use adk_core::{CallIntent, Result, Tool, ToolContext};
+use async_trait::async_trait;
+use serde_json::Value;
+use std::sync::Arc;
+
+struct Save;
+
+#[async_trait]
+impl Tool for Save {
+    fn name(&self) -> &str {
+        "save"
+    }
+    fn description(&self) -> &str {
+        "Saves the open document"
+    }
+    fn call_intent(&self, _args: &Value) -> CallIntent {
+        CallIntent::default().expecting("the title bar no longer shows unsaved changes")
+    }
+    async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> Result<Value> {
+        Ok(Value::Null)
+    }
+}
 ```
 
 ### Decisions for a Group of Calls

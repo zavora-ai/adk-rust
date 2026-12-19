@@ -215,9 +215,9 @@ pub mod identity;
 pub mod instruction_template;
 /// Auto-compaction during a run: its threshold, the token estimate, and the agents' hook.
 pub mod intra_compaction;
-/// Leases with fencing epochs: one owner of a named resource at a time.
 /// Exclusive resource lanes: one tool call at a time on a resource every session shares.
 pub mod lane;
+/// Leases with fencing epochs: one owner of a named resource at a time.
 pub mod lease;
 /// Metering for every model call made on behalf of a run.
 pub mod metering;
@@ -228,6 +228,8 @@ pub mod model;
 pub mod onnx;
 /// Tool execution policy: allow, deny, or require approval per call.
 pub mod policy;
+/// Post-condition checks: whether a governed action left the state its call expected.
+pub mod post_condition;
 /// Agent identity: agent identifiers, principals, and acting contexts.
 pub mod principal;
 pub mod queue_source;
@@ -422,6 +424,10 @@ pub use model::{
 pub use policy::{
     ArgPredicate, DeclarativePolicy, DeclarativePolicyBuilder, PolicyCall, PolicyDecision,
     PolicyRule, PolicyVerdict, StrictestPolicy, ToolPolicy, ToolPolicyRequest,
+};
+pub use post_condition::{
+    DecisionPostCondition, POST_CONDITION_UNMET_CODE, PostCondition, PostConditionOutcome,
+    perform_checked, verify_post_condition,
 };
 pub use principal::{
     ActingContext, AgentId, AgentPrincipal, PrincipalError, SubjectKind, SubjectRef,

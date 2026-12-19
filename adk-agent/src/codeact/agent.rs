@@ -32,10 +32,10 @@ use adk_core::{
     BeforeToolCallback, CallbackContext, Content, DecisionGate, ErrorCategory, ErrorComponent,
     Event, EventActions, EventStream, GenerateContentConfig, GlobalInstructionProvider,
     GovernedCall, GroundingSource, IncludeContents, InstructionProvider, InvocationContext, Llm,
-    LlmRequest, LlmResponse, MemoryEntry, OnToolErrorCallback, Part, ReadonlyContext, RetryBudget,
-    SharedState, Tool, ToolCallbackContext, ToolConfirmationDecision, ToolConfirmationPolicy,
-    ToolConfirmationRequest, ToolContext, ToolEffect, ToolGate, ToolGateOutcome, ToolOutcome,
-    ToolResultStatus, Toolset, authorize_tool_call_outcome,
+    LlmRequest, LlmResponse, MemoryEntry, OnToolErrorCallback, Part, PostCondition,
+    ReadonlyContext, RetryBudget, SharedState, Tool, ToolCallbackContext, ToolConfirmationDecision,
+    ToolConfirmationPolicy, ToolConfirmationRequest, ToolContext, ToolEffect, ToolGate,
+    ToolGateOutcome, ToolOutcome, ToolResultStatus, Toolset, authorize_tool_call_outcome,
 };
 use async_stream::stream;
 use async_trait::async_trait;
@@ -157,6 +157,8 @@ struct LoopInputs {
     output_guardrails: Arc<GuardrailSet>,
     /// Asked about each call the policy allows; it can hold the call for approval.
     decision_gate: Option<Arc<dyn DecisionGate>>,
+    /// Checks that a call left the state it expected; an unmet check returns it unmade.
+    post_condition: Option<Arc<dyn PostCondition>>,
     /// Plugin pipeline intercepting tool and model calls.
     #[cfg(feature = "enhanced-plugins")]
     enhanced_plugin_manager: Option<Arc<EnhancedPluginManager>>,
@@ -203,6 +205,7 @@ struct ToolPolicy<'a> {
     /// The run's invocation hooks, iterated ahead of the agent's own tool callbacks.
     hooks: &'a HookCallbacks,
     decision_gate: Option<&'a dyn DecisionGate>,
+    post_condition: Option<&'a dyn PostCondition>,
     /// Where a call's resource-lane events go, interleaved into the run's stream as they occur.
     lane_events: &'a tokio::sync::mpsc::UnboundedSender<Event>,
     #[cfg(feature = "enhanced-plugins")]
@@ -375,7 +378,7 @@ fn drive_codeact(
             default_retry_budget, tool_retry_budgets, circuit_breaker_threshold, on_tool_error,
             before_model_callbacks, after_model_callbacks, before_tool_callbacks,
             after_tool_callbacks, after_tool_callbacks_full,
-            output_schema, output_max_retries, output_guardrails, decision_gate,
+            output_schema, output_max_retries, output_guardrails, decision_gate, post_condition,
             #[cfg(feature = "enhanced-plugins")]
             enhanced_plugin_manager,
         } = input;
@@ -398,6 +401,7 @@ fn drive_codeact(
             after_tool_full: after_tool_callbacks_full.as_slice(),
             hooks: &hook_callbacks,
             decision_gate: decision_gate.as_deref(),
+            post_condition: post_condition.as_deref(),
             lane_events: &lane_events,
             #[cfg(feature = "enhanced-plugins")]
             plugins: enhanced_plugin_manager.as_deref(),
@@ -1510,12 +1514,25 @@ async fn run_authorized_tool(
     {
         return Ok(ToolRun::Abort(error));
     }
+    // A call that ran but did not leave the state it expected is returned unmade, as in
+    // `LlmAgent`; the check runs while the call still holds its lane (spec 3.8 §7.11).
+    let unmet = match (policy.post_condition, &value) {
+        (Some(check), Some(_)) => match tool.call_intent(&args).expectation {
+            Some(expectation) => adk_core::verify_post_condition(check, &name, &expectation).await,
+            None => None,
+        },
+        (Some(_) | None, _) => None,
+    };
     // A call that ended mid-flight keeps its begun record, so a replay is answered
-    // with an unknown outcome instead of executing again.
+    // with an unknown outcome instead of executing again. An unmet check completes it as
+    // failed with its note, so a replay is answered with the note.
     if let Some(ledgered) = ledgered
         && !outcome_unknown
     {
-        ledgered.complete(&name, value.as_ref(), &last_error).await;
+        match &unmet {
+            Some(note) => ledgered.complete(&name, None, note).await,
+            None => ledgered.complete(&name, value.as_ref(), &last_error).await,
+        }
     }
     // What the script and the after-tool callbacks see when the call failed.
     let failure = if outcome_unknown {
@@ -1528,6 +1545,14 @@ async fn run_authorized_tool(
     let tool_succeeded = value.is_some();
     if let Some(cb) = circuit.as_mut() {
         cb.record(&name, tool_succeeded);
+    }
+    // The note is the step's answer, as for a call the governed path returns unmade: no
+    // after-tool stage replaces it.
+    if let Some(note) = unmet {
+        return Ok(ToolRun::Finished(
+            Ok(serde_json::json!({ "status": "unmade", "note": note })),
+            Some(ToolResultStatus::Unmade),
+        ));
     }
     // The status of a failure, as `LlmAgent` reports it. A value that stands in for the result
     // (a fallback or a callback's) has none, except an unknown outcome, which no value settles.
@@ -2205,6 +2230,7 @@ pub struct CodeActAgent {
     input_guardrails: Arc<GuardrailSet>,
     output_guardrails: Arc<GuardrailSet>,
     decision_gate: Option<Arc<dyn DecisionGate>>,
+    post_condition: Option<Arc<dyn PostCondition>>,
     #[cfg(feature = "enhanced-plugins")]
     enhanced_plugin_manager: Option<Arc<EnhancedPluginManager>>,
 }
@@ -2550,6 +2576,7 @@ impl Agent for CodeActAgent {
             output_max_retries: self.output_max_retries,
             output_guardrails: self.output_guardrails.clone(),
             decision_gate: self.decision_gate.clone(),
+            post_condition: self.post_condition.clone(),
             #[cfg(feature = "enhanced-plugins")]
             enhanced_plugin_manager: self.enhanced_plugin_manager.clone(),
         };
@@ -2747,6 +2774,7 @@ pub struct CodeActAgentBuilder {
     input_guardrails: GuardrailSet,
     output_guardrails: GuardrailSet,
     decision_gate: Option<Arc<dyn DecisionGate>>,
+    post_condition: Option<Arc<dyn PostCondition>>,
     #[cfg(feature = "enhanced-plugins")]
     enhanced_plugins: Vec<Arc<dyn EnhancedPlugin>>,
 }
@@ -2796,6 +2824,7 @@ impl CodeActAgentBuilder {
             input_guardrails: GuardrailSet::new(),
             output_guardrails: GuardrailSet::new(),
             decision_gate: None,
+            post_condition: None,
             #[cfg(feature = "enhanced-plugins")]
             enhanced_plugins: Vec::new(),
         }
@@ -3150,6 +3179,33 @@ impl CodeActAgentBuilder {
         self
     }
 
+    /// Sets the [`PostCondition`] that checks, after a tool call the script makes runs, that
+    /// it left the state its [`CallIntent::expectation`](adk_core::CallIntent::expectation)
+    /// describes, as `LlmAgentBuilder::post_condition` does.
+    ///
+    /// The script reads an unmet check as `{"status": "unmade", "note": ...}` in place of the
+    /// tool's result; a call without an expectation is not checked.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use std::sync::Arc;
+    /// use adk_core::DecisionPostCondition;
+    ///
+    /// let check = DecisionPostCondition::new(decision_model, "gpt-6-luna")
+    ///     .with_actuator(desktop.clone());
+    /// let agent = CodeActAgent::builder()
+    ///     .name("operator")
+    ///     .model(model)
+    ///     .runtime(runtime)
+    ///     .post_condition(Arc::new(check))
+    ///     .build()?;
+    /// ```
+    pub fn post_condition(mut self, check: Arc<dyn PostCondition>) -> Self {
+        self.post_condition = Some(check);
+        self
+    }
+
     /// Register an enhanced plugin. Plugins intercept tool and model calls
     /// (modify args/results/requests/responses or short-circuit them), running
     /// in priority order. Requires the `enhanced-plugins` feature.
@@ -3301,6 +3357,7 @@ impl CodeActAgentBuilder {
             input_guardrails: Arc::new(self.input_guardrails),
             output_guardrails: Arc::new(self.output_guardrails),
             decision_gate: self.decision_gate,
+            post_condition: self.post_condition,
             // Build the plugin manager only when plugins are registered
             // (zero overhead otherwise).
             #[cfg(feature = "enhanced-plugins")]
@@ -3654,6 +3711,7 @@ mod tests {
             output_max_retries: DEFAULT_OUTPUT_MAX_RETRIES,
             output_guardrails: Arc::new(GuardrailSet::new()),
             decision_gate: None,
+            post_condition: None,
             #[cfg(feature = "enhanced-plugins")]
             enhanced_plugin_manager: None,
         }
@@ -5806,6 +5864,83 @@ mod tests {
         assert_eq!(*handler.free.lock().unwrap(), Some(true), "the approval wait held the lane");
         assert_eq!(lane_states(&events), [adk_core::LaneState::Acquired]);
         assert_eq!(rt.last_value(), Some(json!({"at": [1, 1]})));
+    }
+
+    /// A tool named `save` whose `expect` argument is the state it should leave.
+    struct Save;
+
+    #[async_trait]
+    impl Tool for Save {
+        fn name(&self) -> &str {
+            "save"
+        }
+        fn description(&self) -> &str {
+            "saves the file"
+        }
+        fn call_intent(&self, args: &Value) -> adk_core::CallIntent {
+            match args.get("expect").and_then(Value::as_str) {
+                Some(expectation) => adk_core::CallIntent::default().expecting(expectation),
+                None => adk_core::CallIntent::default(),
+            }
+        }
+        async fn execute(
+            &self,
+            _ctx: Arc<dyn ToolContext>,
+            _args: Value,
+        ) -> adk_core::Result<Value> {
+            Ok(json!({"saved": true}))
+        }
+    }
+
+    /// Never sees the expected state.
+    #[derive(Debug)]
+    struct NeverSeen;
+
+    #[async_trait]
+    impl PostCondition for NeverSeen {
+        async fn check(
+            &self,
+            _screenshot: Option<&adk_core::Screenshot>,
+            expectation: &str,
+        ) -> adk_core::Result<adk_core::PostConditionOutcome> {
+            Ok(adk_core::PostConditionOutcome::unmet(format!("not seen: {expectation}")))
+        }
+    }
+
+    /// A script call whose post-condition check fails reads the step as unmade instead of the
+    /// tool's result, as for `LlmAgent` (spec 3.8 §7.11).
+    #[tokio::test]
+    async fn a_script_call_whose_check_fails_returns_unmade() {
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("save", json!({"expect": "the file is saved"}), 1),
+            Planned::Complete(json!({"type": "final_result", "value": "saved"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+        input.tools = vec![Arc::new(Save)];
+        input.post_condition = Some(Arc::new(NeverSeen));
+
+        collect(input).await;
+
+        assert_eq!(
+            rt.last_value(),
+            Some(json!({"status": "unmade", "note": "not seen: the file is saved"}))
+        );
+    }
+
+    /// A script call without an expectation is not checked, and reads the tool's result.
+    #[tokio::test]
+    async fn a_script_call_without_an_expectation_is_not_checked() {
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("save", json!({}), 1),
+            Planned::Complete(json!({"type": "final_result", "value": "saved"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+        input.tools = vec![Arc::new(Save)];
+        input.post_condition = Some(Arc::new(NeverSeen));
+
+        collect(input).await;
+
+        assert_eq!(rt.last_value(), Some(json!({"saved": true})));
     }
 
     /// Holds every call to `echo` and lets every other call proceed.

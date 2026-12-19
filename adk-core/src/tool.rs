@@ -590,6 +590,10 @@ pub struct CallIntent {
     /// Why the call is returned unmade before it is authorized: the model reads it as the
     /// call's result, and the tool does not run.
     pub unmade: Option<String>,
+    /// The state the call should leave, such as `the Save dialog is closed`: after the call
+    /// runs, the agent's [`PostCondition`](crate::PostCondition) checks it, and a failed check
+    /// returns the call unmade (spec 3.8 §7.3, §7.11).
+    pub expectation: Option<String>,
 }
 
 impl CallIntent {
@@ -604,6 +608,13 @@ impl CallIntent {
     #[must_use]
     pub fn unmade(mut self, note: impl Into<String>) -> Self {
         self.unmade = Some(note.into());
+        self
+    }
+
+    /// Checks, after the call runs, that it left the state `expectation` describes.
+    #[must_use]
+    pub fn expecting(mut self, expectation: impl Into<String>) -> Self {
+        self.expectation = Some(expectation.into());
         self
     }
 }

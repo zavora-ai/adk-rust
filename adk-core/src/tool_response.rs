@@ -42,7 +42,7 @@ pub const TOOL_RESULT_ERROR_CATEGORY_KEY: &str = "adk.tool_result.error_category
 /// | `OutcomeUnknown` | began and may have taken effect | only after checking its effect |
 /// | `Withheld` | ran; its result is withheld | should not be |
 /// | `Succeeded` | ran in an earlier attempt; this answer reports that, not the result | should not be |
-/// | `Unmade` | was returned unmade: the policy, or the tool's argument check, chose not to make it, and the answer is a note, not an error | as the note says |
+/// | `Unmade` | was returned unmade: the policy, or the tool's argument check, chose not to make it, or it ran and a post-condition check found it did not take effect; the answer is a note, not an error | as the note says |
 ///
 /// # Example
 ///
@@ -85,8 +85,9 @@ pub enum ToolResultStatus {
     /// The call was returned unmade: the run's policy
     /// ([`PolicyVerdict::ReturnUnmade`](crate::PolicyVerdict::ReturnUnmade) or a `NotNow` that
     /// did not clear), or the tool's own argument check
-    /// ([`CallIntent::unmade`](crate::CallIntent::unmade)), chose not to make it. The model
-    /// reads a note, not an error (spec 3.8 §7.11).
+    /// ([`CallIntent::unmade`](crate::CallIntent::unmade)), chose not to make it; or it ran
+    /// and the agent's [`PostCondition`](crate::PostCondition) found it did not leave the
+    /// state it expected. The model reads a note, not an error (spec 3.8 §7.11).
     Unmade,
 }
 
