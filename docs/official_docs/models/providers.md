@@ -1075,8 +1075,51 @@ fn build() -> anyhow::Result<LlmAgent> {
 
 ### Web search
 
-`DeepSeekClient` speaks Chat Completions, which accepts function tools only. DeepSeek runs
-web search on its other endpoints:
+On `deepseek-flash`, `DeepSeekClient` declares DeepSeek's hosted web tools on Chat Completions
+([guide](https://api-docs.deepseek.com/guides/web_tools)): `DeepSeekHostedWebTool::web_search()`
+sends `{"type": "deepseek_web_search"}`, and `DeepSeekHostedWebTool::read_url()` sends
+`{"type": "deepseek_read_url"}`, which reads the first ten distinct URLs of the last user
+message. DeepSeek runs both on its side.
+
+| Response field | What the client returns |
+|---|---|
+| `message.server_tool_calls` | An `OpaqueItem` part (`provider` `deepseek`, `item_type` `server_tool_calls`), sent back unchanged on the assistant message of the next request, so each read page's `signature` restores it |
+| `message.annotations` of type `url_citation` | `LlmResponse::citation_metadata`, offsets in characters |
+| `usage.server_tool_use` | `UsageMetadata::builtin_tool_uses`: `web_search`, `web_fetch`, `image_search`; DeepSeek bills the tokens, not the calls |
+
+The client refuses before sending what DeepSeek answers with HTTP 400, and a hosted tool on a
+model that does not serve it:
+
+| Code | Refused |
+|---|---|
+| `model.deepseek.duplicate_hosted_tool` | The same hosted tool declared twice |
+| `model.deepseek.hosted_tool_option` | A hosted tool declared with any option, such as `allowed_domains`, `blocked_domains` or `user_location` |
+| `model.deepseek.tool_choice_unsupported` | An `extensions["deepseek"]["tool_choice"]` naming a hosted tool |
+| `model.deepseek.hosted_tool_unsupported` | A hosted tool on a model other than `deepseek-flash`, or a hosted type other than these two |
+
+> **Note:** a streamed response carries no `server_tool_calls` or citations yet: DeepSeek
+> documents them as arriving in the last chunk without the field they arrive in. Run with
+> `StreamingMode::None` in `RunConfig` to keep the read pages in history.
+
+```rust
+use adk_rust::prelude::*;
+use adk_rust::model::deepseek::{DeepSeekClient, DeepSeekConfig};
+use adk_tool::DeepSeekHostedWebTool;
+use std::sync::Arc;
+
+fn build() -> anyhow::Result<LlmAgent> {
+    let api_key = std::env::var("DEEPSEEK_API_KEY")?;
+    let model = DeepSeekClient::new(DeepSeekConfig::v4_flash(api_key))?;
+    Ok(LlmAgentBuilder::new("researcher")
+        .model(Arc::new(model))
+        .tool(Arc::new(DeepSeekHostedWebTool::web_search()))
+        .tool(Arc::new(DeepSeekHostedWebTool::read_url()))
+        .build()?)
+}
+```
+
+`DeepSeekClient` reports no search from `Llm::native_web_search()`, so the harness does not
+attach the hosted tools. DeepSeek also runs web search on its other endpoints:
 
 | Endpoint | Client | Tool | Models |
 |---|---|---|---|
@@ -1086,6 +1129,8 @@ web search on its other endpoints:
 
 Neither endpoint documents a domain allowlist for the tool. Both clients report the search
 from `Llm::native_web_search()`, which the harness reads to attach it by default.
+`DeepSeekWebSearchTool` is a different tool from `DeepSeekHostedWebTool::web_search()`,
+although both are named `deepseek_web_search`.
 
 ```rust
 use adk_rust::prelude::*;

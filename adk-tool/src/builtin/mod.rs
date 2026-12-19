@@ -16,7 +16,7 @@ pub use anthropic::{
 };
 pub use anthropic_advisor::AnthropicAdvisorTool;
 pub use bypass::{BypassBuiltinTool, BypassMultiToolsLimit};
-pub use deepseek::DeepSeekWebSearchTool;
+pub use deepseek::{DeepSeekHostedWebTool, DeepSeekWebSearchTool};
 pub use exit_loop::ExitLoopTool;
 pub use gemini_extra::{
     GeminiCodeExecutionTool, GeminiComputerEnvironment, GeminiComputerUseTool,

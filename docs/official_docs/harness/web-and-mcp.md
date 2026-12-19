@@ -206,10 +206,13 @@ generation, so a session on those models searches with OpenAI's `web_search` by 
 older model stays on `OpenAIClient` (Chat Completions) and has no provider search.
 
 DeepSeek runs its search on the Responses endpoint for `deepseek-v4-pro` (`deepseek-flash`
-ignores the tool) and on its Anthropic-compatible endpoint; its Chat Completions endpoint,
-which `DeepSeekClient` uses, accepts function tools only
+ignores the tool) and on its Anthropic-compatible endpoint
 ([Responses API](https://api-docs.deepseek.com/guides/responses_api),
-[Anthropic API](https://api-docs.deepseek.com/guides/anthropic_api)).
+[Anthropic API](https://api-docs.deepseek.com/guides/anthropic_api)). Its Chat Completions
+endpoint, which `DeepSeekClient` uses, hosts `deepseek_web_search` and `deepseek_read_url` on
+`deepseek-flash` ([web tools](https://api-docs.deepseek.com/guides/web_tools)); an agent declares
+them with `adk_tool::DeepSeekHostedWebTool`, and `DeepSeekClient` reports no native search, so
+the harness attaches neither.
 
 The guards (spec 3.1 §9.2 I49):
 
