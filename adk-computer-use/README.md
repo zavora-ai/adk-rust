@@ -79,7 +79,9 @@ Or use the meta-crate, where the `computer-use` feature (included in `standard`)
 adk-rust = { version = "3.0.0", features = ["computer-use"] }
 ```
 
-The crate has no feature flags of its own.
+| Feature | Adds |
+| --- | --- |
+| `openai-computer` | `OpenAIComputerTool`: OpenAI's GA `computer` tool, each action of a `computer_call` on the governed path |
 
 ## How it fits together
 
@@ -195,6 +197,42 @@ Finder), and live under [`examples/macos/`](https://github.com/zavora-ai/adk-rus
   independent read-back to confirm the result.
 - `live_background_finder` — updates a Finder comment in the background, then
   rolls it back, without taking focus.
+
+## OpenAI's computer tool
+
+With the `openai-computer` feature, `OpenAIComputerTool` declares OpenAI's GA `computer` tool
+and runs each `computer_call` the OpenAI Responses client hands it over an actuator:
+
+- Pending safety checks go to a person first (`computer.acknowledge_safety_checks`, which always
+  needs confirmation). Only an approval acknowledges them; otherwise no action runs.
+- Each action is authorized on its own, in order, under the name of the matching computer use
+  member (`computer.left_click`, `computer.type`, `computer.key`, ...), so one tool policy covers
+  Claude's and OpenAI's computer use.
+- The authorized actions run with `perform_batch`. The first action that is refused, held or
+  fails stops the batch; the rest are answered with the halt text and never run.
+- With `with_element_resolver`, a click lands on the accessibility element at its pixel, by
+  reference, wherever the actuator clicks elements.
+- The answer always carries the screen as an image, which `adk-model` sends as the
+  `computer_call_output`.
+
+```rust
+use std::sync::Arc;
+
+use adk_agent::{LlmAgent, LlmAgentBuilder};
+use adk_computer_use::OpenAIComputerTool;
+use adk_core::{AdkError, ComputerActuator};
+use adk_model::openai::{OpenAIResponsesClient, OpenAIResponsesConfig};
+
+fn operator(api_key: &str, desktop: Arc<dyn ComputerActuator>) -> Result<LlmAgent, AdkError> {
+    let model = OpenAIResponsesClient::new(OpenAIResponsesConfig::new(api_key, "gpt-6.2-sol"))?;
+    LlmAgentBuilder::new("operator")
+        .model(Arc::new(model))
+        .tool(Arc::new(OpenAIComputerTool::new(desktop)))
+        .build()
+}
+```
+
+See [Governed Computer Use and Browser Use](https://github.com/zavora-ai/adk-rust/blob/main/docs/official_docs/computer-use/toolsets.md#openais-computer-tool).
 
 ## Approvals and resuming
 
