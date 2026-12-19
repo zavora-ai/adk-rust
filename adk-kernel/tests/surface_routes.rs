@@ -315,6 +315,14 @@ impl Plane {
             .approval_service(approvals.clone())
             .audit(AuditTrail::new(Arc::new(recorder.clone())))
             .ledger(ledger.clone());
+        // No test here runs the daily baseline pass. Left on, it runs at the first tick as a
+        // process of the default area, and a consolidation tick evaluated meanwhile is held
+        // as busy until the next evaluation a minute later.
+        #[cfg(feature = "proc-baselines")]
+        {
+            builder =
+                builder.baseline_policy(adk_kernel::proc::baselines::BaselinePolicy::disabled());
+        }
         if setup.agent {
             builder = builder.agent(common::TARGET, world.runner(&control));
         }

@@ -2142,7 +2142,16 @@ impl WorkerHooks for KernelHooks {
             ParkReason::HandedBack => "handed_back",
             _ => "parked",
         };
-        sup.put_meta(meta.clone()).await;
+        if reason == ParkReason::Suspended && meta.suspended_by.is_none() {
+            // A sleeper clears only its sleep request: a wake routed since the run parked has
+            // consumed the wake set, which writing the row read above would restore, and the
+            // woken run would then park again at its claim with its wake spent (K-I2).
+            if let Err(error) = sup.processes.set_suspend_requested(&run.run_id, false).await {
+                tracing::warn!(process.pid = %run.run_id, error = %error, "could not clear the sleep request of a parked sleeper");
+            }
+        } else {
+            sup.put_meta(meta.clone()).await;
+        }
         sup.publish(KernelEvent::Process {
             pid: run.run_id.clone(),
             from: RunState::Running,
