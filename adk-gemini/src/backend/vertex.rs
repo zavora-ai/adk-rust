@@ -1,7 +1,8 @@
 //! Vertex AI backend for the Gemini API.
 //!
 //! This backend communicates with `{region}-aiplatform.googleapis.com` for
-//! regional endpoints, or `aiplatform.googleapis.com` when the location is
+//! regional endpoints, `aiplatform.{us,eu}.rep.googleapis.com` for the `us` and
+//! `eu` multi-regions, or `aiplatform.googleapis.com` when the location is
 //! `global`. It uses Google Cloud credentials (ADC, service account, WIF, or
 //! API key), the gRPC SDK for non-streaming requests and REST SSE for streaming.
 //! Model requests are never replayed through another transport after a failure.

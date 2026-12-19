@@ -75,13 +75,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`Gemini::new` uses the default model, `gemini-3.8-flash`, on the `v1beta` API.
+`Gemini::new` uses the default model, `gemini-4-hydrogen` (`Model::gemini_4_hydrogen()`), on
+the `v1beta` API.
 
 ## Client constructors
 
 | Constructor | Backend and model |
 |-------------|-------------------|
-| `Gemini::new(api_key)` | AI Studio, `gemini-3.8-flash`, `v1beta` |
+| `Gemini::new(api_key)` | AI Studio, `gemini-4-hydrogen`, `v1beta` |
 | `Gemini::pro(api_key)` | AI Studio, `gemini-3.1-pro-preview` |
 | `Gemini::with_model(api_key, model)` | AI Studio, any model |
 | `Gemini::with_v1(api_key)`, `Gemini::with_model_v1(api_key, model)` | AI Studio on the stable `v1` API |
@@ -393,12 +394,13 @@ to each speaker.
 ### Context caching
 
 ```rust
-use adk_gemini::Gemini;
+use adk_gemini::{Gemini, Model};
 use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = Gemini::new(std::env::var("GEMINI_API_KEY")?)?;
+    // The Gemini 4 models, the default included, cache implicitly and refuse explicit caches.
+    let client = Gemini::with_model(std::env::var("GEMINI_API_KEY")?, Model::gemini_3_8_flash())?;
     let long_document = std::fs::read_to_string("novel.txt")?;
 
     let cache = client
@@ -587,8 +589,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A `location` of `"global"` resolves to `https://aiplatform.googleapis.com`; any other location
-uses `https://{location}-aiplatform.googleapis.com`.
+| `location` | Endpoint |
+|------------|----------|
+| `global` | `https://aiplatform.googleapis.com` |
+| `us` | `https://aiplatform.us.rep.googleapis.com` |
+| `eu` | `https://aiplatform.eu.rep.googleapis.com` |
+| any other, such as `us-central1` | `https://{location}-aiplatform.googleapis.com` |
+
+`with_google_cloud_endpoint` overrides the table.
 
 ## Backends
 

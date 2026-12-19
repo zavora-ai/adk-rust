@@ -28,11 +28,35 @@ pub use capability_table::{
 pub const CATALOG_AS_OF: &str = "2026-12-19";
 
 /// Recommended Google Gemini model for general agent workloads.
-pub const GEMINI_DEFAULT: &str = "gemini-3.8-flash";
+///
+/// Gemini 4 Hydrogen, which Google's upgrade table names as the successor of Gemini 3.8 Flash.
+/// As for every Gemini 4 model, `GeminiModel` refuses the `minimal` thinking level, explicit
+/// context caching and sampling parameters before sending; the model thinks at `high` unless a
+/// request sets a level.
+pub const GEMINI_DEFAULT: &str = "gemini-4-hydrogen";
+/// Recommended Gemini model for the hardest reasoning work.
+pub const GEMINI_FLAGSHIP: &str = "gemini-4-carbon";
+/// Recommended Gemini model for high-volume, cost-sensitive work.
+pub const GEMINI_ECONOMY: &str = "gemini-3.5-flash-lite";
 /// Recommended OpenAI model balancing capability, latency, and cost.
-pub const OPENAI_DEFAULT: &str = "gpt-6.1-sol";
+///
+/// GPT-6.2 Sol, OpenAI's model for everyday work. OpenAI rejects `temperature` and `top_p` on
+/// it, as on every model from 6.2 on.
+pub const OPENAI_DEFAULT: &str = "gpt-6.2-sol";
+/// Recommended OpenAI model for the hardest work.
+pub const OPENAI_FLAGSHIP: &str = "gpt-6.3-astra";
+/// Recommended OpenAI model for low-latency work and computer use.
+pub const OPENAI_FAST: &str = "gpt-6.1-terra";
+/// Recommended OpenAI model for high-volume, cost-sensitive work.
+pub const OPENAI_ECONOMY: &str = "gpt-6-luna";
 /// Recommended Anthropic model balancing capability, latency, and cost.
 pub const ANTHROPIC_DEFAULT: &str = "claude-sonnet-5-5";
+/// Recommended Anthropic model for the hardest work.
+pub const ANTHROPIC_FLAGSHIP: &str = "claude-fable-5-2";
+/// Recommended Anthropic model for deep reasoning at a lower price than the flagship.
+pub const ANTHROPIC_REASONING: &str = "claude-opus-5-5";
+/// Recommended Anthropic model for high-volume, cost-sensitive work.
+pub const ANTHROPIC_ECONOMY: &str = "claude-haiku-5-5";
 /// Output-token cap ADK requests when the caller sets none, from Claude models whose
 /// output limit is 128,000 tokens: Claude 5, Opus 4.6 to 4.8 and Sonnet 4.6.
 ///
@@ -273,9 +297,11 @@ pub const KNOWN_PROVIDERS: &[&str] = &[
 /// Curated model entries bundled with ADK-Rust.
 pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     // Gemini: https://aistudio.google.com/docs/models and /docs/deprecations, 2026-12-18.
-    // Google calls 3.8 Flash previous-generation Flash and still serves it with no shutdown date.
     ModelCatalogEntry::default("gemini", GEMINI_DEFAULT, ModelRole::Balanced),
-    ModelCatalogEntry::active("gemini", "gemini-4-hydrogen", ModelRole::Balanced),
+    // Google calls 3.8 Flash previous-generation Flash and still serves it with no shutdown date;
+    // its upgrade table names Hydrogen as the successor.
+    ModelCatalogEntry::active("gemini", "gemini-3.8-flash", ModelRole::Balanced)
+        .superseded_by("gemini-4-hydrogen"),
     ModelCatalogEntry::active("gemini", "gemini-4-neon", ModelRole::Flagship),
     ModelCatalogEntry::active("gemini", "gemini-4-carbon", ModelRole::Flagship),
     // Still served; the replacements are the ones Google's upgrade table names.
@@ -293,7 +319,7 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ModelCatalogEntry::default("openai", OPENAI_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::active("openai", "gpt-6.3-astra", ModelRole::Flagship),
     ModelCatalogEntry::active("openai", "gpt-6.2-astra", ModelRole::Flagship),
-    ModelCatalogEntry::active("openai", "gpt-6.2-sol", ModelRole::Balanced),
+    ModelCatalogEntry::active("openai", "gpt-6.1-sol", ModelRole::Balanced),
     ModelCatalogEntry::active("openai", "gpt-6-astra", ModelRole::Flagship),
     ModelCatalogEntry::active("openai", "gpt-6.1-terra", ModelRole::Balanced),
     ModelCatalogEntry::active("openai", "gpt-6-luna", ModelRole::Economy),
@@ -408,7 +434,7 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         "gemini",
         "gemini-3.7-flash",
         ModelLifecycle::Deprecated,
-        GEMINI_DEFAULT,
+        "gemini-3.8-flash",
         None,
     ),
     ModelCatalogEntry::obsolete(
@@ -1591,6 +1617,56 @@ mod tests {
         }
     }
 
+    /// The role constants name active, priced models of their provider, never the default.
+    #[test]
+    fn role_constants_name_active_priced_models() {
+        let pricing = crate::pricing::PricingCatalog::standard();
+        for (provider, model) in [
+            ("gemini", GEMINI_FLAGSHIP),
+            ("gemini", GEMINI_ECONOMY),
+            ("openai", OPENAI_FLAGSHIP),
+            ("openai", OPENAI_FAST),
+            ("openai", OPENAI_ECONOMY),
+            ("anthropic", ANTHROPIC_FLAGSHIP),
+            ("anthropic", ANTHROPIC_REASONING),
+            ("anthropic", ANTHROPIC_ECONOMY),
+        ] {
+            let entry = lookup_model(provider, model)
+                .unwrap_or_else(|| panic!("{provider}/{model} is missing from the catalog"));
+            assert_eq!(
+                (entry.lifecycle, entry.recommended_default),
+                (ModelLifecycle::Active, false),
+                "{provider}/{model}"
+            );
+            assert!(
+                pricing.lookup(Some(provider), model).is_some()
+                    || pricing.rate_card(Some(provider), model).is_some(),
+                "{provider}/{model} has no price"
+            );
+        }
+    }
+
+    /// Gemini 4 Hydrogen and GPT-6.2 Sol are the defaults; the previous defaults stay active,
+    /// and the deprecated 3.7 Flash still names 3.8 Flash, the model Google routes it to.
+    #[test]
+    fn defaults_are_hydrogen_and_gpt_6_2_sol() {
+        assert_eq!(
+            (GEMINI_DEFAULT, OPENAI_DEFAULT, GEMINI_TRANSCRIPTION_DEFAULT),
+            ("gemini-4-hydrogen", "gpt-6.2-sol", GEMINI_DEFAULT)
+        );
+        let flash_3_7 = lookup_model("gemini", "gemini-3.7-flash").expect("3.7 Flash");
+        assert_eq!(flash_3_7.replacement, Some("gemini-3.8-flash"));
+        for (provider, model) in [("gemini", "gemini-3.8-flash"), ("openai", "gpt-6.1-sol")] {
+            let entry = lookup_model(provider, model).expect("previous default is catalogued");
+            assert_eq!(
+                (entry.lifecycle, entry.recommended_default),
+                (ModelLifecycle::Active, false),
+                "{provider}/{model}"
+            );
+            assert!(validate_model_selection(provider, model).is_ok(), "{provider}/{model}");
+        }
+    }
+
     #[test]
     fn openai_catalog_lists_6_x_live_and_decision_models() {
         for (provider, model, entry) in [
@@ -1606,8 +1682,13 @@ mod tests {
             ),
             (
                 "openai",
-                "gpt-6.2-sol",
-                ModelCatalogEntry::active("openai", "gpt-6.2-sol", ModelRole::Balanced),
+                OPENAI_DEFAULT,
+                ModelCatalogEntry::default("openai", "gpt-6.2-sol", ModelRole::Balanced),
+            ),
+            (
+                "openai",
+                "gpt-6.1-sol",
+                ModelCatalogEntry::active("openai", "gpt-6.1-sol", ModelRole::Balanced),
             ),
             (
                 "openai-live",
@@ -1684,6 +1765,17 @@ mod tests {
     #[test]
     fn gemini_catalog_follows_the_december_changes() {
         for (provider, model, entry) in [
+            (
+                "gemini",
+                GEMINI_DEFAULT,
+                ModelCatalogEntry::default("gemini", "gemini-4-hydrogen", ModelRole::Balanced),
+            ),
+            (
+                "gemini",
+                "models/gemini-3.8-flash",
+                ModelCatalogEntry::active("gemini", "gemini-3.8-flash", ModelRole::Balanced)
+                    .superseded_by("gemini-4-hydrogen"),
+            ),
             (
                 "gemini",
                 "gemini-4-argon",

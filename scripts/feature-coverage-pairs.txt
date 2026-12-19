@@ -355,6 +355,9 @@
 # Muse realtime transcription over the realtime WebSocket.
 4 adk-model muse-realtime
 4 adk-skill vertex-skill-registry
+# adk-gemini's Vertex AI backend and its location-to-host table: the workspace build leaves
+# `vertex` off, so no other job runs these tests.
+4 adk-gemini vertex
 # The Gemini Decisions client on AI Studio; its Google Cloud tests run in the crate's combined
 # build, which adds `vertex`.
 4 adk-gemini decisions

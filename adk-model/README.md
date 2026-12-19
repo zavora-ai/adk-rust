@@ -14,9 +14,9 @@ Every client implements the `adk_core::Llm` trait, so agents and runners accept 
 
 | Provider | Client | Feature | Catalog default model |
 |----------|--------|---------|-----------------------|
-| Google Gemini (AI Studio, Vertex AI) | `GeminiModel` | `gemini` (default) | `gemini-3.8-flash` |
-| OpenAI Chat Completions | `openai::OpenAIClient` | `openai` | `gpt-6.1-sol` |
-| OpenAI Responses API | `openai::OpenAIResponsesClient` | `openai` | `gpt-6.1-sol` |
+| Google Gemini (AI Studio, Vertex AI) | `GeminiModel` | `gemini` (default) | `gemini-4-hydrogen` |
+| OpenAI Chat Completions | `openai::OpenAIClient` | `openai` | `gpt-6.2-sol` |
+| OpenAI Responses API | `openai::OpenAIResponsesClient` | `openai` | `gpt-6.2-sol` |
 | Azure OpenAI | `openai::AzureOpenAIClient` | `openai` | deployment-specific |
 | OpenAI-compatible endpoints | `OpenAICompatible` | `openai` | per preset, see [OpenAI-compatible providers](#openai-compatible-providers) |
 | Anthropic Claude | `anthropic::AnthropicClient` | `anthropic` | `claude-sonnet-5-5` |
@@ -31,10 +31,20 @@ Every client implements the `adk_core::Llm` trait, so agents and runners accept 
 | Fallback chain over any of the above | `FallbackLlm` | always available | none |
 | Test doubles | `ScriptedLlm`, `MockLlm` | always available | none |
 
-The catalog default is what `adk_model::catalog::recommended_model(provider)` returns. The
-catalog also records lifecycle: `catalog::validate_model_selection` rejects model IDs known to
-be retired, such as `gemini-2.0-flash` or `deepseek-chat`, and accepts unknown IDs so new,
-private, and fine-tuned models stay usable.
+The catalog default is what `adk_model::catalog::recommended_model(provider)` returns. Role
+constants name the other picks for Gemini, OpenAI and Anthropic:
+
+| Role | Gemini | OpenAI | Anthropic |
+|------|--------|--------|-----------|
+| Default (`*_DEFAULT`) | `gemini-4-hydrogen` | `gpt-6.2-sol` | `claude-sonnet-5-5` |
+| Flagship (`*_FLAGSHIP`) | `gemini-4-carbon` | `gpt-6.3-astra` | `claude-fable-5-2` |
+| Fast (`OPENAI_FAST`) | — | `gpt-6.1-terra` | — |
+| Reasoning (`ANTHROPIC_REASONING`) | — | — | `claude-opus-5-5` |
+| Economy (`*_ECONOMY`) | `gemini-3.5-flash-lite` | `gpt-6-luna` | `claude-haiku-5-5` |
+
+The catalog also records lifecycle: `catalog::validate_model_selection` rejects model IDs
+known to be retired, such as `gemini-2.0-flash` or `deepseek-chat`, and accepts unknown IDs so
+new, private, and fine-tuned models stay usable.
 
 `catalog::capabilities(provider, model)` returns a model's capability row: the reasoning effort
 levels it accepts and its default, the request parameters it refuses or ignores, its service
@@ -52,8 +62,8 @@ its key variable, and its default model. `adk-rust --provider` takes the same id
 
 | Identifier | Variant | Feature | Key variable | `default_model()` |
 |------------|---------|---------|--------------|-------------------|
-| `gemini` | `Gemini` | `gemini` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` | `gemini-3.8-flash` |
-| `openai` | `Openai` | `openai` | `OPENAI_API_KEY` | `gpt-6.1-sol` |
+| `gemini` | `Gemini` | `gemini` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` | `gemini-4-hydrogen` |
+| `openai` | `Openai` | `openai` | `OPENAI_API_KEY` | `gpt-6.2-sol` |
 | `anthropic` | `Anthropic` | `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-5-5` |
 | `deepseek` | `Deepseek` | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` |
 | `groq` | `Groq` | `groq` | `GROQ_API_KEY` | `openai/gpt-oss-120b` |
@@ -584,7 +594,7 @@ feature.
 | Baidu ERNIE (Qianfan) | `OpenAICompatibleConfig::baidu` | `ernie-5.1` |
 | Cohere | `OpenAICompatibleConfig::cohere` | `command-a-plus-05-2026` |
 | ByteDance Doubao (Volcano Engine Ark) | `OpenAICompatibleConfig::bytedance` | none; deployment-specific |
-| Gemini (OpenAI-compatible endpoint) | `OpenAICompatibleConfig::gemini` | `gemini-3.8-flash` |
+| Gemini (OpenAI-compatible endpoint) | `OpenAICompatibleConfig::gemini` | `gemini-4-hydrogen` |
 
 ```rust
 use adk_core::{Content, Llm, LlmRequest};

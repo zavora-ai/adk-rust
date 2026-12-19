@@ -7,8 +7,8 @@ the `adk_core::Llm` trait, so an agent takes any of them without other changes.
 
 | Provider | Client | `adk-model` feature | Key the samples read | Catalog default |
 |----------|--------|---------------------|----------------------|-----------------|
-| Gemini | `GeminiModel` | `gemini` (default) | `GOOGLE_API_KEY` | `gemini-3.8-flash` |
-| OpenAI | `OpenAIClient`, [`OpenAIResponsesClient`](./openai-responses.md) | `openai` | `OPENAI_API_KEY` | `gpt-6.1-sol` |
+| Gemini | `GeminiModel` | `gemini` (default) | `GOOGLE_API_KEY` | `gemini-4-hydrogen` |
+| OpenAI | `OpenAIClient`, [`OpenAIResponsesClient`](./openai-responses.md) | `openai` | `OPENAI_API_KEY` | `gpt-6.2-sol` |
 | Anthropic | `AnthropicClient` ([details](./anthropic.md)) | `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-5-5` |
 | DeepSeek | `DeepSeekClient` | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` |
 | Groq | `GroqClient` | `groq` | `GROQ_API_KEY` | `openai/gpt-oss-120b` |
@@ -21,8 +21,18 @@ the `adk_core::Llm` trait, so an agent takes any of them without other changes.
 | OpenCode Go and Zen | `OpenCodeClient` ([details](./opencode.md)) | `opencode` | `OPENCODE_API_KEY` | `deepseek-v4.1-flash` |
 
 The catalog defaults are the constants in `adk_model::catalog` (`GEMINI_DEFAULT`,
-`OPENAI_DEFAULT`, ...); `catalog::recommended_model(provider)` returns them. For local models,
-see [Ollama](./ollama.md) and [mistral.rs](./mistralrs.md).
+`OPENAI_DEFAULT`, ...); `catalog::recommended_model(provider)` returns them. Role constants name
+the other picks for the three first-party providers:
+
+| Role | Gemini | OpenAI | Anthropic |
+|------|--------|--------|-----------|
+| Default (`*_DEFAULT`) | `gemini-4-hydrogen` | `gpt-6.2-sol` | `claude-sonnet-5-5` |
+| Flagship (`*_FLAGSHIP`) | `gemini-4-carbon` | `gpt-6.3-astra` | `claude-fable-5-2` |
+| Fast (`OPENAI_FAST`) | — | `gpt-6.1-terra` | — |
+| Reasoning (`ANTHROPIC_REASONING`) | — | — | `claude-opus-5-5` |
+| Economy (`*_ECONOMY`) | `gemini-3.5-flash-lite` | `gpt-6-luna` | `claude-haiku-5-5` |
+
+For local models, see [Ollama](./ollama.md) and [mistral.rs](./mistralrs.md).
 
 ### Provider identifiers
 
@@ -31,8 +41,8 @@ and configs use. `adk-rust --provider` takes the same identifiers.
 
 | Identifier | Variant | `feature()` | `env_var()` | `default_model()` |
 |------------|---------|-------------|-------------|-------------------|
-| `gemini` | `Gemini` | `gemini` | `GOOGLE_API_KEY` (`alt_env_var()`: `GEMINI_API_KEY`) | `Some("gemini-3.8-flash")` |
-| `openai` | `Openai` | `openai` | `OPENAI_API_KEY` | `Some("gpt-6.1-sol")` |
+| `gemini` | `Gemini` | `gemini` | `GOOGLE_API_KEY` (`alt_env_var()`: `GEMINI_API_KEY`) | `Some("gemini-4-hydrogen")` |
+| `openai` | `Openai` | `openai` | `OPENAI_API_KEY` | `Some("gpt-6.2-sol")` |
 | `anthropic` | `Anthropic` | `anthropic` | `ANTHROPIC_API_KEY` | `Some("claude-sonnet-5-5")` |
 | `deepseek` | `Deepseek` | `deepseek` | `DEEPSEEK_API_KEY` | `Some("deepseek-flash")` |
 | `groq` | `Groq` | `groq` | `GROQ_API_KEY` | `Some("openai/gpt-oss-120b")` |
@@ -182,7 +192,7 @@ async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
 
     let api_key = std::env::var("GOOGLE_API_KEY")?;
-    let model = GeminiModel::new(&api_key, "gemini-3.8-flash")?;
+    let model = GeminiModel::new(&api_key, "gemini-4-hydrogen")?;
 
     let agent = LlmAgentBuilder::new("gemini_assistant")
         .description("Gemini-powered assistant")
@@ -200,8 +210,8 @@ async fn main() -> anyhow::Result<()> {
 
 | Model | Catalog role |
 |-------|--------------|
-| `gemini-3.8-flash` | Default, balanced |
-| `gemini-4-hydrogen` | Balanced |
+| `gemini-4-hydrogen` | Default, balanced |
+| `gemini-3.8-flash` | Balanced, previous generation; Google names `gemini-4-hydrogen` as its successor |
 | `gemini-4-neon` | Flagship |
 | `gemini-4-carbon` | Flagship |
 | `gemini-3.6-flash` | Balanced; Google names `gemini-4-hydrogen` as its successor |
@@ -300,7 +310,7 @@ async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
 
     let api_key = std::env::var("OPENAI_API_KEY")?;
-    let model = OpenAIClient::new(OpenAIConfig::new(&api_key, "gpt-6.1-sol"))?;
+    let model = OpenAIClient::new(OpenAIConfig::new(&api_key, "gpt-6.2-sol"))?;
 
     let agent = LlmAgentBuilder::new("openai_assistant")
         .description("OpenAI-powered assistant")
@@ -451,9 +461,13 @@ use adk_model::{OpenAICompatible, OpenAICompatibleConfig};
 
 fn build() -> anyhow::Result<OpenAICompatible> {
     let api_key = std::env::var("GEMINI_API_KEY")?;
-    Ok(OpenAICompatible::new(OpenAICompatibleConfig::gemini(api_key, "gemini-3.8-flash"))?)
+    Ok(OpenAICompatible::new(OpenAICompatibleConfig::gemini(api_key, "gemini-4-hydrogen"))?)
 }
 ```
+
+As on `GeminiModel`, a request to `gemini-3.6-flash`, `gemini-3.7-flash`, `gemini-3.8-flash` or a
+Gemini 4 model that sets `temperature`, `top_p` or `top_k` fails with
+`model.gemini.sampling_unsupported` before it is sent.
 
 Every key of a request's `extensions["openai"]` object is written into the request body as is,
 so Gemini-specific options such as `{"extra_body": {"google": {"thinking_config": {...}}}}`
@@ -541,10 +555,10 @@ fn build() -> anyhow::Result<OpenAICompatible> {
 
 | Model | Catalog role |
 |-------|--------------|
-| `gpt-6.1-sol` | Default, balanced |
+| `gpt-6.2-sol` | Default, balanced |
 | `gpt-6.3-astra` | Flagship |
 | `gpt-6.2-astra` | Flagship |
-| `gpt-6.2-sol` | Balanced |
+| `gpt-6.1-sol` | Balanced |
 | `gpt-6-astra` | Flagship |
 | `gpt-6.1-terra` | Balanced |
 | `gpt-6-sol` | Balanced |
