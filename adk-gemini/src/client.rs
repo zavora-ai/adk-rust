@@ -1097,11 +1097,14 @@ struct GoogleCloudConfig {
 
 #[cfg(feature = "vertex")]
 impl GoogleCloudConfig {
+    // The `us` and `eu` multi-regions are served only by the `.rep` hosts; their
+    // `{location}-aiplatform` form answers 404 or 501.
     fn endpoint(&self) -> String {
-        if self.location == "global" {
-            "https://aiplatform.googleapis.com".to_string()
-        } else {
-            format!("https://{}-aiplatform.googleapis.com", self.location)
+        match self.location.as_str() {
+            "global" => "https://aiplatform.googleapis.com".to_string(),
+            "us" => "https://aiplatform.us.rep.googleapis.com".to_string(),
+            "eu" => "https://aiplatform.eu.rep.googleapis.com".to_string(),
+            location => format!("https://{location}-aiplatform.googleapis.com"),
         }
     }
 }
@@ -2028,6 +2031,44 @@ mod client_tests {
             location: "europe-west4".to_string(),
         };
         assert_eq!(config.endpoint(), "https://europe-west4-aiplatform.googleapis.com");
+    }
+
+    #[test]
+    fn vertex_endpoint_table_maps_each_location_to_its_host() {
+        let table = [
+            ("global", "https://aiplatform.googleapis.com"),
+            ("us", "https://aiplatform.us.rep.googleapis.com"),
+            ("eu", "https://aiplatform.eu.rep.googleapis.com"),
+            ("us-central1", "https://us-central1-aiplatform.googleapis.com"),
+            ("europe-west4", "https://europe-west4-aiplatform.googleapis.com"),
+            ("us-east5", "https://us-east5-aiplatform.googleapis.com"),
+        ];
+        let resolved: Vec<(&str, String)> = table
+            .iter()
+            .map(|(location, _)| {
+                let config = GoogleCloudConfig {
+                    project_id: "my-project".to_string(),
+                    location: (*location).to_string(),
+                };
+                (*location, config.endpoint())
+            })
+            .collect();
+        let expected: Vec<(&str, String)> =
+            table.iter().map(|(location, host)| (*location, (*host).to_string())).collect();
+        assert_eq!(resolved, expected);
+    }
+
+    #[test]
+    fn vertex_multi_region_never_reaches_a_location_prefixed_host() {
+        for location in ["us", "eu"] {
+            let config = GoogleCloudConfig {
+                project_id: "my-project".to_string(),
+                location: location.to_string(),
+            };
+            let endpoint = config.endpoint();
+            assert_eq!(endpoint, format!("https://aiplatform.{location}.rep.googleapis.com"));
+            assert!(!endpoint.contains(&format!("{location}-aiplatform")));
+        }
     }
 }
 

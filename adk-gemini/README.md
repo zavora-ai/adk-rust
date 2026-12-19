@@ -533,8 +533,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A `location` of `"global"` resolves to `https://aiplatform.googleapis.com`; any other location
-uses `https://{location}-aiplatform.googleapis.com`.
+| `location` | Endpoint |
+|------------|----------|
+| `global` | `https://aiplatform.googleapis.com` |
+| `us` | `https://aiplatform.us.rep.googleapis.com` |
+| `eu` | `https://aiplatform.eu.rep.googleapis.com` |
+| any other, such as `us-central1` | `https://{location}-aiplatform.googleapis.com` |
+
+`with_google_cloud_endpoint` overrides the table.
 
 ## Backends
 
