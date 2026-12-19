@@ -320,8 +320,8 @@ pub use callbacks::{
 };
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use computer::{
-    ActuationOutput, ComputerAction, ComputerActionKind, ComputerActuator, MouseButton,
-    ScreenPoint, Screenshot, ScrollDirection,
+    ActuationOutput, BatchActuation, ComputerAction, ComputerActionKind, ComputerActuator,
+    ExtraMouseButton, MouseButton, ScreenPoint, ScreenTarget, Screenshot, ScrollDirection,
 };
 pub use context::{
     Artifacts, BUILTIN_TOOL_ORIGIN, BackpressurePolicy, BatchCall, CallbackContext,

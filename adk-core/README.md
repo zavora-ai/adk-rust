@@ -23,7 +23,7 @@ Core traits and types for ADK-Rust agents, tools, sessions, and events.
 - **`Session` / `State`** — conversation context
 - **`AdkError`** — the structured error envelope
 - **Governance** — `ToolPolicy`, `authorize_tool_call`, `GovernanceControl`, approvals, run budgets, and the spend ledger
-- **Computer actuation** — `ComputerActuator`, `ComputerAction`, `Screenshot`: the provider-neutral trait computer use tools act through, and `Tool::batch_group` for calls that run in order and stop at the first failure
+- **Computer actuation** — `ComputerActuator`, `ComputerAction`, `Screenshot`: the provider-neutral trait computer use tools act through, accessibility `ScreenTarget`s (an element, a text, or a point) for `ComputerAction::ClickTarget`, `ComputerActuator::perform_batch` for actions that run in order and stop at the first failure, and `Tool::batch_group` for tool calls that do the same
 - **Durable runtime contracts** — `LeaseStore`, `DurableRunStore`, `ScheduleStore`, `GovernanceStateStore`, `ActionLedger`, `ApprovalStore`, `SpendLedger`, `AuditLogStore`
 
 The crate contains no model provider client.
@@ -49,7 +49,7 @@ No feature is enabled by default.
 | Feature | Enables |
 |---------|---------|
 | `rustls` | `ensure_crypto_provider()` installs the `aws-lc-rs` rustls provider process-wide |
-| `conformance` | The `conformance` module: the `*_conformance_tests!` suites for durable store backends |
+| `conformance` | The `conformance` module: the `*_conformance_tests!` suites for durable store backends, decision models and computer actuators |
 | `cron` | Cron schedules in IANA time zones for `ScheduleStore` and `schedule::plan_fires` |
 | `webhooks` | The `webhook` module: Standard Webhooks signing, verification, and replay protection |
 | `egress-dns` | `egress::SystemResolver`: the operating system resolver for egress checks |
@@ -640,7 +640,7 @@ async fn main() -> adk_core::Result<()> {
 
 ### Store Conformance Suites
 
-The `conformance` feature provides one suite per durable store trait. A backend implements a harness that opens it and calls the matching `*_conformance_tests!` macro, which generates one `#[tokio::test]` per contract case: accounting, period rollover, fencing, single-winner concurrency across two handles, and restart survival. Every in-memory and `adk-session` backend runs the same suites.
+The `conformance` feature provides one suite per durable store trait. A backend implements a harness that opens it and calls the matching `*_conformance_tests!` macro, which generates one `#[tokio::test]` per contract case: accounting, period rollover, fencing, single-winner concurrency across two handles, and restart survival. Every in-memory and `adk-session` backend runs the same suites. `computer_actuator_conformance_tests!` checks a `ComputerActuator` over a test environment: unsupported actions and targets are refused before they reach it, and `perform_batch` stops at its first failure.
 
 ```toml
 [dev-dependencies]

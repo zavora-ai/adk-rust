@@ -1,5 +1,5 @@
-//! Conformance suites for the durable stores behind safe actions and the durable runtime, and
-//! for decision-model backends.
+//! Conformance suites for the durable stores behind safe actions and the durable runtime, for
+//! decision-model backends, and for computer actuators.
 //!
 //! Every store backend — the in-memory ones here, the SQL, Redis, MongoDB, Neo4j, and
 //! Firestore ones in `adk-session`, and any third-party one — proves its contract by
@@ -23,6 +23,7 @@
 //! | [`BudgetLedger`](crate::BudgetLedger) | [`BudgetLedgerHarness`](crate::conformance::BudgetLedgerHarness) | [`budget_ledger_conformance_tests!`](crate::budget_ledger_conformance_tests) | [`budget_ledger`](crate::conformance::budget_ledger) |
 //! | [`TurnJournal`](crate::TurnJournal) | [`TurnJournalHarness`](crate::conformance::TurnJournalHarness) | [`turn_journal_conformance_tests!`](crate::turn_journal_conformance_tests) | [`turn_journal`](crate::conformance::turn_journal) |
 //! | [`DecisionModel`](crate::DecisionModel) backends | [`DecisionModelHarness`](crate::conformance::DecisionModelHarness) | [`decision_model_conformance_tests!`](crate::decision_model_conformance_tests) | [`decision_model`](crate::conformance::decision_model) |
+//! | [`ComputerActuator`](crate::ComputerActuator) over a test environment | [`ComputerActuatorHarness`](crate::conformance::ComputerActuatorHarness) | [`computer_actuator_conformance_tests!`](crate::computer_actuator_conformance_tests) | [`computer_actuator`](crate::conformance::computer_actuator) |
 //!
 //! The harnesses of time-dependent stores receive the [`Clock`](crate::Clock) to read,
 //! and the suites drive it as a [`ManualClock`](crate::ManualClock), so lease expiry,
@@ -77,6 +78,7 @@ pub mod approval_service;
 pub mod approval_store;
 pub mod audit_log_store;
 pub mod budget_ledger;
+pub mod computer_actuator;
 pub mod consent_store;
 pub mod decision_model;
 pub mod governance_state_store;
@@ -93,6 +95,7 @@ pub use action_ledger::ActionLedgerHarness;
 pub use approval_store::ApprovalStoreHarness;
 pub use audit_log_store::AuditLogStoreHarness;
 pub use budget_ledger::{BudgetLedgerHarness, BudgetLedgerSetup};
+pub use computer_actuator::ComputerActuatorHarness;
 pub use consent_store::ConsentStoreHarness;
 pub use decision_model::DecisionModelHarness;
 pub use governance_state_store::GovernanceStateStoreHarness;
@@ -849,6 +852,33 @@ macro_rules! decision_model_conformance_tests {
         #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn decision_model_receipts_name_the_request() {
             $crate::conformance::decision_model::receipts_name_the_request(&$harness).await;
+        }
+    };
+}
+
+/// Generates one test per [`computer_actuator`] case for a [`ComputerActuatorHarness`].
+///
+/// See the [module documentation](crate::conformance) for an example.
+#[macro_export]
+macro_rules! computer_actuator_conformance_tests {
+    ($(#[$attr:meta])* harness = $harness:expr $(,)?) => {
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn actuator_refuses_unsupported_actions() {
+            $crate::conformance::computer_actuator::unsupported_actions_are_refused(&$harness)
+                .await;
+        }
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn actuator_batch_stops_at_its_first_failure() {
+            $crate::conformance::computer_actuator::a_batch_stops_at_its_first_failure(&$harness)
+                .await;
+        }
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn actuator_screenshots_match_the_display_size() {
+            $crate::conformance::computer_actuator::screenshots_match_the_display_size(&$harness)
+                .await;
         }
     };
 }

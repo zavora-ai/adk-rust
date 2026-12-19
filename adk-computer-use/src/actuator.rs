@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use adk_core::{
     ActuationOutput, AdkError, ComputerAction, ComputerActionKind, ComputerActuator, ErrorCategory,
-    ErrorComponent, MouseButton, Result, ScreenPoint, Screenshot, ScrollDirection, Toolset,
+    ErrorComponent, MouseButton, Result, ScreenPoint, ScreenTarget, Screenshot, ScrollDirection,
+    Toolset,
 };
 use adk_tool::{McpToolset, SimpleToolContext};
 use async_trait::async_trait;
@@ -19,6 +20,9 @@ pub const DEFAULT_SCREENSHOT_WIDTH: u32 = 1280;
 
 /// The longest `hold_key` computer-use-mcp performs, in seconds.
 const MAX_HOLD_SECONDS: f64 = 10.0;
+
+/// The most waypoints computer-use-mcp's `mouse_drag` takes.
+const MAX_DRAG_POINTS: usize = 64;
 
 /// How screenshot pixels map to the server's logical screen coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -142,6 +146,14 @@ where
 /// `click`, `mouse_move`, `scroll`, `type`, `key`, `hold_key` and `cursor_position`, plus
 /// `mouse_drag` or `left_click_drag` and `left_mouse_down`/`left_mouse_up` where the server's
 /// profile lists them (`ax` and above).
+///
+/// [`ComputerAction::ClickTarget`] clicks an element by the ref an `observe` call gave it
+/// (`click` with `ref`, where the server lists `observe`, computer-use-mcp 8.0 and later), the
+/// line of text that is exactly a label, found by OCR (`click_text` with `match: exact`), or a
+/// point. The server refuses a ref that no longer matches as `stale_ref`. Paths
+/// ([`ComputerAction::DragPath`]) go to `mouse_drag` and modified moves
+/// ([`ComputerAction::MoveWith`]) to `mouse_move`; side buttons and pixel scrolling are not
+/// offered.
 ///
 /// Give it to [`ComputerUseToolset`](crate::ComputerUseToolset), so every action passes the
 /// governed tool path — tool policy, confirmations, the kill switch, budgets and the action
@@ -297,8 +309,26 @@ where
             ComputerActionKind::Type => listed("type"),
             ComputerActionKind::Key => listed("key"),
             ComputerActionKind::HoldKey => listed("hold_key"),
-            // Zoom returns the region unscaled; the toolset performs waits itself.
-            ComputerActionKind::Zoom | ComputerActionKind::Wait => false,
+            ComputerActionKind::DragPath => listed("mouse_drag"),
+            ComputerActionKind::MoveWith => listed("mouse_move"),
+            ComputerActionKind::ClickTarget => listed("click") || listed("click_text"),
+            // Zoom returns the region unscaled; the toolset performs waits itself. No plain tool
+            // presses a side button or scrolls by pixels.
+            ComputerActionKind::Zoom
+            | ComputerActionKind::Wait
+            | ComputerActionKind::ExtraButton
+            | ComputerActionKind::ScrollBy => false,
+            _ => false,
+        }
+    }
+
+    fn supports_target(&self, target: &ScreenTarget) -> bool {
+        let listed = |tool: &str| self.tools.contains(tool);
+        match target {
+            ScreenTarget::Point(_) => listed("click"),
+            // Refs come from `observe`; the server that lists it takes `ref` on `click`.
+            ScreenTarget::Element { .. } => listed("click") && listed("observe"),
+            ScreenTarget::Text { .. } => listed("click_text"),
             _ => false,
         }
     }
@@ -383,6 +413,72 @@ where
                 }
                 let keys: Vec<&str> = keys.split('+').map(str::trim).collect();
                 self.act("hold_key", json!({ "keys": keys, "duration": seconds })).await
+            }
+            ComputerAction::DragPath { path, modifiers } => {
+                if !(2..=MAX_DRAG_POINTS).contains(&path.len()) {
+                    return Err(invalid(format!(
+                        "a drag path has {} points; computer-use-mcp takes 2 to \
+                         {MAX_DRAG_POINTS}",
+                        path.len()
+                    )));
+                }
+                let mapping = *self.mapping.read().await;
+                let path: Vec<[f64; 2]> =
+                    path.into_iter().map(|point| mapping.to_screen(point)).collect();
+                let mut arguments = json!({ "path": path, "button": "left" });
+                with_modifiers(&mut arguments, &modifiers)?;
+                self.act("mouse_drag", arguments).await
+            }
+            ComputerAction::MoveWith { at, modifiers } => {
+                let coordinate = self.mapping.read().await.to_screen(at);
+                let mut arguments = json!({ "coordinate": coordinate });
+                with_modifiers(&mut arguments, &modifiers)?;
+                self.act("mouse_move", arguments).await
+            }
+            ComputerAction::ClickTarget { target, button, count } => {
+                if !self.supports_target(&target) {
+                    return Err(unsupported(format!(
+                        "the server lists no tool to click {target:?}"
+                    )));
+                }
+                match target {
+                    ScreenTarget::Point(at) => {
+                        let coordinate = self.mapping.read().await.to_screen(at);
+                        let arguments = json!({
+                            "coordinate": coordinate,
+                            "button": button_name(button),
+                            "count": count,
+                        });
+                        self.act("click", arguments).await
+                    }
+                    ScreenTarget::Element { reference } => {
+                        let arguments = json!({
+                            "ref": reference,
+                            "button": button_name(button),
+                            "count": count,
+                        });
+                        self.act("click", arguments).await
+                    }
+                    ScreenTarget::Text { label } => {
+                        let button = match button {
+                            MouseButton::Left => "left",
+                            MouseButton::Right => "right",
+                            MouseButton::Middle => {
+                                return Err(unsupported(
+                                    "`click_text` clicks with the left or right button",
+                                ));
+                            }
+                        };
+                        let arguments = json!({
+                            "text": label,
+                            "match": "exact",
+                            "button": button,
+                            "click_count": count,
+                        });
+                        self.act("click_text", arguments).await
+                    }
+                    other => Err(unsupported(format!("{other:?} targets are not offered"))),
+                }
             }
             other => Err(unsupported(format!("{:?} actions are not offered", other.kind()))),
         }
