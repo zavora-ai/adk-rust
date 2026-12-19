@@ -20,7 +20,7 @@
 //! destination by name and never supplies a number.
 //!
 //! Providers: `openai-sip` (OpenAI Realtime SIP, `openai::sip`), `openai-live` (GPT-Live SIP,
-//! `openai::live`), and `livekit-sip` (LiveKit SIP, [`livekit`] when enabled).
+//! `openai::live`), and `livekit-sip` (LiveKit SIP, `telephony::livekit`).
 
 #[cfg(feature = "livekit-sip")]
 pub mod livekit;

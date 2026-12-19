@@ -636,8 +636,10 @@ mod tests {
         };
         assert_eq!(code, "decision_already_made");
         assert!(!message.contains("caller-secret"), "the provider's message is not kept");
-        let mut mulaw = RealtimeConfig::default();
-        mulaw.output_audio_format = Some(crate::audio::AudioEncoding::G711Ulaw);
+        let mulaw = RealtimeConfig {
+            output_audio_format: Some(crate::audio::AudioEncoding::G711Ulaw),
+            ..RealtimeConfig::default()
+        };
         let ringing = IncomingCall::new(LIVE_SIP_PROVIDER, "live_call1");
         assert!(
             matches!(model.answer(&ringing, &mulaw).await, Err(RealtimeError::ConfigError(_))),
@@ -726,10 +728,11 @@ mod tests {
             panic!("a 502 is an error");
         };
         assert_eq!(code, "502");
+        let unsent = sessions(&failing);
         let refused = |to: &str, trunk: SipTrunk| {
-            let config = LiveConfig::new("x");
-            let to = CallTarget::parse(to).unwrap();
-            async move { sessions(&failing).create_sip(&to, &trunk, &config).await.is_err() }
+            let (config, to, live) =
+                (LiveConfig::new("x"), CallTarget::parse(to).unwrap(), unsent.clone());
+            async move { live.create_sip(&to, &trunk, &config).await.is_err() }
         };
         assert!(refused("sip:desk@pbx.example", trunk()).await);
         assert!(
