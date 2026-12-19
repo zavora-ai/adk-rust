@@ -140,9 +140,11 @@ impl AnthropicClient {
         self.config.message_threads.then(|| self.threads.clone())
     }
 
+    /// Whether `model` takes `speed: "fast"`: Opus 5.5, Fable 5.2 and Mythos 5.2, and Opus 5
+    /// in research preview. Opus 4.8 lost fast mode on 2026-11-30.
     fn supports_fast_mode(model: &str) -> bool {
         let model = claude_id(model);
-        ["claude-opus-5", "claude-opus-4-8", "claude-fable-5-2", "claude-mythos-5-2"]
+        ["claude-opus-5", "claude-fable-5-2", "claude-mythos-5-2"]
             .iter()
             .any(|prefix| model.starts_with(prefix))
     }
@@ -475,7 +477,7 @@ impl AnthropicClient {
                 ErrorCategory::InvalidInput,
                 "model.anthropic.fast_mode_unsupported",
                 format!(
-                    "model '{model}' does not support Anthropic fast mode; use claude-opus-5-5, claude-fable-5-2, claude-mythos-5-2, claude-opus-5, or claude-opus-4-8, or disable fast_mode"
+                    "model '{model}' does not support Anthropic fast mode; use claude-opus-5-5, claude-fable-5-2, claude-mythos-5-2, or claude-opus-5, or disable fast_mode"
                 ),
             )
             .with_provider("anthropic"));
@@ -1886,17 +1888,23 @@ mod tests {
             "claude-fable-5-1",
             "claude-fable-5",
             "claude-mythos-5",
+            // Anthropic removed fast mode from Opus 4.8 on 2026-11-30.
+            "claude-opus-4-8",
+            "us.anthropic.claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-opus-4-6",
         ] {
             let config = AnthropicConfig::new("test", model).with_fast_mode(true);
             let error = AnthropicClient::build_message_params(model, 4096, &request, &config)
                 .expect_err("unsupported fast mode should be rejected locally");
-            assert_eq!(error.code, "model.anthropic.fast_mode_unsupported");
+            assert_eq!(error.code, "model.anthropic.fast_mode_unsupported", "{model}");
+            let (_, suggestion) = error.message.split_once("; use ").expect("names replacements");
+            assert!(!suggestion.contains("claude-opus-4-8"), "{}", error.message);
         }
 
         for model in [
             "claude-opus-5-5",
             "claude-opus-5",
-            "claude-opus-4-8",
             "claude-fable-5-2",
             "claude-mythos-5-2",
             "anthropic.claude-opus-5-5",

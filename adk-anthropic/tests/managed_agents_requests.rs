@@ -8,16 +8,24 @@
 #![cfg(feature = "managed-agents")]
 
 use adk_anthropic::managed_agents::{
-    CreateEnvironmentParams, ManagedAgentsClient, ToolConfig, UpdateCredentialParams,
-    UpdateMemoryParams,
+    CreateEnvironmentParams, CreateMemoryStoreParams, ManagedAgentsClient, ToolConfig,
+    UpdateCredentialParams, UpdateMemoryParams,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-/// Serves one request with `response` and reports its request line and body.
-async fn capture_one(response: Value) -> (String, oneshot::Receiver<(String, Value)>) {
+/// A request the local server received.
+struct Captured {
+    request_line: String,
+    /// Each `anthropic-beta` header value, in the order sent.
+    betas: Vec<String>,
+    body: Value,
+}
+
+/// Serves one request with `response` and reports what it received.
+async fn capture_one(response: Value) -> (String, oneshot::Receiver<Captured>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (sender, receiver) = oneshot::channel();
@@ -51,9 +59,16 @@ async fn capture_one(response: Value) -> (String, oneshot::Receiver<(String, Val
         );
         socket.write_all(reply.as_bytes()).await.unwrap();
         let request_line = head.lines().next().unwrap_or_default().to_string();
-        let sent =
+        let betas = head
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("anthropic-beta").then(|| value.trim().to_string())
+            })
+            .collect();
+        let body =
             if body.is_empty() { Value::Null } else { serde_json::from_slice(&body).unwrap() };
-        let _ = sender.send((request_line, sent));
+        let _ = sender.send(Captured { request_line, betas, body });
     });
     (format!("http://{address}"), receiver)
 }
@@ -76,7 +91,7 @@ async fn update_credential_posts_to_the_credential() {
         .await
         .unwrap();
 
-    let (request_line, body) = sent.await.unwrap();
+    let Captured { request_line, body, .. } = sent.await.unwrap();
     assert_eq!(request_line, "POST /v1/vaults/vlt_1/credentials/vcrd_1 HTTP/1.1");
     assert_eq!(body, json!({"auth": {"type": "static_bearer", "token": "new"}}));
     assert_eq!(credential.id, "vcrd_1");
@@ -99,9 +114,32 @@ async fn update_memory_posts_to_the_memory() {
         .await
         .unwrap();
 
-    let (request_line, body) = sent.await.unwrap();
+    let Captured { request_line, betas, body } = sent.await.unwrap();
     assert_eq!(request_line, "POST /v1/memory_stores/memstore_1/memories/mem_1 HTTP/1.1");
+    assert_eq!(betas, ["agent-memory-2026-07-22"]);
     assert_eq!(body, json!({"path": "/archive/notes.md"}));
+}
+
+/// The API answers 400 to a memory store call that carries the managed-agents beta as well.
+#[tokio::test]
+async fn memory_store_calls_send_only_the_agent_memory_beta() {
+    let (base_url, sent) = capture_one(json!({"id": "memstore_1", "name": "notes"})).await;
+
+    client(&base_url)
+        .create_memory_store(CreateMemoryStoreParams { name: "notes".into(), description: None })
+        .await
+        .unwrap();
+
+    let Captured { request_line, betas, body } = sent.await.unwrap();
+    assert_eq!(request_line, "POST /v1/memory_stores HTTP/1.1");
+    assert_eq!(betas, ["agent-memory-2026-07-22"]);
+    assert_eq!(body, json!({"name": "notes"}));
+
+    let (base_url, sent) = capture_one(json!({"data": []})).await;
+    client(&base_url).list_memory_versions("memstore_1").await.unwrap();
+    let Captured { request_line, betas, .. } = sent.await.unwrap();
+    assert_eq!(request_line, "GET /v1/memory_stores/memstore_1/memory_versions HTTP/1.1");
+    assert_eq!(betas, ["agent-memory-2026-07-22"]);
 }
 
 #[tokio::test]
@@ -110,8 +148,9 @@ async fn default_cloud_environment_denies_network_egress() {
 
     client(&base_url).create_environment(CreateEnvironmentParams::cloud("sandbox")).await.unwrap();
 
-    let (request_line, body) = sent.await.unwrap();
+    let Captured { request_line, betas, body } = sent.await.unwrap();
     assert_eq!(request_line, "POST /v1/environments HTTP/1.1");
+    assert_eq!(betas, ["managed-agents-2026-04-01"]);
     assert_eq!(
         body,
         json!({

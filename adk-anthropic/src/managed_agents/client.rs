@@ -34,13 +34,17 @@ const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 /// Default SSE stream timeout in seconds.
 const DEFAULT_SSE_TIMEOUT_SECS: u64 = 300;
 
+/// Beta header of the memory store endpoints, sent in place of `managed-agents-2026-04-01`.
+const AGENT_MEMORY_BETA: &str = "agent-memory-2026-07-22";
+
 /// Client for the Anthropic Managed Agents API.
 ///
 /// This is a direct-client surface for managing long-running agent sessions.
 /// It is NOT wired into the `adk-runner` `Agent` trait — managed agent sessions
 /// are stateful, SSE-driven, and long-running (minutes to hours).
 ///
-/// All requests include the beta header `managed-agents-2026-04-01`.
+/// Requests include the beta header `managed-agents-2026-04-01`, except memory store
+/// calls, which send `agent-memory-2026-07-22` in its place.
 ///
 /// # Example
 ///
@@ -196,6 +200,15 @@ impl ManagedAgentsClient {
     pub(crate) fn build_url(&self, endpoint: &str) -> String {
         let base = self.base_url.trim_end_matches('/');
         format!("{base}/v1/{endpoint}")
+    }
+
+    /// The headers of a memory store call: `agent-memory-2026-07-22` replaces the
+    /// managed-agents beta, because the API answers 400 to a memory store call that
+    /// carries both.
+    fn memory_headers(&self) -> HeaderMap {
+        let mut headers = (*self.cached_headers).clone();
+        headers.insert("anthropic-beta", HeaderValue::from_static(AGENT_MEMORY_BETA));
+        headers
     }
 
     // ─── Environment CRUD ────────────────────────────────────────────────────
@@ -1087,7 +1100,7 @@ impl ManagedAgentsClient {
         let response = self
             .client
             .post(&url)
-            .headers((*self.cached_headers).clone())
+            .headers(self.memory_headers())
             .json(&params)
             .send()
             .await
@@ -1100,9 +1113,9 @@ impl ManagedAgentsClient {
     pub async fn list_memory_stores(&self) -> Result<Vec<MemoryStore>> {
         let url = self.build_url("memory_stores");
         let response =
-            self.client.get(&url).headers((*self.cached_headers).clone()).send().await.map_err(
-                |e| Error::connection(format!("failed to list memory stores: {e}"), None),
-            )?;
+            self.client.get(&url).headers(self.memory_headers()).send().await.map_err(|e| {
+                Error::connection(format!("failed to list memory stores: {e}"), None)
+            })?;
 
         let list: MemoryListResponse<MemoryStore> = handle_response(response).await?;
         Ok(list.data)
@@ -1111,13 +1124,13 @@ impl ManagedAgentsClient {
     /// Get a memory store by ID.
     pub async fn get_memory_store(&self, store_id: &str) -> Result<MemoryStore> {
         let url = self.build_url(&format!("memory_stores/{store_id}"));
-        let response =
-            self.client
-                .get(&url)
-                .headers((*self.cached_headers).clone())
-                .send()
-                .await
-                .map_err(|e| Error::connection(format!("failed to get memory store: {e}"), None))?;
+        let response = self
+            .client
+            .get(&url)
+            .headers(self.memory_headers())
+            .send()
+            .await
+            .map_err(|e| Error::connection(format!("failed to get memory store: {e}"), None))?;
 
         handle_response(response).await
     }
@@ -1126,9 +1139,9 @@ impl ManagedAgentsClient {
     pub async fn archive_memory_store(&self, store_id: &str) -> Result<()> {
         let url = self.build_url(&format!("memory_stores/{store_id}/archive"));
         let response =
-            self.client.post(&url).headers((*self.cached_headers).clone()).send().await.map_err(
-                |e| Error::connection(format!("failed to archive memory store: {e}"), None),
-            )?;
+            self.client.post(&url).headers(self.memory_headers()).send().await.map_err(|e| {
+                Error::connection(format!("failed to archive memory store: {e}"), None)
+            })?;
 
         handle_empty_response(response).await
     }
@@ -1137,9 +1150,9 @@ impl ManagedAgentsClient {
     pub async fn delete_memory_store(&self, store_id: &str) -> Result<()> {
         let url = self.build_url(&format!("memory_stores/{store_id}"));
         let response =
-            self.client.delete(&url).headers((*self.cached_headers).clone()).send().await.map_err(
-                |e| Error::connection(format!("failed to delete memory store: {e}"), None),
-            )?;
+            self.client.delete(&url).headers(self.memory_headers()).send().await.map_err(|e| {
+                Error::connection(format!("failed to delete memory store: {e}"), None)
+            })?;
 
         handle_empty_response(response).await
     }
@@ -1156,7 +1169,7 @@ impl ManagedAgentsClient {
         let response = self
             .client
             .post(&url)
-            .headers((*self.cached_headers).clone())
+            .headers(self.memory_headers())
             .json(&params)
             .send()
             .await
@@ -1168,13 +1181,13 @@ impl ManagedAgentsClient {
     /// List memories in a store.
     pub async fn list_memories(&self, store_id: &str) -> Result<Vec<Memory>> {
         let url = self.build_url(&format!("memory_stores/{store_id}/memories"));
-        let response =
-            self.client
-                .get(&url)
-                .headers((*self.cached_headers).clone())
-                .send()
-                .await
-                .map_err(|e| Error::connection(format!("failed to list memories: {e}"), None))?;
+        let response = self
+            .client
+            .get(&url)
+            .headers(self.memory_headers())
+            .send()
+            .await
+            .map_err(|e| Error::connection(format!("failed to list memories: {e}"), None))?;
 
         let list: MemoryListResponse<Memory> = handle_response(response).await?;
         Ok(list.data)
@@ -1183,13 +1196,13 @@ impl ManagedAgentsClient {
     /// Get a memory by ID.
     pub async fn get_memory(&self, store_id: &str, memory_id: &str) -> Result<Memory> {
         let url = self.build_url(&format!("memory_stores/{store_id}/memories/{memory_id}"));
-        let response =
-            self.client
-                .get(&url)
-                .headers((*self.cached_headers).clone())
-                .send()
-                .await
-                .map_err(|e| Error::connection(format!("failed to get memory: {e}"), None))?;
+        let response = self
+            .client
+            .get(&url)
+            .headers(self.memory_headers())
+            .send()
+            .await
+            .map_err(|e| Error::connection(format!("failed to get memory: {e}"), None))?;
 
         handle_response(response).await
     }
@@ -1207,7 +1220,7 @@ impl ManagedAgentsClient {
         let response = self
             .client
             .post(&url)
-            .headers((*self.cached_headers).clone())
+            .headers(self.memory_headers())
             .json(&params)
             .send()
             .await
@@ -1222,7 +1235,7 @@ impl ManagedAgentsClient {
         let response = self
             .client
             .delete(&url)
-            .headers((*self.cached_headers).clone())
+            .headers(self.memory_headers())
             .send()
             .await
             .map_err(|e| Error::connection(format!("failed to delete memory: {e}"), None))?;
@@ -1236,9 +1249,9 @@ impl ManagedAgentsClient {
     pub async fn list_memory_versions(&self, store_id: &str) -> Result<Vec<MemoryVersion>> {
         let url = self.build_url(&format!("memory_stores/{store_id}/memory_versions"));
         let response =
-            self.client.get(&url).headers((*self.cached_headers).clone()).send().await.map_err(
-                |e| Error::connection(format!("failed to list memory versions: {e}"), None),
-            )?;
+            self.client.get(&url).headers(self.memory_headers()).send().await.map_err(|e| {
+                Error::connection(format!("failed to list memory versions: {e}"), None)
+            })?;
 
         let list: MemoryListResponse<MemoryVersion> = handle_response(response).await?;
         Ok(list.data)
@@ -1252,9 +1265,9 @@ impl ManagedAgentsClient {
     ) -> Result<MemoryVersion> {
         let url = self.build_url(&format!("memory_stores/{store_id}/memory_versions/{version_id}"));
         let response =
-            self.client.get(&url).headers((*self.cached_headers).clone()).send().await.map_err(
-                |e| Error::connection(format!("failed to get memory version: {e}"), None),
-            )?;
+            self.client.get(&url).headers(self.memory_headers()).send().await.map_err(|e| {
+                Error::connection(format!("failed to get memory version: {e}"), None)
+            })?;
 
         handle_response(response).await
     }
@@ -1266,7 +1279,7 @@ impl ManagedAgentsClient {
         let response = self
             .client
             .post(&url)
-            .headers((*self.cached_headers).clone())
+            .headers(self.memory_headers())
             .json(&serde_json::json!({}))
             .send()
             .await
@@ -1872,6 +1885,24 @@ mod tests {
         assert_eq!(headers.get("anthropic-version").unwrap(), "2023-06-01");
         assert_eq!(headers.get("anthropic-beta").unwrap(), "managed-agents-2026-04-01");
         assert_eq!(headers.get("content-type").unwrap(), "application/json");
+    }
+
+    #[test]
+    fn memory_headers_replace_the_managed_agents_beta() {
+        let client = ManagedAgentsClient::new("test-key").unwrap();
+
+        let headers = client.memory_headers();
+
+        let betas: Vec<_> = headers.get_all("anthropic-beta").iter().collect();
+        assert_eq!(betas, ["agent-memory-2026-07-22"]);
+        let mut expected = build_headers("test-key").unwrap();
+        expected.insert("anthropic-beta", HeaderValue::from_static("agent-memory-2026-07-22"));
+        assert_eq!(headers, expected);
+        assert_eq!(
+            client.cached_headers.get("anthropic-beta").unwrap(),
+            "managed-agents-2026-04-01",
+            "every other call keeps the managed-agents beta"
+        );
     }
 
     #[test]

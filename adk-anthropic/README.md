@@ -33,7 +33,7 @@ This project is an **unofficial** community-maintained library. It is not affili
 - **Vision** — URL and base64 image analysis
 - **PDF processing** — URL, base64, and Files API PDF analysis with citations
 - **Token counting** — `/v1/messages/count_tokens` endpoint
-- **Fast mode** — `speed: "fast"` (`SpeedMode::Fast`) on Claude Opus 5.5, Fable 5.2 and Mythos 5.2; research preview on Opus 5 and Opus 4.8
+- **Fast mode** — `speed: "fast"` (`SpeedMode::Fast`) on Claude Opus 5.5, Fable 5.2 and Mythos 5.2; research preview on Opus 5. Opus 4.8 has had no fast mode since 2026-11-30
 - **Refusals** — `Message::stop_details` carries the category and explanation of a `refusal` stop, streamed and unary
 - **Request customization** — caller-selected beta headers, bearer auth, API-version overrides, and exact per-request headers
 - **Advisor tool** — `AdvisorTool20260301` (`ToolUnionParam::Advisor20260301`) declares `advisor_20260301` (beta); the client sends `advisor-tool-2026-03-01` while a request declares it or replays an `advisor_tool_result` block
@@ -76,8 +76,8 @@ adk-anthropic = "3.0.0"
 | Claude Sonnet 4.6 | `claude-sonnet-4-6` | Previous generation |
 | Claude Haiku 4.5 | `claude-haiku-4-5` | Previous Haiku |
 
-`claude-sonnet-4-5` is deprecated and retires on 2026-11-30; Claude Opus 4.1, Opus 4, Sonnet 4
-and the Claude 3 models are retired.
+`claude-opus-4-5` is deprecated and retires on 2027-01-22; Claude Sonnet 4.5, Opus 4.1, Opus 4,
+Sonnet 4 and the Claude 3 models are retired.
 
 `KnownModel` covers the Claude 4 family. The Claude 5 identifiers come from factories that
 return `Model::Custom`: `Model::claude_fable_5_2()`, `claude_mythos_5_2()`, `claude_fable_5_1()`,
@@ -203,7 +203,7 @@ fn main() -> Result<(), adk_anthropic::Error> {
 | Mid-stream `error` event | `AccumulatingStream` yields it as `Err` (`overloaded_error` → `Error::ServiceUnavailable`, `rate_limit_error` → `Error::RateLimit`) and sends the error, not the partial message, through its channel |
 | Unknown SSE event type | Logged at `debug` and surfaced as `MessageStreamEvent::Unknown` with its JSON payload |
 | Unknown content block, delta, or stop reason | Deserialized to `ContentBlock::Unknown`, `ContentBlockDelta::Unknown`, or `StopReason::Unknown` with the raw value; the message still parses |
-| Request validation | Text is capped at 1 MB per message and 100 KB for the system prompt; base64 images at 5 MB and PDFs at 32 MB each; base64 media plus text at 32 MB per request |
+| Request validation | Text is capped at 1 MB per message and 100 KB for the system prompt; base64 images at 5 MB and PDFs at 32 MB each; base64 media plus text at 128 MB per request on `api.anthropic.com` and 32 MB on any other base URL |
 
 ```rust
 use std::time::Duration;
@@ -267,7 +267,7 @@ Run any example with `cargo run -p adk-anthropic --example <name>`:
 | `compaction` | Server-side compaction events |
 | `token_counting` | Token count estimation before sending |
 | `stop_reasons` | Handling all stop reason values |
-| `fast_mode` | Fast inference mode for Opus 4.6 (beta) |
+| `fast_mode` | Fast mode on Claude Opus 5.5, compared with standard speed |
 | `citations` | Document citations (plain text, custom content, multi-doc) |
 | `pdf_processing` | PDF analysis via URL, base64, and with citations |
 | `vision` | Image understanding via URL |
@@ -294,6 +294,11 @@ Run with `cargo run -p adk-anthropic --example <name> --features managed-agents`
 | `CreateEnvironmentParams::cloud(name)` | `limited` networking: no hosts, package registries, or MCP servers | `cloud_limited(name, hosts)`, `cloud_unrestricted(name)` |
 | `ToolConfig::agent_toolset()` | The agent toolset with `web_fetch` and `web_search` disabled | `ToolConfig::agent_toolset_with_web()` |
 | `ToolConfig::agent_toolset_with_policy(policy)` | The same, with a permission policy | Add web entries to `configs` |
+
+Memory store calls send the `agent-memory-2026-07-22` beta header in place of
+`managed-agents-2026-04-01`, because the API answers 400 to a memory store call that carries
+both. Every other call, including a session that attaches a memory store, sends
+`managed-agents-2026-04-01`.
 
 The web tools run on Anthropic's servers, so an environment's networking policy does
 not restrict them.
