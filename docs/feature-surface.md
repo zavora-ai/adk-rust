@@ -1,7 +1,7 @@
 # The `adk-rust` feature surface
 
 `adk-rust` is both a re-export facade and a dependency menu. Every new capability
-arrives as a new top-level feature, so the menu has grown to **155 features**
+arrives as a new top-level feature, so the menu has grown to **156 features**
 across 44 crates. This records what the surface currently is, which parts of it
 are load-bearing, and the rule that keeps it from growing further.
 
@@ -24,9 +24,9 @@ everyone.
 
 | Bucket | Count | Disposition |
 |---|---:|---|
-| Features | 155 | What `--report` lists by axis. Unadvertised members of a bundle keep working and keep their feature key. |
+| Features | 156 | What `--report` lists by axis. Unadvertised members of a bundle keep working and keep their feature key. |
 | Deprecated no-ops | 0 | The 19 aliases were folded into their siblings in 3.0.0; see [below](#the-19-aliases-removed-in-300). |
-| **Total** | **155** | |
+| **Total** | **156** | |
 
 Nothing is removed in a minor release. `STABILITY.md` (Deprecation Policy)
 requires an `#[deprecated]` announcement and an N+2 minor grace period before a
@@ -37,7 +37,7 @@ public item goes away; features are held to the same standard even though
 
 An earlier estimate of 143 → 25 was wrong, and the resolver is what shows why.
 **24 features are choose-one selectors** — twelve LLM providers, thirteen
-database backends minus the default, five realtime transports. They are
+database backends minus the default, six realtime transports. They are
 semantically exclusive: `features = ["gemini", "postgres-session"]` is a
 different build from either alone. Collapsing them into one bundle per axis
 would change what a manifest means, not just how long the list is. The
@@ -49,7 +49,7 @@ achievable reduction is the advertised surface, not the feature count.
 |---|---:|---|---|
 | tier | 7 | — | `minimal` (default), `standard`, `enterprise`, `full`, `gemini-agent-platform{,-full}` |
 | capability | 54 | — | `agents`, `models`, `tools`, `server`, `runner`, `eval`, … |
-| choose-one | 26 | — | providers, database backends, realtime transports; `mistralrs` links `adk-mistralrs`, in-process local inference (spec 3.1 §8.4) |
+| choose-one | 27 | — | providers, database backends, realtime transports; `mistralrs` links `adk-mistralrs`, in-process local inference (spec 3.1 §8.4); `openai-live` forwards `adk-realtime/openai-live`, GPT-Live (spec 3.8 §7.7), which links `adk-runner` and the telephony traits beside the OpenAI WebSocket transport, Experimental and in no tier |
 | cli | 7 | `cli` | `cli` compiles DeepSeek and Groq, which share its reqwest stack; `cli-mistralrs` links `adk-mistralrs` through the CLI (spec 3.1 §8.1) |
 | action | 4 | `action` / `action-full` | `action` includes the database and email placeholders, `action-http` the RSS node |
 | media | 10 | `audio` / `audio-onnx` | `audio-onnx` compiles every ONNX speech model on one `ort` runtime |

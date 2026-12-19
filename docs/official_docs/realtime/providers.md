@@ -71,6 +71,21 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
 |-------|-----|
 | `gpt-live-1.2` | The default (`adk_model::catalog::OPENAI_LIVE_DEFAULT`) |
 | `gpt-live-1.1` | Data-residency deployments: OpenAI documents US and EU residency for `gpt-live-1` and `gpt-live-1.1` only |
+| `gpt-live-1` | Deprecated: shuts down on 2027-06-01; move to `gpt-live-1.1` (`adk_model::catalog` lists the replacement) |
+
+| Price | Per minute, billed per second |
+|-------|-------------------------------|
+| Active | $0.05 |
+| Standby | $0.02 |
+| Shared video (`gpt-live-1.2`) | $0.02 more, while the caller shares |
+| Responses or Decisions backend | the backend model's own token rates, billed separately |
+
+With the umbrella crate, enable `openai-live` (Experimental, in no tier):
+
+```toml
+[dependencies]
+adk-rust = { version = "3.0.0", features = ["openai-live"] }
+```
 
 | Piece | What it does |
 |-------|--------------|
