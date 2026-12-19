@@ -34,7 +34,9 @@ impl AnthropicClient {
     ///
     /// Calls `POST /v1/messages/count_tokens` using the same request
     /// construction as `generate_content`, so system prompt extraction,
-    /// multimodal mapping, and tool conversion all apply.
+    /// multimodal mapping, and tool conversion all apply. A built-in tool
+    /// `adk_anthropic::ToolUnionParam` does not model, which generation sends as raw JSON,
+    /// is left out of the count.
     ///
     /// # Errors
     ///

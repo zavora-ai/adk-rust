@@ -1354,6 +1354,269 @@ impl Anthropic {
         self.stream_with_resolved_headers(params, Some(headers)).await
     }
 
+    /// Checks a raw Messages body against the endpoint's request limit and sets its `stream`
+    /// flag, which the raw methods own.
+    fn prepare_raw_body(&self, body: &mut serde_json::Value, stream: bool) -> Result<()> {
+        /// Counts serialized bytes without holding a second copy of the body.
+        struct ByteCount(usize);
+        impl std::io::Write for ByteCount {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 += bytes.len();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let Some(object) = body.as_object_mut() else {
+            return Err(Error::validation(
+                "A raw Messages request body must be a JSON object",
+                Some("body".to_string()),
+            ));
+        };
+        object.insert("stream".to_string(), serde_json::Value::Bool(stream));
+        let mut count = ByteCount(0);
+        serde_json::to_writer(&mut count, body).map_err(|error| {
+            Error::serialization(
+                format!("Failed to serialize the raw request body: {error}"),
+                Some(Box::new(error)),
+            )
+        })?;
+        let max_request_bytes = self.max_request_bytes();
+        if count.0 > max_request_bytes {
+            return Err(Error::validation(
+                format!(
+                    "The request body of {} bytes exceeds the Messages API request limit of \
+                     {max_request_bytes} bytes; upload large images or PDFs through the Files \
+                     API and reference them by file ID",
+                    count.0
+                ),
+                Some("body".to_string()),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn send_raw_with_resolved_headers(
+        &self,
+        mut body: serde_json::Value,
+        replacement_headers: Option<HeaderMap>,
+    ) -> Result<Message> {
+        let start = Instant::now();
+        CLIENT_REQUESTS.click();
+        if let Err(error) = self.prepare_raw_body(&mut body, false) {
+            CLIENT_REQUEST_ERRORS.click();
+            CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
+            return Err(error);
+        }
+        let headers = replacement_headers.unwrap_or_else(|| self.default_headers());
+
+        let result = self
+            .retry_with_backoff(|| async {
+                let url = self.build_url("messages");
+                self.execute_post_request(&url, &body, Some(headers.clone())).await
+            })
+            .await;
+
+        CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
+        if result.is_err() {
+            CLIENT_REQUEST_ERRORS.click();
+        }
+        result
+    }
+
+    /// Sends a Messages request body as given and returns the typed response.
+    ///
+    /// Use it for request fields and tools [`MessageCreateParams`] does not model yet. The
+    /// body goes to `POST /v1/messages` unchanged except for `stream`, which is set to
+    /// `false`: the typed validation, the beta headers derived from typed features and the
+    /// thinking temperature fix of [`send`](Self::send) do not apply, so pass any beta in
+    /// `anthropic-beta` through [`send_raw_with_headers`](Self::send_raw_with_headers).
+    /// The body is still held to the endpoint's request limit, and retries follow the
+    /// client's retry settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error when `body` is not a JSON object or exceeds the request
+    /// limit, and the API's error when the request fails.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::Anthropic;
+    /// use serde_json::json;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let message = client
+    ///     .send_raw(json!({
+    ///         "model": "claude-sonnet-5-5",
+    ///         "max_tokens": 1024,
+    ///         "messages": [{"role": "user", "content": "What changed in Rust 1.95?"}],
+    ///         "tools": [{"type": "web_search_20260318", "name": "web_search"}],
+    ///     }))
+    ///     .await?;
+    /// # let _ = message;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn send_raw(&self, body: serde_json::Value) -> Result<Message> {
+        self.send_raw_with_resolved_headers(body, None).await
+    }
+
+    /// Sends a raw Messages request body with an exact replacement header map.
+    ///
+    /// The headers replace every client default, as in
+    /// [`send_with_headers`](Self::send_with_headers); start from
+    /// [`default_headers_for_request`](Self::default_headers_for_request) or
+    /// [`message_headers_for_request`](Self::message_headers_for_request).
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`send_raw`](Self::send_raw).
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::{Anthropic, HeaderValue};
+    /// use serde_json::json;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let mut headers = client.default_headers_for_request();
+    /// headers.insert("anthropic-beta", HeaderValue::from_static("compact-2026-09-04"));
+    /// let body = json!({
+    ///     "model": "claude-opus-5-5",
+    ///     "max_tokens": 1024,
+    ///     "messages": [{"role": "user", "content": "Hello"}],
+    /// });
+    /// let message = client.send_raw_with_headers(body, headers).await?;
+    /// # let _ = message;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn send_raw_with_headers(
+        &self,
+        body: serde_json::Value,
+        headers: HeaderMap,
+    ) -> Result<Message> {
+        self.send_raw_with_resolved_headers(body, Some(headers)).await
+    }
+
+    async fn stream_raw_with_resolved_headers(
+        &self,
+        mut body: serde_json::Value,
+        replacement_headers: Option<HeaderMap>,
+    ) -> Result<impl Stream<Item = Result<MessageStreamEvent>> + use<>> {
+        let start = Instant::now();
+        CLIENT_REQUESTS.click();
+        if let Err(error) = self.prepare_raw_body(&mut body, true) {
+            CLIENT_REQUEST_ERRORS.click();
+            CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
+            return Err(error);
+        }
+        let headers = replacement_headers.unwrap_or_else(|| {
+            let mut headers = self.default_headers();
+            headers.insert(header::ACCEPT, HeaderValue::from_static("text/event-stream"));
+            headers
+        });
+
+        let response = self
+            .retry_with_backoff(|| async {
+                let url = self.build_url("messages");
+                self.send_stream_request(&url, headers.clone(), &body).await
+            })
+            .await;
+
+        CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
+        match response {
+            Ok(response) => {
+                Ok(process_sse_with_timeout(response.bytes_stream(), self.idle_timeout))
+            }
+            Err(error) => {
+                CLIENT_REQUEST_ERRORS.click();
+                Err(error)
+            }
+        }
+    }
+
+    /// Streams a Messages request body as given and returns the typed events.
+    ///
+    /// The body is sent as in [`send_raw`](Self::send_raw), with `stream` set to `true` and
+    /// `accept: text/event-stream`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`send_raw`](Self::send_raw).
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::Anthropic;
+    /// use futures::StreamExt;
+    /// use serde_json::json;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let body = json!({
+    ///     "model": "claude-sonnet-5-5",
+    ///     "max_tokens": 1024,
+    ///     "messages": [{"role": "user", "content": "Hello"}],
+    /// });
+    /// let mut events = Box::pin(client.stream_raw(body).await?);
+    /// while let Some(event) = events.next().await {
+    ///     let _ = event?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn stream_raw(
+        &self,
+        body: serde_json::Value,
+    ) -> Result<impl Stream<Item = Result<MessageStreamEvent>> + use<>> {
+        self.stream_raw_with_resolved_headers(body, None).await
+    }
+
+    /// Streams a raw Messages request body with an exact replacement header map.
+    ///
+    /// The headers replace every client default, `accept` included, so they should carry
+    /// `accept: text/event-stream`;
+    /// [`message_headers_for_request`](Self::message_headers_for_request) with `streaming`
+    /// set builds such a map.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`send_raw`](Self::send_raw).
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_anthropic::{Anthropic, HeaderValue};
+    /// use serde_json::json;
+    ///
+    /// # async fn example() -> adk_anthropic::Result<()> {
+    /// let client = Anthropic::new(None)?;
+    /// let mut headers = client.default_headers_for_request();
+    /// headers.insert("accept", HeaderValue::from_static("text/event-stream"));
+    /// let body = json!({
+    ///     "model": "claude-sonnet-5-5",
+    ///     "max_tokens": 1024,
+    ///     "messages": [{"role": "user", "content": "Hello"}],
+    /// });
+    /// let events = client.stream_raw_with_headers(body, headers).await?;
+    /// # let _ = events;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn stream_raw_with_headers(
+        &self,
+        body: serde_json::Value,
+        headers: HeaderMap,
+    ) -> Result<impl Stream<Item = Result<MessageStreamEvent>> + use<>> {
+        self.stream_raw_with_resolved_headers(body, Some(headers)).await
+    }
+
     /// Send a message with Claude server-side refusal fallback enabled.
     ///
     /// The beta API retries only safety-classifier refusals. Rate limits,

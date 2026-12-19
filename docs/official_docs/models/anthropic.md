@@ -219,12 +219,51 @@ fn build(token: Arc<RwLock<String>>) -> Result<AnthropicClient, adk_core::AdkErr
 | Frequency | Once per HTTP attempt, retries included |
 | Prompt cache | `cache_control` breakpoints are already placed; edits to `system`, `tools`, or cached blocks can miss the cache |
 | I/O | None — the closure is synchronous; refresh tokens out of band and read them here |
-| Rejected | Changing `stream`, an invalid body, or a top-level field `MessageCreateParams` does not model (`model.anthropic.request_adapter`, nothing sent) |
+| Rejected | Changing `stream`, or a body whose modelled part is not valid `MessageCreateParams` (`model.anthropic.request_adapter`, nothing sent) |
+| Fields `MessageCreateParams` does not model | Kept: the body is sent as it stands through the raw path below; a top-level key set to `null` is removed |
 | Without an adapter | The client sends the same requests through the SDK's normal send and stream methods |
 
 On the `adk-anthropic` client, `Anthropic::message_headers_for_request` returns the headers
 `send` or `stream` would send for given parameters, feature-derived `anthropic-beta` values
 included, as a starting map for `send_with_headers` and `stream_with_headers`.
+
+### Raw requests and new tools
+
+`Anthropic::send_raw` and `Anthropic::stream_raw` send a `serde_json::Value` body to
+`POST /v1/messages` and return the typed `Message` and stream events, for request fields and
+tools `MessageCreateParams` does not model yet. `send_raw_with_headers` and
+`stream_raw_with_headers` take an exact header map, as `send_with_headers` does.
+
+```rust
+use adk_anthropic::Anthropic;
+use serde_json::json;
+
+async fn ask(client: &Anthropic) -> adk_anthropic::Result<()> {
+    let message = client
+        .send_raw(json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": "What changed in Rust 1.95?"}],
+            "tools": [{"type": "web_search_20260318", "name": "web_search"}],
+        }))
+        .await?;
+    println!("{:?}", message.stop_reason);
+    Ok(())
+}
+```
+
+| Behaviour | Rule |
+|-----------|------|
+| Body | Sent unchanged except `stream`, which the method sets |
+| Limit | The serialized body is held to the endpoint's request limit (128 MB first-party, 32 MB elsewhere) before sending |
+| Headers | The client defaults, plus `accept: text/event-stream` when streaming; beta headers are not derived from the body |
+| Not applied | The typed validation and the thinking `temperature` fix of `send` |
+| Retries | The client's retry settings, as for `send` |
+
+Through `adk-model`, an entry of `extensions["anthropic"]["built_in_tools"]` that
+`ToolUnionParam` cannot hold is sent as given, after the modelled tools, through the raw
+path; an entry with neither a string `type` nor a string `name` still fails with
+`model.anthropic.invalid_tool`. Token counting leaves such a tool out.
 
 ## Retries and Streaming
 

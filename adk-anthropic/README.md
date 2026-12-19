@@ -36,6 +36,7 @@ This project is an **unofficial** community-maintained library. It is not affili
 - **Fast mode** — `speed: "fast"` (`SpeedMode::Fast`) on Claude Opus 5.5, Fable 5.2 and Mythos 5.2; research preview on Opus 5. Opus 4.8 has had no fast mode since 2026-11-30
 - **Refusals** — `Message::stop_details` carries the category and explanation of a `refusal` stop, streamed and unary
 - **Request customization** — caller-selected beta headers, bearer auth, API-version overrides, and exact per-request headers
+- **Raw requests** — `send_raw` and `stream_raw` send a `serde_json::Value` body, for fields and tools `MessageCreateParams` does not model yet, and return the typed `Message` and stream events
 - **Advisor tool** — `AdvisorTool20260301` (`ToolUnionParam::Advisor20260301`) declares `advisor_20260301` (beta); the client sends `advisor-tool-2026-03-01` while a request declares it or replays an `advisor_tool_result` block
 - **Server-side fallback** — typed default or explicit safety-refusal routing with fallback-aware responses and SSE events
 - **Batches API** — create, get, results, cancel, delete, list
@@ -138,6 +139,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let headers = client.message_headers_for_request(&params, false)?;
     let response = client.send_with_headers(params, headers).await?;
     println!("{:?}", response.stop_reason);
+    Ok(())
+}
+```
+
+`send_raw` and `stream_raw` send a JSON body as given, `stream` aside, and return the typed
+response; `send_raw_with_headers` and `stream_raw_with_headers` take an exact header map:
+
+```rust
+use adk_anthropic::Anthropic;
+use serde_json::json;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = Anthropic::new(None)?;
+    let message = client
+        .send_raw(json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": "What changed in Rust 1.95?"}],
+            "tools": [{"type": "web_search_20260318", "name": "web_search"}],
+        }))
+        .await?;
+    println!("{:?}", message.stop_reason);
     Ok(())
 }
 ```
