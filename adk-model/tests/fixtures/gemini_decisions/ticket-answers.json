@@ -1,0 +1,28 @@
+{
+  "answers": {
+    "is_outage": { "type": "noul", "confidence": 0.98, "noul": 0.98 },
+    "priority": {
+      "type": "choice",
+      "choice": "p1_critical",
+      "confidence": 0.93,
+      "probabilities": { "p1_critical": 0.93, "p2_high": 0.06, "p3_normal": 0.01 }
+    },
+    "urgency": {
+      "type": "score",
+      "confidence": 0.82,
+      "legend": {
+        "0": "Routine inquiry, standard SLA.",
+        "1": "Time-sensitive issue needing same-day follow-up.",
+        "2": "Immediate escalation required for active production impact."
+      },
+      "probabilities": { "0": 0.01, "1": 0.08, "2": 0.91 },
+      "score": 1.9
+    }
+  },
+  "usage": {
+    "total_input_tokens": 152,
+    "total_output_tokens": 0,
+    "total_tokens": 152,
+    "input_tokens_by_modality": [{ "modality": "text", "tokens": 152 }]
+  }
+}

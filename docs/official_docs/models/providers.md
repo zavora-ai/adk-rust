@@ -678,6 +678,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | A billed response that cannot be read | fails with `model.openai_decisions.parse` and the call's `UsageMetadata` attached; its cost is still committed |
 | HTTP errors | `model.openai_decisions.api_error` with the upstream status, request id, provider code and `Retry-After`; an account out of credit is `model.openai_decisions.quota_exhausted` and is not retried |
 
+### Gemini Decisions
+
+`GeminiDecisionModel` (feature `gemini-decisions`) is the same `DecisionModel` over Gemini
+Decisions on AI Studio and Google Cloud: 1,000 questions about text, images, audio, video and
+documents, whole-request blocks as `DecisionOutcome::Blocked`, and Decision 2's spread-aware score
+confidence. [Gemini Decisions](./gemini-decisions.md#as-a-decisionmodel) lists its mapping.
+
 ---
 
 ## Anthropic

@@ -1,5 +1,8 @@
 /// Gemini model client implementation.
 pub mod client;
+/// Gemini Decisions as a [`adk_core::DecisionModel`].
+#[cfg(feature = "gemini-decisions")]
+pub mod decisions;
 /// Conversion layer between ADK and Interactions API types (Beta).
 #[cfg(feature = "gemini-interactions")]
 pub mod interactions_convert;
@@ -14,6 +17,8 @@ pub mod streaming;
 
 pub use crate::retry::RetryConfig;
 pub use client::{GeminiFile, GeminiFileState, GeminiModel, vertex_env_requested};
+#[cfg(feature = "gemini-decisions")]
+pub use decisions::{GEMINI_DECISIONS_PROVIDER, GeminiDecisionModel};
 pub use options::{
     GEMINI_EXTENSION_NAMESPACE, GeminiRequestOptions, MediaResolution, VideoMetadata,
     video_part_annotations,
