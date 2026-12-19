@@ -304,6 +304,88 @@ async fn render(api_key: &str) -> adk_core::Result<ImagesResponse> {
 }
 ```
 
+## Receipts
+
+A `Receipt` records what one metered model call asked for, was served, used and cost.
+`ModelCallScope` builds one for every call it meters, whenever the scope has a run budget,
+a spend ledger or a receipt sink, and stores it in each `ReceiptSink` the scope carries.
+
+| Field | Source |
+|-------|--------|
+| `id` | A new `rcpt-` id for each receipt |
+| `requestedModel` | The request's model id, or the model's name when the request names none |
+| `servedModel` | The provider's echo (`ProviderEcho::model`), else `LlmResponse::model` |
+| `tierServed` | The provider's echo (`ProviderEcho::service_tier`) only; never the requested tier |
+| `provider` | `LlmResponse::provider` |
+| `usage` | `ModalityUsage`: the echo's split when the provider reports one, else derived from `UsageMetadata` |
+| `costMicroUsd` | `UsageMetadata::cost` in micro-USD; absent when the provider reported none |
+| `requestId` | The provider's echo (`ProviderEcho::request_id`) |
+| `inputDigest` | `Receipt::digest_request`: SHA-256 over the canonical request body, media included |
+| `actingAgent` | The run's acting agent (`ModelCallScope::for_run`) |
+| `at` | When the receipt was made |
+
+| `ModalityUsage` field | Counts |
+|-----------------------|--------|
+| `inputText`, `inputImage`, `inputAudio`, `inputVideo` | Prompt tokens per modality, cached and cache-written tokens included |
+| `outputText`, `outputAudio` | Generated tokens per modality, reasoning excluded |
+| `reasoning` | Reasoning and thinking tokens |
+| `cacheRead` | Prompt tokens read from the provider cache |
+| `cacheWriteShort`, `cacheWriteLong` | Prompt tokens written to the cache at the short (5-minute) and long (1-hour) TTL |
+| `durationActiveMs`, `durationStandbyMs` | Session time for calls billed by duration |
+
+| How the call ended | Receipt |
+|--------------------|---------|
+| A turn-complete response | Attached to that response at `provider_metadata["adk"]["receipt"]`, then stored |
+| Responses, but none turn-complete | Stored when the stream ends |
+| The stream dropped mid-call | Stored on the current Tokio runtime |
+| Refused, or failed before any response | None |
+| A call billed in units (`ModelCallScope::meter`) | `MeteredUsage::receipt` when the client attaches one, else one naming the call's model, vendor and cost with an empty input digest |
+
+A sink that fails is logged as a warning and never fails the call. Receipts reach the sink
+of every metered call in the run: agent turns, compaction summaries, LLM routing and MCP
+sampling.
+
+```rust
+use adk_core::InMemoryReceiptSink;
+use adk_runner::Runner;
+use std::sync::Arc;
+
+let receipts = Arc::new(InMemoryReceiptSink::new());
+let runner = Runner::builder()
+    .app_name("support-app")
+    .agent(agent)
+    .session_service(sessions)
+    .receipt_sink(receipts.clone())
+    .build()?;
+
+// After a run: one receipt per model call.
+for receipt in receipts.receipts().await {
+    println!("{} served {:?} for {:?} micro-USD", receipt.requested_model, receipt.served_model, receipt.cost_micro_usd);
+}
+```
+
+`Receipt::of_response` reads the receipt an event carries:
+
+```rust
+use adk_core::Receipt;
+
+if let Some(receipt) = Receipt::of_response(event.llm_response.provider_metadata.as_ref()) {
+    tracing::info!(receipt.id = %receipt.id, receipt.cost = ?receipt.cost_micro_usd, "model call");
+}
+```
+
+| Set a sink with | Reaches |
+|-----------------|---------|
+| `Runner::builder().receipt_sink(..)`, `Runner::with_receipt_sink` | Every run of the runner, including runs started with their own `RunConfig` |
+| `RunConfig::builder().receipt_sink(..)`, `RunConfig::add_receipt_sink` | Runs using that config |
+| `ModelCallScope::with_receipt_sink` | Calls metered through that scope |
+| An `InvocationHooks` whose `receipt_sink` returns one | Runs whose `invocation_hooks` hold the hook |
+
+A model client reports what the provider echoed — the served model, the tier served, the
+request id, a modality split — by attaching a `ProviderEcho` to its responses
+(`ProviderEcho::attach`, at `provider_metadata["adk"]["echo"]`). A client that attaches none
+produces receipts with the served model from `LlmResponse::model` and no tier or request id.
+
 ## Payment spend
 
 The payment tools reserve each checkout total at completion under the key

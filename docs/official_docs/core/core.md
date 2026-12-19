@@ -568,6 +568,7 @@ The governed path and its stores live in `adk-core`, so every runtime — `LlmAg
 | `ApprovalStore`, `ApprovalService` | Recorded decisions for held calls, bound to the call's fingerprint | [Approval Service](../security/approval-service.md) |
 | `RunBudget`, `BudgetTracker` | Per-run limits on model calls, tokens, cost, tool calls, and wall time | [Run Budgets](runner.md#run-budgets) |
 | `SpendLedger`, `ModelCallScope` | Hard spend caps across runs, reserved before each model call | [Spend Ledger](../security/spend-ledger.md) |
+| `Receipt`, `ModalityUsage`, `ReceiptSink` | A record of each metered model call: requested and served model, tier, usage by modality, cost, request id, input digest, acting agent | [Receipts](../security/spend-ledger.md#receipts) |
 | `ActionLedger` | Records non-idempotent calls so a resumed run never repeats one | [Durable Stores](../security/durable-stores.md) |
 
 ```rust
