@@ -37,6 +37,10 @@
 //! | `muse-realtime` | `MuseRealtimeAsrClient`, live transcription over Meta's realtime WebSocket; implies `muse` |
 //! | `all-providers` | `gemini`, `openai`, `anthropic`, `deepseek`, `ollama`, `groq`, `muse`, `openrouter`, `opencode`, `bedrock` and `azure-ai` |
 //!
+//! The `systemone` feature adds decision backends ([`adk_core::DecisionModel`]):
+//! `SystemOneDecisionModel` for System One servers and vLLM's `/v1/decisions`, and
+//! `LogprobDecisionModel`, a label-token readout over any OpenAI-compatible chat endpoint.
+//!
 //! [`catalog`] holds the recommended model per provider and the lifecycle of known model IDs;
 //! [`pricing::PricingCatalog`] prices usage for every provider.
 //!
@@ -210,6 +214,8 @@ mod sse;
     feature = "openrouter"
 ))]
 mod stream_error;
+#[cfg(feature = "systemone")]
+pub mod systemone;
 pub mod telemetry;
 #[cfg(any(
     feature = "openai",
@@ -283,3 +289,8 @@ pub use provider::ModelProvider;
 pub use retry::RetryConfig;
 pub use retry::ServerRetryHint;
 pub use scripted::{SCRIPT_EXHAUSTED_CODE, ScriptedLlm, ScriptedResponse};
+#[cfg(feature = "systemone")]
+pub use systemone::{
+    LOGPROB_LABEL_TOKENS_CODE, LabelStyle, LogprobDecisionModel, SystemOneDecisionModel,
+    SystemOneEndpoint,
+};

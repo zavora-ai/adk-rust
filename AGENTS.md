@@ -349,6 +349,7 @@ docs/official_docs/    Comprehensive documentation site content
 - `opencode` — OpenCode Go and Zen: `OpenCodeClient` routes each model through Chat Completions, Responses, Anthropic Messages, or Gemini `generateContent` with the application's identity headers (implies `openai`, `anthropic`, `gemini`)
 - `bedrock` — Amazon Bedrock via AWS SDK Converse API
 - `azure-ai` — Azure AI Inference endpoints
+- `systemone` — `DecisionModel` backends: `SystemOneDecisionModel` (System One `/v1/systemone`, vLLM `/v1/decisions`) and `LogprobDecisionModel` (label-token readout over OpenAI-compatible chat); not in `all-providers`
 - `all-providers` — enables all real feature flags
 - Fireworks, Together, Mistral, Perplexity, Cerebras, SambaNova and xAI have no feature of their own: enable `openai` and use the `OpenAICompatibleConfig` presets.
 
