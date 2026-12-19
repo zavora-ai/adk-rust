@@ -18,7 +18,8 @@
 #
 # Environment:
 #   AFFECTED_CRATES         space-separated package names whose pairs run (default: all)
-#   FEATURE_COVERAGE_TESTS  `isolated` runs every pair's tests on its own build
+#   FEATURE_COVERAGE_TESTS  `isolated` runs every pair's tests on its own build, and
+#                           removes the package's build after each pair
 #
 # Usage:
 #   scripts/check-feature-coverage.sh all      # every pair
@@ -106,6 +107,11 @@ while read -r package; do
             if has_flag "$flags" doc; then
                 run "doctests $package ${ARGS[*]-}" \
                     cargo test -p "$package" ${ARGS[@]+"${ARGS[@]}"} --doc
+            fi
+            # Every isolated pair links its own copy of each test binary, and a shard
+            # keeping them all filled the runner's disk (adk-surface's 23 pairs).
+            if [[ "$MODE" == isolated ]]; then
+                cargo clean -p "$package"
             fi
             continue
         fi
