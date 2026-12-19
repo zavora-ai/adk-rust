@@ -69,7 +69,7 @@ mod webrtc;
 
 pub use config::{
     DEFAULT_MODEL, DEFAULT_VOICE, INPUT_MESSAGE_LIMIT, LiveAudioFormat, LiveConfig,
-    LiveDelegationMode, LiveMessage, LiveRole, ResponsesBackend, Voice,
+    LiveDelegationMode, LiveMessage, LiveRole, ResponsesBackend, SpeechEagerness, Voice,
 };
 pub use continuation::{ForkOptions, SessionContinuation, TranscriptBuffer};
 pub use decisions::{

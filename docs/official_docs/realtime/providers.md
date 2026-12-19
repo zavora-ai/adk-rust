@@ -75,7 +75,7 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
 | Piece | What it does |
 |-------|--------------|
 | `LiveSessions` | Opens sessions on `wss://api.openai.com/v1/live/sessions`, or the `us.` and `eu.` residency hosts (`OPENAI_LIVE_US_URL`, `OPENAI_LIVE_EU_URL`) |
-| `LiveConfig` | `session.start`: model, instructions (at most 16,384 estimated tokens), voice (`Voice::Named` or `Voice::Custom`), audio format (`LiveAudioFormat`: PCM16 at 24 or 16 kHz, G.711 μ-law or A-law), startup history (`LiveMessage`, at most 128 messages and 8,192 estimated tokens), `safety_identifier` (`with_end_user`), `store`, client, Responses (`ResponsesBackend`) or Decisions (`DecisionsBackend`) delegation, and transcript triggers (`TranscriptTrigger`) |
+| `LiveConfig` | `session.start`: model, instructions (at most 16,384 estimated tokens), voice (`Voice::Named` or `Voice::Custom`), audio format (`LiveAudioFormat`: PCM16 at 24 or 16 kHz, G.711 μ-law or A-law), startup history (`LiveMessage`, at most 128 messages and 8,192 estimated tokens), `safety_identifier` (`with_end_user`), `store`, client, Responses (`ResponsesBackend`) or Decisions (`DecisionsBackend`) delegation, transcript triggers (`TranscriptTrigger`), and `SpeechEagerness` |
 | `LiveSession` | Input audio, context appends (`append_context`, at most 500 estimated tokens each), `mute_input`, `play_fixture`, `update_delegation`, `request_close`, and `LiveEvent`s; `subscribe` taps every event but output audio |
 | `OpenAILiveModel` | GPT-Live as a `RealtimeModel`, so `LiveSession` serves as a `RealtimeSession` |
 | `LiveMeter` | Meters active and standby time in the run's spend ledger and budget |
@@ -124,6 +124,16 @@ async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
   sideband reads decisions only once it knows the questions (`LiveSideband::with_config`,
   `reconnect`'s configuration); otherwise they arrive as `LiveEvent::Other`. Decision tokens
   are not metered by `LiveMeter`.
+- **Speech eagerness and caller audio** (`gpt-live-1.2`): `LiveConfig::with_speech_eagerness`
+  sets how readily Live replies when the caller pauses — `Low`, `Medium` (the API's default)
+  or `High`; OpenAI recommends `Low` when Live answers during the caller's pauses. It is
+  fixed for the session, and `LiveSessionInfo::speech_eagerness` reads it back from
+  `session.started`, `None` from an older snapshot. `ResponsesBackend::include_input_audio`
+  sends each delegated request up to 15 s of the caller's latest turn besides the transcript;
+  the backend model must take audio input, such as `gpt-6.3-astra`. It is fixed at creation:
+  `update_delegation` and a fork refuse a backend that sets it, even to `false`, before
+  sending. A fork inherits both. `OPENAI_LIVE_VOICES` lists the 48 built-in voices, `yomna`
+  and `nader` among them; `Voice::Named` takes any other name the API accepts.
 - **Reconnect**: GPT-Live has no resume handle. `LiveSessions::reconnect` forks a stored
   session and otherwise starts a new one seeded with the transcript; a late result of the
   earlier session's delegation goes to the new session without a delegation ID

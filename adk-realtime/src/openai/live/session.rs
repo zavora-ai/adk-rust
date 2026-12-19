@@ -540,7 +540,9 @@ impl LiveSession {
     ///
     /// # Errors
     ///
-    /// [`RealtimeError::ConfigError`] for another delegation type or an invalid setting.
+    /// [`RealtimeError::ConfigError`] for another delegation type, an invalid setting, or a
+    /// Responses backend that sets [`include_input_audio`](super::ResponsesBackend::include_input_audio),
+    /// which is fixed at creation.
     pub async fn update_delegation(&self, delegation: &LiveDelegationMode) -> Result<String> {
         if self.shape.delegation != UNKNOWN_DELEGATION && delegation.kind() != self.shape.delegation
         {
@@ -549,6 +551,9 @@ impl LiveSession {
                 self.shape.delegation,
                 delegation.kind()
             )));
+        }
+        if let LiveDelegationMode::Responses(backend) = delegation {
+            backend.check_unchanged_input_audio("a delegation update")?;
         }
         let event_id = self
             .command(json!({
@@ -1156,6 +1161,8 @@ pub(crate) mod tests {
         let other =
             LiveDelegationMode::Responses(crate::openai::live::ResponsesBackend::new("gpt-6-luna"));
         assert!(live.update_delegation(&other).await.is_err());
+        let output = json!({"type": "function_call_output", "call_id": "call_1", "output": "x"});
+        assert!(live.create_response_item(output).await.is_err());
         let update = live
             .update_delegation(&LiveDelegationMode::Client { ack_delay_ms: Some(600) })
             .await
@@ -1188,6 +1195,14 @@ pub(crate) mod tests {
         assert!(
             matches!(refused, Err(RealtimeError::ConfigError(message)) if message.contains("Responses"))
         );
+        // Caller audio is fixed at creation: an update refuses it, even `false`, unsent.
+        let fixed =
+            crate::openai::live::ResponsesBackend::new("gpt-6.3-astra").include_input_audio(false);
+        assert!(matches!(
+            live.update_delegation(&LiveDelegationMode::Responses(fixed)).await,
+            Err(RealtimeError::ConfigError(_))
+        ));
+        assert!(live.create_response_item(json!({"call_id": "call_1"})).await.is_err());
         live.append_context(LiveContext::Thinking, "The page changed.", None).await.unwrap();
         server.await.unwrap();
     }

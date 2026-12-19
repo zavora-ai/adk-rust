@@ -205,6 +205,17 @@ pub struct LiveSessionInfo {
     /// The delegation type the session echoed: `client` or `responses`.
     #[serde(default, rename = "delegation", deserialize_with = "echoed_delegation")]
     pub delegation_type: Option<String>,
+    /// The speech eagerness the session echoed; `None` from a snapshot older than
+    /// `gpt-live-1.2`, which omits it, or for a value this version does not know.
+    #[serde(default, deserialize_with = "echoed_eagerness")]
+    pub speech_eagerness: Option<super::SpeechEagerness>,
+}
+
+fn echoed_eagerness<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<super::SpeechEagerness>, D::Error> {
+    let eagerness = Option::<Value>::deserialize(deserializer)?;
+    Ok(eagerness.as_ref().and_then(Value::as_str).and_then(super::SpeechEagerness::from_wire))
 }
 
 fn echoed_format<'de, D: Deserializer<'de>>(
@@ -867,6 +878,22 @@ mod tests {
             event(json!({"type": "session.closed", "reason": "something_new", "usage": "bad"})),
             LiveEvent::Closed { reason: None, usage: None, session: None }
         );
+    }
+
+    #[test]
+    fn speech_eagerness_is_read_back_when_echoed() {
+        let started =
+            |session: Value| match event(json!({"type": "session.started", "session": session})) {
+                LiveEvent::Started { session } => session.speech_eagerness,
+                other => panic!("{other:?}"),
+            };
+        assert_eq!(
+            started(json!({"id": "live_1", "speech_eagerness": "low"})),
+            Some(super::super::SpeechEagerness::Low)
+        );
+        // An older snapshot omits it; an unknown value does not drop the snapshot.
+        assert_eq!(started(json!({"id": "live_1"})), None);
+        assert_eq!(started(json!({"id": "live_1", "speech_eagerness": "eager"})), None);
     }
 
     #[test]
