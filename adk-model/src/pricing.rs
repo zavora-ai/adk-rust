@@ -2306,10 +2306,11 @@ fn standard_catalog() -> PricingCatalog {
         ("gpt-4o-mini", 128_000),
         ("o3", 200_000),
         ("o4-mini", 200_000),
-        ("deepseek-flash", 1_000_000),
+        // As `GET /models` reports them; the pricing page rounds to 1M.
+        ("deepseek-flash", 1_048_576),
         ("deepseek-v4-flash", 1_000_000),
         ("deepseek-v4-flash-vision-exp", 1_000_000),
-        ("deepseek-v4-pro", 1_000_000),
+        ("deepseek-v4-pro", 1_048_576),
         ("gpt-oss-120b", 131_072),
         ("gpt-oss-20b", 131_072),
         ("gpt-oss-safeguard-20b", 131_072),

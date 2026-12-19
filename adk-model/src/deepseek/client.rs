@@ -125,8 +125,8 @@ fn blank_json_output(usage: Option<&Value>, model: &str) -> AdkError {
 /// let reasoner = DeepSeekClient::reasoner("api-key")?;
 /// ```
 pub struct DeepSeekClient {
-    client: Client,
-    config: DeepSeekConfig,
+    pub(super) client: Client,
+    pub(super) config: DeepSeekConfig,
     retry_config: RetryConfig,
     effort: Option<DeepSeekEffort>,
     safety: Option<DeepSeekSafety>,

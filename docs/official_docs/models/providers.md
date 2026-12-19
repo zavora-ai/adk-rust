@@ -961,6 +961,54 @@ async fn ask_about(pdf: Vec<u8>, api_key: &str) -> adk_core::Result<Content> {
 Documents are billed per page on upload, at most 20 document references and 8 MiB of parsed
 text go in one request, and neither originals nor parsed output can be downloaded.
 
+### Discovery and balance
+
+| Method | Endpoint | Returns |
+|--------|----------|---------|
+| `DeepSeekClient::list_models` | `GET /models` | `DeepSeekModelInfo` per model: `context_window`, `max_output_tokens`, input and output modalities, `effort.supported_levels` and `default_level`, and `api_capabilities.anthropic_messages` (`system_prompt_update`, `tool_update`) |
+| `DeepSeekClient::balance` | `GET /user/balance` | `DeepSeekBalance`: `is_available` and `balance_infos` (`currency`, `total_balance`, `granted_balance`, `topped_up_balance`, kept as decimal text) |
+
+Both use the configured base URL, else `https://api.deepseek.com` in beta mode too, with a
+60-second total timeout. `adk-model/tests/deepseek_discovery_tests.rs` checks the catalog's
+limits and effort rows against a recorded `/models` answer.
+
+### Computer use
+
+DeepSeek has no computer-use tool in its API: `deepseek-flash` (V4.1-Flash-1214 and later)
+operates a desktop through function tools whose actions the client carries out, and
+`deepseek-v4-pro` is not trained for it. DeepSeek's `dsh_cua` MCP server, started as
+`dsh --profile cua-mcp`, provides those tools on macOS 14 and later and Windows 11 x64 (not WSL).
+
+```rust
+use std::sync::Arc;
+
+use adk_agent::{LlmAgent, LlmAgentBuilder};
+use adk_model::deepseek::{DeepSeekClient, DeepSeekConfig};
+use adk_tool::McpToolset;
+use adk_tool::mcp::rmcp::{ServiceExt, transport::TokioChildProcess};
+use tokio::process::Command;
+
+async fn desktop_agent(api_key: &str) -> Result<LlmAgent, Box<dyn std::error::Error>> {
+    let mut command = Command::new("dsh");
+    // The application approves each action, so the server asks for no consent of its own.
+    command.args(["--profile", "cua-mcp"]).env("DSH_CUA_CONSENT", "allow");
+    let client = ().serve(TokioChildProcess::new(command)?).await?;
+    let agent = LlmAgentBuilder::new("desktop")
+        .model(Arc::new(DeepSeekClient::new(DeepSeekConfig::v4_flash(api_key))?))
+        .toolset(Arc::new(McpToolset::new(client).with_name("dsh_cua")))
+        .require_tool_confirmation_for_all()
+        .build()?;
+    Ok(agent)
+}
+```
+
+| Concern | Behaviour |
+|---------|-----------|
+| Consent | `DSH_CUA_CONSENT=elicit`, the server's default, asks per application through MCP elicitation, which needs an `AdkClientHandler` with an elicitation handler that answers it; `allow` runs unattended, so `require_tool_confirmation_for_all` (a `ToolConfirmationPolicy`) puts every action behind the application's approval |
+| Screenshots | A tool result's images stay in its `tool` message, which `deepseek-flash` reads ([Images](#images)) |
+| Parallel calls | `deepseek-flash` may return several calls in one turn; no API setting turns that off |
+| Coordinates and actions | DeepSeek publishes no action schema, coordinate system or screenshot format; the MCP server's tool schemas define them |
+
 ### Failures after HTTP 200
 
 | DeepSeek sends | `DeepSeekClient` returns |
