@@ -29,13 +29,13 @@ use std::time::Duration;
 use adk_core::{
     AdkError, AfterAgentCallback, AfterModelCallback, AfterToolCallback, AfterToolCallbackFull,
     Agent, Artifacts, BeforeAgentCallback, BeforeModelCallback, BeforeModelResult,
-    BeforeToolCallback, CallbackContext, Content, ErrorCategory, ErrorComponent, Event,
-    EventActions, EventStream, GenerateContentConfig, GlobalInstructionProvider, GovernedCall,
-    GroundingSource, IncludeContents, InstructionProvider, InvocationContext, Llm, LlmRequest,
-    LlmResponse, MemoryEntry, OnToolErrorCallback, Part, ReadonlyContext, RetryBudget, SharedState,
-    Tool, ToolAuthorization, ToolCallbackContext, ToolConfirmationDecision, ToolConfirmationPolicy,
-    ToolConfirmationRequest, ToolContext, ToolEffect, ToolGate, ToolOutcome, ToolResultStatus,
-    Toolset, authorize_tool_call,
+    BeforeToolCallback, CallbackContext, Content, DecisionGate, ErrorCategory, ErrorComponent,
+    Event, EventActions, EventStream, GenerateContentConfig, GlobalInstructionProvider,
+    GovernedCall, GroundingSource, IncludeContents, InstructionProvider, InvocationContext, Llm,
+    LlmRequest, LlmResponse, MemoryEntry, OnToolErrorCallback, Part, ReadonlyContext, RetryBudget,
+    SharedState, Tool, ToolAuthorization, ToolCallbackContext, ToolConfirmationDecision,
+    ToolConfirmationPolicy, ToolConfirmationRequest, ToolContext, ToolEffect, ToolGate,
+    ToolOutcome, ToolResultStatus, Toolset, authorize_tool_call,
 };
 use async_stream::stream;
 use async_trait::async_trait;
@@ -155,6 +155,8 @@ struct LoopInputs {
     output_max_retries: usize,
     /// Guardrails applied to the final result content before it is emitted.
     output_guardrails: Arc<GuardrailSet>,
+    /// Asked about each call the policy allows; it can hold the call for approval.
+    decision_gate: Option<Arc<dyn DecisionGate>>,
     /// Plugin pipeline intercepting tool and model calls.
     #[cfg(feature = "enhanced-plugins")]
     enhanced_plugin_manager: Option<Arc<EnhancedPluginManager>>,
@@ -200,6 +202,7 @@ struct ToolPolicy<'a> {
     after_tool_full: &'a [AfterToolCallbackFull],
     /// The run's invocation hooks, iterated ahead of the agent's own tool callbacks.
     hooks: &'a HookCallbacks,
+    decision_gate: Option<&'a dyn DecisionGate>,
     #[cfg(feature = "enhanced-plugins")]
     plugins: Option<&'a EnhancedPluginManager>,
 }
@@ -351,7 +354,7 @@ fn drive_codeact(
             default_retry_budget, tool_retry_budgets, circuit_breaker_threshold, on_tool_error,
             before_model_callbacks, after_model_callbacks, before_tool_callbacks,
             after_tool_callbacks, after_tool_callbacks_full,
-            output_schema, output_max_retries, output_guardrails,
+            output_schema, output_max_retries, output_guardrails, decision_gate,
             #[cfg(feature = "enhanced-plugins")]
             enhanced_plugin_manager,
         } = input;
@@ -373,6 +376,7 @@ fn drive_codeact(
             after_tool: after_tool_callbacks.as_slice(),
             after_tool_full: after_tool_callbacks_full.as_slice(),
             hooks: &hook_callbacks,
+            decision_gate: decision_gate.as_deref(),
             #[cfg(feature = "enhanced-plugins")]
             plugins: enhanced_plugin_manager.as_deref(),
         };
@@ -1268,19 +1272,22 @@ async fn run_authorized_tool(
             policy.confirmation.requires_confirmation(&name)
                 || invocation_ctx.requires_tool_confirmation(&name),
         );
-    let args =
-        match authorize_tool_call(&ToolGate::for_context(invocation_ctx.as_ref()), call).await {
-            Ok(ToolAuthorization::Execute { args, .. }) => args,
-            Ok(ToolAuthorization::Refuse { reason, confirmation }) => {
-                let message = match confirmation {
-                    Some(ToolConfirmationDecision::Deny) => denied_message(&name),
-                    _ => reason,
-                };
-                return Err((message, ToolResultStatus::Refused));
-            }
-            Ok(ToolAuthorization::Pending { request, .. }) => return Ok(ToolRun::Held(request)),
-            Err(error) => return Ok(ToolRun::Abort(error)),
-        };
+    let mut gate = ToolGate::for_context(invocation_ctx.as_ref());
+    if let Some(decision_gate) = policy.decision_gate {
+        gate = gate.with_decision_gate(decision_gate);
+    }
+    let args = match authorize_tool_call(&gate, call).await {
+        Ok(ToolAuthorization::Execute { args, .. }) => args,
+        Ok(ToolAuthorization::Refuse { reason, confirmation }) => {
+            let message = match confirmation {
+                Some(ToolConfirmationDecision::Deny) => denied_message(&name),
+                _ => reason,
+            };
+            return Err((message, ToolResultStatus::Refused));
+        }
+        Ok(ToolAuthorization::Pending { request, .. }) => return Ok(ToolRun::Held(request)),
+        Err(error) => return Ok(ToolRun::Abort(error)),
+    };
 
     // A non-idempotent call executes at most once per idempotency key. A ledger
     // answer is raised into the script, so the code sees that the call did not run.
@@ -2104,6 +2111,7 @@ pub struct CodeActAgent {
     output_max_retries: usize,
     input_guardrails: Arc<GuardrailSet>,
     output_guardrails: Arc<GuardrailSet>,
+    decision_gate: Option<Arc<dyn DecisionGate>>,
     #[cfg(feature = "enhanced-plugins")]
     enhanced_plugin_manager: Option<Arc<EnhancedPluginManager>>,
 }
@@ -2448,6 +2456,7 @@ impl Agent for CodeActAgent {
             output_schema: self.output_schema.clone(),
             output_max_retries: self.output_max_retries,
             output_guardrails: self.output_guardrails.clone(),
+            decision_gate: self.decision_gate.clone(),
             #[cfg(feature = "enhanced-plugins")]
             enhanced_plugin_manager: self.enhanced_plugin_manager.clone(),
         };
@@ -2644,6 +2653,7 @@ pub struct CodeActAgentBuilder {
     output_max_retries: usize,
     input_guardrails: GuardrailSet,
     output_guardrails: GuardrailSet,
+    decision_gate: Option<Arc<dyn DecisionGate>>,
     #[cfg(feature = "enhanced-plugins")]
     enhanced_plugins: Vec<Arc<dyn EnhancedPlugin>>,
 }
@@ -2692,6 +2702,7 @@ impl CodeActAgentBuilder {
             output_max_retries: DEFAULT_OUTPUT_MAX_RETRIES,
             input_guardrails: GuardrailSet::new(),
             output_guardrails: GuardrailSet::new(),
+            decision_gate: None,
             #[cfg(feature = "enhanced-plugins")]
             enhanced_plugins: Vec::new(),
         }
@@ -3015,6 +3026,37 @@ impl CodeActAgentBuilder {
         self
     }
 
+    /// Sets an advisory [`DecisionGate`] asked about each tool call the script makes that the
+    /// run's policy allows, as `LlmAgentBuilder::decision_gate` does.
+    ///
+    /// The gate can hold a call for a person's approval and never lets one run; a gate that
+    /// fails holds the call.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use std::sync::Arc;
+    /// use adk_core::{DecisionModelGate, GateRule, NamedQuestion, QuestionKind};
+    ///
+    /// let command = NamedQuestion::new(
+    ///     "command",
+    ///     "Did the person ask for this action?",
+    ///     QuestionKind::binary(),
+    /// );
+    /// let gate = DecisionModelGate::new(decision_model, "gpt-6-luna")
+    ///     .with_rule(GateRule::new(command, ["false"], 0.5)?);
+    /// let agent = CodeActAgent::builder()
+    ///     .name("analyst")
+    ///     .model(model)
+    ///     .runtime(runtime)
+    ///     .decision_gate(Arc::new(gate))
+    ///     .build()?;
+    /// ```
+    pub fn decision_gate(mut self, gate: Arc<dyn DecisionGate>) -> Self {
+        self.decision_gate = Some(gate);
+        self
+    }
+
     /// Register an enhanced plugin. Plugins intercept tool and model calls
     /// (modify args/results/requests/responses or short-circuit them), running
     /// in priority order. Requires the `enhanced-plugins` feature.
@@ -3165,6 +3207,7 @@ impl CodeActAgentBuilder {
             output_max_retries: self.output_max_retries,
             input_guardrails: Arc::new(self.input_guardrails),
             output_guardrails: Arc::new(self.output_guardrails),
+            decision_gate: self.decision_gate,
             // Build the plugin manager only when plugins are registered
             // (zero overhead otherwise).
             #[cfg(feature = "enhanced-plugins")]
@@ -3517,6 +3560,7 @@ mod tests {
             output_schema: None,
             output_max_retries: DEFAULT_OUTPUT_MAX_RETRIES,
             output_guardrails: Arc::new(GuardrailSet::new()),
+            decision_gate: None,
             #[cfg(feature = "enhanced-plugins")]
             enhanced_plugin_manager: None,
         }
@@ -5409,6 +5453,41 @@ mod tests {
         assert!(raised.contains("denied by policy"), "{raised}");
         assert_eq!(rt.last_value(), None, "the tool must not run");
         assert_eq!(final_text(events.last().unwrap()).as_deref(), Some("after"));
+    }
+
+    /// Holds every call to `echo` and lets every other call proceed.
+    struct HoldsEcho;
+
+    #[async_trait]
+    impl DecisionGate for HoldsEcho {
+        async fn assess(
+            &self,
+            call: &adk_core::GateCall<'_>,
+        ) -> adk_core::Result<adk_core::GateAdvice> {
+            Ok(if call.tool_name == "echo" {
+                adk_core::GateAdvice::require_approval("echo looks grave")
+            } else {
+                adk_core::GateAdvice::Proceed
+            })
+        }
+    }
+
+    /// The decision gate holds a call the run's policy allows, as it does for `LlmAgent`.
+    #[tokio::test]
+    async fn the_decision_gate_holds_a_call_the_policy_allows() {
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("echo", json!({"msg": "x"}), 1),
+            Planned::Complete(json!({"type": "final_result", "value": "unreached"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+        input.tools = vec![echo_tool()];
+        input.decision_gate = Some(Arc::new(HoldsEcho));
+
+        let events = collect(input).await;
+
+        let request = events.last().unwrap().actions.tool_confirmation.clone();
+        assert_eq!(request.map(|request| request.tool_name), Some("echo".to_string()));
+        assert_eq!(rt.last_value(), None, "the held call must not run");
     }
 
     #[tokio::test]

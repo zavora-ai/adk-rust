@@ -12,13 +12,19 @@
 //!    [`ToolOrigin`](crate::ToolOrigin) and the call's ID.
 //! 4. The agent's tool screen (its guardrails), on the final arguments. A screen that
 //!    rewrites the arguments has the rewrite checked against the policy again.
-//! 5. Confirmation, when the agent or the policy asks for it. A decision binds to the
-//!    call's [fingerprint](ToolConfirmationRequest::fingerprint) — the acting agent, the
-//!    tool's origin and declaration, the tool name, and the canonical arguments — so an
-//!    argument rewrite after approval needs a new approval, an approval for one agent's
-//!    call never authorizes another agent's, an approval for a tool one server publishes
-//!    never authorizes the name on another server, and an approval given in one run
-//!    matches the same agent's same call re-issued under a new call ID in the next.
+//! 5. The agent's advisory [`DecisionGate`](crate::DecisionGate), for a call the policy and
+//!    the screen allow and nothing else holds. Its advice can turn `Allow` into
+//!    `RequireApproval` and never the reverse; an error holds the call too. A call it holds
+//!    is decided like any other, except that the run's
+//!    [`ToolReviewer`](crate::ToolReviewer) never decides it, and a held call that resumes
+//!    is held again without asking the gate, so the decision recorded for it answers it.
+//! 6. Confirmation, when the agent, the policy or the decision gate asks for it. A decision
+//!    binds to the call's [fingerprint](ToolConfirmationRequest::fingerprint) — the acting
+//!    agent, the tool's origin and declaration, the tool name, and the canonical arguments
+//!    — so an argument rewrite after approval needs a new approval, an approval for one
+//!    agent's call never authorizes another agent's, an approval for a tool one server
+//!    publishes never authorizes the name on another server, and an approval given in one
+//!    run matches the same agent's same call re-issued under a new call ID in the next.
 //!
 //! Approval decisions come from, in order: a decision keyed by call ID
 //! ([`RunConfig::tool_confirmation_decisions`]), a decision keyed by fingerprint
@@ -2111,6 +2117,7 @@ pub struct ToolGate<'a> {
     /// The invocation, when the gate was built from one: a reviewer reads the user's recent
     /// messages from its session.
     context: Option<&'a dyn InvocationContext>,
+    decision_gate: Option<&'a dyn crate::DecisionGate>,
 }
 
 impl<'a> ToolGate<'a> {
@@ -2136,6 +2143,7 @@ impl<'a> ToolGate<'a> {
             abandon: None,
             actor: None,
             context: None,
+            decision_gate: None,
         }
     }
 
@@ -2192,6 +2200,45 @@ impl<'a> ToolGate<'a> {
     #[must_use]
     pub fn with_screen(mut self, screen: &'a dyn ToolCallScreen) -> Self {
         self.screen = Some(screen);
+        self
+    }
+
+    /// Asks `decision_gate` about every call the policy and the screen allow and nothing else
+    /// holds; its advice can hold the call for approval and never lets one run.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{
+    ///     ApprovalScope, DecisionGate, GateAdvice, GateCall, GovernedCall, Result, RunConfig,
+    ///     ToolAuthorization, ToolGate, async_trait,
+    /// };
+    /// use serde_json::json;
+    ///
+    /// struct HoldsEverything;
+    ///
+    /// #[async_trait]
+    /// impl DecisionGate for HoldsEverything {
+    ///     async fn assess(&self, _call: &GateCall<'_>) -> Result<GateAdvice> {
+    ///         Ok(GateAdvice::require_approval("unfamiliar action"))
+    ///     }
+    /// }
+    ///
+    /// # futures::executor::block_on(async {
+    /// let config = RunConfig::default();
+    /// let gate = ToolGate::new(&config, "agent", "inv-1", ApprovalScope::new("app", "u", "s"))
+    ///     .with_decision_gate(&HoldsEverything);
+    /// let call = GovernedCall::new("send_email", "call-1", json!({ "to": "ana" }));
+    /// assert!(matches!(
+    ///     adk_core::authorize_tool_call(&gate, call).await?,
+    ///     ToolAuthorization::Pending { .. }
+    /// ));
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// # }).unwrap();
+    /// ```
+    #[must_use]
+    pub fn with_decision_gate(mut self, decision_gate: &'a dyn crate::DecisionGate) -> Self {
+        self.decision_gate = Some(decision_gate);
         self
     }
 
@@ -2413,6 +2460,39 @@ pub async fn authorize_tool_call(
         }
     }
 
+    // The gate is advisory: asked only where its advice can change the outcome, and applied
+    // so that it can only raise the decision (spec 3.8 §9.2 V-I1).
+    let mut held_by_gate = false;
+    if matches!(decision, PolicyDecision::Allow)
+        && !requires_confirmation
+        && !requested
+        && let Some(decision_gate) = gate.decision_gate
+    {
+        let advice = if resumes.is_some() {
+            // A fresh answer must not run a call a person declined while it was held.
+            crate::GateAdvice::require_approval("the call resumes on the decision recorded for it")
+        } else {
+            let call = crate::GateCall::new(&tool_name, &args).with_effect(effect);
+            match decision_gate.assess(&call).await {
+                Ok(advice) => advice,
+                Err(error) => {
+                    tracing::warn!(
+                        tool.name = %tool_name,
+                        agent.id = %gate.acting.agent.id,
+                        error.code = %error.code,
+                        "decision gate failed; holding the call for approval"
+                    );
+                    crate::GateAdvice::require_approval(format!(
+                        "the decision gate could not assess the call ({})",
+                        error.code
+                    ))
+                }
+            }
+        };
+        held_by_gate = advice.raises();
+        decision = advice.apply(decision);
+    }
+
     let approval_reason = match decision {
         PolicyDecision::Allow => None,
         PolicyDecision::RequireApproval { reason } => Some(reason),
@@ -2492,15 +2572,18 @@ pub async fn authorize_tool_call(
         evidence: evidence.clone(),
     };
     // A reviewer decides only what the policy holds: never a call the agent's confirmation
-    // policy asks a person about, one a person asked for, or a held call being resumed.
+    // policy asks a person about, one a person asked for, one the decision gate holds, or a
+    // held call being resumed.
     let review = approval_reason
         .as_deref()
-        .filter(|_| !requires_confirmation && resumes.is_none())
+        .filter(|_| !requires_confirmation && !held_by_gate && resumes.is_none())
         .map(|reason| ReviewInput { reason, effect });
     let (approval, source) = match resolve_confirmation(gate, &request, requested, review).await? {
         Resolution::Decided(approval, source) => (approval, source),
         Resolution::Undecided(escalated) => {
-            let held_by = if approval_reason.is_some() {
+            let held_by = if held_by_gate {
+                Some(POLICY_REF_DECISION_GATE)
+            } else if approval_reason.is_some() {
                 policy_ref.as_deref()
             } else {
                 Some(POLICY_REF_CONFIRMATION)
@@ -3003,6 +3086,8 @@ const POLICY_REF_GUARDRAIL: &str = "guardrail";
 const POLICY_REF_CONFIRMATION: &str = "confirmation";
 /// `policy_ref` of a call held because a person asked for it ([`GovernedCall::requested`]).
 const POLICY_REF_REQUESTED: &str = "requested_call";
+/// `policy_ref` of a call held by the agent's [`DecisionGate`](crate::DecisionGate).
+const POLICY_REF_DECISION_GATE: &str = "decision_gate";
 
 /// One call on its way through [`authorize_tool_call`], for its policy evaluations and
 /// audit records.

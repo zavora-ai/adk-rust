@@ -167,6 +167,7 @@ The example needs `adk-agent`, `adk-core`, `adk-model`, `adk-runner`, `adk-sessi
 | `input_guardrails(set)` | Screen each user message (`guardrails`) |
 | `output_guardrails(set)` | Screen the final response and any text written beside a tool call (`guardrails`) |
 | `tool_guardrails(set)` | Screen each call's final arguments, and each result before the model sees it (`guardrails`) |
+| `decision_gate(gate)` | Ask an advisory `adk_core::DecisionGate` about each call the policy allows; its answer can hold the call for a person, never run it (`CodeActAgent` too) |
 | `enhanced_plugin(plugin)` / `enhanced_plugins(plugins)` | Add `EnhancedPlugin`s (`enhanced-plugins`) |
 | `sandbox_config(config)` | Run tools under an `adk-sandbox` workspace configuration (`sandbox`) |
 | `before_callback(fn)` / `after_callback(fn)` | Add before-agent and after-agent callbacks |

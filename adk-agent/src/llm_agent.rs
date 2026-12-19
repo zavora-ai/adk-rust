@@ -2,12 +2,12 @@ use adk_core::audit_log::{AuditActor, AuditRecordDraft, AuditRecordKind, AuditRe
 use adk_core::{
     AfterAgentCallback, AfterModelCallback, AfterToolCallback, AfterToolCallbackFull, Agent,
     BeforeAgentCallback, BeforeModelCallback, BeforeModelResult, BeforeToolCallback,
-    CallbackContext, Content, Event, EventActions, FunctionResponseData, GlobalInstructionProvider,
-    GovernedCall, InstructionProvider, InvocationContext, Llm, LlmRequest, LlmResponse,
-    MemoryEntry, OnToolErrorCallback, Part, ReadonlyContext, Result, RetryBudget, Tool,
-    ToolAuthorization, ToolCallbackContext, ToolConfirmationPolicy, ToolConfirmationRequest,
-    ToolContext, ToolEffect, ToolExecutionStrategy, ToolGate, ToolOutcome, ToolResultStatus,
-    Toolset, authorize_tool_call,
+    CallbackContext, Content, DecisionGate, Event, EventActions, FunctionResponseData,
+    GlobalInstructionProvider, GovernedCall, InstructionProvider, InvocationContext, Llm,
+    LlmRequest, LlmResponse, MemoryEntry, OnToolErrorCallback, Part, ReadonlyContext, Result,
+    RetryBudget, Tool, ToolAuthorization, ToolCallbackContext, ToolConfirmationPolicy,
+    ToolConfirmationRequest, ToolContext, ToolEffect, ToolExecutionStrategy, ToolGate, ToolOutcome,
+    ToolResultStatus, Toolset, authorize_tool_call,
 };
 use async_stream::stream;
 use async_trait::async_trait;
@@ -363,6 +363,8 @@ pub struct LlmAgent {
     input_guardrails: Arc<GuardrailSet>,
     output_guardrails: Arc<GuardrailSet>,
     tool_guardrails: Arc<ToolGuardrailSet>,
+    /// Asked about each call the policy allows; it can hold the call for approval.
+    decision_gate: Option<Arc<dyn DecisionGate>>,
     /// Enhanced plugin manager for fine-grained tool/model call interception.
     /// Only created when enhanced plugins are registered (zero overhead otherwise).
     #[cfg(feature = "enhanced-plugins")]
@@ -1127,6 +1129,7 @@ pub struct LlmAgentBuilder {
     input_guardrails: GuardrailSet,
     output_guardrails: GuardrailSet,
     tool_guardrails: ToolGuardrailSet,
+    decision_gate: Option<Arc<dyn DecisionGate>>,
     /// Enhanced plugins to register on the built agent.
     #[cfg(feature = "enhanced-plugins")]
     enhanced_plugins: Vec<Arc<dyn EnhancedPlugin>>,
@@ -1183,6 +1186,7 @@ impl LlmAgentBuilder {
             input_guardrails: GuardrailSet::new(),
             output_guardrails: GuardrailSet::new(),
             tool_guardrails: ToolGuardrailSet::new(),
+            decision_gate: None,
             #[cfg(feature = "enhanced-plugins")]
             enhanced_plugins: Vec::new(),
             #[cfg(feature = "sandbox")]
@@ -1846,6 +1850,39 @@ impl LlmAgentBuilder {
         self
     }
 
+    /// Sets an advisory [`DecisionGate`] asked about each tool call the run's policy and the
+    /// tool guardrails allow.
+    ///
+    /// The gate can hold a call for a person's approval and never lets one run: its advice
+    /// turns `Allow` into `RequireApproval`, never the reverse, and a gate that fails holds
+    /// the call. A call the gate holds is decided like one the policy holds, except that the
+    /// run's [`ToolReviewer`](adk_core::ToolReviewer) never decides it. `CodeActAgent`'s
+    /// builder takes the same gate.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use std::sync::Arc;
+    /// use adk_core::{DecisionModelGate, GateRule, NamedQuestion, QuestionKind};
+    ///
+    /// let gravity = NamedQuestion::new(
+    ///     "gravity",
+    ///     "How grave is the action if it goes wrong?",
+    ///     QuestionKind::score(["trivial", "recoverable", "irreversible"]),
+    /// );
+    /// let gate = DecisionModelGate::new(decision_model, "gpt-6-luna")
+    ///     .with_rule(GateRule::new(gravity, ["irreversible"], 0.4)?);
+    /// let agent = LlmAgentBuilder::new("desk")
+    ///     .model(model)
+    ///     .tools(tools)
+    ///     .decision_gate(Arc::new(gate))
+    ///     .build()?;
+    /// ```
+    pub fn decision_gate(mut self, gate: Arc<dyn DecisionGate>) -> Self {
+        self.decision_gate = Some(gate);
+        self
+    }
+
     /// Register a single enhanced plugin for fine-grained tool/model call interception.
     ///
     /// Enhanced plugins can inspect and modify tool arguments, tool results,
@@ -2033,6 +2070,7 @@ impl LlmAgentBuilder {
             input_guardrails: Arc::new(self.input_guardrails),
             output_guardrails: Arc::new(self.output_guardrails),
             tool_guardrails: Arc::new(self.tool_guardrails),
+            decision_gate: self.decision_gate,
             #[cfg(feature = "enhanced-plugins")]
             enhanced_plugin_manager,
             #[cfg(feature = "sandbox")]
@@ -2734,6 +2772,7 @@ struct ToolExecutor<'a> {
     hook_callbacks: &'a HookCallbacks,
     tool_confirmation_policy: &'a ToolConfirmationPolicy,
     tool_guardrails: &'a ToolGuardrailSet,
+    decision_gate: Option<&'a dyn DecisionGate>,
     /// Screens a result that ends the turn, since that result is the final response.
     output_guardrails: &'a GuardrailSet,
     cb_mutex: &'a std::sync::Mutex<Option<CircuitBreakerState>>,
@@ -3264,6 +3303,9 @@ impl ToolExecutor<'_> {
                 .with_abandon_signal(self.approval_failed.subscribe());
             if !self.tool_guardrails.is_empty() {
                 gate = gate.with_screen(&screen);
+            }
+            if let Some(decision_gate) = self.decision_gate {
+                gate = gate.with_decision_gate(decision_gate);
             }
             let mut call =
                 GovernedCall::for_tool(tool.as_ref(), function_call_id.clone(), final_args.clone())
@@ -4080,6 +4122,7 @@ impl Agent for LlmAgent {
         let circuit_breaker_threshold = self.circuit_breaker_threshold;
         let tool_confirmation_policy = self.tool_confirmation_policy.clone();
         let tool_guardrails = Arc::clone(&self.tool_guardrails);
+        let decision_gate = self.decision_gate.clone();
         let output_guardrails = self.output_guardrails.clone();
         let agent_tool_execution_strategy = self.tool_execution_strategy;
         let parallelize_agent_delegations = self.parallelize_agent_delegations;
@@ -4237,6 +4280,7 @@ impl Agent for LlmAgent {
                     hook_callbacks: &hook_callbacks,
                     tool_confirmation_policy: &tool_confirmation_policy,
                     tool_guardrails: tool_guardrails.as_ref(),
+                    decision_gate: decision_gate.as_deref(),
                     cb_mutex: &cb_mutex,
                     invocation_id: &invocation_id,
                     concurrency_manager: &concurrency_manager,
@@ -4383,6 +4427,7 @@ impl Agent for LlmAgent {
                     hook_callbacks: &hook_callbacks,
                     tool_confirmation_policy: &tool_confirmation_policy,
                     tool_guardrails: tool_guardrails.as_ref(),
+                    decision_gate: decision_gate.as_deref(),
                     cb_mutex: &cb_mutex,
                     invocation_id: &invocation_id,
                     concurrency_manager: &concurrency_manager,
@@ -5630,6 +5675,7 @@ impl Agent for LlmAgent {
                         hook_callbacks: &hook_callbacks,
                         tool_confirmation_policy: &tool_confirmation_policy,
                         tool_guardrails: tool_guardrails.as_ref(),
+                    decision_gate: decision_gate.as_deref(),
                         cb_mutex: &cb_mutex,
                         invocation_id: &invocation_id,
                         concurrency_manager: &concurrency_manager,

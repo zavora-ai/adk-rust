@@ -424,3 +424,82 @@ async fn a_handlers_denial_message_reaches_the_model() {
         )]
     );
 }
+
+// --- Spec 3.8 B13: the advisory decision gate ---
+
+/// Holds every call to `delete`, and lets every other call proceed.
+struct HoldsDeletes;
+
+#[async_trait]
+impl adk_core::DecisionGate for HoldsDeletes {
+    async fn assess(&self, call: &adk_core::GateCall<'_>) -> Result<adk_core::GateAdvice> {
+        Ok(if call.tool_name == "delete" {
+            adk_core::GateAdvice::require_approval("deleting looks irreversible")
+        } else {
+            adk_core::GateAdvice::Proceed
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_decision_gate_holds_a_call_the_policy_allows_for_a_person() {
+    /// Declines every call it is asked about, and records their tools.
+    #[derive(Debug, Default)]
+    struct Decline(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl ToolConfirmationHandler for Decline {
+        async fn decide(
+            &self,
+            _request: &ToolConfirmationRequest,
+        ) -> Result<ToolConfirmationDecision> {
+            Ok(ToolConfirmationDecision::Deny)
+        }
+
+        async fn decide_approval(&self, request: &ToolConfirmationRequest) -> Result<ToolApproval> {
+            self.0.lock().unwrap().push(request.tool_name.clone());
+            Ok(ToolApproval::deny().with_message("keep the file"))
+        }
+    }
+
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        [
+            ScriptedResponse::function_calls([
+                ("lookup", json!({ "id": 7 })),
+                ("delete", json!({ "path": "/reports" })),
+            ]),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let (lookup, lookups) = RecordingTool::new("lookup", STATIC_TOOL_ORIGIN);
+    let (delete, deletes) = RecordingTool::new("delete", STATIC_TOOL_ORIGIN);
+    let agent = LlmAgentBuilder::new("clerk")
+        .model(model.clone() as Arc<dyn Llm>)
+        .tool(lookup)
+        .tool(delete)
+        .tool_execution_strategy(adk_core::ToolExecutionStrategy::Sequential)
+        .decision_gate(Arc::new(HoldsDeletes))
+        .build()
+        .unwrap();
+    let policy = DeclarativePolicy::builder().allow("lookup").allow("delete").build();
+    let runner = runner(agent, move |builder| builder.tool_policy(Arc::new(policy))).await;
+    let handler = Arc::new(Decline::default());
+    let config = RunConfig::builder().tool_confirmation_handler(handler.clone()).build();
+
+    run(&runner, Some(config)).await;
+
+    assert_eq!(*lookups.lock().unwrap(), vec![json!({ "id": 7 })]);
+    assert!(deletes.lock().unwrap().is_empty(), "the gate held the call and the person declined");
+    assert_eq!(*handler.0.lock().unwrap(), vec!["delete".to_string()]);
+    assert_eq!(
+        told(&model),
+        vec![
+            (Some("scripted_tc_0_0".to_string()), json!({ "status": "ok" })),
+            (
+                Some("scripted_tc_0_1".to_string()),
+                json!({ "error": "Tool 'delete' was not run; the approver declined it: keep the file" })
+            ),
+        ]
+    );
+}
