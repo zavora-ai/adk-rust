@@ -17,6 +17,7 @@ Every client implements the `adk_core::Llm` trait, so agents and runners accept 
 | Google Gemini (AI Studio, Vertex AI) | `GeminiModel` | `gemini` (default) | `gemini-helium` |
 | OpenAI Chat Completions | `openai::OpenAIClient` | `openai` | `gpt-6.2-sol` |
 | OpenAI Responses API | `openai::OpenAIResponsesClient` | `openai` | `gpt-6.2-sol` |
+| OpenAI Decisions (a `DecisionModel`, not an `Llm`) | `OpenAIDecisionModel` | `openai` | `gpt-6-luna` |
 | Azure OpenAI | `openai::AzureOpenAIClient` | `openai` | deployment-specific |
 | OpenAI-compatible endpoints | `OpenAICompatible` | `openai` | per preset, see [OpenAI-compatible providers](#openai-compatible-providers) |
 | Anthropic Claude | `anthropic::AnthropicClient` | `anthropic` | `claude-sonnet-5-5` |
@@ -362,6 +363,44 @@ These examples live in [adk-playground](https://github.com/zavora-ai/adk-playgro
 See the [Responses API guide](../docs/official_docs/models/openai-responses.md).
 `OpenAIResponsesClient::with_provider_name` attributes, prices and labels errors for another
 provider's Open Responses endpoint; `MuseClient` in `MuseApi::Responses` mode uses it.
+
+### OpenAI Decisions
+
+`OpenAIDecisionModel` implements `adk_core::DecisionModel` over `POST /v1/decisions` on
+`gpt-6-luna`: up to 400 predicate, choice and score questions about one text-and-image input,
+answered with probabilities in one call that bills input tokens only.
+
+```rust
+use adk_core::{AnswerStatus, DecisionModel, DecisionRequest, NamedQuestion, Part, QuestionKind};
+use adk_model::OpenAIDecisionModel;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = OpenAIDecisionModel::new(std::env::var("OPENAI_API_KEY")?)?;
+    let request = DecisionRequest::new("gpt-6-luna")
+        .with_state(Part::text_part("The package arrived with a broken screen."))
+        .with_question(NamedQuestion::new("damaged", "Is the item damaged?", QuestionKind::binary()))
+        .with_question(NamedQuestion::new(
+            "route",
+            "Which queue?",
+            QuestionKind::choice(["billing", "technical", "other"]),
+        ));
+
+    let response = model.decide(request).await?;
+    let route = response.answer("route").and_then(AnswerStatus::answer);
+    println!("route: {route:?}, request id: {:?}", response.receipt.request_id);
+    println!("cost: {:?} micro-USD", response.receipt.cost_micro_usd);
+    Ok(())
+}
+```
+
+| Behaviour | Detail |
+|-----------|--------|
+| Limits | 400 questions, 255 options, 10 score levels; text and images (inline or by `https` URL); checked before sending |
+| Answers | `Readout::Native`; a refused question is `AnswerStatus::Refused` and leaves the others answered |
+| Options | `cache_key` → `prompt_cache_key`, `end_user` → `safety_identifier`; `extensions["openai"]` and `["openai-decisions"]` merge into the body and win |
+| Receipt | served model, `x-request-id`, usage with cache reads and writes, cost from the `openai-decisions` rate card |
+| Metering | runs under the current `ModelCallScope`: held at the request's input-token bound, committed at its cost |
 
 ### Anthropic
 

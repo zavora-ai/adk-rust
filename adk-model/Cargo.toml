@@ -74,9 +74,10 @@ azure-ai = ["dep:reqwest"]
 all-providers = ["gemini", "openai", "anthropic", "deepseek", "ollama", "groq", "muse", "openrouter", "opencode", "bedrock", "azure-ai"]
 
 [dev-dependencies]
+adk-core = { path = "../adk-core", features = ["conformance"] }
 anyhow.workspace = true
 proptest = "1.5"
-tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "test-util"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "test-util"] }
 tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
 futures = "0.3"
 wiremock = "0.6"
