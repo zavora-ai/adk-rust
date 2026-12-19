@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::error::DevToolError;
+use crate::tools::bound;
 use crate::workspace::Workspace;
 
 /// The largest image or PDF `read_file` returns as inline data by default: 4 MiB
@@ -38,6 +39,11 @@ pub const DEFAULT_MAX_INLINE_BYTES: usize = 4 * 1024 * 1024;
 /// provider that cannot take the bytes still learns what the file is. Over
 /// [`max_inline_bytes`](Self::max_inline_bytes), or under [`text_only`](Self::text_only),
 /// only the stub is returned. The bytes are never interpreted here (spec 3.1 §9.2 I55).
+///
+/// A text result takes at most [`INLINE_RESULT_BYTES`](crate::INLINE_RESULT_BYTES) bytes as
+/// JSON, or [`Workspace::max_output_bytes`] when that is smaller. A cut result keeps whole
+/// lines from the start, adds `truncated: true` and a `hint` naming the `offset` to continue
+/// from, and clips a first line too long to fit on its own, so every call makes progress.
 ///
 /// # Example
 ///
@@ -198,10 +204,9 @@ impl Tool for ReadFileTool {
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
         let limit = args.get("limit").and_then(Value::as_u64).map(|v| v as usize);
 
-        let mut lines = String::new();
         let mut total = 0usize;
         let mut shown = 0usize;
-        for (idx, line) in contents.lines().enumerate() {
+        for (idx, _) in contents.lines().enumerate() {
             total += 1;
             let line_no = idx + 1;
             if line_no < offset {
@@ -212,16 +217,111 @@ impl Tool for ReadFileTool {
             {
                 break;
             }
-            lines.push_str(&format!("{line_no:>6}\t{line}\n"));
             shown += 1;
         }
+        // The requested lines with their zero-based index: `shown` of them from line `offset`.
+        let text = contents.as_str();
+        let range = move || text.lines().enumerate().skip(offset - 1).take(shown);
 
-        Ok(json!({
-            "path": display,
-            "content": lines,
-            "total_lines": total,
-            "returned_lines": shown,
-        }))
+        let max_bytes = bound::result_limit(&self.workspace);
+        let mut lines = String::new();
+        // The JSON bytes of `lines` without its quotes; past `max_bytes` the result is cut.
+        let mut size = 0;
+        for (idx, line) in range() {
+            let rendered = format!("{:>6}\t{line}\n", idx + 1);
+            size += bound::json_str_len(&rendered) - 2;
+            if size > max_bytes {
+                break;
+            }
+            lines.push_str(&rendered);
+        }
+        if size <= max_bytes {
+            let result = json!({
+                "path": display,
+                "content": lines,
+                "total_lines": total,
+                "returned_lines": shown,
+            });
+            if bound::json_len(&result) <= max_bytes {
+                return Ok(result);
+            }
+        }
+
+        let hint = |kept: usize, clipped: bool, more: bool| {
+            let mut hint = format!("A read_file result holds at most {max_bytes} bytes.");
+            if kept == 0 {
+                hint.push_str(&format!(" That is too few to show line {offset}."));
+                return hint;
+            }
+            let last = offset + kept - 1;
+            if clipped {
+                hint.push_str(&format!(
+                    " Line {last} is longer than that on its own, so only its start is shown."
+                ));
+            }
+            if more {
+                hint.push_str(&format!(
+                    " Lines {offset}-{last} are shown; call read_file with offset {} to \
+                     continue, or pass a smaller limit.",
+                    last + 1
+                ));
+            }
+            hint
+        };
+        let result = |content: &str, kept: usize, hint: String| {
+            json!({
+                "path": display,
+                "content": content,
+                "total_lines": total,
+                "returned_lines": kept,
+                "truncated": true,
+                "hint": hint,
+            })
+        };
+        // Sized with the longest hint and the largest line numbers, so the actual ones fit.
+        let fields = bound::json_len(&result("", shown, hint(shown, true, true)));
+        let mut room = max_bytes.saturating_sub(fields);
+        let mut content = String::new();
+        let mut kept = 0;
+        let mut clipped = false;
+        for (idx, line) in range() {
+            let line_no = idx + 1;
+            let rendered = format!("{line_no:>6}\t{line}\n");
+            let cost = bound::json_str_len(&rendered) - 2;
+            if cost <= room {
+                room -= cost;
+                content.push_str(&rendered);
+                kept += 1;
+                continue;
+            }
+            if kept == 0 {
+                // A first line too long to fit on its own is clipped, so the call makes
+                // progress. The marker is sized for the whole line left out, so the actual
+                // one fits.
+                let frame = format!("{line_no:>6}\t…[{} bytes left out]\n", line.len());
+                let mut used = bound::json_str_len(&frame) - 2;
+                if used <= room {
+                    let mut end = 0;
+                    let mut utf8 = [0u8; 4];
+                    for (at, ch) in line.char_indices() {
+                        used += bound::json_str_len(ch.encode_utf8(&mut utf8)) - 2;
+                        if used > room {
+                            break;
+                        }
+                        end = at + ch.len_utf8();
+                    }
+                    content = format!(
+                        "{line_no:>6}\t{}…[{} bytes left out]\n",
+                        &line[..end],
+                        line.len() - end
+                    );
+                    kept = 1;
+                    clipped = true;
+                }
+            }
+            break;
+        }
+        Ok(result(&content, kept, hint(kept, clipped, kept < shown)))
     }
 }
 

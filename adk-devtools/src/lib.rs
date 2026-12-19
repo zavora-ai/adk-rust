@@ -68,8 +68,8 @@ pub use launcher::{CommandLauncher, HostLauncher, LaunchGuard};
 pub use read_ledger::{InMemoryReadLedger, ReadLedger, ReadScope, sha256_hex};
 pub use tools::{
     ApplyPatchTool, BashTool, BoundedOutput, DEFAULT_MAX_INLINE_BYTES, EditFileTool, GlobTool,
-    GrepTool, INLINE_OUTPUT_CHARS, OutputFile, OutputStore, ReadFileTool, RunningCommand,
-    WriteFileTool, bound_output, sniff_inline_mime,
+    GrepTool, INLINE_OUTPUT_CHARS, INLINE_RESULT_BYTES, OutputFile, OutputStore, ReadFileTool,
+    RunningCommand, WriteFileTool, bound_output, sniff_inline_mime,
 };
 pub use toolset::DevToolset;
 pub use workspace::{
