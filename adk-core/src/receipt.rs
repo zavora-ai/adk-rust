@@ -253,6 +253,48 @@ impl Receipt {
         self
     }
 
+    /// Folds in the receipt of one more call made for the same request, such as each question
+    /// a prompted decision model asks: usage and cost add up, and what the later call reports
+    /// replaces what an earlier one reported.
+    pub(crate) fn absorb(&mut self, call: Receipt) {
+        self.served_model = call.served_model.or(self.served_model.take());
+        self.tier_served = call.tier_served.or(self.tier_served.take());
+        self.provider = call.provider.or(self.provider.take());
+        self.request_id = call.request_id.or(self.request_id.take());
+        self.cost_micro_usd = match (self.cost_micro_usd, call.cost_micro_usd) {
+            (None, None) => None,
+            (total, cost) => Some(total.unwrap_or(0).saturating_add(cost.unwrap_or(0))),
+        };
+        // Destructured in full so a modality added later cannot be left out of the sum.
+        let ModalityUsage {
+            input_text,
+            input_image,
+            input_audio,
+            input_video,
+            output_text,
+            output_audio,
+            reasoning,
+            cache_read,
+            cache_write_short,
+            cache_write_long,
+            duration_active_ms,
+            duration_standby_ms,
+        } = call.usage;
+        let usage = &mut self.usage;
+        usage.input_text += input_text;
+        usage.input_image += input_image;
+        usage.input_audio += input_audio;
+        usage.input_video += input_video;
+        usage.output_text += output_text;
+        usage.output_audio += output_audio;
+        usage.reasoning += reasoning;
+        usage.cache_read += cache_read;
+        usage.cache_write_short += cache_write_short;
+        usage.cache_write_long += cache_write_long;
+        usage.duration_active_ms += duration_active_ms;
+        usage.duration_standby_ms += duration_standby_ms;
+    }
+
     /// The receipt attached to a response's `provider_metadata`, if any.
     ///
     /// # Example

@@ -25,7 +25,8 @@
 //! - [`Receipt`] / [`ReceiptSink`] - A record of every metered model call: models, tier, usage, cost
 //! - [`DecisionModel`] / [`DecisionRequest`] / [`DecisionResponse`] / [`DecisionProfile`] -
 //!   Named, bounded questions answered with probabilities, a typed confidence, a readout
-//!   provenance and a receipt
+//!   provenance and a receipt; [`PromptedDecisionModel`] answers them with any [`Llm`], and
+//!   [`Decider`] asks its typed decisions through it
 //! - [`AgentId`] / [`AgentPrincipal`] / [`ActingContext`] / [`ActingConfig`] - Agent identity
 //! - [`LeaseStore`] / [`DurableRunStore`] / [`ScheduleStore`] / [`GovernanceStateStore`] -
 //!   Durable runtime contracts: fenced leases, the run queue, schedules, and freeze state
@@ -304,7 +305,7 @@ pub use credential::{
     AgentCredential, CredentialBroker, CredentialKind, CredentialSecret, IdentitySource,
     RevocationScope, ScopedToken, StaticIdentitySource, resource_indicator,
 };
-pub use decision::{Choice, ChoiceOption, Decider, Decision, decide};
+pub use decision::{Choice, ChoiceOption, Decider, Decision, PromptedDecisionModel, decide};
 pub use decision_model::{
     Answer, AnswerStatus, ChoiceKey, Confidence, ConfidenceKind,
     DECISION_INVALID_PROBABILITIES_CODE, DECISION_INVALID_REQUEST_CODE, DECISION_PROFILE_CODE,
