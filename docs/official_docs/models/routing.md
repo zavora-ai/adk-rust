@@ -58,7 +58,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .with_description("Multi-step reasoning, planning and code"),
         )
         .router(router)
-        .default_route("balanced")
         .build()?;
 
     let _agent = LlmAgentBuilder::new("assistant")
@@ -69,7 +68,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-One request names its route, by route name or model name, through `RequestOptions::model`:
+One request names its route through `RequestOptions::model`, by route name or by the model of
+exactly one route:
 
 ```rust
 use adk_core::{Content, LlmRequest, RequestOptions};
@@ -85,12 +85,17 @@ fn main() {
 
 | Step | What happens | `reason` |
 |------|--------------|----------|
-| `RequestOptions::model` names a route, by route name or model name | That route serves the call alone; no decision is asked, and the option is removed from the request the route receives | `override` |
+| `RequestOptions::model` names a route by its name, or else the model of exactly one route | That route serves the call alone; no decision is asked, and the option is removed from the request the route receives | `override` |
 | `RequestOptions::model` names no route | The call fails with `model.routed.unknown_model` before any model is asked | — |
+| `RequestOptions::model` names no route but the model of several | The call fails with `model.routed.ambiguous_model`; name the route instead | — |
 | The router answers with confidence | The most likely route serves the call | `decided` |
 | The answer is `AnswerStatus::Unsure`, or its confidence is below `with_min_confidence` | The route after the most likely one serves it; the last route stays the last | `escalated` |
-| No answer: refused, unavailable, a blocked request, a failed decision call, no user text, or no router | The default route serves it (the first unless `default_route` names another) | `default` |
+| No answer: refused, unavailable, a blocked request, a failed decision call, an answer that is not a choice over every route, or no user text | The no-answer route serves it: the last, most capable route unless `no_answer_route` names another | `no_answer` |
+| No router | The default route serves it: the first unless `default_route` names another | `default` |
 | The serving route fails before its first response, on an escalation trigger | The next route serves it, as in `FallbackLlm` | as above |
+
+No answer is the weakest signal a router can give, so by default it never sends a request to a
+cheaper route than an unsure answer would.
 
 The router asks one choice question, named `route`, about the text of the latest user turn.
 Its options are the route names, each described by `with_description` or, when a route has
@@ -99,6 +104,14 @@ instructions, and `with_model` picks the decision backend's model.
 
 > **Note:** Calibrate `with_min_confidence` on labelled traffic for the decision model you use.
 > Without it, only answers the backend itself marks `Unsure` escalate.
+
+The router remembers its last 256 choices by the decision request's input digest, so the steps
+of one tool loop, whose latest user text does not change, take one route and pay for one
+decision. `with_cache_capacity` changes the number of choices remembered, and 0 asks the
+decision model on every call. A call that got no answer is not remembered.
+
+`RoutedLlmBuilder::build` fails with `model.routed.invalid_routes` when the router's decision
+model takes fewer choices than there are routes, since it could never answer.
 
 ## Escalation triggers
 
@@ -113,7 +126,7 @@ response keeps the turn, and a route named by `RequestOptions::model` never esca
 | A provider policy stop (`AdkError::policy_stop`, `model.policy_stop`) from a route | Returned to the caller; no other route receives the request |
 | A policy stop from the decision model | Returned to the caller before any route is asked |
 | A budget, spend-ledger or kill-switch refusal of the decision call | Returned to the caller |
-| Any other failure of the decision call | Logged at `warn`; the default route serves the call |
+| Any other failure of the decision call | Logged at `warn`; the no-answer route serves the call |
 
 A decision only chooses a model. It never authorizes a tool call or any other action.
 
@@ -140,7 +153,7 @@ escalate.
 |--------------|---------------------|
 | `name`, `schema_adapter` | The first route's |
 | `context_window` | The smallest of the routes, since any route may serve the call |
-| `data_locality`, `data_destinations` | Every route's, the least local winning; the decision model's destination is not among them |
+| `data_locality`, `data_destinations` | Every route's and the router's, the least local winning. The decision model reads the latest user text, so a router counts as `Remote` with unknown destinations unless `DecisionRouter::with_data_locality` and `with_data_destination` declare where it sends it |
 | `native_web_search`, `native_compaction` | Native only when every route does the same |
 | `prewarm` | Prewarms every route; only the default route's failure is returned |
 

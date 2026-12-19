@@ -862,10 +862,11 @@ and sends each request to one of them. See [Model routing](../docs/official_docs
 
 | Signal | Route |
 |--------|-------|
-| `RequestOptions::model` names a route or a route's model | That route alone; an unknown name fails with `model.routed.unknown_model` |
-| The `DecisionRouter`'s decision model answers the `route` choice question | The most likely route |
+| `RequestOptions::model` names a route, or the model of exactly one route | That route alone; an unknown name fails with `model.routed.unknown_model`, a model several routes share with `model.routed.ambiguous_model` |
+| The `DecisionRouter`'s decision model answers the `route` choice question | The most likely route; the router remembers its recent choices, so a tool loop pays for one decision |
 | The answer is `Unsure`, or below `with_min_confidence` | The next route |
-| No answer, or no router | The default route |
+| No answer: refused, unavailable, blocked, failed, or not a choice over every route | The no-answer route, the last unless `no_answer_route` names another |
+| No router | The default route, the first unless `default_route` names another |
 | The serving route fails on an escalation trigger before its first response | The next route, as in `FallbackLlm` |
 
 A policy stop (`model.policy_stop`) from a route or from the decision model is returned as is and
@@ -900,7 +901,7 @@ The `systemone` feature adds three `adk_core::DecisionModel` backends, each chec
 |---------|----------|---------|
 | `SystemOneDecisionModel::new` | System One `POST /v1/systemone`: state, positional images, questions keyed by name | `Native`, normalised-entropy confidence |
 | `SystemOneDecisionModel::vllm_decisions` | vLLM's text-only `POST /v1/decisions`; a `refusal` answer is `Refused`, HTTP 501 leaves every question `Unavailable` | `LogprobReadout`, normalised-entropy confidence |
-| `LogprobDecisionModel` | Any OpenAI-compatible chat endpoint with `top_logprobs`, one call per question; labels sharing a first token fail with `LOGPROB_LABEL_TOKENS_CODE` | `LogprobReadout`, softmax over the option labels |
+| `LogprobDecisionModel` | Any OpenAI-compatible chat endpoint with `top_logprobs`, one call per question, 64 questions by default; labels sharing a first character (case-insensitive) fail with `LOGPROB_LABEL_TOKENS_CODE` | `LogprobReadout`, softmax over the option labels, provider-defined confidence |
 
 ```rust,no_run
 use adk_core::{DecisionModel, DecisionRequest, NamedQuestion, Part, QuestionKind};

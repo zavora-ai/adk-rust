@@ -12,7 +12,7 @@ sending it, answers every question in request order, and meters the call under t
 |---------|----------|---------|------------|
 | `SystemOneDecisionModel::new` | `POST {base}/systemone` | `Native` | `NormalizedEntropy` |
 | `SystemOneDecisionModel::vllm_decisions` | `POST {base}/decisions` (vLLM) | `LogprobReadout` | `NormalizedEntropy` |
-| `LogprobDecisionModel::new` | `POST {base}/chat/completions`, one call per question | `LogprobReadout` | `MaxProbability` |
+| `LogprobDecisionModel::new` | `POST {base}/chat/completions`, one call per question | `LogprobReadout` | `ProviderDefined` |
 
 ## Installation
 
@@ -84,13 +84,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Response | Read as |
 |----------|---------|
 | `answers.<name>.noul` | `Answer::Binary` |
-| `answers.<name>.probabilities` | `Answer::Choice` or `Answer::Score` in option or level order; an option the server leaves out counts as 0 |
+| `answers.<name>.probabilities` | `Answer::Choice` keyed by option, or `Answer::Score` keyed by zero-based level index (`"0"` lowest), in option or level order |
 | A question the response does not answer | `AnswerStatus::Unavailable` |
+| A `refusal` answer | `AnswerStatus::Unavailable`, since System One signals refusal by omission; `Refused` when the profile declares per-question refusal |
+| A successful response with no `answers`, or not JSON | `model.systemone.response`; the call is committed and the error carries its receipt under `details.metadata["receipts"]` |
 | `model`, `usage`, `x-inference-id` header | The receipt's served model, usage and request id |
 
-Every confidence is `1 - H(p) / ln(N)` over the answer's normalised probabilities, the System One
-definition. The default profile takes 64 questions, 255 options and 10 score levels, text state
-only; `with_profile` sets a server's own limits and readout:
+A choice or score answer gives every option or level one probability, summing to 1 within 0.01.
+An answer with a missing, unknown or repeated key, or a sum further off, is `Unavailable` and is
+never renormalised, so a server that numbers score levels from 1 is refused, not shifted.
+
+A binary, choice or score confidence is `1 - H(p) / ln(N)` over the answer's normalised
+probabilities (`NormalizedEntropy`), the System One definition. An extension answer keeps the
+server's `confidence` as `ProviderDefined`, and 0 when the server reports none. The default
+profile takes 64 questions, 255 options and 10 score levels, text state only; `with_profile` sets
+a server's own limits and readout:
 
 ```rust
 use adk_core::{DecisionModel, DecisionProfile, Readout};
@@ -165,13 +173,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Rule | Behaviour |
 |------|-----------|
-| Label probability | The sum of `exp(logprob)` over the first token and its `top_logprobs` that begin the label, case-insensitively, normalised over the labels |
+| Label probability | The sum of `exp(logprob)` over the first token and its `top_logprobs` that begin the label, case-insensitively, normalised over the labels; a token's leading whitespace, `▁` or `Ġ` is ignored |
 | Missing label | A label outside the top log probabilities counts as 0; a call that returns no label leaves its question `Unavailable` |
-| Confidence | `MaxProbability`: the top label's share times the label mass, the total probability on any label |
-| Label tokens | A label of several words, or two labels that start with the same character, fail with `model.logprob.label_tokens` (`LOGPROB_LABEL_TOKENS_CODE`) before anything is sent |
-| Failures | Questions whose call fails are `Unavailable`; when every call fails, `decide` returns the first error |
-| Receipt | One receipt for the request: summed token usage, the served model, and the completion ids joined by commas |
-| Provider | `adk_core::vendor_for_model` of the model id, or `with_provider` |
+| Confidence | `ProviderDefined`: the top label's share times the label mass, the total probability on any label; not the answer's top probability |
+| Label tokens | A label of several words, two labels that start with the same character (case-insensitive), or with `LabelStyle::Names` a label whose first character is not ASCII, fail with `model.logprob.label_tokens` (`LOGPROB_LABEL_TOKENS_CODE`) before anything is sent. The backend has no tokenizer, so the first character stands in for the first token |
+| Questions | At most 64 per request, each one call; `with_max_questions` changes the limit |
+| Failures | An authentication, permission, quota or policy-stop error fails the whole request, carrying the receipt of the calls already made; any other failed call leaves its question `Unavailable`, and when every call fails, `decide` returns the first error |
+| Receipt | One receipt for the request: summed token usage and requests, the served model, and the completion ids joined by commas |
+| Provider | `logprob`, or `with_provider`; a provider and model with a rate card in the standard pricing catalog are priced through it |
 
 Reasoning models spend their one token on thinking and return no label; use a model that answers
 directly.
@@ -182,20 +191,23 @@ directly.
 |---------|-------------|------|
 | System One | `InputTokens`, `OutputTokens` from `usage` | Unpriced |
 | vLLM decisions | `InputTokens`, `OutputTokens`; cached input as `cache_read` | Unpriced; zero for a 501 |
-| Logprob | `InputTokens`, `OutputTokens` summed over the calls | Unpriced |
+| Logprob | `InputTokens`, `OutputTokens` and `Requests` summed over the calls; the hold covers every call | Unpriced, unless `with_provider` names a provider with a rate card for the model |
 
 An unpriced call is held at the scope's per-call estimate, and a run with a cost cap stops on it;
 the receipt still reaches the scope's receipt sinks. Transient HTTP failures retry under
 `RetryConfig` (`with_retry_config`), and an API key, when set with `with_api_key`, is sent as a
-bearer token and redacted from `Debug` output.
+bearer token and redacted from `Debug` output. Each attempt is bounded from sending to the last
+byte of the reply, 60 seconds unless `with_request_timeout` sets another, and an HTTP error whose
+`code` or `type` is `misalignment_policy_violation` or `cyber_policy` is a policy stop
+(`AdkError::is_policy_stop`, code `model.policy_stop`), which is never retried.
 
 | Error code | When |
 |------------|------|
-| `decision.invalid_request`, `decision.profile` | `DecisionProfile::check`, or a boolean option sent to System One |
-| `model.systemone.unsupported_part` | State or instructions carry a part other than text, or other than text and images where images are accepted |
+| `decision.invalid_request`, `decision.profile` | `DecisionProfile::check`, a boolean option sent to System One, or state or instructions carrying a part other than text, or other than text and images where images are accepted |
 | `model.systemone.extension_conflict` | A request extension is not an object or sets a field the backend builds |
 | `model.systemone.api_error` | The server answered an HTTP error other than vLLM's 501 |
-| `model.systemone.response` | The response body could not be read |
+| `model.systemone.response` | A successful response could not be read or has no `answers` |
+| `model.policy_stop` | The server stopped the request under a usage policy |
 | `model.logprob.label_tokens` | Labels that cannot be told apart by their first token |
 
 ---

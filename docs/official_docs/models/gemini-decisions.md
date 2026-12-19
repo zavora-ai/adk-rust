@@ -105,7 +105,8 @@ with `ClientError::Validation` before any network call:
 
 ## Google Cloud
 
-A client built with a Google Cloud configuration calls the Google Cloud endpoint for its location.
+A client built with a Google Cloud configuration calls the Google Cloud endpoint for its location,
+which `with_google_cloud` trims and lowercases and `Gemini::google_cloud_location` reports.
 `create_decision_with_options` sets the call options:
 
 ```rust
@@ -148,8 +149,10 @@ not a Google Vertex AI host, such as a private endpoint, is used as given.
 The API blocks a whole request instead of refusing single questions. `DecisionResponse::block()`
 returns a `DecisionBlock` with a `DecisionBlockReason` — `Safety`, `ProhibitedContent`,
 `Blocklist`, `ImageSafety`, `ContentBlocked`, `Jailbreak`, `ModelArmor` or `Other(code)` — and the
-message the API sent. AI Studio's HTTP 400 with a string `error.code` and Google Cloud's HTTP 200
-with `prompt_feedback` read the same; any other HTTP 400 stays a `ClientError::BadResponse`.
+message the API sent. AI Studio's HTTP 400 with a non-empty string `error.code` and Google Cloud's
+HTTP 200 with `prompt_feedback` read the same, a code this version does not name as `Other(code)`;
+an HTTP 400 with a numeric code stays a `ClientError::BadResponse`. An `error` object in an HTTP 200
+body is a block only for a named code.
 
 ## Calibration
 
@@ -213,12 +216,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `adk-core` | Gemini Decisions |
 |------------|------------------|
 | `state` | the shared input: text alone as a string, else content blocks chosen by MIME type (`image`, `audio`, `video`, otherwise `document`); adjacent text parts are joined with a blank line |
-| `instructions` | text only; the API takes no request-level instructions, so they open every question's instructions |
+| `instructions` | text only; the API takes no request-level instructions, so they open every question's instructions except an extension question's |
 | question name | the question key; when any name is not 1 to 64 characters of `[A-Za-z0-9_-]`, every question is keyed by position (`q0`, `q1`, …) and answered under its own name |
 | `QuestionKind::Binary` | `noul`, the true and false descriptions as `criteria` |
 | `QuestionKind::Choice` | `choice`; text options only, each with its description or `""` |
 | `QuestionKind::Score` | `score`; each level's description, else its label, low to high |
-| `QuestionKind::Extension` for `gemini` or `gemini-decisions` | its body, read as a `DecisionQuestion` |
+| `QuestionKind::Extension` for `gemini` or `gemini-decisions` | its body, read as a `DecisionQuestion` and sent as given, without the request's instructions |
 | `options.priority` | Priority PayGo on Google Cloud; not sent to AI Studio |
 | `options.extensions["gemini"]`, `["gemini-decisions"]` | Google Cloud only: `user_project` (string) and `api_version` (`"v1"` or `"v1beta1"`) |
 | `options.cache_key`, `options.end_user` | not sent: the API caches nothing and takes no end-user identifier |
@@ -227,8 +230,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 |--------|----------------|------------|
 | `noul` | `Answer::Binary` | `MaxProbability` |
 | `choice` | `Answer::Choice`, probabilities in request option order | `MaxProbability` |
-| `score` | `Answer::Score`, probabilities in request level order | `SpreadAware` on Decision 2, `MaxProbability` on Decision 1 |
+| `score` | `Answer::Score`, probabilities in request level order | `MaxProbability` on Decision 1; on later models the reported spread-aware confidence (`SpreadAware`), and `Unavailable` when none is reported |
 | block (either shape) | `DecisionOutcome::Blocked` with the block code, every question `Refused` | — |
+
+A `choice` or `score` answer is read only when it gives one probability for every option or level
+and they sum to 1 within 0.01; a missing, unknown or repeated key or a partial distribution leaves
+the question `Unavailable` rather than renormalised.
 
 The profile declares 1,000 questions, 255 options and levels, image state, `Readout::Native`, no
 per-question refusal and batch-shape sensitivity. Boolean options, non-text instructions, and
@@ -239,11 +246,20 @@ The receipt carries usage by modality and the cost from the `gemini-decisions` r
 API reports no served model or request id. Calls run under the current `ModelCallScope`, held at
 the request's input-token bound and committed at their cost under the `gemini` spend vendor.
 
+| Case | Receipt and metering |
+|------|----------------------|
+| Answered | Usage and cost from the rate card |
+| Blocked, no usage reported | Cost 0, committed |
+| A 2xx reply that cannot be read | An error carrying the receipt under `details.metadata["receipts"]`; the hold commits its bound, since the call may be billed, and the call is not retried |
+| No reply within the request timeout | `model.gemini_decisions.timeout` (`Timeout`); 60 seconds per attempt, `with_request_timeout` changes it |
+
 For Google Cloud, build an `adk_gemini::Gemini` client with the `vertex` feature and wrap it with
 `GeminiDecisionModel::from_google_cloud_client(client, location)`, where `location` is `global`,
-`us` or `eu`. A priority call then records `priority` as the receipt's tier, the API reporting
-none, and a `us` or `eu` call is priced with the regional uplift. The Google Cloud path is
-Experimental, as the API is in Preview.
+`us` or `eu`. The location must be the client's own: an AI Studio client, or a client built for
+another location, fails with `model.gemini_decisions.location`, so the receipt's regional price
+matches the endpoint called. A priority call then records `priority` as the receipt's tier, the
+API reporting none, and a `us` or `eu` call is priced with the regional uplift. The Google Cloud
+path is Experimental, as the API is in Preview.
 
 ## Related
 
