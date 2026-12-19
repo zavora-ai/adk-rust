@@ -182,6 +182,51 @@ assert_eq!(
 );
 ```
 
+### Intent and Hidden Arguments
+
+`adk_tool::IntentTool` asks the model why it makes a call and what the call does, and keeps
+arguments reserved for a person out of its reach:
+
+| Builder | The model sees | What happens to a call |
+|---------|----------------|------------------------|
+| `with_intent()` | Two required arguments: `why`, a sentence, and `effect`, an `EffectClass` | The policy and any approval request see `why` and `effect` in the call's arguments; the wrapped tool runs without them |
+| `hide(["force"])` | The tool's parameters without `force` | A call that sets `force` is returned unmade: the tool does not run, and the model reads a `not_run` result with a note, not an error. A `null` value counts as not set |
+
+With an audit trail on the run, each call with intent and each call returned unmade adds a
+record of kind `tool_intent` (`adk_tool::INTENT_AUDIT_KIND`) with the tool's class, the declared
+class, the effective class and a digest of `why`; like every record, it carries digests, not
+arguments. The governed path does not set `PolicyCall::declared_effect` yet, so a policy reads
+the declaration from the arguments with `DeclaredIntent::from_args`:
+
+```rust
+use adk_core::{EffectClass, PolicyCall, PolicyDecision, ToolPolicy, ToolPolicyRequest, async_trait};
+use adk_tool::DeclaredIntent;
+
+/// Holds every call the model declares as sending, publishing or paying.
+#[derive(Debug)]
+struct HoldDeclaredOutbound;
+
+#[async_trait]
+impl ToolPolicy for HoldDeclaredOutbound {
+    async fn evaluate(&self, _request: &ToolPolicyRequest) -> PolicyDecision {
+        PolicyDecision::Allow
+    }
+
+    async fn evaluate_call(
+        &self,
+        request: &ToolPolicyRequest,
+        _call: &PolicyCall<'_>,
+    ) -> PolicyDecision {
+        match DeclaredIntent::from_args(&request.args).effect {
+            Some(
+                EffectClass::SendExternal | EffectClass::PublishPublic | EffectClass::Financial,
+            ) => PolicyDecision::require_approval("the model declared an outbound effect"),
+            _ => self.evaluate(request).await,
+        }
+    }
+}
+```
+
 ### Composing Policies
 
 `StrictestPolicy` asks every layer through `evaluate_call` and returns the strictest decision:
