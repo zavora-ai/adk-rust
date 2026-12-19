@@ -2206,6 +2206,10 @@ impl<'a> ToolGate<'a> {
     /// Asks `decision_gate` about every call the policy and the screen allow and nothing else
     /// holds; its advice can hold the call for approval and never lets one run.
     ///
+    /// Only calls that reach [`authorize_tool_call`] are assessed. A provider-executed
+    /// built-in tool makes no such call: [`BuiltinToolGovernor`] attaches or withholds it on
+    /// the policy alone, before the request is sent, and the gate is not asked.
+    ///
     /// The wait for the gate is bounded by [`DecisionGate::timeout`](crate::DecisionGate::timeout)
     /// and ends when the run is frozen, so a gated call is authorized inside a Tokio runtime
     /// with timers enabled.
@@ -4175,6 +4179,10 @@ pub struct WithheldBuiltinTool {
 /// invocation.
 ///
 /// Without a policy and without a tool-call limit every built-in tool is attached.
+///
+/// An agent's [`DecisionGate`](crate::DecisionGate) is not asked: it assesses a call's
+/// arguments, and a built-in tool is attached before the provider makes any call. A
+/// deployment that needs a person to approve a built-in tool says so in its policy.
 ///
 /// # Example
 ///

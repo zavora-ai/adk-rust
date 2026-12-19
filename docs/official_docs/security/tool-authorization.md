@@ -722,10 +722,10 @@ What the reviewer never decides:
 A reviewer that fails, answers late (`ToolReviewer::timeout`, 60 seconds by default), or
 answers anything but a verdict escalates; it never approves by default. A freeze of the kill
 switch while it decides refuses the call. Every verdict is recorded in the run's audit trail
-before it takes effect, with the reviewer (`model:<model id>`) as the actor, the verdict and a
-digest of its rationale; an approval or a denial is also filed in the run's approval inbox as
+before it takes effect, with the reviewer (`model:<Llm::name()>`) as the actor, the verdict and
+a digest of its rationale; an approval or a denial is also filed in the run's approval inbox as
 a request the reviewer decided (`ApprovalService::record_review`), so the inbox's history shows
-`decided by model:<model id>`.
+`decided by model:<Llm::name()>`.
 
 `ModelApprover` sends one request per held call in a context of its own: a fixed system prompt,
 then the call, its fingerprint digest, the policy's reason and the user's three most recent
@@ -746,12 +746,15 @@ default.
 | `approve` or `deny` most likely below `min_confidence`, or `escalate` most likely | Escalate |
 | `approve` most likely under `deny_only()` | Escalate |
 | A tie between levels | The lower level |
-| Refused, unsure, unavailable, of another form, or a blocked request | Escalate |
+| Refused, unsure, unavailable, of another form, with probabilities that are not normalised or a confidence that is not a number, or a blocked request | Escalate |
 | No `verdict` answer in the response | Escalate |
 | A decision-model error, or no answer within the reviewer's `timeout` | Escalate |
 
-The reviewer is then `model:<decision model name>`, and the decision model's call runs inside
-the run's `ModelCallScope`.
+The reviewer is then `model:<DecisionModel::name()>` — the backend's name, such as
+`model:openai-decisions`, not the model it serves; the call's receipt in the run's spend ledger
+names that model. The decision model's call runs inside the run's `ModelCallScope`.
+`ModelApprover::decision_request` returns the request the reviewer sends, so calibration
+examples carry the same `verdict` question and a fitted threshold keys to it.
 
 > **Important:** A model reviewer is one more surface a prompt injection can aim at: text the
 > agent read can steer it into a harmful call and then try to talk the reviewer into approving
@@ -807,7 +810,7 @@ adds one to a custom dispatch loop.
 | Rule | Behaviour |
 |------|-----------|
 | Raise-only | The gate's `GateAdvice` is applied with `GateAdvice::apply`, the stricter of the advice and the decision; it turns `Allow` into `RequireApproval` and never lowers `RequireApproval` or `Deny` |
-| Doubt holds | A refused, unsure, unavailable or missing answer, a blocked request, an answer that does not fit its question, and a gate error each hold the call |
+| Doubt holds | A refused, unsure, unavailable or missing answer, a blocked request, an answer that does not fit its question or whose probabilities are not normalised, and a gate error each hold the call |
 | Bounded wait | A gate that has not answered within `DecisionGate::timeout` (60 seconds by default; `DecisionModelGate::with_timeout` sets another) holds the call; a freeze of the kill switch while it decides refuses the call |
 | Asked only where it can matter | A call the policy holds or denies, one a `ToolConfirmationPolicy` holds, and one a person asked for are not assessed, so they cost no decision call |
 | A person decides | A held call is decided by its confirmation sources — call-ID and fingerprint decisions, the `ApprovalStore`, the handler — and never by the run's [model reviewer](#model-reviewer) |
