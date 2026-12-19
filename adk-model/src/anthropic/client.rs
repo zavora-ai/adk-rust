@@ -53,6 +53,8 @@ pub struct AnthropicClient {
     tool_ledgers: Arc<super::tool_changes::ToolLedgers>,
     /// The message thread each conversation can continue.
     threads: Arc<super::threads::Threads>,
+    /// Whether calls may run async: `None` follows the model's capability row.
+    async_tools: Option<bool>,
 }
 
 /// The identifier from `claude-` on, so a platform ID such as `anthropic.claude-sonnet-5-5`
@@ -294,6 +296,7 @@ impl AnthropicClient {
             latest_rate_limit: Arc::new(RwLock::new(RateLimitInfo::default())),
             tool_ledgers: Arc::default(),
             threads: Arc::default(),
+            async_tools: None,
         })
     }
 
@@ -399,6 +402,36 @@ impl AnthropicClient {
         provider: Arc<dyn super::credentials::AnthropicTokenProvider>,
     ) -> Self {
         self.token_provider = Some(provider);
+        self
+    }
+
+    /// Turns async tools on or off for this client.
+    ///
+    /// With async tools, a tool call the agent records as pending
+    /// ([`adk_core::PendingToolResult`]) goes out as a result with `status: "running"`, the
+    /// request declares the `wait_20261101` tool, and its result arrives later under the same
+    /// call ID. A `wait` call from the model ends the turn without running a tool: the late
+    /// result or the user's next message answers it.
+    ///
+    /// By default async tools follow the model's row in [`crate::catalog::capabilities`]:
+    /// on where it lists them as supported, once the history holds a pending result; off
+    /// elsewhere. `true` declares the wait tool from the first request and turns them on for
+    /// a model whose row is unknown; `false` turns them off. A model the row lists as
+    /// unsupported never takes them.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_model::anthropic::{AnthropicClient, AnthropicConfig};
+    ///
+    /// let client = AnthropicClient::new(AnthropicConfig::new("api-key", "claude-sonnet-5-5"))?
+    ///     .with_async_tools(true);
+    /// # let _ = client;
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// ```
+    #[must_use]
+    pub fn with_async_tools(mut self, enabled: bool) -> Self {
+        self.async_tools = Some(enabled);
         self
     }
 
@@ -893,6 +926,32 @@ fn keep_compaction_block_first(messages: &mut [adk_anthropic::MessageParam]) {
     }
 }
 
+/// Gives `params` the async tool shape when the model and `setting` call for it, and returns
+/// the adapter that marks running results ahead of `user_adapter`; `None` leaves async tools
+/// out of the request.
+fn shape_async_tools(
+    model: &str,
+    setting: Option<bool>,
+    request: &LlmRequest,
+    params: &mut adk_anthropic::MessageCreateParams,
+    unmodelled_tools: &mut Vec<serde_json::Value>,
+    user_adapter: Option<&RequestAdapter>,
+) -> Result<Option<RequestAdapter>, AdkError> {
+    match super::async_tools::plan(claude_id(model), setting, request, unmodelled_tools)? {
+        Some(mut state) => {
+            state.prepare_messages(&mut params.messages);
+            state.check_compaction(params)?;
+            Ok(Some(state.adapter(user_adapter)))
+        }
+        None => {
+            if super::async_tools::drop_wait_calls(request, &mut params.messages) {
+                merge_consecutive_messages(&mut params.messages);
+            }
+            Ok(None)
+        }
+    }
+}
+
 /// Sends `params` with `unmodelled_tools` appended and waits for the whole message, through
 /// `adapter` when one is set.
 async fn send_unary(
@@ -1306,22 +1365,26 @@ impl Llm for AnthropicClient {
         let token_provider = self.token_provider.clone();
         let tool_ledgers = self.inline_tool_ledgers();
         let threads = self.thread_store();
+        let async_setting = self.async_tools;
 
         let response_stream = try_stream! {
             if stream {
                 // Streaming mode
                 let client_ref = &client;
                 let model_ref = model.as_str();
-                let (event_stream, plan, forms) = execute_with_retry(&retry_config, is_retryable_model_error, || {
+                let (event_stream, plan, forms, holds_waits) = execute_with_retry(&retry_config, is_retryable_model_error, || {
                     let request = request_for_retry.clone();
                     let cfg = &anthropic_config;
-                    let adapter = request_adapter.as_ref();
+                    let user_adapter = request_adapter.as_ref();
                     let provider = token_provider.as_deref();
                     let ledgers = tool_ledgers.as_deref();
                     let threads = threads.as_deref();
                     async move {
                         let mut params = Self::build_message_params(model_ref, max_tokens, &request, cfg)?;
-                        let unmodelled_tools = Self::built_in_tools(&request)?.1;
+                        let mut unmodelled_tools = Self::built_in_tools(&request)?.1;
+                        let async_adapter = shape_async_tools(model_ref, async_setting, &request, &mut params, &mut unmodelled_tools, user_adapter)?;
+                        let holds_waits = async_adapter.is_some();
+                        let adapter = async_adapter.as_ref().or(user_adapter);
                         let client = super::credentials::authorize(client_ref, provider).await?;
                         let client_ref = client.as_ref();
                         params.stream = true;
@@ -1331,14 +1394,14 @@ impl Llm for AnthropicClient {
                         }
                         let plan = threads.and_then(|threads| threads.prepare(&mut params));
                         match open_stream(client_ref, &params, &unmodelled_tools, adapter).await {
-                            Ok(events) => Ok((events, plan, forms)),
+                            Ok(events) => Ok((events, plan, forms, holds_waits)),
                             Err(error) => match (plan, threads) {
                                 (Some(plan), Some(threads)) if thread_refused(&error) => {
                                     if !plan.continues {
                                         threads.unthread(&plan);
                                     }
                                     let events = open_stream(client_ref, &plan.unthreaded(), &unmodelled_tools, adapter).await?;
-                                    Ok((events, None, forms))
+                                    Ok((events, None, forms, holds_waits))
                                 }
                                 _ => Err(error),
                             },
@@ -1358,7 +1421,10 @@ impl Llm for AnthropicClient {
                 });
                 let mut responses = super::streaming::responses(event_stream, forms);
                 while let Some(response) = responses.next().await {
-                    let response = response?;
+                    let mut response = response?;
+                    if holds_waits {
+                        super::async_tools::hold_wait_calls(&mut response);
+                    }
                     // Recorded before the complete turn is yielded: a caller stops reading once
                     // it has the final turn.
                     if !response.partial
@@ -1377,16 +1443,19 @@ impl Llm for AnthropicClient {
                 // Non-streaming mode
                 let client_ref = &client;
                 let model_ref = model.as_str();
-                let (message, plan, forms) = execute_with_retry(&retry_config, is_retryable_model_error, || {
+                let (message, plan, forms, holds_waits) = execute_with_retry(&retry_config, is_retryable_model_error, || {
                     let request = request_for_retry.clone();
                     let cfg = &anthropic_config;
-                    let adapter = request_adapter.as_ref();
+                    let user_adapter = request_adapter.as_ref();
                     let provider = token_provider.as_deref();
                     let ledgers = tool_ledgers.as_deref();
                     let threads = threads.as_deref();
                     async move {
                         let mut params = Self::build_message_params(model_ref, max_tokens, &request, cfg)?;
-                        let unmodelled_tools = Self::built_in_tools(&request)?.1;
+                        let mut unmodelled_tools = Self::built_in_tools(&request)?.1;
+                        let async_adapter = shape_async_tools(model_ref, async_setting, &request, &mut params, &mut unmodelled_tools, user_adapter)?;
+                        let holds_waits = async_adapter.is_some();
+                        let adapter = async_adapter.as_ref().or(user_adapter);
                         let client = super::credentials::authorize(client_ref, provider).await?;
                         let client_ref = client.as_ref();
                         let forms = super::toolsets::ToolsetForms::of(params.tools.as_deref().unwrap_or_default());
@@ -1424,7 +1493,7 @@ impl Llm for AnthropicClient {
                         {
                             ledgers.continue_after(&sent.model, &sent, block, tools);
                         }
-                        Ok((message, plan, forms))
+                        Ok((message, plan, forms, holds_waits))
                     }
                 })
                 .await?;
@@ -1437,7 +1506,10 @@ impl Llm for AnthropicClient {
                 // the actual `request-id` header value.
                 Span::current().record("anthropic.request_id", message.id.as_str());
 
-                let response = convert::from_anthropic_message(&message, forms).0;
+                let mut response = convert::from_anthropic_message(&message, forms).0;
+                if holds_waits {
+                    super::async_tools::hold_wait_calls(&mut response);
+                }
                 if let (Some(threads), Some(plan)) = (&threads, plan) {
                     record_thread(threads, &plan, &message.id, &response, anthropic_config.prompt_caching, forms);
                 }

@@ -84,6 +84,7 @@
 //! ```
 
 mod advisor;
+mod async_tools;
 mod client;
 mod config;
 mod convert;

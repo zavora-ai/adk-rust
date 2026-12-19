@@ -557,6 +557,49 @@ and keeps the signed block in the agent's history; see
 [Provider-Native Compaction](../sessions/context-compaction.md#provider-native-compaction).
 The summarization call's usage comes from `usage.iterations`.
 
+### Async Tools
+
+A long-running tool call can answer with a pending result
+([`PendingToolResult`](../core/core.md)) and deliver its final result later under the same call
+ID. `AnthropicClient` sends that conversation in the async tool shape of the Messages API:
+
+| History holds | The request sends |
+|---------------|-------------------|
+| A call's pending result | A `tool_result` with `status: "running"` and the text `The call is still running as <handle>.` |
+| Any pending result | The `wait_20261101` tool, beside the declared tools |
+| The call's later result | The result as written: final, with no `status` |
+| A pending and a final result in one message | The final result alone |
+| A `wait` call from the model | The call, and its answer first in the next message |
+
+A `wait` call ends the model's turn without running a tool: the client keeps it in the response
+as an opaque item, so the agent stops, and the next message answers it. The answer says
+`A result arrived.` when that message holds a late result, `No news. The wait ended after 0
+seconds.` while a call still runs, and `No call is running.` otherwise; when the user writes
+while a call still runs, the answer asks the model to reply without calling `wait`.
+
+| Model's capability row (`adk_model::catalog::capabilities`) | Default | `with_async_tools(true)` | `with_async_tools(false)` |
+|------|---------|------|------|
+| `async_tools` supported | On once the history holds a pending result | On from the first request | Off |
+| `async_tools` unknown, or no row | Off | On from the first request | Off |
+| `async_tools` unsupported | Off | Off, with a warning | Off |
+
+```rust
+use adk_model::anthropic::{AnthropicClient, AnthropicConfig};
+
+fn async_client(api_key: &str) -> Result<AnthropicClient, adk_core::AdkError> {
+    Ok(AnthropicClient::new(AnthropicConfig::new(api_key, "claude-sonnet-5-5"))?
+        .with_async_tools(true))
+}
+```
+
+- **Tool named `wait`**: refused with `model.anthropic.wait_tool_conflict` while async tools are
+  on, since it conflicts with the wait tool.
+- **On-demand compaction**: refused with `model.anthropic.async_tools_compaction` while the
+  history holds a pending result; the API rejects compaction beside an async result.
+- **Message Batches**: async tools are not available there.
+- **Delivering the late result**: the runtime records the pending result and delivers the final
+  one; the adapter never holds a request open for a `wait` call.
+
 ### Structured Output
 
 ```rust

@@ -105,7 +105,12 @@ pub(super) fn restore(
             }
             _ => None,
         });
-        let Some((name, args)) = current else { return false };
+        let Some((name, args)) = current else {
+            // A held wait call stays, as the opaque item that replaced its function call.
+            return content.parts.iter().any(|part| {
+                super::async_tools::wait_call_id(part).is_some_and(|id| id == tool.id)
+            });
+        };
         let mut rebuilt = super::toolsets::tool_use_from_call(tool.id.clone(), name, args, forms);
         rebuilt.cache_control = tool.cache_control.take();
         *tool = rebuilt;
