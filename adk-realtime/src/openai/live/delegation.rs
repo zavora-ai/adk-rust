@@ -423,9 +423,7 @@ fn fit_append(text: &str) -> String {
 mod tests {
     use std::collections::HashMap;
 
-    use adk_core::{
-        Agent, Event, EventStream, InvocationContext, ReadonlyContext, ToolConfirmationRequest,
-    };
+    use adk_core::{Agent, Event, EventStream, InvocationContext, ToolConfirmationRequest};
     use adk_session::{CreateRequest, InMemorySessionService, SessionService};
     use serde_json::json;
     use tokio::sync::Notify;
