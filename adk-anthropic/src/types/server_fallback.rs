@@ -226,7 +226,12 @@ impl ServerFallbackRequest {
     ///
     /// Returns a validation error when either configuration is invalid.
     pub fn validate(&self) -> Result<()> {
-        self.params.validate()?;
+        self.validate_within(crate::types::FIRST_PARTY_MAX_REQUEST_BYTES)
+    }
+
+    /// [`validate`](Self::validate) with `max_request_bytes` as the request body limit.
+    pub(crate) fn validate_within(&self, max_request_bytes: usize) -> Result<()> {
+        self.params.validate_within(max_request_bytes)?;
         self.fallbacks.validate(Some(&self.params.model))
     }
 }

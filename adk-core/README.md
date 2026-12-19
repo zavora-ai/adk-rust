@@ -176,6 +176,8 @@ impl Toolset for WeatherTools {
 
 Wrappers around another `Llm` forward `max_cost_micro_usd`, `context_window`, `native_web_search`, `native_compaction`, and `data_locality`; a wrapper over several models reports `DataLocality::least_local` of them.
 
+`RequestOptions` carries provider-neutral per-request controls in `GenerateContentConfig::extensions["adk"]`: an `EffortLevel` from `None` to `Max` with an `EffortPolicy` (clamp or refuse), `ToolChoice`, `ServiceTier`, a `CachePolicy` (key, `CacheTtl`, breakpoints, diagnostics), an `EndUser` (`EndUser::hashed` salts and hashes a user ID), a `CompactionPolicy`, and a per-request `model`. `apply` writes them and `from_config` reads them back; its `effort` wins over `GenerateContentConfig::effort`.
+
 ### SchemaAdapter
 
 `normalize_schema` (required), `normalize_tool_name`, `empty_schema`, and `parameters_field` adapt tool declarations to a provider's schema dialect. Each `Llm` returns its adapter from `schema_adapter()`; `GenericSchemaAdapter` is the default.
@@ -384,7 +386,7 @@ let _log_line = err.diagnostics().to_string(); // everything but the message
 | `Unsupported` | 501 | no |
 | `Unavailable` | 503 | yes |
 
-`ResourceExhausted` covers a used-up run budget and a provider account out of quota, credit, or spend limit; neither is retried within the run. `ErrorCategory` is not `#[non_exhaustive]`, so exhaustive matches list every category. `upstream_excerpt` and `json_error_summary` keep upstream text and JSON values out of messages and logs.
+`ResourceExhausted` covers a used-up run budget and a provider account out of quota, credit, or spend limit; neither is retried within the run. `AdkError::policy_stop(provider, policy, message)` is the error for a request a provider stopped under its safety policy, such as OpenAI's `misalignment_policy_violation`: `Forbidden` with code `model.policy_stop` and the provider's reason in `details.metadata["policy"]`. `is_policy_stop()` identifies it, `is_retryable()` is always false for it, and neither `RetryConfig` nor `FallbackLlm` sends the request again. `ErrorCategory` is not `#[non_exhaustive]`, so exhaustive matches list every category. `upstream_excerpt` and `json_error_summary` keep upstream text and JSON values out of messages and logs.
 
 ## Governed Tool Execution
 

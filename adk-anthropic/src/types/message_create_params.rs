@@ -24,8 +24,12 @@ const MAX_SYSTEM_PROMPT_LENGTH: usize = 100_000;
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// Largest PDF the Messages API accepts (32 MB), compared against the decoded size.
 const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
-/// Messages API request body limit (32 MB), compared against text plus base64 media.
-const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+/// Messages request body limit of the first-party Claude API (128 MB since 2026-10-28),
+/// compared against text plus base64 media.
+pub(crate) const FIRST_PARTY_MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
+/// Messages request body limit for any other base URL (32 MB): the Anthropic-operated cloud
+/// platforms take 32 MB, and partner platforms less.
+pub(crate) const PLATFORM_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 
 /// Parameters for creating messages.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -366,7 +370,16 @@ impl MessageCreateParams {
     /// - Limits on message count and size to prevent resource exhaustion
     /// - Validation of all numeric ranges
     /// - Security checks on string inputs
+    ///
+    /// Text plus base64 media is held to the first-party Messages limit of 128 MB.
+    /// [`Anthropic`](crate::Anthropic) holds a request to 32 MB instead when its base URL
+    /// is not `api.anthropic.com`.
     pub fn validate(&self) -> Result<(), crate::Error> {
+        self.validate_within(FIRST_PARTY_MAX_REQUEST_BYTES)
+    }
+
+    /// [`validate`](Self::validate) with `max_request_bytes` as the request body limit.
+    pub(crate) fn validate_within(&self, max_request_bytes: usize) -> Result<(), crate::Error> {
         // Basic parameter validation
         if self.max_tokens == 0 {
             return Err(crate::Error::validation(
@@ -439,11 +452,11 @@ impl MessageCreateParams {
             }
             request_bytes += size.text + size.media;
         }
-        if request_bytes > MAX_REQUEST_BYTES {
+        if request_bytes > max_request_bytes {
             return Err(crate::Error::validation(
                 format!(
                     "Message content of about {request_bytes} bytes exceeds the Messages API \
-                     request limit of {MAX_REQUEST_BYTES} bytes; upload large images or PDFs \
+                     request limit of {max_request_bytes} bytes; upload large images or PDFs \
                      through the Files API and reference them by file ID"
                 ),
                 Some("messages".to_string()),
@@ -1244,12 +1257,30 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_media_beyond_the_request_limit() {
+    fn validate_holds_media_to_the_first_party_limit_and_the_platform_limit_below_it() {
+        assert_eq!(FIRST_PARTY_MAX_REQUEST_BYTES, 128 * 1024 * 1024);
+        assert_eq!(PLATFORM_MAX_REQUEST_BYTES, 32 * 1024 * 1024);
         let images = (0..8).map(|_| base64_image(5 * 1024 * 1024)).collect();
         let params = params_with_blocks(images);
 
-        let error = params.validate().expect_err("40 MB of base64 exceeds the 32 MB request limit");
-        assert!(error.to_string().contains("request limit"), "unexpected error: {error}");
+        params.validate().expect("40 MB of base64 is within the 128 MB first-party limit");
+        let error = params
+            .validate_within(PLATFORM_MAX_REQUEST_BYTES)
+            .expect_err("40 MB of base64 exceeds the 32 MB platform limit");
+        assert!(error.is_validation());
+        assert!(
+            error.to_string().contains(&format!("request limit of {PLATFORM_MAX_REQUEST_BYTES}")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_within_rejects_content_beyond_the_given_limit() {
+        let params = MessageCreateParams::simple("x".repeat(2048), KnownModel::ClaudeSonnet46);
+
+        params.validate_within(2048).expect("content at the limit is accepted");
+        let error = params.validate_within(2047).expect_err("content over the limit is rejected");
+        assert!(error.to_string().contains("request limit of 2047"), "unexpected error: {error}");
     }
 
     #[test]

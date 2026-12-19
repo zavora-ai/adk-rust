@@ -73,6 +73,8 @@ receives the first model's name.
 
 Only an error the model reports is a trigger. A refusal by the run's budget, its spend ledger or
 the kill switch ends the chain with that error, and so does any error whose trigger is off. A
+provider's policy stop (`AdkError::is_policy_stop`, code `model.policy_stop`) matches no trigger,
+`AuthFailure` included, so the chain never sends a stopped request to another model. A
 model's own retries (`RetryConfig`) run first; the chain sees a failure once they are used up and
 tries each model once.
 

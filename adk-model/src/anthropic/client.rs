@@ -140,9 +140,11 @@ impl AnthropicClient {
         self.config.message_threads.then(|| self.threads.clone())
     }
 
+    /// Whether `model` takes `speed: "fast"`: Opus 5.5, Fable 5.2 and Mythos 5.2, and Opus 5
+    /// in research preview. Opus 4.8 lost fast mode on 2026-11-30.
     fn supports_fast_mode(model: &str) -> bool {
         let model = claude_id(model);
-        ["claude-opus-5", "claude-opus-4-8", "claude-fable-5-2", "claude-mythos-5-2"]
+        ["claude-opus-5", "claude-fable-5-2", "claude-mythos-5-2"]
             .iter()
             .any(|prefix| model.starts_with(prefix))
     }
@@ -265,8 +267,10 @@ impl AnthropicClient {
         }
         .map_err(|e| AdkError::model(format!("Failed to create Anthropic client: {e}")))?;
         // This adapter owns retries; do not nest the SDK's independent retry loop.
+        // Detailed errors keep the request ID and error type of every status.
         client = client
             .with_max_retries(0)
+            .with_detailed_errors(true)
             .with_timeout(std::time::Duration::from_secs(
                 config.request_timeout_secs.unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECS),
             ))
@@ -296,6 +300,11 @@ impl AnthropicClient {
     ///
     /// Use this for direct API access to endpoints not covered by the `Llm` trait:
     /// batches, files, skills, models, token counting, and pricing.
+    ///
+    /// The client has [detailed errors](adk_anthropic::Anthropic::with_detailed_errors)
+    /// turned on, so every HTTP error response is `adk_anthropic::Error::Api` with its
+    /// status, error type and request ID; `inner().clone().with_detailed_errors(false)`
+    /// restores the per-status variants.
     ///
     /// ```rust,ignore
     /// let inner = anthropic_client.inner();
@@ -468,7 +477,7 @@ impl AnthropicClient {
                 ErrorCategory::InvalidInput,
                 "model.anthropic.fast_mode_unsupported",
                 format!(
-                    "model '{model}' does not support Anthropic fast mode; use claude-opus-5-5, claude-fable-5-2, claude-mythos-5-2, claude-opus-5, or claude-opus-4-8, or disable fast_mode"
+                    "model '{model}' does not support Anthropic fast mode; use claude-opus-5-5, claude-fable-5-2, claude-mythos-5-2, or claude-opus-5, or disable fast_mode"
                 ),
             )
             .with_provider("anthropic"));
@@ -846,33 +855,54 @@ fn merge_consecutive_messages(messages: &mut Vec<adk_anthropic::MessageParam>) {
     *messages = merged;
 }
 
-/// Convert an `adk_anthropic::Error` into an [`AnthropicApiError`], preserving
-/// structured context (error type, message, status code, request ID).
+/// `details.metadata` key holding `model.anthropic.api_error`, the code every error without
+/// an HTTP response had before 3.1, on the errors whose code changed; kept for one minor
+/// release.
+const PREVIOUS_CODE_KEY: &str = "previous_code";
+
+/// Convert an `adk_anthropic::Error` into an [`AdkError`].
 ///
-/// The resulting `AnthropicApiError` is then converted to `AdkError` via its
-/// `From` impl, carrying any server `Retry-After` delay as the retry hint. The
-/// request ID, when present, is also recorded on the current tracing span as
-/// `anthropic.request_id` (Requirement 4.2).
+/// An HTTP error goes through [`AnthropicApiError`], carrying its status, request ID and
+/// any server `Retry-After` delay as the retry hint; the request ID is also recorded on the
+/// current tracing span as `anthropic.request_id`. An error without an HTTP response keeps
+/// its own message under the category and code [`classify_anthropic_error`] gives it.
 pub(super) fn convert_anthropic_error(e: adk_anthropic::Error) -> AdkError {
-    if e.is_timeout() || e.is_connection() {
-        let (category, code) = if e.is_timeout() {
-            (adk_core::ErrorCategory::Timeout, "model.anthropic.timeout")
-        } else {
-            (adk_core::ErrorCategory::Unavailable, "model.anthropic.connection")
-        };
-        let mut error = AdkError::new(
-            adk_core::ErrorComponent::Model,
-            category,
-            code,
-            adk_core::upstream_excerpt(&e.to_string()),
-        )
-        .with_provider("anthropic");
-        if let Some(status) = e.status_code() {
-            error = error.with_upstream_status(status);
+    let api_error = match classify_anthropic_error(&e) {
+        ErrorClass::Http(api_error) => api_error,
+        ErrorClass::Local { category, code } => {
+            let mut error = AdkError::new(
+                adk_core::ErrorComponent::Model,
+                category,
+                code,
+                adk_core::upstream_excerpt(&e.to_string()),
+            )
+            .with_provider("anthropic");
+            // Only a timeout can carry a status: an HTTP 408 without detailed errors.
+            if let Some(status) = e.status_code() {
+                error = error.with_upstream_status(status);
+            }
+            if !matches!(
+                e,
+                adk_anthropic::Error::Timeout { .. } | adk_anthropic::Error::Connection { .. }
+            ) {
+                error.details.metadata.insert(
+                    PREVIOUS_CODE_KEY.to_string(),
+                    serde_json::json!("model.anthropic.api_error"),
+                );
+            }
+            // `adk_anthropic` reports a stream `error` event of a type it does not model as
+            // `Streaming` with the type leading the message.
+            if let adk_anthropic::Error::Streaming { message, .. } = &e
+                && let Some((error_type, _)) = message.split_once(": ")
+                && error_type.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+            {
+                error = crate::error_metadata::with_code(error, Some(error_type));
+            }
+            // The message can echo the request, so only the content-free part is logged.
+            tracing::error!(error = %error.diagnostics(), "anthropic request failed");
+            return error;
         }
-        return error;
-    }
-    let api_error = to_anthropic_api_error(&e);
+    };
     let retry_after = extract_retry_hint(&e).and_then(|hint| hint.retry_after);
 
     // Requirement 4.2: record request-id on the active tracing span when present
@@ -880,95 +910,118 @@ pub(super) fn convert_anthropic_error(e: adk_anthropic::Error) -> AdkError {
         Span::current().record("anthropic.request_id", rid.as_str());
     }
 
+    let status_code = api_error.status_code;
+    let mut error = crate::retry::with_retry_after(api_error.into(), retry_after);
+    // A 408 response keeps the code a local timeout has.
+    if status_code == 408 {
+        error.code = "model.anthropic.timeout";
+    }
     // The message can echo the request, so only the content-free part is logged.
-    let error = crate::retry::with_retry_after(api_error.into(), retry_after);
     tracing::error!(error = %error.diagnostics(), "anthropic api error");
     error
 }
 
-/// Build an [`AnthropicApiError`] from an `adk_anthropic::Error`, extracting the
-/// error type, message, HTTP status code, and request ID from whichever
-/// variant is present.
+/// An `adk_anthropic::Error` as [`convert_anthropic_error`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ErrorClass {
+    /// An HTTP error response, with its status, error type and request ID.
+    Http(AnthropicApiError),
+    /// A failure without an HTTP response, and the category and code it is reported under.
+    Local {
+        /// Whether a retry can succeed, and whose fault the failure is.
+        category: ErrorCategory,
+        /// The `AdkError` code.
+        code: &'static str,
+    },
+}
+
+/// Sorts an `adk_anthropic::Error` into an HTTP error response, with the error type,
+/// message, status and request ID of whichever variant is present, or a local failure.
 ///
-/// Requirements 4.1, 4.2, 4.4: Parse structured error body fields and
-/// capture the request-id header value.
-pub(super) fn to_anthropic_api_error(e: &adk_anthropic::Error) -> AnthropicApiError {
-    match e {
-        adk_anthropic::Error::Api { status_code, error_type, message, request_id, .. } => {
-            AnthropicApiError {
-                error_type: error_type.clone().unwrap_or_else(|| "api_error".to_string()),
-                message: message.clone(),
-                status_code: *status_code,
+/// | Variant | Category | Code |
+/// |---------|----------|------|
+/// | `Timeout` | `Timeout` | `model.anthropic.timeout` |
+/// | `Connection` | `Unavailable` | `model.anthropic.connection` |
+/// | `Io`, `HttpClient` | `Unavailable` | `model.anthropic.transport` |
+/// | `Streaming` | `Unavailable` | `model.anthropic.stream` |
+/// | `Serialization`, `Encoding` | `Internal` | `model.anthropic.decode` |
+/// | `Validation` | `InvalidInput` | `model.anthropic.validation` |
+/// | `Url` | `InvalidInput` | `model.anthropic.invalid_url` |
+/// | `Abort` | `Cancelled` | `model.anthropic.aborted` |
+/// | `Unknown` | `Internal` | `model.anthropic.unknown` |
+/// | `ToDo` | `Internal` | `model.anthropic.unimplemented` |
+pub(super) fn classify_anthropic_error(e: &adk_anthropic::Error) -> ErrorClass {
+    use adk_anthropic::Error;
+    let with_delay = |message: &str, retry_after: &Option<u64>| match retry_after {
+        Some(secs) => format!("{message} (retry-after: {secs}s)"),
+        None => message.to_string(),
+    };
+    let http =
+        |status_code: u16, error_type: &str, message: String, request_id: &Option<String>| {
+            ErrorClass::Http(AnthropicApiError {
+                error_type: error_type.to_string(),
+                message,
+                status_code,
                 request_id: request_id.clone(),
-            }
-        }
-        adk_anthropic::Error::RateLimit { status_code, message, retry_after } => {
-            let msg = match retry_after {
-                Some(secs) => format!("{message} (retry-after: {secs}s)"),
-                None => message.clone(),
+            })
+        };
+    let local = |category, code| ErrorClass::Local { category, code };
+    match e {
+        Error::Api { status_code, error_type, message, request_id, retry_after } => {
+            // A body without an error object gets the type the status's variant implies.
+            let implied = match *status_code {
+                400 => "invalid_request_error",
+                401 => "authentication_error",
+                403 => "permission_error",
+                404 => "not_found_error",
+                408 => "timeout_error",
+                429 => "rate_limit_error",
+                502..=504 | 529 => "overloaded_error",
+                _ => "api_error",
             };
-            AnthropicApiError {
-                error_type: if *status_code == 529 {
-                    "overloaded_error"
-                } else {
-                    "rate_limit_error"
-                }
-                .to_string(),
-                message: msg,
-                status_code: *status_code,
-                request_id: None,
-            }
+            http(
+                *status_code,
+                error_type.as_deref().unwrap_or(implied),
+                with_delay(message, retry_after),
+                request_id,
+            )
         }
-        adk_anthropic::Error::ServiceUnavailable { status_code, message, retry_after } => {
-            let msg = match retry_after {
-                Some(secs) => format!("{message} (retry-after: {secs}s)"),
-                None => message.clone(),
-            };
-            AnthropicApiError {
-                error_type: "overloaded_error".to_string(),
-                message: msg,
-                status_code: *status_code,
-                request_id: None,
-            }
+        Error::RateLimit { status_code, message, retry_after } => http(
+            *status_code,
+            if *status_code == 529 { "overloaded_error" } else { "rate_limit_error" },
+            with_delay(message, retry_after),
+            &None,
+        ),
+        Error::ServiceUnavailable { status_code, message, retry_after } => {
+            http(*status_code, "overloaded_error", with_delay(message, retry_after), &None)
         }
-        adk_anthropic::Error::Authentication { message } => AnthropicApiError {
-            error_type: "authentication_error".to_string(),
-            message: message.clone(),
-            status_code: 401,
-            request_id: None,
-        },
-        adk_anthropic::Error::Permission { message } => AnthropicApiError {
-            error_type: "permission_error".to_string(),
-            message: message.clone(),
-            status_code: 403,
-            request_id: None,
-        },
-        adk_anthropic::Error::NotFound { message, .. } => AnthropicApiError {
-            error_type: "not_found_error".to_string(),
-            message: message.clone(),
-            status_code: 404,
-            request_id: None,
-        },
-        adk_anthropic::Error::BadRequest { message, .. } => AnthropicApiError {
-            error_type: "invalid_request_error".to_string(),
-            message: message.clone(),
-            status_code: 400,
-            request_id: None,
-        },
-        adk_anthropic::Error::InternalServer { message, request_id, .. } => AnthropicApiError {
-            error_type: "api_error".to_string(),
-            message: message.clone(),
-            status_code: 500,
-            request_id: request_id.clone(),
-        },
-        // All other adk_anthropic error variants (Connection, Timeout, Serialization, etc.)
-        // are client-side errors without structured API error bodies.
-        other => AnthropicApiError {
-            error_type: "client_error".to_string(),
-            message: format!("{other}"),
-            status_code: 0,
-            request_id: None,
-        },
+        Error::Authentication { message } => {
+            http(401, "authentication_error", message.clone(), &None)
+        }
+        Error::Permission { message } => http(403, "permission_error", message.clone(), &None),
+        Error::NotFound { message, .. } => http(404, "not_found_error", message.clone(), &None),
+        Error::BadRequest { message, .. } => {
+            http(400, "invalid_request_error", message.clone(), &None)
+        }
+        Error::InternalServer { message, request_id, .. } => {
+            http(500, "api_error", message.clone(), request_id)
+        }
+        Error::Timeout { .. } => local(ErrorCategory::Timeout, "model.anthropic.timeout"),
+        Error::Connection { .. } => local(ErrorCategory::Unavailable, "model.anthropic.connection"),
+        Error::Io { .. } | Error::HttpClient { .. } => {
+            local(ErrorCategory::Unavailable, "model.anthropic.transport")
+        }
+        Error::Streaming { .. } => local(ErrorCategory::Unavailable, "model.anthropic.stream"),
+        Error::Serialization { .. } | Error::Encoding { .. } => {
+            local(ErrorCategory::Internal, "model.anthropic.decode")
+        }
+        Error::Validation { .. } => {
+            local(ErrorCategory::InvalidInput, "model.anthropic.validation")
+        }
+        Error::Url { .. } => local(ErrorCategory::InvalidInput, "model.anthropic.invalid_url"),
+        Error::Abort { .. } => local(ErrorCategory::Cancelled, "model.anthropic.aborted"),
+        Error::Unknown { .. } => local(ErrorCategory::Internal, "model.anthropic.unknown"),
+        Error::ToDo { .. } => local(ErrorCategory::Internal, "model.anthropic.unimplemented"),
     }
 }
 
@@ -1835,17 +1888,23 @@ mod tests {
             "claude-fable-5-1",
             "claude-fable-5",
             "claude-mythos-5",
+            // Anthropic removed fast mode from Opus 4.8 on 2026-11-30.
+            "claude-opus-4-8",
+            "us.anthropic.claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-opus-4-6",
         ] {
             let config = AnthropicConfig::new("test", model).with_fast_mode(true);
             let error = AnthropicClient::build_message_params(model, 4096, &request, &config)
                 .expect_err("unsupported fast mode should be rejected locally");
-            assert_eq!(error.code, "model.anthropic.fast_mode_unsupported");
+            assert_eq!(error.code, "model.anthropic.fast_mode_unsupported", "{model}");
+            let (_, suggestion) = error.message.split_once("; use ").expect("names replacements");
+            assert!(!suggestion.contains("claude-opus-4-8"), "{}", error.message);
         }
 
         for model in [
             "claude-opus-5-5",
             "claude-opus-5",
-            "claude-opus-4-8",
             "claude-fable-5-2",
             "claude-mythos-5-2",
             "anthropic.claude-opus-5-5",
@@ -2412,6 +2471,13 @@ mod tests {
 
     // ---- Tests for structured error parsing (Requirement 4.1, 4.2, 4.4) ----
 
+    fn to_anthropic_api_error(error: &adk_anthropic::Error) -> AnthropicApiError {
+        match classify_anthropic_error(error) {
+            ErrorClass::Http(api_error) => api_error,
+            local @ ErrorClass::Local { .. } => panic!("{error} is not an HTTP error: {local:?}"),
+        }
+    }
+
     /// Requirement 4.1, 4.4: Api variant preserves error_type, message, status_code, and request_id.
     #[test]
     fn test_to_anthropic_api_error_api_variant() {
@@ -2512,6 +2578,189 @@ mod tests {
         assert!(msg.contains("rate_limit_error"), "Should contain error type");
         assert!(msg.contains("Rate limited"), "Should contain message");
         assert!(msg.contains("req_test"), "Should contain request_id");
+    }
+
+    /// Category, code, whether a retry is planned, upstream status and provider code.
+    fn classified(
+        error: &AdkError,
+    ) -> (ErrorCategory, &'static str, bool, Option<u16>, Option<&str>) {
+        (
+            error.category,
+            error.code,
+            error.is_retryable(),
+            error.details.upstream_status_code,
+            error.details.metadata.get("provider_error_code").and_then(Value::as_str),
+        )
+    }
+
+    #[test]
+    fn errors_without_an_http_response_keep_their_message_under_their_own_category() {
+        use ErrorCategory::{Cancelled, Internal, InvalidInput, Unavailable};
+        use adk_anthropic::Error;
+        let io = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe closed");
+        let cases = [
+            (
+                Error::serialization("Failed to parse response: missing field `id`", None),
+                Internal,
+                "model.anthropic.decode",
+                false,
+            ),
+            (
+                Error::encoding("UTF-8 error: invalid utf-8 sequence", None),
+                Internal,
+                "model.anthropic.decode",
+                false,
+            ),
+            (
+                Error::streaming("stream ended without a message start event", None),
+                Unavailable,
+                "model.anthropic.stream",
+                true,
+            ),
+            (Error::io("pipe closed", io), Unavailable, "model.anthropic.transport", true),
+            (
+                Error::http_client("Failed to build HTTP client", None),
+                Unavailable,
+                "model.anthropic.transport",
+                true,
+            ),
+            (
+                Error::validation("Beta identifier cannot be empty", Some("anthropic-beta".into())),
+                InvalidInput,
+                "model.anthropic.validation",
+                false,
+            ),
+            (
+                Error::url("URL parse error: relative URL without a base", None),
+                InvalidInput,
+                "model.anthropic.invalid_url",
+                false,
+            ),
+            (Error::abort("cancelled by the caller"), Cancelled, "model.anthropic.aborted", false),
+            (
+                Error::unknown("Failed after retries without capturing error"),
+                Internal,
+                "model.anthropic.unknown",
+                false,
+            ),
+            (Error::todo("batch cancellation"), Internal, "model.anthropic.unimplemented", false),
+        ];
+        for (source, category, code, retryable) in cases {
+            let message = source.to_string();
+            let error = convert_anthropic_error(source);
+            assert_eq!(classified(&error), (category, code, retryable, None, None), "{message}");
+            assert_eq!(error.message, message);
+            assert_eq!(error.details.provider.as_deref(), Some("anthropic"));
+            assert_eq!(error.details.request_id, None);
+            assert_eq!(error.details.metadata[PREVIOUS_CODE_KEY], "model.anthropic.api_error");
+        }
+    }
+
+    #[test]
+    fn timeouts_and_connection_failures_keep_their_codes() {
+        use adk_anthropic::Error;
+        let cases = [
+            (
+                Error::timeout("Request timed out", Some(30.0)),
+                ErrorCategory::Timeout,
+                "model.anthropic.timeout",
+                None,
+            ),
+            (
+                Error::Timeout { status_code: Some(408), message: "Slow".into(), duration: None },
+                ErrorCategory::Timeout,
+                "model.anthropic.timeout",
+                Some(408),
+            ),
+            (
+                Error::connection("Connection error: refused", None),
+                ErrorCategory::Unavailable,
+                "model.anthropic.connection",
+                None,
+            ),
+        ];
+        for (source, category, code, status) in cases {
+            let message = source.to_string();
+            let error = convert_anthropic_error(source);
+            assert_eq!(classified(&error), (category, code, true, status, None), "{message}");
+            assert_eq!(error.message, message);
+            assert!(!error.details.metadata.contains_key(PREVIOUS_CODE_KEY));
+        }
+    }
+
+    #[test]
+    fn a_stream_error_event_of_an_unmodelled_type_is_retried_and_keeps_its_type() {
+        let source = adk_anthropic::Error::from(adk_anthropic::ApiError {
+            error_type: "capacity_error".to_string(),
+            message: "Try again shortly".to_string(),
+        });
+        let error = convert_anthropic_error(source);
+        assert_eq!(
+            classified(&error),
+            (
+                ErrorCategory::Unavailable,
+                "model.anthropic.stream",
+                true,
+                None,
+                Some("capacity_error")
+            )
+        );
+        assert!(error.message.contains("Try again shortly"), "{}", error.message);
+    }
+
+    #[test]
+    fn detailed_http_errors_classify_as_their_variants_and_keep_the_request_id() {
+        use adk_anthropic::Error;
+        let cases = [
+            (400, Error::bad_request("Bad", None)),
+            (401, Error::authentication("Bad")),
+            (403, Error::permission("Bad")),
+            (404, Error::not_found("Bad", None, None)),
+            (408, Error::Timeout { status_code: Some(408), message: "Bad".into(), duration: None }),
+            (429, Error::rate_limit("Bad", Some(7))),
+            (
+                500,
+                Error::InternalServer {
+                    message: "Bad".into(),
+                    request_id: None,
+                    retry_after: Some(7),
+                },
+            ),
+            (
+                502,
+                Error::ServiceUnavailable {
+                    status_code: 502,
+                    message: "Bad".into(),
+                    retry_after: Some(7),
+                },
+            ),
+            (
+                529,
+                Error::RateLimit { status_code: 529, message: "Bad".into(), retry_after: Some(7) },
+            ),
+        ];
+        for (status, variant) in cases {
+            let retry_after = variant.retry_after();
+            let detailed = Error::Api {
+                status_code: status,
+                error_type: None,
+                message: "Bad".into(),
+                request_id: Some("req_detailed".into()),
+                retry_after,
+            };
+            let (detailed, variant) =
+                (convert_anthropic_error(detailed), convert_anthropic_error(variant));
+            let mut expected = classified(&variant);
+            // Only the HTTP path carries a provider code; a 408 variant takes the local one.
+            if status == 408 {
+                expected.4 = Some("timeout_error");
+            }
+            assert_eq!(classified(&detailed), expected, "status {status}");
+            assert_eq!(detailed.details.upstream_status_code, Some(status));
+            assert_eq!(detailed.details.request_id.as_deref(), Some("req_detailed"));
+            assert_eq!(detailed.retry.retry_after(), variant.retry.retry_after(), "{status}");
+            assert!(!detailed.details.metadata.contains_key(PREVIOUS_CODE_KEY));
+        }
     }
 
     // ---- Property-based tests for system prompt routing ----

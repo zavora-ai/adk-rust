@@ -211,10 +211,25 @@ pub fn is_retryable_error_message(message: &str) -> bool {
 }
 
 /// Returns `true` if the `AdkError` should be retried based on its retry hint or message.
+///
+/// A policy stop ([`AdkError::is_policy_stop`]) is never retried.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::{AdkError, ErrorComponent};
+/// use adk_model::retry::is_retryable_model_error;
+///
+/// let busy = AdkError::unavailable(ErrorComponent::Model, "model.openai.unavailable", "busy");
+/// assert!(is_retryable_model_error(&busy));
+///
+/// let stop = AdkError::policy_stop("openai", "cyber_policy", "stopped by the cyber policy");
+/// assert!(!is_retryable_model_error(&stop));
+/// ```
 #[must_use]
 pub fn is_retryable_model_error(error: &AdkError) -> bool {
-    // Primary: use structured retry hint (single source of truth)
-    if error.retry.should_retry {
+    // Primary: the structured retry hint, which a policy stop never passes.
+    if error.is_retryable() {
         return true;
     }
     // Fallback: for backward-compat `.legacy` errors during transition,
@@ -299,7 +314,8 @@ where
 ///
 /// The observer receives the next retry number, retry limit and actual delay.
 /// An observer error stops recovery before sleeping or invoking the operation again.
-/// Disabled retries and rejected server delays do not call the observer.
+/// Disabled retries and rejected server delays do not call the observer. A policy stop
+/// ([`AdkError::is_policy_stop`]) is returned at once, whatever `classify_error` says.
 ///
 /// # Example
 ///
@@ -350,7 +366,11 @@ where
     loop {
         match operation().await {
             Ok(value) => return Ok(value),
-            Err(error) if attempt < retry_config.max_retries && classify_error(&error) => {
+            Err(error)
+                if attempt < retry_config.max_retries
+                    && !error.is_policy_stop()
+                    && classify_error(&error) =>
+            {
                 // Priority: error hint, initial server hint, then bounded backoff.
                 let requested = error
                     .retry
@@ -436,6 +456,36 @@ mod tests {
 
         assert!(error.is_model());
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_policy_stop_is_never_retried_whatever_the_classifier_says() {
+        let retry_config = RetryConfig::default()
+            .with_max_retries(3)
+            .with_initial_delay(Duration::ZERO)
+            .with_max_delay(Duration::ZERO);
+        let policy_stop = || {
+            AdkError::policy_stop("openai", "misalignment_policy_violation", "stopped")
+                .with_retry(adk_core::RetryHint { should_retry: true, ..Default::default() })
+        };
+        assert!(!is_retryable_model_error(&policy_stop()));
+
+        let always: fn(&AdkError) -> bool = |_| true;
+        for classify in [is_retryable_model_error, AdkError::is_retryable, always] {
+            let attempts = Arc::new(AtomicU32::new(0));
+            let error = execute_with_retry(&retry_config, classify, || {
+                let attempts = Arc::clone(&attempts);
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err::<(), _>(policy_stop())
+                }
+            })
+            .await
+            .expect_err("a policy stop is final");
+
+            assert!(error.is_policy_stop());
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[tokio::test]
