@@ -1941,9 +1941,9 @@ apps one process hosts never queue behind each other's `desktop`. Two apps that 
 physical resource name the same lane under one app name, or share a `ResourceLanes` that maps
 both names to one permit.
 
-A context wrapper forwards `InvocationContext::resource_lanes` — a graph node's agent takes its
-caller's lanes; one that does not falls back to the process's registry, as an `AgentTool`
-sub-agent's context does. A tool wrapper forwards `Tool::resource_lane`, or the wrapped tool's
+A context wrapper forwards `InvocationContext::resource_lanes` — a graph node's agent and an
+`AgentTool` sub-agent take their caller's lanes; one that does not falls back to the process's
+registry. A tool wrapper forwards `Tool::resource_lane`, or the wrapped tool's
 calls take no lane. A tool that runs a delegated agent on a task of its own wraps the task's
 future with `adk_core::carry_held_lanes`, so the delegate's calls take the lane from it;
 `LlmAgent` does this for agent-delegation tools. A tool reads its invocation's lanes with
