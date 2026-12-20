@@ -8,3 +8,6 @@
   `model.openai_responses.unsupported_media`. `compact_history` maps a 4xx carrying a policy
   code (`cyber_policy`, `misalignment_policy_violation`, ...) to a final policy stop that is
   never retried.
+- **OpenAI audio is counted as sent** (`adk-model`): the 64 MiB request audio budget counts
+  `data:` URLs at their decoded size, and a receipt's `input_audio` no longer counts audio in a
+  system content, which sends only its text.

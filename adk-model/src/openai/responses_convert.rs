@@ -244,7 +244,8 @@ fn input_audio(mime_type: &str, media: Media<'_>) -> Result<Value, AdkError> {
 
 /// The duration in milliseconds of the inline PCM and WAV audio in `request`, tool results
 /// included: the audio whose length the bytes state. The API bills audio by duration but
-/// reports it only inside `input_tokens`.
+/// reports it only inside `input_tokens`. System contents send only their text, so their
+/// audio is not counted.
 pub(super) fn request_audio_millis(request: &LlmRequest) -> u64 {
     let millis = |mime_type: &str, data: &[u8]| -> Option<u64> {
         let mut parameters = mime_type.split(';').map(str::trim);
@@ -288,6 +289,7 @@ pub(super) fn request_audio_millis(request: &LlmRequest) -> u64 {
     request
         .contents
         .iter()
+        .filter(|content| content.role != "system")
         .flat_map(|content| &content.parts)
         .flat_map(|part| match part {
             Part::InlineData { mime_type, data, .. } => vec![millis(mime_type, data)],
@@ -835,16 +837,31 @@ fn build_request(
     }
     let options = RequestOptions::from_request(request)
         .map_err(|error| error.with_provider("openai-responses"))?;
+    // A `data:` URL counts as the bytes its base64 payload decodes to.
+    let decoded = |uri: &str| {
+        uri.strip_prefix("data:")
+            .and_then(|rest| rest.split_once(','))
+            .map_or(0, |(_, payload)| payload.len() / 4 * 3)
+    };
     let audio_bytes = request
         .contents
         .iter()
         .flat_map(|content| &content.parts)
         .flat_map(|part| match part {
             Part::InlineData { mime_type, data, .. } => vec![(mime_type.as_str(), data.len())],
+            Part::FileData { mime_type, file_uri, .. } => {
+                vec![(mime_type.as_str(), decoded(file_uri))]
+            }
             Part::FunctionResponse { function_response, .. } => function_response
                 .inline_data
                 .iter()
                 .map(|data| (data.mime_type.as_str(), data.data.len()))
+                .chain(
+                    function_response
+                        .file_data
+                        .iter()
+                        .map(|file| (file.mime_type.as_str(), decoded(&file.file_uri))),
+                )
                 .collect(),
             _ => Vec::new(),
         })

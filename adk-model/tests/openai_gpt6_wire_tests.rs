@@ -1226,6 +1226,19 @@ mod audio_input {
                     .collect(),
                 "model.openai_responses.audio_too_large",
             ),
+            (
+                // Two `data:` URLs under the 50 MiB URL limit decode to 72 MiB together.
+                (0..2)
+                    .map(|_| {
+                        user(vec![Part::FileData {
+                            mime_type: "audio/wav".to_string(),
+                            file_uri: format!("data:audio/wav;base64,{}", "A".repeat(48 << 20)),
+                            annotations: None,
+                        }])
+                    })
+                    .collect(),
+                "model.openai_responses.audio_too_large",
+            ),
         ] {
             let error = refused("gpt-6.3-astra", LlmRequest::new("gpt-6.3-astra", contents)).await;
             assert_eq!(error.code, code);
@@ -1243,13 +1256,24 @@ mod audio_input {
             }}),
         ))
         .await;
+        // System contents send only their text, so their audio is not counted.
+        let system = Content {
+            role: "system".to_string(),
+            parts: vec![
+                Part::Text { text: "Be brief.".to_string() },
+                Part::inline_data("audio/wav", wav()),
+            ],
+        };
         let request = LlmRequest::new(
             "gpt-6.3-astra",
-            vec![user(vec![
-                Part::inline_data("audio/pcm;rate=16000", pcm(59)),
-                Part::inline_data("audio/wav", wav()),
-                Part::Text { text: "Summarize the call.".to_string() },
-            ])],
+            vec![
+                system,
+                user(vec![
+                    Part::inline_data("audio/pcm;rate=16000", pcm(59)),
+                    Part::inline_data("audio/wav", wav()),
+                    Part::Text { text: "Summarize the call.".to_string() },
+                ]),
+            ],
         );
         let sink = Arc::new(InMemoryReceiptSink::new());
         let scope = ModelCallScope::new().with_receipt_sink(sink.clone());

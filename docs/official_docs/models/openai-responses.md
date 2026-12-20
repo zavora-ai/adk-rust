@@ -432,7 +432,7 @@ keys win one by one over those the neutral `cache` sets.
 | `effort` | `reasoning.effort`, `max` included; wins over `GenerateContentConfig::effort` | A level the row does not list is clamped, or under `EffortPolicy::Refuse` fails with `model.openai.effort_unsupported`; a model that takes no effort ignores it |
 | `tool_choice` | `auto`, `none`, `required`; `Only(names)` as `{"type": "allowed_tools", "mode": "auto", "tools": [...]}`, each declared function or custom tool referenced by type and name, an MCP tool by `server_label`; `Only([])` as `none` | A name the request does not declare fails with `model.openai_responses.unknown_tool_choice`; a hosted tool in `Only`, a choice the row rejects, and `Only` on a request that needs a tool ADK adds (`clock` for persistent reasoning, `video_read` for a video reference) fail with `model.openai_responses.tool_choice_unsupported` |
 | `service_tier` | `auto`, `default` (`Standard`), `priority`, `ultrafast`, `flex`, `scale`; wins over the client's tier | A tier the row does not list, `Batch`, and an extension string outside these (or `fast`) fail with `model.openai_responses.service_tier_unsupported` |
-| `cache.key` | `prompt_cache_key` | More than 64 characters fails with `model.openai_responses.invalid_prompt_cache_key`, the limit async-openai 0.41 documents |
+| `cache.key` | `prompt_cache_key` | More than 64 characters fails with `model.openai_responses.invalid_prompt_cache_key` |
 | `cache.ttl` | `prompt_cache_options: {"mode": "implicit", "ttl": "30m"}` (`Short`) or `"12h"` (`Long`) | — |
 | `cache.diagnostics` | `prompt_cache_options.comparison_response_id`: the request's `previous_response_id`; the response's `prompt_cache_diagnostics` (`cache_hit`, `cache_miss` with its reason, ...) is in `provider_metadata["openai"]` | Without a `previous_response_id`, nothing is asked |
 | `cache.breakpoints` | `prompt_cache_breakpoint: {"mode": "explicit", "ttl"?}` on the last input block of each indexed content: a user message, a tool result, or system text sent as a leading `developer` message | An index past the request's contents fails with `model.openai_responses.invalid_cache_breakpoint`; an assistant turn, and system text sent as `instructions`, take none |
@@ -526,7 +526,7 @@ its rate, as `audio/pcm;rate=16000`. A request is refused before sending when:
 | Another audio type, or PCM without a rate from 8,000 to 48,000 Hz | `model.openai_responses.unsupported_audio_format` |
 | An HTTP(S) or other audio URI, which the API does not fetch | `model.openai_responses.unsupported_file_uri` |
 | Audio in a model turn | `model.openai_responses.unsupported_media` |
-| A data URL over 50 MiB, or more than 64 MiB of inline audio in the request, history and tool results included | `model.openai_responses.audio_too_large` |
+| A data URL over 50 MiB, or more than 64 MiB of audio in the request — inline bytes and decoded `data:` URLs, history and tool results included | `model.openai_responses.audio_too_large` |
 | Audio on a model whose capability row has `audio_input: Unsupported` (every GPT-6 model but 6.3 Astra) | `model.openai_responses.audio_input_unsupported` |
 | Video on a model whose capability row has `video_input: Unsupported` | `model.openai_responses.video_input_unsupported` |
 

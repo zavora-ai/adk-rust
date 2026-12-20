@@ -135,9 +135,9 @@ impl OpenAIResponsesClient {
             if let Some(policy) = ["code", "type"]
                 .into_iter()
                 .filter_map(|key| error?.get(key)?.as_str())
-                .find(|code| super::responses_wire::POLICY_STOP_CODES.contains(code))
+                .find(|code| super::responses_client::wire::POLICY_STOP_CODES.contains(code))
             {
-                return Err(super::responses_wire::policy_stop(policy)
+                return Err(super::responses_client::wire::policy_stop(policy)
                     .with_upstream_status(status.as_u16()));
             }
             let excerpt = adk_core::upstream_excerpt(&text);
