@@ -530,3 +530,13 @@ async fn delete_waits_the_lro() {
     assert_eq!(state.deleted, vec!["111".to_string()]);
     assert!(state.operation_polls >= 1, "the delete LRO was never polled");
 }
+
+#[tokio::test]
+async fn the_vertex_sandbox_tool_reports_the_execute_effect_class() {
+    use adk_code::vertex_sandbox::VertexSandboxTool;
+    use adk_core::Tool;
+
+    let client = Arc::new(build_client("http://127.0.0.1:9"));
+    let tool = VertexSandboxTool::new(Arc::new(SandboxCodeExecutor::for_engine(client, ENGINE)));
+    assert_eq!(tool.effect_class(), adk_core::EffectClass::Execute);
+}

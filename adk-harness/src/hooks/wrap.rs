@@ -227,6 +227,14 @@ impl Tool for HookedTool {
         self.inner.effect_class()
     }
 
+    fn call_intent(&self, args: &serde_json::Value) -> adk_core::CallIntent {
+        self.inner.call_intent(args)
+    }
+
+    fn resource_lane(&self) -> Option<&str> {
+        self.inner.resource_lane()
+    }
+
     fn egress(&self, args: &serde_json::Value) -> adk_core::egress::ToolEgress {
         self.inner.egress(args)
     }
@@ -365,6 +373,23 @@ impl Tool for HookedTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hooked_tool_forwards_call_intent_and_resource_lane() {
+        let hooks = Arc::new(HookRunner::new(
+            crate::hooks::HookSet::default(),
+            adk_devtools::Workspace::new("."),
+            crate::shell::IsolationStatus::Host,
+        ));
+        let hooked = HookedTool {
+            inner: crate::wrapper_conformance::sentinel(),
+            hooks,
+            class: "sentinel".to_string(),
+            modes: (Arc::new(crate::mode::InMemoryModeStore::new()), HarnessMode::default()),
+            edit: false,
+        };
+        crate::wrapper_conformance::assert_forwards_governance("HookedTool", &hooked);
+    }
 
     #[test]
     fn diffs_show_only_the_changed_middle() {

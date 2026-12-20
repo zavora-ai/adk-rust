@@ -125,6 +125,8 @@ mod toolset;
 pub mod web;
 #[cfg(feature = "website")]
 pub mod website;
+#[cfg(test)]
+mod wrapper_conformance;
 
 pub mod approvals;
 #[path = "presets/coding.rs"]

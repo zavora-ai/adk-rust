@@ -1,22 +1,26 @@
-//! OpenAI's computer tool puts each action of a `computer_call` on the governed path, in order,
-//! and stops the batch at the first action that does not run (spec 3.8 §7.11, scenario S8).
+//! OpenAI's computer tool puts each action of a `computer_call` on the agent's own governed
+//! path, in order, and stops the batch at the first action that does not run (spec 3.8 §7.11,
+//! scenario S8).
 //!
 //! The batch tests run a real `LlmAgent` under a `Runner` with a scripted model that hands the
-//! tool a call as `adk-model` does; the S8 tests run the recorded `computer_call` through the
-//! OpenAI Responses client against a mock endpoint and read the `computer_call_output` it sends.
+//! tools the calls `adk-model` expands a `computer_call` into; the S8 tests run the recorded
+//! `computer_call` through the OpenAI Responses client against a mock endpoint and read the
+//! `computer_call_output` it sends.
 #![cfg(feature = "openai-computer")]
 
 use adk_agent::LlmAgentBuilder;
 use adk_computer_use::{
-    COMPUTER_BATCH_HALT_TEXT, ElementResolver, OPENAI_SAFETY_CHECKS_TOOL, OpenAIComputerTool,
+    COMPUTER_BATCH_HALT_TEXT, COMPUTER_LANE, ElementResolver, OPENAI_COMPUTER_TOOL,
+    OPENAI_SAFETY_CHECKS_TOOL, OPENAI_SCREEN_TOOL, OpenAIComputerTool,
 };
 use adk_core::egress::ToolEgress;
 use adk_core::{
     ActuationOutput, AdkError, ApprovalScope, ApprovalStore, ComputerAction, ComputerActionKind,
-    ComputerActuator, Content, DeclarativePolicy, Event, InMemoryApprovalStore, Llm, LlmRequest,
-    LlmResponse, LlmResponseStream, MouseButton, Part, PolicyDecision, Result, RunConfig,
-    ScreenPoint, ScreenTarget, Screenshot, SessionId, Tool, ToolApproval, ToolConfirmationDecision,
-    ToolConfirmationHandler, ToolConfirmationRequest, ToolPolicy, ToolPolicyRequest, UserId,
+    ComputerActuator, Content, DeclarativePolicy, Event, GovernanceControl, InMemoryApprovalStore,
+    Llm, LlmRequest, LlmResponse, LlmResponseStream, MouseButton, Part, PolicyDecision, Result,
+    RunConfig, ScreenPoint, ScreenTarget, Screenshot, SessionId, ToolApproval,
+    ToolConfirmationDecision, ToolConfirmationHandler, ToolConfirmationRequest, ToolPolicy,
+    ToolPolicyRequest, ToolResultStatus, UserId,
 };
 use adk_runner::Runner;
 use adk_session::{CreateRequest, InMemorySessionService, SessionService};
@@ -25,7 +29,7 @@ use futures::StreamExt;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -39,12 +43,14 @@ const PNG: &[u8] = &[
     0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
-/// Records every action it is asked to perform; typing `fail` fails.
+/// Records every action it is asked to perform; typing `fail` fails, and a click freezes the
+/// run once `freezes` is set.
 #[derive(Default)]
 struct RecordingActuator {
     actions: Mutex<Vec<ComputerAction>>,
     /// Whether it performs the 3.1 kinds and clicks accessibility elements.
     targets: bool,
+    freezes: OnceLock<GovernanceControl>,
 }
 
 impl RecordingActuator {
@@ -93,6 +99,11 @@ impl ComputerActuator for RecordingActuator {
         }
         let kind = action.kind();
         self.actions.lock().unwrap().push(action);
+        if kind == ComputerActionKind::Click
+            && let Some(control) = self.freezes.get()
+        {
+            control.freeze("incident 42");
+        }
         Ok(match kind {
             ComputerActionKind::Screenshot => {
                 ActuationOutput::Image(Screenshot::png(PNG.to_vec()).unwrap())
@@ -108,27 +119,33 @@ struct ScriptedModel {
     requests: Mutex<Vec<LlmRequest>>,
 }
 
+/// A function response: the result, its status, and how many images it carries.
+type Answer = (Value, Option<ToolResultStatus>, usize);
+
 impl ScriptedModel {
     fn new(responses: Vec<LlmResponse>) -> Arc<Self> {
         Arc::new(Self { responses: Mutex::new(responses.into()), requests: Mutex::new(Vec::new()) })
     }
 
-    /// The answer to the computer call `id` in the latest request: the result and its images.
-    fn answer(&self, id: &str) -> (Value, usize) {
+    /// The function responses of the latest request, by call id; a later one wins.
+    fn answers(&self) -> HashMap<String, Answer> {
         let requests = self.requests.lock().unwrap();
-        requests
-            .last()
-            .unwrap()
-            .contents
+        let Some(last) = requests.last() else { return HashMap::new() };
+        last.contents
             .iter()
             .flat_map(|content| &content.parts)
-            .find_map(|part| match part {
-                Part::FunctionResponse { function_response, id: Some(call), .. } if call == id => {
-                    Some((function_response.response.clone(), function_response.inline_data.len()))
-                }
+            .filter_map(|part| match part {
+                Part::FunctionResponse { function_response, id, .. } => Some((
+                    id.clone().unwrap_or_default(),
+                    (
+                        function_response.response.clone(),
+                        part.tool_result_status(),
+                        function_response.inline_data.len(),
+                    ),
+                )),
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("no answer to {id}"))
+            .collect()
     }
 }
 
@@ -153,40 +170,50 @@ impl Llm for ScriptedModel {
     }
 }
 
-/// One model turn with the computer call `id`, as `adk-model` exposes a `computer_call`.
-fn computer_call(id: &str, args: Value) -> LlmResponse {
+/// One model turn with the computer call `id`, as `adk-model` expands a `computer_call`: the
+/// call to `computer`, one call per `(member, action)`, and the call that captures the screen.
+fn computer_call(id: &str, checks: Option<Value>, actions: &[(&str, Value)]) -> LlmResponse {
+    let call = |name: String, args: Value, id: String| Part::FunctionCall {
+        name,
+        args,
+        id: Some(id),
+        thought_signature: None,
+    };
+    let mut args = json!({ "actions": actions.iter().map(|(_, a)| a.clone()).collect::<Vec<_>>() });
+    if let Some(checks) = checks {
+        args["pending_safety_checks"] = checks;
+    }
+    let parts = std::iter::once(call(OPENAI_COMPUTER_TOOL.into(), args, id.into()))
+        .chain(actions.iter().enumerate().map(|(index, (member, action))| {
+            call(format!("computer.{member}"), action.clone(), format!("{id}/{index}"))
+        }))
+        .chain(std::iter::once(call(OPENAI_SCREEN_TOOL.into(), json!({}), format!("{id}/screen"))))
+        .collect();
     LlmResponse {
-        content: Some(Content {
-            role: "model".to_string(),
-            parts: vec![Part::FunctionCall {
-                name: "computer".to_string(),
-                args,
-                id: Some(id.to_string()),
-                thought_signature: None,
-            }],
-        }),
+        content: Some(Content { role: "model".to_string(), parts }),
         turn_complete: true,
         ..Default::default()
     }
 }
 
 /// Click the To field, type, press Enter, click Send, type a note.
-fn form_actions() -> Value {
-    json!([
-        {"type": "click", "button": "left", "x": 405, "y": 157},
-        {"type": "type", "text": "ada@example.com"},
-        {"type": "keypress", "keys": ["CTRL", "ENTER"]},
-        {"type": "click", "button": "left", "x": 1040, "y": 740},
-        {"type": "type", "text": "sent"},
-    ])
+fn form_actions() -> Vec<(&'static str, Value)> {
+    vec![
+        ("left_click", json!({"type": "click", "button": "left", "x": 405, "y": 157})),
+        ("type", json!({"type": "type", "text": "ada@example.com"})),
+        ("key", json!({"type": "keypress", "keys": ["CTRL", "ENTER"]})),
+        ("left_click", json!({"type": "click", "button": "left", "x": 1040, "y": 740})),
+        ("type", json!({"type": "type", "text": "sent"})),
+    ]
 }
 
-async fn run_agent(
+async fn runner_for(
     tool: OpenAIComputerTool,
     model: Arc<ScriptedModel>,
     config: RunConfig,
 ) -> Runner {
-    let agent = LlmAgentBuilder::new("operator").model(model).tool(Arc::new(tool)).build().unwrap();
+    let agent =
+        LlmAgentBuilder::new("operator").model(model).toolset(Arc::new(tool)).build().unwrap();
     let sessions = Arc::new(InMemorySessionService::new());
     sessions
         .create(CreateRequest {
@@ -197,15 +224,23 @@ async fn run_agent(
         })
         .await
         .unwrap();
-    let runner = Runner::builder()
+    Runner::builder()
         .app_name("desk")
         .agent(Arc::new(agent))
         .session_service(sessions as Arc<dyn SessionService>)
         .run_config(config)
         .build()
-        .unwrap();
-    run(&runner).await;
-    runner
+        .unwrap()
+}
+
+async fn run_agent(
+    tool: OpenAIComputerTool,
+    model: Arc<ScriptedModel>,
+    config: RunConfig,
+) -> (Runner, Vec<Result<Event>>) {
+    let runner = runner_for(tool, model, config).await;
+    let events = run(&runner).await;
+    (runner, events)
 }
 
 async fn run(runner: &Runner) -> Vec<Result<Event>> {
@@ -222,12 +257,20 @@ async fn run(runner: &Runner) -> Vec<Result<Event>> {
         .expect("the run must finish")
 }
 
-fn statuses(answer: &Value) -> Vec<String> {
-    answer["actions"]
-        .as_array()
-        .unwrap()
+/// Whether the call ran: a result with no status, or one marked succeeded.
+fn ran(answer: &Answer) -> bool {
+    answer.1.is_none_or(|status| status == ToolResultStatus::Succeeded)
+}
+
+fn halted(answer: &Answer) -> bool {
+    answer.0 == json!(COMPUTER_BATCH_HALT_TEXT) && answer.1 == Some(ToolResultStatus::NotRun)
+}
+
+fn held_requests(events: &[Result<Event>]) -> Vec<ToolConfirmationRequest> {
+    events
         .iter()
-        .map(|action| action["status"].as_str().unwrap().to_string())
+        .filter_map(|event| event.as_ref().ok())
+        .filter_map(|event| event.actions.tool_confirmation.clone())
         .collect()
 }
 
@@ -258,23 +301,106 @@ impl ToolConfirmationHandler for Declines {
     }
 }
 
-#[tokio::test]
-async fn the_tool_declares_openais_computer_tool() {
-    let tool = OpenAIComputerTool::new(Arc::new(RecordingActuator::default()));
+/// Records the name of every call the policy sees; allows the computer call and the closing
+/// capture, and asks a person about every other.
+#[derive(Debug, Default)]
+struct RecordingPolicy {
+    names: Mutex<Vec<String>>,
+}
+
+impl RecordingPolicy {
+    fn names(&self) -> Vec<String> {
+        self.names.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ToolPolicy for RecordingPolicy {
+    async fn evaluate(&self, request: &ToolPolicyRequest) -> PolicyDecision {
+        self.names.lock().unwrap().push(request.tool_name.clone());
+        if request.tool_name.starts_with("computer.") && request.tool_name != OPENAI_SCREEN_TOOL {
+            PolicyDecision::RequireApproval { reason: "a person watches the desktop".into() }
+        } else {
+            PolicyDecision::Allow
+        }
+    }
+}
+
+#[test]
+fn the_toolset_offers_the_computer_tool_a_member_per_action_and_the_screen() {
+    let tools = OpenAIComputerTool::new(Arc::new(RecordingActuator::default())).tools();
+    let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
     assert_eq!(
-        tool.declaration(),
+        names,
+        vec![
+            "computer",
+            "computer.screenshot",
+            "computer.wait",
+            "computer.type",
+            "computer.key",
+            "computer.left_click",
+            "computer.right_click",
+            "computer.middle_click",
+            "computer.back_click",
+            "computer.forward_click",
+            "computer.double_click",
+            "computer.left_click_drag",
+            "computer.mouse_move",
+            "computer.scroll",
+            "computer.unsupported_action",
+            "computer.capture_screen",
+        ]
+    );
+    let tool = |name: &str| tools.iter().find(|tool| tool.name() == name).unwrap().clone();
+    let computer = tool(OPENAI_COMPUTER_TOOL);
+    assert_eq!(
+        computer.declaration(),
         json!({
             "name": "computer",
-            "description": tool.description(),
+            "description": computer.description(),
             "x-adk-openai-tool": {"type": "computer"},
         })
     );
-    assert!(!tool.is_builtin(), "the agent must run the calls exposed to it");
+    assert!(!computer.is_builtin(), "the agent must run the calls exposed to it");
     assert_eq!(
-        tool.egress(&json!({"actions": [{"type": "screenshot"}, {"type": "wait"}]})),
+        tool("computer.left_click").declaration()["x-adk-openai-computer-member"],
+        json!({"actions": ["click/left", "click"]})
+    );
+    assert_eq!(
+        tool(OPENAI_SCREEN_TOOL).declaration()["x-adk-openai-computer-member"],
+        json!({"screen": true})
+    );
+    // Every call of a computer call but the closing capture is one ordered batch.
+    let batch = |name: &str| tool(name).batch_group().map(|group| group.name.to_string());
+    assert_eq!(batch(OPENAI_COMPUTER_TOOL).as_deref(), Some("computer"));
+    assert_eq!(batch("computer.type").as_deref(), Some("computer"));
+    assert_eq!(batch(OPENAI_SCREEN_TOOL), None);
+    let click = json!({"type": "click", "x": 1, "y": 2});
+    assert_eq!(tool("computer.left_click").egress(&click), ToolEgress::Undeclared);
+    assert_eq!(
+        tool("computer.screenshot").egress(&json!({"type": "screenshot"})),
         ToolEgress::None
     );
-    assert_eq!(tool.egress(&json!({"actions": form_actions()})), ToolEgress::Undeclared);
+}
+
+#[test]
+fn every_tool_that_touches_the_desktop_takes_the_desktop_lane() {
+    let lanes = |tool: OpenAIComputerTool| -> Vec<(String, Option<String>)> {
+        tool.tools()
+            .iter()
+            .map(|tool| (tool.name().to_string(), tool.resource_lane().map(str::to_string)))
+            .collect()
+    };
+    let actuator = Arc::new(RecordingActuator::default());
+    for (name, lane) in lanes(OpenAIComputerTool::new(actuator.clone())) {
+        let free = ["computer", "computer.wait", "computer.unsupported_action"];
+        let expected = (!free.contains(&name.as_str())).then(|| COMPUTER_LANE.to_string());
+        assert_eq!(lane, expected, "{name}");
+    }
+    let vm = lanes(OpenAIComputerTool::new(actuator.clone()).with_resource_lane("vm-2"));
+    assert_eq!(vm.last().unwrap().1.as_deref(), Some("vm-2"));
+    let none = lanes(OpenAIComputerTool::new(actuator).without_resource_lane());
+    assert!(none.iter().all(|(_, lane)| lane.is_none()));
 }
 
 #[tokio::test]
@@ -282,15 +408,22 @@ async fn an_allowed_batch_runs_in_order_and_answers_with_the_screen() {
     let actuator = Arc::new(RecordingActuator::default());
     let model = ScriptedModel::new(vec![computer_call(
         "call_1",
-        json!({"actions": [
-            {"type": "click", "button": "right", "x": 10, "y": 20, "keys": ["SHIFT"]},
-            {"type": "double_click", "x": 30, "y": 40, "keys": null},
-            {"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3, "y": 4}]},
-            {"type": "move", "x": 5, "y": 6},
-            {"type": "keypress", "keys": ["CTRL", "S"]},
-            {"type": "type", "text": "hi"},
-            {"type": "screenshot"},
-        ]}),
+        None,
+        &[
+            (
+                "right_click",
+                json!({"type": "click", "button": "right", "x": 10, "y": 20, "keys": ["SHIFT"]}),
+            ),
+            ("double_click", json!({"type": "double_click", "x": 30, "y": 40, "keys": null})),
+            (
+                "left_click_drag",
+                json!({"type": "drag", "path": [{"x": 1, "y": 2}, {"x": 3, "y": 4}]}),
+            ),
+            ("mouse_move", json!({"type": "move", "x": 5, "y": 6})),
+            ("key", json!({"type": "keypress", "keys": ["CTRL", "S"]})),
+            ("type", json!({"type": "type", "text": "hi"})),
+            ("screenshot", json!({"type": "screenshot"})),
+        ],
     )]);
     run_agent(OpenAIComputerTool::new(actuator.clone()), model.clone(), RunConfig::default()).await;
 
@@ -317,22 +450,21 @@ async fn an_allowed_batch_runs_in_order_and_answers_with_the_screen() {
             ComputerAction::MoveTo { at: ScreenPoint::new(5, 6) },
             ComputerAction::Key { keys: "ctrl+s".into(), repeat: 1 },
             ComputerAction::Type { text: "hi".into() },
-            // The batch ends with a screenshot, which answers the call.
+            ComputerAction::Screenshot,
+            // The closing capture.
             ComputerAction::Screenshot,
         ]
     );
-    let (answer, images) = model.answer("call_1");
-    assert_eq!(answer["status"], "completed");
-    assert_eq!(statuses(&answer), vec!["performed"; 7]);
-    assert_eq!(images, 1, "the screen travels as inline image data");
-    assert!(answer.get("acknowledged_safety_checks").is_none());
+    let answers = model.answers();
+    assert!((0..7).all(|index| ran(&answers[&format!("call_1/{index}")])), "{answers:?}");
+    assert_eq!(answers["call_1"].0, json!("OK"), "no safety checks to acknowledge");
+    assert_eq!(answers["call_1/screen"].2, 1, "the screen travels as inline image data");
 }
 
 #[tokio::test]
 async fn a_refused_action_halts_the_rest_of_the_batch() {
     let actuator = Arc::new(RecordingActuator::default());
-    let model =
-        ScriptedModel::new(vec![computer_call("call_1", json!({"actions": form_actions()}))]);
+    let model = ScriptedModel::new(vec![computer_call("call_1", None, &form_actions())]);
     let policy = DeclarativePolicy::builder()
         .deny("computer.key", "shortcuts need a supervisor")
         .allow("computer")
@@ -347,29 +479,26 @@ async fn a_refused_action_halts_the_rest_of_the_batch() {
         actuator.kinds(),
         vec![ComputerActionKind::Click, ComputerActionKind::Type, ComputerActionKind::Screenshot]
     );
-    let (answer, images) = model.answer("call_1");
-    assert_eq!(answer["status"], "halted");
-    assert_eq!(statuses(&answer), vec!["performed", "performed", "refused", "not_run", "not_run"]);
-    assert_eq!(answer["actions"][3]["reason"], COMPUTER_BATCH_HALT_TEXT);
-    assert!(
-        answer["actions"][2]["reason"].as_str().unwrap().contains("shortcuts need a supervisor")
-    );
-    assert_eq!(images, 1);
+    let answers = model.answers();
+    assert!(ran(&answers["call_1/0"]) && ran(&answers["call_1/1"]), "{answers:?}");
+    assert_eq!(answers["call_1/2"].1, Some(ToolResultStatus::Refused));
+    assert!(halted(&answers["call_1/3"]), "{:?}", answers["call_1/3"]);
+    assert!(halted(&answers["call_1/4"]), "{:?}", answers["call_1/4"]);
+    assert_eq!(answers["call_1/screen"].2, 1);
 }
 
 #[tokio::test]
-async fn a_held_action_stops_the_batch_and_runs_once_approved() {
+async fn a_held_action_parks_the_run_and_runs_once_approved() {
     let actuator = Arc::new(RecordingActuator::default());
-    let typing = json!({"actions": [{"type": "type", "text": "hunter2"}, {"type": "keypress", "keys": ["ENTER"]}]});
-    let model = ScriptedModel::new(vec![
-        computer_call(
-            "call_1",
-            json!({"actions": [{"type": "click", "button": "left", "x": 10, "y": 20},
-                {"type": "type", "text": "hunter2"}, {"type": "keypress", "keys": ["ENTER"]}]}),
-        ),
-        done(),
-        computer_call("call_2", typing),
-    ]);
+    let model = ScriptedModel::new(vec![computer_call(
+        "call_1",
+        None,
+        &[
+            ("left_click", json!({"type": "click", "button": "left", "x": 10, "y": 20})),
+            ("type", json!({"type": "type", "text": "hunter2"})),
+            ("key", json!({"type": "keypress", "keys": ["ENTER"]})),
+        ],
+    )]);
     let store = Arc::new(InMemoryApprovalStore::new());
     let policy = DeclarativePolicy::builder()
         .require_approval("computer.type", "typing needs a person")
@@ -378,26 +507,39 @@ async fn a_held_action_stops_the_batch_and_runs_once_approved() {
         .build();
     let config =
         RunConfig::builder().tool_policy(Arc::new(policy)).approval_store(store.clone()).build();
-    let runner = run_agent(OpenAIComputerTool::new(actuator.clone()), model.clone(), config).await;
+    let (runner, first) =
+        run_agent(OpenAIComputerTool::new(actuator.clone()), model.clone(), config).await;
 
+    // The run ends on the held typing, as for any held call; the click ran, the Enter after
+    // the typing did not, and the screen was captured.
+    let held = held_requests(&first);
+    assert_eq!(held.len(), 1, "{first:?}");
+    assert_eq!(held[0].tool_name, "computer.type");
+    assert_eq!(held[0].args, json!({"type": "type", "text": "hunter2"}));
     assert_eq!(actuator.kinds(), vec![ComputerActionKind::Click, ComputerActionKind::Screenshot]);
-    let (answer, _) = model.answer("call_1");
-    assert_eq!(statuses(&answer), vec!["performed", "held", "not_run"]);
 
-    // The approver sees the held action and approves it; the model asks for it again.
+    // The approver approves it; the next run resumes the held call before the model is asked.
     let scope = ApprovalScope::new("desk", "user", "session");
-    let pending = store.pending(&scope).await.unwrap();
-    assert_eq!(pending.len(), 1, "{pending:?}");
-    assert_eq!(pending[0].request.tool_name, "computer.type");
-    assert_eq!(pending[0].request.args, json!({"type": "type", "text": "hunter2"}));
-    store.decide(&scope, &pending[0].fingerprint, ToolApproval::approve()).await.unwrap();
+    store.decide(&scope, &held[0].fingerprint(), ToolApproval::approve()).await.unwrap();
     run(&runner).await;
-
     assert_eq!(
-        actuator.kinds()[2..].to_vec(),
-        vec![ComputerActionKind::Type, ComputerActionKind::Key, ComputerActionKind::Screenshot]
+        actuator.actions()[2..].to_vec(),
+        vec![ComputerAction::Type { text: "hunter2".into() }]
     );
-    assert_eq!(statuses(&model.answer("call_2").0), vec!["performed", "performed"]);
+    assert!(ran(&model.answers()["call_1/1"]), "{:?}", model.answers());
+}
+
+#[tokio::test]
+async fn a_freeze_between_actions_stops_the_rest_of_the_batch() {
+    let actuator = Arc::new(RecordingActuator::default());
+    let model = ScriptedModel::new(vec![computer_call("call_1", None, &form_actions())]);
+    let runner =
+        runner_for(OpenAIComputerTool::new(actuator.clone()), model.clone(), RunConfig::default())
+            .await;
+    // The operator freezes the run while the first click is on screen.
+    actuator.freezes.set(runner.governance().clone()).unwrap_or_else(|_| unreachable!());
+    run(&runner).await;
+    assert_eq!(actuator.kinds(), vec![ComputerActionKind::Click]);
 }
 
 #[tokio::test]
@@ -405,110 +547,125 @@ async fn a_failed_action_stops_the_batch() {
     let actuator = Arc::new(RecordingActuator::default());
     let model = ScriptedModel::new(vec![computer_call(
         "call_1",
-        json!({"actions": [
-            {"type": "click", "button": "left", "x": 10, "y": 20},
-            {"type": "type", "text": "fail"},
-            {"type": "type", "text": "never typed"},
-            // Off the display: refused before it is governed or performed.
-            {"type": "click", "button": "left", "x": 5000, "y": 20},
-        ]}),
+        None,
+        &[
+            ("left_click", json!({"type": "click", "button": "left", "x": 10, "y": 20})),
+            ("type", json!({"type": "type", "text": "fail"})),
+            ("type", json!({"type": "type", "text": "never typed"})),
+            ("left_click", json!({"type": "click", "button": "left", "x": 5000, "y": 20})),
+        ],
     )]);
     run_agent(OpenAIComputerTool::new(actuator.clone()), model.clone(), RunConfig::default()).await;
 
     assert_eq!(actuator.kinds(), vec![ComputerActionKind::Click, ComputerActionKind::Screenshot]);
-    let (answer, images) = model.answer("call_1");
-    assert_eq!(statuses(&answer), vec!["performed", "failed", "not_run", "not_run"]);
-    assert!(answer["actions"][1]["reason"].as_str().unwrap().contains("not connected"));
-    assert_eq!(images, 1);
+    let answers = model.answers();
+    assert_eq!(answers["call_1/1"].1, Some(ToolResultStatus::Failed));
+    assert!(halted(&answers["call_1/2"]) && halted(&answers["call_1/3"]), "{answers:?}");
+    assert_eq!(answers["call_1/screen"].2, 1);
 }
 
 #[tokio::test]
-async fn an_action_the_actuator_cannot_perform_fails_before_it_is_governed() {
+async fn an_action_that_cannot_be_performed_is_returned_unmade_before_any_policy_sees_it() {
     let actuator = Arc::new(RecordingActuator::default());
     let model = ScriptedModel::new(vec![computer_call(
         "call_1",
-        json!({"actions": [
-            {"type": "scroll", "x": 10, "y": 20, "scroll_x": 0, "scroll_y": 300},
-            {"type": "click", "button": "back", "x": 10, "y": 20},
-        ]}),
+        None,
+        &[
+            ("scroll", json!({"type": "scroll", "x": 10, "y": 20, "scroll_x": 0, "scroll_y": 300})),
+            ("back_click", json!({"type": "click", "button": "back", "x": 10, "y": 20})),
+        ],
     )]);
     let policy = Arc::new(RecordingPolicy::default());
     let config = RunConfig::builder().tool_policy(policy.clone()).build();
     run_agent(OpenAIComputerTool::new(actuator.clone()), model.clone(), config).await;
 
     assert_eq!(actuator.kinds(), vec![ComputerActionKind::Screenshot]);
-    let (answer, _) = model.answer("call_1");
-    assert_eq!(statuses(&answer), vec!["failed", "not_run"]);
-    assert!(answer["actions"][0]["reason"].as_str().unwrap().contains("ScrollBy"));
-    assert_eq!(policy.names(), vec!["computer"]);
+    let answers = model.answers();
+    assert_eq!(answers["call_1/0"].1, Some(ToolResultStatus::Unmade));
+    assert!(answers["call_1/0"].0.to_string().contains("ScrollBy"), "{:?}", answers["call_1/0"]);
+    assert!(halted(&answers["call_1/1"]), "{:?}", answers["call_1/1"]);
+    assert_eq!(policy.names(), vec![OPENAI_COMPUTER_TOOL, OPENAI_SCREEN_TOOL]);
 }
 
 #[tokio::test]
 async fn safety_checks_are_acknowledged_only_when_a_person_approves() {
     let checks = json!([{"id": "sc_1", "code": "malicious_instructions", "message": "Odd page."}]);
-    let args =
-        json!({"actions": [{"type": "type", "text": "hi"}], "pending_safety_checks": checks});
+    let typing = [("type", json!({"type": "type", "text": "hi"}))];
 
     // Approved: the checks are acknowledged and the batch runs.
     let actuator = Arc::new(RecordingActuator::default());
-    let model = ScriptedModel::new(vec![computer_call("call_1", args.clone())]);
+    let model = ScriptedModel::new(vec![computer_call("call_1", Some(checks.clone()), &typing)]);
     let config = RunConfig::builder().tool_confirmation_handler(Arc::new(Approve)).build();
     run_agent(OpenAIComputerTool::new(actuator.clone()), model.clone(), config).await;
     assert_eq!(actuator.kinds(), vec![ComputerActionKind::Type, ComputerActionKind::Screenshot]);
-    assert_eq!(model.answer("call_1").0["acknowledged_safety_checks"], checks);
+    assert_eq!(model.answers()["call_1"].0["acknowledged_safety_checks"], checks);
 
     // Declined: nothing runs and nothing is acknowledged.
     let actuator = Arc::new(RecordingActuator::default());
-    let model = ScriptedModel::new(vec![computer_call("call_1", args.clone())]);
+    let model = ScriptedModel::new(vec![computer_call("call_1", Some(checks.clone()), &typing)]);
     let config = RunConfig::builder()
         .tool_confirmation_handler(Arc::new(Declines(OPENAI_SAFETY_CHECKS_TOOL)))
         .build();
     run_agent(OpenAIComputerTool::new(actuator.clone()), model.clone(), config).await;
     assert_eq!(actuator.kinds(), vec![ComputerActionKind::Screenshot]);
-    let (answer, images) = model.answer("call_1");
-    assert!(answer.get("acknowledged_safety_checks").is_none(), "{answer}");
-    assert_eq!(answer["safety_checks"]["status"], "refused");
-    assert_eq!(statuses(&answer), vec!["not_run"]);
-    assert_eq!(images, 1);
+    let answers = model.answers();
+    assert_eq!(answers["call_1"].1, Some(ToolResultStatus::Failed));
+    assert!(answers["call_1"].0.get("acknowledged_safety_checks").is_none(), "{answers:?}");
+    assert!(halted(&answers["call_1/0"]), "{answers:?}");
+    assert_eq!(answers["call_1/screen"].2, 1);
 
     // No one to ask, and a policy that allows everything: a policy cannot acknowledge them.
     let actuator = Arc::new(RecordingActuator::default());
-    let model = ScriptedModel::new(vec![computer_call("call_1", args)]);
+    let model = ScriptedModel::new(vec![computer_call("call_1", Some(checks), &typing)]);
     let policy = DeclarativePolicy::builder().allow("*").build();
     let config = RunConfig::builder().tool_policy(Arc::new(policy)).build();
     run_agent(OpenAIComputerTool::new(actuator.clone()), model.clone(), config).await;
     assert_eq!(actuator.kinds(), vec![ComputerActionKind::Screenshot]);
-    let (answer, _) = model.answer("call_1");
-    assert!(answer.get("acknowledged_safety_checks").is_none(), "{answer}");
-    assert_eq!(answer["safety_checks"]["status"], "held");
+    assert_eq!(model.answers()["call_1"].1, Some(ToolResultStatus::Failed));
+}
+
+#[tokio::test]
+async fn safety_checks_are_not_acknowledged_by_a_standing_fingerprint_approval() {
+    let checks = json!([{"id": "sc_1", "code": "malicious_instructions", "message": "Odd page."}]);
+    let typing = [("type", json!({"type": "type", "text": "hi"}))];
+
+    // Held in a store: a person's decision there acknowledges the checks of the next call.
+    let store = Arc::new(InMemoryApprovalStore::new());
+    let actuator = Arc::new(RecordingActuator::default());
+    let model = ScriptedModel::new(vec![
+        computer_call("call_1", Some(checks.clone()), &typing),
+        done(),
+        computer_call("call_2", Some(checks.clone()), &typing),
+    ]);
+    let config = RunConfig::builder().approval_store(store.clone()).build();
+    let (runner, _) =
+        run_agent(OpenAIComputerTool::new(actuator.clone()), model.clone(), config).await;
+    let scope = ApprovalScope::new("desk", "user", "session");
+    let pending = store.pending(&scope).await.unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].request.tool_name, OPENAI_SAFETY_CHECKS_TOOL);
+    let fingerprint = pending[0].fingerprint.clone();
+    store.decide(&scope, &fingerprint, ToolApproval::approve()).await.unwrap();
+    run(&runner).await;
+    assert_eq!(model.answers()["call_2"].0["acknowledged_safety_checks"], checks);
+
+    // The same decision as a `tool_approvals` entry is no person's decision on these checks.
+    let actuator = Arc::new(RecordingActuator::default());
+    let model = ScriptedModel::new(vec![computer_call("call_1", Some(checks), &typing)]);
+    let mut config = RunConfig::default();
+    config.tool_approvals.insert(fingerprint, ToolApproval::approve());
+    run_agent(OpenAIComputerTool::new(actuator.clone()), model.clone(), config).await;
+    assert_eq!(actuator.kinds(), vec![ComputerActionKind::Screenshot]);
+    let answers = model.answers();
+    assert!(answers["call_1"].0.get("acknowledged_safety_checks").is_none(), "{answers:?}");
 }
 
 #[tokio::test]
 async fn a_frozen_run_performs_no_action() {
     let actuator = Arc::new(RecordingActuator::default());
-    let model =
-        ScriptedModel::new(vec![computer_call("call_1", json!({"actions": form_actions()}))]);
-    let agent = LlmAgentBuilder::new("operator")
-        .model(model)
-        .tool(Arc::new(OpenAIComputerTool::new(actuator.clone())))
-        .build()
-        .unwrap();
-    let sessions = Arc::new(InMemorySessionService::new());
-    sessions
-        .create(CreateRequest {
-            app_name: "desk".to_string(),
-            user_id: "user".to_string(),
-            session_id: Some("session".to_string()),
-            state: HashMap::new(),
-        })
-        .await
-        .unwrap();
-    let runner = Runner::builder()
-        .app_name("desk")
-        .agent(Arc::new(agent))
-        .session_service(sessions as Arc<dyn SessionService>)
-        .build()
-        .unwrap();
+    let model = ScriptedModel::new(vec![computer_call("call_1", None, &form_actions())]);
+    let runner =
+        runner_for(OpenAIComputerTool::new(actuator.clone()), model, RunConfig::default()).await;
     runner.governance().freeze("incident 42");
     let events = run(&runner).await;
     assert!(actuator.kinds().is_empty());
@@ -518,31 +675,6 @@ async fn a_frozen_run_performs_no_action() {
 // ---------------------------------------------------------------------------
 // Scenario S8: the recorded computer_call through the OpenAI Responses client
 // ---------------------------------------------------------------------------
-
-/// Records the name of every call the policy sees; allows the computer call and asks a person
-/// about each action in it.
-#[derive(Debug, Default)]
-struct RecordingPolicy {
-    names: Mutex<Vec<String>>,
-}
-
-impl RecordingPolicy {
-    fn names(&self) -> Vec<String> {
-        self.names.lock().unwrap().clone()
-    }
-}
-
-#[async_trait]
-impl ToolPolicy for RecordingPolicy {
-    async fn evaluate(&self, request: &ToolPolicyRequest) -> PolicyDecision {
-        self.names.lock().unwrap().push(request.tool_name.clone());
-        if request.tool_name.starts_with("computer.") {
-            PolicyDecision::RequireApproval { reason: "a person watches the desktop".into() }
-        } else {
-            PolicyDecision::Allow
-        }
-    }
-}
 
 /// The fixture's accessibility tree: the smallest element holding the point.
 struct Tree(Vec<(String, [i64; 4])>);
@@ -619,9 +751,12 @@ fn final_answer() -> Value {
     })
 }
 
-/// Runs the recorded call under `config`; returns the actions performed, the calls the policy
-/// saw, and the `computer_call_output` items of the request that answers it.
-async fn scenario_s8(config: RunConfig) -> (Vec<ComputerAction>, Vec<String>, Vec<Value>) {
+/// Runs the recorded call under `config` and `policy`; returns the actions performed, the
+/// tools of the first request, and the second request's input items.
+async fn scenario_s8_with(
+    config: RunConfig,
+    policy: Arc<dyn ToolPolicy>,
+) -> (Vec<ComputerAction>, Value, Vec<Value>) {
     let fixture = fixture();
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -638,13 +773,12 @@ async fn scenario_s8(config: RunConfig) -> (Vec<ComputerAction>, Vec<String>, Ve
     .unwrap();
     let actuator = Arc::new(RecordingActuator::with_targets());
     let tool = OpenAIComputerTool::new(actuator.clone()).with_element_resolver(tree(&fixture));
-    let policy = Arc::new(RecordingPolicy::default());
     let mut config = config;
-    config.tool_policy = Some(policy.clone());
+    config.tool_policy = Some(policy);
 
     let agent = LlmAgentBuilder::new("operator")
         .model(Arc::new(model))
-        .tool(Arc::new(tool))
+        .toolset(Arc::new(tool))
         .build()
         .unwrap();
     let sessions = Arc::new(InMemorySessionService::new());
@@ -669,15 +803,26 @@ async fn scenario_s8(config: RunConfig) -> (Vec<ComputerAction>, Vec<String>, Ve
 
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2, "the call is answered in a second request");
-    let body: Value = serde_json::from_slice(&requests[1].body).unwrap();
-    let outputs = body["input"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|item| item["type"] == "computer_call_output")
-        .cloned()
-        .collect();
-    (actuator.actions(), policy.names(), outputs)
+    let first: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let second: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    (actuator.actions(), first["tools"].clone(), second["input"].as_array().unwrap().clone())
+}
+
+/// [`scenario_s8_with`] under the recording policy; returns the actions performed, the calls
+/// the policy saw, and the `computer_call_output` items of the request that answers the call.
+async fn scenario_s8(config: RunConfig) -> (Vec<ComputerAction>, Vec<String>, Vec<Value>) {
+    let policy = Arc::new(RecordingPolicy::default());
+    let (actions, tools, input) = scenario_s8_with(config, policy.clone()).await;
+    // The computer tool stands for its members on the wire.
+    assert_eq!(tools, json!([{"type": "computer"}]));
+    // The calls the actions became replay as the one computer call and its one answer.
+    let types: Vec<&str> = input.iter().filter_map(|item| item["type"].as_str()).collect();
+    assert!(
+        !types.iter().any(|kind| kind.starts_with("function_call")),
+        "no member call reaches the wire: {types:?}"
+    );
+    let outputs = input.into_iter().filter(|item| item["type"] == "computer_call_output").collect();
+    (actions, policy.names(), outputs)
 }
 
 fn element(reference: &str) -> ComputerAction {
@@ -722,6 +867,7 @@ async fn s8_each_action_is_governed_in_order_and_clicks_resolve_by_reference() {
             "computer.left_click",
             "computer.key",
             "computer.left_click",
+            OPENAI_SCREEN_TOOL,
         ]
     );
     // Clicks land on the To field, Send and Discard by reference, never on a pixel.
@@ -747,8 +893,9 @@ async fn s8_refusing_the_third_action_performs_none_after_it() {
         RunConfig::builder().tool_confirmation_handler(Arc::new(Declines("call_s8/2"))).build(),
     )
     .await;
-    // The policy saw the call, the safety checks and the first three actions, and no more.
-    assert_eq!(governed.len(), 5, "{governed:?}");
+    // The policy saw the call, the safety checks, the first three actions and the capture.
+    assert_eq!(governed.len(), 6, "{governed:?}");
+    assert_eq!(governed.last().map(String::as_str), Some(OPENAI_SCREEN_TOOL));
 
     assert_eq!(
         actions,
@@ -771,5 +918,31 @@ async fn s8_declined_safety_checks_are_not_acknowledged() {
     )
     .await;
     assert_eq!(actions, vec![ComputerAction::Screenshot]);
+    assert_eq!(outputs, vec![screenshot_output(None)]);
+}
+
+/// Refuses the computer call itself and allows every other.
+#[derive(Debug)]
+struct RefuseComputer;
+
+#[async_trait]
+impl ToolPolicy for RefuseComputer {
+    async fn evaluate(&self, request: &ToolPolicyRequest) -> PolicyDecision {
+        if request.tool_name == OPENAI_COMPUTER_TOOL {
+            PolicyDecision::Deny { reason: "the desktop is off limits".into() }
+        } else {
+            PolicyDecision::Allow
+        }
+    }
+}
+
+#[tokio::test]
+async fn s8_a_refused_computer_call_is_still_answered_with_the_screen() {
+    let (actions, _, input) =
+        scenario_s8_with(RunConfig::default(), Arc::new(RefuseComputer)).await;
+    // No action ran, and the session goes on: the refusal is answered with the screen.
+    assert_eq!(actions, vec![ComputerAction::Screenshot]);
+    let outputs: Vec<Value> =
+        input.into_iter().filter(|item| item["type"] == "computer_call_output").collect();
     assert_eq!(outputs, vec![screenshot_output(None)]);
 }

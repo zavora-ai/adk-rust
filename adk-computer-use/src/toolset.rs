@@ -24,6 +24,10 @@ use serde_json::{Map, Value, json};
 /// The `toolset_name` and batch group of the computer use members.
 pub const COMPUTER_TOOLSET: &str = "computer";
 
+/// The resource lane the in-tree desktop tools take by default, so two sessions driving one
+/// desktop act one at a time (spec 3.8 §7.11).
+pub const COMPUTER_LANE: &str = "desktop";
+
 /// The exact result text for each computer use call after the first failure in a batch.
 pub const COMPUTER_BATCH_HALT_TEXT: &str =
     "Not executed: an earlier computer action in this turn failed.";
@@ -215,13 +219,20 @@ pub struct ComputerUseToolset {
     display: Option<(u32, u32)>,
     withheld: Vec<ComputerUseMember>,
     egress: ToolEgress,
+    lane: Option<String>,
 }
 
 impl ComputerUseToolset {
     /// The toolset over `actuator`, offering every member it supports.
     pub fn new(actuator: Arc<dyn ComputerActuator>) -> Self {
         let display = actuator.display_size();
-        Self { actuator, display, withheld: Vec::new(), egress: ToolEgress::Undeclared }
+        Self {
+            actuator,
+            display,
+            withheld: Vec::new(),
+            egress: ToolEgress::Undeclared,
+            lane: Some(COMPUTER_LANE.to_string()),
+        }
     }
 
     /// Sets the display size in screenshot pixels, which bounds coordinates and is declared
@@ -242,6 +253,46 @@ impl ComputerUseToolset {
     /// traffic passes through a proxy that enforces the run's policy.
     pub fn with_egress(mut self, egress: ToolEgress) -> Self {
         self.egress = egress;
+        self
+    }
+
+    /// Names the resource lane every member but `wait` takes, [`COMPUTER_LANE`] by default.
+    /// Calls on one lane run one at a time across every session of the process, so give each
+    /// desktop its own lane and every tool that drives the same desktop the same one.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::sync::Arc;
+    /// use adk_computer_use::ComputerUseToolset;
+    /// use adk_core::{ActuationOutput, ComputerAction, ComputerActuator, Result};
+    /// use async_trait::async_trait;
+    ///
+    /// struct NoOp;
+    ///
+    /// #[async_trait]
+    /// impl ComputerActuator for NoOp {
+    ///     fn display_size(&self) -> Option<(u32, u32)> {
+    ///         Some((1280, 800))
+    ///     }
+    ///
+    ///     async fn perform(&self, _action: ComputerAction) -> Result<ActuationOutput> {
+    ///         Ok(ActuationOutput::Done)
+    ///     }
+    /// }
+    ///
+    /// let toolset = ComputerUseToolset::new(Arc::new(NoOp)).with_resource_lane("vm-2");
+    /// let click = toolset.member_tools().into_iter().find(|t| t.name() == "computer.left_click");
+    /// assert_eq!(click.unwrap().resource_lane(), Some("vm-2"));
+    /// ```
+    pub fn with_resource_lane(mut self, lane: impl Into<String>) -> Self {
+        self.lane = Some(lane.into());
+        self
+    }
+
+    /// Takes no resource lane, for a desktop no other session drives.
+    pub fn without_resource_lane(mut self) -> Self {
+        self.lane = None;
         self
     }
 
@@ -268,6 +319,7 @@ impl ComputerUseToolset {
                     actuator: self.actuator.clone(),
                     display: self.display,
                     egress: self.egress.clone(),
+                    lane: self.lane.clone(),
                 }) as Arc<dyn Tool>
             })
             .collect()
@@ -292,6 +344,7 @@ struct ComputerUseTool {
     actuator: Arc<dyn ComputerActuator>,
     display: Option<(u32, u32)>,
     egress: ToolEgress,
+    lane: Option<String>,
 }
 
 fn invalid(member: ComputerUseMember, message: impl std::fmt::Display) -> AdkError {
@@ -464,6 +517,14 @@ impl Tool for ComputerUseTool {
 
     fn batch_group(&self) -> Option<BatchGroup> {
         Some(BatchGroup::new(COMPUTER_TOOLSET, COMPUTER_BATCH_HALT_TEXT))
+    }
+
+    /// A pause leaves the desktop to other sessions; every other member holds its lane.
+    fn resource_lane(&self) -> Option<&str> {
+        match self.member {
+            ComputerUseMember::Wait => None,
+            _ => self.lane.as_deref(),
+        }
     }
 
     fn egress(&self, _args: &Value) -> ToolEgress {

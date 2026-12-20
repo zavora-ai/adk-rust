@@ -81,7 +81,7 @@ adk-rust = { version = "3.0.0", features = ["computer-use"] }
 
 | Feature | Adds |
 | --- | --- |
-| `openai-computer` | `OpenAIComputerTool`: OpenAI's GA `computer` tool, each action of a `computer_call` on the governed path |
+| `openai-computer` | `OpenAIComputerTool`: OpenAI's GA `computer` tool as a toolset, each action of a `computer_call` its own governed call |
 
 ## How it fits together
 
@@ -200,20 +200,25 @@ Finder), and live under [`examples/macos/`](https://github.com/zavora-ai/adk-rus
 
 ## OpenAI's computer tool
 
-With the `openai-computer` feature, `OpenAIComputerTool` declares OpenAI's GA `computer` tool
-and runs each `computer_call` the OpenAI Responses client hands it over an actuator:
+With the `openai-computer` feature, `OpenAIComputerTool` is a toolset for OpenAI's GA `computer`
+tool. The OpenAI Responses client expands each `computer_call` into one call per action, so the
+agent governs every action on its own path, as it does Claude's toolset:
 
-- Pending safety checks go to a person first (`computer.acknowledge_safety_checks`, which always
-  needs confirmation). Only an approval acknowledges them; otherwise no action runs.
-- Each action is authorized on its own, in order, under the name of the matching computer use
-  member (`computer.left_click`, `computer.type`, `computer.key`, ...), so one tool policy covers
-  Claude's and OpenAI's computer use.
-- The authorized actions run with `perform_batch`. The first action that is refused, held or
-  fails stops the batch; the rest are answered with the halt text and never run.
+- The `computer` call asks a person to acknowledge the pending safety checks
+  (`computer.acknowledge_safety_checks`, which always needs confirmation). Only a decision from
+  the run's confirmation handler or approval store acknowledges them; otherwise no action runs.
+- Each action is a call to the matching computer use member (`computer.left_click`,
+  `computer.type`, `computer.key`, ...), so one tool policy covers Claude's and OpenAI's computer
+  use, and the kill switch, budgets, held calls and the action ledger apply to each action. The
+  first action that is refused, held or fails stops the batch; the rest are answered with the
+  halt text and never run.
 - With `with_element_resolver`, a click lands on the accessibility element at its pixel, by
   reference, wherever the actuator clicks elements.
-- The answer always carries the screen as an image, which `adk-model` sends as the
-  `computer_call_output`.
+- `computer.capture_screen` captures the screen after the batch, whatever became of it, and the
+  Responses client folds the answers into the `computer_call_output`.
+
+Every desktop tool of both toolsets takes the `desktop` resource lane (`COMPUTER_LANE`), so two
+sessions driving one desktop act one at a time; `with_resource_lane` names another.
 
 ```rust
 use std::sync::Arc;
@@ -227,7 +232,7 @@ fn operator(api_key: &str, desktop: Arc<dyn ComputerActuator>) -> Result<LlmAgen
     let model = OpenAIResponsesClient::new(OpenAIResponsesConfig::new(api_key, "gpt-6.2-sol"))?;
     LlmAgentBuilder::new("operator")
         .model(Arc::new(model))
-        .tool(Arc::new(OpenAIComputerTool::new(desktop)))
+        .toolset(Arc::new(OpenAIComputerTool::new(desktop)))
         .build()
 }
 ```

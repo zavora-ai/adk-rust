@@ -279,3 +279,9 @@ async fn an_empty_exclusion_list_reads_and_searches_everything() {
     let found = run(find(&tools, "grep"), json!({"pattern": "canary"})).await.unwrap();
     assert_eq!(found["count"], 2);
 }
+
+#[tokio::test]
+async fn bash_reports_the_execute_effect_class() {
+    let tools = tools(&Workspace::new(".").allow_bash(true)).await;
+    assert_eq!(find(&tools, "bash").effect_class(), adk_core::EffectClass::Execute);
+}

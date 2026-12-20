@@ -202,7 +202,10 @@ arguments reserved for a person out of its reach:
 | Declared effect | `Tool::call_intent(&args).declared_effect` — `IntentTool` reads `effect` | `PolicyCall::declared_effect`, `GateCall::declared_effect` |
 | Returned unmade | `Tool::call_intent(&args).unmade` — `IntentTool` sets it for a hidden argument | The call is answered before the policy is asked, with status `unmade` |
 
-`Tool::call_intent` defaults to declaring nothing; every wrapper tool forwards its inner tool's.
+`Tool::call_intent` defaults to declaring nothing. Every wrapper tool forwards its inner tool's
+`call_intent` and `resource_lane` beside `effect_class` — the `adk-auth` RBAC and scope wrappers,
+the harness's wrappers, the kernel's `CrossingTool`, `adk-vision`'s `LocalOnlyTool` — so a
+hidden argument is returned unmade and a desktop tool takes its lane whatever wraps it.
 `authorize_tool_call`, which the other governed callers use, passes no facts, so their policies
 see neither class, as before. With an audit trail on the run, each call with intent adds a
 record of kind `tool_intent` (`adk_tool::INTENT_AUDIT_KIND`) with the tool's class, the declared
@@ -424,8 +427,12 @@ OpenAI Responses output items the application runs — `shell_call`, `apply_patc
 `computer_call`, `custom_tool_call` and client `tool_search_call` — reach `LlmAgent` as function
 calls to the declared tool that runs them, so they take the governed call path like any function
 call: the policy sees the tool's name and the item's arguments, and confirmation, guardrails,
-the decision gate and the action ledger apply. See
-[Client-Executed Calls](../models/openai-responses.md#client-executed-calls).
+the decision gate and the action ledger apply. A `computer_call` whose tool is
+`adk-computer-use`'s `OpenAIComputerTool` becomes one call per action, each governed on its own
+under the matching computer use member (`computer.left_click`, `computer.type`, ...), in one
+ordered batch. See
+[Client-Executed Calls](../models/openai-responses.md#client-executed-calls) and
+[OpenAI's computer tool](../computer-use/toolsets.md#openais-computer-tool).
 
 An `mcp_approval_request`, OpenAI's request to approve an MCP call it makes itself, is a call to
 the `OpenAIMcpTool` named by the request's server label, with the arguments `server_label`,
@@ -1860,8 +1867,11 @@ Lane events are partial, like tool progress, and are never persisted. `LlmAgent`
 | `RunnerConfigBuilder::resource_lanes(lanes)` or `Runner::with_resource_lanes` | The runners given the same `Arc` |
 | An implementation of `ResourceLanes` | Whatever it spans, such as several processes |
 
-A context wrapper forwards `InvocationContext::resource_lanes`; one that does not falls back to
-the process's registry. Realtime runners do not take lanes.
+A context wrapper forwards `InvocationContext::resource_lanes` — a graph node's agent takes its
+caller's lanes; one that does not falls back to the process's registry, as an `AgentTool`
+sub-agent's context does. A tool wrapper forwards `Tool::resource_lane`. The desktop tools of
+`adk-computer-use` take the `desktop` lane (`COMPUTER_LANE`). Realtime runners do not take
+lanes.
 
 ```rust
 use adk_core::{LaneRegistry, Result, Tool, ToolContext};

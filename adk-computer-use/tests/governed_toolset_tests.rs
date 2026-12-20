@@ -4,7 +4,9 @@
 //! actions in one turn; a recording actuator shows which actions reached the environment.
 
 use adk_agent::{LlmAgent, LlmAgentBuilder};
-use adk_computer_use::{COMPUTER_BATCH_HALT_TEXT, ComputerUseMember, ComputerUseToolset};
+use adk_computer_use::{
+    COMPUTER_BATCH_HALT_TEXT, COMPUTER_LANE, ComputerUseMember, ComputerUseToolset,
+};
 use adk_core::{
     ActuationOutput, ApprovalScope, ApprovalStore, ComputerAction, ComputerActionKind,
     ComputerActuator, Content, DeclarativePolicy, Event, InMemoryApprovalStore, Llm, LlmRequest,
@@ -382,4 +384,72 @@ async fn screenshots_flow_back_to_the_model_as_images() {
         actuator.kinds(),
         vec![ComputerActionKind::Screenshot, ComputerActionKind::CursorPosition]
     );
+}
+
+#[test]
+fn every_member_but_wait_takes_the_desktop_lane() {
+    let lanes = |toolset: ComputerUseToolset| -> Vec<(String, Option<String>)> {
+        toolset
+            .member_tools()
+            .iter()
+            .filter(|tool| {
+                ["computer.left_click", "computer.screenshot", "computer.wait"]
+                    .contains(&tool.name())
+            })
+            .map(|tool| (tool.name().to_string(), tool.resource_lane().map(str::to_string)))
+            .collect()
+    };
+    let actuator = Arc::new(RecordingActuator::default());
+    assert_eq!(
+        lanes(ComputerUseToolset::new(actuator.clone())),
+        vec![
+            ("computer.screenshot".to_string(), Some(COMPUTER_LANE.to_string())),
+            ("computer.left_click".to_string(), Some(COMPUTER_LANE.to_string())),
+            ("computer.wait".to_string(), None),
+        ]
+    );
+    assert_eq!(
+        lanes(ComputerUseToolset::new(actuator.clone()).with_resource_lane("vm-2"))[1].1.as_deref(),
+        Some("vm-2")
+    );
+    assert!(
+        lanes(ComputerUseToolset::new(actuator).without_resource_lane())
+            .iter()
+            .all(|(_, lane)| lane.is_none())
+    );
+}
+
+#[tokio::test]
+async fn a_desktop_action_waits_while_another_session_holds_the_desktop() {
+    let lanes = Arc::new(adk_core::LaneRegistry::new());
+    let held = adk_core::ResourceLanes::try_acquire(lanes.as_ref(), COMPUTER_LANE)
+        .expect("the desktop is free");
+    let actuator = Arc::new(RecordingActuator::default());
+    let model =
+        ScriptedModel::new(vec![batch(&[("left_click", json!({ "coordinate": [10, 20] }), "c1")])]);
+    let sessions = Arc::new(InMemorySessionService::new());
+    sessions
+        .create(CreateRequest {
+            app_name: "desk".to_string(),
+            user_id: "user".to_string(),
+            session_id: Some("session".to_string()),
+            state: HashMap::new(),
+        })
+        .await
+        .unwrap();
+    let runner = Runner::builder()
+        .app_name("desk")
+        .agent(Arc::new(agent(model, actuator.clone())))
+        .session_service(sessions as Arc<dyn SessionService>)
+        .resource_lanes(lanes)
+        .build()
+        .unwrap();
+    let harness = Harness { runner };
+    let run = tokio::spawn(async move { harness.run("click").await });
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(actuator.kinds().is_empty(), "the click queues behind the other session");
+    drop(held);
+    run.await.unwrap();
+    assert_eq!(actuator.kinds(), vec![ComputerActionKind::Click]);
 }

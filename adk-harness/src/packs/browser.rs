@@ -658,6 +658,31 @@ impl Tool for GovernedBrowserTool {
         }
     }
 
+    /// A read is [`adk_core::EffectClass::Read`]; a navigation, a history step and a page
+    /// action are [`adk_core::EffectClass::Other`], since a page does whatever a click asks.
+    fn effect_class(&self) -> adk_core::EffectClass {
+        match self.role {
+            Role::Read => adk_core::EffectClass::Read,
+            Role::Navigation | Role::History | Role::Action => adk_core::EffectClass::Other,
+        }
+    }
+
+    fn call_intent(&self, args: &Value) -> adk_core::CallIntent {
+        self.inner.call_intent(args)
+    }
+
+    fn resource_lane(&self) -> Option<&str> {
+        self.inner.resource_lane()
+    }
+
+    fn approval_evidence(&self, args: &Value) -> Vec<adk_core::Evidence> {
+        self.inner.approval_evidence(args)
+    }
+
+    fn batch_group(&self) -> Option<adk_core::BatchGroup> {
+        self.inner.batch_group()
+    }
+
     fn timeout_override(&self) -> Option<Option<std::time::Duration>> {
         self.inner.timeout_override()
     }
@@ -686,6 +711,40 @@ impl Tool for GovernedBrowserTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_governed_browser_tool_forwards_call_intent_and_resource_lane_and_states_its_class() {
+        use crate::wrapper_conformance::{SENTINEL_LANE, sentinel};
+
+        let web = WebConfig::default();
+        let shared = Arc::new(Shared {
+            fetcher: Fetcher::new(web.clone()),
+            web,
+            modes: (
+                Arc::new(crate::mode::InMemoryModeStore::new()),
+                crate::mode::HarnessMode::default(),
+            ),
+        });
+        let args = json!({ "effect": "send_external", "force": true });
+        let classes: Vec<_> = [Role::Read, Role::Navigation, Role::History, Role::Action]
+            .into_iter()
+            .map(|role| {
+                let tool = GovernedBrowserTool { inner: sentinel(), role, shared: shared.clone() };
+                assert_eq!(tool.call_intent(&args), sentinel().call_intent(&args));
+                assert_eq!(tool.resource_lane(), Some(SENTINEL_LANE));
+                tool.effect_class()
+            })
+            .collect();
+        assert_eq!(
+            classes,
+            [
+                adk_core::EffectClass::Read,
+                adk_core::EffectClass::Other,
+                adk_core::EffectClass::Other,
+                adk_core::EffectClass::Other,
+            ]
+        );
+    }
 
     #[test]
     fn every_registered_tool_has_one_class_and_the_two_refused_tools_have_none() {
