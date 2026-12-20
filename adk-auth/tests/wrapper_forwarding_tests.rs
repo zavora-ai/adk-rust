@@ -232,6 +232,10 @@ impl Tool for IntentLikeTool {
         Some("desktop")
     }
 
+    fn requires_confirmation(&self, args: &Value) -> bool {
+        args.get("force").is_some()
+    }
+
     async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> adk_core::Result<Value> {
         Ok(Value::Null)
     }
@@ -266,5 +270,6 @@ fn every_auth_wrapper_forwards_call_intent_and_resource_lane() {
             (bare.0.clone(), bare.1),
             "{wrapper} drops the call intent or the resource lane"
         );
+        assert!(tool.requires_confirmation(&args), "{wrapper} drops the confirmation requirement");
     }
 }

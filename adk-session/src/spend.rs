@@ -248,6 +248,28 @@ WHERE state = 'committed' AND settled_at_us >= ?1 \
             Ok(())
         }
 
+        async fn commit_unreserved(&self, key: &SpendKey, actual_micro_usd: u64) -> Result<()> {
+            let amount = stored_amount(actual_micro_usd)?;
+            let now_us = self.clock.now().timestamp_micros();
+            sqlx::query(
+                "INSERT INTO adk_spend_entries \
+                 (id, org, agent, vendor, state, reserved_micro_usd, committed_micro_usd, \
+                 created_at_us, expires_at_us, settled_at_us) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?7, ?7)",
+            )
+            .bind(ReservationId::generate().as_str())
+            .bind(&key.org)
+            .bind(key.agent.as_deref())
+            .bind(key.vendor.as_deref())
+            .bind(STATE_COMMITTED)
+            .bind(amount)
+            .bind(now_us)
+            .execute(&self.pool)
+            .await
+            .map_err(unavailable)?;
+            Ok(())
+        }
+
         async fn release(&self, id: ReservationId) -> Result<()> {
             let updated = sqlx::query(
                 "UPDATE adk_spend_entries SET state = ?1, settled_at_us = ?2 \
@@ -474,6 +496,28 @@ WHERE state = 'committed' AND settled_at_us >= $1 \
             if updated.rows_affected() == 0 {
                 return Err(SpendError::UnknownReservation(id).into());
             }
+            Ok(())
+        }
+
+        async fn commit_unreserved(&self, key: &SpendKey, actual_micro_usd: u64) -> Result<()> {
+            let amount = stored_amount(actual_micro_usd)?;
+            let now_us = self.clock.now().timestamp_micros();
+            sqlx::query(
+                "INSERT INTO adk_spend_entries \
+                 (id, org, agent, vendor, state, reserved_micro_usd, committed_micro_usd, \
+                 created_at_us, expires_at_us, settled_at_us) \
+                 VALUES ($1, $2, $3, $4, $5, 0, $6, $7, $7, $7)",
+            )
+            .bind(ReservationId::generate().as_str())
+            .bind(&key.org)
+            .bind(key.agent.as_deref())
+            .bind(key.vendor.as_deref())
+            .bind(STATE_COMMITTED)
+            .bind(amount)
+            .bind(now_us)
+            .execute(&self.pool)
+            .await
+            .map_err(unavailable)?;
             Ok(())
         }
 

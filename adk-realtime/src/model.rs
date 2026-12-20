@@ -46,6 +46,25 @@ pub trait RealtimeModel: Send + Sync {
         true
     }
 
+    /// Whether the model decides on its own when to answer, so its session refuses
+    /// [`RealtimeSession::create_response`](crate::RealtimeSession::create_response).
+    ///
+    /// A full-duplex model such as GPT-Live returns `true`; `RealtimeAgent` then sends typed
+    /// text without asking for a response. The default is `false`.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use adk_realtime::RealtimeModel;
+    ///
+    /// if !model.answers_on_its_own() {
+    ///     session.create_response().await?;
+    /// }
+    /// ```
+    fn answers_on_its_own(&self) -> bool {
+        false
+    }
+
     /// Get supported input audio formats.
     fn supported_input_formats(&self) -> Vec<AudioFormat>;
 

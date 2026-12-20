@@ -660,22 +660,6 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         MISTRAL_DEFAULT,
         Some("2027-04-30"),
     ),
-    // Codestral 25.08 retires on 2026-12-31 and Mistral names no replacement; Mistral Small 4
-    // unifies Devstral, so the catalog points there.
-    ModelCatalogEntry::obsolete(
-        "mistral",
-        "codestral-2508",
-        ModelLifecycle::Deprecated,
-        "mistral-small-latest",
-        Some("2026-12-31"),
-    ),
-    ModelCatalogEntry::obsolete(
-        "mistral",
-        "codestral-latest",
-        ModelLifecycle::Deprecated,
-        "mistral-small-latest",
-        Some("2026-12-31"),
-    ),
     ModelCatalogEntry::obsolete(
         "xai",
         "grok-code-fast-1",
@@ -1093,6 +1077,22 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         ModelLifecycle::Retired,
         MISTRAL_DEFAULT,
         Some("2026-08-31"),
+    ),
+    // Mistral shuts Codestral 25.08 down on 2026-12-31 and names no replacement; Mistral Small 4
+    // unifies Devstral, so the catalog points there.
+    ModelCatalogEntry::obsolete(
+        "mistral",
+        "codestral-2508",
+        ModelLifecycle::Retired,
+        "mistral-small-latest",
+        Some("2026-12-31"),
+    ),
+    ModelCatalogEntry::obsolete(
+        "mistral",
+        "codestral-latest",
+        ModelLifecycle::Retired,
+        "mistral-small-latest",
+        Some("2026-12-31"),
     ),
     ModelCatalogEntry::obsolete(
         "cerebras",
@@ -1600,7 +1600,9 @@ mod tests {
     }
 
     /// A deprecated entry whose shutdown date has passed is retired, unless the provider still
-    /// answers the ID on some surface; each exception names that surface.
+    /// answers the ID on some surface; each exception names that surface. A retired entry's
+    /// shutdown date has passed, unless the catalog retires it ahead of an announced shutdown;
+    /// each exception names that shutdown.
     #[test]
     fn lifecycles_agree_with_their_shutdown_dates() {
         let date = |value: &str| {
@@ -1623,6 +1625,12 @@ mod tests {
             // On-demand deployments still run it.
             ("fireworks", "accounts/fireworks/models/kimi-k2p6"),
         ];
+        let retired_ahead = [
+            // Mistral shuts both down on 2026-12-31; retired now so a release cut before that
+            // date does not offer them after it.
+            ("mistral", "codestral-2508"),
+            ("mistral", "codestral-latest"),
+        ];
         for entry in MODEL_CATALOG {
             let shutdown = entry.shutdown_date.map(date);
             match entry.lifecycle {
@@ -1639,9 +1647,14 @@ mod tests {
                 }
                 ModelLifecycle::Retired => {
                     assert!(entry.replacement.is_some(), "{entry:?}");
+                    let ahead = retired_ahead.contains(&(entry.provider, entry.model));
                     assert!(
-                        shutdown.is_none_or(|shutdown| shutdown <= as_of),
+                        shutdown.is_none_or(|shutdown| shutdown <= as_of) || ahead,
                         "retired before its shutdown date: {entry:?}"
+                    );
+                    assert!(
+                        !ahead || shutdown.is_some_and(|shutdown| shutdown > as_of),
+                        "past its announced shutdown; drop it from `retired_ahead`: {entry:?}"
                     );
                 }
             }
@@ -2112,8 +2125,44 @@ mod tests {
         }
     }
 
-    /// Mistral 5 is in Public Preview, Large 4 and Small 4 are listed under their dated IDs,
-    /// and Codestral 25.08 names Small 4 until it retires on 2026-12-31.
+    /// Mistral shuts Codestral 25.08 down on 2026-12-31 and names no replacement: the catalog
+    /// retires both IDs in favour of Mistral Small 4, a served and priced entry, and drops their
+    /// prices, so selection refuses them and a cost cap prices neither.
+    #[test]
+    fn codestral_is_retired_in_favour_of_small_4() {
+        let pricing = crate::pricing::PricingCatalog::standard();
+        for model in ["codestral-2508", "codestral-latest"] {
+            assert_eq!(
+                lookup_model("mistral", model),
+                Some(&ModelCatalogEntry::obsolete(
+                    "mistral",
+                    model,
+                    ModelLifecycle::Retired,
+                    "mistral-small-latest",
+                    Some("2026-12-31"),
+                )),
+                "{model}"
+            );
+            let error = validate_model_selection("mistral", model).expect_err("retired");
+            assert_eq!(
+                (error.code, error.message),
+                (
+                    "model.catalog.retired_model",
+                    format!(
+                        "model '{model}' is retired for provider 'mistral'; use 'mistral-small-latest' instead"
+                    ),
+                ),
+            );
+            assert!(pricing.lookup(Some("mistral"), model).is_none(), "{model} stays unpriced");
+        }
+        assert_eq!(
+            lookup_model("mistral", "mistral-small-latest"),
+            Some(&ModelCatalogEntry::active("mistral", "mistral-small-latest", ModelRole::Economy)),
+        );
+        assert!(pricing.lookup(Some("mistral"), "mistral-small-latest").is_some());
+    }
+
+    /// Mistral 5 is in Public Preview and Large 4 and Small 4 are listed under their dated IDs.
     #[test]
     fn mistral_catalog_follows_the_december_models() {
         let pricing = crate::pricing::PricingCatalog::standard();
@@ -2133,16 +2182,6 @@ mod tests {
             (
                 "mistral-small-2603",
                 ModelCatalogEntry::active("mistral", "mistral-small-2603", ModelRole::Economy),
-            ),
-            (
-                "codestral-2508",
-                ModelCatalogEntry::obsolete(
-                    "mistral",
-                    "codestral-2508",
-                    ModelLifecycle::Deprecated,
-                    "mistral-small-latest",
-                    Some("2026-12-31"),
-                ),
             ),
         ] {
             assert_eq!(lookup_model("mistral", model), Some(&entry), "{model}");

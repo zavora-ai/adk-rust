@@ -536,6 +536,14 @@ impl SpendLedger for SubjectLedger {
         Ok(())
     }
 
+    async fn commit_unreserved(&self, key: &SpendKey, actual_micro_usd: u64) -> Result<()> {
+        self.inner.commit_unreserved(key, actual_micro_usd).await?;
+        if let Some(accounts) = self.accounts.upgrade() {
+            accounts.charge(key.clone(), self.subject.clone(), actual_micro_usd);
+        }
+        Ok(())
+    }
+
     async fn release(&self, id: ReservationId) -> Result<()> {
         self.holds.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         self.inner.release(id).await

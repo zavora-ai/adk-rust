@@ -1583,3 +1583,69 @@ mod http {
         assert!(mock.raw()[1].ends_with("customer=Acme&token=tok-1"), "{:?}", mock.raw()[1]);
     }
 }
+
+/// A policy that opens the approval window from the time it is asked: the first call's
+/// closes after `first`, every later one an hour on.
+#[derive(Debug)]
+struct ShiftingWindow {
+    first: Duration,
+    asked: AtomicUsize,
+}
+
+#[async_trait]
+impl adk_core::ToolPolicy for ShiftingWindow {
+    async fn evaluate(&self, _request: &adk_core::ToolPolicyRequest) -> adk_core::PolicyDecision {
+        adk_core::PolicyDecision::deny("evaluate_verdict was not used")
+    }
+
+    async fn evaluate_verdict(
+        &self,
+        _request: &adk_core::ToolPolicyRequest,
+        _call: &adk_core::PolicyCall<'_>,
+    ) -> adk_core::PolicyVerdict {
+        let open = match self.asked.fetch_add(1, Ordering::SeqCst) {
+            0 => chrono::Duration::from_std(self.first).unwrap(),
+            _ => chrono::Duration::hours(1),
+        };
+        adk_core::PolicyVerdict::require_approval("money").expires_at(chrono::Utc::now() + open)
+    }
+}
+
+/// E-CORE-2: a governed node's call keeps the approval window fixed when it was held, so an
+/// approval after it closed is refused even though the policy now returns a later one.
+#[tokio::test]
+async fn a_resumed_node_call_keeps_the_window_fixed_when_it_was_held() {
+    let rig = Rig::new();
+    let policy = Arc::new(ShiftingWindow { first: Duration::from_millis(300), asked: 0.into() });
+    let run_config = RunConfig::builder()
+        .tool_policy(policy.clone())
+        .approval_store(rig.store.clone())
+        .action_ledger(rig.ledger.clone())
+        .build();
+    let invoke = || {
+        rig.graph.invoke_with_run_config(
+            State::new(),
+            ExecutionConfig::new("t1"),
+            run_config.clone(),
+        )
+    };
+
+    assert!(matches!(invoke().await, Err(GraphError::Interrupted(_))));
+    let paused = rig.checkpointer.load("t1").await.unwrap().expect("a paused checkpoint");
+    assert!(
+        paused
+            .metadata
+            .get("adk.graph.held_windows")
+            .is_some_and(|windows| windows["pay"].is_string()),
+        "the window rides with the request: {:?}",
+        paused.metadata
+    );
+
+    rig.decide("t1", ToolApproval::approve()).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let refused = invoke().await;
+    assert_eq!(code(&refused), Some("graph.refused"), "{refused:?}");
+    assert!(format!("{refused:?}").contains("approval window closed"), "{refused:?}");
+    assert_eq!(rig.provider.hits(), 0, "the approved call must not run after its window");
+    assert_eq!(policy.asked.load(Ordering::SeqCst), 2);
+}

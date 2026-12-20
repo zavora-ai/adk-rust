@@ -86,6 +86,24 @@ pub(crate) fn holds_reach_an_approver(config: &adk_core::RunConfig) -> bool {
     config.approval_store.is_some() || config.approval_service.is_some()
 }
 
+/// Splits a governed outcome into the [`ToolAuthorization`](adk_core::ToolAuthorization) a
+/// realtime runner answers by and, for a held call, its confirmation-pending response with
+/// the approval window it was held under ([`adk_core::confirmation_pending_response_until`]).
+///
+/// A call returned unmade or not made now is a refusal with its note or reason: a realtime
+/// session has no turn to retry it in, so the model reads it as an error.
+pub(crate) fn held_answer(
+    outcome: adk_core::ToolGateOutcome,
+) -> (adk_core::ToolAuthorization, Option<serde_json::Value>) {
+    let held = match &outcome {
+        adk_core::ToolGateOutcome::Pending { reason, expires_at, .. } => {
+            Some(adk_core::confirmation_pending_response_until(reason.clone(), *expires_at))
+        }
+        _ => None,
+    };
+    (outcome.into_authorization(), held)
+}
+
 /// The answer to a call that needs a person's approval when nothing can ask anyone for it:
 /// the call is refused, in words the model can speak to the user.
 pub(crate) fn no_approver_refusal(name: &str, reason: &str) -> String {
@@ -403,8 +421,9 @@ impl RealtimeRunnerBuilder {
     ///
     /// The config's `tool_policy`, `governance` kill switches, confirmation handler,
     /// approvals, and approval store apply exactly as they do to an agent run, through
-    /// [`adk_core::authorize_tool_call`]. A call held for confirmation is answered with an
-    /// error and recorded in the approval store under `scope`. A frozen kill switch ends
+    /// [`adk_core::authorize_tool_call`]. A call held for confirmation is answered with a
+    /// confirmation-pending response that records its approval window, and recorded in the
+    /// approval store under `scope`. A frozen kill switch ends
     /// [`run`](RealtimeRunner::run) with an error.
     ///
     /// Without it, every call still takes the governed path, under `RunConfig::default()`
@@ -1538,8 +1557,8 @@ impl RealtimeRunner {
     /// Runs one call through the governed path: the
     /// [`tool_governance`](RealtimeRunnerBuilder::tool_governance) config, or the defaults,
     /// with the runner's kill switch and confirmation policy, and the call's `facts`
-    /// ([`adk_core::authorize_tool_call_outcome`]). A call returned unmade or not made now is
-    /// refused with its note or reason.
+    /// ([`adk_core::authorize_tool_call_outcome`]). The caller answers a call returned unmade
+    /// or not made now as refused, with its note or reason ([`held_answer`]).
     ///
     /// # Errors
     ///
@@ -1549,7 +1568,7 @@ impl RealtimeRunner {
         &self,
         mut call: adk_core::GovernedCall,
         facts: adk_core::CallFacts,
-    ) -> Result<adk_core::ToolAuthorization> {
+    ) -> Result<adk_core::ToolGateOutcome> {
         call.requires_confirmation |= self.confirmation.requires_confirmation(&call.tool_name);
         let governance = &self.governance;
         let gate = adk_core::ToolGate::new(
@@ -1560,7 +1579,6 @@ impl RealtimeRunner {
         );
         adk_core::authorize_tool_call_outcome(&gate, call, facts)
             .await
-            .map(adk_core::ToolGateOutcome::into_authorization)
             .map_err(|error| RealtimeError::ToolError(error.to_string()))
     }
 
@@ -1630,10 +1648,10 @@ impl RealtimeRunner {
                 // having side effects.
                 let mut call = adk_core::GovernedCall::new(name, call_id, args);
                 call.origin = Some(definition.handler_origin());
-                let result = match self
-                    .authorize_tool_call(call, adk_core::CallFacts::default())
-                    .await?
-                {
+                let (authorization, held) = held_answer(
+                    self.authorize_tool_call(call, adk_core::CallFacts::default()).await?,
+                );
+                let result = match authorization {
                     adk_core::ToolAuthorization::Execute { args, .. } => {
                         let call = ToolCall {
                             call_id: call_id.to_string(),
@@ -1677,10 +1695,11 @@ impl RealtimeRunner {
                         serde_json::json!({ "error": reason })
                     }
                     // A native handler's call is not held in the session, so it waits only
-                    // where an approval store or service can take a decision on it.
+                    // where an approval store or service can take a decision on it, and no
+                    // later run resumes it.
                     adk_core::ToolAuthorization::Pending { reason, .. } => {
                         if holds_reach_an_approver(&self.governance.config) {
-                            serde_json::json!({ "error": reason })
+                            held.unwrap_or_else(|| serde_json::json!({ "error": reason }))
                         } else {
                             serde_json::json!({ "error": no_approver_refusal(name, &reason) })
                         }

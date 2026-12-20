@@ -51,7 +51,7 @@ const LEAD_MS: u64 = 10_000;
 /// | a sideband drops | Nothing: the session goes on, and so do the clock and the holds |
 /// | `session.closed` | Commits the rest of the reported time and releases the other holds |
 /// | an end without a final report, such as a dropped WebSocket or the meter dropped | Commits the reported time, and the time the clock counted since the last report as active time, up to the time reserved |
-/// | a decision Live asked of OpenAI Decisions (`decision.event`) | Commits its tokens at the decision prices ([`with_decision_pricing`](Self::with_decision_pricing)) with its receipt; when the ledger refuses, the session's open hold carries the cost and the session closes |
+/// | a decision Live asked of OpenAI Decisions (`decision.event`) | Commits its tokens at the decision prices ([`with_decision_pricing`](Self::with_decision_pricing)) with its receipt; when the ledger refuses, the session's open hold carries the cost and the session closes, or after the session's last commit the cost is recorded without a reservation |
 /// | [`LiveSession::video_sharing_changed`](super::LiveSession::video_sharing_changed) | Starts or stops the video clock; while it runs, each reserved minute includes a minute of video |
 ///
 /// Live reports no video time, so the meter measures it on the client, from the moment
@@ -550,17 +550,18 @@ impl LiveMeter {
 
     /// Commits `usage` that already happened: under its own reservation while the ledger
     /// allows it, else carried by the session's open hold into its next commit, since the
-    /// spend happened either way, and the session closes.
+    /// spend happened either way, and the session closes. Usage after the session's last
+    /// commit, with no hold to carry it, is recorded without a reservation.
     pub(crate) async fn commit_after(&self, call: UsageCall, usage: MeteredUsage) {
         match self.scope.begin_usage(&call).await {
             Ok(hold) => hold.commit(usage).await,
             Err(error) => {
                 let mut state = self.state.lock().await;
                 if state.holds.is_empty() {
-                    tracing::warn!(session.id = %state.session_id, error.code = %error.code, "gpt-live usage after the session's last commit could not be committed");
+                    let session_id = state.session_id.clone();
                     drop(state);
-                    if let Some(receipt) = usage.receipt {
-                        self.scope.record_receipt(receipt).await;
+                    if let Err(unrecorded) = self.scope.commit_unreserved(&call, usage).await {
+                        tracing::warn!(session.id = %session_id, error.code = %unrecorded.code, "gpt-live usage after the session's last commit could not be committed");
                     }
                     return;
                 }
@@ -933,6 +934,23 @@ mod tests {
             (stored.provider.as_deref(), stored.cost_micro_usd),
             (Some("openai-decisions"), Some(64_000))
         );
+    }
+
+    #[tokio::test]
+    async fn refused_decision_tokens_after_the_last_commit_are_recorded_past_the_cap() {
+        // The session's 30 s commit 25,000 of 60,000, and a 64,000 decision read after the
+        // end has no hold to ride; a second finds the ledger already over the cap.
+        let (scope, ledger, sink) = scope(60_000);
+        let (meter, at) = started(scope, "live_15").await;
+        meter.finish_at(Some(LiveUsage::new(30)), at(30)).await;
+        let mut usage = ModalityUsage::default();
+        usage.input_text = 640_000;
+        let receipt = Receipt::new("gpt-6-luna", "sha256:00").with_usage(usage);
+        meter.record_decision(&receipt).await;
+        meter.record_decision(&receipt).await;
+        assert_eq!(spent(&ledger).await, 25_000 + 2 * 64_000);
+        let costs: Vec<_> = sink.receipts().await.iter().map(|r| r.cost_micro_usd).collect();
+        assert_eq!(costs, [Some(25_000), Some(64_000), Some(64_000)]);
     }
 
     #[tokio::test]
