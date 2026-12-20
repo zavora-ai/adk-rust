@@ -106,6 +106,9 @@ struct PendingToolCall {
     function_call_id: String,
     /// The held request this call resumes, when it is the call that request describes.
     resumes: Option<ToolConfirmationRequest>,
+    /// When the approval window of the held call this call resumes closes, as recorded when
+    /// it was held, so a later evaluation never extends it (spec 3.8 V-I3).
+    held_window: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 fn build_generation_config(
@@ -171,6 +174,7 @@ fn collect_function_calls(content: &Content, invocation_id: &str) -> Vec<Pending
                 .clone()
                 .unwrap_or_else(|| format!("{invocation_id}_{name}_{index}")),
             resumes: None,
+            held_window: None,
         })
         .collect()
 }
@@ -3112,7 +3116,8 @@ impl ToolExecutor<'_> {
     }
 
     async fn execute_inner(&self, call: PendingToolCall) -> Result<ToolExecutionResult> {
-        let PendingToolCall { index, name, args, id, function_call_id, resumes } = call;
+        let PendingToolCall { index, name, args, id, function_call_id, resumes, held_window } =
+            call;
         // A resumed held call runs under a later invocation, so it is ledgered under its
         // original identity, which every resumption of it shares (spec 3.1 §7.12, I37).
         let resumed_ledger_key = resumes.as_ref().map(|held| {
@@ -3364,7 +3369,8 @@ impl ToolExecutor<'_> {
             // A call a person asked for is held for them however the agent is configured,
             // and runs only on their decision when it resumes (spec 3.3 §7.4 rule 5).
             call = call.requested(adk_core::RequestedCall::is_requested_id(&function_call_id));
-            let facts = adk_core::CallFacts::of(tool.as_ref(), &final_args);
+            let facts = adk_core::CallFacts::of(tool.as_ref(), &final_args)
+                .with_held_window(held_window.filter(|_| resumed.is_some()));
             match authorize_tool_call_outcome(&gate, call, facts).await {
                 Ok(ToolGateOutcome::Execute { args, confirmation, .. }) => {
                     final_args = args;
@@ -3385,9 +3391,11 @@ impl ToolExecutor<'_> {
                     ));
                     run_after_tool_callbacks = false;
                 }
-                Ok(ToolGateOutcome::Pending { request, reason, .. }) => {
+                // The window is recorded with the held call, so a resume reads it rather than
+                // a fresh one (spec 3.8 V-I3).
+                Ok(ToolGateOutcome::Pending { request, reason, expires_at, .. }) => {
                     response_content = Some(answer(
-                        adk_core::confirmation_pending_response(reason),
+                        adk_core::confirmation_pending_response_until(reason, expires_at),
                         Some(ToolResultStatus::Held),
                         None,
                     ));
@@ -4343,6 +4351,8 @@ impl Agent for LlmAgent {
             let mut steering_due = false;
             {
                 let gate = ToolGate::for_context(ctx.as_ref());
+                // Read once, for the approval windows recorded with the held calls.
+                let mut held_history = None;
                 for held in ctx.session().held_tool_calls(&agent_name, ctx.branch()) {
                     let Some(function_call_id) = held.request.function_call_id.clone() else {
                         continue;
@@ -4356,14 +4366,23 @@ impl Agent for LlmAgent {
                             .find(|resumed| resumed.function_call_id == function_call_id)
                         {
                             Some(resumed) => resumed.resumes = Some(held.request),
-                            None => resumed_calls.push(PendingToolCall {
-                                index: resumed_calls.len(),
-                                name: held.name,
-                                args: held.args,
-                                id: held.id,
-                                function_call_id,
-                                resumes: Some(held.request),
-                            }),
+                            None => {
+                                let history = held_history.get_or_insert_with(|| {
+                                    ctx.session()
+                                        .conversation_history_scoped(Some(&agent_name), ctx.branch())
+                                });
+                                let held_window =
+                                    adk_core::held_call_window(history, &function_call_id);
+                                resumed_calls.push(PendingToolCall {
+                                    index: resumed_calls.len(),
+                                    name: held.name,
+                                    args: held.args,
+                                    id: held.id,
+                                    function_call_id,
+                                    resumes: Some(held.request),
+                                    held_window,
+                                });
+                            }
                         },
                         Ok(false) => {}
                         Err(error) => {
@@ -4585,6 +4604,7 @@ impl Agent for LlmAgent {
                     id: Some(requested.function_call_id.clone()),
                     function_call_id: requested.function_call_id.clone(),
                     resumes: None,
+                    held_window: None,
                 };
                 let results = {
                     let dispatch = executor.dispatch(ToolDispatchMode::Sequential, vec![call]);

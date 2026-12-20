@@ -680,3 +680,83 @@ async fn an_approval_after_the_window_closes_is_refused() {
     );
     assert_eq!(statuses(&events), vec![Some(adk_core::ToolResultStatus::Refused)]);
 }
+
+/// A policy that opens the approval window from the time it is asked: the first call's
+/// closes after `first`, every later one an hour on.
+#[derive(Debug)]
+struct ShiftingWindow {
+    first: Duration,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl ToolPolicy for ShiftingWindow {
+    async fn evaluate(&self, _request: &ToolPolicyRequest) -> PolicyDecision {
+        PolicyDecision::deny("evaluate_verdict was not used")
+    }
+
+    async fn evaluate_verdict(
+        &self,
+        _request: &ToolPolicyRequest,
+        _call: &PolicyCall<'_>,
+    ) -> adk_core::PolicyVerdict {
+        let open = match self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => chrono::Duration::from_std(self.first).unwrap(),
+            _ => chrono::Duration::hours(1),
+        };
+        adk_core::PolicyVerdict::require_approval("money").expires_at(chrono::Utc::now() + open)
+    }
+}
+
+/// E-CORE-2: a resumed call keeps the window fixed when it was held, so an approval after it
+/// closed is refused even though the policy now returns a later one (spec 3.8 V-I3).
+#[tokio::test]
+async fn a_resumed_call_keeps_the_window_fixed_when_it_was_held() {
+    use adk_core::ApprovalStore as _;
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        [
+            ScriptedResponse::function_calls([("transfer", json!({ "amount": 10 }))]),
+            ScriptedResponse::text("done"),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let (transfer, transfers) = RecordingTool::new("transfer", STATIC_TOOL_ORIGIN);
+    let agent = LlmAgentBuilder::new("clerk")
+        .model(model.clone() as Arc<dyn Llm>)
+        .tool(transfer)
+        .build()
+        .unwrap();
+    let policy = Arc::new(ShiftingWindow {
+        first: Duration::from_millis(300),
+        asked: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let store = Arc::new(adk_core::InMemoryApprovalStore::new());
+    let runner = runner(agent, {
+        let policy = policy.clone();
+        move |builder| builder.tool_policy(policy)
+    })
+    .await;
+    let config = || RunConfig::builder().approval_store(store.clone()).build();
+
+    let events = run(&runner, Some(config())).await;
+    let request = events
+        .iter()
+        .find_map(|event| event.actions.tool_confirmation.clone())
+        .expect("the call waits for a person");
+    let scope = adk_core::ApprovalScope::new("app", "alice", "session");
+    store.decide(&scope, &request.fingerprint(), ToolApproval::approve()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    run(&runner, Some(config())).await;
+
+    assert!(transfers.lock().unwrap().is_empty(), "an approval after the held window is a denial");
+    assert_eq!(policy.asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let told = told(&model);
+    assert!(
+        told.iter().any(|(_, response)| response["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("its approval window closed at"))),
+        "{told:?}"
+    );
+}

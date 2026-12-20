@@ -314,9 +314,21 @@ approval window at `at`. Silence never approves:
 | An approval, from any source, is applied at or after `at` | The call is declined |
 | A held call resumes after `at` | The call is declined, and the decision recorded for it is spent |
 
-The window is the instant the policy returns each time the call is evaluated, so a policy keeps
-it stable across resumes, for example by deriving it from the call's `function_call_id`.
-`ToolGate::with_clock` reads the time from a `ManualClock` in tests.
+The window is fixed when the call is first held, and a later evaluation never extends it:
+
+| Item | What it does |
+|------|--------------|
+| `LlmAgent` | Records the window in the held call's response (`adk_core::confirmation_pending_response_until`, field `expiresAt`) and reads it back on resume with `adk_core::held_call_window(history, call_id)` |
+| `CodeActAgent` | Records it beside the held call's checkpoint in session state (`approvalExpiresAt`) |
+| `CallFacts::with_held_window(at)` | Passes the recorded window to `authorize_tool_call_outcome` for a call that resumes a held one; the window that applies is the earlier of it and the one the policy returns now |
+
+A caller that resumes a held call without passing its recorded window — the graph, AWP and
+realtime governed paths today — applies the window the policy returns on resume, so a policy
+used there keeps it stable itself, for example by deriving it from the call's
+`function_call_id`. `ToolGate::with_clock` reads the time from a `ManualClock` in tests.
+
+> **Important:** never derive the window from the call's arguments: the model writes them, so
+> it could choose its own deadline.
 
 `adk_core::authorize_tool_call_outcome(gate, call, facts)` returns a `ToolGateOutcome`, which
 carries every verdict: `Execute`, `Refuse`, `Pending` (with `expires_at` and `anchor`),
@@ -330,7 +342,8 @@ use adk_core::{
 };
 use std::time::Duration;
 
-/// Holds payments for ten minutes from the call, and waits out a busy speaker.
+/// Holds payments for ten minutes from when the call is first held, and waits out a busy
+/// speaker.
 #[derive(Debug)]
 struct Payments;
 
@@ -348,11 +361,9 @@ impl ToolPolicy for Payments {
         if request.args["speaking"] == true {
             return PolicyVerdict::not_now(Duration::from_secs(2), "the user is speaking");
         }
-        match request.args["placed_at"].as_str().and_then(|at| at.parse::<chrono::DateTime<chrono::Utc>>().ok()) {
-            Some(placed_at) => PolicyVerdict::require_approval("a payment")
-                .expires_at(placed_at + chrono::Duration::minutes(10)),
-            None => PolicyVerdict::return_unmade("say when the payment was placed, as placed_at"),
-        }
+        // The agent records the window with the held call, so a resume keeps this one.
+        PolicyVerdict::require_approval("a payment")
+            .expires_at(chrono::Utc::now() + chrono::Duration::minutes(10))
     }
 }
 ```

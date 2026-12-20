@@ -1837,6 +1837,12 @@ pub struct CallFacts {
     /// Why the call is returned unmade before it is authorized
     /// ([`CallIntent::unmade`](crate::CallIntent::unmade)).
     pub unmade: Option<String>,
+    /// When the approval window of the held call this call resumes closes, as fixed when it
+    /// was first held ([`held_call_window`]). Read only for a call that
+    /// [resumes](GovernedCall::resumes) a held one: the window that applies is the earlier of
+    /// this and the one the policy returns now, so a later evaluation never extends it
+    /// (spec 3.8 V-I3). `None` when the hold had no window or the caller does not know it.
+    pub held_window: Option<DateTime<Utc>>,
 }
 
 impl CallFacts {
@@ -1877,7 +1883,25 @@ impl CallFacts {
             effect_class: Some(tool.effect_class()),
             declared_effect: intent.declared_effect,
             unmade: intent.unmade,
+            held_window: None,
         }
+    }
+
+    /// Sets when the approval window of the held call this call resumes closes, as recorded
+    /// when it was first held.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::CallFacts;
+    ///
+    /// let closes = "2026-12-20T09:05:00Z".parse().unwrap();
+    /// assert_eq!(CallFacts::default().with_held_window(Some(closes)).held_window, Some(closes));
+    /// ```
+    #[must_use]
+    pub fn with_held_window(mut self, held_window: Option<DateTime<Utc>>) -> Self {
+        self.held_window = held_window;
+        self
     }
 
     /// Sets the class of the called tool.
@@ -3264,6 +3288,12 @@ async fn authorize_once(
             });
         }
     };
+    // A resumed call keeps the window fixed when it was first held: a later evaluation can
+    // close it earlier, never extend it (spec 3.8 V-I3).
+    let window = match (window, facts.held_window.filter(|_| resumes.is_some())) {
+        (Some(now), Some(held)) => Some(now.min(held)),
+        (now, held) => now.or(held),
+    };
 
     // The press is the request, never the approval (spec 3.3 §7.4 rule 5): no earlier
     // decision and no handler answers the first authorization of a call a person asked for.
@@ -4618,6 +4648,72 @@ pub const CONFIRMATION_PENDING_STATUS: &str = "confirmation_pending";
 /// ```
 pub fn confirmation_pending_response(reason: impl Into<String>) -> Value {
     serde_json::json!({ "error": reason.into(), "status": CONFIRMATION_PENDING_STATUS })
+}
+
+/// The field of a [`confirmation_pending_response_until`] that records when the held call's
+/// approval window closes, in RFC 3339.
+pub const HELD_WINDOW_FIELD: &str = "expiresAt";
+
+/// Builds the function response for a call held for confirmation whose approval window closes
+/// at `expires_at`, so a later run reads the window fixed when the call was held
+/// ([`held_call_window`]) rather than asking the policy for a new one.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::{confirmation_pending_response_until, is_confirmation_pending};
+///
+/// let closes = "2026-12-20T09:05:00Z".parse().unwrap();
+/// let response = confirmation_pending_response_until("Tool 'pay' requires confirmation", Some(closes));
+/// assert!(is_confirmation_pending(&response));
+/// assert_eq!(response["expiresAt"], "2026-12-20T09:05:00Z");
+/// ```
+pub fn confirmation_pending_response_until(
+    reason: impl Into<String>,
+    expires_at: Option<DateTime<Utc>>,
+) -> Value {
+    let mut response = confirmation_pending_response(reason);
+    if let Some(at) = expires_at {
+        response[HELD_WINDOW_FIELD] =
+            Value::String(at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true));
+    }
+    response
+}
+
+/// When the approval window of the call `call_id` held in `history` closes: the earliest
+/// window any [`confirmation_pending_response_until`] for it recorded, or `None` when none
+/// did. Pass it to [`CallFacts::with_held_window`] when the call resumes.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::{Content, Part, FunctionResponseData, confirmation_pending_response_until, held_call_window};
+///
+/// let closes = "2026-12-20T09:05:00Z".parse().unwrap();
+/// let mut content = Content::new("user");
+/// content.parts.push(Part::FunctionResponse {
+///     function_response: FunctionResponseData::new(
+///         "pay",
+///         confirmation_pending_response_until("held", Some(closes)),
+///     ),
+///     id: Some("call-1".into()),
+///     annotations: None,
+/// });
+/// assert_eq!(held_call_window(&[content], "call-1"), Some(closes));
+/// ```
+pub fn held_call_window(history: &[crate::Content], call_id: &str) -> Option<DateTime<Utc>> {
+    history
+        .iter()
+        .flat_map(|content| content.parts.iter())
+        .filter_map(|part| match part {
+            Part::FunctionResponse { function_response, id: Some(id), .. }
+                if id == call_id && is_confirmation_pending(&function_response.response) =>
+            {
+                function_response.response.get(HELD_WINDOW_FIELD)?.as_str()?.parse().ok()
+            }
+            _ => None,
+        })
+        .min()
 }
 
 /// Returns `true` when `response` is a [`confirmation_pending_response`].
@@ -8288,6 +8384,57 @@ mod tests {
 
     fn window_start() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-12-20T09:00:00Z").unwrap().with_timezone(&Utc)
+    }
+
+    /// E-CORE-2: a resumed call keeps the window fixed when it was held. A policy that sets the
+    /// window from the time it is asked would otherwise reopen it on every resume.
+    #[tokio::test]
+    async fn a_resumed_call_keeps_the_window_fixed_when_it_was_held() {
+        let held_closes = window_start() + chrono::Duration::minutes(5);
+        let later_closes = window_start() + chrono::Duration::hours(2);
+        let policy = Arc::new(Verdicts::new([
+            PolicyVerdict::require_approval("money moves").expires_at(held_closes),
+            PolicyVerdict::require_approval("money moves").expires_at(later_closes),
+        ]));
+        let store = Arc::new(InMemoryApprovalStore::new());
+        let config = RunConfig::builder().tool_policy(policy).approval_store(store.clone()).build();
+        let clock = crate::ManualClock::new(window_start());
+        let gate = gate(&config).with_clock(&clock);
+        let origin = ToolOrigin::new("static", &json!({ "name": "pay" }), None);
+        let pay = || {
+            let mut call = GovernedCall::new("pay", "c1", json!({ "cents": 500 }));
+            call.origin = Some(origin.clone());
+            call
+        };
+        let ToolGateOutcome::Pending { request, reason, expires_at, .. } =
+            authorize_tool_call_outcome(&gate, pay(), CallFacts::default()).await.unwrap()
+        else {
+            panic!("the call waits for a person");
+        };
+        assert_eq!(expires_at, Some(held_closes));
+
+        // The agent records the window with the held call and reads it back on resume.
+        let mut held = Content::new("user");
+        held.parts.push(Part::FunctionResponse {
+            function_response: crate::FunctionResponseData::new(
+                "pay",
+                confirmation_pending_response_until(reason, expires_at),
+            ),
+            id: Some("c1".into()),
+            annotations: None,
+        });
+        let recorded = held_call_window(&[held], "c1");
+        assert_eq!(recorded, Some(held_closes));
+
+        // Approved after the held window closed, inside the one the policy returns now.
+        store.decide(gate.scope(), &request.fingerprint(), ToolApproval::approve()).await.unwrap();
+        clock.advance(Duration::from_secs(10 * 60));
+        let facts = CallFacts::default().with_held_window(recorded);
+        let outcome = authorize_tool_call_outcome(&gate, pay().resuming(request), facts).await;
+        let Ok(ToolGateOutcome::Refuse { reason, .. }) = outcome else {
+            panic!("an approval after the held window closed is a denial: {outcome:?}");
+        };
+        assert!(reason.contains("approval window closed at 2026-12-20T09:05:00Z"), "{reason}");
     }
 
     /// Spec 3.8 V-I3: an approval past the policy's `expires_at` is a denial, on a fake clock;
