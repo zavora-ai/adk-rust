@@ -500,6 +500,39 @@ async fn mistral_large_4_refuses_effort_outside_its_row_under_refuse_before_send
     assert!(server.received_requests().await.unwrap_or_default().is_empty());
 }
 
+/// Mistral shuts Codestral 25.08 down on 2026-12-31; both of its IDs are refused, streamed or
+/// not, with the catalog's replacement and no request sent.
+#[tokio::test]
+async fn mistral_refuses_codestral_before_sending() {
+    let server = MockServer::start().await;
+    for stream in [false, true] {
+        for model in ["codestral-2508", "codestral-latest"] {
+            let client = OpenAICompatible::new(
+                OpenAICompatibleConfig::mistral("test-key", model).with_base_url(server.uri()),
+            )
+            .expect("client should build")
+            .with_retry_config(RetryConfig::disabled());
+            let request = LlmRequest::new(model, vec![Content::new("user").with_text("hi")]);
+
+            let Err(error) = client.generate_content(request, stream).await else {
+                panic!("{model} should be refused");
+            };
+
+            assert_eq!(
+                (error.code, error.message),
+                (
+                    "model.catalog.retired_model",
+                    format!(
+                        "model '{model}' is retired for provider 'mistral'; use 'mistral-small-latest' instead"
+                    ),
+                ),
+                "stream: {stream}"
+            );
+        }
+    }
+    assert!(server.received_requests().await.unwrap_or_default().is_empty());
+}
+
 fn live_client() -> OpenAICompatible {
     let api_key = std::env::var("MISTRAL_API_KEY")
         .expect("MISTRAL_API_KEY must be set for live Mistral tests");
