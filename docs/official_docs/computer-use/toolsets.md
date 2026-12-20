@@ -267,12 +267,26 @@ every action through its own governed path, as it does each member call of Claud
 | `C/0`, `C/1`, ... | The member for each action, below | Performs the action once the governed path authorizes it |
 | `C/screen` | `computer.capture_screen` | Captures the screen, also after the batch stopped |
 
-1. **Safety checks.** The `computer` call asks a person first, as
-   `computer.acknowledge_safety_checks`, a call that always needs confirmation; its arguments
-   are the checks' `code` and `message` and the batch. Only a decision from the run's
-   confirmation handler or approval store acknowledges them; a `tool_approvals` entry does not,
-   and a tool policy can only deny them. A refusal or a held decision fails the `computer` call,
-   which stops the batch; the same call made again runs once a person approves it.
+1. **Safety checks.** A `computer` call with pending safety checks declares that it needs a
+   confirmation decision (`Tool::requires_confirmation`), so the agent's governed path decides
+   it as it decides a tool named in `require_tool_confirmation`: a decision keyed by its call
+   ID, a `tool_approvals` entry, the approval store or the confirmation handler; no reviewer or
+   standing grant answers it, and a tool policy can still deny it. With no decision the call is
+   held: the batch stops, the run ends, as any held call does, and the next run resumes the call
+   once a decision is recorded. The checks are acknowledged only when a person decided
+   (`ConfirmationSource::is_person`, which the tool reads from
+   `ToolContext::confirmation_source`):
+
+   | Decision | Acknowledges the checks |
+   |----------|-------------------------|
+   | Keyed by the call's ID (`tool_confirmation_decisions`) | Yes |
+   | Recorded in the approval store | Yes |
+   | A confirmation handler that declares `asks_a_person` | Yes |
+   | Any other confirmation handler | No |
+   | A `tool_approvals` entry | No |
+
+   A decision that does not acknowledge them fails the `computer` call, which stops the batch.
+   A refusal does the same.
 2. **Each action, in order.** Each action is its own call, governed as any tool call: tool
    policy, confirmations, the decision gate, guardrails, budgets, the kill switch before each
    call, the resource lane and the action ledger, which records each action's call, verdict and
@@ -379,10 +393,6 @@ model. The governed path decides what runs; isolation limits what a mistake can 
 - A desktop `ComputerActuator` that needs no server (X11, macOS, Windows): use
   `McpComputerActuator`, or supply your own actuator.
 - `ComputerUseToolset` members for paths, modified moves and targeted clicks.
-- A held `computer.acknowledge_safety_checks` decision that ends the run: the `computer` call
-  asks inside its own execution, so a held decision fails it, and only a confirmation the agent
-  itself requires would park the run. The decision's source is not visible to the tool, so a
-  confirmation handler's approval counts as a person's.
 - A computer call answered without any screenshot in the session's history — the kill switch
   refused its capture before any earlier call was answered — still fails the next request.
 - The governed arguments of a click name its pixel, not the element it resolves to, and carry

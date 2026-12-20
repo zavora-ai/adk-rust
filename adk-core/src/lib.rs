@@ -377,7 +377,7 @@ pub use event_summarizer::LlmEventSummarizer;
 pub use evidence::{ArtifactLocator, Evidence, ImageEvidence};
 pub use governance::{
     ApprovalScope, ApprovalStore, BUILTIN_TOOLS_WITHHELD_KEY, BuiltinToolGovernor,
-    BuiltinToolWithholding, CONFIRMATION_PENDING_STATUS, CallFacts,
+    BuiltinToolWithholding, CONFIRMATION_PENDING_STATUS, CallFacts, ConfirmationSource,
     DEFAULT_TOOL_CONFIRMATION_TIMEOUT, DRAW_TOOL_NAMES, GOVERNANCE_FROZEN_CODE,
     GOVERNANCE_STALE_CODE, GovernanceControl, GovernanceMirrorConfig, GovernanceWatch,
     GovernedCall, HELD_WINDOW_FIELD, HeldToolCall, InMemoryApprovalStore, NOT_NOW_RETRIES,

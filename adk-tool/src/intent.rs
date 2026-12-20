@@ -424,6 +424,10 @@ impl Tool for IntentTool {
         self.inner.approval_evidence(&self.strip(args.clone()))
     }
 
+    fn requires_confirmation(&self, args: &Value) -> bool {
+        self.inner.requires_confirmation(&self.strip(args.clone()))
+    }
+
     /// The declared `effect`, when intent is on, raised by any the wrapped tool declares; and
     /// a note returning the call unmade when it sets a hidden argument, so the governed path
     /// answers it before the policy is asked.

@@ -1602,6 +1602,45 @@ pub trait ToolConfirmationHandler: std::fmt::Debug + Send + Sync {
         })
     }
 
+    /// Whether every decision this handler returns is a person's, put to them as the call
+    /// waits — a prompt at a console, not a rule or a model.
+    ///
+    /// The governed path reports an approval from a handler that asks a person as
+    /// [`ConfirmationSource::Person`](crate::ConfirmationSource::Person), and from any other
+    /// handler as [`ConfirmationSource::Handler`](crate::ConfirmationSource::Handler). A tool that
+    /// acts only on a person's decision, such as OpenAI's computer tool acknowledging safety
+    /// checks (spec 3.8 V-I11), accepts only the first. The default is `false`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{
+    ///     Result, ToolConfirmationDecision, ToolConfirmationHandler, ToolConfirmationRequest,
+    ///     async_trait,
+    /// };
+    ///
+    /// /// Asks the person at the terminal.
+    /// #[derive(Debug)]
+    /// struct Terminal;
+    ///
+    /// #[async_trait]
+    /// impl ToolConfirmationHandler for Terminal {
+    ///     async fn decide(&self, _request: &ToolConfirmationRequest) -> Result<ToolConfirmationDecision> {
+    ///         // Prompt and read the answer here.
+    ///         Ok(ToolConfirmationDecision::Deny)
+    ///     }
+    ///
+    ///     fn asks_a_person(&self) -> bool {
+    ///         true
+    ///     }
+    /// }
+    ///
+    /// assert!(Terminal.asks_a_person());
+    /// ```
+    fn asks_a_person(&self) -> bool {
+        false
+    }
+
     /// Tells the handler the calls one model turn made, once per turn, before any of them
     /// is dispatched and after the turn's run budget is reserved (spec 3.1 §10 C6, A2).
     ///

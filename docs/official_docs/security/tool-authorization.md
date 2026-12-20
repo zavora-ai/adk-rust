@@ -740,6 +740,39 @@ let context = RequestContext {
 let events = harness.send_requested(&user, &session, "", call, context).await?;
 ```
 
+### Calls a Tool Requires Confirmation For
+
+A tool can require a decision for one call, from its arguments, with
+`Tool::requires_confirmation(&args)`; the default is `false`. `LlmAgent` and `CodeActAgent` add it
+to the call's agent-level requirement, as `require_tool_confirmation` does for a tool name, and
+every wrapper tool forwards it:
+
+- A decision keyed by the call ID, a fingerprint approval, the `ApprovalStore` or the
+  `ToolConfirmationHandler` answers the call; no reviewer, decision gate or standing grant does,
+  and a policy can still deny it.
+- With no decision, the call is held through the normal held-call path: the run ends, and a later
+  run resumes the call with `GovernedCall::resuming` once a decision exists.
+
+The governed path reports what let each executed call run (`ToolGateOutcome::Execute { source, .. }`,
+a `ConfirmationSource`), and both agents hand it to the tool through
+`ToolContext::confirmation_source()`:
+
+| `ConfirmationSource` | What let the call run | `is_person()` |
+|----------------------|-----------------------|---------------|
+| `Policy` | No confirmation was needed; the policy, or no policy, allowed the call | No |
+| `Person` | A decision keyed by the call ID, one recorded in the `ApprovalStore`, or a handler whose `asks_a_person()` is `true` | Yes |
+| `Handler` | Any other `ToolConfirmationHandler` | No |
+| `StandingApproval` | A fingerprint approval in `RunConfig::tool_approvals` | No |
+| `StandingGrant` | A task's standing grant | No |
+| `Reviewer` | The run's `ToolReviewer` | No |
+| `Unrecorded` | An outcome converted from a `ToolAuthorization`, which does not record who decided | No |
+
+`ToolConfirmationHandler::asks_a_person` (default `false`) is how a handler that puts each call to
+a person — a console prompt — says so. A runtime that does not set the source returns `None`, which
+a tool reads as no person's decision. OpenAI's computer tool uses both hooks: a computer call with
+pending safety checks requires confirmation, and acknowledges the checks only on a `Person`
+decision (see [Computer Use](../computer-use/toolsets.md)).
+
 ### Decisions Authorize One Exact Call
 
 A decision applies to one exact call: made by the same agent, to the same tool, with the same
@@ -1828,8 +1861,8 @@ Order of evaluation in `LlmAgent` and `CodeActAgent`:
    8. Decision gate, for a call the policy allows and nothing else holds — its advice can turn
       the call's `Allow` into `RequireApproval`, never the reverse (see
       [Decision Gate](#decision-gate))
-   9. Confirmation, when the agent, the policy or the decision gate requires it, within the
-      policy's approval window (see [Verdicts](#verdicts)) — a call-ID
+   9. Confirmation, when the agent, the tool (`Tool::requires_confirmation`), the policy or the
+      decision gate requires it, within the policy's approval window (see [Verdicts](#verdicts)) — a call-ID
       decision, a fingerprint approval, the `ApprovalStore`, the run's `ToolReviewer` for a call
       the policy holds (see [Model Reviewer](#model-reviewer)), the `ToolConfirmationHandler`,
       or a hold. The harness's handler answers the calls of a change set, and the steps of a
@@ -1844,7 +1877,8 @@ Order of evaluation in `LlmAgent` and `CodeActAgent`:
    starts. It is answered `not run` as in 5.1 (`adk_core::not_run_text`), and its
    begun record is completed as `ActionOutcome::Failed` with that text, so a replay is
    answered `already_failed` with it rather than with an unknown outcome
-7. Tool executes under its timeout — the RBAC (`ProtectedTool`) and scope (`ScopeGuard`) wrappers
+7. Tool executes under its timeout, reading what let it run from
+   `ToolContext::confirmation_source` (see [Calls a Tool Requires Confirmation For](#calls-a-tool-requires-confirmation-for)) — the RBAC (`ProtectedTool`) and scope (`ScopeGuard`) wrappers
    check here, inside `execute()`, so a denial is a tool error: component `Tool`, category
    `Forbidden`, code `tool.permission_denied` (`adk_core::TOOL_PERMISSION_DENIED_CODE`), with
    the missing scopes (`missingScopes`, `requiredScopes`) or the RBAC permission (`permission`)
