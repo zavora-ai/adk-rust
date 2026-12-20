@@ -2830,7 +2830,7 @@ pub const NOT_NOW_WAIT_LIMIT: Duration = Duration::from_secs(60);
 /// | Fact or verdict | Effect |
 /// |-----------------|--------|
 /// | [`CallFacts::unmade`] | The call is returned unmade before the policy is asked |
-/// | [`CallFacts::effect_class`], [`CallFacts::declared_effect`] | Read by the policy ([`PolicyCall`]) and the decision gate ([`GateCall`](crate::GateCall)) |
+/// | [`CallFacts::effect_class`], [`CallFacts::declared_effect`] | Read by the policy ([`PolicyCall`]) and the decision gate ([`GateCall`](crate::GateCall)). A call with a declared class is also put to each without it, and the stricter answer stands, so a declaration only adds restrictions |
 /// | `RequireApproval` with `expires_at` | The window bounds the wait for the confirmation handler; an approval at or after it, or a held call resumed after it, is refused, and the decision recorded for it is spent |
 /// | `NotNow` | The governed path waits `retry_after` (at most [`NOT_NOW_WAIT_LIMIT`]) and asks again, up to [`NOT_NOW_RETRIES`] times, without a model call; the wait ends early on a freeze or an abandoned batch |
 /// | `ReturnUnmade` | The call is not made; a resumed call's decision is spent |
@@ -3126,6 +3126,20 @@ async fn authorize_once(
             let call = crate::GateCall::new(&tool_name, &args)
                 .with_effect(effect)
                 .with_effect_classes(facts.effect_class, facts.declared_effect);
+            // As for the policy, a declaration only adds restrictions: a gate that does not
+            // raise the declared call is asked about the tool's own class too.
+            let own = facts.declared_effect.is_some().then(|| {
+                crate::GateCall::new(&tool_name, &args)
+                    .with_effect(effect)
+                    .with_effect_classes(facts.effect_class, None)
+            });
+            let assess = async {
+                let advice = decision_gate.assess(&call).await?;
+                match &own {
+                    Some(own) if !advice.raises() => decision_gate.assess(own).await,
+                    _ => Ok(advice),
+                }
+            };
             let timeout = decision_gate.timeout();
             // A stalled decision backend must not hold the call past its bound, nor past a
             // freeze, as for a reviewer.
@@ -3137,7 +3151,7 @@ async fn authorize_once(
                         .await?;
                     return Err(refusal);
                 }
-                assessed = tokio::time::timeout(timeout, decision_gate.assess(&call)) => assessed,
+                assessed = tokio::time::timeout(timeout, assess) => assessed,
             };
             match assessed {
                 Ok(Ok(advice)) => advice,
@@ -4028,6 +4042,10 @@ impl AuditedCall<'_, '_> {
     }
 
     /// Asks the run's policy about the call with `args`, passing its origin, ID and classes.
+    ///
+    /// A declaration can only add restrictions (spec 3.8 V-I2): a graver declared class hides
+    /// the tool's own from `effective_effect()`, so a call with a declaration is asked about
+    /// again without it, and the stricter verdict stands.
     async fn evaluate_policy(&self, args: &Value) -> PolicyVerdict {
         let call = PolicyCall {
             origin: self.origin,
@@ -4037,7 +4055,12 @@ impl AuditedCall<'_, '_> {
             declared_effect: self.facts.declared_effect,
             ..PolicyCall::default()
         };
-        evaluate_policy(self.gate, self.tool_name, args, self.effect, call).await
+        let verdict = evaluate_policy(self.gate, self.tool_name, args, self.effect, call).await;
+        if self.facts.declared_effect.is_none() {
+            return verdict;
+        }
+        let own = PolicyCall { declared_effect: None, ..call };
+        verdict.stricter(evaluate_policy(self.gate, self.tool_name, args, self.effect, own).await)
     }
 
     /// Records a call that was not made: returned unmade, or not made now.
@@ -5549,8 +5572,7 @@ mod tests {
         let tracker =
             Arc::new(crate::BudgetTracker::new(crate::RunBudget::new().max_tool_calls(1)));
         tracker.begin_tool_calls(1).unwrap();
-        let mut config = RunConfig::default();
-        config.budget_tracker = Some(tracker);
+        let config = RunConfig { budget_tracker: Some(tracker), ..RunConfig::default() };
         let (mut declarations, tools) = deepseek_hosted_tools();
         let withheld = BuiltinToolGovernor::new()
             .govern(&gate(&config), &mut declarations, &tools)
@@ -8509,9 +8531,13 @@ mod tests {
             .with_declared_effect(Some(crate::EffectClass::Financial));
         let call = || GovernedCall::new("pay", "c1", json!({}));
         authorize_tool_call_outcome(&gate(&config), call(), facts.clone()).await.unwrap();
+        // A declared call is put to the policy with and without its declaration (E-CORE-3).
         assert_eq!(
             policy.classes.lock().unwrap().clone(),
-            [(Some(crate::EffectClass::WriteLocal), Some(crate::EffectClass::Financial))]
+            [
+                (Some(crate::EffectClass::WriteLocal), Some(crate::EffectClass::Financial)),
+                (Some(crate::EffectClass::WriteLocal), None),
+            ]
         );
 
         let outcome =
@@ -8519,7 +8545,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(outcome, ToolGateOutcome::ReturnUnmade { note: "set by a person".into() });
-        assert_eq!(policy.asked(), 1, "the policy was not asked about the unmade call");
+        assert_eq!(policy.asked(), 2, "the policy was not asked about the unmade call");
 
         // With no facts, as `authorize_tool_call` passes, the policy sees no class.
         authorize_tool_call(&gate(&config), call()).await.unwrap();

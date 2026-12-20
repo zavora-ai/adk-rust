@@ -94,8 +94,8 @@ The governed path asks a policy through `ToolPolicy::evaluate_call`, which recei
 |-------|-------|
 | `origin` | The called tool's `ToolOrigin`: `source` (`static` for a tool attached to the agent, `mcp:<toolset>` for one an MCP server publishes, `builtin` for a provider-executed tool declared without a `Tool` of its own, `graph:<agent>` for a governed graph node, `realtime` for a native handler registered on a `RealtimeRunner`) and `declaration_digest`, the SHA-256 of its declaration and annotations. `None` when the call was evaluated without its tool |
 | `function_call_id` | The model's ID for the call. `None` for a [built-in tool](#built-in-tools), which is decided before any call exists |
-| `effect_class` | The called tool's `EffectClass` ([Effect Classes](#effect-classes)). The governed path does not set it yet; `None` reads as `other` |
-| `declared_effect` | The `EffectClass` the model declared for the call. The governed path does not set it yet |
+| `effect_class` | The called tool's `EffectClass` ([Effect Classes](#effect-classes)), set by callers that pass `CallFacts` ([Intent and Hidden Arguments](#intent-and-hidden-arguments)); `None` reads as `other` |
+| `declared_effect` | The `EffectClass` the model declared for the call, set the same way |
 
 The default `evaluate_call` returns `evaluate(request)`, so a policy that implements only
 `evaluate` decides as before. Override `evaluate_call` to bind a decision to the tool's
@@ -163,10 +163,21 @@ prefixed tools of `PrefixedToolset`, forwards its inner tool's class.
 `adk_kernel::drivers::EffectClass` is the same type, so a driver manifest's classes and a tool's
 class compare directly, and a driver's tools report their manifest's class.
 
-A model's declared effect only raises the class. `PolicyCall::effective_effect()` is the graver
-of `effect_class` and `declared_effect`, and `PolicyCall::is_never_auto_allowed()` holds when
-either class is `publish_public` or `financial`, so declaring a graver class never lifts that
-rule from a financial tool.
+A model's declared effect only adds restrictions; it never removes the tool's own class:
+
+| Item | What it reads | Use it for |
+|------|---------------|------------|
+| `PolicyCall::effective_effect()` | The graver of `effect_class` and `declared_effect` | A threshold: `call.effective_effect() >= EffectClass::Delete` |
+| `PolicyCall::has_effect(class)` | Whether the tool's class or the declared class is `class` | A category: hold every `send_external` call |
+| `PolicyCall::is_never_auto_allowed()` | Whether either class is `publish_public` or `financial` | Declaring a graver class never lifts that rule from a financial tool |
+
+A graver declaration hides the tool's own class from `effective_effect()`, so a categorical
+policy written on it would let a model escape it by declaring, say, `delete` for an email. The
+governed path closes that path for every policy: a call with a declared class is put to the
+policy twice, with and without the declaration, and the stricter verdict stands. The decision
+gate is asked the same way when its first answer does not hold the call (`GateCall::has_effect`
+matches a category there). A policy is therefore asked twice for such a call, so a policy that
+counts its evaluations sees both.
 
 ```rust
 use adk_core::{EffectClass, PolicyCall};
@@ -228,11 +239,13 @@ impl ToolPolicy for HoldOutbound {
         request: &ToolPolicyRequest,
         call: &PolicyCall<'_>,
     ) -> PolicyDecision {
-        match call.effective_effect() {
-            EffectClass::SendExternal | EffectClass::PublishPublic | EffectClass::Financial => {
-                PolicyDecision::require_approval("the call has an outbound effect")
-            }
-            _ => self.evaluate(request).await,
+        // `has_effect` reads both the tool's class and the declared one, so declaring another
+        // class never moves a send out of the hold.
+        let outbound = [EffectClass::SendExternal, EffectClass::PublishPublic, EffectClass::Financial];
+        if outbound.into_iter().any(|class| call.has_effect(class)) {
+            PolicyDecision::require_approval("the call has an outbound effect")
+        } else {
+            self.evaluate(request).await
         }
     }
 }

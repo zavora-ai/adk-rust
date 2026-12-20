@@ -626,7 +626,11 @@ async fn a_hidden_argument_returns_the_call_unmade_before_the_policy() {
     );
     assert_eq!(
         *policy.classes.lock().unwrap(),
-        vec![(Some(adk_core::EffectClass::Other), Some(adk_core::EffectClass::PublishPublic))],
+        vec![
+            (Some(adk_core::EffectClass::Other), Some(adk_core::EffectClass::PublishPublic)),
+            // Asked again without the declaration, which only adds restrictions.
+            (Some(adk_core::EffectClass::Other), None),
+        ],
         "the policy was asked about the second call only"
     );
 }

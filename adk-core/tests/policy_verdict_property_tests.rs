@@ -4,6 +4,8 @@
 //!   never make the governed path's outcome weaker than the strictest layer's verdict.
 //! - Property 2 (256 cases): `PolicyVerdict::stricter` and `GateAdvice::apply_verdict` never lower
 //!   a verdict, and combining is order-independent in strength.
+//! - Property 3 (256 cases): a policy that holds a set of effect classes holds every call of a
+//!   class in it, whatever class the model declares.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -129,6 +131,130 @@ proptest! {
         // A closed window never runs the call, nor holds it for a decision that cannot come.
         if strictest.approval_expires_at().is_some_and(|at| at <= chrono::Utc::now()) {
             prop_assert!(matches!(outcome, ToolGateOutcome::Refuse { .. }), "{outcome:?}");
+        }
+    }
+}
+
+/// Holds every call of a class in its set, matching on `effective_effect()` as a policy written
+/// before `PolicyCall::has_effect` does, or on `has_effect`.
+#[derive(Debug)]
+struct HoldsClasses {
+    held: Vec<EffectClass>,
+    by_has_effect: bool,
+}
+
+#[async_trait]
+impl ToolPolicy for HoldsClasses {
+    async fn evaluate(&self, _request: &ToolPolicyRequest) -> PolicyDecision {
+        PolicyDecision::Allow
+    }
+
+    async fn evaluate_verdict(
+        &self,
+        _request: &ToolPolicyRequest,
+        call: &PolicyCall<'_>,
+    ) -> PolicyVerdict {
+        let matched = if self.by_has_effect {
+            self.held.iter().any(|class| call.has_effect(*class))
+        } else {
+            self.held.contains(&call.effective_effect())
+        };
+        if matched { PolicyVerdict::require_approval("held class") } else { PolicyVerdict::Allow }
+    }
+}
+
+/// The governed path's outcome for a call of `class` declared `declared` under `policy`.
+fn categorical_outcome(
+    policy: HoldsClasses,
+    class: EffectClass,
+    declared: Option<EffectClass>,
+) -> ToolGateOutcome {
+    let config = RunConfig::builder().tool_policy(Arc::new(policy)).build();
+    let gate = ToolGate::new(&config, "agent", "inv-1", ApprovalScope::new("app", "u", "s"));
+    let facts = CallFacts::default().with_effect_class(class).with_declared_effect(declared);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime
+        .block_on(authorize_tool_call_outcome(
+            &gate,
+            GovernedCall::new("act", "call-1", json!({})),
+            facts,
+        ))
+        .unwrap()
+}
+
+/// E-CORE-3: the documented `HoldOutbound` policy holds `send_email` however the model
+/// declares it.
+#[test]
+fn a_graver_declaration_does_not_escape_a_categorical_hold() {
+    for declared in [None, Some(EffectClass::Delete), Some(EffectClass::Other)] {
+        let policy = HoldsClasses {
+            held: vec![
+                EffectClass::SendExternal,
+                EffectClass::PublishPublic,
+                EffectClass::Financial,
+            ],
+            by_has_effect: false,
+        };
+        let outcome = categorical_outcome(policy, EffectClass::SendExternal, declared);
+        assert!(matches!(outcome, ToolGateOutcome::Pending { .. }), "{declared:?}: {outcome:?}");
+    }
+}
+
+/// A decision gate that holds sending, matching on `effective_effect()`.
+struct HoldsSending;
+
+#[async_trait]
+impl DecisionGate for HoldsSending {
+    async fn assess(&self, call: &GateCall<'_>) -> Result<GateAdvice> {
+        Ok(if call.effective_effect() == EffectClass::SendExternal {
+            GateAdvice::require_approval("sends outside")
+        } else {
+            GateAdvice::Proceed
+        })
+    }
+}
+
+/// E-CORE-3: a declaration does not escape a decision gate that matches a category either.
+#[test]
+fn a_graver_declaration_does_not_escape_a_categorical_gate() {
+    let config = RunConfig::default();
+    let gate = ToolGate::new(&config, "agent", "inv-1", ApprovalScope::new("app", "u", "s"))
+        .with_decision_gate(&HoldsSending);
+    let facts = CallFacts::default()
+        .with_effect_class(EffectClass::SendExternal)
+        .with_declared_effect(Some(EffectClass::Delete));
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let outcome = runtime
+        .block_on(authorize_tool_call_outcome(
+            &gate,
+            GovernedCall::new("send_email", "call-1", json!({})),
+            facts,
+        ))
+        .unwrap();
+    assert!(matches!(outcome, ToolGateOutcome::Pending { .. }), "{outcome:?}");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// Property 3: a policy that holds a set of classes holds every call of a class in the set,
+    /// whatever the model declares; matched with `has_effect`, it holds the declared class too.
+    #[test]
+    fn a_declaration_never_moves_a_call_out_of_a_held_category(
+        held in proptest::sample::subsequence(EffectClass::ALL.to_vec(), 1..4),
+        class in proptest::sample::select(EffectClass::ALL.to_vec()),
+        declared in proptest::option::of(proptest::sample::select(EffectClass::ALL.to_vec())),
+        by_has_effect in any::<bool>(),
+    ) {
+        let must_hold = held.contains(&class)
+            || (by_has_effect && declared.is_some_and(|declared| held.contains(&declared)));
+        let outcome = categorical_outcome(HoldsClasses { held, by_has_effect }, class, declared);
+        if must_hold {
+            prop_assert!(matches!(outcome, ToolGateOutcome::Pending { .. }), "{outcome:?}");
         }
     }
 }
