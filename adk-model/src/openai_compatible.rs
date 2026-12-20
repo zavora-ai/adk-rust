@@ -892,8 +892,9 @@ pub(crate) fn build_request_json(
 /// The request's level (`RequestOptions::effort`, else `GenerateContentConfig::effort`) reaches
 /// a model with a capability row, checked against it under the request's `EffortPolicy`; a
 /// model without a row ignores it. The client's configured effort applies when the request
-/// sets none. Mistral Large 4 always reasons, so a level outside its row is refused whatever
-/// the policy or its source.
+/// sets none. Mistral Large 4 always reasons and answers a level outside its row with HTTP
+/// 400, so such a level is clamped to the row, or refused under `EffortPolicy::Refuse`,
+/// whatever its source.
 fn mistral_reasoning_effort(
     model: &str,
     configured: Option<OpenAIReasoningEffort>,
@@ -914,17 +915,12 @@ fn mistral_reasoning_effort(
     let Some(level) = level else {
         return Ok(None);
     };
-    if MISTRAL_LARGE_4_MODELS.contains(&model) && !MISTRAL_LARGE_4.accepts_effort(level) {
-        return Err(AdkError::new(
-            ErrorComponent::Model,
-            ErrorCategory::InvalidInput,
-            "model.mistral.reasoning_effort_unsupported",
-            format!(
-                "{model} takes reasoning effort low, medium or high, not {level}; it always reasons, so use low for the least reasoning"
-            ),
-        )
-        .with_provider("mistral"));
-    }
+    let level = if MISTRAL_LARGE_4_MODELS.contains(&model) && !MISTRAL_LARGE_4.accepts_effort(level)
+    {
+        crate::catalog::validate_effort("mistral", model, level, options.effort_policy)?
+    } else {
+        level
+    };
     let level = match requested {
         None => level,
         Some(_) if crate::catalog::capabilities("mistral", model).is_none() => {
@@ -2326,13 +2322,21 @@ mod tests {
         )
         .expect_err("low is not in the row");
         assert_eq!(refused.code, "model.mistral.effort_unsupported");
-        // Large 4 always reasons, so none is refused under either policy.
-        let refused = mistral_body(
+        // Large 4 always reasons: none clamps to low, and is refused under Refuse.
+        let body = mistral_body(
             "mistral-large-4",
             RequestOptions::default().with_effort(EffortLevel::None),
         )
+        .unwrap();
+        assert_eq!(body["reasoning_effort"], "low");
+        let refused = mistral_body(
+            "mistral-large-4",
+            RequestOptions::default()
+                .with_effort(EffortLevel::None)
+                .with_effort_policy(EffortPolicy::Refuse),
+        )
         .expect_err("Large 4 always reasons");
-        assert_eq!(refused.code, "model.mistral.reasoning_effort_unsupported");
+        assert_eq!(refused.code, "model.mistral.effort_unsupported");
     }
 
     /// Spec 3.8 §7.14 item 6: `ServiceTier` becomes `service_tier` and `CachePolicy::key`
@@ -2397,17 +2401,17 @@ mod tests {
     }
 
     #[test]
-    fn mistral_large_4_refuses_effort_levels_it_does_not_take() {
-        for effort in [
-            OpenAIReasoningEffort::None,
-            OpenAIReasoningEffort::Minimal,
-            OpenAIReasoningEffort::XHigh,
-            OpenAIReasoningEffort::Max,
+    fn mistral_large_4_clamps_a_configured_effort_outside_its_row() {
+        for (effort, sent) in [
+            (OpenAIReasoningEffort::None, "low"),
+            (OpenAIReasoningEffort::Minimal, "low"),
+            (OpenAIReasoningEffort::XHigh, "high"),
+            (OpenAIReasoningEffort::Max, "high"),
         ] {
             let request =
                 LlmRequest::new("mistral-large-latest", vec![Content::new("user").with_text("hi")]);
             let cache = SchemaCache::for_adapter(Arc::new(GenericSchemaAdapter));
-            let error = build_request_json(
+            let body = build_request_json(
                 "mistral-large-latest",
                 &request,
                 &Some(effort),
@@ -2420,13 +2424,9 @@ mod tests {
                 &GenericSchemaAdapter,
                 &cache,
             )
-            .expect_err("the level should be refused before sending");
+            .expect("the level is clamped to the row");
 
-            assert_eq!(
-                (error.code, error.category),
-                ("model.mistral.reasoning_effort_unsupported", ErrorCategory::InvalidInput),
-                "{effort:?}"
-            );
+            assert_eq!(body["reasoning_effort"], sent, "{effort:?}");
         }
     }
 

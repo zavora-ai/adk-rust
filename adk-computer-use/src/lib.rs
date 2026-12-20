@@ -89,14 +89,16 @@ pub use eval::{
 pub use graph::{build_reference_graph, build_reference_graph_with_checkpointer};
 #[cfg(feature = "openai-computer")]
 pub use openai::{
-    ElementResolver, OPENAI_COMPUTER_TOOL, OPENAI_SAFETY_CHECKS_TOOL, OpenAIComputerTool,
+    ElementResolver, OPENAI_COMPUTER_TOOL, OPENAI_SAFETY_CHECKS_TOOL, OPENAI_SCREEN_TOOL,
+    OpenAIComputerTool,
 };
 pub use runtime::{
     ComputerUseMcpConfig, ComputerUseMcpRuntime, ComputerUseRuntime, TraceCorrelation,
     VerificationOutcome,
 };
 pub use toolset::{
-    COMPUTER_BATCH_HALT_TEXT, COMPUTER_TOOLSET, ComputerUseMember, ComputerUseToolset,
+    COMPUTER_BATCH_HALT_TEXT, COMPUTER_LANE, COMPUTER_TOOLSET, ComputerUseMember,
+    ComputerUseToolset,
 };
 
 // Wire contracts are re-exported at the crate root for ergonomic access.

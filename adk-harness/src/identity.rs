@@ -232,6 +232,14 @@ impl Tool for PermissionTool {
         self.inner.effect_class()
     }
 
+    fn call_intent(&self, args: &serde_json::Value) -> adk_core::CallIntent {
+        self.inner.call_intent(args)
+    }
+
+    fn resource_lane(&self) -> Option<&str> {
+        self.inner.resource_lane()
+    }
+
     fn egress(&self, args: &serde_json::Value) -> adk_core::egress::ToolEgress {
         self.inner.egress(args)
     }
@@ -616,6 +624,14 @@ impl Tool for CredentialedTool {
         self.inner.effect_class()
     }
 
+    fn call_intent(&self, args: &serde_json::Value) -> adk_core::CallIntent {
+        self.inner.call_intent(args)
+    }
+
+    fn resource_lane(&self) -> Option<&str> {
+        self.inner.resource_lane()
+    }
+
     fn egress(&self, args: &serde_json::Value) -> adk_core::egress::ToolEgress {
         self.inner.egress(args)
     }
@@ -930,6 +946,22 @@ mod tests {
     use super::*;
     use adk_core::ToolOrigin;
     use serde_json::json;
+
+    #[test]
+    fn the_identity_wrappers_forward_call_intent_and_resource_lane() {
+        let declared = PermissionTool {
+            inner: crate::wrapper_conformance::sentinel(),
+            role: PermissionRole::Declare(["files:write"]),
+        };
+        crate::wrapper_conformance::assert_forwards_governance("PermissionTool", &declared);
+        let credentialed = CredentialedTool::new(
+            crate::wrapper_conformance::sentinel(),
+            Arc::new(NoBroker),
+            Vec::new(),
+            Arc::new(CallEnvironment::default()),
+        );
+        crate::wrapper_conformance::assert_forwards_governance("CredentialedTool", &credentialed);
+    }
 
     /// A tool with its own origin, annotations and declaration, as an MCP tool has.
     #[derive(Debug)]

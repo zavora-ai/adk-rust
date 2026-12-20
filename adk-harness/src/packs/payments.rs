@@ -575,6 +575,14 @@ impl Tool for PaymentAuditedTool {
         self.inner.effect_class()
     }
 
+    fn call_intent(&self, args: &serde_json::Value) -> adk_core::CallIntent {
+        self.inner.call_intent(args)
+    }
+
+    fn resource_lane(&self) -> Option<&str> {
+        self.inner.resource_lane()
+    }
+
     fn egress(&self, args: &serde_json::Value) -> adk_core::egress::ToolEgress {
         self.inner.egress(args)
     }
@@ -637,6 +645,18 @@ impl Tool for PaymentAuditedTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_payment_audited_tool_forwards_call_intent_and_resource_lane() {
+        let audited = PaymentAuditedTool {
+            inner: crate::wrapper_conformance::sentinel(),
+            mandate: Arc::new(PaymentMandate::new("m-1", "test", Money::new("USD", 100, 2))),
+            transactions: Arc::new(adk_payments::journal::SessionBackedTransactionStore::new(
+                Arc::new(adk_session::InMemorySessionService::new()),
+            )),
+        };
+        crate::wrapper_conformance::assert_forwards_governance("PaymentAuditedTool", &audited);
+    }
 
     #[test]
     fn the_mandate_line_names_id_limit_and_merchants() {

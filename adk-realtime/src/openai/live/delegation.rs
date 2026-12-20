@@ -1,10 +1,15 @@
 //! Client delegations as governed `Runner` runs.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use adk_core::{AdkIdentity, AppName, Content, SessionId, UserId};
+use adk_core::{
+    ActingConfig, ActingContext, AdkError, AdkIdentity, AppName, Content, ErrorCategory,
+    ErrorComponent, EventStream, RunConfig, SessionId, ToolApproval, ToolConfirmationRequest,
+    UserId,
+};
 use adk_runner::Runner;
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -15,12 +20,15 @@ use super::config::{LiveMessage, LiveRole};
 use super::continuation::TranscriptBuffer;
 use super::events::{LiveContext, LiveDelegation, LiveEvent};
 use super::frames::{DelegationFrame, FrameAssembler};
+use super::responses::acting_config;
 use super::session::LiveSession;
 use super::tokens::{APPEND_TOKEN_LIMIT, estimate_tokens};
 
 /// The longest a delegation waits for the camera frames Live announced with it.
 const FRAME_WAIT: Duration = Duration::from_secs(2);
 const FRAME_POLL: Duration = Duration::from_millis(20);
+/// Held delegations kept for [`DelegationBridge::resume`]; the oldest is dropped past it.
+const HELD_MEMORY: usize = 32;
 
 /// What a [`DelegationHandler`] gets with each delegation.
 #[derive(Clone)]
@@ -30,6 +38,9 @@ pub struct DelegationContext {
     pub session: Arc<LiveSession>,
     /// The conversation so far, oldest first, trimmed as a session seed is.
     pub transcript: Vec<LiveMessage>,
+    /// How many of the last messages of `transcript` no earlier delegation of the bridge
+    /// was given; all of them for the first delegation.
+    pub new_messages: usize,
     /// The task revision the delegation started at.
     pub revision: u64,
     /// The camera frames Live sent with the delegation, in frame order; usually none.
@@ -41,6 +52,7 @@ impl std::fmt::Debug for DelegationContext {
         f.debug_struct("DelegationContext")
             .field("session", &self.session.id())
             .field("transcript", &self.transcript.len())
+            .field("new_messages", &self.new_messages)
             .field("revision", &self.revision)
             .field("frames", &self.frames.len())
             .finish()
@@ -67,16 +79,20 @@ pub trait DelegationHandler: Send + Sync {
 /// Turns each `session.delegation.created` into a governed [`Runner`] run, and the run's
 /// outcome into context appends.
 ///
-/// The run is the runner's root agent acting as its configured principal, so
-/// `authorize_tool_call` decides every tool call as it does in any run. A client
-/// delegation carries no task text: the run's message is the conversation so far, from
-/// a transcript the bridge keeps.
+/// The run is the runner's root agent acting as its configured principal, or as the Live
+/// session's acting agent when [`with_acting_context`](Self::with_acting_context) names it,
+/// so `authorize_tool_call` decides every tool call as it does in any run. A client
+/// delegation carries no task text: the run's message is the conversation, from a
+/// transcript the bridge keeps. The first delegation's message carries the conversation so
+/// far; each later one carries the conversation since the previous delegation, as the
+/// earlier runs' messages are in the ADK session already.
 ///
 /// | During a run | The bridge |
 /// |--------------|------------|
-/// | A tool call is held for approval | Tells Live through `session.thinking.append` that the task waits for approval; the run ends on the hold, and resuming it is the application's ([`Runner`]'s held-call resume) |
-/// | The caller finishes another utterance | Steers it into the run ([`Runner::steer`]); a run past its last safe point returns it unread |
-/// | A newer delegation starts, or [`stop`](Self::stop) is called | Moves the task revision on: the older run's result is discarded, never spoken; `stop` also interrupts the runs |
+/// | A tool call is held for approval | Tells Live through `session.thinking.append` that the task waits for approval and lists the delegation in [`held`](Self::held); the Live delegation stays open. [`resume`](Self::resume) runs the runner's held-call path with the decision and speaks the result to the delegation |
+/// | The caller finishes another utterance | Steers it into the newest run ([`Runner::steer`]); a message the run returns unread reaches the next delegation, whose message carries the conversation since the previous one |
+/// | Another delegation starts | Runs alongside; every run's result is spoken to its own delegation |
+/// | [`stop`](Self::stop) is called | Moves the task revision on: results of the runs in flight are discarded, never spoken; held delegations are dropped and the runs interrupted |
 /// | The run ends with an answer | Sends it as one commentary append, cut to 500 estimated tokens, to the current session ([`LiveSession::append_result`]) and keeps it in the transcript |
 /// | The run fails | Tells Live through `session.thinking.append`, without the error's text |
 /// | Live announces camera frames with the delegation (`video_frame_count`) | Waits up to two seconds for them and passes those that arrived to the run as image parts after the conversation; the run starts without them otherwise |
@@ -119,6 +135,27 @@ pub struct DelegationBridge {
     revision: AtomicU64,
     running: AtomicUsize,
     frames: Mutex<FrameAssembler>,
+    /// Transcript messages given to a delegation so far; changed under the transcript lock.
+    told: AtomicUsize,
+    held: Mutex<VecDeque<Held>>,
+    acting: Option<ActingConfig>,
+}
+
+/// A delegation whose run holds tool calls for approval. Its Live delegation stays open
+/// until [`DelegationBridge::resume`] speaks the result.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct HeldDelegation {
+    /// The Live delegation.
+    pub delegation_id: String,
+    /// The calls held, each naming the agent that made it.
+    pub requests: Vec<ToolConfirmationRequest>,
+}
+
+/// A held delegation and the session that delegated it.
+struct Held {
+    delegation: HeldDelegation,
+    session: Arc<LiveSession>,
 }
 
 impl std::fmt::Debug for DelegationBridge {
@@ -161,7 +198,19 @@ impl DelegationBridge {
             revision: AtomicU64::new(0),
             running: AtomicUsize::new(0),
             frames: Mutex::new(FrameAssembler::new()),
+            told: AtomicUsize::new(0),
+            held: Mutex::new(VecDeque::new()),
+            acting: None,
         })
+    }
+
+    /// Runs delegations as `acting`, the Live session's acting agent: the runner's root
+    /// agent acts as `acting.agent`, for its subject and delegation chain, so every receipt,
+    /// ledger entry and held call names it.
+    #[must_use]
+    pub fn with_acting_context(mut self, acting: ActingContext) -> Self {
+        self.acting = Some(acting_config(self.runner.root_agent_name(), acting));
+        self
     }
 
     /// Starts from a saved transcript, such as the one of a session this bridge served
@@ -219,14 +268,24 @@ impl DelegationBridge {
     pub async fn observe(self: &Arc<Self>, live: &Arc<LiveSession>, event: &LiveEvent) {
         match event {
             LiveEvent::DelegationCreated { delegation, .. } if delegation.target == "client" => {
-                let revision = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
-                let transcript = self.transcript().seed();
+                let revision = self.revision();
+                let (transcript, new_messages) = {
+                    let buffer = self.transcript.lock().unwrap_or_else(PoisonError::into_inner);
+                    let total = buffer.messages().len();
+                    // The last message may still be growing, so the next delegation gets it
+                    // again.
+                    let told = self.told.swap(total.saturating_sub(1), Ordering::SeqCst);
+                    let transcript = buffer.seed();
+                    let new_messages = total.saturating_sub(told).min(transcript.len());
+                    (transcript, new_messages)
+                };
                 let session = live.clone();
                 let bridge = Arc::clone(self);
                 let delegation = delegation.clone();
                 tokio::spawn(async move {
                     let frames = bridge.frames_for(&delegation).await;
-                    let context = DelegationContext { session, transcript, revision, frames };
+                    let context =
+                        DelegationContext { session, transcript, new_messages, revision, frames };
                     let id = delegation.id.clone();
                     if let Err(error) = bridge.on_delegation(delegation, context).await {
                         tracing::warn!(delegation.id = %id, error.code = %error.code, "gpt-live delegation failed");
@@ -258,10 +317,12 @@ impl DelegationBridge {
         }
     }
 
-    /// Stops every delegated run in flight: the runs are interrupted and whatever they
-    /// still produce is discarded. Returns whether a run was interrupted.
+    /// Stops every delegated run in flight: the runs are interrupted, whatever they still
+    /// produce is discarded, and held delegations are dropped. Returns whether a run was
+    /// interrupted.
     pub fn stop(&self) -> bool {
         self.revision.fetch_add(1, Ordering::SeqCst);
+        self.held.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.runner.interrupt_identity(
             self.identity.app_name.as_ref(),
             self.identity.user_id.as_ref(),
@@ -288,69 +349,147 @@ impl DelegationBridge {
         self.frames.lock().unwrap_or_else(PoisonError::into_inner).take(&delegation.id)
     }
 
-    /// The session results go to: the latest attached, else the one that delegated.
-    fn session_for(&self, context: &DelegationContext) -> Arc<LiveSession> {
+    /// The delegations whose runs hold tool calls for approval, oldest first.
+    pub fn held(&self) -> Vec<HeldDelegation> {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|held| held.delegation.clone())
+            .collect()
+    }
+
+    /// Decides the calls the delegation `delegation_id` holds and finishes it: the run is
+    /// resumed through the runner's held-call path with `approval` for each held call, so no
+    /// call is authorized as a new one, and its result is spoken to the delegation as one
+    /// commentary append. The caller's utterances are steered into the resumed run, and a
+    /// call it holds again lists the delegation in [`held`](Self::held) again.
+    ///
+    /// # Errors
+    ///
+    /// `realtime.openai_live.no_held_delegation` when the delegation holds nothing, such as
+    /// one already resumed or dropped by [`stop`](Self::stop); otherwise the run's own
+    /// failure, after Live was told.
+    pub async fn resume(
+        self: &Arc<Self>,
+        delegation_id: &str,
+        approval: ToolApproval,
+    ) -> adk_core::Result<()> {
+        let held = {
+            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            held.iter()
+                .position(|held| held.delegation.delegation_id == delegation_id)
+                .and_then(|index| held.remove(index))
+        };
+        let Some(held) = held else {
+            return Err(AdkError::new(
+                ErrorComponent::Realtime,
+                ErrorCategory::NotFound,
+                "realtime.openai_live.no_held_delegation",
+                format!(
+                    "the delegation '{delegation_id}' holds no tool call; list the held ones with \
+                     DelegationBridge::held"
+                ),
+            ));
+        };
+        let mut config = self.run_config();
+        for request in &held.delegation.requests {
+            config.tool_approvals.insert(request.fingerprint(), approval.clone());
+        }
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let _running = Running(&self.running);
+        let revision = self.revision();
+        let started = self
+            .runner
+            .run_with_config(
+                self.identity.user_id.clone(),
+                self.identity.session_id.clone(),
+                Content::new("user").with_text(""),
+                Some(config),
+            )
+            .await;
+        self.finish(delegation_id, &held.session, revision, started).await
+    }
+
+    /// The configuration of every run the bridge starts.
+    fn run_config(&self) -> RunConfig {
+        let mut config = self.runner.run_config().clone();
+        if let Some(acting) = &self.acting {
+            config.acting = acting.clone();
+        }
+        config
+    }
+
+    /// The session results go to: the latest attached, else `origin`, the one that
+    /// delegated.
+    fn session_for(&self, origin: &Arc<LiveSession>) -> Arc<LiveSession> {
         self.current
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-            .unwrap_or_else(|| context.session.clone())
+            .unwrap_or_else(|| origin.clone())
     }
 
     fn is_current(&self, revision: u64) -> bool {
         self.revision.load(Ordering::SeqCst) == revision
     }
-}
 
-#[async_trait]
-impl DelegationHandler for DelegationBridge {
-    async fn on_delegation(
-        &self,
-        delegation: LiveDelegation,
-        context: DelegationContext,
-    ) -> adk_core::Result<()> {
-        self.running.fetch_add(1, Ordering::SeqCst);
-        let _running = Running(&self.running);
-        let mut task = Content::new("user").with_text(task_prompt(&context.transcript));
-        if !context.frames.is_empty() {
-            task.parts.push(adk_core::Part::text_part(
-                "Camera frames Live took for this task, oldest first:",
-            ));
-            task.parts.extend(context.frames.iter().map(DelegationFrame::to_part));
+    /// Keeps `delegation` for [`resume`](Self::resume), replacing an earlier hold of it.
+    fn hold(&self, delegation: HeldDelegation, session: Arc<LiveSession>) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.retain(|held| held.delegation.delegation_id != delegation.delegation_id);
+        if held.len() == HELD_MEMORY
+            && let Some(dropped) = held.pop_front()
+        {
+            tracing::warn!(
+                delegation.id = %dropped.delegation.delegation_id,
+                "too many held gpt-live delegations; the oldest can no longer be resumed"
+            );
         }
-        let started = self
-            .runner
-            .run(self.identity.user_id.clone(), self.identity.session_id.clone(), task)
-            .await;
+        held.push_back(Held { delegation, session });
+    }
+
+    /// Reads a run of the delegation `delegation_id` to its end and reports its outcome to
+    /// Live: a hold as waiting for approval, an answer as one commentary append, a failure
+    /// as such. Nothing is reported once the task revision has moved past `revision`.
+    async fn finish(
+        &self,
+        delegation_id: &str,
+        origin: &Arc<LiveSession>,
+        revision: u64,
+        started: adk_core::Result<EventStream>,
+    ) -> adk_core::Result<()> {
         let mut events = match started {
             Ok(events) => events,
             Err(error) => {
-                self.report_failure(&delegation, &context).await;
+                self.report_failure(delegation_id, origin, revision).await;
                 return Err(error);
             }
         };
         let mut answer = String::new();
-        let mut held = false;
+        let mut held = Vec::new();
         while let Some(event) = events.next().await {
             let event = match event {
                 Ok(event) => event,
                 Err(error) => {
-                    self.report_failure(&delegation, &context).await;
+                    self.report_failure(delegation_id, origin, revision).await;
                     return Err(error);
                 }
             };
             if let Some(request) = &event.actions.tool_confirmation {
-                held = true;
-                if self.is_current(context.revision) {
+                if self.is_current(revision) {
                     let pending = format!(
                         "The {} step of this task is waiting for approval. Tell the caller it needs approval before it can finish.",
                         request.tool_name
                     );
-                    let live = self.session_for(&context);
+                    let live = self.session_for(origin);
                     let _ = live
-                        .append_context(LiveContext::Thinking, &pending, Some(&delegation.id))
+                        .append_context(LiveContext::Thinking, &pending, Some(delegation_id))
                         .await;
                 }
+                held.push(request.clone());
+                // The event's text is the confirmation notice, not the task's answer.
+                continue;
             }
             if event.author != "user"
                 && event.is_final_response()
@@ -363,22 +502,26 @@ impl DelegationHandler for DelegationBridge {
                 }
             }
         }
-        if !self.is_current(context.revision) {
-            tracing::debug!(delegation.id = %delegation.id, "stale gpt-live delegation result discarded");
+        if !self.is_current(revision) {
+            tracing::debug!(delegation.id = %delegation_id, "stale gpt-live delegation result discarded");
+            return Ok(());
+        }
+        if !held.is_empty() {
+            let delegation =
+                HeldDelegation { delegation_id: delegation_id.to_string(), requests: held };
+            self.hold(delegation, origin.clone());
             return Ok(());
         }
         let answer = answer.trim();
         if answer.is_empty() {
-            if !held {
-                let live = self.session_for(&context);
-                let _ = live
-                    .append_context(
-                        LiveContext::Thinking,
-                        "The task finished without an answer. Tell the caller and offer to try again.",
-                        Some(&delegation.id),
-                    )
-                    .await;
-            }
+            let live = self.session_for(origin);
+            let _ = live
+                .append_context(
+                    LiveContext::Thinking,
+                    "The task finished without an answer. Tell the caller and offer to try again.",
+                    Some(delegation_id),
+                )
+                .await;
             return Ok(());
         }
         let answer = fit_append(answer);
@@ -386,41 +529,77 @@ impl DelegationHandler for DelegationBridge {
             LiveRole::Developer,
             format!("Result of a delegated task: {answer}"),
         ));
-        let live = self.session_for(&context);
-        live.append_result(&delegation.id, &answer).await.map(drop).map_err(|error| {
-            adk_core::AdkError::new(
-                adk_core::ErrorComponent::Realtime,
-                adk_core::ErrorCategory::Unavailable,
+        let live = self.session_for(origin);
+        live.append_result(delegation_id, &answer).await.map(drop).map_err(|error| {
+            AdkError::new(
+                ErrorComponent::Realtime,
+                ErrorCategory::Unavailable,
                 "realtime.openai_live.result_undelivered",
                 format!("the delegated result could not be sent to GPT-Live ({})", error.kind()),
             )
         })
     }
-}
 
-impl DelegationBridge {
-    async fn report_failure(&self, delegation: &LiveDelegation, context: &DelegationContext) {
-        if self.is_current(context.revision) {
-            let live = self.session_for(context);
+    async fn report_failure(&self, delegation_id: &str, origin: &Arc<LiveSession>, revision: u64) {
+        if self.is_current(revision) {
+            let live = self.session_for(origin);
             let _ = live
                 .append_context(
                     LiveContext::Thinking,
                     "The task failed. Tell the caller and offer to try again.",
-                    Some(&delegation.id),
+                    Some(delegation_id),
                 )
                 .await;
         }
     }
 }
 
-/// The run's message: the conversation, since a client delegation carries no task text.
-fn task_prompt(transcript: &[LiveMessage]) -> String {
-    let mut prompt = String::from(
+#[async_trait]
+impl DelegationHandler for DelegationBridge {
+    async fn on_delegation(
+        &self,
+        delegation: LiveDelegation,
+        context: DelegationContext,
+    ) -> adk_core::Result<()> {
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let _running = Running(&self.running);
+        let mut task =
+            Content::new("user").with_text(task_prompt(&context.transcript, context.new_messages));
+        if !context.frames.is_empty() {
+            task.parts.push(adk_core::Part::text_part(
+                "Camera frames Live took for this task, oldest first:",
+            ));
+            task.parts.extend(context.frames.iter().map(DelegationFrame::to_part));
+        }
+        let started = self
+            .runner
+            .run_with_config(
+                self.identity.user_id.clone(),
+                self.identity.session_id.clone(),
+                task,
+                Some(self.run_config()),
+            )
+            .await;
+        self.finish(&delegation.id, &context.session, context.revision, started).await
+    }
+}
+
+/// The run's message: the conversation, since a client delegation carries no task text. Only
+/// the last `new_messages` of `transcript` are sent when an earlier delegation saw the rest.
+fn task_prompt(transcript: &[LiveMessage], new_messages: usize) -> String {
+    let earlier = transcript.len().saturating_sub(new_messages);
+    let mut prompt = String::from(if earlier == 0 {
         "The voice assistant delegated a task to you. The delegation carries no task text: work out \
          what the caller wants from the conversation below, whose last line can be cut off, and do \
-         it. Answer with a short, verified result the assistant can say aloud.\n\nConversation:\n",
-    );
-    for message in transcript {
+         it. Answer with a short, verified result the assistant can say aloud.\n\nConversation:\n"
+    } else {
+        "The voice assistant delegated another task to you. The delegation carries no task text: \
+         work out what the caller wants now from the conversation since the previous task, below, \
+         whose last line can be cut off, and do it; the earlier conversation is in this session's \
+         history. Answer with a short, verified result the assistant can say aloud.\n\n\
+         Conversation since the previous task:\n"
+    });
+    for message in &transcript[earlier..] {
         let speaker = match message.role {
             LiveRole::User => "caller",
             LiveRole::Assistant => "assistant",
@@ -463,7 +642,7 @@ fn fit_append(text: &str) -> String {
 mod tests {
     use std::collections::HashMap;
 
-    use adk_core::{Agent, Event, EventStream, InvocationContext, ToolConfirmationRequest};
+    use adk_core::{Agent, Event, InvocationContext};
     use adk_session::{CreateRequest, InMemorySessionService, SessionService};
     use serde_json::json;
     use tokio::sync::Notify;
@@ -698,6 +877,307 @@ mod tests {
         server.await.unwrap();
         let heard = heard.lock().unwrap().clone();
         assert!(heard[0].ends_with("oldest first:[image image/jpeg 5 bytes]"), "{heard:?}");
+    }
+
+    #[tokio::test]
+    async fn parallel_delegations_each_speak_their_result() {
+        let release = Arc::new(Notify::new());
+        let (url, server) = mock(|mut peer, _| async move {
+            started(&mut peer).await;
+            delegate(&mut peer).await;
+            reply(
+                &mut peer,
+                json!({"type": "session.delegation.created", "offset_ms": 20,
+                "delegation": {"id": "del_2", "type": "delegation", "target": "client"}}),
+            )
+            .await;
+            let mut spoken = Vec::new();
+            for _ in 0..2 {
+                let result = receive(&mut peer).await;
+                assert_eq!(result["type"], "session.commentary.append");
+                spoken.push(result["delegation_id"].as_str().unwrap().to_string());
+            }
+            spoken.sort();
+            assert_eq!(spoken, ["del_1", "del_2"]);
+            reply(&mut peer, json!({"type": "session.closed", "reason": "close_requested"})).await;
+        })
+        .await;
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let orders = Orders {
+            reply: "Order 7 shipped Monday.",
+            hold: false,
+            release: Some(release.clone()),
+            heard: heard.clone(),
+        };
+        let bridge = bridge(runner(orders).await);
+        let live = Arc::new(client(&url).connect(LiveConfig::new("Track orders.")).await.unwrap());
+        let follower = bridge.attach(live.clone());
+        let reader = tokio::spawn(read(live));
+        // Both runs are in flight before either finishes.
+        while heard.lock().unwrap().len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        release.notify_waiters();
+        reader.await.unwrap();
+        follower.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_later_delegation_carries_only_the_conversation_since_the_previous_one() {
+        let (url, server) = mock(|mut peer, _| async move {
+            started(&mut peer).await;
+            delegate(&mut peer).await;
+            assert_eq!(receive(&mut peer).await["type"], "session.commentary.append");
+            for (kind, delta) in [
+                ("session.input_transcript.delta", "And order 8?"),
+                ("session.output_transcript.delta", "Checking."),
+            ] {
+                reply(
+                    &mut peer,
+                    json!({"type": kind, "event_id": "t", "delta": delta, "start_ms": 0, "end_ms": 1}),
+                )
+                .await;
+            }
+            reply(&mut peer, json!({"type": "session.delegation.created", "offset_ms": 30,
+                "delegation": {"id": "del_2", "type": "delegation", "target": "client"}}))
+            .await;
+            assert_eq!(receive(&mut peer).await["type"], "session.commentary.append");
+            reply(&mut peer, json!({"type": "session.closed", "reason": "close_requested"})).await;
+        })
+        .await;
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let orders = Orders { reply: "Shipped.", hold: false, release: None, heard: heard.clone() };
+        let bridge = bridge(runner(orders).await);
+        let live = Arc::new(client(&url).connect(LiveConfig::new("Track orders.")).await.unwrap());
+        let follower = bridge.attach(live.clone());
+        read(live).await;
+        follower.await.unwrap();
+        server.await.unwrap();
+        let heard = heard.lock().unwrap().clone();
+        assert!(heard[0].contains("caller: Where is order 7?"), "{heard:?}");
+        assert!(heard[1].contains("since the previous task"), "{heard:?}");
+        assert!(heard[1].contains("caller: And order 8?\nassistant: Checking.\n"), "{heard:?}");
+        assert!(!heard[1].contains("Where is order 7?"), "{heard:?}");
+    }
+
+    /// A model that calls `move_meeting` once, then answers, recording every request.
+    struct Calendar {
+        requests: Arc<Mutex<Vec<adk_core::LlmRequest>>>,
+    }
+
+    #[async_trait]
+    impl adk_core::Llm for Calendar {
+        fn name(&self) -> &str {
+            "calendar-model"
+        }
+
+        async fn generate_content(
+            &self,
+            request: adk_core::LlmRequest,
+            _stream: bool,
+        ) -> adk_core::Result<adk_core::LlmResponseStream> {
+            let first = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(request);
+                requests.len() == 1
+            };
+            let content = if first {
+                Content {
+                    role: "model".to_string(),
+                    parts: vec![adk_core::Part::FunctionCall {
+                        name: "move_meeting".to_string(),
+                        args: json!({"from": "15:00", "to": "16:00"}),
+                        id: Some("call_1".to_string()),
+                        thought_signature: None,
+                    }],
+                }
+            } else {
+                Content::new("model").with_text("Moved your 3 pm to 4:30 pm.")
+            };
+            let response = adk_core::LlmResponse::new(content);
+            Ok(Box::pin(futures::stream::iter(vec![Ok(response)])))
+        }
+    }
+
+    /// A calendar tool that waits for `release` once it has started.
+    struct MoveMeeting {
+        calls: Arc<Mutex<Vec<serde_json::Value>>>,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl adk_core::Tool for MoveMeeting {
+        fn name(&self) -> &str {
+            "move_meeting"
+        }
+
+        fn description(&self) -> &str {
+            "Moves a meeting."
+        }
+
+        async fn execute(
+            &self,
+            _ctx: Arc<dyn adk_core::ToolContext>,
+            args: serde_json::Value,
+        ) -> adk_core::Result<serde_json::Value> {
+            self.calls.lock().unwrap().push(args);
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(json!({"moved": true}))
+        }
+    }
+
+    /// Spec 3.8 scenario S2, recorded: the delegated run carries the session's acting agent;
+    /// the calendar call is held, Live hears it waits for approval, and the delegation stays
+    /// open; the approval resumes the held call, a barge-in during the resumed run reaches
+    /// `Runner::steer`, and the result reaches Live as one commentary append.
+    #[tokio::test]
+    async fn a_held_delegation_resumes_on_approval_and_its_result_is_spoken() {
+        use adk_agent::LlmAgentBuilder;
+        use adk_core::{AgentId, AgentPrincipal};
+
+        let (tool_started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (started_signal, release_signal) = (tool_started.clone(), release.clone());
+        let (url, server) = mock(|mut peer, _| async move {
+            started(&mut peer).await;
+            for (kind, delta) in [
+                ("session.input_transcript.delta", "Move my 3 pm to 4."),
+                ("session.output_transcript.delta", "On it."),
+            ] {
+                reply(
+                    &mut peer,
+                    json!({"type": kind, "event_id": "t", "delta": delta, "start_ms": 0, "end_ms": 1}),
+                )
+                .await;
+            }
+            reply(&mut peer, json!({"type": "session.delegation.created", "offset_ms": 10,
+                "delegation": {"id": "del_1", "type": "delegation", "target": "client"}}))
+            .await;
+            let pending = receive(&mut peer).await;
+            assert_eq!(
+                (pending["type"].as_str(), pending["delegation_id"].as_str()),
+                (Some("session.thinking.append"), Some("del_1"))
+            );
+            assert!(pending["content"].as_str().unwrap().contains("move_meeting step"));
+            // The caller barges in while the approved call runs.
+            started_signal.notified().await;
+            for (kind, delta) in [
+                ("session.input_transcript.delta", "Actually, make it 4:30."),
+                ("session.output_transcript.delta", "Sure."),
+            ] {
+                reply(
+                    &mut peer,
+                    json!({"type": kind, "event_id": "t", "delta": delta, "start_ms": 0, "end_ms": 1}),
+                )
+                .await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            release_signal.notify_one();
+            // The confirmation notice is never spoken; the resumed result is.
+            let result = receive(&mut peer).await;
+            assert_eq!(
+                (
+                    result["type"].as_str(),
+                    result["delegation_id"].as_str(),
+                    result["content"].as_str()
+                ),
+                (
+                    Some("session.commentary.append"),
+                    Some("del_1"),
+                    Some("Moved your 3 pm to 4:30 pm.")
+                )
+            );
+            assert!(estimate_tokens(result["content"].as_str().unwrap()) <= APPEND_TOKEN_LIMIT);
+            reply(&mut peer, json!({"type": "session.closed", "reason": "close_requested"})).await;
+        })
+        .await;
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let agent = LlmAgentBuilder::new("desk")
+            .model(Arc::new(Calendar { requests: requests.clone() }))
+            .tool(Arc::new(MoveMeeting { calls: calls.clone(), started: tool_started, release }))
+            .build()
+            .unwrap();
+        let sessions = Arc::new(InMemorySessionService::new());
+        sessions
+            .create(CreateRequest {
+                app_name: "desk".into(),
+                user_id: "caller".into(),
+                session_id: Some("call-1".into()),
+                state: HashMap::new(),
+            })
+            .await
+            .unwrap();
+        let policy = adk_core::DeclarativePolicy::builder()
+            .require_approval("move_meeting", "calendar changes need a person")
+            .build();
+        let runner = Arc::new(
+            Runner::builder()
+                .app_name("desk")
+                .agent(Arc::new(agent) as Arc<dyn Agent>)
+                .session_service(sessions as Arc<dyn SessionService>)
+                .tool_policy(Arc::new(policy))
+                .build()
+                .unwrap(),
+        );
+        let voice = AgentPrincipal::new(AgentId::new("desk-voice").unwrap());
+        let user = UserId::try_from("caller".to_string()).unwrap();
+        let session = SessionId::try_from("call-1".to_string()).unwrap();
+        let bridge = Arc::new(
+            DelegationBridge::new(runner, user, session)
+                .unwrap()
+                .with_acting_context(ActingContext::new(voice)),
+        );
+        let live =
+            Arc::new(client(&url).connect(LiveConfig::new("Keep my calendar.")).await.unwrap());
+        let follower = bridge.attach(live.clone());
+        let reader = tokio::spawn(read(live));
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while bridge.held().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the calendar call is held");
+        let held = bridge.held();
+        assert_eq!(held[0].delegation_id, "del_1");
+        let request = &held[0].requests[0];
+        assert_eq!(request.tool_name, "move_meeting");
+        let acting = request.acting.as_deref().map(|acting| acting.agent.id.as_str());
+        assert_eq!(acting, Some("desk-voice"));
+        assert!(calls.lock().unwrap().is_empty(), "a held call does not run");
+
+        let unknown = bridge.resume("del_9", ToolApproval::approve()).await;
+        assert!(
+            matches!(unknown, Err(error) if error.code == "realtime.openai_live.no_held_delegation")
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            bridge.resume("del_1", ToolApproval::approve()),
+        )
+        .await
+        .expect("the resumed run finishes")
+        .unwrap();
+        assert!(bridge.held().is_empty());
+
+        reader.await.unwrap();
+        follower.await.unwrap();
+        server.await.unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1, "the approved call runs once");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let steered = requests[1].contents.iter().any(|content| {
+            content
+                .parts
+                .iter()
+                .filter_map(adk_core::Part::text)
+                .any(|text| text.contains("make it 4:30"))
+        });
+        assert!(steered, "the barge-in reaches the resumed run's next model call");
     }
 
     #[test]

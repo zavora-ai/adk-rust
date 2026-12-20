@@ -115,3 +115,17 @@ async fn list_get_and_delete_read_the_answers() {
     let invalid = client.get("../user/balance").await.unwrap_err();
     assert_eq!(invalid.code, "model.deepseek.invalid_file_id");
 }
+
+#[tokio::test]
+async fn an_oversized_answer_is_refused_instead_of_read_whole() {
+    let server = MockServer::start().await;
+    let oversized =
+        format!("{{\"object\":\"list\",\"data\":[],\"pad\":\"{}\"}}", "x".repeat(17 << 20));
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(oversized, "application/json"))
+        .mount(&server)
+        .await;
+    let error = files(&server).list().await.unwrap_err();
+    assert_eq!(error.code, "model.deepseek.response_too_large");
+}

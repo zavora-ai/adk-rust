@@ -1,4 +1,14 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Reads a missing or `null` descriptive field as its default, so a Skill whose label or
+/// timestamps the API leaves empty still parses.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
 
 /// A skill object of the beta Skills API shape, which the deprecated `create_skill`,
 /// `get_skill`, `update_skill` and `list_skills` methods return; [`Skill`] is the generally
@@ -42,21 +52,27 @@ pub struct SkillObject {
 pub struct Skill {
     /// Unique skill identifier.
     pub id: String,
-    /// ISO 8601 timestamp of creation.
+    /// ISO 8601 timestamp of creation; empty when the API sends none.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub created_at: String,
-    /// ISO 8601 timestamp of the last update.
+    /// ISO 8601 timestamp of the last update; empty when the API sends none.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub updated_at: String,
     /// Single-line label, at most 255 characters; taken from the SKILL.md frontmatter `name`
-    /// when none was given at creation. Not unique.
+    /// when none was given at creation. Not unique; empty when the API sends none.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub display_name: String,
-    /// The newest version, which `latest` references resolve to.
+    /// The newest version, which `latest` references resolve to; empty when the API sends
+    /// none.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub latest_version_id: String,
-    /// Where the Skill comes from.
+    /// Where the Skill comes from; an empty type when the API sends none.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub source: SkillSource,
 }
 
 /// Where a [`Skill`] comes from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SkillSource {
     /// `custom` (the workspace's own), `anthropic`, `anthropic_example` or `plugin`.
@@ -88,9 +104,11 @@ pub struct SkillVersion {
     /// Unique version identifier; it addresses the version in paths and pins it in
     /// references.
     pub id: String,
-    /// ISO 8601 timestamp of creation.
+    /// ISO 8601 timestamp of creation; empty when the API sends none.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub created_at: String,
-    /// The description in the upload's SKILL.md.
+    /// The description in the upload's SKILL.md; empty when the API sends none.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub description: String,
     /// The Skill's immutable kebab-case slug, also the top-level directory of its files.
     pub name: String,
@@ -229,5 +247,34 @@ mod tests {
                 skill_id: "skill_01JAbcdefghijklmnopqrstuvw".to_string(),
             }]
         );
+    }
+
+    #[test]
+    fn a_skill_with_null_descriptive_fields_still_parses() {
+        let skill: Skill = serde_json::from_value(serde_json::json!({
+            "id": "skill_01",
+            "type": "skill",
+            "created_at": null,
+            "display_name": null,
+            "latest_version_id": null,
+            "source": null
+        }))
+        .unwrap();
+        assert_eq!(
+            skill,
+            Skill {
+                id: "skill_01".to_string(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                display_name: String::new(),
+                latest_version_id: String::new(),
+                source: SkillSource::default(),
+            }
+        );
+        let version: SkillVersion = serde_json::from_value(serde_json::json!({
+            "id": "skillver_01", "description": null, "name": "writer", "skill_id": "skill_01"
+        }))
+        .unwrap();
+        assert_eq!((version.description.as_str(), version.name.as_str()), ("", "writer"));
     }
 }

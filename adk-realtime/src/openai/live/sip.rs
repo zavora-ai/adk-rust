@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::config::{LiveAudioFormat, LiveConfig};
 use super::events::{LiveSessionInfo, sanitize};
 use super::realtime::OpenAILiveModel;
-use super::rest::check_resource_id;
+use super::rest::{check_resource_id, created_session, field_names, session_ids_in};
 use super::session::{LiveSession, LiveSessions};
 use crate::config::RealtimeConfig;
 use crate::error::{RealtimeError, Result};
@@ -313,7 +313,9 @@ impl LiveSessions {
     /// [`RealtimeError::ConfigError`] for a target that is not a `tel:` E.164 number, an
     /// invalid trunk or configuration, checked before sending; as
     /// [`create_webrtc`](Self::create_webrtc) otherwise, and
-    /// [`RealtimeError::MessageError`] when Live's reply names no session.
+    /// [`RealtimeError::MessageError`] when Live's reply names no session where expected
+    /// (`session.id`, `session`, `id` or `session_id`), after hanging up every session ID found
+    /// elsewhere in it, so a placed call is not left ringing.
     pub async fn create_sip(
         &self,
         to: &CallTarget,
@@ -343,16 +345,23 @@ impl LiveSessions {
                 return Err(error);
             }
         };
-        let session: LiveSessionInfo =
-            serde_json::from_value(created["session"].clone()).unwrap_or_default();
-        if check_resource_id("session ID", &session.id).is_err() {
-            tracing::warn!(
-                "gpt-live placed a call but its reply names no session; it cannot be hung up from here"
+        let Some(session) = created_session(&created) else {
+            // The call rings anyway, so any session ID the reply carries is hung up.
+            let found = session_ids_in(&created);
+            tracing::error!(
+                reply.fields = ?field_names(&created),
+                sessions.found = found.len(),
+                "gpt-live placed a call but its reply names no session where expected; hanging up what it carries"
             );
+            for session_id in &found {
+                if let Err(error) = self.hang_up_call(session_id).await {
+                    tracing::error!(call.id = %session_id, error = %error, "the placed call could not be hung up");
+                }
+            }
             return Err(RealtimeError::protocol(
-                "GPT-Live placed the call but its reply names no session",
+                "GPT-Live placed the call but its reply names no session; any session ID it carried was hung up",
             ));
-        }
+        };
         tracing::info!(call.provider = LIVE_SIP_PROVIDER, call.id = %session.id, "gpt-live call ringing");
         Ok(session)
     }
@@ -435,6 +444,15 @@ impl CallControl for LiveSipCall {
 
 /// GPT-Live answers an inbound call with the configuration [`live_config`](Self::live_config)
 /// makes of the agent's [`RealtimeConfig`].
+///
+/// The call it returns has no sideband, so nothing yet meters it, serves its delegations or
+/// ends it on a freeze. Attach a [`LiveSideband`](super::LiveSideband) to the call ID with
+/// [`with_config`](super::LiveSideband::with_config) and
+/// [`with_meter`](super::LiveSideband::with_meter), keep reading it, serve client delegations
+/// with a [`DelegationBridge`](super::DelegationBridge) — the default delegation, so without
+/// one Live waits on every delegation — and hold
+/// [`hang_up_on_freeze`](crate::telephony::hang_up_on_freeze) for the call. Give the call the
+/// sideband with [`LiveSipCall::with_sideband`] for DTMF.
 #[async_trait]
 impl CallAnswerer for OpenAILiveModel {
     async fn answer(
@@ -809,5 +827,45 @@ mod tests {
             ]
         );
         tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+    }
+
+    /// The outbound reply's session is read from `session.id`, a top-level `id` or
+    /// `session_id`; a reply naming none where expected hangs up every session ID it carries,
+    /// so the placed call is not left ringing.
+    #[tokio::test]
+    async fn an_outbound_call_without_a_readable_session_is_hung_up() {
+        let placed = |body: Value| async move {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/live/sessions"))
+                .respond_with(ResponseTemplate::new(201).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/v1/live/sessions/live_lost1/hangup"))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+            let to = CallTarget::phone("+14155550123").unwrap();
+            let result = sessions(&server).create_sip(&to, &trunk(), &LiveConfig::new("x")).await;
+            let hangups = server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.url.path().ends_with("/hangup"))
+                .count();
+            (result, hangups)
+        };
+        let (top_level, hangups) = placed(json!({"id": "live_out2", "status": "ringing"})).await;
+        assert_eq!((top_level.unwrap().id, hangups), ("live_out2".to_string(), 0));
+        let (named, _) = placed(json!({"session_id": "live_out3"})).await;
+        assert_eq!(named.unwrap().id, "live_out3");
+        let (lost, hangups) =
+            placed(json!({"call": {"session": {"ref": "live_lost1"}}, "session": {"id": ""}}))
+                .await;
+        assert!(matches!(lost, Err(RealtimeError::MessageError(_))), "{lost:?}");
+        assert_eq!(hangups, 1);
     }
 }
