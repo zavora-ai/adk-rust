@@ -85,7 +85,7 @@ async fn stdio_driver() {
 
 #[test]
 fn every_effect_class_maps_to_a_trusted_external_class_by_the_manifest() {
-    for class in EffectClass::ALL {
+    for &class in EffectClass::ALL {
         let kind = driver_tool_kind(class);
         let effect = if class == EffectClass::Read {
             ToolEffect::ReadOnly

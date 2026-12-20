@@ -73,6 +73,10 @@ pub enum UsageUnit {
 
 impl UsageUnit {
     /// Every unit, in declaration order.
+    ///
+    /// The array's type names the unit count, and it shipped in 3.0, so a unit can join it
+    /// only in a major release: a new unit (such as live-session standby time) changes the
+    /// type of `ALL`, which breaks a caller that names it.
     pub const ALL: [UsageUnit; 9] = [
         Self::InputTokens,
         Self::OutputTokens,

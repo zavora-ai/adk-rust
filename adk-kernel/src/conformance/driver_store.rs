@@ -116,7 +116,7 @@ fn full_record(id: &str, sandbox: DriverSandbox, isolation: DriverIsolation) -> 
             access.allow_network = false;
             access
         });
-    for (index, class) in EffectClass::ALL.into_iter().enumerate() {
+    for (index, &class) in EffectClass::ALL.iter().enumerate() {
         manifest = manifest.with_tool(format!("tool_{index}_{class}"), class);
     }
     manifest.data_classes = vec!["email".into(), "contacts".into()];
