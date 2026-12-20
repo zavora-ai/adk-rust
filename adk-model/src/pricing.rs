@@ -138,7 +138,7 @@ use std::sync::LazyLock;
 
 /// Date the standard catalog's rates were last verified against the vendors'
 /// published price lists.
-pub const PRICING_EFFECTIVE_DATE: &str = "2026-11-17";
+pub const PRICING_EFFECTIVE_DATE: &str = "2026-12-19";
 
 /// The vendor whose published list price a [`ModelPrice`] carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -272,10 +272,7 @@ impl BuiltinToolFee {
         let canonical = canonical_model_id(model);
         self.models.iter().any(|pattern| match pattern.strip_suffix('*') {
             Some(prefix) => canonical.starts_with(prefix),
-            None => {
-                canonical == *pattern
-                    || canonical.strip_prefix(pattern.as_str()).is_some_and(is_version_suffix)
-            }
+            None => canonical == *pattern || is_snapshot_of(&canonical, pattern),
         })
     }
 
@@ -695,6 +692,9 @@ impl DurationRates {
 /// let context = PriceContext::new().with_served_tier("priority").with_regional_processing();
 /// assert_eq!(context.tier, Some(PriceTier::Priority));
 /// assert!(context.regional);
+///
+/// // A tier no rate card prices leaves the call unpriced rather than priced as standard.
+/// assert!(PriceContext::new().with_served_tier("scale").unpriced_tier);
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[non_exhaustive]
@@ -707,6 +707,10 @@ pub struct PriceContext {
     pub regional: bool,
     /// When the call was served; `None` is now.
     pub at: Option<DateTime<Utc>>,
+    /// Whether the provider reported serving a tier [`PriceTier::from_served`] does not
+    /// recognise, such as OpenAI's legacy `scale`: no rate card prices it, so the call is
+    /// unpriced.
+    pub unpriced_tier: bool,
 }
 
 impl PriceContext {
@@ -723,11 +727,12 @@ impl PriceContext {
 
     /// Prices the call at the tier a provider reported serving
     /// ([`Receipt::tier_served`]); a value [`PriceTier::from_served`] does not recognise
-    /// prices at the standard tier.
+    /// leaves the call unpriced ([`unpriced_tier`](Self::unpriced_tier)).
     pub fn with_served_tier(mut self, served: &str) -> Self {
         self.tier = PriceTier::from_served(served);
-        if self.tier.is_none() {
-            tracing::debug!(service_tier = %served, "unrecognised served tier; priced as standard");
+        self.unpriced_tier = self.tier.is_none();
+        if self.unpriced_tier {
+            tracing::warn!(service_tier = %served, "unrecognised served tier; the call is unpriced");
         }
         self
     }
@@ -750,11 +755,14 @@ impl PriceContext {
         self
     }
 
+    /// Whether the tier served is the standard one.
+    pub(crate) fn is_standard_tier(&self) -> bool {
+        matches!(self.tier, None | Some(PriceTier::Standard)) && !self.unpriced_tier
+    }
+
     /// Whether the context is the standard tier with no window or uplift.
     fn is_standard(&self) -> bool {
-        matches!(self.tier, None | Some(PriceTier::Standard))
-            && self.background.is_none()
-            && !self.regional
+        self.is_standard_tier() && self.background.is_none() && !self.regional
     }
 }
 
@@ -1030,6 +1038,9 @@ impl RateCard {
 
     /// The multiplier `context` applies to the standard rates at `at`.
     fn factor(&self, context: &PriceContext, at: DateTime<Utc>, discounted: bool) -> Option<f64> {
+        if context.unpriced_tier {
+            return None;
+        }
         let tier = context.tier.unwrap_or(PriceTier::Standard);
         let mut factor = self.tier_multiplier(tier, at.date_naive())?;
         if let Some(window) = context.background {
@@ -1215,8 +1226,7 @@ impl PricingCatalog {
             .iter()
             .filter(|card| {
                 let model = card.standard.model.as_str();
-                let matches = canonical == model
-                    || canonical.strip_prefix(model).is_some_and(is_version_suffix);
+                let matches = canonical == model || is_snapshot_of(&canonical, model);
                 let serves = match (card.provider.as_deref(), provider) {
                     (Some(only), Some(provider)) => only == provider,
                     (Some(_), None) => false,
@@ -1333,9 +1343,7 @@ impl PricingCatalog {
         let candidate =
             candidates.clone().find(|price| price.model == canonical).or_else(|| {
                 candidates
-                    .filter(|price| {
-                        canonical.strip_prefix(price.model.as_str()).is_some_and(is_version_suffix)
-                    })
+                    .filter(|price| is_snapshot_of(&canonical, &price.model))
                     .max_by_key(|price| price.model.len())
             })?;
         match provider {
@@ -1507,9 +1515,7 @@ impl PricingCatalog {
             self.prices.iter().find(|price| price.model == canonical).or_else(|| {
                 self.prices
                     .iter()
-                    .filter(|price| {
-                        canonical.strip_prefix(price.model.as_str()).is_some_and(is_version_suffix)
-                    })
+                    .filter(|price| is_snapshot_of(&canonical, &price.model))
                     .max_by_key(|price| price.model.len())
             })?;
         match provider {
@@ -1586,6 +1592,14 @@ impl PricingCatalog {
                 (card.vendor(), today.max(next))
             }
             None => {
+                // Only a rate card prices a tier above the standard rate; a discount tier is
+                // bounded by the standard rate.
+                if matches!(
+                    requested_tier(request),
+                    Some(PriceTier::Priority | PriceTier::Ultrafast)
+                ) {
+                    return None;
+                }
                 let price = self.lookup(provider, model)?;
                 let output = max_output_tokens.or(price.max_output_tokens)?;
                 let prompt = request_input_token_bound(request)?;
@@ -2036,6 +2050,27 @@ fn canonical_model_id(model: &str) -> String {
         id = id.replace('.', "-");
     }
     id
+}
+
+/// Whether `canonical` is a snapshot of `model`: `model` followed by a version suffix. A
+/// Mistral `-YYMM` suffix names a separate release with its own price, so it is never a
+/// snapshot: the retired `mistral-large-2411` is not Mistral Large 4.
+fn is_snapshot_of(canonical: &str, model: &str) -> bool {
+    const MISTRAL_FAMILIES: [&str; 8] = [
+        "mistral-",
+        "codestral",
+        "magistral-",
+        "devstral-",
+        "ministral-",
+        "pixtral-",
+        "voxtral-",
+        "open-mistral",
+    ];
+    canonical.strip_prefix(model).is_some_and(|rest| {
+        is_version_suffix(rest)
+            && !(MISTRAL_FAMILIES.iter().any(|family| model.starts_with(family))
+                && rest.bytes().skip(1).all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// A dated or revision suffix: `-20250929`, `-2025-04-14`, `-001` or `-latest`.
@@ -2699,18 +2734,29 @@ fn standard_rate_cards(prices: &[ModelPrice]) -> Vec<RateCard> {
         card("gemini-helium", &|card: RateCard| {
             card.with_tier(Priority, 1.8).with_tier(Flex, 0.5).with_tier(Batch, 0.5)
         }),
+        // Flex is 50% off on 3.8 Flash, 3.6 Flash and 3.5 Flash-Lite (/docs/flex-inference).
+        // Priority is "+75–100%" with no per-model figure, and batch is published for Gemini 4
+        // only, so both stay unpriced on these cards.
+        card("gemini-3.8-flash", &|card: RateCard| card.with_tier(Flex, 0.5)),
+        card("gemini-3.6-flash", &|card: RateCard| card.with_tier(Flex, 0.5)),
+        card("gemini-3.5-flash-lite", &|card: RateCard| card.with_tier(Flex, 0.5)),
         // https://platform.claude.com/docs/en/about-claude/pricing, retrieved 2026-12-18:
         // `speed: "fast"` bills Opus 5.5 at $8/$40 and Fable 5.2 at $16/$80, twice the
-        // standard rates; Message Batches bill 50%. Fast-mode cache rates are not published;
-        // the card scales them with the base rates.
+        // standard rates; Message Batches bill 50%; `inference_geo: "us"` bills 1.1× on Claude
+        // 4.6 and later. Fast-mode cache rates are not published; the card scales them with the
+        // base rates.
         card("claude-opus-5-5", &|card: RateCard| {
-            card.with_tier(Priority, 2.0).with_tier(Batch, 0.5)
+            card.with_tier(Priority, 2.0).with_tier(Batch, 0.5).with_regional_uplift(1.1)
         }),
         card("claude-fable-5-2", &|card: RateCard| {
-            card.with_tier(Priority, 2.0).with_tier(Batch, 0.5)
+            card.with_tier(Priority, 2.0).with_tier(Batch, 0.5).with_regional_uplift(1.1)
         }),
-        card("claude-sonnet-5-5", &|card: RateCard| card.with_tier(Batch, 0.5)),
-        card("claude-haiku-5-5", &|card: RateCard| card.with_tier(Batch, 0.5)),
+        card("claude-sonnet-5-5", &|card: RateCard| {
+            card.with_tier(Batch, 0.5).with_regional_uplift(1.1)
+        }),
+        card("claude-haiku-5-5", &|card: RateCard| {
+            card.with_tier(Batch, 0.5).with_regional_uplift(1.1)
+        }),
     ]
     .into_iter()
     .flatten()
@@ -3151,6 +3197,16 @@ mod tests {
     }
 
     #[test]
+    fn the_rates_are_verified_no_earlier_than_the_catalog() {
+        let date = |value: &str| NaiveDate::parse_from_str(value, "%Y-%m-%d").unwrap();
+        assert!(
+            date(PRICING_EFFECTIVE_DATE) >= date(crate::catalog::CATALOG_AS_OF),
+            "PRICING_EFFECTIVE_DATE {PRICING_EFFECTIVE_DATE} predates the catalog's {}",
+            crate::catalog::CATALOG_AS_OF
+        );
+    }
+
+    #[test]
     fn dated_aliases_resolve_and_unlisted_releases_do_not() {
         let catalog = PricingCatalog::standard();
         for (provider, model, expected) in [
@@ -3184,6 +3240,10 @@ mod tests {
             );
         }
         for (provider, model) in [
+            // Retired Mistral releases are not the current model behind their family alias.
+            ("mistral", "mistral-large-2411"),
+            ("mistral", "mistral-large-2407"),
+            ("mistral", "mistral-small-2402"),
             ("anthropic", "claude-opus-4-9"),
             ("openai", "gpt-5-turbo"),
             ("openai", "gpt-image-2"),
@@ -4390,5 +4450,115 @@ mod tests {
                 .max_cost_micro_usd(Some("gemini-decisions"), "gemini-decision-2", &request, None)
                 .is_some()
         );
+        // gpt-4.1 has no rate card: a priority request cannot be bounded at the standard rate,
+        // and a discount tier is bounded by it.
+        let cardless = |namespace: &str, tier: &str| {
+            let mut request = with_tier(namespace, tier);
+            request.model = "gpt-4.1".to_string();
+            catalog.max_cost_micro_usd(Some("openai"), "gpt-4.1", &request, Some(1_000))
+        };
+        assert_eq!(cardless("openai", "priority"), None);
+        assert_eq!(cardless("adk", "ultrafast"), None);
+        assert_eq!(cardless("openai", "flex"), cardless("openai", "default"));
+        assert!(cardless("openai", "default").is_some());
+    }
+
+    #[test]
+    fn an_unrecognised_or_unpriced_served_tier_leaves_the_call_unpriced() {
+        let catalog = PricingCatalog::standard();
+        let usage = UsageMetadata {
+            prompt_token_count: 100_000,
+            candidates_token_count: 10_000,
+            ..Default::default()
+        };
+        let cost = |model: &str, served: &str| {
+            catalog.cost_usd_with(
+                Some("openai"),
+                model,
+                &usage,
+                &PriceContext::new().with_served_tier(served),
+            )
+        };
+        assert!(cost("gpt-6.3-astra", "default").is_some());
+        // OpenAI's legacy `scale` is on no card, so it is not priced as standard.
+        assert_eq!(cost("gpt-6.3-astra", "scale"), None);
+        // gpt-4.1 has no card, so only its standard tier is priced.
+        assert_eq!(cost("gpt-4.1", "priority"), None);
+        let receipt = Receipt::new("gpt-6.3-astra", "sha256:00")
+            .with_provider("openai")
+            .with_tier_served("scale")
+            .with_usage(ModalityUsage::from(&usage));
+        assert_eq!(catalog.receipt_cost_micro_usd(&receipt), None);
+    }
+
+    #[test]
+    fn the_cost_of_a_response_is_left_unset_for_a_tier_the_catalog_does_not_price() {
+        let response = |model: &str, tier: &str| {
+            let mut response = adk_core::LlmResponse {
+                usage_metadata: Some(UsageMetadata {
+                    prompt_token_count: 100_000,
+                    candidates_token_count: 10_000,
+                    ..Default::default()
+                }),
+                provider_metadata: Some(serde_json::json!({"openai": {"service_tier": tier}})),
+                ..Default::default()
+            };
+            crate::usage_tracking::attribute_and_price(&mut response, "openai", model);
+            response.usage_metadata.and_then(|usage| usage.cost)
+        };
+        assert!(response("gpt-4.1", "default").is_some());
+        assert_eq!(response("gpt-4.1", "priority"), None);
+        assert_eq!(response("gpt-6.3-astra", "scale"), None);
+        let standard = response("gpt-6.3-astra", "default").unwrap();
+        let priority = response("gpt-6.3-astra", "priority").unwrap();
+        assert!((priority - 2.0 * standard).abs() < 1e-9, "{priority} vs {standard}");
+    }
+
+    #[test]
+    fn gemini_flash_cards_price_flex_and_leave_priority_and_batch_unpriced() {
+        let catalog = PricingCatalog::standard();
+        let usage = UsageMetadata {
+            prompt_token_count: 1_000_000,
+            candidates_token_count: 100_000,
+            ..Default::default()
+        };
+        let at = DateTime::parse_from_rfc3339("2026-12-20T12:00:00Z").unwrap().to_utc();
+        for model in ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"] {
+            let cost = |tier: PriceTier| {
+                catalog.cost_usd_with(
+                    Some("gemini"),
+                    model,
+                    &usage,
+                    &PriceContext::new().with_tier(tier).priced_at(at),
+                )
+            };
+            let standard = cost(PriceTier::Standard).unwrap();
+            assert!((cost(PriceTier::Flex).unwrap() - standard / 2.0).abs() < 1e-9, "{model}");
+            assert_eq!(
+                (cost(PriceTier::Priority), cost(PriceTier::Batch)),
+                (None, None),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_us_inference_is_priced_at_the_regional_uplift() {
+        let catalog = PricingCatalog::standard();
+        let usage = UsageMetadata {
+            prompt_token_count: 1_000_000,
+            candidates_token_count: 100_000,
+            ..Default::default()
+        };
+        for model in
+            ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5"]
+        {
+            let cost = |context: PriceContext| {
+                catalog.cost_usd_with(Some("anthropic"), model, &usage, &context).unwrap()
+            };
+            let standard = cost(PriceContext::new());
+            let us = cost(PriceContext::new().with_regional_processing());
+            assert!((us - standard * 1.1).abs() < 1e-9, "{model}: {us} vs {standard}");
+        }
     }
 }
