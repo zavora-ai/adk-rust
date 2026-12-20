@@ -333,6 +333,7 @@ Available features:
 - `vision-local`: `vision` plus the on-device backends on ONNX Runtime and Candle (in no tier)
 - `surface`: Agent surfaces, `adk_rust::surface`: the engine and the web home (in no tier)
 - `openai-live`: OpenAI GPT-Live, `adk_rust::realtime::openai::live`: sessions, delegation into governed runs, browser video and SIP (Experimental, in no tier)
+- `gemini-live-interactions`: Gemini Live Interactions, `adk_rust::realtime::gemini::interactions`: `gemini-live-1` as a stateful interaction with session metering (Experimental, in no tier)
 
 `adk-rust/Cargo.toml` lists every feature.
 

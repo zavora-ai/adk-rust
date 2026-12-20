@@ -49,7 +49,7 @@ achievable reduction is the advertised surface, not the feature count.
 |---|---:|---|---|
 | tier | 7 | — | `minimal` (default), `standard`, `enterprise`, `full`, `gemini-agent-platform{,-full}` |
 | capability | 54 | — | `agents`, `models`, `tools`, `server`, `runner`, `eval`, … |
-| choose-one | 27 | — | providers, database backends, realtime transports; `mistralrs` links `adk-mistralrs`, in-process local inference (spec 3.1 §8.4); `openai-live` forwards `adk-realtime/openai-live`, GPT-Live (spec 3.8 §7.7), which links `adk-runner` and the telephony traits beside the OpenAI WebSocket transport, Experimental and in no tier |
+| choose-one | 28 | — | providers, database backends, realtime transports; `mistralrs` links `adk-mistralrs`, in-process local inference (spec 3.1 §8.4); `openai-live` forwards `adk-realtime/openai-live`, GPT-Live (spec 3.8 §7.7), which links `adk-runner` and the telephony traits beside the OpenAI WebSocket transport, Experimental and in no tier; `gemini-live-interactions` forwards `adk-realtime/gemini-interactions`, `gemini-live-1` over the Live Interactions API (issue #1622), which links reqwest beside the Gemini WebSocket transport, Experimental and in no tier |
 | cli | 7 | `cli` | `cli` compiles DeepSeek and Groq, which share its reqwest stack; `cli-mistralrs` links `adk-mistralrs` through the CLI (spec 3.1 §8.1) |
 | action | 4 | `action` / `action-full` | `action` includes the database and email placeholders, `action-http` the RSS node |
 | media | 10 | `audio` / `audio-onnx` | `audio-onnx` compiles every ONNX speech model on one `ort` runtime |

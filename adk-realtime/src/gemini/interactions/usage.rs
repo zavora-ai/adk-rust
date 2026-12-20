@@ -16,8 +16,10 @@ use super::wire::{ModalityTokens, WireUsage};
 /// ```rust
 /// use adk_realtime::gemini::interactions::InteractionUsage;
 ///
-/// let earlier = InteractionUsage { input_text: 100, output_audio: 40, ..Default::default() };
-/// let later = InteractionUsage { input_text: 250, output_audio: 90, ..Default::default() };
+/// let mut earlier = InteractionUsage::default();
+/// earlier.output_audio = 40;
+/// let mut later = earlier;
+/// later.output_audio = 90;
 /// assert_eq!(later.saturating_sub(&earlier).output_audio, 50);
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,13 +195,9 @@ impl InteractionUsage {
 /// use adk_realtime::gemini::interactions::{InteractionUsage, InteractionsPricing};
 ///
 /// let pricing = InteractionsPricing::gemini_live_1();
-/// let usage = InteractionUsage {
-///     input_text: 1_000_000,
-///     input_total: 1_000_000,
-///     output_audio: 1_000_000,
-///     output_total: 1_000_000,
-///     ..Default::default()
-/// };
+/// let mut usage = InteractionUsage::default();
+/// (usage.input_text, usage.input_total) = (1_000_000, 1_000_000);
+/// (usage.output_audio, usage.output_total) = (1_000_000, 1_000_000);
 /// // $0.75 of text input and $12.00 of audio output.
 /// assert_eq!(pricing.cost_micro_usd(&usage), 12_750_000);
 /// ```

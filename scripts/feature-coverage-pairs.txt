@@ -126,6 +126,9 @@
 1 adk-rust decisions
 # GPT-Live (spec 3.8 §7.7): `adk_rust::realtime::openai::live`, Experimental and in no tier.
 1 adk-rust openai-live
+# Gemini Live Interactions (issue #1622): `adk_rust::realtime::gemini::interactions`,
+# Experimental and in no tier.
+1 adk-rust gemini-live-interactions
 
 # adk-server (shard 3), adk-kernel (2), adk-cli (5, 8 and 10) and adk-surface (9).
 # The background run store and its persistence are behind `background`; nothing compiled
@@ -384,6 +387,9 @@
 1 adk-realtime openai-live
 # The Gemini Live session: setup, usage reports, the audio stream end on commit.
 1 adk-realtime gemini
+# Gemini Live Interactions: create, attach, tools through the governed path, barge-in, both
+# cancel spellings and session metering against wiremock and a local socket.
+1 adk-realtime gemini-interactions
 # Phone calls: the call-control tools alone, and OpenAI Realtime SIP's signed webhooks, call
 # control (wiremock) and call-attached session, with a simulated call through the governed path.
 1 adk-realtime telephony
