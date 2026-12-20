@@ -78,7 +78,7 @@ that cannot be fetched is `AudioError::ModelDownload { model_id, message }`.
 
 | Provider | Feature | Model | `transcribe_stream` | Credentials |
 |----------|---------|-------|---------------------|-------------|
-| `GeminiStt` | `stt` | `gemini-3.8-flash`; `with_model` sets another | `AudioError::Stt`; live audio goes through the Gemini Live API in `adk-realtime` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
+| `GeminiStt` | `stt` | `gemini-helium`; `with_model` sets another | `AudioError::Stt`; live audio goes through the Gemini Live API in `adk-realtime` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
 | `DeepgramStt` | `stt` | `nova-3`; on the stream, `SttOptions::model_hint` sets another | A WebSocket that takes 16 kHz mono PCM16: `Partial` for interim results, `Final` per finalised segment, `SpeechStarted` and `SpeechEnded` from voice activity, `Usage` from the closing metadata | `DEEPGRAM_API_KEY` |
 | `MuseStt` | `muse` | `muse-voice-transcribe-1.0` | Meta's realtime WebSocket: `Started`, cumulative `Partial`s, one `Final` per turn, `SpeechStarted` and `SpeechEnded`, `Speaker` with diarization, `Progress`, `Usage`; a session lasts at most 60 minutes | `META_API_KEY` or `MODEL_API_KEY` |
 | `WhisperApiStt` | `stt` | `whisper-1` | `AudioError::Stt` | `OPENAI_API_KEY` |

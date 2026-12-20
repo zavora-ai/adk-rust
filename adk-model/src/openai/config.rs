@@ -308,7 +308,7 @@ pub enum ReasoningSummary {
 /// ```rust,ignore
 /// use adk_model::openai::{OpenAIResponsesConfig, ReasoningEffort, ReasoningSummary};
 ///
-/// let config = OpenAIResponsesConfig::new("sk-...", "o3")
+/// let config = OpenAIResponsesConfig::new("sk-...", "gpt-6.2-sol")
 ///     .with_reasoning_effort(ReasoningEffort::High)
 ///     .with_reasoning_summary(ReasoningSummary::Concise);
 /// ```
@@ -320,7 +320,7 @@ pub struct OpenAIResponsesConfig {
     /// yields an empty key.
     #[serde(skip_serializing, default)]
     pub api_key: String,
-    /// Model name (e.g., "o3", "o4-mini", "gpt-4.1").
+    /// Model name (e.g., "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna").
     pub model: String,
     /// Optional organization ID.
     #[serde(skip_serializing_if = "Option::is_none")]

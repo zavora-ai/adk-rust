@@ -1208,6 +1208,12 @@ async fn compact(
 `previous_response_id`. Its response holds the window's model turn, the compaction ID in
 `provider_metadata["openai"]["compaction_id"]`, and the pass's usage.
 
+> **Note:** porting from 3.0 — `compact_response` put an ID in
+> `provider_metadata["openai"]["response_id"]`, and 3.1 leaves that key unset. The compaction
+> ID is not a response ID, so code that chained the next request's `previous_response_id` from
+> `response_id` sends the returned window as the next request's history instead, as
+> `compact_history` callers do.
+
 | Outcome | Result |
 |---------|--------|
 | The stored conversation does not exist | `model.openai_responses.compaction_not_found`, `NotFound` |

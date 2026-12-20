@@ -17,7 +17,8 @@ use wiremock::{
     matchers::{method, path},
 };
 
-/// One item of each of the 35 types a Responses history can hold.
+/// 35 Responses history items covering 33 item types: `message` appears three times, as the
+/// user, developer and assistant roles.
 const ITEMS: &str = include_str!("fixtures/openai/responses-35-items.json");
 
 /// Item types the client projects onto its own parts; the fixture's `shell_call_output` (in
@@ -152,6 +153,9 @@ fn opaque_payloads(parts: &[Part]) -> Vec<Value> {
 async fn every_item_type_decodes_and_unknown_items_stay_opaque() {
     let items = items();
     assert_eq!(items.len(), 35);
+    let types: std::collections::BTreeSet<&str> =
+        items.iter().map(|item| item["type"].as_str().unwrap()).collect();
+    assert_eq!(types.len(), 33);
     let expected = opaque_items();
     assert_eq!(expected.len(), 21);
     for responses in [

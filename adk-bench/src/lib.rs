@@ -4,8 +4,9 @@
 //! real LLM APIs.
 //!
 //! [`BenchRunner`] wraps the model in [`InstrumentedLlm`], which sends a deterministic
-//! configuration (temperature 0, `top_p` 1.0, seed 42) and records each call's timing, so the
-//! framework's per-turn overhead is the total turn time minus the LLM round trip.
+//! configuration (temperature 0, `top_p` 1.0, seed 42, less the sampling parameters the model's
+//! capability row refuses or ignores) and records each call's timing, so the framework's per-turn
+//! overhead is the total turn time minus the LLM round trip.
 //! [`ExternalRunner`] benchmarks other frameworks as subprocesses that speak the External
 //! Benchmark Protocol, a single JSON object on stdout.
 //!

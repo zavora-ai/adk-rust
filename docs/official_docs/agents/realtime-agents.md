@@ -118,9 +118,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 |----------|-------|-----------|--------------|--------------|
 | OpenAI | `gpt-realtime-2.1` | WebSocket | `openai` | PCM16 24kHz |
 | OpenAI | `gpt-realtime-2.1` | WebRTC | `openai-webrtc` | Opus |
-| Google | `gemini-3.1-flash-live-preview` (default), `gemini-3.8-live`, `gemini-3.8-live-extended-thinking` | WebSocket | `gemini` | PCM16 16kHz/24kHz |
+| Google | `gemini-3.1-flash-live-preview` (default); `gemini-3.8-live` and `gemini-3.8-live-extended-thinking`, both deprecated | WebSocket | `gemini` | PCM16 16kHz/24kHz |
 | Google | Gemini via Vertex AI | WebSocket + OAuth2 | `vertex-live` | PCM16 16kHz/24kHz |
 | LiveKit | Any (bridge to Gemini/OpenAI) | WebRTC | `livekit` | PCM16 |
+
+Google lists `gemini-live-1` (GA 2026-12-16) as the replacement for 3.1 Flash Live Preview and
+both 3.8 Live models. `GEMINI_LIVE_DEFAULT` stays on the preview until `gemini-live-1` has a
+published price, and ADK keys no per-model rule on `gemini-live-1`, so a session on it gets the
+generic setup: no tool behavior declared and a thinking level only when you set one.
 
 > **Note**: `gpt-realtime-2.1` is ADK-Rust's current OpenAI realtime default.
 
@@ -418,7 +423,9 @@ by id, such as SQLite, stores every reply of a run.
 
 ## Vertex AI Live (Google Cloud)
 
-Connect to Gemini Live via Vertex AI with enterprise authentication (ADC, service accounts, WIF):
+Connect to Gemini Live via Vertex AI with enterprise authentication (ADC, service accounts, WIF).
+The examples use `gemini-3.8-live`, the Live model Vertex AI lists; it is deprecated, and Google
+names `gemini-live-1` as its replacement:
 
 ```rust
 use adk_realtime::gemini::{GeminiLiveBackend, GeminiRealtimeModel};

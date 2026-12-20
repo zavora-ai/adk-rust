@@ -12,7 +12,7 @@ cargo run --manifest-path examples/openai_server_tools/Cargo.toml
 Optional:
 
 ```bash
-export OPENAI_MODEL=gpt-5
+export OPENAI_MODEL=gpt-6.2-sol
 export OPENAI_VECTOR_STORE_ID=vs_...
 export OPENAI_MCP_SERVER_URL=https://your-mcp-server.example/sse
 ```
