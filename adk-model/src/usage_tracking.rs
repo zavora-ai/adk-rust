@@ -163,7 +163,6 @@ pub fn with_priced_usage_tracking(
 #[cfg(any(
     feature = "openai",
     feature = "gemini",
-    feature = "anthropic",
     feature = "deepseek",
     feature = "groq",
     feature = "muse"
