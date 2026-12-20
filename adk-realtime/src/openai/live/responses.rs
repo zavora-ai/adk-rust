@@ -787,6 +787,8 @@ impl Llm for LiveResponsesModel {
 /// | A call is authorized and runs, or is refused | Its result or refusal goes back as the matching output item; when the response's last call is answered, `response.create` lets the backend continue |
 /// | A call is held for approval | Answers the response's other calls, tells Live through `session.thinking.append` that the task waits for approval, and lists the call in [`held`](Self::held); [`resume`](Self::resume) sends its result to the backend, and a call still held after [`with_hold_timeout`](Self::with_hold_timeout) is answered as not approved in time |
 /// | The run fails before answering | Answers the open calls as not run, so the backend is never left waiting |
+/// | A computer call is refused or returns no screenshot | Answers it with a blank placeholder screenshot and a developer message saying why |
+/// | Live rejects an answer with an `error` naming its event | Drops the turn's open calls and tells Live through `session.thinking.append` that the task failed |
 ///
 /// The ADK session the runs use must exist before the first backend call.
 ///

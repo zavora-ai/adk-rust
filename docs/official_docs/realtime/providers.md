@@ -124,13 +124,25 @@ adk-rust = { version = "3.0.0", features = ["openai-live"] }
   `LiveResponsesModel`, whose turn is those calls: `authorize_tool_call` decides each one as
   in any run, and an MCP approval request is approved only when its call is authorized. Each
   result or refusal goes back with `response.item.create` as the matching output item, and
-  `response.create` follows the response's last answer. A held call stays open and reaches the
-  backend when it is resumed; Live hears that the task waits for approval. Runs go one at a
-  time. Images to the backend are not sent: the item that carries one is not documented.
+  `response.create` follows the response's last answer. Runs go one at a time, and each
+  driver needs its own ADK session: a second driver on the same session is refused, and
+  drivers that share one `LiveResponsesModel` keep their calls and results apart.
+  Images to the backend are not sent: the item that carries one is not documented.
+
+  | Case | What the driver does |
+  |------|----------------------|
+  | A call is held for approval | Answers the response's other calls, tells Live through a thinking append that the task waits for approval, and lists the call in `held()`. `resume(call_id, approval)` runs the runner's held-call path — the call is never authorized as a new call — and sends its result to the backend; a call still held after `with_hold_timeout` (ten minutes by default) is answered as not approved in time |
+  | A computer call is refused, or returns no screenshot | Answers it with a blank placeholder screenshot and a developer message saying why, so the backend continues |
+  | Live rejects an answer (`error` naming its event) | Logs the error code, drops the turn's open calls and tells Live through a thinking append that the task failed, instead of waiting |
+  | A hosted `mcp` tool | Sent with `require_approval: "always"` when it sets none, so each call comes back as an approval request the governed path decides; any other value is refused unless `ResponsesBackend::allow_ungoverned_hosted_tools` is set |
+  | A `local_shell` or `programmatic_tool_calling` tool | Refused before sending: the driver has no answer for their items |
+
   `LiveResponsesDriver::with_meter` commits each backend response's token usage from its
-  nested `response.done`, with a receipt naming the backend model, and closes the session
-  when the scope refuses it; Live starts backend calls itself, so the usage is committed
-  after the fact.
+  nested `response.done`, with a receipt naming the backend model. Live starts backend calls
+  itself, so the usage is committed after the fact: spend the scope refuses is still
+  recorded past the cap, and the session is then closed. An unpriced backend model is
+  recorded as units and a receipt without a cost, and the session closes when a cost cap is
+  set.
 - **Decisions**: `LiveDelegationMode::Decisions` has OpenAI Decisions answer fixed
   questions for each delegation, and `LiveConfig::with_triggers` asks questions of the
   caller's or Live's transcript (at most two triggers, one per transcript;
