@@ -892,10 +892,12 @@ and stores it with `ApprovalStore::grant_standing`; the governed path reads it w
 
 | A held call | Answered by a live grant |
 |-------------|--------------------------|
-| Its effect class, the tool's raised by any declared one, equals the grant's, in the grant's scope and task | Yes, after a decision recorded for that exact call |
+| The policy holds it, and the tool's own effect class equals the grant's, in the grant's scope and task, with no declared class graver than the tool's | Yes, after a decision recorded for that exact call |
 | Another class — `delete` under a `write_local` grant — or another task | No |
+| A declared class graver than the tool's — `send_email` declared `delete` under a `delete` grant | No: gravity orders severity, not authority, so the call goes to a person |
 | A tool or declared class that is never auto-allowed (`financial`, `publish_public`) | No; `record_standing_grant` refuses such a grant |
-| A call a person asked for, or one the decision gate holds | No |
+| A tool whose class is `other` — every tool that declares no class of its own | No; `record_standing_grant` and `InMemoryApprovalStore` refuse a grant of `other` with `approval.grant_refused`, so give the tool a class with `Tool::effect_class` |
+| A call a person asked for, one the agent's `ToolConfirmationPolicy` sends to a person, or one the decision gate holds | No |
 | A call whose effect class the governed path does not know (`authorize_tool_call` without `CallFacts`) | No |
 
 A grant with `expires_at` lapses at that instant. Each use is audited as an `approval` record

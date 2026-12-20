@@ -6,14 +6,17 @@
 //!   a verdict, and combining is order-independent in strength.
 //! - Property 3 (256 cases): a policy that holds a set of effect classes holds every call of a
 //!   class in it, whatever class the model declares.
+//! - Property 4 (256 cases): a standing grant approves only calls of its own class with no graver
+//!   declaration.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use adk_core::{
-    ApprovalScope, CallFacts, DecisionGate, EffectClass, GateAdvice, GateCall, GovernedCall,
-    PolicyCall, PolicyDecision, PolicyVerdict, Result, RunConfig, StrictestPolicy, ToolGate,
-    ToolGateOutcome, ToolPolicy, ToolPolicyRequest, async_trait, authorize_tool_call_outcome,
+    ApprovalScope, ApprovalStore, CallFacts, DecisionGate, EffectClass, GateAdvice, GateCall,
+    GovernedCall, InMemoryApprovalStore, PolicyCall, PolicyDecision, PolicyVerdict, Result,
+    RunConfig, StandingGrant, StrictestPolicy, ToolGate, ToolGateOutcome, ToolPolicy,
+    ToolPolicyRequest, async_trait, authorize_tool_call_outcome,
 };
 use proptest::prelude::*;
 use serde_json::json;
@@ -256,6 +259,51 @@ proptest! {
         if must_hold {
             prop_assert!(matches!(outcome, ToolGateOutcome::Pending { .. }), "{outcome:?}");
         }
+    }
+}
+
+/// The classes a standing grant may cover.
+fn grantable() -> Vec<EffectClass> {
+    EffectClass::ALL
+        .into_iter()
+        .filter(|class| !class.is_never_auto_allowed() && *class != EffectClass::Other)
+        .collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// Property 4 (E-CORE-1): a live grant of class `g` approves a held call only when the tool's
+    /// own class is `g` and the model declares nothing graver.
+    #[test]
+    fn a_grant_approves_only_its_own_class(
+        granted in proptest::sample::select(grantable()),
+        class in proptest::sample::select(EffectClass::ALL.to_vec()),
+        declared in proptest::option::of(proptest::sample::select(EffectClass::ALL.to_vec())),
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let store = Arc::new(InMemoryApprovalStore::new());
+        let scope = ApprovalScope::new("app", "u", "s");
+        runtime
+            .block_on(store.grant_standing(StandingGrant::new(scope.clone(), granted).for_task("t")))
+            .unwrap();
+        let config = RunConfig::builder()
+            .tool_policy(Arc::new(Fixed(PolicyVerdict::require_approval("held"))))
+            .approval_store(store)
+            .task("t")
+            .build();
+        let gate = ToolGate::new(&config, "agent", "inv-1", scope);
+        let facts = CallFacts::default().with_effect_class(class).with_declared_effect(declared);
+        let outcome = runtime
+            .block_on(authorize_tool_call_outcome(&gate, GovernedCall::new("act", "c1", json!({})), facts))
+            .unwrap();
+        let covered = class == granted
+            && declared.is_none_or(|declared| declared <= granted && !declared.is_never_auto_allowed());
+        prop_assert_eq!(matches!(outcome, ToolGateOutcome::Execute { .. }), covered, "{:?}", outcome);
     }
 }
 

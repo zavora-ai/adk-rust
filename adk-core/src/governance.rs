@@ -1083,13 +1083,17 @@ pub struct PendingApproval {
 
 /// A person's standing approval of one effect class within one task (spec 3.8 §7.11).
 ///
-/// While it is live, a call of its [scope](Self::scope) and [task](Self::task) whose effect
-/// class is exactly [`effect`](Self::effect) and that the policy or the agent's confirmation
-/// policy holds runs without asking again. It never answers a call a person asked for, a call
-/// the decision gate holds, a call whose tool or declared class is never auto-allowed
+/// While it is live, a call of its [scope](Self::scope) and [task](Self::task) whose tool's
+/// own effect class is exactly [`effect`](Self::effect) and that the policy holds runs without
+/// asking again. It never answers a call a person asked for, a call the agent's confirmation
+/// policy sends to a person, a call the decision gate holds, a call whose model-declared class
+/// is graver than the tool's (a grant for `delete` never covers an email declared `delete`), a
+/// call whose tool or declared class is never auto-allowed
 /// ([`EffectClass::is_never_auto_allowed`](crate::EffectClass::is_never_auto_allowed)), or a
-/// call whose effect class the governed path does not know. A grant without a task answers
-/// only calls of runs without one.
+/// call whose effect class the governed path does not know. No grant covers `financial`,
+/// `publish_public` or `other` — `other` is the class of every tool that declares none —
+/// so [`record_standing_grant`] and [`InMemoryApprovalStore`] refuse one with
+/// `approval.grant_refused`. A grant without a task answers only calls of runs without one.
 ///
 /// Store one with [`record_standing_grant`], which audits it, or
 /// [`ApprovalStore::grant_standing`].
@@ -1358,7 +1362,8 @@ pub trait ApprovalStore: std::fmt::Debug + Send + Sync {
     }
 
     /// Stores `grant`, replacing one with the same scope, task and effect class
-    /// (spec 3.8 §7.11). [`record_standing_grant`] stores one and audits it.
+    /// (spec 3.8 §7.11). [`record_standing_grant`] stores one and audits it, and refuses a
+    /// grant of `financial`, `publish_public` or `other`; an implementation refuses them too.
     ///
     /// The default reports `approval.store_unsupported`.
     async fn grant_standing(&self, grant: StandingGrant) -> Result<()> {
@@ -1536,6 +1541,9 @@ impl ApprovalStore for InMemoryApprovalStore {
     }
 
     async fn grant_standing(&self, grant: StandingGrant) -> Result<()> {
+        if let Some(refused) = grant_refusal(grant.effect) {
+            return Err(refused);
+        }
         let mut grants = self.grants.write().await;
         grants.retain(|held| {
             !(held.scope == grant.scope && held.covers(grant.task.as_deref(), grant.effect))
@@ -3333,19 +3341,21 @@ async fn authorize_once(
         closed?;
         return refusal;
     }
-    // A standing grant answers only a hold of a known, auto-allowable class that no person
-    // asked for and the decision gate did not raise.
+    // A standing grant answers only a policy's hold of the tool's own, grantable class: never a
+    // call a person asked for, one the agent's confirmation policy sends to a person, one the
+    // decision gate raised, or one whose declaration names a graver class than the tool's —
+    // gravity is an order of severity, not of authority, so a grant for `delete` never covers
+    // a send (spec 3.8 §7.11).
     let grant = facts
         .effect_class
-        .filter(|_| !requested && !held_by_gate)
+        .filter(|_| !requires_confirmation && !held_by_gate)
         .filter(|class| {
-            !class.is_never_auto_allowed()
-                && !facts.declared_effect.is_some_and(crate::EffectClass::is_never_auto_allowed)
+            grant_refusal(*class).is_none()
+                && facts
+                    .declared_effect
+                    .is_none_or(|declared| declared <= *class && !declared.is_never_auto_allowed())
         })
-        .map(|class| GrantKey {
-            task: gate.task(),
-            effect: class.raised_by(facts.declared_effect),
-        });
+        .map(|class| GrantKey { task: gate.task(), effect: class });
     let (approval, source) =
         match resolve_confirmation(gate, &request, requested, review, window, grant).await? {
             Resolution::Decided(approval, source) => (approval, source),
@@ -3513,7 +3523,7 @@ const SOURCE_NOT_MADE: &str = "not_made";
 /// The source of an approval a [`StandingGrant`] gave.
 const SOURCE_STANDING_GRANT: &str = "standing_grant";
 
-/// What a [`StandingGrant`] for a call keys on: its task and effective class.
+/// What a [`StandingGrant`] for a call keys on: its task and the tool's own class.
 #[derive(Clone, Copy)]
 struct GrantKey<'k> {
     task: Option<&'k str>,
@@ -3944,8 +3954,9 @@ fn standing_grant_ext(draft: AuditRecordDraft, standing: &StandingGrant) -> Audi
 ///
 /// # Errors
 ///
-/// Returns `approval.no_store` when the run has no approval store, a refusal when `grant`'s
-/// class is never auto-allowed, and the trail's or the store's error otherwise.
+/// Returns `approval.no_store` when the run has no approval store, `approval.grant_refused`
+/// when `grant`'s class is never auto-allowed or is `other`, and the trail's or the store's
+/// error otherwise.
 ///
 /// # Example
 ///
@@ -3979,22 +3990,34 @@ pub async fn record_standing_grant(gate: &ToolGate<'_>, grant: StandingGrant) ->
             "a standing grant needs an approval store; set RunConfig::approval_store first",
         ));
     };
-    if grant.effect.is_never_auto_allowed() {
-        return Err(AdkError::new(
-            ErrorComponent::Tool,
-            ErrorCategory::Forbidden,
-            "approval.grant_refused",
-            format!(
-                "a standing grant cannot cover {:?}: that class is never auto-allowed, so each \
-                 call needs its own approval",
-                grant.effect
-            ),
-        ));
+    if let Some(refused) = grant_refusal(grant.effect) {
+        return Err(refused);
     }
     let draft = AuditRecordDraft::new(AuditRecordKind::Approval, "approval.standing_grant")
         .decision(AuditDecision::Approved);
     gate.record(standing_grant_ext(draft, &grant)).await?;
     store.grant_standing(grant).await
+}
+
+/// Why no standing grant may cover `effect`, or `None` when one may: a class that is never
+/// auto-allowed needs an approval per call, and `other` is what every tool that declares no
+/// class reports, so a grant for it would approve calls of every unclassified tool.
+fn grant_refusal(effect: crate::EffectClass) -> Option<AdkError> {
+    let why = if effect.is_never_auto_allowed() {
+        "that class is never auto-allowed, so each call needs its own approval"
+    } else if effect == crate::EffectClass::Other {
+        "`other` is the class of every tool that declares none, so a grant for it would approve \
+         calls of tools nobody classified; give the tool its own class with Tool::effect_class \
+         and grant that"
+    } else {
+        return None;
+    };
+    Some(AdkError::new(
+        ErrorComponent::Tool,
+        ErrorCategory::Forbidden,
+        "approval.grant_refused",
+        format!("a standing grant cannot cover {effect}: {why}"),
+    ))
 }
 
 /// Appends when the approval window of a held call closes to the reason it is held.
@@ -8625,6 +8648,69 @@ mod tests {
         assert!(held(outcome(&tidy, call(), CallFacts::default()).await));
         clock.advance(Duration::from_secs(60 * 60));
         assert!(held(outcome(&tidy, call(), facts(crate::EffectClass::WriteLocal)).await));
+    }
+
+    /// E-CORE-1: a model's declaration never pulls a call under a grant for a graver class.
+    #[tokio::test]
+    async fn a_graver_declaration_does_not_pull_a_send_under_a_delete_grant() {
+        let store = Arc::new(InMemoryApprovalStore::new());
+        let scope = ApprovalScope::new("app", "user", "session");
+        store
+            .grant_standing(StandingGrant::new(scope, crate::EffectClass::Delete).for_task("tidy"))
+            .await
+            .unwrap();
+        let config = RunConfig::builder()
+            .tool_policy(Arc::new(Verdicts::new([PolicyVerdict::require_approval("asks")])))
+            .approval_store(store)
+            .task("tidy")
+            .build();
+        let send = || GovernedCall::new("send_email", "c1", json!({ "to": "ana" }));
+        let declared_delete = facts(crate::EffectClass::SendExternal)
+            .with_declared_effect(Some(crate::EffectClass::Delete));
+        let outcome = authorize_tool_call_outcome(&gate(&config), send(), declared_delete).await;
+        assert!(matches!(outcome.unwrap(), ToolGateOutcome::Pending { .. }));
+
+        // A delete tool is covered, also when the model declares a lighter class.
+        let delete = || GovernedCall::new("delete_file", "c2", json!({ "path": "a" }));
+        for declared in [None, Some(crate::EffectClass::WriteLocal)] {
+            let facts = facts(crate::EffectClass::Delete).with_declared_effect(declared);
+            let outcome = authorize_tool_call_outcome(&gate(&config), delete(), facts).await;
+            assert!(matches!(outcome.unwrap(), ToolGateOutcome::Execute { .. }), "{declared:?}");
+        }
+    }
+
+    /// E-CORE-1: no grant covers `other`, the class of every tool that declares none.
+    #[tokio::test]
+    async fn a_grant_for_other_is_refused() {
+        let store = Arc::new(InMemoryApprovalStore::new());
+        let config = RunConfig::builder().approval_store(store.clone()).build();
+        let scope = ApprovalScope::new("app", "user", "session");
+        let other = StandingGrant::new(scope.clone(), crate::EffectClass::Other);
+        let refused = record_standing_grant(&gate(&config), other.clone()).await.unwrap_err();
+        assert_eq!(refused.code, "approval.grant_refused");
+        assert_eq!(store.grant_standing(other).await.unwrap_err().code, "approval.grant_refused");
+        assert_eq!(
+            store.standing_grant_for(&scope, None, crate::EffectClass::Other).await.unwrap(),
+            None
+        );
+    }
+
+    /// E-CORE-4: a grant never answers a call the agent's confirmation policy sends to a person.
+    #[tokio::test]
+    async fn a_grant_does_not_answer_a_call_that_requires_confirmation() {
+        let store = Arc::new(InMemoryApprovalStore::new());
+        granted(&store).await;
+        let config = RunConfig::builder()
+            .tool_policy(Arc::new(Verdicts::new([PolicyVerdict::require_approval("asks")])))
+            .approval_store(store)
+            .task("tidy")
+            .build();
+        let clock = crate::ManualClock::new(window_start());
+        let tidy = gate(&config).with_clock(&clock);
+        let call = GovernedCall::new("move_file", "c1", json!({})).requiring_confirmation(true);
+        let outcome =
+            authorize_tool_call_outcome(&tidy, call, facts(crate::EffectClass::WriteLocal)).await;
+        assert!(matches!(outcome.unwrap(), ToolGateOutcome::Pending { .. }));
     }
 
     /// A grant is recorded before it is stored, and a never-auto-allowed class is refused.
