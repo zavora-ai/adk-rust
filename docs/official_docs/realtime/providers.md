@@ -91,9 +91,9 @@ adk-rust = { version = "3.0.0", features = ["openai-live"] }
 |-------|--------------|
 | `LiveSessions` | Opens sessions on `wss://api.openai.com/v1/live/sessions`, or the `us.` and `eu.` residency hosts (`OPENAI_LIVE_US_URL`, `OPENAI_LIVE_EU_URL`) |
 | `LiveConfig` | `session.start`: model, instructions (at most 16,384 estimated tokens), voice (`Voice::Named` or `Voice::Custom`), audio format (`LiveAudioFormat`: PCM16 at 24 or 16 kHz, G.711 μ-law or A-law), startup history (`LiveMessage`, at most 128 messages and 8,192 estimated tokens), `safety_identifier` (`with_end_user`), `store`, client, Responses (`ResponsesBackend`) or Decisions (`DecisionsBackend`) delegation, transcript triggers (`TranscriptTrigger`), and `SpeechEagerness` |
-| `LiveSession` | Input audio, context appends (`append_context`, at most 500 estimated tokens each), `mute_input`, `play_fixture`, `update_delegation`, `video_sharing_changed`, `request_close`, and `LiveEvent`s; `subscribe` taps every event but output audio |
+| `LiveSession` | Input audio, context appends (`append_context`, at most 500 estimated tokens each), `mute_input`, `play_fixture`, `update_delegation`, `video_sharing_changed`, `request_close`, `close_on_freeze`, and `LiveEvent`s; `subscribe` returns a `LiveSubscription` to every event but output audio |
 | `OpenAILiveModel` | GPT-Live as a `RealtimeModel`, so `LiveSession` serves as a `RealtimeSession` |
-| `LiveMeter` | Meters active, standby and shared-video time in the run's spend ledger and budget |
+| `LiveMeter` | Meters active, standby and shared-video time, and the decision tokens Live asks of OpenAI Decisions, in the run's spend ledger and budget |
 | `LiveSessions::fork`, `reconnect`, `download_recording` | Continue a stored session, or seed a new one from a `TranscriptBuffer`; fetch a stored session's stereo WAV |
 | `DelegationBridge` | Runs each client delegation as a governed `Runner` run and speaks its result |
 | `LiveResponsesDriver`, `LiveResponsesModel` | Under Responses delegation, runs the calls the backend leaves to the client as governed `Runner` runs and sends each result back as its output item |
@@ -101,7 +101,7 @@ adk-rust = { version = "3.0.0", features = ["openai-live"] }
 | `DataChannelPolicy` | What the browser may send and receive on the `oai-events` data channel; by default it sends only mute, unmute and close |
 | `LiveDecision`, `ForceDelegation` | Each `decision.event` read against the session's questions as an `adk_core::DecisionResponse` with `Readout::Native`; `ForceDelegation` sends `response.create` once per utterance when a predicate passes the application's threshold, only for the caller's current utterance — a late decision for an earlier one, or one for an unknown transcript delta, never fires — and a new utterance starts only after Live said at least four words or the caller was silent for a second, so a backchannel does not split one request |
 | `incoming_live_call`, `LiveSipCall`, `LiveSipDialer`, `SipTrunk` | SIP calls: inbound accept, decline, transfer and hang up; outbound dialling through your trunk; DTMF and call progress on the sideband ([Telephony](telephony.md#openai-gpt-live-sip)) |
-| `LiveSideband` | The server's connection to a session a browser or a call carries (`/attach`): the same `LiveEvent`s and controls, the replay of each attach deduplicated by event ID, and `LiveEvent::ReflectedAudio` |
+| `LiveSideband` | The server's connection to a session a browser or a call carries (`/attach`): the same `LiveEvent`s and controls, the replay of each attach deduplicated by event ID, and `LiveEvent::ReflectedAudio`; `with_meter` meters the session across attaches |
 
 - **Behind the realtime traits**: `send_text` becomes a session-wide thinking append and an
   instruction-only `mutate_context` an instructions append. `commit_audio`, `clear_audio`,
@@ -162,8 +162,13 @@ adk-rust = { version = "3.0.0", features = ["openai-live"] }
   with a receipt naming the requested and served model and the token usage; decisions can
   arrive out of order. A trigger answer is advisory and authorizes nothing. A fork or a
   sideband reads decisions only once it knows the questions (`LiveSideband::with_config`,
-  `reconnect`'s configuration); otherwise they arrive as `LiveEvent::Other`. Decision tokens
-  are not metered by `LiveMeter`.
+  `reconnect`'s configuration); otherwise they arrive as `LiveEvent::Other`. An attached
+  `LiveMeter` commits every completed decision's tokens as the session reads it, unknown
+  questions included, with an `openai-decisions` receipt, at `gpt-6-luna`'s prices on the
+  Decisions endpoint — $0.10 per million input tokens, $0.01 cached, output free — or those
+  of `LiveMeter::with_decision_pricing`. Live asks before the client hears of it, so the
+  tokens are committed after the fact; when the ledger refuses them, the session's open hold
+  carries them and the session closes.
 - **Speech eagerness and caller audio** (`gpt-live-1.2`): `LiveConfig::with_speech_eagerness`
   sets how readily Live replies when the caller pauses — `Low`, `Medium` (the API's default)
   or `High`; OpenAI recommends `Low` when Live answers during the caller's pauses. It is
@@ -179,13 +184,19 @@ adk-rust = { version = "3.0.0", features = ["openai-live"] }
   earlier session's delegation goes to the new session without a delegation ID
   (`LiveSession::append_result`).
 - **Metering**: $0.05 per active minute and $0.02 per standby minute, per second, and on
-  `gpt-live-1.2` $0.02 more per minute while video is shared (`DurationPricing::gpt_live`;
-  two active minutes with one minute of video cost $0.12). `LiveMeter` reserves each next
-  minute before it is used, commits about once a minute with an `openai-live` receipt, and
-  closes the session when a minute is refused. Live reports no video time, so the meter
-  counts it from `video_sharing_changed(true)` to `video_sharing_changed(false)`, standby
-  included, into `ModalityUsage::duration_video_ms`. `OpenAILiveModel` attaches one inside a
-  metered `ModelCallScope`.
+  `gpt-live-1.2` $0.02 more per minute while video is shared (`DurationPricing::gpt_live_for`
+  prices by model; two active minutes with one minute of video cost $0.12). The meter
+  belongs to the session, not to a socket:
+
+  | Behaviour | Detail |
+  |-----------|--------|
+  | Reservation | On its own clock, every five seconds, ten seconds ahead of the session time it counts, so a cap holds however rarely Live reports usage |
+  | Commit | Live's running totals, once a minute has passed and at `session.closed`, each interval once with an `openai-live` receipt |
+  | Refusal | Live is asked to close, every read but the close returns `RealtimeError::SpendRefused`, and a session still open ten seconds later is stopped: its socket closed, a sideband's session hung up |
+  | End without final usage | The time reported, and the time the clock counted since, as active time, up to the time reserved |
+  | Video | Counted on the client from `video_sharing_changed(true)` to `video_sharing_changed(false)`, standby included, into `ModalityUsage::duration_video_ms`, once Live was told |
+  | Hosts | `RealtimeAgent` and `RealtimeRunner` connect inside their run's `ModelCallScope`, so `OpenAILiveModel` attaches a meter and a refused first minute fails the connect; a session connected outside any scope is not metered and logs a warning |
+  | WebRTC and SIP | `LiveSideband::with_meter` starts the meter on the first attach; a sideband drop and reattach bill nothing twice and lose no time |
 - **Video** (`gpt-live-1.2`, WebRTC only): the browser adds a send-only video transceiver
   before `createOffer()` and keeps H.264 enabled, so the first offer carries an H.264
   `m=video` section; `create_webrtc` forwards it unchanged and logs a warning when a
@@ -205,8 +216,18 @@ adk-rust = { version = "3.0.0", features = ["openai-live"] }
   travels as media tracks.
 - **Sideband**: each `LiveSideband::attach` replays the last three seconds; events an
   earlier attach delivered are skipped by event ID, so a delegation is not run twice after a
-  reconnect. The sideband sends no audio. Give each action one owner, the browser or the
+  reconnect. Every attach of one sideband shares the delegations seen, so a result still
+  routes after a reattach, the sharing state and the meter. A `DelegationBridge` or a
+  `LiveResponsesDriver` follows the socket it was attached to: attach it again to the next
+  attach. The sideband sends no audio. Give each action one owner, the browser or the
   server.
+- **Subscriptions**: a `LiveSubscription` never drops a control event — delegations,
+  decisions, call progress, errors, the close. A subscriber more than 1,024 data events
+  behind (transcript and backend deltas, video chunks, usage totals) loses the oldest and
+  reads `RecvError::Lagged`; one more than 4,096 control events behind is cut off, the error
+  is logged and the session is closed.
+- **Freeze**: `LiveSession::close_on_freeze` takes the run's `GovernanceControl`s and, on a
+  freeze, sends `session.close` and stops a session still open ten seconds later.
 - **Standby**: `WebRtcOffer::with_idle_timeout` puts an idle session on standby
   (`LiveEvent::Paused`, billed at $0.02 a minute) and `with_wake_on_speech` makes it wait for
   speech (`LiveEvent::Resumed`). Only microphone speech wakes a session; keep the microphone

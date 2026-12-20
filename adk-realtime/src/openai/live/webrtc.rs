@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use super::config::{LiveAudioFormat, LiveConfig};
 use super::events::LiveSessionInfo;
+use super::rest::created_session;
 use super::session::LiveSessions;
 use crate::error::{RealtimeError, Result};
 
@@ -31,6 +32,11 @@ const CLOSE: &str = "session.close";
 /// close, so a page cannot append instructions, answer delegations or decide what Live says.
 /// Live answers a blocked event with an [`Info`](super::LiveEvent::Info) notice whose code is
 /// `data_channel_permissions`.
+///
+/// | The page under the default | What it means |
+/// |----------------------------|---------------|
+/// | Receives every server event | Transcripts, usage, delegations, `decision.event` answers and, under Responses delegation, `response.event`s with the backend's tool arguments and outputs; narrow it with [`allow_server_event`](Self::allow_server_event) |
+/// | Can send `session.input_audio.unmute` | A page can undo a mute the server applied, such as a hold; a server that owns muting watches for [`InputUnmuted`](super::LiveEvent::InputUnmuted) and mutes again |
 ///
 /// # Example
 ///
@@ -76,7 +82,8 @@ impl DataChannelPolicy {
     }
 
     /// Lets the browser send `event_type` too, such as `session.commentary.append` for a page
-    /// that answers delegations itself.
+    /// that answers delegations itself. On [`allow_all`](Self::allow_all), which already
+    /// allows every client event, it changes nothing.
     #[must_use]
     pub fn allow_client_event(mut self, event_type: impl Into<String>) -> Self {
         if let Some(events) = &mut self.client_events {
@@ -352,8 +359,9 @@ impl LiveSessions {
         let Some(sdp) = created.pointer("/transport/sdp").and_then(Value::as_str) else {
             return Err(RealtimeError::protocol("the GPT-Live WebRTC answer has no SDP"));
         };
-        let session: LiveSessionInfo =
-            serde_json::from_value(created["session"].clone()).unwrap_or_default();
+        let Some(session) = created_session(&created) else {
+            return Err(RealtimeError::protocol("the GPT-Live WebRTC answer names no session"));
+        };
         tracing::debug!(session.id = %session.id, "gpt-live webrtc session created");
         Ok(WebRtcAnswer { session, sdp: sdp.to_string() })
     }
@@ -566,5 +574,20 @@ mod tests {
             live.create_webrtc(WebRtcOffer::new(OFFER), &pcmu).await,
             Err(RealtimeError::ConfigError(_))
         ));
+    }
+
+    /// An answer whose reply names no session is refused, rather than returned with an empty
+    /// session ID a sideband cannot attach to.
+    #[tokio::test]
+    async fn an_answer_without_a_session_is_refused() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "transport": {"type": "webrtc", "sdp": "v=0\r\n"}})))
+            .mount(&server)
+            .await;
+        let answer =
+            sessions(&server).create_webrtc(WebRtcOffer::new(OFFER), &LiveConfig::new("hi")).await;
+        assert!(matches!(answer, Err(RealtimeError::MessageError(_))), "{answer:?}");
     }
 }

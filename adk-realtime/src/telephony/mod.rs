@@ -460,6 +460,11 @@ pub struct CallFreezeGuard {
 }
 
 impl CallFreezeGuard {
+    /// A guard over `task`, aborted when the guard is dropped.
+    pub(crate) fn new(task: tokio::task::JoinHandle<()>) -> Self {
+        Self { task }
+    }
+
     /// Whether the guard has already acted on a freeze.
     pub fn is_finished(&self) -> bool {
         self.task.is_finished()
@@ -476,7 +481,9 @@ impl Drop for CallFreezeGuard {
 ///
 /// Pass the same controls the agent's run checks — `Runner::governance()` and any in
 /// `RunConfig::governance` — so one freeze both refuses the agent's tool calls and ends the
-/// phone call. With no controls the guard never acts.
+/// phone call. With no controls the guard never acts. A refused hang-up is tried again
+/// four times, waiting half a second and doubling the wait each time, and a call still not
+/// hung up is logged as an error.
 ///
 /// # Example
 ///
@@ -533,21 +540,89 @@ pub fn hang_up_on_freeze(
             error = %refusal.diagnostics(),
             "governance froze; hanging up the call"
         );
-        if let Err(error) = call.hang_up().await {
-            tracing::error!(
-                call.provider = call.provider(),
-                call.id = call.call_id(),
-                error = %error,
-                "the call could not be hung up after a freeze"
-            );
+        let mut wait = HANG_UP_FIRST_RETRY;
+        for attempt in 1..=HANG_UP_ATTEMPTS {
+            match call.hang_up().await {
+                Ok(()) => return,
+                Err(error) if attempt == HANG_UP_ATTEMPTS => tracing::error!(
+                    call.provider = call.provider(),
+                    call.id = call.call_id(),
+                    error = %error,
+                    "the call could not be hung up after a freeze"
+                ),
+                Err(error) => {
+                    tracing::warn!(
+                        call.provider = call.provider(),
+                        call.id = call.call_id(),
+                        attempt,
+                        error = %error,
+                        "hanging up after a freeze failed; retrying"
+                    );
+                    tokio::time::sleep(wait).await;
+                    wait *= 2;
+                }
+            }
         }
     });
     CallFreezeGuard { task }
 }
 
+/// Hang-up attempts after a freeze, and the wait before the first retry.
+const HANG_UP_ATTEMPTS: u32 = 5;
+const HANG_UP_FIRST_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call whose first `failures` hang-ups are refused.
+    #[derive(Debug)]
+    struct FlakyCall {
+        failures: u32,
+        attempts: std::sync::atomic::AtomicU32,
+    }
+
+    #[async_trait]
+    impl CallControl for FlakyCall {
+        fn call_id(&self) -> &str {
+            "call-flaky"
+        }
+        fn provider(&self) -> &str {
+            "test"
+        }
+        fn capabilities(&self) -> CallCapabilities {
+            CallCapabilities::default()
+        }
+        async fn transfer(&self, _target: &CallTarget) -> Result<()> {
+            Ok(())
+        }
+        async fn hang_up(&self) -> Result<()> {
+            let attempt = self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if attempt <= self.failures {
+                return Err(RealtimeError::provider("hang-up refused"));
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_hang_up_after_a_freeze_is_retried_until_it_succeeds() {
+        for (failures, attempts) in [(2, 3), (9, HANG_UP_ATTEMPTS)] {
+            let control = GovernanceControl::new();
+            let call =
+                Arc::new(FlakyCall { failures, attempts: std::sync::atomic::AtomicU32::new(0) });
+            let guard = hang_up_on_freeze(call.clone(), [control.clone()]);
+            control.freeze("incident 4102");
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                while !guard.is_finished() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(call.attempts.load(std::sync::atomic::Ordering::SeqCst), attempts);
+        }
+    }
 
     #[test]
     fn targets_accept_e164_numbers_and_sip_addresses() {

@@ -425,6 +425,15 @@ pub enum LiveEvent {
         /// The nested Responses stream event, as sent; it carries the backend's output.
         event: Value,
     },
+    /// An event of a type this version reads whose fields are not where it expects them,
+    /// kept whole so the application can still act on it. DTMF arrives so when no tone field
+    /// this version knows carries the keys, since OpenAI does not document the field.
+    Unread {
+        /// The event's type, at most 128 characters.
+        event_type: String,
+        /// The event as sent.
+        event: Value,
+    },
 }
 
 /// Whose audio a [`LiveEvent::ReflectedAudio`] carries.
@@ -457,10 +466,9 @@ struct CodeWire {
     code: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct DtmfWire {
-    event: String,
-}
+/// Fields a DTMF event may carry its keys in, in order: `event` names the keys of
+/// `transport.dtmf.send`; OpenAI documents no field for the received and sent events.
+const DTMF_FIELDS: [&str; 6] = ["event", "digits", "digit", "tones", "dtmf", "key"];
 
 #[derive(Deserialize)]
 struct VideoWire {
@@ -728,13 +736,25 @@ pub(crate) fn parse_frame(text: &str, context: ParseContext<'_>) -> Result<Frame
             LiveEvent::CallProgress(CallProgress::Failed { code })
         }
         kind @ ("transport.dtmf.received" | "transport.dtmf.sent") => {
-            let wire = wire!(DtmfWire);
-            match DtmfTones::parse(&wire.event) {
-                Ok(tones) if kind == "transport.dtmf.received" => {
+            let raw: Value = serde_json::from_str(text).unwrap_or_default();
+            let tones = DTMF_FIELDS
+                .iter()
+                .find_map(|field| raw.get(field).and_then(Value::as_str))
+                .and_then(|keys| DtmfTones::parse(keys).ok());
+            match tones {
+                Some(tones) if kind == "transport.dtmf.received" => {
                     LiveEvent::CallProgress(CallProgress::DtmfReceived { tones })
                 }
-                Ok(tones) => LiveEvent::CallProgress(CallProgress::DtmfSent { tones }),
-                Err(_) => drifted(),
+                Some(tones) => LiveEvent::CallProgress(CallProgress::DtmfSent { tones }),
+                None => {
+                    // The field names show where the keys moved; the keys may be a PIN.
+                    let fields: Vec<String> = raw
+                        .as_object()
+                        .map(|fields| fields.keys().take(16).map(|key| sanitize(key, 64)).collect())
+                        .unwrap_or_default();
+                    tracing::warn!(event.type = kind, event.fields = ?fields, "gpt-live dtmf event carried no tones this version reads; surfaced as LiveEvent::Unread");
+                    LiveEvent::Unread { event_type: kind.to_string(), event: raw }
+                }
             }
         }
         "session.paused" => LiveEvent::Paused,
@@ -1032,5 +1052,22 @@ mod tests {
             event(json!({"type": "session.output_audio.delta", "delta": "AAE=", "start_ms": 1})),
             LiveEvent::OutputAudio { .. }
         ));
+    }
+
+    /// DTMF keys are read from the fields Live may carry them in; an event with none of them
+    /// reaches the application whole as `LiveEvent::Unread` instead of being dropped.
+    #[test]
+    fn dtmf_keys_are_read_from_known_fields_or_surfaced_whole() {
+        assert_eq!(
+            event(json!({"type": "transport.dtmf.received", "digits": "5#"})),
+            LiveEvent::CallProgress(CallProgress::DtmfReceived {
+                tones: DtmfTones::parse("5#").unwrap()
+            })
+        );
+        let moved = json!({"type": "transport.dtmf.sent", "keys": ["5"]});
+        assert_eq!(
+            event(moved.clone()),
+            LiveEvent::Unread { event_type: "transport.dtmf.sent".to_string(), event: moved }
+        );
     }
 }

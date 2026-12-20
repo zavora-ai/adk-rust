@@ -64,6 +64,7 @@ mod rest;
 mod session;
 mod sideband;
 mod sip;
+mod tap;
 mod tokens;
 mod webrtc;
 
@@ -89,6 +90,7 @@ pub use sideband::LiveSideband;
 pub use sip::{
     LIVE_SIP_PROVIDER, LiveSipCall, LiveSipDialer, SipCodec, SipTrunk, incoming_live_call,
 };
+pub use tap::LiveSubscription;
 pub use tokens::{
     APPEND_TOKEN_LIMIT, INPUT_TOKEN_LIMIT, INSTRUCTIONS_TOKEN_LIMIT, estimate_tokens,
 };
