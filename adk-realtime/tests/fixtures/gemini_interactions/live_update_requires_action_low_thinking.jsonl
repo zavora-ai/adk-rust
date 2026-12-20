@@ -1,0 +1,50 @@
+{"t_ms": 0, "dir": "rest.request", "frame": {"path": "interactions", "body": {"model": "gemini-live-1", "store": false, "system_instruction": "You are terse. Answer in at most five words.", "generation_config": {"speech_config": [{"voice": "Puck", "language": "en-US"}], "audio_config": {"input_stream": "audio/pcm;rate=16000", "vad_mode": "auto"}, "thinking_level": "low"}, "tools": [{"type": "function", "name": "get_time", "description": "Returns the current time in a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}]}}}
+{"t_ms": 1257, "dir": "rest.response", "frame": {"status": 200, "body": {"id": "v1_INTERACTION_16", "status": "idle", "tools": [{"name": "get_time", "description": "Returns the current time in a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}, "type": "function"}], "object": "interaction", "model": "gemini-live-1", "generation_config": {"thinking_level": "low", "audio_config": {"vad_mode": "auto", "input_stream": [{"mime_type": "audio/pcm;rate=16000"}]}, "speech_config": {"speakers": [{"voice": "Puck", "language": "en-US"}]}}}}}
+{"t_ms": 2612, "dir": "ws.send", "frame": {"event_type": "interaction.connect", "id": "v1_INTERACTION_16"}}
+{"t_ms": 3135, "dir": "ws.recv", "frame": {"event_type": "interaction.connected"}}
+{"t_ms": 3135, "dir": "ws.send", "frame": {"event_type": "input", "content": [{"type": "text", "text": "What time is it in Oslo? Use the tool."}]}}
+{"t_ms": 3360, "dir": "ws.recv", "frame": {"interaction_id": "v1_INTERACTION_16", "status": "in_progress", "event_type": "interaction.status_update"}}
+{"t_ms": 3702, "dir": "ws.recv", "frame": {"event_type": "output.audio.start", "stream_id": "out_0", "mime_type": "audio/pcm;rate=24000"}}
+{"t_ms": 3702, "dir": "ws.recv", "frame": {"transcript_id": "tr_0", "stream_id": "out_0", "source": "model", "event_type": "output.transcript.start"}}
+{"t_ms": 3703, "dir": "ws.recv", "frame": {"transcript_id": "tr_0", "text": "Let me check ", "transcription_type": "final", "event_type": "output.transcript.delta"}}
+{"t_ms": 3709, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAA=", "stream_id": "out_0"}}
+{"t_ms": 3709, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAA=", "stream_id": "out_0"}}
+{"t_ms": 3765, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_0"}}
+{"t_ms": 3799, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_0"}}
+{"t_ms": 3899, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_0"}}
+{"t_ms": 3962, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_0"}}
+{"t_ms": 3962, "dir": "ws.recv", "frame": {"transcript_id": "tr_0", "text": "that time.", "transcription_type": "final", "event_type": "output.transcript.delta"}}
+{"t_ms": 4035, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_0"}}
+{"t_ms": 4149, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_0"}}
+{"t_ms": 4940, "dir": "ws.recv", "frame": {"transcript_id": "tr_0", "event_type": "output.transcript.stop"}}
+{"t_ms": 4940, "dir": "ws.recv", "frame": {"event_type": "output.audio.stop", "stream_id": "out_0"}}
+{"t_ms": 4940, "dir": "ws.recv", "frame": {"interaction_id": "v1_INTERACTION_16", "status": "in_progress", "usage": {"total_tokens": 196, "total_input_tokens": 125, "input_tokens_by_modality": [{"modality": "text", "tokens": 125}], "total_output_tokens": 39, "output_tokens_by_modality": [{"modality": "audio", "tokens": 39}], "total_thought_tokens": 32}, "event_type": "interaction.status_update"}}
+{"t_ms": 7749, "dir": "ws.recv", "frame": {"event_type": "output.audio.start", "stream_id": "out_1", "mime_type": "audio/pcm;rate=24000"}}
+{"t_ms": 7749, "dir": "ws.recv", "frame": {"transcript_id": "tr_1", "stream_id": "out_1", "source": "model", "event_type": "output.transcript.start"}}
+{"t_ms": 7749, "dir": "ws.recv", "frame": {"transcript_id": "tr_1", "text": "I am having ", "transcription_type": "final", "event_type": "output.transcript.delta"}}
+{"t_ms": 7750, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAA=", "stream_id": "out_1"}}
+{"t_ms": 7767, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_1"}}
+{"t_ms": 7800, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_1"}}
+{"t_ms": 7819, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_1"}}
+{"t_ms": 7843, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_1"}}
+{"t_ms": 7854, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_1"}}
+{"t_ms": 7902, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_1"}}
+{"t_ms": 7902, "dir": "ws.recv", "frame": {"transcript_id": "tr_1", "text": "trouble connecting.", "transcription_type": "final", "event_type": "output.transcript.delta"}}
+{"t_ms": 7930, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_1"}}
+{"t_ms": 7959, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_1"}}
+{"t_ms": 8151, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_1"}}
+{"t_ms": 8392, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_1"}}
+{"t_ms": 8588, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_1"}}
+{"t_ms": 8776, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_1"}}
+{"t_ms": 9814, "dir": "ws.recv", "frame": {"transcript_id": "tr_1", "event_type": "output.transcript.stop"}}
+{"t_ms": 9814, "dir": "ws.recv", "frame": {"event_type": "output.audio.stop", "stream_id": "out_1"}}
+{"t_ms": 9814, "dir": "ws.recv", "frame": {"interaction_id": "v1_INTERACTION_16", "status": "in_progress", "usage": {"total_tokens": 508, "total_input_tokens": 380, "input_tokens_by_modality": [{"modality": "text", "tokens": 341}, {"modality": "audio", "tokens": 39}], "total_output_tokens": 96, "output_tokens_by_modality": [{"modality": "audio", "tokens": 96}], "total_thought_tokens": 32}, "event_type": "interaction.status_update"}}
+{"t_ms": 9814, "dir": "ws.recv", "frame": {"interaction_id": "v1_INTERACTION_16", "status": "idle", "event_type": "interaction.status_update"}}
+{"t_ms": 23136, "dir": "note", "frame": {"note": "timeout waiting"}}
+{"t_ms": 23136, "dir": "ws.send", "frame": {"event_type": "interaction.update", "system_instruction": "Answer in German, at most five words."}}
+{"t_ms": 25137, "dir": "note", "frame": {"note": "timeout waiting"}}
+{"t_ms": 50142, "dir": "note", "frame": {"note": "timeout waiting"}}
+{"t_ms": 50142, "dir": "ws.send", "frame": {"event_type": "interaction.complete"}}
+{"t_ms": 50647, "dir": "ws.recv", "frame": {"usage": {"total_tokens": 508, "total_input_tokens": 380, "input_tokens_by_modality": [{"modality": "text", "tokens": 341}, {"modality": "audio", "tokens": 39}], "total_output_tokens": 96, "output_tokens_by_modality": [{"modality": "audio", "tokens": 96}], "total_thought_tokens": 32}, "event_type": "interaction.completed"}}
+{"t_ms": 51146, "dir": "ws.close", "frame": {"code": 1000, "reason": "The operation was cancelled."}}
+{"t_ms": 51146, "dir": "note", "frame": {"note": "closed code=1000 reason=The operation was cancelled."}}

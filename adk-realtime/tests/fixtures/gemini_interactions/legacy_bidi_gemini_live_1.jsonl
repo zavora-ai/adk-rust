@@ -1,0 +1,16 @@
+{"t_ms": 1126, "dir": "ws.send", "frame": {"setup": {"model": "models/gemini-live-1", "generationConfig": {"responseModalities": ["AUDIO"]}, "systemInstruction": {"parts": [{"text": "Answer in at most three words."}]}}}}
+{"t_ms": 1715, "dir": "ws.recv", "frame": {"setupComplete": {}}}
+{"t_ms": 1715, "dir": "note", "frame": {"note": "models/gemini-live-1 setupComplete=True"}}
+{"t_ms": 1716, "dir": "ws.send", "frame": {"realtimeInput": {"text": "Say hello."}}}
+{"t_ms": 2146, "dir": "ws.recv", "frame": {"serverContent": {"outputTranscription": {"text": "Hello to "}}}}
+{"t_ms": 2146, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAA="}}], "role": "model"}}}}
+{"t_ms": 2164, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 2184, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 2275, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 2295, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 2344, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 2362, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 2362, "dir": "ws.recv", "frame": {"serverContent": {"outputTranscription": {"text": "you."}}}}
+{"t_ms": 3045, "dir": "ws.recv", "frame": {"serverContent": {"generationComplete": true}}}
+{"t_ms": 3048, "dir": "ws.recv", "frame": {"serverContent": {"turnComplete": true}, "usageMetadata": {"promptTokenCount": 71, "responseTokenCount": 29, "totalTokenCount": 132, "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 71}], "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": 29}], "thoughtsTokenCount": 32}}}
+{"t_ms": 3048, "dir": "note", "frame": {"note": "models/gemini-live-1 audio parts=7 usage=[{\"promptTokenCount\": 71, \"responseTokenCount\": 29, \"totalTokenCount\": 132, \"promptTokensDetails\": [{\"modality\": \"TEXT\", \"tokenCount\": 71}], \"responseTokensDetails\": [{\"modality\": \"AUDIO\", \"tokenCount\": 29}], \"thoughtsTokenCount\": 32}]"}}

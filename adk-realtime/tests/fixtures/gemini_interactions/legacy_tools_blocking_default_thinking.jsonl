@@ -1,0 +1,21 @@
+{"t_ms": 542, "dir": "ws.send", "frame": {"setup": {"model": "models/gemini-live-1", "generationConfig": {"responseModalities": ["AUDIO"]}, "systemInstruction": {"parts": [{"text": "Answer in at most five words."}]}, "tools": [{"functionDeclarations": [{"name": "get_time", "description": "Returns the current time in a city.", "parameters": {"type": "OBJECT", "properties": {"city": {"type": "STRING"}}, "required": ["city"]}, "behavior": "BLOCKING"}]}]}}}
+{"t_ms": 974, "dir": "ws.recv", "frame": {"setupComplete": {}}}
+{"t_ms": 974, "dir": "ws.send", "frame": {"realtimeInput": {"text": "What time is it in Lima? Use the tool."}}}
+{"t_ms": 1418, "dir": "ws.recv", "frame": {"toolCall": {"functionCalls": [{"name": "get_time", "args": {"city": "Lima"}, "id": "fc_15413974731104161684"}]}}}
+{"t_ms": 1418, "dir": "ws.send", "frame": {"toolResponse": {"functionResponses": [{"id": "fc_15413974731104161684", "name": "get_time", "response": {"time": "08:15"}}]}}}
+{"t_ms": 2233, "dir": "ws.recv", "frame": {"serverContent": {"outputTranscription": {"text": "It is eight "}}}}
+{"t_ms": 2315, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 2339, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 2426, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 2481, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 2640, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 2644, "dir": "ws.recv", "frame": {"serverContent": {"outputTranscription": {"text": "fifteen in"}}}}
+{"t_ms": 2702, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 2741, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 2833, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 3102, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 3312, "dir": "ws.recv", "frame": {"serverContent": {"outputTranscription": {"text": " Lima."}}}}
+{"t_ms": 3343, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 3676, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 4751, "dir": "ws.recv", "frame": {"serverContent": {"generationComplete": true}}}
+{"t_ms": 4753, "dir": "ws.recv", "frame": {"serverContent": {"turnComplete": true}, "usageMetadata": {"promptTokenCount": 316, "responseTokenCount": 76, "totalTokenCount": 650, "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 316}], "responseTokensDetails": [{"modality": "TEXT", "tokenCount": 12}, {"modality": "AUDIO", "tokenCount": 64}], "thoughtsTokenCount": 258}}}

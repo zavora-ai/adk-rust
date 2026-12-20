@@ -1,0 +1,6 @@
+{"t_ms": 529, "dir": "ws.send", "frame": {"setup": {"model": "models/gemini-live-1", "generationConfig": {"responseModalities": ["AUDIO"]}, "systemInstruction": {"parts": [{"text": "Answer in at most five words."}]}, "tools": [{"functionDeclarations": [{"name": "get_time", "description": "Returns the current time in a city.", "parameters": {"type": "OBJECT", "properties": {"city": {"type": "STRING"}}, "required": ["city"]}}]}]}}}
+{"t_ms": 948, "dir": "ws.recv", "frame": {"setupComplete": {}}}
+{"t_ms": 948, "dir": "ws.send", "frame": {"realtimeInput": {"text": "What time is it in Lima? Use the tool."}}}
+{"t_ms": 1387, "dir": "ws.recv", "frame": {"toolCall": {"functionCalls": [{"name": "get_time", "args": {"city": "Lima"}, "id": "call_3271048738051469809"}]}}}
+{"t_ms": 1387, "dir": "ws.send", "frame": {"toolResponse": {"functionResponses": [{"id": "call_3271048738051469809", "name": "get_time", "response": {"time": "08:15"}}]}}}
+{"t_ms": 1388, "dir": "ws.recv", "frame": {"serverContent": {"turnComplete": true}, "usageMetadata": {"promptTokenCount": 124, "responseTokenCount": 12, "totalTokenCount": 168, "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 124}], "responseTokensDetails": [{"modality": "TEXT", "tokenCount": 12}], "thoughtsTokenCount": 32}}}

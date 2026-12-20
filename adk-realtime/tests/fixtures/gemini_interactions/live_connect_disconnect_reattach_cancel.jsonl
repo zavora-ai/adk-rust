@@ -1,0 +1,13 @@
+{"t_ms": 585, "dir": "ws.send", "frame": {"event_type": "interaction.connect", "interaction_id": "v1_INTERACTION_11"}}
+{"t_ms": 813, "dir": "ws.recv", "frame": {"error": {"message": "Unknown parameter 'interaction_id'.", "code": "parameter_unknown"}, "event_type": "error"}}
+{"t_ms": 1586, "dir": "ws.send", "frame": {"event_type": "interaction.connect", "id": "v1_INTERACTION_11"}}
+{"t_ms": 2137, "dir": "ws.recv", "frame": {"event_type": "interaction.connected"}}
+{"t_ms": 2137, "dir": "ws.send", "frame": {"event_type": "interaction.disconnect"}}
+{"t_ms": 2609, "dir": "ws.close", "frame": {"code": 1000, "reason": "The operation was cancelled."}}
+{"t_ms": 2609, "dir": "note", "frame": {"note": "closed code=1000 reason=The operation was cancelled."}}
+{"t_ms": 3186, "dir": "ws.send", "frame": {"event_type": "interaction.connect", "id": "v1_INTERACTION_11"}}
+{"t_ms": 3725, "dir": "ws.recv", "frame": {"event_type": "interaction.connected"}}
+{"t_ms": 3725, "dir": "ws.send", "frame": {"event_type": "interaction.cancel"}}
+{"t_ms": 4214, "dir": "ws.recv", "frame": {"event_type": "interaction.cancelled"}}
+{"t_ms": 4714, "dir": "ws.close", "frame": {"code": 1000, "reason": "The operation was cancelled."}}
+{"t_ms": 4714, "dir": "note", "frame": {"note": "closed code=1000 reason=The operation was cancelled."}}
