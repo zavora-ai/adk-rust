@@ -1,6 +1,6 @@
 //! Responses delegation: the backend's client-actioned items as governed tool calls.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -184,9 +184,10 @@ impl Outcome<'_> {
     }
 }
 
-/// The answer item for the client call `item`, or `None` when it has none to give, as for a
-/// computer call answered without a screenshot.
-fn answer(kind: Kind, id: &str, item: &Value, outcome: &Outcome<'_>) -> Option<Value> {
+/// The items answering the client call `item`: its output item, and for a computer call
+/// answered without a screenshot, such as one refused by policy, a blank placeholder
+/// screenshot followed by a developer note saying why, since the output takes no text.
+fn answer(kind: Kind, id: &str, item: &Value, outcome: &Outcome<'_>) -> Vec<Value> {
     let response = outcome.response;
     let failed = outcome.failed;
     let mut answer = match kind {
@@ -204,7 +205,7 @@ fn answer(kind: Kind, id: &str, item: &Value, outcome: &Outcome<'_>) -> Option<V
             if !approve {
                 answer["reason"] = outcome.message().into();
             }
-            return Some(answer);
+            return vec![answer];
         }
         Kind::Shell => {
             let output = match response.get("output").filter(|output| output.is_array()) {
@@ -291,9 +292,28 @@ fn answer(kind: Kind, id: &str, item: &Value, outcome: &Outcome<'_>) -> Option<V
             };
             let Some(screenshot) = stated.or_else(inline).or_else(file) else {
                 tracing::warn!(
-                    "a gpt-live computer call was answered without a screenshot; it stays unanswered"
+                    "a gpt-live computer call was answered without a screenshot; a blank one stands in"
                 );
-                return None;
+                let note = if failed {
+                    format!(
+                        "The computer action was not run: {}. The screenshot is a blank \
+                         placeholder; do not retry the action.",
+                        outcome.message()
+                    )
+                } else {
+                    "The computer action ran, but the application returned no screenshot; the \
+                     screenshot is a blank placeholder."
+                        .to_string()
+                };
+                let placeholder = json!({
+                    "type": "computer_call_output", "call_id": id,
+                    "output": { "type": "computer_screenshot", "image_url": BLANK_SCREENSHOT },
+                });
+                let note = json!({
+                    "type": "message", "role": "developer",
+                    "content": [{ "type": "input_text", "text": note }],
+                });
+                return vec![placeholder, note];
             };
             let mut answer =
                 json!({ "type": "computer_call_output", "call_id": id, "output": screenshot });
@@ -321,14 +341,20 @@ fn answer(kind: Kind, id: &str, item: &Value, outcome: &Outcome<'_>) -> Option<V
     if let Some(caller) = item.get("caller").filter(|caller| !caller.is_null()) {
         answer["caller"] = caller.clone();
     }
-    Some(answer)
+    vec![answer]
 }
+
+/// A transparent 1×1 PNG, the screenshot of a computer call that has none.
+const BLANK_SCREENSHOT: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
 /// Opens the marker a run's message carries: `[gpt-live backend turn <driver>:<token>]`.
 const TURN_MARKER: &str = "[gpt-live backend turn ";
 
 /// The most items kept for one backend response still in progress.
 const COLLECT_LIMIT: usize = 256;
+
+/// The answers and continuations remembered for matching a rejection Live reports.
+const SENT_MEMORY: usize = 512;
 
 /// How long a call stays held for approval before it is answered as not approved in time.
 const DEFAULT_HOLD_TIMEOUT: Duration = Duration::from_secs(600);
@@ -394,8 +420,8 @@ struct OpenCall {
     turn: Arc<Turn>,
 }
 
-/// One call's answer, on its way to the turn's session.
-type Answer = (Arc<Turn>, Option<Value>);
+/// One call's answer items, on their way to the turn's session.
+type Answer = (Arc<Turn>, Vec<Value>);
 
 #[derive(Default)]
 struct RelayState {
@@ -405,6 +431,8 @@ struct RelayState {
     open: HashMap<(u64, String), OpenCall>,
     /// The ADK session each driver's runs use, so no two drivers share one.
     drivers: HashMap<u64, AdkIdentity>,
+    /// The event IDs of the answers and continuations sent, newest last, with their turn.
+    sent: VecDeque<(String, Arc<Turn>)>,
 }
 
 struct Relay {
@@ -444,6 +472,7 @@ impl Relay {
         state.drivers.remove(&driver);
         state.waiting.retain(|_, turn| turn.driver != driver);
         state.open.retain(|(owner, _), _| *owner != driver);
+        state.sent.retain(|(_, turn)| turn.driver != driver);
     }
 
     /// Sends `answers` to their sessions, and `response.create` for each turn they complete.
@@ -451,24 +480,55 @@ impl Relay {
     /// sends nothing more.
     async fn deliver(&self, answers: Vec<Answer>) -> adk_core::Result<()> {
         let mut first: Option<AdkError> = None;
-        for (turn, answer) in answers {
-            if turn.failed.load(Ordering::SeqCst) {
-                continue;
+        'answers: for (turn, items) in answers {
+            for item in items {
+                if turn.failed.load(Ordering::SeqCst) {
+                    continue 'answers;
+                }
+                match turn.session.create_response_item(item).await {
+                    Ok(event_id) => self.sent(event_id, &turn),
+                    Err(error) => {
+                        turn.failed.store(true, Ordering::SeqCst);
+                        first.get_or_insert(undelivered(error));
+                        continue 'answers;
+                    }
+                }
             }
-            if let Some(answer) = answer
-                && let Err(error) = turn.session.create_response_item(answer).await
-            {
-                turn.failed.store(true, Ordering::SeqCst);
-                first.get_or_insert(undelivered(error));
-                continue;
-            }
-            if turn.settle_one()
-                && let Err(error) = turn.session.force_delegation().await
-            {
-                first.get_or_insert(undelivered(error));
+            if turn.settle_one() && !turn.failed.load(Ordering::SeqCst) {
+                match turn.session.force_delegation().await {
+                    Ok(event_id) => self.sent(event_id, &turn),
+                    Err(error) => {
+                        first.get_or_insert(undelivered(error));
+                    }
+                }
             }
         }
         first.map_or(Ok(()), Err)
+    }
+
+    /// Remembers that `event_id` carried an answer or continuation of `turn`, so a rejection
+    /// Live reports for it fails the turn.
+    fn sent(&self, event_id: String, turn: &Arc<Turn>) {
+        let mut state = self.state();
+        if state.sent.len() == SENT_MEMORY {
+            state.sent.pop_front();
+        }
+        state.sent.push_back((event_id, Arc::clone(turn)));
+    }
+
+    /// The turn of `driver` whose event `event_id` Live rejected: marked failed, its open
+    /// calls dropped, since nothing more can reach the backend for it.
+    fn rejected(&self, driver: u64, event_id: &str) -> Option<Arc<Turn>> {
+        let mut state = self.state();
+        let index =
+            state.sent.iter().position(|(sent, turn)| sent == event_id && turn.driver == driver)?;
+        let (_, turn) = state.sent.remove(index)?;
+        if turn.failed.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        state.open.retain(|_, call| !Arc::ptr_eq(&call.turn, &turn));
+        state.waiting.remove(&turn.token);
+        Some(turn)
     }
 
     /// Takes the answers `parts`, newest first, settle for the open calls of `driver`: the
@@ -1063,7 +1123,10 @@ impl LiveResponsesDriver {
             let mut tasks: Vec<JoinHandle<()>> = Vec::new();
             loop {
                 match events.recv().await {
-                    Ok(LiveEvent::Closed { .. }) | Err(RecvError::Closed) => break,
+                    Ok(LiveEvent::Closed { .. }) | Err(RecvError::Closed) => {
+                        driver.collecting.lock().unwrap_or_else(PoisonError::into_inner).clear();
+                        break;
+                    }
                     Ok(event) => {
                         if let Some(task) = driver.observe(&live, &event) {
                             tasks.retain(|task| !task.is_finished());
@@ -1092,11 +1155,29 @@ impl LiveResponsesDriver {
         live: &Arc<LiveSession>,
         event: &LiveEvent,
     ) -> Option<JoinHandle<()>> {
-        let LiveEvent::ResponseEvent { delegation_id, event } = event else {
-            if matches!(event, LiveEvent::Closed { .. }) {
-                self.collecting.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        let (delegation_id, event) = match event {
+            LiveEvent::ResponseEvent { delegation_id, event } => (delegation_id, event),
+            LiveEvent::Error { client_event_id: Some(id), code, kind, param, .. } => {
+                let turn = self.relay.rejected(self.id, id)?;
+                // A rejected answer leaves the backend waiting on an output it never gets, so
+                // the failure is told instead of hanging the delegation.
+                tracing::error!(
+                    error.code = %code,
+                    error.kind = %kind,
+                    error.param = param.as_deref().unwrap_or_default(),
+                    "gpt-live rejected a backend tool result; the delegated task failed"
+                );
+                return Some(tokio::spawn(async move {
+                    let failed = "The delegated task failed: GPT-Live rejected the application's \
+                                  tool result. Tell the caller and offer to try again.";
+                    let _ = turn.session.append_context(LiveContext::Thinking, failed, None).await;
+                }));
             }
-            return None;
+            LiveEvent::Closed { .. } => {
+                self.collecting.lock().unwrap_or_else(PoisonError::into_inner).clear();
+                return None;
+            }
+            _ => return None,
         };
         let key = delegation_id.clone().unwrap_or_default();
         let mut collecting = self.collecting.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1315,12 +1396,17 @@ mod tests {
         name: &'static str,
         calls: Arc<Mutex<Vec<(String, Value)>>>,
         native: Option<Value>,
-        gate: Option<Arc<tokio::sync::Notify>>,
+        builtin: bool,
     }
 
     impl Echo {
         fn new(name: &'static str, calls: &Arc<Mutex<Vec<(String, Value)>>>) -> Self {
-            Self { name, calls: calls.clone(), native: None, gate: None }
+            Self { name, calls: calls.clone(), native: None, builtin: false }
+        }
+
+        fn native(mut self, declaration: Value) -> Self {
+            self.native = Some(declaration);
+            self
         }
     }
 
@@ -1343,7 +1429,7 @@ mod tests {
         }
 
         fn is_builtin(&self) -> bool {
-            self.native.is_some()
+            self.builtin
         }
 
         async fn execute(
@@ -1352,9 +1438,6 @@ mod tests {
             args: Value,
         ) -> adk_core::Result<Value> {
             self.calls.lock().unwrap().push((ctx.session_id().to_string(), args.clone()));
-            if let Some(gate) = &self.gate {
-                gate.notified().await;
-            }
             Ok(json!({"order": args["id"], "session": ctx.session_id()}))
         }
     }
@@ -1648,6 +1731,102 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// A computer call refused by policy has no screenshot to return; it is answered with a
+    /// blank one and a note saying why, so the backend continues instead of waiting.
+    #[tokio::test]
+    async fn a_computer_call_refused_by_policy_is_answered() {
+        use adk_agent::LlmAgentBuilder;
+
+        let (url, server) = mock(|mut peer, _| async move {
+            started(&mut peer).await;
+            reply(
+                &mut peer,
+                backend_item(json!({"type": "computer_call", "id": "cu_1",
+                "call_id": "call_c", "actions": [{"type": "click", "x": 4, "y": 2}],
+                "status": "completed"})),
+            )
+            .await;
+            reply(&mut peer, response_done("resp_1")).await;
+            let output = receive(&mut peer).await;
+            assert_eq!(output["item"]["type"], "computer_call_output");
+            assert_eq!(output["item"]["call_id"], "call_c");
+            assert_eq!(output["item"]["output"]["image_url"], BLANK_SCREENSHOT);
+            let note = receive(&mut peer).await;
+            assert_eq!(
+                (note["item"]["type"].as_str(), note["item"]["role"].as_str()),
+                (Some("message"), Some("developer"))
+            );
+            let text = note["item"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("not run") && text.contains("screens stay closed"), "{text}");
+            assert_eq!(receive(&mut peer).await["type"], "response.create");
+            reply(&mut peer, closed()).await;
+        })
+        .await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let model = LiveResponsesModel::new("gpt-6-luna");
+        let agent = LlmAgentBuilder::new("backend")
+            .model(Arc::new(model.clone()))
+            .tool(Arc::new(Echo::new("screen", &calls).native(json!({"type": "computer"}))))
+            .build()
+            .unwrap();
+        let policy =
+            adk_core::DeclarativePolicy::builder().deny("screen", "screens stay closed").build();
+        let runner = runner_with(agent, &["call-1"], Some(policy)).await;
+        let driver = Arc::new(driver_in(&runner, &model, "call-1").unwrap());
+        let live = responses_session(&url).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), serve(driver, live))
+            .await
+            .expect("the session finishes");
+        server.await.unwrap();
+        assert!(calls.lock().unwrap().is_empty(), "a refused call never runs");
+    }
+
+    /// The field `response.item.create` carries its item in is not documented. When Live
+    /// rejects an answer, the driver reads the error and tells Live the task failed, instead
+    /// of leaving the delegation waiting.
+    #[tokio::test]
+    async fn a_rejected_backend_output_fails_the_task_loudly() {
+        use adk_agent::LlmAgentBuilder;
+
+        let (url, server) = mock(|mut peer, _| async move {
+            started(&mut peer).await;
+            reply(&mut peer, function_call("call_1", "find_order", json!({"id": "7"}))).await;
+            reply(&mut peer, response_done("resp_1")).await;
+            let output = receive(&mut peer).await;
+            assert_eq!(output["type"], "response.item.create");
+            assert_eq!(receive(&mut peer).await["type"], "response.create");
+            // Recorded shape of Live's nonfatal error for a rejected client event.
+            reply(
+                &mut peer,
+                json!({"type": "error", "event_id": "evt_srv_1", "error": {
+                "type": "invalid_request_error", "code": "invalid_value",
+                "message": "Unknown parameter: 'item'.", "param": "item",
+                "client_event_id": output["event_id"]}}),
+            )
+            .await;
+            let failed = receive(&mut peer).await;
+            assert_eq!(failed["type"], "session.thinking.append");
+            assert!(failed["delegation_id"].is_null());
+            assert!(failed["content"].as_str().unwrap().contains("rejected"));
+            reply(&mut peer, closed()).await;
+        })
+        .await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let model = LiveResponsesModel::new("gpt-6-luna");
+        let agent = LlmAgentBuilder::new("backend")
+            .model(Arc::new(model.clone()))
+            .tool(Arc::new(Echo::new("find_order", &calls)))
+            .build()
+            .unwrap();
+        let runner = runner_with(agent, &["call-1"], None).await;
+        let driver = Arc::new(driver_in(&runner, &model, "call-1").unwrap());
+        let live = responses_session(&url).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), serve(driver, live))
+            .await
+            .expect("the session finishes");
+        server.await.unwrap();
+    }
+
     /// A turn with a held call still answers its other open calls, here a built-in the agent
     /// skips, so only the held call keeps the backend waiting.
     #[tokio::test]
@@ -1671,8 +1850,8 @@ mod tests {
         .await;
         let calls = Arc::new(Mutex::new(Vec::new()));
         let model = LiveResponsesModel::new("gpt-6-luna");
-        let mut builtin = Echo::new("web_lookup", &calls);
-        builtin.native = Some(json!({"type": "web_search"}));
+        let mut builtin = Echo::new("web_lookup", &calls).native(json!({"type": "web_search"}));
+        builtin.builtin = true;
         let agent = LlmAgentBuilder::new("backend")
             .model(Arc::new(model.clone()))
             .tool(Arc::new(Echo::new("move_meeting", &calls)))
@@ -1931,20 +2110,18 @@ mod tests {
         let function = json!({"type": "function_call", "call_id": "c1", "name": "find"});
         assert_eq!(
             answer(Kind::Function, "c1", &function, &outcome),
-            Some(
+            vec![
                 json!({"type": "function_call_output", "call_id": "c1", "output": "{\"order\":\"shipped\"}"})
-            )
+            ]
         );
         let refused = json!({"error": "denied by policy"});
         let outcome = Outcome { response: &refused, failed: true, inline: &[], files: &[] };
         let request = json!({"type": "mcp_approval_request", "id": "apr_1", "server_label": "crm"});
         assert_eq!(
             answer(Kind::McpApproval, "apr_1", &request, &outcome),
-            Some(json!({"type": "mcp_approval_response", "approval_request_id": "apr_1",
-                "approve": false, "reason": "denied by policy"}))
+            vec![json!({"type": "mcp_approval_response", "approval_request_id": "apr_1",
+                "approve": false, "reason": "denied by policy"})]
         );
-        let computer = json!({"type": "computer_call", "call_id": "c9", "actions": []});
-        assert_eq!(answer(Kind::Computer, "c9", &computer, &outcome), None);
     }
 
     #[test]
