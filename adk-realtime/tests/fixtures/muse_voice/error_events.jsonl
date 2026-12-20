@@ -1,0 +1,12 @@
+{"dir":"out","t":0.0,"frame":{"model":"muse-realtime-voice-1.0","authorization":{"access_token":"<redacted>"},"session":{"instructions":"You are a brief order-support voice agent. Keep replies to one short sentence.","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"turn_detection":{"create_response":true,"vad_settings":{"type":"native_vad","endpointing_delay_ms":600}}},"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"jade"}},"max_output_tokens":200}}}
+{"dir":"out","t":1.515,"frame":{"event_id":"evt_client_1","type":"input_audio_buffer.commit","message":{"type":"input_audio_buffer.commit"}}}
+{"dir":"in","t":2.537,"frame":{"message":{"session":{"model":"muse-realtime-voice-1.0","id":"voyager/model_api/realtime/00000000000000000000000000000004","max_output_tokens":200,"audio":{"output":{"voice":"jade","format":{"rate":24000,"type":"audio/pcm"}},"input":{"turn_detection":{"vad_settings":{"type":"native_vad"},"create_response":true},"format":{"rate":24000,"type":"audio/pcm"}}},"instructions":"You are a brief order-support voice agent. Keep replies to one short sentence."},"type":"session.created"},"type":"session.created","event_id":"evt-41f6c646-b0a3-4f99-b6e7-d15c9ffbd6fe"}}
+{"dir":"in","t":2.638,"frame":{"message":{"error":{"message":"Client audio buffer commits are unsupported when VAD is enabled.","type":"invalid_request_error"},"type":"error"},"type":"error","event_id":"evt-e17e7259-5868-471e-a4c7-a6149c9f29d1"}}
+{"dir":"out","t":3.016,"frame":{"event_id":"evt_client_2","type":"no.such.event","message":{"type":"no.such.event"}}}
+{"dir":"in","t":3.166,"frame":{"message":{"error":{"message":"unsupported event type 'no.such.event'","type":"invalid_request_error"},"type":"error"},"type":"error","event_id":""}}
+{"dir":"out","t":4.517,"frame":{"event_id":"evt_client_3","type":"delegation.item.create","message":{"type":"delegation.item.create","item":{"type":"function_call_output","call_id":"call_missing","output":{"type":"text","value":"x"}}}}}
+{"dir":"out","t":6.018,"frame":{"type":"response.create"}}
+{"dir":"in","t":6.17,"frame":{"message":{"error":{"message":"unsupported event type ''","type":"invalid_request_error"},"type":"error"},"type":"error","event_id":""}}
+{"dir":"note","t":10.675,"event":"reader ended","close_code":1000,"close_reason":""}
+{"dir":"note","t":10.675,"event":"client closed","close_code":1000,"close_reason":""}
+{"dir":"note","t":10.675,"event":"done"}

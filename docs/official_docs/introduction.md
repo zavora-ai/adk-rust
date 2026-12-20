@@ -333,6 +333,7 @@ Available features:
 - `vision-local`: `vision` plus the on-device backends on ONNX Runtime and Candle (in no tier)
 - `surface`: Agent surfaces, `adk_rust::surface`: the engine and the web home (in no tier)
 - `openai-live`: OpenAI GPT-Live, `adk_rust::realtime::openai::live`: sessions, delegation into governed runs, browser video and SIP (Experimental, in no tier)
+- `muse-voice`: Meta Muse Realtime Voice, `adk_rust::realtime::muse`: sessions, client and Responses delegation into governed runs, session-time metering (Experimental, in no tier)
 
 `adk-rust/Cargo.toml` lists every feature.
 
