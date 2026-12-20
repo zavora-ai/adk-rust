@@ -112,3 +112,20 @@ async fn an_expired_reservation_stops_holding_budget() {
     ledger.commit(abandoned, 40).await.expect("a late commit still records the spend");
     assert_eq!(ledger.spent(&key, SpendPeriod::Lifetime).await.unwrap(), 40);
 }
+
+#[tokio::test]
+async fn unreserved_spend_is_recorded_past_a_cap_the_ledger_already_exceeds() {
+    let database = FileDatabase::new();
+    let ledger = database.ledger(daily_cap(100)).await;
+    let key = SpendKey::org("acme").with_agent("desk").with_vendor("openai");
+    let held = ledger.reserve(&key, 100).await.unwrap();
+    ledger.commit(held, 120).await.unwrap();
+
+    ledger.commit_unreserved(&key, 35).await.unwrap();
+    assert_eq!(ledger.spent(&SpendKey::org("acme"), SpendPeriod::Day).await.unwrap(), 155);
+    assert_eq!(
+        ledger.spent(&SpendKey::org("acme").with_vendor("gemini"), SpendPeriod::Day).await.unwrap(),
+        0
+    );
+    assert_eq!(ledger.reserve(&key, 0).await.unwrap_err().code, SPEND_LIMIT_EXCEEDED_CODE);
+}

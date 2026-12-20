@@ -87,6 +87,11 @@ macro_rules! impl_scoped_tool {
                 ($inner).call_intent(args)
             }
 
+            fn requires_confirmation(&self, args: &Value) -> bool {
+                let $self_ident = self;
+                ($inner).requires_confirmation(args)
+            }
+
             fn resource_lane(&self) -> Option<&str> {
                 let $self_ident = self;
                 ($inner).resource_lane()
@@ -212,6 +217,11 @@ macro_rules! impl_scoped_tool {
             fn call_intent(&self, args: &Value) -> adk_core::CallIntent {
                 let $self_ident = self;
                 ($inner).call_intent(args)
+            }
+
+            fn requires_confirmation(&self, args: &Value) -> bool {
+                let $self_ident = self;
+                ($inner).requires_confirmation(args)
             }
 
             fn resource_lane(&self) -> Option<&str> {

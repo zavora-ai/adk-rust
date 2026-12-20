@@ -236,6 +236,10 @@ impl Tool for PermissionTool {
         self.inner.call_intent(args)
     }
 
+    fn requires_confirmation(&self, args: &serde_json::Value) -> bool {
+        self.inner.requires_confirmation(args)
+    }
+
     fn resource_lane(&self) -> Option<&str> {
         self.inner.resource_lane()
     }
@@ -626,6 +630,10 @@ impl Tool for CredentialedTool {
 
     fn call_intent(&self, args: &serde_json::Value) -> adk_core::CallIntent {
         self.inner.call_intent(args)
+    }
+
+    fn requires_confirmation(&self, args: &serde_json::Value) -> bool {
+        self.inner.requires_confirmation(args)
     }
 
     fn resource_lane(&self) -> Option<&str> {

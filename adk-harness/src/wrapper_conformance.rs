@@ -1,8 +1,9 @@
 //! What every harness tool wrapper forwards to the tool it wraps, for the governed path.
 //!
-//! `Tool`'s governance methods have defaults — no declared intent, no lane, the class from
-//! the effect — so a wrapper that forgets one still compiles and silently drops it: a hidden
-//! argument is no longer returned unmade, and a desktop tool no longer takes its lane. Each
+//! `Tool`'s governance methods have defaults — no declared intent, no lane, no confirmation
+//! requirement, the class from the effect — so a wrapper that forgets one still compiles and
+//! silently drops it: a hidden argument is no longer returned unmade, a desktop tool no longer
+//! takes its lane, and a call its tool asks a person about runs on the policy. Each
 //! wrapper's tests wrap [`sentinel`] and call [`assert_forwards_governance`].
 
 use std::sync::Arc;
@@ -45,6 +46,10 @@ impl Tool for SentinelTool {
         Some(SENTINEL_LANE)
     }
 
+    fn requires_confirmation(&self, args: &Value) -> bool {
+        args.get("force").is_some()
+    }
+
     async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> Result<Value> {
         Ok(Value::Null)
     }
@@ -56,7 +61,7 @@ pub(crate) fn sentinel() -> Arc<dyn Tool> {
 }
 
 /// Asserts that `wrapped`, a wrapper around [`sentinel`], reports the sentinel's class, call
-/// intent and lane.
+/// intent, lane and confirmation requirement.
 pub(crate) fn assert_forwards_governance(wrapper: &str, wrapped: &dyn Tool) {
     let args = json!({ "effect": "send_external", "force": true });
     assert_eq!(wrapped.effect_class(), EffectClass::Delete, "{wrapper} drops the effect class");
@@ -66,4 +71,5 @@ pub(crate) fn assert_forwards_governance(wrapper: &str, wrapped: &dyn Tool) {
         "{wrapper} drops the call's declared effect or hidden-argument note"
     );
     assert_eq!(wrapped.resource_lane(), Some(SENTINEL_LANE), "{wrapper} drops the resource lane");
+    assert!(wrapped.requires_confirmation(&args), "{wrapper} drops the confirmation requirement");
 }

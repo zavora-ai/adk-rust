@@ -903,12 +903,15 @@ impl Agent for RealtimeAgent {
 
             // ===== CONNECT TO REALTIME SESSION =====
             let session = match connect_scope.within(model.connect(config)).await {
-                Ok(s) => s,
+                Ok(s) => Arc::new(s),
                 Err(e) => {
                     yield Err(AdkError::model(format!("Failed to connect: {}", e)));
                     return;
                 }
             };
+            // A runner stops reading at the run's first error and drops this stream, so the
+            // session is closed then too, not only where the run closes it.
+            let mut closer = CloseOnDrop(Some(session.clone()));
 
             // Yield session started event
             let mut start_event = Event::new(&invocation_id);
@@ -992,7 +995,7 @@ impl Agent for RealtimeAgent {
                             Ok(false) => continue,
                             Err(error) => {
                                 yield Err(error);
-                                let _ = session.close().await;
+                                closer.close().await;
                                 return;
                             }
                         }
@@ -1004,7 +1007,7 @@ impl Agent for RealtimeAgent {
                             && let Err(exceeded) = tracker.begin_tool_calls(1)
                         {
                             yield Err(exceeded.into());
-                            let _ = session.close().await;
+                            closer.close().await;
                             return;
                         }
                         let outcome = match dispatch_tool(
@@ -1024,7 +1027,7 @@ impl Agent for RealtimeAgent {
                             Ok(outcome) => outcome,
                             Err(error) => {
                                 yield Err(error);
-                                let _ = session.close().await;
+                                closer.close().await;
                                 return;
                             }
                         };
@@ -1054,7 +1057,7 @@ impl Agent for RealtimeAgent {
                             .await
                         {
                             yield Err(AdkError::model(format!("Failed to send resumed result: {e}")));
-                            let _ = session.close().await;
+                            closer.close().await;
                             return;
                         }
                     }
@@ -1067,11 +1070,15 @@ impl Agent for RealtimeAgent {
             for part in &user_content.parts {
                 if let Part::Text { text } = part {
                     if let Err(e) = session.send_text(text).await {
+                        closer.close().await;
                         yield Err(AdkError::model(format!("Failed to send text: {}", e)));
                         return;
                     }
-                    // Request a response
-                    if let Err(e) = session.create_response().await {
+                    // A model that decides when to answer (GPT-Live) refuses the request.
+                    if !model.answers_on_its_own()
+                        && let Err(e) = session.create_response().await
+                    {
+                        closer.close().await;
                         yield Err(AdkError::model(format!("Failed to create response: {}", e)));
                         return;
                     }
@@ -1239,7 +1246,7 @@ impl Agent for RealtimeAgent {
                                     && let Err(e) = meter.begin_response().await
                                 {
                                     yield Err(AdkError::model(e.to_string()));
-                                    let _ = session.close().await;
+                                    closer.close().await;
                                     return;
                                 }
                             }
@@ -1258,7 +1265,7 @@ impl Agent for RealtimeAgent {
                                     Err(error) => {
                                         let _ = session.interrupt().await;
                                         yield Err(error);
-                                        let _ = session.close().await;
+                                        closer.close().await;
                                         return;
                                     }
                                 };
@@ -1311,7 +1318,7 @@ impl Agent for RealtimeAgent {
                                     Err(error) => {
                                         let _ = session.interrupt().await;
                                         yield Err(error);
-                                        let _ = session.close().await;
+                                        closer.close().await;
                                         return;
                                     }
                                 };
@@ -1365,7 +1372,7 @@ impl Agent for RealtimeAgent {
                                         transfer_event.actions.transfer_to_agent = Some(target);
                                         yield Ok(transfer_event);
 
-                                        let _ = session.close().await;
+                                        closer.close().await;
                                         return;
                                     }
                                     // A transfer with no readable target is answered, not followed.
@@ -1377,7 +1384,7 @@ impl Agent for RealtimeAgent {
                                     };
                                     if let Err(e) = session.send_tool_response(response).await {
                                         yield Err(AdkError::model(format!("Failed to send tool response: {}", e)));
-                                        let _ = session.close().await;
+                                        closer.close().await;
                                         return;
                                     }
                                     continue;
@@ -1402,7 +1409,7 @@ impl Agent for RealtimeAgent {
                                     });
                                     yield Ok(budget_event);
                                     yield Err(exceeded.into());
-                                    let _ = session.close().await;
+                                    closer.close().await;
                                     return;
                                 }
 
@@ -1438,7 +1445,7 @@ impl Agent for RealtimeAgent {
                                         Err(error) => {
                                             // The kill switch or the approval service ended the run.
                                             yield Err(error);
-                                            let _ = session.close().await;
+                                            closer.close().await;
                                             return;
                                         }
                                     }
@@ -1464,7 +1471,7 @@ impl Agent for RealtimeAgent {
 
                                 // Check for escalation
                                 if actions.escalate || actions.skip_summarization {
-                                    let _ = session.close().await;
+                                    closer.close().await;
                                     return;
                                 }
 
@@ -1475,7 +1482,7 @@ impl Agent for RealtimeAgent {
                                 };
                                 if let Err(e) = session.send_tool_response(response).await {
                                     yield Err(AdkError::model(format!("Failed to send tool response: {}", e)));
-                                    let _ = session.close().await;
+                                    closer.close().await;
                                     return;
                                 }
                             }
@@ -1497,7 +1504,7 @@ impl Agent for RealtimeAgent {
                                             Err(error) => {
                                                 let _ = session.interrupt().await;
                                                 yield Err(error);
-                                                let _ = session.close().await;
+                                                closer.close().await;
                                                 return;
                                             }
                                         };
@@ -1528,7 +1535,7 @@ impl Agent for RealtimeAgent {
                                         Ok(usage) => usage,
                                         Err(e) => {
                                             yield Err(AdkError::model(e.to_string()));
-                                            let _ = session.close().await;
+                                            closer.close().await;
                                             return;
                                         }
                                     },
@@ -1574,6 +1581,8 @@ impl Agent for RealtimeAgent {
                     }
                 }
             }
+            // The session failed or ended; either way it is closed before the run finishes.
+            closer.close().await;
 
             // What the user said last is kept even when the session ended before the model
             // answered it.
@@ -1657,6 +1666,31 @@ impl Agent for RealtimeAgent {
         };
 
         Ok(Box::pin(s))
+    }
+}
+
+/// Closes a run's realtime session once: where the run closes it, or when the run's stream is
+/// dropped first, as a runner drops it after the run's first error.
+struct CloseOnDrop(Option<Arc<crate::session::BoxedSession>>);
+
+impl CloseOnDrop {
+    /// Closes the session now, unless it already was.
+    async fn close(&mut self) {
+        if let Some(session) = self.0.take() {
+            let _ = session.close().await;
+        }
+    }
+}
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if let Some(session) = self.0.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                let _ = session.close().await;
+            });
+        }
     }
 }
 
@@ -1910,11 +1944,20 @@ async fn dispatch_tool(
         Some(result) => result,
         None => {
             let gate = adk_core::ToolGate::for_context(ctx.as_ref());
+            let requires_confirmation = ctx.requires_tool_confirmation(&name)
+                || policy.confirmation.requires_confirmation(&name)
+                || tool.requires_confirmation(&args);
+            // A resumed call keeps the approval window fixed when it was held, which its held
+            // response records.
+            let held_window = resumes.as_ref().and_then(|_| {
+                adk_core::held_call_window(
+                    &ctx.session()
+                        .conversation_history_scoped(Some(ctx.agent_name()), ctx.branch()),
+                    call_id,
+                )
+            });
             let mut call = adk_core::GovernedCall::for_tool(tool.as_ref(), call_id, args)
-                .requiring_confirmation(
-                    ctx.requires_tool_confirmation(&name)
-                        || policy.confirmation.requires_confirmation(&name),
-                );
+                .requiring_confirmation(requires_confirmation);
             // A resumed call runs under a later invocation, so it is ledgered under its held
             // call's identity, as `LlmAgent` ledgers it.
             let ledger_key = match &resumes {
@@ -1930,11 +1973,12 @@ async fn dispatch_tool(
             if let Some(held) = resumes {
                 call = call.resuming(held);
             }
-            let facts = adk_core::CallFacts::of(tool.as_ref(), &call.args);
-            match adk_core::authorize_tool_call_outcome(&gate, call, facts)
-                .await?
-                .into_authorization()
-            {
+            let facts =
+                adk_core::CallFacts::of(tool.as_ref(), &call.args).with_held_window(held_window);
+            let (authorization, pending) = crate::runner::held_answer(
+                adk_core::authorize_tool_call_outcome(&gate, call, facts).await?,
+            );
+            match authorization {
                 adk_core::ToolAuthorization::Execute { args, confirmation: decision } => {
                     confirmation = decision;
                     let effect = tool.effect();
@@ -2041,11 +2085,13 @@ async fn dispatch_tool(
                     status = Some(ToolResultStatus::Refused);
                     serde_json::json!({ "error": reason })
                 }
+                // Answered as pending, not as an error, so the hold outlives this answer
+                // (`held_tool_calls`) and a later run reads the window it was held under.
                 adk_core::ToolAuthorization::Pending { request, reason } => {
                     held = Some(request);
                     run_after_tool_callbacks = false;
                     status = Some(ToolResultStatus::Held);
-                    serde_json::json!({ "error": reason })
+                    pending.unwrap_or_else(|| adk_core::confirmation_pending_response(reason))
                 }
             }
         }
@@ -2389,7 +2435,7 @@ mod tool_safety_tests {
         let ctx = Arc::new(CapableParent {
             content: Content::new("user"),
             config,
-            session: TestSession,
+            session: TestSession::default(),
             shared: Arc::new(SharedState::new()),
         }) as Arc<dyn InvocationContext>;
         let hooks =
@@ -2467,7 +2513,7 @@ mod tool_safety_tests {
         let ctx = Arc::new(CapableParent {
             content: Content::new("user"),
             config,
-            session: TestSession,
+            session: TestSession::default(),
             shared: Arc::new(SharedState::new()),
         }) as Arc<dyn InvocationContext>;
         let policy = ToolResultPolicy {
@@ -2511,6 +2557,111 @@ mod tool_safety_tests {
             Some("urn:adk:agent:app/agent")
         );
         assert_eq!(held.origin, Some(adk_core::ToolOrigin::of(tool.as_ref())));
+    }
+
+    /// Holds every call for approval within a window that closes at `0`, an RFC 3339 instant.
+    #[derive(Debug)]
+    struct ClosesAt(&'static str);
+
+    #[async_trait]
+    impl adk_core::ToolPolicy for ClosesAt {
+        async fn evaluate(
+            &self,
+            _request: &adk_core::ToolPolicyRequest,
+        ) -> adk_core::PolicyDecision {
+            adk_core::PolicyDecision::deny("evaluate_verdict was not used")
+        }
+
+        async fn evaluate_verdict(
+            &self,
+            _request: &adk_core::ToolPolicyRequest,
+            _call: &adk_core::PolicyCall<'_>,
+        ) -> adk_core::PolicyVerdict {
+            adk_core::PolicyVerdict::require_approval("needs a person")
+                .expires_at(self.0.parse().unwrap())
+        }
+    }
+
+    /// E-CORE-2: a held call is answered as pending, not as an error, so the hold outlives the
+    /// answer, and the answer records the window the call was held under.
+    #[tokio::test]
+    async fn a_held_call_is_answered_as_pending_with_its_window() {
+        let executions = Arc::new(AtomicUsize::new(0));
+        let tool = counting(&executions);
+        let closes = "2099-01-01T00:00:00Z";
+        let config = RunConfig::builder().tool_policy(Arc::new(ClosesAt(closes))).build();
+        let outcome = dispatch_with(config, &tool, "{}", vec![], vec![]).await.unwrap();
+        assert!(outcome.held.is_some(), "held without a decision");
+        assert!(adk_core::is_confirmation_pending(&outcome.result), "{}", outcome.result);
+        let history = [Content {
+            role: "function".to_string(),
+            parts: vec![outcome.part("counting", "call-1")],
+        }];
+        assert_eq!(adk_core::held_call_window(&history, "call-1"), Some(closes.parse().unwrap()));
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+    }
+
+    /// E-CORE-2: a resumed call keeps the window recorded when it was held, so an approval
+    /// after it closed is refused even though the policy now returns a later one.
+    #[tokio::test]
+    async fn a_resumed_call_keeps_the_window_fixed_when_it_was_held() {
+        let executions = Arc::new(AtomicUsize::new(0));
+        let tool = counting(&executions);
+        let policy = Arc::new(ClosesAt("2099-01-01T00:00:00Z"));
+        let held = {
+            let config = RunConfig::builder().tool_policy(policy.clone()).build();
+            let outcome = dispatch_with(config, &tool, "{}", vec![], vec![]).await.unwrap();
+            outcome.held.expect("held without a decision")
+        };
+        let recorded = adk_core::confirmation_pending_response_until(
+            "Tool 'counting' requires confirmation",
+            Some("2020-01-01T00:00:00Z".parse().unwrap()),
+        );
+        let ctx = Arc::new(CapableParent {
+            content: Content::new("user"),
+            config: RunConfig::builder()
+                .tool_policy(policy)
+                .tool_approval(held.fingerprint(), adk_core::ToolApproval::approve())
+                .build(),
+            session: TestSession {
+                history: vec![Content {
+                    role: "function".to_string(),
+                    parts: vec![Part::FunctionResponse {
+                        function_response: adk_core::FunctionResponseData::new(
+                            "counting", recorded,
+                        ),
+                        id: Some("call-1".to_string()),
+                        annotations: None,
+                    }],
+                }],
+            },
+            shared: Arc::new(SharedState::new()),
+        }) as Arc<dyn InvocationContext>;
+        let policy = ToolResultPolicy {
+            timeout: std::time::Duration::from_millis(50),
+            screen: None,
+            expose_error_messages: false,
+            confirmation: adk_core::ToolConfirmationPolicy::Never,
+        };
+        let hooks = DispatchHooks {
+            before_tool_callbacks: &[],
+            after_tool_callbacks: &[],
+            policy: &policy,
+        };
+        let outcome = dispatch_tool(&ctx, &tool, "call-1", "{}", &hooks, Some(held)).await.unwrap();
+        assert_eq!(outcome.status, Some(ToolResultStatus::Refused), "{}", outcome.result);
+        assert!(
+            outcome.result["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("approval window closed")),
+            "{}",
+            outcome.result
+        );
+        assert_eq!(
+            executions.load(Ordering::SeqCst),
+            0,
+            "the approved call must not run after its window"
+        );
     }
 
     /// ROADMAP "No content guardrails on the model's own text or transcript events".
@@ -2594,7 +2745,7 @@ mod tool_safety_tests {
         assert_eq!(held.held.map(|request| request.tool_name), Some("counting".to_string()));
         assert_eq!(
             held.result,
-            serde_json::json!({ "error": "Tool 'counting' requires confirmation" })
+            adk_core::confirmation_pending_response("Tool 'counting' requires confirmation")
         );
     }
 
@@ -2904,7 +3055,10 @@ mod tool_safety_tests {
         }
     }
 
-    struct TestSession;
+    #[derive(Default)]
+    struct TestSession {
+        history: Vec<Content>,
+    }
     impl adk_core::Session for TestSession {
         fn id(&self) -> &str {
             "session"
@@ -2919,7 +3073,7 @@ mod tool_safety_tests {
             &TestState
         }
         fn conversation_history(&self) -> Vec<Content> {
-            Vec::new()
+            self.history.clone()
         }
     }
 
@@ -3001,7 +3155,7 @@ mod tool_safety_tests {
         let parent = Arc::new(CapableParent {
             content: Content::new("user"),
             config: RunConfig::default(),
-            session: TestSession,
+            session: TestSession::default(),
             shared: Arc::new(SharedState::new()),
         }) as Arc<dyn InvocationContext>;
 
@@ -3172,9 +3326,9 @@ mod tool_safety_tests {
                 outcome.part("counting", "call-1"),
                 part(
                     "counting",
-                    serde_json::json!({
-                        "error": "Tool 'counting' requires confirmation: voice actions"
-                    }),
+                    adk_core::confirmation_pending_response(
+                        "Tool 'counting' requires confirmation: voice actions"
+                    ),
                     status("held"),
                 )
             );

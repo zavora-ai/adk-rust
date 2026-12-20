@@ -626,3 +626,89 @@ async fn an_unknown_outcome_supersedes_a_delegates_request_and_withdraws_it() {
     assert!(runner.held_calls().await.unwrap().is_empty(), "the call is not held");
     assert!(store.pending(&scope()).await.unwrap().is_empty(), "the request is withdrawn");
 }
+
+/// A policy that opens the approval window from the time it is asked: the first call's
+/// closes after `first`, every later one an hour on.
+#[derive(Debug)]
+struct ShiftingWindow {
+    first: Duration,
+    asked: AtomicUsize,
+}
+
+#[async_trait]
+impl adk_core::ToolPolicy for ShiftingWindow {
+    async fn evaluate(&self, _request: &adk_core::ToolPolicyRequest) -> adk_core::PolicyDecision {
+        adk_core::PolicyDecision::deny("evaluate_verdict was not used")
+    }
+
+    async fn evaluate_verdict(
+        &self,
+        _request: &adk_core::ToolPolicyRequest,
+        _call: &adk_core::PolicyCall<'_>,
+    ) -> adk_core::PolicyVerdict {
+        let open = match self.asked.fetch_add(1, Ordering::SeqCst) {
+            0 => chrono::Duration::from_std(self.first).unwrap(),
+            _ => chrono::Duration::hours(1),
+        };
+        adk_core::PolicyVerdict::require_approval("commands need approval")
+            .expires_at(chrono::Utc::now() + open)
+    }
+}
+
+/// E-CORE-2: the held answer records the window the call was held under, and the resumed call
+/// keeps it, so an approval after it closed is refused even though the policy now returns a
+/// later one.
+#[tokio::test]
+async fn a_resumed_call_keeps_the_window_fixed_when_it_was_held() {
+    let model = ScriptedRealtimeModel::new(vec![
+        ScriptedReply::new(vec![scripted::response_created()]).on_connect(),
+        ScriptedReply::new(scripted::calls("call-1", "bash", json!({ "command": "cargo test" })))
+            .on_text(),
+        ScriptedReply::new(scripted::spoken("That needs your approval.")).on_tool_output(),
+        ScriptedReply::new(scripted::spoken("It was not run.")).on_tool_output(),
+    ])
+    .with_idle_timeout(Duration::from_millis(100));
+    let sessions = sessions().await;
+    let executions = Arc::new(AtomicUsize::new(0));
+    let store = Arc::new(InMemoryApprovalStore::new());
+    let policy = Arc::new(ShiftingWindow { first: Duration::from_millis(300), asked: 0.into() });
+    let runner = IntegratedRealtimeRunner::builder()
+        .model(Arc::new(model.clone()))
+        .identity(APP, USER, SESSION)
+        .session_service(sessions.clone())
+        .adk_tool(Arc::new(Shell { executions: executions.clone() }))
+        .tool_governance(
+            RunConfig::builder().tool_policy(policy.clone()).approval_store(store.clone()).build(),
+        )
+        .build()
+        .unwrap();
+    runner.connect().await.unwrap();
+
+    runner.send_text("what's failing in the build?").await.unwrap();
+    let events = drain(&runner).await;
+    let (_, request) = holds(&events).pop().expect("the call is held");
+    let outputs = model.log().tool_outputs();
+    assert!(adk_core::is_confirmation_pending(&outputs[0].output), "{:?}", outputs[0].output);
+    assert!(
+        outputs[0].output[adk_core::HELD_WINDOW_FIELD].is_string(),
+        "the held answer records its window: {:?}",
+        outputs[0].output
+    );
+
+    store.decide(&scope(), &request.fingerprint(), ToolApproval::approve()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let resumed = runner.resume_held_calls().await.unwrap();
+    assert_eq!(resumed.len(), 1);
+    assert!(
+        resumed[0].result["error"].as_str().is_some_and(|e| e.contains("approval window closed")),
+        "{}",
+        resumed[0].result
+    );
+    assert_eq!(
+        executions.load(Ordering::SeqCst),
+        0,
+        "the approved call must not run after its window"
+    );
+    assert_eq!(policy.asked.load(Ordering::SeqCst), 2);
+    let _ = runner.close().await;
+}

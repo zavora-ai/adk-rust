@@ -877,9 +877,10 @@ struct BackendMeter {
 impl BackendMeter {
     /// Commits the usage of the backend response `response`, which Live has already run.
     ///
-    /// When the scope refuses it, the spend is recorded anyway, as `SpendLedger::commit`
-    /// records spend past a limit, and the session is asked to close, so no further backend
-    /// call is made. An unpriced response is recorded as units and a receipt without a cost.
+    /// When the scope refuses it, the spend is recorded anyway
+    /// ([`ModelCallScope::commit_unreserved`]), past the cap even when the ledger is already
+    /// over it, and the session is asked to close, so no further backend call is made. An
+    /// unpriced response's receipt carries no cost.
     async fn commit(&self, live: &LiveSession, model: &str, response: &Value) {
         let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) else { return };
         let modality = super::decisions::modality_usage(usage);
@@ -907,7 +908,7 @@ impl BackendMeter {
                 "gpt-live backend model is unpriced; its usage is recorded without a cost"
             );
         }
-        let mut metered = MeteredUsage::new(units.clone()).with_receipt(receipt.clone());
+        let mut metered = MeteredUsage::new(units.clone()).with_receipt(receipt);
         if let Some(cost) = cost {
             metered = metered.with_cost_micro_usd(cost);
         }
@@ -928,19 +929,13 @@ impl BackendMeter {
             error.code = %error.code,
             "gpt-live backend spend refused; recording it and closing the session"
         );
-        // The spend already happened: a hold of nothing, committed at the actual cost, records
-        // it past the cap so later reservations see it.
-        let spent = UsageCall::new(vendor, model).with_max_cost_micro_usd(0);
-        match self.scope.begin_usage(&spent).await {
-            Ok(hold) => hold.commit(metered).await,
-            Err(error) => {
-                tracing::warn!(
-                    session.id = %live.id(),
-                    error.code = %error.code,
-                    "gpt-live backend spend could not be recorded; only its receipt is kept"
-                );
-                self.scope.record_receipt(receipt).await;
-            }
+        // The spend already happened, so later reservations must see it.
+        if let Err(error) = self.scope.commit_unreserved(&call, metered).await {
+            tracing::warn!(
+                session.id = %live.id(),
+                error.code = %error.code,
+                "gpt-live backend spend could not be recorded; only its receipt is kept"
+            );
         }
         let _ = live.request_close().await;
     }
@@ -2060,6 +2055,8 @@ mod tests {
             started(&mut peer).await;
             reply(&mut peer, done("resp_1")).await;
             reply(&mut peer, done("resp_2")).await;
+            // Live already ran a third response when the close request arrives.
+            reply(&mut peer, done("resp_3")).await;
             // The second response does not fit the cap, so the session closes.
             assert_eq!(receive(&mut peer).await["type"], "session.close");
             reply(&mut peer, json!({"type": "session.closed", "reason": "close_requested"})).await;
@@ -2123,12 +2120,12 @@ mod tests {
         server.await.unwrap();
 
         // 1,600 input tokens at $2 and 40 output tokens at $8 per million: 3,520 micro-USD per
-        // response. Live ran the second response before the cap refused it, so its spend is
-        // recorded past the cap.
+        // response. Live ran the second and third responses before the cap refused them, so
+        // their spend is recorded past the cap, the third's with the ledger already over it.
         let spent = ledger.spent(&SpendKey::org("acme"), SpendPeriod::Day).await.unwrap();
-        assert_eq!(spent, 7_040);
+        assert_eq!(spent, 3 * 3_520);
         let receipts = sink.receipts().await;
-        assert_eq!(receipts.len(), 2, "a refused response still leaves its receipt");
+        assert_eq!(receipts.len(), 3, "a refused response still leaves its receipt");
         for receipt in &receipts {
             assert_eq!(
                 (receipt.requested_model.as_str(), receipt.served_model.as_deref()),

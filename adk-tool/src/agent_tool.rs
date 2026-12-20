@@ -1597,6 +1597,12 @@ impl InvocationContext for AgentToolInvocationContext {
         self.parent_ctx.request_metadata()
     }
 
+    /// The caller's lanes, so the wrapped agent's lane-scoped tools queue behind the
+    /// caller's calls on the same resource rather than on a registry of their own.
+    fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
+        self.parent_ctx.resource_lanes()
+    }
+
     fn delegation_depth(&self) -> u32 {
         self.delegation_depth
     }
@@ -2020,6 +2026,7 @@ mod tests {
         delegation_depth: u32,
         max_delegation_depth: Option<u32>,
         authenticated: bool,
+        lanes: Arc<adk_core::LaneRegistry>,
     }
 
     impl TestToolContext {
@@ -2041,6 +2048,7 @@ mod tests {
                 delegation_depth: 0,
                 max_delegation_depth: None,
                 authenticated: false,
+                lanes: Arc::new(adk_core::LaneRegistry::new()),
             }
         }
     }
@@ -2122,6 +2130,9 @@ mod tests {
         async fn emit_event(&self, event: Event) {
             self.emitted_events.lock().expect("event lock").push(event);
         }
+        fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
+            self.lanes.clone()
+        }
     }
 
     struct ContextProbeAgent;
@@ -2195,6 +2206,52 @@ mod tests {
         assert!(actions.skip_summarization);
         assert_eq!(parent.session.state().get("child-key"), None);
         assert_eq!(parent.emitted_events.lock().expect("event lock").len(), 2);
+    }
+
+    /// Records whether the `app/desktop` lane is free in the delegate's lanes.
+    struct LaneProbe {
+        free: Arc<Mutex<Option<bool>>>,
+    }
+
+    #[async_trait]
+    impl Agent for LaneProbe {
+        fn name(&self) -> &str {
+            "lane_probe"
+        }
+
+        fn description(&self) -> &str {
+            "records whether its lanes are free"
+        }
+
+        fn sub_agents(&self) -> &[Arc<dyn Agent>] {
+            &[]
+        }
+
+        async fn run(&self, ctx: Arc<dyn InvocationContext>) -> Result<adk_core::EventStream> {
+            let free = ctx.resource_lanes().try_acquire("app/desktop").is_some();
+            *self.free.lock().expect("free lock") = Some(free);
+            let mut event = Event::new(ctx.invocation_id());
+            event.author = "lane_probe".to_string();
+            event.llm_response.content = Some(Content::new("model").with_text("done"));
+            Ok(Box::pin(futures::stream::once(async { Ok(event) })))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delegate_queues_on_its_callers_resource_lanes() {
+        use adk_core::ResourceLanes;
+
+        let parent = TestToolContext::new();
+        let held = parent.lanes.try_acquire("app/desktop").expect("the lane starts free");
+        let free = Arc::new(Mutex::new(None));
+        let tool = AgentTool::new(Arc::new(LaneProbe { free: free.clone() }));
+        let parent = Arc::new(parent);
+        tool.execute(parent.clone(), json!({"request": "go"})).await.unwrap();
+        assert_eq!(*free.lock().expect("free lock"), Some(false), "the caller holds the lane");
+
+        drop(held);
+        tool.execute(parent, json!({"request": "go"})).await.unwrap();
+        assert_eq!(*free.lock().expect("free lock"), Some(true));
     }
 
     /// Records whether the delegate's context reports an authenticated identity.

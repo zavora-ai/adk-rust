@@ -204,9 +204,12 @@ With the `openai-computer` feature, `OpenAIComputerTool` is a toolset for OpenAI
 tool. The OpenAI Responses client expands each `computer_call` into one call per action, so the
 agent governs every action on its own path, as it does Claude's toolset:
 
-- The `computer` call asks a person to acknowledge the pending safety checks
-  (`computer.acknowledge_safety_checks`, which always needs confirmation). Only a decision from
-  the run's confirmation handler or approval store acknowledges them; otherwise no action runs.
+- A `computer` call with pending safety checks needs a confirmation decision
+  (`Tool::requires_confirmation`): with none, it is held like any held call, the run parks, and
+  a later run resumes it with the decision. Only a person's decision acknowledges the checks —
+  one keyed by the call's ID, one in the approval store, or one from a confirmation handler that
+  declares `asks_a_person`. A `tool_approvals` entry, a standing grant, a reviewer or another
+  handler does not, and no action of the batch runs.
 - Each action is a call to the matching computer use member (`computer.left_click`,
   `computer.type`, `computer.key`, ...), so one tool policy covers Claude's and OpenAI's computer
   use, and the kill switch, budgets, held calls and the action ledger apply to each action. The

@@ -190,6 +190,12 @@ impl RealtimeModel for OpenAILiveModel {
         self.config.model()
     }
 
+    /// Live decides when to speak, several times a second, and refuses `response.create`
+    /// through the session trait.
+    fn answers_on_its_own(&self) -> bool {
+        true
+    }
+
     fn supported_input_formats(&self) -> Vec<AudioFormat> {
         [
             LiveAudioFormat::Pcm24k,
@@ -615,9 +621,14 @@ mod tests {
         let (url, server) = mock(|mut peer, _| async move {
             started(&mut peer).await;
             let usage = json!({"seconds": 61, "active_seconds": 61, "paused_seconds": 0});
-            reply(&mut peer, json!({"type": "session.usage.updated", "usage": usage})).await;
-            // The run ends on the refusal and drops the session, which ends with its socket.
-            while let Some(Ok(_)) = peer.next().await {}
+            reply(&mut peer, json!({"type": "session.usage.updated", "usage": usage.clone()})).await;
+            // The run ends on the refusal and closes the session.
+            while let Some(Ok(message)) = peer.next().await {
+                if message.to_text().is_ok_and(|text| text.contains("\"session.close\"")) {
+                    let closed = json!({"type": "session.closed", "reason": "close_requested", "usage": usage.clone()});
+                    reply(&mut peer, closed).await;
+                }
+            }
         })
         .await;
         // The first minute holds 50,000 of 90,000; the second does not fit.
@@ -674,6 +685,67 @@ mod tests {
                 receipts[0].usage.duration_active_ms
             ),
             (Some("openai-live"), Some("live_test1"), 61_000)
+        );
+        tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+    }
+
+    /// A `RealtimeAgent` sends typed text to GPT-Live without asking for a response, which
+    /// Live refuses, and closes the session when the run ends on an error.
+    #[tokio::test]
+    async fn a_realtime_agent_types_to_live_without_a_response_request_and_closes_on_error() {
+        use adk_session::{CreateRequest, InMemorySessionService, SessionService};
+        use futures::StreamExt;
+
+        let (url, server) = mock(|mut peer, _| async move {
+            started(&mut peer).await;
+            let typed = receive(&mut peer).await;
+            assert_eq!(
+                (typed["type"].as_str(), typed["content"].as_str()),
+                (Some("session.thinking.append"), Some("hi"))
+            );
+            let cut = json!({"type": "error", "error": {"code": "moderation_cut", "type": "invalid_request_error", "message": "cut"}});
+            reply(&mut peer, cut).await;
+            assert_eq!(receive(&mut peer).await["type"], "session.close", "the session is closed");
+            reply(&mut peer, json!({"type": "session.closed", "reason": "close_requested"})).await;
+            assert_eq!(receive(&mut peer).await["type"], "<close>");
+        })
+        .await;
+        let sessions = Arc::new(InMemorySessionService::new());
+        sessions
+            .create(CreateRequest {
+                app_name: "voice-app".to_string(),
+                user_id: "ana".to_string(),
+                session_id: Some("s1".to_string()),
+                state: Default::default(),
+            })
+            .await
+            .unwrap();
+        let model = OpenAILiveModel::new(client(&url), LiveConfig::new("Be brief."));
+        let agent = crate::RealtimeAgent::builder("voice").model(Arc::new(model)).build().unwrap();
+        let runner = adk_runner::Runner::builder()
+            .app_name("voice-app")
+            .agent(Arc::new(agent))
+            .session_service(sessions as Arc<dyn SessionService>)
+            .build()
+            .unwrap();
+        let results: Vec<_> = tokio::time::timeout(Duration::from_secs(10), async {
+            runner
+                .run_str("ana", "s1", adk_core::Content::new("user").with_text("hi"))
+                .await
+                .unwrap()
+                .collect()
+                .await
+        })
+        .await
+        .expect("the run ends on the error");
+        let errors: Vec<&str> = results
+            .iter()
+            .filter_map(|result| result.as_ref().err().map(|error| error.message.as_str()))
+            .collect();
+        assert!(errors.iter().any(|error| error.contains("moderation_cut")), "{errors:?}");
+        assert!(
+            !errors.iter().any(|error| error.contains("Failed to create response")),
+            "{errors:?}"
         );
         tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
     }

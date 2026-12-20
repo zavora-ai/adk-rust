@@ -538,7 +538,7 @@ fn drive_codeact(
                     // Recovery re-runs an unfinished call, and a confirmed call runs now.
                     // Both pass through the governed path, which finds the decision.
                     Disposition::PendingResult | Disposition::AwaitingConfirmation => {
-                        let tool_ctx: Arc<dyn ToolContext> = Arc::new(CodeToolContext::new(
+                        let tool_ctx = Arc::new(CodeToolContext::new(
                             invocation_ctx.clone(), &run_id, cp.iteration, cp.call.call_id,
                         ));
                         let resuming = resumes.take().map(|request| (request, held_window));
@@ -804,7 +804,7 @@ fn drive_codeact(
                                     return;
                                 }
                             };
-                            let tool_ctx: Arc<dyn ToolContext> =
+                            let tool_ctx =
                                 Arc::new(CodeToolContext::new(
                                     invocation_ctx.clone(), &run_id, iteration, call_id,
                                 ));
@@ -908,7 +908,7 @@ fn drive_codeact(
                             flush_actions(&mut before_ev, &mut pending_actions);
                             yield Ok(before_ev);
 
-                            let tool_ctx: Arc<dyn ToolContext> =
+                            let tool_ctx =
                                 Arc::new(CodeToolContext::new(
                                     invocation_ctx.clone(), &run_id, iteration, call_id,
                                 ));
@@ -977,7 +977,7 @@ fn drive_codeact(
                             yield Ok(after_ev);
                             resolution_to_resume(resolution)
                         } else {
-                            let tool_ctx: Arc<dyn ToolContext> =
+                            let tool_ctx =
                                 Arc::new(CodeToolContext::new(
                                     invocation_ctx.clone(), &run_id, iteration, call_id,
                                 ));
@@ -1186,7 +1186,7 @@ enum Resumed {
 /// interpreter, exactly as the inline path does.
 async fn execute_for_resume(
     tools: &ToolMap,
-    tool_ctx: Arc<dyn ToolContext>,
+    tool_ctx: Arc<CodeToolContext>,
     call: &PendingToolCall,
     resumes: Option<(ToolConfirmationRequest, Option<DateTime<Utc>>)>,
     policy: &ToolPolicy<'_>,
@@ -1252,7 +1252,7 @@ enum ToolRun {
 /// is one, with the approval window recorded when it was held.
 async fn run_tool(
     tool: &Arc<dyn Tool>,
-    tool_ctx: &Arc<dyn ToolContext>,
+    tool_ctx: &Arc<CodeToolContext>,
     args: Value,
     resumes: Option<(ToolConfirmationRequest, Option<DateTime<Utc>>)>,
     policy: &ToolPolicy<'_>,
@@ -1282,7 +1282,7 @@ async fn run_tool(
 /// messages and their status.
 async fn run_authorized_tool(
     tool: &Arc<dyn Tool>,
-    tool_ctx: &Arc<dyn ToolContext>,
+    tool_ctx: &Arc<CodeToolContext>,
     args: Value,
     resumes: Option<(ToolConfirmationRequest, Option<DateTime<Utc>>)>,
     policy: &ToolPolicy<'_>,
@@ -1334,12 +1334,13 @@ async fn run_authorized_tool(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .contains(&adk_core::tool_call_fingerprint(&name, &args));
+    // A tool can require a decision for a call it is asked to make, as in `LlmAgent`.
+    let requires_confirmation = policy.confirmation.requires_confirmation(&name)
+        || invocation_ctx.requires_tool_confirmation(&name)
+        || tool.requires_confirmation(&args)
+        || repeats_unconfirmed;
     let mut call = GovernedCall::for_tool(tool.as_ref(), tool_ctx.function_call_id(), args)
-        .requiring_confirmation(
-            policy.confirmation.requires_confirmation(&name)
-                || invocation_ctx.requires_tool_confirmation(&name)
-                || repeats_unconfirmed,
-        );
+        .requiring_confirmation(requires_confirmation);
     // A resumed call is answered by the decision recorded for its held request, as in
     // `LlmAgent`: the decision gate is not asked again, so a fresh answer cannot run a call a
     // person declined.
@@ -1354,7 +1355,11 @@ async fn run_authorized_tool(
     }
     let facts = adk_core::CallFacts::of(tool.as_ref(), &call.args).with_held_window(held_window);
     let args = match authorize_tool_call_outcome(&gate, call, facts).await {
-        Ok(ToolGateOutcome::Execute { args, .. }) => args,
+        Ok(ToolGateOutcome::Execute { args, source, .. }) => {
+            // Each context serves one call, which is authorized once.
+            let _ = tool_ctx.confirmation_source.set(source);
+            args
+        }
         Ok(ToolGateOutcome::Refuse { reason, confirmation, .. }) => {
             let message = match confirmation {
                 Some(ToolConfirmationDecision::Deny) => denied_message(&name),
@@ -3513,6 +3518,8 @@ struct CodeToolContext {
     function_call_id: String,
     idempotency_key: String,
     actions: Mutex<EventActions>,
+    /// What let the call run, as the governed path reported it.
+    confirmation_source: std::sync::OnceLock<adk_core::ConfirmationSource>,
 }
 
 impl CodeToolContext {
@@ -3534,6 +3541,7 @@ impl CodeToolContext {
             function_call_id: call_id.to_string(),
             idempotency_key,
             actions: Mutex::new(EventActions::default()),
+            confirmation_source: std::sync::OnceLock::new(),
         }
     }
 }
@@ -3585,6 +3593,9 @@ impl CallbackContext for CodeToolContext {
 impl ToolContext for CodeToolContext {
     fn function_call_id(&self) -> &str {
         &self.function_call_id
+    }
+    fn confirmation_source(&self) -> Option<adk_core::ConfirmationSource> {
+        self.confirmation_source.get().copied()
     }
     fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
         self.inner.resource_lanes()
@@ -5919,6 +5930,122 @@ mod tests {
         let raised = rt.last_raise().expect("the refusal is raised into the script");
         assert!(raised.contains("its approval window closed at"), "{raised}");
         assert_eq!(policy.asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Needs a decision for a call that carries `checks`, and answers with who let it run.
+    struct Acknowledge;
+
+    #[async_trait]
+    impl Tool for Acknowledge {
+        fn name(&self) -> &str {
+            "acknowledge"
+        }
+        fn description(&self) -> &str {
+            "acknowledges checks"
+        }
+        fn requires_confirmation(&self, args: &Value) -> bool {
+            args.get("checks").is_some()
+        }
+        async fn execute(
+            &self,
+            ctx: Arc<dyn ToolContext>,
+            _args: Value,
+        ) -> adk_core::Result<Value> {
+            Ok(json!({ "source": format!("{:?}", ctx.confirmation_source()) }))
+        }
+    }
+
+    /// Approves every call; a person decides only when `.0` is set.
+    #[derive(Debug)]
+    struct ApprovesAs(bool);
+
+    #[async_trait]
+    impl adk_core::ToolConfirmationHandler for ApprovesAs {
+        async fn decide(
+            &self,
+            _request: &ToolConfirmationRequest,
+        ) -> adk_core::Result<ToolConfirmationDecision> {
+            Ok(ToolConfirmationDecision::Approve)
+        }
+        fn asks_a_person(&self) -> bool {
+            self.0
+        }
+    }
+
+    /// E-CU-2: a script call its tool requires confirmation for is held through the held-call
+    /// path, and resumes with a person's decision, which the tool reads, as in `LlmAgent`.
+    #[tokio::test]
+    async fn a_script_call_the_tool_requires_confirmation_for_is_held_and_resumes_with_a_persons_decision()
+     {
+        use adk_core::ApprovalStore as _;
+        let store = Arc::new(adk_core::InMemoryApprovalStore::new());
+        let config = adk_core::RunConfig::builder().approval_store(store.clone()).build();
+        let agent = |rt: Arc<ScriptedRuntime>| {
+            CodeActAgent::builder()
+                .name("code-agent")
+                .model(FakeLlm::new("noop"))
+                .runtime(rt)
+                .tool(Arc::new(Acknowledge))
+                .build()
+                .unwrap()
+        };
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("acknowledge", json!({"checks": ["sc_1"]}), 7),
+            Planned::Complete(json!({"type": "final_result", "value": "done"})),
+        ]]));
+        let ctx = MockInvocationContext::new(user("go")).with_run_config(config.clone());
+        let held = run_collect(&agent(rt.clone()), Arc::new(ctx)).await.pop().unwrap();
+        let request = held.actions.tool_confirmation.clone().expect("the call waits");
+        assert_eq!(request.tool_name, "acknowledge");
+        assert_eq!(rt.last_value(), None, "a held call does not run");
+        let state = kept(&held).expect("its checkpoint is kept");
+
+        let scope = adk_core::ApprovalScope::new("app", "user", "sess-test");
+        store
+            .decide(&scope, &request.fingerprint(), adk_core::ToolApproval::approve())
+            .await
+            .unwrap();
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![]));
+        let ctx = MockInvocationContext::new(Content::new("user"))
+            .with_state(HashMap::from([(PENDING_STATE_KEY.to_string(), state)]))
+            .with_run_config(config);
+        run_collect(&agent(rt.clone()), Arc::new(ctx)).await;
+
+        assert_eq!(rt.last_value(), Some(json!({ "source": "Some(Person)" })));
+    }
+
+    /// E-CU-6: the tool reads whether a person, the handler or the policy let its call run.
+    #[tokio::test]
+    async fn a_script_tool_reads_who_let_its_call_run() {
+        async fn source(args: Value, config: adk_core::RunConfig) -> Option<Value> {
+            let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+                Planned::call("acknowledge", args, 1),
+                Planned::Complete(json!({"type": "final_result", "value": "done"})),
+            ]]));
+            let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+            input.tools = vec![Arc::new(Acknowledge)];
+            input.invocation_ctx =
+                Arc::new(MockInvocationContext::new(user("go")).with_run_config(config));
+            collect(input).await;
+            rt.last_value()
+        }
+        let checks = || json!({"checks": ["sc_1"]});
+        let handler = |person| {
+            adk_core::RunConfig::builder().tool_confirmation_handler(Arc::new(ApprovesAs(person)))
+        };
+
+        assert_eq!(
+            source(json!({}), adk_core::RunConfig::default()).await,
+            Some(json!({ "source": "Some(Policy)" }))
+        );
+        assert_eq!(
+            source(checks(), handler(false).build()).await,
+            Some(json!({ "source": "Some(Handler)" }))
+        );
+        assert_eq!(
+            source(checks(), handler(true).build()).await,
+            Some(json!({ "source": "Some(Person)" }))
+        );
     }
 
     /// A tool named `click` on the `desktop` resource lane that echoes its arguments.

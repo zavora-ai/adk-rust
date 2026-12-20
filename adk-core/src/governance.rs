@@ -2688,6 +2688,59 @@ pub enum ToolAuthorization {
     },
 }
 
+/// What let a call run: the source of the decision behind a [`ToolGateOutcome::Execute`].
+///
+/// A tool that must act only on a person's decision — OpenAI's computer tool acknowledging a
+/// call's safety checks (spec 3.8 V-I11) — reads it from
+/// [`ToolContext::confirmation_source`](crate::ToolContext::confirmation_source) and checks
+/// [`is_person`](Self::is_person).
+///
+/// | Source | Decided by |
+/// |--------|------------|
+/// | `Policy` | No one: the call needed no confirmation, and the run's tool policy (or no policy) allowed it |
+/// | `Person` | A decision keyed by the call's ID ([`RunConfig::tool_confirmation_decisions`](crate::RunConfig::tool_confirmation_decisions)), one recorded in the run's [`ApprovalStore`], or a [`ToolConfirmationHandler`](crate::ToolConfirmationHandler) that [asks a person](crate::ToolConfirmationHandler::asks_a_person) |
+/// | `Handler` | Any other [`ToolConfirmationHandler`](crate::ToolConfirmationHandler) |
+/// | `StandingApproval` | A live approval of the call's fingerprint in [`RunConfig::tool_approvals`](crate::RunConfig::tool_approvals) |
+/// | `StandingGrant` | A task's [`StandingGrant`] for the tool's class |
+/// | `Reviewer` | The run's [`ToolReviewer`](crate::ToolReviewer) |
+/// | `Unrecorded` | Not recorded: an outcome converted from a [`ToolAuthorization`] that carries a confirmation |
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::ConfirmationSource;
+///
+/// assert!(ConfirmationSource::Person.is_person());
+/// assert!(!ConfirmationSource::Handler.is_person());
+/// assert!(!ConfirmationSource::StandingApproval.is_person());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ConfirmationSource {
+    /// The call needed no confirmation; the run's tool policy, or no policy, allowed it.
+    Policy,
+    /// A person decided: through a decision keyed by the call's ID, the run's approval store,
+    /// or a confirmation handler that asks a person.
+    Person,
+    /// The run's confirmation handler, which does not declare that a person decides.
+    Handler,
+    /// A live approval of the call's fingerprint in the run's `tool_approvals`.
+    StandingApproval,
+    /// A task's standing grant for the tool's class.
+    StandingGrant,
+    /// The run's tool reviewer.
+    Reviewer,
+    /// Not recorded: an outcome converted from a [`ToolAuthorization`].
+    Unrecorded,
+}
+
+impl ConfirmationSource {
+    /// Whether a person decided the call.
+    pub fn is_person(self) -> bool {
+        self == Self::Person
+    }
+}
+
 /// What [`authorize_tool_call_outcome`] concluded for one call: a [`ToolAuthorization`] and
 /// the outcomes a [`PolicyVerdict`](crate::PolicyVerdict) adds (spec 3.8 §7.11).
 ///
@@ -2706,6 +2759,10 @@ pub enum ToolAuthorization {
 /// use serde_json::json;
 ///
 /// let outcome = ToolGateOutcome::from(ToolAuthorization::Execute { args: json!({}), confirmation: None });
+/// assert!(matches!(
+///     outcome,
+///     ToolGateOutcome::Execute { source: adk_core::ConfirmationSource::Policy, .. }
+/// ));
 /// assert!(matches!(outcome.into_authorization(), ToolAuthorization::Execute { .. }));
 /// ```
 #[derive(Debug, Clone, PartialEq)]
@@ -2718,6 +2775,10 @@ pub enum ToolGateOutcome {
         args: Value,
         /// The confirmation decision that authorized the call, if one was needed.
         confirmation: Option<ToolConfirmationDecision>,
+        /// What let the call run: the policy, or the source of the confirmation decision.
+        /// Agents hand it to the tool through
+        /// [`ToolContext::confirmation_source`](crate::ToolContext::confirmation_source).
+        source: ConfirmationSource,
     },
     /// Do not execute. `reason` is reported to the model as the call's error.
     #[non_exhaustive]
@@ -2758,10 +2819,11 @@ pub enum ToolGateOutcome {
 
 impl ToolGateOutcome {
     /// The outcome as a [`ToolAuthorization`]: a call returned unmade or not made now is a
-    /// refusal with its note or reason, and a pending call drops its window and anchor.
+    /// refusal with its note or reason, a pending call drops its window and anchor, and an
+    /// executed call drops its [`ConfirmationSource`].
     pub fn into_authorization(self) -> ToolAuthorization {
         match self {
-            Self::Execute { args, confirmation } => {
+            Self::Execute { args, confirmation, .. } => {
                 ToolAuthorization::Execute { args, confirmation }
             }
             Self::Refuse { reason, confirmation } => {
@@ -2775,11 +2837,18 @@ impl ToolGateOutcome {
     }
 }
 
+/// An executed call converts with [`ConfirmationSource::Policy`] when it carries no
+/// confirmation, and [`ConfirmationSource::Unrecorded`] when it does: a [`ToolAuthorization`]
+/// does not record who decided.
 impl From<ToolAuthorization> for ToolGateOutcome {
     fn from(authorization: ToolAuthorization) -> Self {
         match authorization {
             ToolAuthorization::Execute { args, confirmation } => {
-                Self::Execute { args, confirmation }
+                let source = match confirmation {
+                    None => ConfirmationSource::Policy,
+                    Some(_) => ConfirmationSource::Unrecorded,
+                };
+                Self::Execute { args, confirmation, source }
             }
             ToolAuthorization::Refuse { reason, confirmation } => {
                 Self::Refuse { reason, confirmation }
@@ -2870,6 +2939,10 @@ pub const NOT_NOW_WAIT_LIMIT: Duration = Duration::from_secs(60);
 ///
 /// A call whose task is [paused](GovernanceControl::pause_task), with or without facts,
 /// waits before the kill-switch check until the task is resumed; a freeze ends the wait.
+///
+/// An [`Execute`](ToolGateOutcome::Execute) outcome names what let the call run
+/// ([`ConfirmationSource`]): the policy, a person, the handler, a standing approval or grant,
+/// or the reviewer.
 ///
 /// Silence never approves: a handler that does not answer before the window closes is a
 /// denial, never a wait in the approval store.
@@ -3343,7 +3416,11 @@ async fn authorize_once(
             "tool call allowed by policy"
         );
         audited.decision(&args, AuditDecision::Allowed, policy_ref.as_deref(), None).await?;
-        return Ok(ToolGateOutcome::Execute { args, confirmation: None });
+        return Ok(ToolGateOutcome::Execute {
+            args,
+            confirmation: None,
+            source: ConfirmationSource::Policy,
+        });
     }
 
     let request = ToolConfirmationRequest {
@@ -3456,8 +3533,24 @@ async fn authorize_once(
                     .await?;
                 return Err(frozen);
             }
+            // Only a decision a person made is reported as theirs (spec 3.8 V-I11).
+            let decided_by = match source {
+                "call_id" | "approval_store" => ConfirmationSource::Person,
+                "fingerprint" => ConfirmationSource::StandingApproval,
+                SOURCE_STANDING_GRANT => ConfirmationSource::StandingGrant,
+                crate::REVIEW_SOURCE => ConfirmationSource::Reviewer,
+                "handler"
+                    if config
+                        .tool_confirmation_handler
+                        .as_ref()
+                        .is_some_and(|handler| handler.asks_a_person()) =>
+                {
+                    ConfirmationSource::Person
+                }
+                _ => ConfirmationSource::Handler,
+            };
             let authorization = match edited {
-                Some(edited) => authorize_edited_args(&audited, edited).await?,
+                Some(edited) => authorize_edited_args(&audited, edited, decided_by).await?,
                 None => {
                     audited
                         .decision(
@@ -3470,6 +3563,7 @@ async fn authorize_once(
                     ToolGateOutcome::Execute {
                         args,
                         confirmation: Some(ToolConfirmationDecision::Approve),
+                        source: decided_by,
                     }
                 }
             };
@@ -3880,6 +3974,7 @@ fn resume_mismatch(
 async fn authorize_edited_args(
     audited: &AuditedCall<'_, '_>,
     edited: Value,
+    source: ConfirmationSource,
 ) -> Result<ToolGateOutcome> {
     let (gate, tool_name) = (audited.gate, audited.tool_name);
     let policy_ref = gate.run_config.tool_policy.as_ref().map(|policy| match policy.policy_ref() {
@@ -3936,7 +4031,11 @@ async fn authorize_edited_args(
     }
     tracing::info!(tool.name = %tool_name, "executing tool call with the approver's edited arguments");
     audited.decision(&args, AuditDecision::Allowed, Some(POLICY_REF_CONFIRMATION), None).await?;
-    Ok(ToolGateOutcome::Execute { args, confirmation: Some(ToolConfirmationDecision::Approve) })
+    Ok(ToolGateOutcome::Execute {
+        args,
+        confirmation: Some(ToolConfirmationDecision::Approve),
+        source,
+    })
 }
 
 /// `policy_ref` of a decision made by the kill switch.
@@ -8481,6 +8580,7 @@ mod tests {
             ToolGateOutcome::Execute {
                 args: json!({ "cents": 500 }),
                 confirmation: Some(ToolConfirmationDecision::Approve),
+                source: ConfirmationSource::Person,
             }
         );
 
@@ -8644,7 +8744,11 @@ mod tests {
             authorize_tool_call_outcome(&gate(&config), call(), CallFacts::default())
                 .await
                 .unwrap(),
-            ToolGateOutcome::Execute { args: json!({}), confirmation: None }
+            ToolGateOutcome::Execute {
+                args: json!({}),
+                confirmation: None,
+                source: ConfirmationSource::Policy,
+            }
         );
         assert_eq!((policy.asked(), started.elapsed()), (3, Duration::from_secs(4)));
 
@@ -8770,6 +8874,7 @@ mod tests {
             ToolGateOutcome::Execute {
                 args: json!({ "to": "archive" }),
                 confirmation: Some(ToolConfirmationDecision::Approve),
+                source: ConfirmationSource::StandingGrant,
             }
         );
         let records = recorder.records();
@@ -8959,14 +9064,22 @@ mod tests {
             authorize_tool_call_outcome(&gate(&second), call(), CallFacts::default())
                 .await
                 .unwrap(),
-            ToolGateOutcome::Execute { args: json!({}), confirmation: None },
+            ToolGateOutcome::Execute {
+                args: json!({}),
+                confirmation: None,
+                source: ConfirmationSource::Policy,
+            },
             "the other task's call proceeds"
         );
 
         control.resume_task("first");
         assert_eq!(
             held.await.unwrap(),
-            ToolGateOutcome::Execute { args: json!({}), confirmation: None }
+            ToolGateOutcome::Execute {
+                args: json!({}),
+                confirmation: None,
+                source: ConfirmationSource::Policy,
+            }
         );
         assert!(!control.is_frozen(), "a pause is not a freeze");
     }
@@ -9011,6 +9124,92 @@ mod tests {
         assert!(
             control.is_task_paused("first"),
             "a replicated pause stays until the store lifts it"
+        );
+    }
+
+    /// Asks the person at a console; approves every call.
+    #[derive(Debug)]
+    struct ConsolePerson;
+
+    #[async_trait]
+    impl ToolConfirmationHandler for ConsolePerson {
+        async fn decide(
+            &self,
+            _request: &ToolConfirmationRequest,
+        ) -> Result<ToolConfirmationDecision> {
+            Ok(ToolConfirmationDecision::Approve)
+        }
+
+        async fn decide_approval(&self, request: &ToolConfirmationRequest) -> Result<ToolApproval> {
+            Ok(match request.args.get("edit") {
+                Some(_) => ToolApproval::approve().with_edited_args(json!({ "edited": true })),
+                None => ToolApproval::approve(),
+            })
+        }
+
+        fn asks_a_person(&self) -> bool {
+            true
+        }
+    }
+
+    /// Only a decision a person made is reported as theirs; a handler, a standing approval and
+    /// the policy each name themselves (spec 3.8 V-I11).
+    #[tokio::test]
+    async fn an_executed_call_names_what_let_it_run() {
+        async fn source(config: &RunConfig, call: GovernedCall) -> ConfirmationSource {
+            match authorize_tool_call_outcome(&gate(config), call, CallFacts::default())
+                .await
+                .unwrap()
+            {
+                ToolGateOutcome::Execute { source, .. } => source,
+                other => panic!("the call runs: {other:?}"),
+            }
+        }
+        let args = json!({ "checks": ["sc_1"] });
+        let confirmed =
+            || GovernedCall::new("ack", "c1", args.clone()).requiring_confirmation(true);
+
+        assert_eq!(
+            source(&RunConfig::default(), GovernedCall::new("ack", "c1", args.clone())).await,
+            ConfirmationSource::Policy
+        );
+        let by_call_id = RunConfig::builder()
+            .tool_confirmation_decisions(HashMap::from([(
+                "c1".to_string(),
+                ToolConfirmationDecision::Approve,
+            )]))
+            .build();
+        assert_eq!(source(&by_call_id, confirmed()).await, ConfirmationSource::Person);
+        let mut standing = RunConfig::default();
+        standing.tool_approvals.insert(key("ack", &args), ToolApproval::approve());
+        assert_eq!(source(&standing, confirmed()).await, ConfirmationSource::StandingApproval);
+        let handler = RunConfig::builder().tool_confirmation_handler(Arc::new(Approves)).build();
+        assert_eq!(source(&handler, confirmed()).await, ConfirmationSource::Handler);
+        let person =
+            RunConfig::builder().tool_confirmation_handler(Arc::new(ConsolePerson)).build();
+        assert_eq!(source(&person, confirmed()).await, ConfirmationSource::Person);
+        let edited =
+            GovernedCall::new("ack", "c1", json!({ "edit": 1 })).requiring_confirmation(true);
+        assert_eq!(source(&person, edited).await, ConfirmationSource::Person);
+
+        // A decision recorded in the store answers the held call when it resumes.
+        let held_call = || {
+            let mut call = confirmed();
+            call.origin = Some(ToolOrigin::new("static", &json!({ "name": "ack" }), None));
+            call
+        };
+        let store = Arc::new(InMemoryApprovalStore::new());
+        let config = RunConfig::builder().approval_store(store.clone()).build();
+        let gate = gate(&config);
+        let ToolGateOutcome::Pending { request, .. } =
+            authorize_tool_call_outcome(&gate, held_call(), CallFacts::default()).await.unwrap()
+        else {
+            panic!("the call waits for a decision");
+        };
+        store.decide(gate.scope(), &request.fingerprint(), ToolApproval::approve()).await.unwrap();
+        assert_eq!(
+            source(&config, held_call().resuming(request)).await,
+            ConfirmationSource::Person
         );
     }
 }

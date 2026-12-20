@@ -17,7 +17,9 @@
 //!
 //! A held call waits in the approval store for as long as the owner takes — spec 3.3's park on
 //! timeout — until its decision arrives; [`GovernedExecutor::resolve`] then runs it through the
-//! same path, or ends it `rejected` or `expired`.
+//! same path, or ends it `rejected` or `expired`. Its `expiresAt` is the earlier of the site's
+//! hold expiry and the policy's approval window, fixed when the call is held; the resumed call
+//! is evaluated under it (`CallFacts::with_held_window`).
 
 use std::sync::Arc;
 
@@ -33,9 +35,9 @@ use adk_core::audit_log::{AuditActor, AuditRecordDraft, AuditRecordKind, AuditTr
 use adk_core::principal::SubjectRef;
 use adk_core::{
     ActingContext, ActionLedger, ActionOutcome, ActionRecord, AgentPrincipal, ApprovalScope,
-    ApprovalService, ApprovalState, ApprovalStore, GovernedCall, InboxQuery, RunConfig, Tool,
-    ToolAuthorization, ToolConfirmationRequest, ToolEffect, ToolGate, ToolOrigin, json_digest,
-    not_run_text,
+    ApprovalService, ApprovalState, ApprovalStore, CallFacts, GovernedCall, InboxQuery, RunConfig,
+    Tool, ToolAuthorization, ToolConfirmationRequest, ToolEffect, ToolGate, ToolGateOutcome,
+    ToolOrigin, json_digest, not_run_text,
 };
 use async_trait::async_trait;
 use awp_types::{
@@ -491,7 +493,8 @@ impl GovernedExecutor {
         outcome
     }
 
-    /// Runs the call through `adk_core::authorize_tool_call` and executes, refuses or holds it.
+    /// Runs the call through `adk_core::authorize_tool_call_outcome` and executes, refuses or
+    /// holds it.
     async fn govern(
         &self,
         tool: &Arc<CapabilityTool>,
@@ -511,7 +514,13 @@ impl GovernedExecutor {
         )
         .with_acting_context(acting.clone());
         let call = GovernedCall::for_tool(tool.as_ref(), call_id, invocation.input.clone());
-        let outcome = match adk_core::authorize_tool_call(&gate, call).await {
+        let outcome =
+            adk_core::authorize_tool_call_outcome(&gate, call, CallFacts::default()).await;
+        let window = match &outcome {
+            Ok(ToolGateOutcome::Pending { expires_at, .. }) => *expires_at,
+            _ => None,
+        };
+        let outcome = match outcome.map(ToolGateOutcome::into_authorization) {
             Ok(ToolAuthorization::Execute { args, .. }) => {
                 self.execute(tool, invocation, args, call_id).await
             }
@@ -522,7 +531,12 @@ impl GovernedExecutor {
             Ok(ToolAuthorization::Pending { .. }) => {
                 let now = Utc::now();
                 let mut held = HeldCall::pending(call_id, declaration.name.clone(), now);
-                held.expires_at = inner.hold_expiry.map(|expiry| now + expiry);
+                // The earlier of the site's hold expiry and the policy's approval window, fixed
+                // here so a later evaluation cannot extend it.
+                held.expires_at = match (inner.hold_expiry.map(|expiry| now + expiry), window) {
+                    (Some(expiry), Some(window)) => Some(expiry.min(window)),
+                    (expiry, window) => expiry.or(window),
+                };
                 let record = HeldCallRecord {
                     call: held,
                     requester: invocation.requester.clone(),
@@ -649,7 +663,12 @@ impl GovernedExecutor {
         }
         let call =
             GovernedCall::for_tool(tool.as_ref(), id, record.input.clone()).resuming(request);
-        let resolved = match adk_core::authorize_tool_call(&gate, call).await {
+        // The resumed call is evaluated under the window fixed when it was held.
+        let facts = CallFacts::default().with_held_window(record.call.expires_at);
+        let resolved = match adk_core::authorize_tool_call_outcome(&gate, call, facts)
+            .await
+            .map(ToolGateOutcome::into_authorization)
+        {
             Ok(ToolAuthorization::Execute { args, .. }) => {
                 self.transition(id, HeldCallState::Approved, None, None).await?;
                 match self.execute(tool, &invocation, args, id).await {
@@ -668,7 +687,11 @@ impl GovernedExecutor {
             }
             Ok(ToolAuthorization::Refuse { reason, .. }) => {
                 tracing::info!(reason = %reason, "awp held call refused");
-                if self.approval_expired(&scope, &fingerprint).await {
+                // A decision that reached the call only after its window closed is refused by
+                // the governed path; the call expired rather than being declined.
+                let lapsed =
+                    record.call.expires_at.is_some_and(|expires_at| expires_at <= Utc::now());
+                if lapsed || self.approval_expired(&scope, &fingerprint).await {
                     let error =
                         ErrorBody::new(ErrorCode::Forbidden, "the owner did not decide in time");
                     self.transition(id, HeldCallState::Expired, None, Some(error)).await?

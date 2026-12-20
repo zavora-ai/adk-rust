@@ -397,6 +397,45 @@ pub trait SpendLedger: fmt::Debug + Send + Sync {
     /// Returns `spend.unknown_reservation` when `id` is unknown or already settled.
     async fn commit(&self, id: ReservationId, actual_micro_usd: u64) -> Result<()>;
 
+    /// Records `actual_micro_usd` as spent under `key` without a reservation.
+    ///
+    /// For spend a vendor incurred after a reservation for it was refused, such as a response
+    /// a full-duplex session ran before the refusal. As with [`commit`](Self::commit), the
+    /// amount is recorded past every limit, so later reservations see it.
+    ///
+    /// The default reserves nothing under `key` and commits that reservation, which a ledger
+    /// already past a covering limit refuses; a ledger records past its limits by overriding
+    /// this. [`InMemorySpendLedger`] and the SQLite and PostgreSQL ledgers of `adk-session`
+    /// override it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `spend.ledger_unavailable` when the backing store fails, or, from the default,
+    /// the refusal of its empty reservation.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{InMemorySpendLedger, SpendKey, SpendLedger, SpendLimits, SpendPeriod};
+    ///
+    /// # async fn demo() -> adk_core::Result<()> {
+    /// let ledger = InMemorySpendLedger::new(
+    ///     SpendLimits::new().limit(SpendKey::org("acme").per(SpendPeriod::Day), 10_000),
+    /// );
+    /// let key = SpendKey::org("acme").with_vendor("openai");
+    ///
+    /// ledger.commit_unreserved(&key, 12_000).await?;
+    /// ledger.commit_unreserved(&key, 3_000).await?;
+    /// assert_eq!(ledger.spent(&SpendKey::org("acme"), SpendPeriod::Day).await?, 15_000);
+    /// assert!(ledger.reserve(&key, 1).await.is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
+    async fn commit_unreserved(&self, key: &SpendKey, actual_micro_usd: u64) -> Result<()> {
+        let id = self.reserve(key, 0).await?;
+        self.commit(id, actual_micro_usd).await
+    }
+
     /// Drops the reservation's hold without recording spend.
     ///
     /// # Errors
@@ -573,6 +612,14 @@ impl SpendLedger for InMemorySpendLedger {
         Ok(())
     }
 
+    async fn commit_unreserved(&self, key: &SpendKey, actual_micro_usd: u64) -> Result<()> {
+        let mut state = self.state.lock().await;
+        let bucket = (Attribution::of(key), self.clock.now().date_naive());
+        let total = state.committed.entry(bucket).or_default();
+        *total = total.saturating_add(actual_micro_usd);
+        Ok(())
+    }
+
     async fn release(&self, id: ReservationId) -> Result<()> {
         let mut state = self.state.lock().await;
         state.holds.remove(&id).map(|_| ()).ok_or_else(|| SpendError::UnknownReservation(id).into())
@@ -660,6 +707,58 @@ mod tests {
         );
         ledger.reserve(&key, 70).await.expect("only the committed 30 counts");
         assert_eq!(ledger.commit(held, 1).await.unwrap_err().code, "spend.unknown_reservation");
+    }
+
+    #[tokio::test]
+    async fn unreserved_spend_is_recorded_past_a_cap_the_ledger_already_exceeds() {
+        let ledger = InMemorySpendLedger::new(daily_cap("acme", 100));
+        let key = SpendKey::org("acme").with_agent("a").with_vendor("openai");
+        let held = ledger.reserve(&key, 100).await.unwrap();
+        ledger.commit(held, 120).await.unwrap();
+
+        ledger.commit_unreserved(&key, 35).await.unwrap();
+        let mut spent = Vec::new();
+        for vendor in [None, Some("openai"), Some("gemini")] {
+            let scope = SpendKey::org("acme");
+            let scope = vendor.map_or(scope.clone(), |vendor| scope.with_vendor(vendor));
+            spent.push(ledger.spent(&scope, SpendPeriod::Day).await.unwrap());
+        }
+        assert_eq!(spent, [155, 155, 0]);
+        assert_eq!(ledger.reserve(&key, 0).await.unwrap_err().code, SPEND_LIMIT_EXCEEDED_CODE);
+    }
+
+    /// A ledger with only the required methods, so `commit_unreserved` is the default.
+    #[derive(Debug)]
+    struct RequiredOnly(InMemorySpendLedger);
+
+    #[async_trait]
+    impl SpendLedger for RequiredOnly {
+        async fn reserve(&self, key: &SpendKey, amount_micro_usd: u64) -> Result<ReservationId> {
+            self.0.reserve(key, amount_micro_usd).await
+        }
+
+        async fn commit(&self, id: ReservationId, actual_micro_usd: u64) -> Result<()> {
+            self.0.commit(id, actual_micro_usd).await
+        }
+
+        async fn release(&self, id: ReservationId) -> Result<()> {
+            self.0.release(id).await
+        }
+
+        async fn spent(&self, key: &SpendKey, period: SpendPeriod) -> Result<u64> {
+            self.0.spent(key, period).await
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_unreserved_commit_records_until_a_cap_is_already_passed() {
+        let ledger = RequiredOnly(InMemorySpendLedger::new(daily_cap("acme", 100)));
+        let key = SpendKey::org("acme").with_vendor("openai");
+        ledger.commit_unreserved(&key, 90).await.unwrap();
+        ledger.commit_unreserved(&key, 40).await.expect("the cap is not yet passed");
+        let refused = ledger.commit_unreserved(&key, 5).await.unwrap_err();
+        assert_eq!(refused.code, SPEND_LIMIT_EXCEEDED_CODE);
+        assert_eq!(ledger.spent(&SpendKey::org("acme"), SpendPeriod::Day).await.unwrap(), 130);
     }
 
     #[tokio::test]
