@@ -52,6 +52,11 @@ impl Tool for DeleteFile {
         EffectClass::Delete
     }
 
+    /// Asked with the arguments it runs with, which carry no intent argument.
+    fn requires_confirmation(&self, args: &Value) -> bool {
+        args["path"] == "/etc/hosts" && args.get("why").is_none() && args.get("effect").is_none()
+    }
+
     async fn execute(&self, _ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value> {
         self.calls.lock().unwrap().push(args.clone());
         Ok(json!({ "deleted": args["path"] }))
@@ -145,6 +150,14 @@ fn the_wrapper_keeps_the_tools_identity_and_class() {
     assert_eq!(tool.origin(), "mcp:filesystem");
     assert_eq!(tool.effect(), ToolEffect::Idempotent);
     assert_eq!(tool.effect_class(), EffectClass::Delete);
+}
+
+#[test]
+fn the_wrapper_asks_the_tool_whether_a_call_needs_confirmation_without_its_intent() {
+    let (_, tool) = wrapped();
+    let call = |path: &str| json!({ "path": path, "why": "tidy up", "effect": "delete" });
+    assert!(tool.requires_confirmation(&call("/etc/hosts")));
+    assert!(!tool.requires_confirmation(&call("notes.txt")));
 }
 
 #[tokio::test]

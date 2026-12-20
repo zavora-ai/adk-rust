@@ -482,11 +482,7 @@ async fn built_in_tool_calls_are_metered_per_tool() {
     let cost = usage.cost.unwrap();
     assert!((cost - tokens - 0.005).abs() < 1e-12, "{cost} vs {tokens}");
     let sent = sent_body(&server).await;
-    let types: Vec<&str> = sent["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|tool| tool["type"].as_str())
-        .collect();
+    let types: Vec<&str> =
+        sent["tools"].as_array().unwrap().iter().filter_map(|tool| tool["type"].as_str()).collect();
     assert_eq!(types, ["web_search", "code_interpreter"]);
 }

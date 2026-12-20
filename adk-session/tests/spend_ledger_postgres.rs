@@ -74,3 +74,22 @@ async fn committed_spend_is_summed_per_vendor() {
         0
     );
 }
+
+#[tokio::test]
+#[ignore = "requires a PostgreSQL server at DATABASE_URL"]
+async fn unreserved_spend_is_recorded_past_a_cap_the_ledger_already_exceeds() {
+    let org = format!("org-{}", uuid::Uuid::new_v4());
+    let ledger =
+        ledger(SpendLimits::new().limit(SpendKey::org(&org).per(SpendPeriod::Day), 100)).await;
+    let key = SpendKey::org(&org).with_agent("desk").with_vendor("openai");
+    let held = ledger.reserve(&key, 100).await.unwrap();
+    ledger.commit(held, 120).await.unwrap();
+
+    ledger.commit_unreserved(&key, 35).await.unwrap();
+    assert_eq!(ledger.spent(&SpendKey::org(&org), SpendPeriod::Day).await.unwrap(), 155);
+    assert_eq!(
+        ledger.spent(&SpendKey::org(&org).with_vendor("gemini"), SpendPeriod::Day).await.unwrap(),
+        0
+    );
+    assert_eq!(ledger.reserve(&key, 0).await.unwrap_err().code, SPEND_LIMIT_EXCEEDED_CODE);
+}

@@ -333,6 +333,51 @@ pub trait Tool: Send + Sync {
         CallIntent::default()
     }
 
+    /// Whether this call, with these arguments, needs a confirmation decision before it runs,
+    /// whatever the agent's confirmation policy and the run's tool policy say.
+    ///
+    /// `LlmAgent` and `CodeActAgent` add it to the call's agent-level confirmation
+    /// requirement ([`GovernedCall::requires_confirmation`](crate::GovernedCall::requires_confirmation)),
+    /// so the call is held through the normal held-call path until a decision exists, and the
+    /// run resumes it with that decision. No reviewer and no standing grant answers it. The
+    /// tool reads who decided from
+    /// [`ToolContext::confirmation_source`]. The default, `false`, adds nothing. A wrapper
+    /// forwards its inner tool's answer.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{Result, Tool, ToolContext};
+    /// use serde_json::{Value, json};
+    /// use std::sync::Arc;
+    ///
+    /// /// Asks a person before any transfer over 1,000.
+    /// struct Transfer;
+    ///
+    /// #[async_trait::async_trait]
+    /// impl Tool for Transfer {
+    ///     fn name(&self) -> &str {
+    ///         "transfer"
+    ///     }
+    ///     fn description(&self) -> &str {
+    ///         "Transfers money"
+    ///     }
+    ///     fn requires_confirmation(&self, args: &Value) -> bool {
+    ///         args["amount"].as_u64().is_some_and(|amount| amount > 1_000)
+    ///     }
+    ///     async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> Result<Value> {
+    ///         Ok(Value::Null)
+    ///     }
+    /// }
+    ///
+    /// assert!(Transfer.requires_confirmation(&json!({ "amount": 5_000 })));
+    /// assert!(!Transfer.requires_confirmation(&json!({ "amount": 20 })));
+    /// ```
+    fn requires_confirmation(&self, args: &Value) -> bool {
+        let _ = args;
+        false
+    }
+
     /// The exclusive resource this tool drives, such as `desktop`: calls of tools that name
     /// the same lane run one at a time across every session of the process (spec 3.8 §7.11).
     ///
@@ -712,6 +757,29 @@ pub trait ToolContext: CallbackContext {
     /// ```
     fn resource_lanes(&self) -> Arc<dyn crate::ResourceLanes> {
         crate::LaneRegistry::shared()
+    }
+
+    /// What let this call run, as the governed path reported it
+    /// ([`ToolGateOutcome::Execute`](crate::ToolGateOutcome::Execute)): the policy, or the
+    /// source of the confirmation decision.
+    ///
+    /// A tool that acts only on a person's decision checks
+    /// [`ConfirmationSource::is_person`](crate::ConfirmationSource::is_person). `LlmAgent` and
+    /// `CodeActAgent` set it; the default, `None`, is a runtime that does not say, which such a
+    /// tool reads as no person's decision.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value> {
+    ///     if !ctx.confirmation_source().is_some_and(ConfirmationSource::is_person) {
+    ///         return Err(AdkError::tool("a person must approve this call"));
+    ///     }
+    ///     self.act(args).await
+    /// }
+    /// ```
+    fn confirmation_source(&self) -> Option<crate::ConfirmationSource> {
+        None
     }
 
     /// Returns the parent run configuration, when exposed by the runtime.

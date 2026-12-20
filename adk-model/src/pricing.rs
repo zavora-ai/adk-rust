@@ -2373,9 +2373,6 @@ fn standard_catalog() -> PricingCatalog {
         cached(Mistral, "ministral-8b-latest", 0.15, 0.15, 0.015),
         cached(Mistral, "ministral-3b-2512", 0.1, 0.1, 0.01),
         cached(Mistral, "ministral-3b-latest", 0.1, 0.1, 0.01),
-        // Codestral 25.08 retires on 2026-12-31; its rows go when it does.
-        cached(Mistral, "codestral-2508", 0.3, 0.9, 0.03),
-        cached(Mistral, "codestral-latest", 0.3, 0.9, 0.03),
         // Third-party models Mistral hosts (https://docs.mistral.ai/models/zai-glm-5-4,
         // /zai-glm-5-3, /zai-glm-5-3-flash and /deepseek-v4-flash-1017), priced so a cost cap
         // admits them; no role constant recommends them. `zai-glm-5` and `zai-glm-latest` are
@@ -2519,8 +2516,6 @@ fn standard_catalog() -> PricingCatalog {
         ("ministral-8b-latest", 262_144),
         ("ministral-3b-2512", 262_144),
         ("ministral-3b-latest", 262_144),
-        ("codestral-2508", 131_072),
-        ("codestral-latest", 131_072),
     ];
     // The most tokens a request may carry: the page's stated maximum input where it gives
     // one, else its context window. Sources, retrieved 2026-11-17:
@@ -2655,7 +2650,6 @@ fn standard_catalog() -> PricingCatalog {
         ("mistral-large-2512", 256_000),
         ("mistral-small-2603", 256_000),
         ("ministral-14b-2512", 256_000),
-        ("codestral-2508", 128_000),
         ("muse-spark-1.3", 1_048_576),
         ("muse-spark-1.2", 1_048_576),
         ("muse-spark-1.1", 1_048_576),
@@ -3147,7 +3141,7 @@ mod tests {
         // Every model with a recorded window is priced, so none is silently dropped.
         let recorded =
             catalog.prices().iter().filter(|p| p.context_window_tokens.is_some()).count();
-        assert_eq!(recorded, 122);
+        assert_eq!(recorded, 121);
     }
 
     #[test]
@@ -3284,7 +3278,6 @@ mod tests {
             ("xai", "grok-code-fast-1-0825", "grok-code-fast-1"),
             ("openrouter", "x-ai/grok-4.6", "grok-4.6"),
             ("mistral", "mistral-medium-latest", "mistral-medium-latest"),
-            ("mistral", "codestral-2508", "codestral-2508"),
             ("mistral", "mistral-large-4", "mistral-large-4"),
             ("openai", "gpt-6.1-sol", "gpt-6.1-sol"),
             ("anthropic", "claude-fable-5-2", "claude-fable-5-2"),
@@ -3311,6 +3304,8 @@ mod tests {
             ("cerebras", "gpt-oss-120b"),
             ("xai", "grok-5"),
             ("mistral", "mistral-medium-2508"),
+            ("mistral", "codestral-2508"),
+            ("mistral", "codestral-latest"),
             ("together", "gpt-4.1"),
             ("deepseek", "gpt-4.1"),
             ("opencode", "claude-sonnet-5"),

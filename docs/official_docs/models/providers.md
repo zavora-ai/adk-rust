@@ -595,7 +595,12 @@ Priority Tier needs an account entitlement. Mistral's other request fields, such
 | `mistral-small-latest`, `mistral-small-2603` | Active, economy | $0.15 / $0.60 ($0.015) |
 | `mistral-5-flash`, `mistral-5-0-flash` | Preview, balanced; 1M context, 256K output | $0.21 / $0.60 ($0.025) |
 | `mistral-5-nano`, `mistral-5-0-nano` | Preview, economy; 1M context, 256K output | $0.105 / $0.30 ($0.0125) |
-| `codestral-2508`, `codestral-latest` | Deprecated, retiring 2026-12-31; replacement `mistral-small-latest` | $0.30 / $0.90 ($0.03) |
+| `codestral-2508`, `codestral-latest` | Retired; Mistral shuts Codestral 25.08 down on 2026-12-31; replacement `mistral-small-latest` | Unpriced |
+
+A client whose provider name is `mistral` refuses a retired ID before sending, with
+`model.catalog.retired_model` and the catalog's replacement in the message:
+`codestral-latest` fails with "use 'mistral-small-latest' instead". Deprecated IDs, such as
+`mistral-medium-3-5`, are still sent.
 
 ```rust
 use adk_model::{OpenAICompatible, OpenAICompatibleConfig};

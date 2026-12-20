@@ -779,6 +779,8 @@ impl IntegratedRealtimeRunner {
         if held.is_empty() {
             return Ok(Vec::new());
         }
+        let history: Vec<adk_core::Content> =
+            events.iter().filter_map(|event| event.content().cloned()).collect();
         let gate = adk_core::ToolGate::new(config, agent_name, &scope.session_id, scope.clone());
         let mut resumed = Vec::new();
         for held in held {
@@ -803,7 +805,10 @@ impl IntegratedRealtimeRunner {
             let call =
                 adk_core::GovernedCall::for_tool(tool.as_ref(), call_id.clone(), held.args.clone())
                     .resuming(held.request.clone());
-            let mut outcome = inner.governed_call(&tool, &ctx, call).await?;
+            // The window fixed when the call was held, which its held response records.
+            let facts = adk_core::CallFacts::of(tool.as_ref(), &held.args)
+                .with_held_window(adk_core::held_call_window(&history, &call_id));
+            let mut outcome = inner.governed_call(&tool, &ctx, call, facts).await?;
             if outcome.held.is_some() {
                 // The decision was not live after all: the call stays held.
                 continue;
@@ -1254,22 +1259,27 @@ impl Inner {
         call_id: &str,
         args: Value,
     ) -> Result<GovernedOutcome> {
+        let facts = adk_core::CallFacts::of(tool.as_ref(), &args);
         let call = adk_core::GovernedCall::for_tool(tool.as_ref(), call_id, args);
-        self.governed_call(tool, ctx, call).await
+        self.governed_call(tool, ctx, call, facts).await
     }
 
-    /// Runs `call` through the governed path: a held call is answered as pending with its
-    /// request, and so is a call whose delegate held a call of its own.
+    /// Runs `call` with its `facts` through the governed path: a held call is answered as
+    /// pending with its request and the approval window it was held under, and so is a call
+    /// whose delegate held a call of its own.
     async fn governed_call(
         &self,
         tool: &Arc<dyn adk_core::Tool>,
         ctx: &Arc<context::RealtimeToolContext>,
-        call: adk_core::GovernedCall,
+        mut call: adk_core::GovernedCall,
+        facts: adk_core::CallFacts,
     ) -> Result<GovernedOutcome> {
+        call.requires_confirmation |= tool.requires_confirmation(&call.args);
         let call_id = call.function_call_id.clone();
         let failed = |error: adk_core::AdkError| RealtimeError::ToolError(error.to_string());
-        let facts = adk_core::CallFacts::of(tool.as_ref(), &call.args);
-        Ok(match self.runner.authorize_tool_call(call, facts).await? {
+        let (authorization, pending) =
+            crate::runner::held_answer(self.runner.authorize_tool_call(call, facts).await?);
+        Ok(match authorization {
             adk_core::ToolAuthorization::Execute { args, .. } => {
                 // A non-idempotent call executes at most once per idempotency key, as under
                 // `LlmAgent` and `RealtimeAgent`; the run's tool-call budget counts it.
@@ -1439,7 +1449,7 @@ impl Inner {
                 GovernedOutcome {
                     held: Some(request),
                     ..GovernedOutcome::answer(
-                        adk_core::confirmation_pending_response(reason),
+                        pending.unwrap_or_else(|| adk_core::confirmation_pending_response(reason)),
                         adk_core::ToolResultStatus::Held,
                         None,
                     )

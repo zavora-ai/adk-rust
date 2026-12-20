@@ -671,6 +671,10 @@ impl Tool for GovernedBrowserTool {
         self.inner.call_intent(args)
     }
 
+    fn requires_confirmation(&self, args: &Value) -> bool {
+        self.inner.requires_confirmation(args)
+    }
+
     fn resource_lane(&self) -> Option<&str> {
         self.inner.resource_lane()
     }

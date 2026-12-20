@@ -119,6 +119,9 @@ pub struct PregelExecutor<'a> {
     occurrences: BTreeMap<String, u32>,
     /// The request each governed node paused with, while it waits for a decision.
     held: BTreeMap<String, adk_core::ToolConfirmationRequest>,
+    /// When the approval window of each waiting request closes, where the policy set one;
+    /// fixed when the call was first held. Read only for a node in `held`.
+    held_windows: BTreeMap<String, chrono::DateTime<chrono::Utc>>,
     /// The id the next checkpoint is written under, known in advance so a governed
     /// node's effect-log entry can name the checkpoint that records its step.
     next_checkpoint_id: String,
@@ -145,8 +148,10 @@ struct PendingInterrupt {
 pub(crate) const OCCURRENCES_METADATA_KEY: &str = "adk.graph.occurrences";
 /// Checkpoint metadata holding the request each waiting governed node paused with.
 const HELD_METADATA_KEY: &str = "adk.graph.held";
+/// Checkpoint metadata holding when each waiting request's approval window closes.
+const HELD_WINDOWS_METADATA_KEY: &str = "adk.graph.held_windows";
 /// Every metadata key a checkpoint's revision by `update_state` carries over.
-const CARRIED_METADATA_KEYS: [&str; 8] = [
+const CARRIED_METADATA_KEYS: [&str; 9] = [
     FAN_IN_METADATA_KEY,
     PAUSED_NODES_METADATA_KEY,
     PENDING_INTERRUPTS_METADATA_KEY,
@@ -155,6 +160,7 @@ const CARRIED_METADATA_KEYS: [&str; 8] = [
     LINEAGE_METADATA_KEY,
     OCCURRENCES_METADATA_KEY,
     HELD_METADATA_KEY,
+    HELD_WINDOWS_METADATA_KEY,
 ];
 
 /// One node's dispatch within a super-step, as its future reports it.
@@ -209,6 +215,7 @@ impl<'a> PregelExecutor<'a> {
             unsaved_steps: Vec::new(),
             occurrences: BTreeMap::new(),
             held: BTreeMap::new(),
+            held_windows: BTreeMap::new(),
             next_checkpoint_id: uuid::Uuid::new_v4().to_string(),
             label_offset: 0,
         }
@@ -266,6 +273,8 @@ impl<'a> PregelExecutor<'a> {
                 read_metadata(&checkpoint, OCCURRENCES_METADATA_KEY)?.unwrap_or_default();
             let run = checkpoint.run_record()?;
             let held = read_metadata(&checkpoint, HELD_METADATA_KEY)?.unwrap_or_default();
+            let held_windows =
+                read_metadata(&checkpoint, HELD_WINDOWS_METADATA_KEY)?.unwrap_or_default();
             self.label_offset = checkpoint.label_offset();
             // A fork from an earlier checkpoint continues after the thread's newest.
             self.head_version = checkpoint.version;
@@ -313,6 +322,7 @@ impl<'a> PregelExecutor<'a> {
                 // run, such as a fork's first, opens one.
                 self.run = run;
                 self.held = held;
+                self.held_windows = held_windows;
             }
 
             // Merge input on top of restored state
@@ -550,7 +560,7 @@ impl<'a> PregelExecutor<'a> {
                                             // approved waits on nothing in the inbox.
                                             match run.held {
                                                 Some(held) => {
-                                                    self.held.insert(node_name.clone(), held);
+                                                    self.hold(node_name, held);
                                                 }
                                                 None => {
                                                     self.held.remove(node_name);
@@ -1650,7 +1660,7 @@ impl<'a> PregelExecutor<'a> {
                         // nothing in the inbox, so the request it was approved for is gone.
                         match held {
                             Some(held) => {
-                                self.held.insert(node_name.clone(), held);
+                                self.hold(&node_name, held);
                             }
                             None => {
                                 self.held.remove(&node_name);
@@ -1809,6 +1819,15 @@ impl<'a> PregelExecutor<'a> {
         Ok(SuperStepResult { interrupts, ..result })
     }
 
+    /// Records the call governed node `name` paused with, and the window it waits under.
+    fn hold(&mut self, name: &str, held: crate::governed::WaitingCall) {
+        self.held.insert(name.to_string(), held.request);
+        match held.window {
+            Some(window) => self.held_windows.insert(name.to_string(), window),
+            None => self.held_windows.remove(name),
+        };
+    }
+
     /// The bracket a governed node's dispatch runs through in this step, or `None` for a
     /// node that is not governed.
     fn governed_dispatch(&self, name: &str, node: &Arc<dyn Node>) -> Option<GovernedDispatch> {
@@ -1835,6 +1854,11 @@ impl<'a> PregelExecutor<'a> {
             // Only the dispatch that resumes the node's own pause binds to its request.
             held: if self.paused_nodes.contains(name) {
                 self.held.get(name).cloned()
+            } else {
+                None
+            },
+            held_window: if self.paused_nodes.contains(name) && self.held.contains_key(name) {
+                self.held_windows.get(name).copied()
             } else {
                 None
             },
@@ -2215,6 +2239,14 @@ impl<'a> PregelExecutor<'a> {
                 (!self.occurrences.is_empty()).then(|| serde_json::to_value(&self.occurrences)),
             ),
             (HELD_METADATA_KEY, (!self.held.is_empty()).then(|| serde_json::to_value(&self.held))),
+            (HELD_WINDOWS_METADATA_KEY, {
+                let windows: BTreeMap<&String, &chrono::DateTime<chrono::Utc>> = self
+                    .held_windows
+                    .iter()
+                    .filter(|(node, _)| self.held.contains_key(*node))
+                    .collect();
+                (!windows.is_empty()).then(|| serde_json::to_value(&windows))
+            }),
             (
                 OPEN_PAUSES_METADATA_KEY,
                 (!self.open_pauses.is_empty()).then(|| serde_json::to_value(&self.open_pauses)),

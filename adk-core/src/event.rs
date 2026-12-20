@@ -863,6 +863,63 @@ mod tests {
         );
     }
 
+    type MetadataPair = (HashMap<String, String>, Option<serde_json::Value>);
+
+    /// Returns `(Event.provider_metadata, Event.llm_response.provider_metadata)`
+    /// for `event` and for its JSON round trip.
+    fn metadata_before_and_after_round_trip(event: &Event) -> (MetadataPair, MetadataPair) {
+        let json = serde_json::to_string(event).expect("serialize");
+        let back: Event = serde_json::from_str(&json).expect("deserialize");
+        (
+            (event.provider_metadata.clone(), event.llm_response.provider_metadata.clone()),
+            (back.provider_metadata, back.llm_response.provider_metadata),
+        )
+    }
+
+    // A string-valued response object fits `Event.provider_metadata`'s map type, so
+    // without distinct JSON keys it deserializes into the event field instead.
+    #[test]
+    fn test_event_roundtrip_with_only_response_metadata() {
+        let mut event = Event::new("inv-1");
+        event.llm_response.provider_metadata = Some(serde_json::json!({"response_id": "resp-xyz"}));
+
+        let (before, after) = metadata_before_and_after_round_trip(&event);
+
+        let expected = (HashMap::new(), Some(serde_json::json!({"response_id": "resp-xyz"})));
+        assert_eq!(before, expected);
+        assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn test_event_roundtrip_with_only_event_metadata() {
+        let mut event = Event::new("inv-1");
+        event.provider_metadata.insert(TOOL_PROGRESS_STREAM_KEY.into(), "stdout".into());
+        event.provider_metadata.insert(TOOL_PROGRESS_CALL_ID_KEY.into(), "call-7".into());
+
+        let (before, after) = metadata_before_and_after_round_trip(&event);
+
+        let expected = (
+            HashMap::from([
+                (TOOL_PROGRESS_STREAM_KEY.to_string(), "stdout".to_string()),
+                (TOOL_PROGRESS_CALL_ID_KEY.to_string(), "call-7".to_string()),
+            ]),
+            None,
+        );
+        assert_eq!(before, expected);
+        assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn test_event_roundtrip_with_no_metadata() {
+        let event = Event::new("inv-1");
+
+        let (before, after) = metadata_before_and_after_round_trip(&event);
+
+        let expected = (HashMap::new(), None);
+        assert_eq!(before, expected);
+        assert_eq!(after, expected);
+    }
+
     #[test]
     fn test_is_final_response_text_after_function_response() {
         // Function response followed by text — the trailing part is text,

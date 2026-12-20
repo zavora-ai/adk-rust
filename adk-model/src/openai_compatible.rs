@@ -731,6 +731,11 @@ pub(crate) fn build_request_json(
     adapter: &dyn SchemaAdapter,
     cache: &SchemaCache,
 ) -> Result<serde_json::Value, AdkError> {
+    // Mistral answers a retired ID only with an error after the round trip; the catalog's
+    // refusal names the replacement before anything is sent.
+    if capabilities.dialect == ChatDialect::Mistral {
+        crate::catalog::validate_model_selection("mistral", model)?;
+    }
     let bare_model = model.strip_prefix("models/").unwrap_or(model);
     // Gemini 4 and Gemini Helium ignore in-range sampling parameters rather than rejecting
     // them; refusing them here matches `GeminiModel`, so a request behaves the same on either
@@ -2290,6 +2295,31 @@ mod tests {
             &GenericSchemaAdapter,
             &cache,
         )
+    }
+
+    /// A retired Mistral ID is refused with the catalog's error; a deprecated one is still sent.
+    #[test]
+    fn mistral_refuses_retired_models_and_sends_deprecated_ones() {
+        let config = adk_core::GenerateContentConfig::default();
+        for model in ["codestral-2508", "codestral-latest"] {
+            let error = body_in(ChatDialect::Mistral, model, config.clone()).expect_err(model);
+            assert_eq!(
+                (error.code, error.message),
+                (
+                    "model.catalog.retired_model",
+                    format!(
+                        "model '{model}' is retired for provider 'mistral'; use 'mistral-small-latest' instead"
+                    ),
+                ),
+            );
+        }
+        assert_eq!(
+            body_in(ChatDialect::Mistral, "mistral-medium-3-5", config).unwrap(),
+            serde_json::json!({
+                "model": "mistral-medium-3-5",
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+        );
     }
 
     #[test]

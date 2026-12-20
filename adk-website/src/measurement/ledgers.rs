@@ -225,6 +225,19 @@ impl SpendLedger for MeteredSpendLedger {
         Ok(())
     }
 
+    async fn commit_unreserved(&self, key: &SpendKey, actual_micro_usd: u64) -> Result<()> {
+        self.inner.commit_unreserved(key, actual_micro_usd).await?;
+        let mut metrics = vec!["spend".to_string()];
+        if let Some(vendor) = &key.vendor {
+            metrics.push(format!("spend.vendor:{vendor}"));
+        }
+        if let Some(agent) = &key.agent {
+            metrics.push(format!("spend.agent:{agent}"));
+        }
+        meter(self.counts.as_ref(), self.clock.as_ref(), &metrics, actual_micro_usd).await;
+        Ok(())
+    }
+
     async fn release(&self, id: ReservationId) -> Result<()> {
         self.held.lock().await.remove(&id);
         self.inner.release(id).await

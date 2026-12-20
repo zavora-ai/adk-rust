@@ -11,11 +11,21 @@ before it is sent, while the payment tools reserve each checkout before it compl
 | Before spending | `reserve(&key, amount)` | Holds the amount against every limit that covers the key, or fails with `spend.limit_exceeded` |
 | After spending | `commit(id, actual)` | Records the actual amount and drops the hold |
 | When nothing was spent | `release(id)` | Drops the hold |
+| After spending that a refused reservation did not stop | `commit_unreserved(&key, actual)` | Records the actual amount without a hold, past every limit |
 
 Amounts are integer micro-USD (`1_000_000` is one US dollar). A hold that is neither
 committed nor released stops counting once its time to live passes (15 minutes by
 default), so a process that dies mid-call does not lock budget. A commit is recorded even
 when it exceeds the reservation or a limit: the money was already spent.
+
+`commit_unreserved` is for spend a vendor incurred although its reservation was refused,
+such as a response a GPT-Live session ran before the refusal reached it.
+`ModelCallScope::commit_unreserved(&call, usage)` records it as `UsageHold::commit` would:
+the cost in the ledger, the cost and units in the run budget, and the receipt. The trait's
+default reserves nothing and commits that reservation, which a ledger already past a
+covering limit refuses. `InMemorySpendLedger`, `SqliteSpendLedger` and
+`PostgresSpendLedger` override it to record past their limits; the Redis, MongoDB, Neo4j and
+Firestore ledgers use the default.
 
 ## Keys and limits
 

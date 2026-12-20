@@ -270,12 +270,13 @@ is decided by whatever the governance config provides, and is never run without 
 |---------------------------|--------------------------|
 | A `ToolConfirmationHandler` | The handler decides while the session keeps running; an approval runs the call, a denial answers it as not run |
 | A `ToolApproval` in `tool_approvals` for the call's fingerprint | The approval decides it |
-| An `ApprovalStore` or `ApprovalService` | The call is held: answered `{"error": "Tool '<name>' requires confirmation: ..."}`, recorded for an approver, and run when the model issues it again after the decision (`IntegratedRealtimeRunner` resumes it itself with `resume_held_calls`) |
+| An `ApprovalStore` or `ApprovalService` | The call is held: answered `{"error": "Tool '<name>' requires confirmation: ...", "status": "confirmation_pending"}`, with `expiresAt` when the policy set an approval window, recorded for an approver, and run when the model issues it again after the decision (`IntegratedRealtimeRunner` resumes it itself with `resume_held_calls`) |
 | None of these, on an `IntegratedRealtimeRunner` with a `session_service` | The call is held in the session and surfaced as `ToolConfirmationRequested`; a later runner whose config holds a decision resumes it with `resume_held_calls` |
 | None of these | The call is refused with an answer the model can speak — `"Tool '<name>' requires confirmation: <reason>. Nobody can approve it in this session, so it was not run. Tell the user it needs a person's approval and do not call it again."` — and a `warn` event names the tool. Configure a handler or an approval store through `tool_governance` to approve such calls |
 
 `RealtimeAgent` holds a call that needs confirmation in the session, as `LlmAgent` does, and
-resumes it at the start of a later run that has a decision.
+resumes it at the start of a later run that has a decision. The resumed call keeps the approval
+window recorded when it was held: an approval after it closed declines the call.
 
 ```rust
 use adk_core::{ApprovalScope, DeclarativePolicy, RunConfig};
