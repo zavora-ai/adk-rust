@@ -946,6 +946,11 @@ impl AnthropicClient {
             super::options::mark_system(&mut params.system, &breakpoint);
         }
         params.tool_choice = tool_choice;
+        for beta in &anthropic_config.beta_features {
+            if !params.betas.contains(beta) {
+                params.betas.push(beta.clone());
+            }
+        }
         if let Some(user) = &options.end_user {
             params.metadata.get_or_insert_with(adk_anthropic::Metadata::new).user_id =
                 Some(user.id.clone());
@@ -1509,7 +1514,7 @@ impl Llm for AnthropicClient {
                         if let Some(ledgers) = ledgers {
                             ledgers.apply(&mut params);
                         }
-                        let plan = threads.and_then(|threads| threads.prepare(&mut params));
+                        let plan = threads.and_then(|threads| threads.prepare(&mut params, &unmodelled_tools));
                         match open_stream(client_ref, &params, &unmodelled_tools, adapter).await {
                             Ok(events) => Ok((events, plan, forms, holds_waits)),
                             Err(error) => match (plan, threads) {
@@ -1590,7 +1595,7 @@ impl Llm for AnthropicClient {
                             }
                             None => None,
                         };
-                        let plan = threads.and_then(|threads| threads.prepare(&mut params));
+                        let plan = threads.and_then(|threads| threads.prepare(&mut params, &unmodelled_tools));
                         let (message, plan) = match send_unary(client_ref, params, &unmodelled_tools, adapter).await {
                             Ok(message) => (message, plan),
                             Err(error) => match (plan, threads) {
@@ -2027,6 +2032,21 @@ mod tests {
             .unwrap()
             .with_default_headers(headers);
         assert_eq!(client.anthropic_config().api_version.as_deref(), Some("2026-10-21"));
+    }
+
+    #[test]
+    fn configured_beta_features_reach_the_beta_header() {
+        let request = make_request(vec![Content::new("user").with_text("hello")]);
+        let config = AnthropicConfig::new("test", "claude-opus-5-5")
+            .with_beta_feature("mcp-client-2025-11-20");
+        let params =
+            AnthropicClient::build_message_params("claude-opus-5-5", 4096, &request, &config)
+                .expect("request should build");
+        assert_eq!(params.betas, ["mcp-client-2025-11-20"]);
+        let client = AnthropicClient::new(config).expect("client builds");
+        let headers = client.inner().message_headers_for_request(&params, false).unwrap();
+        let beta = headers["anthropic-beta"].to_str().unwrap();
+        assert!(beta.split(',').any(|value| value.trim() == "mcp-client-2025-11-20"), "{beta}");
     }
 
     #[test]

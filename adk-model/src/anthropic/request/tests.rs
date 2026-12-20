@@ -528,3 +528,32 @@ async fn unpolled_stream_skips_adapter() {
     assert_eq!(attempts.load(Ordering::SeqCst), 0);
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+#[test]
+fn a_thread_continue_sends_no_unmodelled_tool() {
+    let client = adk_anthropic::Anthropic::new(Some("fixture-key".to_string())).unwrap();
+    let wait = json!({"type": "wait_20261101", "name": "wait"});
+    let mut params = adk_anthropic::MessageCreateParams::new(
+        1_024,
+        vec![adk_anthropic::MessageParam::new_with_string(
+            "And the food?".to_string(),
+            adk_anthropic::MessageRole::User,
+        )],
+        adk_anthropic::Model::Custom("claude-opus-5-5".to_string()),
+    );
+    params.thread = Some(adk_anthropic::ThreadParam::continue_from("msg_1"));
+    let Outgoing::Typed(sent, _) =
+        prepare(&client, &params, std::slice::from_ref(&wait), None).expect("request prepares")
+    else {
+        panic!("a continue request holds only modelled fields");
+    };
+    assert_eq!(sent.tools, None);
+
+    params.thread = Some(adk_anthropic::ThreadParam::Create);
+    let Outgoing::Raw(body, _) =
+        prepare(&client, &params, std::slice::from_ref(&wait), None).expect("request prepares")
+    else {
+        panic!("a create request carries the unmodelled tool");
+    };
+    assert_eq!(body["tools"], json!([wait]));
+}

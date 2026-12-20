@@ -565,7 +565,7 @@ ID. `AnthropicClient` sends that conversation in the async tool shape of the Mes
 
 | History holds | The request sends |
 |---------------|-------------------|
-| A call's pending result | A `tool_result` with `status: "running"` and the text `The call is still running as <handle>.` |
+| A call's pending result | A `tool_result` with `status: "running"` whose content is the text `The call is still running as <handle>.` followed by the tool's own pending answer, such as a status URL |
 | Any pending result | The `wait_20261101` tool, beside the declared tools |
 | The call's later result | The result as written: final, with no `status` |
 | A pending and a final result in one message | The final result alone |
@@ -573,9 +573,11 @@ ID. `AnthropicClient` sends that conversation in the async tool shape of the Mes
 
 A `wait` call ends the model's turn without running a tool: the client keeps it in the response
 as an opaque item, so the agent stops, and the next message answers it. The answer says
-`A result arrived.` when that message holds a late result, `No news. The wait ended after 0
-seconds.` while a call still runs, and `No call is running.` otherwise; when the user writes
-while a call still runs, the answer asks the model to reply without calling `wait`.
+`A result arrived.` when that message holds a late result, `The wait ended without news.` while
+a call still runs, and `No call is running.` otherwise; when the user writes while a call still
+runs, the answer asks the model to reply without calling `wait`. A response that holds only a
+`wait` call ends the run with no visible text. These answer texts are ADK's own wording; the
+Messages API documents only the `wait_20261101` tool and `status: "running"`.
 
 | Model's capability row (`adk_model::catalog::capabilities`) | Default | `with_async_tools(true)` | `with_async_tools(false)` |
 |------|---------|------|------|
@@ -592,10 +594,14 @@ fn async_client(api_key: &str) -> Result<AnthropicClient, adk_core::AdkError> {
 }
 ```
 
-- **Tool named `wait`**: refused with `model.anthropic.wait_tool_conflict` while async tools are
-  on, since it conflicts with the wait tool.
-- **On-demand compaction**: refused with `model.anthropic.async_tools_compaction` while the
-  history holds a pending result; the API rejects compaction beside an async result.
+- **Tool named `wait`**: it conflicts with the wait tool. With `with_async_tools(true)` the first
+  request fails with `model.anthropic.wait_tool_conflict`; where async tools follow the
+  capability row, they stay off for the request, with a warning, before any long-running tool
+  runs.
+- **On-demand compaction**: refused with `model.anthropic.async_tools_compaction` while a call
+  that ran async has no final result in the history. Once the wait tool is declared it stays
+  declared for the conversation, since a changed tool list breaks the prompt cache and the
+  preserved-thinking prefix check.
 - **Message Batches**: async tools are not available there.
 - **Delivering the late result**: the runtime records the pending result and delivers the final
   one; the adapter never holds a request open for a `wait` call.
