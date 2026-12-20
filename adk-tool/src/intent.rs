@@ -144,6 +144,11 @@ impl IntentTool {
     /// Hides `names` from the model: they leave the tool's parameters, and a call that sets
     /// one is returned unmade.
     ///
+    /// Nothing sets a hidden argument through a call: `execute` answers a call that sets one
+    /// `not_run` even when an approver's edit added it, so the wrapped tool always runs on its
+    /// own default. Names are top-level argument keys; a key nested inside an object argument
+    /// is not hidden.
+    ///
     /// # Example
     ///
     /// ```rust
