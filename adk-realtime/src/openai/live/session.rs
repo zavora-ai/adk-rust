@@ -1,15 +1,16 @@
 //! The GPT-Live client and session over the primary WebSocket.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use adk_core::{GovernanceControl, Receipt};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::StreamExt;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async_with_config;
@@ -20,18 +21,22 @@ use tokio_tungstenite::tungstenite::{self, Message};
 
 use super::OPENAI_LIVE_URL;
 use super::config::{LiveAudioFormat, LiveConfig, LiveDelegationMode};
-use super::decisions::{DecisionSets, TranscriptTrigger, triggers_wire};
+use super::decisions::{
+    DEFAULT_DECISIONS_MODEL, DecisionSets, TranscriptTrigger, modality_usage, triggers_wire,
+};
 use super::events::{
     CloseReason, LiveContext, LiveEvent, LiveSessionInfo, LiveUsage, ParseContext, parse,
     parse_frame,
 };
 use super::meter::LiveMeter;
 use super::sideband::EventIds;
+use super::tap::{LiveSubscription, Tap};
 use super::tokens::{APPEND_TOKEN_LIMIT, estimate_tokens};
 use crate::error::{RealtimeError, Result};
 use crate::openai::session::{
     CLOSE_GRACE, OUTBOUND_CAPACITY, WsSource, shutdown_writer, writer_loop,
 };
+use crate::telephony::CallFreezeGuard;
 
 /// Largest frame accepted in either direction. A 30 s fixture is 1.92 MB of base64.
 const FRAME_LIMIT: usize = 4_000_000;
@@ -43,12 +48,14 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 /// Delegation IDs a session remembers for routing results.
 const DELEGATION_MEMORY: usize = 256;
-/// Events a [`LiveSession::subscribe`] receiver can fall behind by.
-const TAP_CAPACITY: usize = 64;
 /// Most characters of an `event_id` or a `delegation_id`.
 const ID_LIMIT: usize = 512;
 /// Most bytes of a fixture clip: 30 s of 24 kHz PCM16, 1,920,000 characters of base64.
 const FIXTURE_LIMIT: usize = 30 * 24_000 * 2;
+/// How long a session asked to close after a refused minute or a freeze has to report
+/// `session.closed` before its transport is stopped.
+const CLOSE_DEADLINE: Duration =
+    if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(10) };
 
 /// Opens GPT-Live sessions (`/v1/live/sessions`) for one API key.
 ///
@@ -276,6 +283,137 @@ struct Ending {
     usage: Option<LiveUsage>,
 }
 
+/// The sending half of a session's socket and its state, shared with the tasks that close the
+/// session on a refused minute or a freeze.
+pub(crate) struct Link {
+    outbound: mpsc::Sender<Message>,
+    connected: Arc<AtomicBool>,
+    closing: AtomicBool,
+    ended: AtomicBool,
+    close: Mutex<Option<oneshot::Sender<()>>>,
+    writer: Mutex<Option<JoinHandle<()>>>,
+    abort: AbortHandle,
+}
+
+impl Link {
+    /// Sends `session.close` once.
+    async fn request_close(&self) -> Result<()> {
+        if self.ended.load(Ordering::SeqCst) || self.closing.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.enqueue(Message::Text(json!({ "type": "session.close" }).to_string().into())).await
+    }
+
+    async fn enqueue(&self, message: Message) -> Result<()> {
+        if self.ended.load(Ordering::SeqCst) || !self.connected.load(Ordering::SeqCst) {
+            return Err(RealtimeError::SessionClosed);
+        }
+        timeout(SEND_TIMEOUT, self.outbound.send(message))
+            .await
+            .map_err(|_| RealtimeError::Timeout("the GPT-Live outbound queue stalled".into()))?
+            .map_err(|_| RealtimeError::SessionClosed)
+    }
+
+    /// Stops the writer, which closes the socket, waiting at most five seconds.
+    async fn shutdown(&self) -> Result<()> {
+        shutdown_writer(&self.close, &self.writer, CLOSE_GRACE).await
+    }
+}
+
+/// What outlives one socket of a session. A sideband's attaches share it, since the session
+/// goes on when a sideband drops; a WebSocket session has its own.
+#[derive(Default)]
+pub(crate) struct SessionMemory {
+    /// On a sideband, the event IDs already delivered.
+    delivered: std::sync::Mutex<EventIds>,
+    /// The delegations the session created, newest last.
+    delegations: std::sync::Mutex<VecDeque<String>>,
+    /// Whether the caller shares video, as last reported, for repeating on resume.
+    sharing: std::sync::Mutex<Sharing>,
+    meter: std::sync::OnceLock<Arc<LiveMeter>>,
+    /// Serialises attaching a meter, so two attaches cannot both start one.
+    attaching: Mutex<()>,
+    /// A sideband's meter, started on its first attach.
+    pending_meter: std::sync::Mutex<Option<LiveMeter>>,
+    /// The socket that attached last, which a refusal asks to close.
+    link: std::sync::Mutex<Weak<Link>>,
+    /// Set once the session ended: `session.closed` was read, or a WebSocket session's
+    /// socket dropped.
+    closed: AtomicBool,
+    /// On a sideband, the client a session that ignores `session.close` is hung up through,
+    /// since closing the sideband's own socket leaves the session running.
+    hang_up: Option<LiveSessions>,
+}
+
+impl std::fmt::Debug for SessionMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionMemory")
+            .field("meter", &self.meter.get())
+            .field("closed", &self.closed.load(Ordering::SeqCst))
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionMemory {
+    /// The memory a sideband's attaches share; a session ignoring `session.close` is hung up
+    /// through `sessions`.
+    pub(crate) fn sideband(sessions: LiveSessions) -> Self {
+        Self { hang_up: Some(sessions), ..Self::default() }
+    }
+
+    /// Keeps `meter` to start on the sideband's first attach.
+    pub(crate) fn keep_meter(&self, meter: LiveMeter) {
+        *self.pending_meter.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(meter);
+    }
+
+    fn link(&self) -> Option<Arc<Link>> {
+        self.link.lock().unwrap_or_else(std::sync::PoisonError::into_inner).upgrade()
+    }
+
+    /// Once `meter` refuses, asks the attached socket to close, and stops the session when
+    /// it has not ended after [`CLOSE_DEADLINE`]: a WebSocket session by closing its socket, a
+    /// sideband's by hanging it up. The task holds the memory weakly, so it ends with it.
+    fn watch_refusal(self: &Arc<Self>, meter: &LiveMeter, session_id: String) {
+        let mut refusals = meter.refusals();
+        let memory = Arc::downgrade(self);
+        tokio::spawn(async move {
+            if refusals.wait_for(Option::is_some).await.is_err() {
+                return;
+            }
+            drop(refusals);
+            let Some(memory) = memory.upgrade() else { return };
+            if let Some(link) = memory.link() {
+                let _ = link.request_close().await;
+            }
+            tokio::time::sleep(CLOSE_DEADLINE).await;
+            if memory.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            tracing::error!(session.id = %session_id, "gpt-live session did not close after refused spend; stopping it");
+            memory.stop(&session_id).await;
+            if let Some(meter) = memory.meter.get() {
+                meter.finish(None).await;
+            }
+        });
+    }
+
+    /// Stops the session: closes the attached socket, and hangs up a sideband's session,
+    /// which its socket does not end.
+    async fn stop(&self, session_id: &str) {
+        if let Some(link) = self.link() {
+            if let Err(error) = link.shutdown().await {
+                tracing::warn!(session.id = %session_id, error.kind = error.kind(), "gpt-live socket abandoned");
+            }
+            link.abort.abort();
+        }
+        if let Some(sessions) = &self.hang_up
+            && let Err(error) = sessions.hang_up_call(session_id).await
+        {
+            tracing::error!(session.id = %session_id, error = %error, "gpt-live session could not be hung up");
+        }
+    }
+}
+
 /// A GPT-Live session on the primary WebSocket.
 ///
 /// One task reads events with [`next_event`](Self::next_event) while others send: a dedicated
@@ -288,25 +426,15 @@ struct Ending {
 pub struct LiveSession {
     info: LiveSessionInfo,
     shape: Shape,
-    outbound: mpsc::Sender<Message>,
-    connected: Arc<AtomicBool>,
-    close: Mutex<Option<oneshot::Sender<()>>>,
-    writer: Mutex<Option<JoinHandle<()>>>,
-    abort: AbortHandle,
+    link: Arc<Link>,
     source: Mutex<WsSource>,
-    tap: broadcast::Sender<LiveEvent>,
-    closing: AtomicBool,
-    ended: AtomicBool,
+    tap: Tap,
     ending: std::sync::Mutex<Ending>,
-    meter: std::sync::OnceLock<Arc<LiveMeter>>,
-    /// The delegations this session created, newest last.
-    delegations: std::sync::Mutex<VecDeque<String>>,
-    /// On a sideband, the event IDs already delivered, shared by every attach.
-    sideband: Option<Arc<std::sync::Mutex<EventIds>>>,
+    memory: Arc<SessionMemory>,
+    /// Whether this socket is a sideband on a session another transport carries.
+    sideband: bool,
     /// The questions `decision.event`s answer.
     decisions: std::sync::Mutex<DecisionSets>,
-    /// Whether the caller shares video, as last reported, for repeating on resume.
-    sharing: std::sync::Mutex<Sharing>,
 }
 
 /// The video-sharing state the session told Live, and whether a change on standby still has
@@ -329,37 +457,44 @@ impl std::fmt::Debug for LiveSession {
         f.debug_struct("LiveSession")
             .field("id", &self.info.id)
             .field("model", &self.info.model)
-            .field("ended", &self.ended.load(Ordering::SeqCst))
+            .field("ended", &self.link.ended.load(Ordering::SeqCst))
             .finish_non_exhaustive()
     }
 }
 
 impl LiveSession {
+    /// A session on `transport`; with `sideband`, a sideband sharing what every attach of the
+    /// same [`LiveSideband`](super::LiveSideband) shares.
     pub(crate) fn new(
         transport: Transport,
         info: LiveSessionInfo,
         shape: Shape,
-        sideband: Option<Arc<std::sync::Mutex<EventIds>>>,
+        sideband: Option<Arc<SessionMemory>>,
     ) -> Self {
         let Transport { outbound, connected, close, writer, abort, source } = transport;
-        Self {
-            info,
-            shape,
+        let link = Link {
             outbound,
             connected,
+            closing: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
             close: Mutex::new(Some(close)),
             writer: Mutex::new(Some(writer)),
             abort,
+        };
+        let link = Arc::new(link);
+        let memory = sideband.clone().unwrap_or_default();
+        *memory.link.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Arc::downgrade(&link);
+        Self {
+            info,
+            shape,
+            link,
             source: Mutex::new(source),
-            tap: broadcast::channel(TAP_CAPACITY).0,
-            closing: AtomicBool::new(false),
-            ended: AtomicBool::new(false),
+            tap: Tap::default(),
             ending: std::sync::Mutex::new(Ending::default()),
-            meter: std::sync::OnceLock::new(),
-            delegations: std::sync::Mutex::new(VecDeque::new()),
-            sideband,
+            sideband: sideband.is_some(),
+            memory,
             decisions: std::sync::Mutex::new(DecisionSets::default()),
-            sharing: std::sync::Mutex::new(Sharing::default()),
         }
     }
 
@@ -376,7 +511,7 @@ impl LiveSession {
     /// Whether this is a sideband attached to a session another transport carries
     /// ([`LiveSideband`](super::LiveSideband)).
     pub fn is_sideband(&self) -> bool {
-        self.sideband.is_some()
+        self.sideband
     }
 
     fn refuse_audio_on_sideband(&self) -> Result<()> {
@@ -405,11 +540,16 @@ impl LiveSession {
         self.ending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).usage
     }
 
+    /// Whether this socket ended: it read `session.closed`, or it dropped.
+    pub(crate) fn has_ended(&self) -> bool {
+        self.link.ended.load(Ordering::SeqCst)
+    }
+
     /// Whether the session can still take commands.
     pub fn is_open(&self) -> bool {
-        self.connected.load(Ordering::SeqCst)
-            && !self.closing.load(Ordering::SeqCst)
-            && !self.ended.load(Ordering::SeqCst)
+        self.link.connected.load(Ordering::SeqCst)
+            && !self.link.closing.load(Ordering::SeqCst)
+            && !self.link.ended.load(Ordering::SeqCst)
     }
 
     /// The session's audio format, in and out.
@@ -608,13 +748,15 @@ impl LiveSession {
     }
 
     /// Sends DTMF tones on the SIP call this sideband is attached to, one
-    /// `transport.dtmf.send` per tone, and returns their event IDs.
-    /// [`LiveEvent::CallProgress`] reports each tone as sent.
+    /// `transport.dtmf.send` per tone sent back to back, and returns their event IDs. Live
+    /// paces the tones it plays; [`LiveEvent::CallProgress`] reports each tone as sent.
     ///
     /// # Errors
     ///
     /// [`RealtimeError::ConfigError`] on a session that is not a sideband, since Live takes
-    /// DTMF only on a SIP call's sideband; [`RealtimeError::SessionClosed`] once it is closing.
+    /// DTMF only on a SIP call's sideband; [`RealtimeError::SessionClosed`] once it is closing,
+    /// before any tone was sent; [`RealtimeError::ProviderError`] naming the event IDs of the
+    /// tones already sent when a later one fails, since those tones play anyway.
     pub async fn send_dtmf(&self, tones: &crate::telephony::DtmfTones) -> Result<Vec<String>> {
         if !self.is_sideband() {
             return Err(RealtimeError::config(
@@ -624,7 +766,18 @@ impl LiveSession {
         let mut sent = Vec::with_capacity(tones.as_str().len());
         for tone in tones.as_str().chars() {
             let event = json!({ "type": "transport.dtmf.send", "event": tone.to_string() });
-            sent.push(self.command(event).await?);
+            match self.command(event).await {
+                Ok(event_id) => sent.push(event_id),
+                Err(error) if sent.is_empty() => return Err(error),
+                Err(error) => {
+                    return Err(RealtimeError::provider(format!(
+                        "GPT-Live took {} of {} DTMF tones ({}) before failing: {error}",
+                        sent.len(),
+                        tones.as_str().len(),
+                        sent.join(", ")
+                    )));
+                }
+            }
         }
         Ok(sent)
     }
@@ -693,14 +846,16 @@ impl LiveSession {
     pub async fn video_sharing_changed(&self, on: bool) -> Result<String> {
         {
             let mut sharing =
-                self.sharing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.memory.sharing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             sharing.on = Some(on);
             sharing.repeat_on_resume = sharing.paused;
         }
-        if let Some(meter) = self.meter.get() {
+        let event_id = self.append_sharing(on).await?;
+        // The clock moves once Live was told, so a refused append bills no video.
+        if let Some(meter) = self.memory.meter.get() {
             meter.video_sharing(on).await;
         }
-        self.append_sharing(on).await
+        Ok(event_id)
     }
 
     async fn append_sharing(&self, on: bool) -> Result<String> {
@@ -712,7 +867,7 @@ impl LiveSession {
     async fn follow_standby(&self, event: &LiveEvent) {
         let repeat = {
             let mut sharing =
-                self.sharing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.memory.sharing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             match event {
                 LiveEvent::Paused => {
                     sharing.paused = true;
@@ -760,30 +915,43 @@ impl LiveSession {
     /// [`RealtimeError::SessionClosed`] once the session ended;
     /// [`RealtimeError::ConnectionError`] when the socket fails;
     /// [`RealtimeError::MessageError`] for a frame that is not a typed JSON event;
-    /// [`RealtimeError::SpendRefused`] when an attached [`LiveMeter`] could not reserve the
-    /// next minute, after which the session is closing and reads continue until it ends.
+    /// [`RealtimeError::SpendRefused`] in place of every event but [`LiveEvent::Closed`] once
+    /// an attached [`LiveMeter`] was refused spend, while the session closes.
     pub async fn next_event(&self) -> Result<LiveEvent> {
-        let event = self.read_event().await;
+        let (event, decision) = match self.read_event().await {
+            Ok((event, decision)) => (Ok(event), decision),
+            Err(error) => (Err(error), None),
+        };
         if let Ok(event @ (LiveEvent::Paused | LiveEvent::Resumed)) = &event {
             self.follow_standby(event).await;
         }
-        if let Some(meter) = self.meter.get() {
-            if self.ended.load(Ordering::SeqCst) {
-                meter.finish(self.final_usage()).await;
-            } else if let Ok(LiveEvent::UsageUpdated { usage, .. }) = &event
-                && let Err(refused) = meter.observe(usage).await
-            {
-                tracing::warn!(session.id = %self.info.id, "gpt-live spend refused; closing the session");
-                let _ = self.request_close().await;
-                return Err(refused);
-            }
+        let Some(meter) = self.memory.meter.get() else { return event };
+        if let Ok(LiveEvent::UsageUpdated { usage, .. }) = &event {
+            // A refusal reaches the reader below, and the session's watcher closes it.
+            let _ = meter.observe(usage).await;
         }
-        event
+        if let Some(receipt) = decision {
+            meter.record_decision(&receipt).await;
+        }
+        if self.memory.closed.load(Ordering::SeqCst) {
+            meter.finish(self.final_usage()).await;
+        }
+        match (event, meter.refused_error()) {
+            (Ok(LiveEvent::Closed { reason, usage, session }), _) => {
+                Ok(LiveEvent::Closed { reason, usage, session })
+            }
+            (Ok(_), Some(refused)) => {
+                let _ = self.link.request_close().await;
+                Err(refused)
+            }
+            (event, _) => event,
+        }
     }
 
     /// Whether this session created delegation `delegation_id`, among its last 256.
     pub fn knows_delegation(&self, delegation_id: &str) -> bool {
-        self.delegations
+        self.memory
+            .delegations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
@@ -812,30 +980,60 @@ impl LiveSession {
 
     /// Meters the session's time with `meter` from now on ([`LiveMeter`]).
     ///
+    /// On a sideband the meter belongs to the session, not to this socket: every attach of
+    /// the same [`LiveSideband`](super::LiveSideband) shares it, and
+    /// [`LiveSideband::with_meter`](super::LiveSideband::with_meter) attaches one on the
+    /// first attach.
+    ///
     /// # Errors
     ///
     /// [`RealtimeError::SpendRefused`] when the first minute is refused, after which the
-    /// session is closing; [`RealtimeError::ConfigError`] when a meter is already attached.
+    /// session is closing and every read returns the refusal;
+    /// [`RealtimeError::ConfigError`] when the session already has a meter.
     pub async fn attach_meter(&self, meter: LiveMeter) -> Result<()> {
-        if self.meter.get().is_some() {
+        let _attaching = self.memory.attaching.lock().await;
+        if self.memory.meter.get().is_some() {
             return Err(RealtimeError::config("the GPT-Live session already has a meter"));
         }
-        if let Err(refused) = meter.start(&self.info.id, self.info.model.as_deref()).await {
-            let _ = self.request_close().await;
-            return Err(refused);
+        let meter = Arc::new(meter);
+        let started = meter.start(&self.info.id, self.info.model.as_deref()).await;
+        // Kept even when refused, so the session cannot go on unmetered.
+        self.memory.watch_refusal(&meter, self.info.id.clone());
+        let _ = self.memory.meter.set(meter);
+        if started.is_err() {
+            let _ = self.link.request_close().await;
         }
-        self.meter
-            .set(Arc::new(meter))
-            .map_err(|_| RealtimeError::config("the GPT-Live session already has a meter"))
+        started
     }
 
-    async fn read_event(&self) -> Result<LiveEvent> {
-        if self.ended.load(Ordering::SeqCst) {
+    /// Attaches the meter a sideband kept for its first attach.
+    pub(crate) async fn attach_kept_meter(&self) -> Result<()> {
+        let kept = self
+            .memory
+            .pending_meter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        match kept {
+            Some(meter) => self.attach_meter(meter).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The meter the session's time is metered with, once one is attached.
+    pub fn meter(&self) -> Option<&Arc<LiveMeter>> {
+        self.memory.meter.get()
+    }
+
+    /// Reads the next event, with the receipt of a decision Live asked whose questions this
+    /// session does not know, which reads as [`LiveEvent::Other`] but still billed tokens.
+    async fn read_event(&self) -> Result<(LiveEvent, Option<Receipt>)> {
+        if self.link.ended.load(Ordering::SeqCst) {
             return Err(RealtimeError::SessionClosed);
         }
         let mut source = self.source.lock().await;
         // Another reader may have seen the end while this one waited for the lock.
-        if self.ended.load(Ordering::SeqCst) {
+        if self.link.ended.load(Ordering::SeqCst) {
             return Err(RealtimeError::SessionClosed);
         }
         loop {
@@ -853,8 +1051,12 @@ impl LiveSession {
                         };
                         parse_frame(&text, context)?
                     };
-                    if let (Some(delivered), Some(id)) = (&self.sideband, &frame.event_id) {
-                        let first = delivered
+                    if self.sideband
+                        && let Some(id) = &frame.event_id
+                    {
+                        let first = self
+                            .memory
+                            .delivered
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .first(id);
@@ -864,11 +1066,13 @@ impl LiveSession {
                         }
                     }
                     let event = frame.event;
+                    let mut decision = None;
                     match &event {
-                        LiveEvent::Closed { reason, usage, .. } => self.end(*reason, *usage),
+                        LiveEvent::Closed { reason, usage, .. } => self.end(*reason, *usage, true),
                         // Recorded before subscribers see it, so no result outruns its routing.
                         LiveEvent::DelegationCreated { delegation, .. } => {
                             let mut seen = self
+                                .memory
                                 .delegations
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -877,17 +1081,28 @@ impl LiveSession {
                             }
                             seen.push_back(delegation.id.clone());
                         }
+                        LiveEvent::Decision(answered) => {
+                            decision = Some(answered.response.receipt.clone());
+                        }
+                        LiveEvent::Other { event_type } if event_type == "decision.event" => {
+                            decision = unread_decision_receipt(&text);
+                        }
                         _ => {}
                     }
-                    if self.tap.receiver_count() > 0
+                    if self.tap.has_subscribers()
                         && !matches!(
                             event,
                             LiveEvent::OutputAudio { .. } | LiveEvent::ReflectedAudio { .. }
                         )
+                        && !self.tap.send(&event)
                     {
-                        let _ = self.tap.send(event.clone());
+                        tracing::error!(session.id = %self.info.id, "a gpt-live subscriber fell too far behind and lost control events; closing the session");
+                        let _ = self.link.request_close().await;
                     }
-                    return Ok(event);
+                    if matches!(event, LiveEvent::Closed { .. }) {
+                        self.tap.close();
+                    }
+                    return Ok((event, decision));
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
                 Some(Ok(Message::Binary(_))) => {
@@ -908,25 +1123,35 @@ impl LiveSession {
     /// Every event a reader of this session takes from then on, audio excepted, so a
     /// delegation handler or a logger sees delegations,
     /// transcripts and usage while another task drives the session, including through the
-    /// [`RealtimeSession`](crate::RealtimeSession) interface, which has no place for them. A
-    /// subscriber that falls more than 64 events behind loses the oldest. A lost socket
-    /// reaches subscribers as [`LiveEvent::Closed`] with [`CloseReason::ConnectionLost`].
-    pub fn subscribe(&self) -> broadcast::Receiver<LiveEvent> {
+    /// [`RealtimeSession`](crate::RealtimeSession) interface, which has no place for them.
+    ///
+    /// A subscriber never loses a control event: one that falls behind loses the oldest data
+    /// events — deltas, video chunks, usage totals — and one too far behind on control
+    /// events is cut off and the session closed ([`LiveSubscription`]). A lost socket
+    /// reaches subscribers as [`LiveEvent::Closed`] with [`CloseReason::ConnectionLost`];
+    /// after the close the subscription ends.
+    pub fn subscribe(&self) -> LiveSubscription {
         self.tap.subscribe()
     }
 
-    /// Ends the session on a lost socket, telling subscribers as `session.closed` would.
+    /// Ends this socket, telling subscribers as `session.closed` would. A WebSocket session
+    /// ends with its socket; a sideband's session goes on.
     fn lost(&self) {
-        if !self.ended.load(Ordering::SeqCst) {
+        if !self.link.ended.load(Ordering::SeqCst) {
             let reason = Some(CloseReason::ConnectionLost);
-            self.end(reason, None);
-            let _ = self.tap.send(LiveEvent::Closed { reason, usage: None, session: None });
+            self.end(reason, None, !self.sideband);
+            self.tap.send(&LiveEvent::Closed { reason, usage: None, session: None });
+            self.tap.close();
         }
     }
 
-    fn end(&self, reason: Option<CloseReason>, usage: Option<LiveUsage>) {
-        if self.ended.swap(true, Ordering::SeqCst) {
+    /// Ends this socket; with `session_ended`, the session too.
+    fn end(&self, reason: Option<CloseReason>, usage: Option<LiveUsage>, session_ended: bool) {
+        if self.link.ended.swap(true, Ordering::SeqCst) {
             return;
+        }
+        if session_ended {
+            self.memory.closed.store(true, Ordering::SeqCst);
         }
         let mut ending = self.ending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         ending.reason = reason;
@@ -941,40 +1166,105 @@ impl LiveSession {
     ///
     /// [`RealtimeError::SessionClosed`] when the transport is already gone.
     pub async fn request_close(&self) -> Result<()> {
-        if self.ended.load(Ordering::SeqCst) || self.closing.swap(true, Ordering::SeqCst) {
-            return Ok(());
-        }
-        self.enqueue(Message::Text(json!({ "type": "session.close" }).to_string().into())).await
+        self.link.request_close().await
+    }
+
+    /// Closes the session as soon as any of `controls` is frozen, while the returned guard is
+    /// held: sends `session.close`, and stops the session when it has not ended ten seconds
+    /// later — a WebSocket session by closing its socket, a sideband's session by hanging it
+    /// up (`POST …/hangup`), since the sideband's socket does not end it.
+    ///
+    /// Pass the controls the run checks — `Runner::governance()`, `RealtimeRunner::governance()`
+    /// and any in `RunConfig::governance` — so one freeze refuses the delegated work and ends
+    /// the conversation. With no controls the guard never acts. On a sideband the guard
+    /// follows whichever attach of the same [`LiveSideband`](super::LiveSideband) is current.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use adk_core::GovernanceControl;
+    /// use adk_realtime::openai::live::{LiveConfig, LiveSessions};
+    ///
+    /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    /// let kill_switch = GovernanceControl::new();
+    /// let live = LiveSessions::new(std::env::var("OPENAI_API_KEY")?)
+    ///     .connect(LiveConfig::new("Be brief."))
+    ///     .await?;
+    /// let _guard = live.close_on_freeze([kill_switch.clone()]);
+    /// kill_switch.freeze("incident 4103");
+    /// # Ok(()) }
+    /// ```
+    pub fn close_on_freeze(
+        &self,
+        controls: impl IntoIterator<Item = GovernanceControl>,
+    ) -> CallFreezeGuard {
+        let controls: Vec<GovernanceControl> = controls.into_iter().collect();
+        let memory = Arc::downgrade(&self.memory);
+        let session_id = self.info.id.clone();
+        let task = tokio::spawn(async move {
+            if controls.is_empty() {
+                return std::future::pending().await;
+            }
+            let refusals = controls.iter().map(|control| Box::pin(control.refused()));
+            let (refusal, _, _) = futures::future::select_all(refusals).await;
+            tracing::warn!(session.id = %session_id, error = %refusal.diagnostics(), "governance froze; closing the gpt-live session");
+            let Some(memory) = memory.upgrade() else { return };
+            if let Some(link) = memory.link() {
+                let _ = link.request_close().await;
+            }
+            tokio::time::sleep(CLOSE_DEADLINE).await;
+            if !memory.closed.load(Ordering::SeqCst) {
+                tracing::error!(session.id = %session_id, "gpt-live session did not close after a freeze; stopping it");
+                memory.stop(&session_id).await;
+            }
+        });
+        CallFreezeGuard::new(task)
     }
 
     /// Stops the transport, waiting at most five seconds for the writer.
+    ///
+    /// On a WebSocket session this ends the session, and an attached [`LiveMeter`] commits
+    /// its last time. A sideband's session goes on without it: its meter keeps the session's
+    /// time until a socket reads [`LiveEvent::Closed`] or the last attach and the
+    /// [`LiveSideband`](super::LiveSideband) are dropped.
     ///
     /// # Errors
     ///
     /// [`RealtimeError::ConnectionError`] when the writer had to be abandoned.
     pub async fn close(&self) -> Result<()> {
-        if let Some(meter) = self.meter.get() {
+        if (!self.sideband || self.memory.closed.load(Ordering::SeqCst))
+            && let Some(meter) = self.memory.meter.get()
+        {
             meter.finish(self.final_usage()).await;
         }
-        shutdown_writer(&self.close, &self.writer, CLOSE_GRACE).await
+        self.link.shutdown().await
     }
 
     pub(crate) async fn send(&self, payload: Value) -> Result<()> {
-        if self.closing.load(Ordering::SeqCst) {
+        if self.link.closing.load(Ordering::SeqCst) {
             return Err(RealtimeError::SessionClosed);
         }
-        self.enqueue(Message::Text(payload.to_string().into())).await
+        self.link.enqueue(Message::Text(payload.to_string().into())).await
     }
+}
 
-    async fn enqueue(&self, message: Message) -> Result<()> {
-        if self.ended.load(Ordering::SeqCst) || !self.connected.load(Ordering::SeqCst) {
-            return Err(RealtimeError::SessionClosed);
-        }
-        timeout(SEND_TIMEOUT, self.outbound.send(message))
-            .await
-            .map_err(|_| RealtimeError::Timeout("the GPT-Live outbound queue stalled".into()))?
-            .map_err(|_| RealtimeError::SessionClosed)
+/// The receipt of a completed decision whose questions the session does not know, from the
+/// raw `decision.event`: its tokens were billed even though its answers cannot be read.
+fn unread_decision_receipt(text: &str) -> Option<Receipt> {
+    let frame: Value = serde_json::from_str(text).ok()?;
+    let event = frame.get("event")?;
+    if event.get("type").and_then(Value::as_str) != Some("decision.completed") {
+        return None;
     }
+    let decision = event.get("decision")?;
+    let usage = decision.get("usage").filter(|usage| usage.is_object())?;
+    let mut receipt = Receipt::new(DEFAULT_DECISIONS_MODEL, Receipt::digest_json(event))
+        .with_provider("openai-decisions")
+        .with_usage(modality_usage(usage));
+    if let Some(model) = decision.get("model").and_then(Value::as_str) {
+        receipt = receipt.with_served_model(model);
+    }
+    Some(receipt)
 }
 
 /// The caller's event ID, checked, or a new one.
@@ -994,9 +1284,14 @@ fn check_id(what: &str, id: &str) -> Result<()> {
 
 impl Drop for LiveSession {
     fn drop(&mut self) {
-        self.abort.abort();
-        // A session dropped unclosed still commits the time it was billed.
-        if let Some(meter) = self.meter.get().cloned()
+        self.link.abort.abort();
+        self.tap.close();
+        // A WebSocket session ends with its socket and still commits the time it was billed;
+        // a sideband's session goes on, and so does its meter.
+        if self.sideband && !self.memory.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(meter) = self.memory.meter.get().cloned()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             let usage = self.final_usage();
@@ -1329,5 +1624,209 @@ pub(crate) mod tests {
         assert!(eu.is_residency_host());
         assert!(!LiveSessions::new("k").is_residency_host());
         assert!(!format!("{eu:?}").contains("\"k\""));
+    }
+
+    fn capped(
+        limit: u64,
+    ) -> (
+        adk_core::ModelCallScope,
+        Arc<adk_core::InMemorySpendLedger>,
+        Arc<adk_core::InMemoryReceiptSink>,
+    ) {
+        use adk_core::{InMemorySpendLedger, SpendKey, SpendLimits, SpendPeriod};
+        let limits = SpendLimits::new().limit(SpendKey::org("acme").per(SpendPeriod::Day), limit);
+        let ledger = Arc::new(InMemorySpendLedger::new(limits));
+        let sink = Arc::new(adk_core::InMemoryReceiptSink::new());
+        let scope = adk_core::ModelCallScope::new()
+            .with_spend_ledger(ledger.clone(), "acme")
+            .with_receipt_sink(sink.clone());
+        (scope, ledger, sink)
+    }
+
+    async fn spent(ledger: &adk_core::InMemorySpendLedger) -> u64 {
+        use adk_core::{SpendKey, SpendLedger, SpendPeriod};
+        ledger.spent(&SpendKey::org("acme"), SpendPeriod::Day).await.unwrap()
+    }
+
+    /// A refused minute asks Live to close and replaces every later event with the refusal; a
+    /// session that does not report `session.closed` in time has its socket closed, and the
+    /// time it used is still committed.
+    #[tokio::test]
+    async fn a_refused_session_that_ignores_the_close_is_stopped() {
+        let (url, server) = mock(|mut peer, _| async move {
+            started(&mut peer).await;
+            let usage = json!({"seconds": 61, "active_seconds": 61, "paused_seconds": 0});
+            reply(&mut peer, json!({"type": "session.usage.updated", "usage": usage})).await;
+            reply(
+                &mut peer,
+                json!({"type": "session.output_transcript.delta", "delta": "more",
+                "start_ms": 0, "end_ms": 1}),
+            )
+            .await;
+            assert_eq!(receive(&mut peer).await["type"], "session.close");
+            assert_eq!(receive(&mut peer).await["type"], "<close>");
+        })
+        .await;
+        let (scope, ledger, _) = capped(90_000);
+        let live = client(&url).connect(LiveConfig::new("hi")).await.unwrap();
+        live.attach_meter(LiveMeter::new(scope, "gpt-live-1.2")).await.unwrap();
+        assert!(matches!(live.next_event().await, Err(RealtimeError::SpendRefused(_))));
+        assert!(matches!(live.next_event().await, Err(RealtimeError::SpendRefused(_))));
+        tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while spent(&ledger).await != 50_834 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the 61 seconds used are committed");
+    }
+
+    /// A freeze sends `session.close`, and a session still open after the deadline has its
+    /// socket closed.
+    #[tokio::test]
+    async fn a_freeze_closes_the_session_and_stops_one_that_ignores_it() {
+        let (url, server) = mock(|mut peer, _| async move {
+            started(&mut peer).await;
+            assert_eq!(receive(&mut peer).await["type"], "session.close");
+            assert_eq!(receive(&mut peer).await["type"], "<close>");
+        })
+        .await;
+        let live = client(&url).connect(LiveConfig::new("hi")).await.unwrap();
+        let control = GovernanceControl::new();
+        let guard = live.close_on_freeze([control.clone()]);
+        assert!(!guard.is_finished());
+        control.freeze("incident 4104");
+        tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+        assert!(!live.is_open());
+    }
+
+    /// The tokens of a decision Live asked are committed as they are read, even when the
+    /// session does not know its questions.
+    #[tokio::test]
+    async fn decision_tokens_are_metered_where_the_session_reads_them() {
+        let (url, server) = mock(|mut peer, _| async move {
+            started(&mut peer).await;
+            reply(&mut peer, json!({"type": "decision.event", "trigger_id": "trg_9",
+                "event": {"type": "decision.completed", "decision": {"model": "gpt-6-luna-2026-12-01",
+                    "answers": [{"type": "predicate", "name": "unknown", "probability": 0.4}],
+                    "usage": {"input_tokens": 1_000_000, "output_tokens": 0,
+                        "input_tokens_details": {"cached_tokens": 400_000}}}}}))
+            .await;
+            let usage = json!({"seconds": 30, "active_seconds": 30, "paused_seconds": 0});
+            reply(&mut peer, json!({"type": "session.closed", "reason": "close_requested", "usage": usage}))
+                .await;
+        })
+        .await;
+        let (scope, ledger, sink) = capped(10_000_000);
+        let live = client(&url).connect(LiveConfig::new("hi")).await.unwrap();
+        live.attach_meter(LiveMeter::new(scope, "gpt-live-1.2")).await.unwrap();
+        assert!(
+            matches!(live.next_event().await.unwrap(), LiveEvent::Other { event_type } if event_type == "decision.event")
+        );
+        assert!(matches!(live.next_event().await.unwrap(), LiveEvent::Closed { .. }));
+        assert_eq!(spent(&ledger).await, 64_000 + 25_000);
+        let receipts: Vec<_> = sink
+            .receipts()
+            .await
+            .into_iter()
+            .map(|receipt| (receipt.provider, receipt.served_model, receipt.cost_micro_usd))
+            .collect();
+        assert_eq!(
+            receipts,
+            [
+                (
+                    Some("openai-decisions".to_string()),
+                    Some("gpt-6-luna-2026-12-01".to_string()),
+                    Some(64_000)
+                ),
+                (Some("openai-live".to_string()), Some("gpt-live-1.2".to_string()), Some(25_000)),
+            ]
+        );
+        server.await.unwrap();
+    }
+
+    /// The video clock starts only once Live was told sharing began, so a refused append
+    /// bills no video.
+    #[tokio::test]
+    async fn video_is_not_billed_when_the_sharing_append_fails() {
+        let (url, server) = mock(|mut peer, _| async move {
+            started(&mut peer).await;
+            assert_eq!(receive(&mut peer).await["type"], "session.close");
+            let usage = json!({"seconds": 60, "active_seconds": 60, "paused_seconds": 0});
+            reply(
+                &mut peer,
+                json!({"type": "session.closed", "reason": "close_requested", "usage": usage}),
+            )
+            .await;
+        })
+        .await;
+        let (scope, ledger, _) = capped(10_000_000);
+        let live = client(&url).connect(LiveConfig::new("hi")).await.unwrap();
+        live.attach_meter(LiveMeter::new(scope, "gpt-live-1.2")).await.unwrap();
+        live.request_close().await.unwrap();
+        assert!(live.video_sharing_changed(true).await.is_err());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(matches!(live.next_event().await.unwrap(), LiveEvent::Closed { .. }));
+        assert_eq!(spent(&ledger).await, 50_000);
+        server.await.unwrap();
+    }
+
+    /// A subscriber that never reads still receives every delegation, in order, after a burst
+    /// of transcript deltas far past its data bound.
+    #[tokio::test]
+    async fn a_lagging_subscriber_still_receives_every_delegation() {
+        let (url, server) = mock(|mut peer, _| async move {
+            started(&mut peer).await;
+            for word in 0..2_000 {
+                reply(&mut peer, json!({"type": "session.output_transcript.delta",
+                    "delta": format!("w{word} "), "start_ms": word, "end_ms": word + 1}))
+                .await;
+                if word % 500 == 0 {
+                    reply(&mut peer, json!({"type": "session.delegation.created",
+                        "delegation": {"id": format!("del_{word}"), "type": "delegation", "target": "client"}}))
+                    .await;
+                }
+            }
+            reply(&mut peer, json!({"type": "session.closed", "reason": "close_requested"})).await;
+        })
+        .await;
+        let live = client(&url).connect(LiveConfig::new("hi")).await.unwrap();
+        let mut events = live.subscribe();
+        while live.next_event().await.is_ok() {}
+        let mut delegations = Vec::new();
+        let mut lagged = 0;
+        loop {
+            match events.recv().await {
+                Ok(LiveEvent::DelegationCreated { delegation, .. }) => {
+                    delegations.push(delegation.id)
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => lagged += missed,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+        assert_eq!(delegations, ["del_0", "del_500", "del_1000", "del_1500"]);
+        assert!(lagged > 0);
+        server.await.unwrap();
+    }
+
+    /// A DTMF sequence that fails part-way reports the event IDs of the tones already sent,
+    /// since those tones play anyway.
+    #[tokio::test]
+    async fn a_dtmf_sequence_that_fails_part_way_names_the_tones_sent() {
+        let (url, _server) = mock(|_, _| async {}).await;
+        let mut transport = client(&url).socket(&url).await.unwrap();
+        // A queue with room for one tone and no writer: the second waits, then times out.
+        let (outbound, _queue) = mpsc::channel(1);
+        transport.outbound = outbound;
+        let info = LiveSessionInfo { id: "live_out1".to_string(), ..LiveSessionInfo::default() };
+        let shape = Shape { format: LiveAudioFormat::Pcm24k, delegation: UNKNOWN_DELEGATION };
+        let live = LiveSession::new(transport, info, shape, Some(Arc::default()));
+        let error = live.send_dtmf(&crate::telephony::DtmfTones::parse("12").unwrap()).await;
+        assert!(
+            matches!(&error, Err(RealtimeError::ProviderError(message)) if message.contains("1 of 2 DTMF tones (evt_")),
+            "{error:?}"
+        );
     }
 }
