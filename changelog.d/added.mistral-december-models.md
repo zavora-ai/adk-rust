@@ -5,5 +5,3 @@
   alias is priced at the Large 4 rate. The GLM and DeepSeek models Mistral hosts are priced at
   Mistral's rates. A Mistral rate card prices Priority Tier at 1.75×, batch at 0.5× and regional
   inference at 1.1×.
-- **Codestral 25.08 is deprecated** (`adk-model`): `codestral-2508` and `codestral-latest` retire
-  on 2026-12-31; the catalog names `mistral-small-latest` as their replacement.
