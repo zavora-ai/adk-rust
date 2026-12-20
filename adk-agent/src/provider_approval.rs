@@ -5,7 +5,8 @@
 //! set in its arguments. The agent authorizes it on the governed tool path like any other call,
 //! and answers an authorized one with `{"approve": true}` instead of running the built-in tool;
 //! a refused or held call is answered as any other is, and the client writes its answer from
-//! that.
+//! that. A request is authorized only by a run policy that allows it or by a confirmation
+//! decision: with no policy the agent requires confirmation for it, so it waits for a person.
 
 use serde_json::Value;
 

@@ -3342,11 +3342,17 @@ impl ToolExecutor<'_> {
             if let Some(decision_gate) = self.decision_gate {
                 gate = gate.with_decision_gate(decision_gate);
             }
+            // A provider's approval request is approved only by a policy that allows it or by a
+            // confirmation decision: with no policy it waits for a person (spec 3.8 §7.6 step 5).
+            let unvouched_provider_approval = tool.is_builtin()
+                && crate::provider_approval::is_request(&final_args)
+                && self.ctx.run_config().tool_policy.is_none();
             let mut call =
                 GovernedCall::for_tool(tool.as_ref(), function_call_id.clone(), final_args.clone())
                     .requiring_confirmation(
                         self.tool_confirmation_policy.requires_confirmation(&name)
-                            || self.ctx.requires_tool_confirmation(&name),
+                            || self.ctx.requires_tool_confirmation(&name)
+                            || unvouched_provider_approval,
                     );
             // The governed path resumes a held call only for the agent and tool it was held
             // for. A request naming another tool belongs to a delegate the tool runs, whose

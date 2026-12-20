@@ -655,8 +655,10 @@ impl Tool for ApplyPatch {
 
 An `mcp_approval_request` is a call to the `OpenAIMcpTool` with the request's server label. The
 agent authorizes it like any call and, once authorized, answers it without running the
-built-in tool, so the provider makes the approved MCP call. With no policy every request is
-approved; `require_tool_confirmation` with the tool's name puts each request before a person.
+built-in tool, so the provider makes the approved MCP call. A request is approved only by a
+run policy that allows it or by a confirmation decision (a call-ID decision, a stored approval,
+the confirmation handler or a person). With no policy the agent requires confirmation for every
+request, so it waits for a person; a policy that denies it answers `approve: false`.
 See [Tool Authorization](../security/tool-authorization.md#provider-client-calls).
 
 ### Configuration Changes

@@ -432,9 +432,13 @@ the `OpenAIMcpTool` named by the request's server label, with the arguments `ser
 `name` and `arguments` (the MCP tool's arguments as JSON). It takes the governed call path
 although the tool is built-in:
 
+A request is never approved by default (spec 3.8 §7.6 step 5): with no `ToolPolicy` the agent
+requires confirmation for it, so only a confirmation decision approves it; with a policy, the
+policy's `Allow` approves it and its `RequireApproval` holds it for a decision.
+
 | Outcome | Answer sent to OpenAI |
 |---------|-----------------------|
-| Authorized | `mcp_approval_response` with `approve: true`; the built-in tool is not run |
+| Authorized by a policy that allows it, or by a confirmation decision | `mcp_approval_response` with `approve: true`; the built-in tool is not run |
 | Refused (policy, guardrail, a person's denial) or not run | `approve: false`, with the refusal as `reason` |
 | Held for a decision | Nothing until the held call resumes and is decided |
 
