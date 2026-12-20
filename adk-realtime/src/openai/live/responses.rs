@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use adk_core::{
-    AdkError, AdkIdentity, AppName, Content, ErrorCategory, ErrorComponent, Llm, LlmRequest,
-    LlmResponse, LlmResponseStream, MeteredUsage, ModelCallScope, Part, Receipt, RunConfig,
-    SessionId, ToolApproval, ToolConfirmationRequest, ToolResultStatus, UsageCall, UsageUnit,
-    UsageVector, UserId, vendor_for_model,
+    ActingConfig, ActingContext, AdkError, AdkIdentity, AppName, Content, ErrorCategory,
+    ErrorComponent, Llm, LlmRequest, LlmResponse, LlmResponseStream, MeteredUsage, ModelCallScope,
+    Part, Receipt, RunConfig, SessionId, ToolApproval, ToolConfirmationRequest, ToolResultStatus,
+    UsageCall, UsageUnit, UsageVector, UserId, vendor_for_model,
 };
 use adk_runner::Runner;
 use async_trait::async_trait;
@@ -352,6 +352,14 @@ const TURN_MARKER: &str = "[gpt-live backend turn ";
 
 /// The most items kept for one backend response still in progress.
 const COLLECT_LIMIT: usize = 256;
+
+/// The acting configuration under which the runner's root agent `root` acts as `acting`.
+pub(super) fn acting_config(root: &str, acting: ActingContext) -> ActingConfig {
+    let mut config = ActingConfig::default().with_principal(root, acting.agent);
+    config.on_behalf_of = acting.on_behalf_of;
+    config.delegation_chain = acting.delegation_chain;
+    config
+}
 
 /// The answers and continuations remembered for matching a rejection Live reports.
 const SENT_MEMORY: usize = 512;
@@ -777,8 +785,10 @@ impl Llm for LiveResponsesModel {
 ///
 /// The driver follows the backend's stream (`response.event`): it collects each finished
 /// client-actioned item from the inner `response.output_item.done`, and when the backend's
-/// response is done, runs those calls as one [`Runner`] run on the runner's root agent and
-/// configured principal, an `LlmAgent` on the [`LiveResponsesModel`]. A call the response also
+/// response is done, runs those calls as one [`Runner`] run on the runner's root agent, an
+/// `LlmAgent` on the [`LiveResponsesModel`]. The agent acts as the runner's configured
+/// principal, or as the Live session's acting agent when
+/// [`with_acting_context`](Self::with_acting_context) names it. A call the response also
 /// answered ran on the provider and is left alone. Runs go one at a time, in the order the
 /// backend finished its responses.
 ///
@@ -844,6 +854,7 @@ pub struct LiveResponsesDriver {
     /// Calls the driver's runs hold for approval, by call ID.
     held: Mutex<HashMap<String, HeldCall>>,
     hold_timeout: Duration,
+    acting: Option<ActingConfig>,
 }
 
 /// A call held for approval and the session its backend waits in.
@@ -1009,7 +1020,17 @@ impl LiveResponsesDriver {
             meter: None,
             held: Mutex::new(HashMap::new()),
             hold_timeout: DEFAULT_HOLD_TIMEOUT,
+            acting: None,
         })
+    }
+
+    /// Runs the backend's calls as `acting`, the Live session's acting agent: the runner's
+    /// root agent acts as `acting.agent`, for its subject and delegation chain, so every
+    /// receipt, ledger entry and held call names it.
+    #[must_use]
+    pub fn with_acting_context(mut self, acting: ActingContext) -> Self {
+        self.acting = Some(acting_config(self.runner.root_agent_name(), acting));
+        self
     }
 
     /// Sets how long a call stays held for approval before it is answered as not approved
@@ -1084,7 +1105,11 @@ impl LiveResponsesDriver {
 
     /// The configuration of every run the driver starts.
     fn run_config(&self) -> RunConfig {
-        self.runner.run_config().clone()
+        let mut config = self.runner.run_config().clone();
+        if let Some(acting) = &self.acting {
+            config.acting = acting.clone();
+        }
+        config
     }
 
     /// Keeps the calls `outcome` held, each until resumed or until its hold lapses.
