@@ -2253,10 +2253,7 @@ model:
 
 instructions: |
   You are a friendly assistant. Be concise and helpful.
-{tools_section}
-config:
-  temperature: 0.7
-"#
+{tools_section}"#
     )
 }
 
@@ -3036,6 +3033,8 @@ mod tests {
             yaml_content.contains(&format!("model_id: {}", adk_model::catalog::GEMINI_DEFAULT))
         );
         assert!(yaml_content.contains("- name: greet"));
+        // The YAML loader never reads `config`, and the default Gemini model ignores temperature.
+        assert!(!yaml_content.contains("temperature"), "{yaml_content}");
 
         let _ = fs::remove_dir_all(&tmp);
     }
