@@ -1,7 +1,7 @@
 //! Responses delegation: the backend's client-actioned items as governed tool calls.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use adk_core::{
@@ -322,24 +322,89 @@ fn answer(kind: Kind, id: &str, item: &Value, outcome: &Outcome<'_>) -> Option<V
     Some(answer)
 }
 
+/// Opens the marker a run's message carries: `[gpt-live backend turn <driver>:<token>]`.
+const TURN_MARKER: &str = "[gpt-live backend turn ";
+
+/// The most items kept for one backend response still in progress.
+const COLLECT_LIMIT: usize = 256;
+
 /// One backend response's calls, waiting for or handed to a governed run.
 struct Turn {
+    /// The driver whose run serves the turn.
+    driver: u64,
+    /// Names the turn in its run's message, so that run reads this turn and no other.
+    token: String,
     session: Arc<LiveSession>,
     items: Vec<Value>,
     /// Calls handed to the run and not yet answered.
     outstanding: AtomicUsize,
+    /// Set once an answer of the turn did not reach Live: the turn sends nothing more.
+    failed: AtomicBool,
 }
+
+impl Turn {
+    fn new(driver: u64, session: Arc<LiveSession>, items: Vec<Value>) -> Self {
+        Self {
+            driver,
+            token: uuid::Uuid::new_v4().simple().to_string(),
+            session,
+            items,
+            outstanding: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+        }
+    }
+
+    fn marker(&self) -> String {
+        format!("{TURN_MARKER}{}:{}]", self.driver, self.token)
+    }
+
+    /// Counts one call answered; `true` for the turn's last.
+    fn settle_one(&self) -> bool {
+        self.outstanding.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            == Ok(1)
+    }
+}
+
+/// The driver and turn of the newest marker in `contents`: the turn the run serving them was
+/// started for.
+fn turn_marker(contents: &[Content]) -> Option<(u64, String)> {
+    contents
+        .iter()
+        .rev()
+        .filter(|content| content.role == "user")
+        .flat_map(|content| content.parts.iter().rev())
+        .filter_map(Part::text)
+        .find_map(|text| {
+            let rest = &text[text.rfind(TURN_MARKER)? + TURN_MARKER.len()..];
+            let (driver, rest) = rest.split_once(':')?;
+            let (token, _) = rest.split_once(']')?;
+            Some((driver.parse().ok()?, token.to_string()))
+        })
+}
+
+/// A call handed to a run and not yet answered.
+struct OpenCall {
+    kind: Kind,
+    item: Value,
+    turn: Arc<Turn>,
+}
+
+/// One call's answer, on its way to the turn's session.
+type Answer = (Arc<Turn>, Option<Value>);
 
 #[derive(Default)]
 struct RelayState {
-    /// The turn the next run reads on its first model call.
-    next: Option<Arc<Turn>>,
-    /// Calls handed to a run and not yet answered, by answer ID.
-    open: HashMap<String, (Kind, Value, Arc<Turn>)>,
+    /// Turns handed to a run and not yet read by its first model call, by token.
+    waiting: HashMap<String, Arc<Turn>>,
+    /// Calls handed to a run and not yet answered, by driver and answer ID.
+    open: HashMap<(u64, String), OpenCall>,
+    /// The ADK session each driver's runs use, so no two drivers share one.
+    drivers: HashMap<u64, AdkIdentity>,
 }
 
 struct Relay {
     model: String,
+    next_driver: AtomicU64,
     state: Mutex<RelayState>,
 }
 
@@ -348,71 +413,125 @@ impl Relay {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sends `answers` to their sessions, and `response.create` for each turn they complete.
-    async fn deliver(&self, answers: Vec<(Arc<Turn>, Option<Value>)>) -> adk_core::Result<()> {
-        for (turn, answer) in answers {
-            if let Some(answer) = answer {
-                turn.session.create_response_item(answer).await.map_err(undelivered)?;
-            }
-            if turn.outstanding.fetch_sub(1, Ordering::SeqCst) == 1 {
-                turn.session.force_delegation().await.map_err(undelivered)?;
-            }
+    /// Registers a driver whose runs use the ADK session `identity`.
+    fn register(&self, identity: &AdkIdentity) -> adk_core::Result<u64> {
+        let mut state = self.state();
+        if state.drivers.values().any(|other| other == identity) {
+            return Err(AdkError::new(
+                ErrorComponent::Realtime,
+                ErrorCategory::InvalidInput,
+                "realtime.openai_live.driver_session_shared",
+                format!(
+                    "another LiveResponsesDriver on this model already runs in ADK session '{}' \
+                     of user '{}'; give each GPT-Live session its own ADK session",
+                    identity.session_id, identity.user_id
+                ),
+            ));
         }
-        Ok(())
+        let id = self.next_driver.fetch_add(1, Ordering::SeqCst);
+        state.drivers.insert(id, identity.clone());
+        Ok(id)
     }
 
-    /// Takes the answers `parts` settle for open calls — of `turn` only, when given — keeping
-    /// the latest per call; a call held for approval is answered once it is resumed.
-    fn take_answers<'a>(
-        &self,
-        parts: impl Iterator<Item = &'a Part>,
-        turn: Option<&Arc<Turn>>,
-    ) -> Vec<(Arc<Turn>, Option<Value>)> {
+    /// Forgets a dropped driver and every turn and call it left.
+    fn unregister(&self, driver: u64) {
         let mut state = self.state();
-        let mut settled: Vec<(String, &Part)> = Vec::new();
-        for part in parts {
-            if let Part::FunctionResponse { id: Some(id), .. } = part
-                && let Some((_, _, owner)) = state.open.get(id)
-                && turn.is_none_or(|turn| Arc::ptr_eq(owner, turn))
-                && part.tool_result_status() != Some(ToolResultStatus::Held)
+        state.drivers.remove(&driver);
+        state.waiting.retain(|_, turn| turn.driver != driver);
+        state.open.retain(|(owner, _), _| *owner != driver);
+    }
+
+    /// Sends `answers` to their sessions, and `response.create` for each turn they complete.
+    /// Every answer is tried; the first failure is returned, and a turn whose answer failed
+    /// sends nothing more.
+    async fn deliver(&self, answers: Vec<Answer>) -> adk_core::Result<()> {
+        let mut first: Option<AdkError> = None;
+        for (turn, answer) in answers {
+            if turn.failed.load(Ordering::SeqCst) {
+                continue;
+            }
+            if let Some(answer) = answer
+                && let Err(error) = turn.session.create_response_item(answer).await
             {
-                settled.retain(|(seen, _)| seen != id);
-                settled.push((id.clone(), part));
+                turn.failed.store(true, Ordering::SeqCst);
+                first.get_or_insert(undelivered(error));
+                continue;
+            }
+            if turn.settle_one()
+                && let Err(error) = turn.session.force_delegation().await
+            {
+                first.get_or_insert(undelivered(error));
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Takes the answers `parts`, newest first, settle for the open calls of `driver`: the
+    /// newest response of each call, unless it holds the call for approval, in which case the
+    /// call stays open until it is resumed. Stops once every open call is accounted for or
+    /// the parts pass the message of the oldest open turn.
+    fn take_answers<'a>(&self, driver: u64, parts: impl Iterator<Item = &'a Part>) -> Vec<Answer> {
+        let mut state = self.state();
+        let mut unseen: HashSet<String> = HashSet::new();
+        let mut regions: HashSet<String> = HashSet::new();
+        for ((owner, id), call) in &state.open {
+            if *owner == driver {
+                unseen.insert(id.clone());
+                regions.insert(call.turn.marker());
+            }
+        }
+        let mut settled: Vec<&Part> = Vec::new();
+        for part in parts {
+            if unseen.is_empty() || regions.is_empty() {
+                break;
+            }
+            match part {
+                // The newest response decides: a held call is accounted for and stays open.
+                Part::FunctionResponse { id: Some(id), .. }
+                    if unseen.remove(id)
+                        && part.tool_result_status() != Some(ToolResultStatus::Held) =>
+                {
+                    settled.push(part);
+                }
+                Part::Text { text, .. } => regions.retain(|marker| !text.contains(marker.as_str())),
+                _ => {}
             }
         }
         settled
             .into_iter()
-            .filter_map(|(id, part)| {
-                let Part::FunctionResponse { function_response, .. } = part else { return None };
-                let (kind, item, turn) = state.open.remove(&id)?;
+            .filter_map(|part| {
+                let Part::FunctionResponse { function_response, id: Some(id), .. } = part else {
+                    return None;
+                };
+                let call = state.open.remove(&(driver, id.clone()))?;
                 let outcome = Outcome {
                     response: &function_response.response,
                     failed: part.tool_result_status().is_some_and(ToolResultStatus::is_error),
                     inline: &function_response.inline_data,
                     files: &function_response.file_data,
                 };
-                Some((turn, answer(kind, &id, &item, &outcome)))
+                Some((call.turn, answer(call.kind, id, &call.item, &outcome)))
             })
             .collect()
     }
 
-    /// Answers every call of `turn` still open as not run.
-    async fn fail_open(&self, turn: &Arc<Turn>, reason: &str) {
-        let answers: Vec<_> = {
+    /// Answers every call of `turn` still open, except those in `held`, as not run.
+    async fn fail_open(&self, turn: &Arc<Turn>, held: &HashSet<String>, reason: &str) {
+        let answers: Vec<Answer> = {
             let mut state = self.state();
-            let ids: Vec<String> = state
+            let ids: Vec<(u64, String)> = state
                 .open
                 .iter()
-                .filter(|(_, (_, _, owner))| Arc::ptr_eq(owner, turn))
-                .map(|(id, _)| id.clone())
+                .filter(|((_, id), call)| Arc::ptr_eq(&call.turn, turn) && !held.contains(id))
+                .map(|(key, _)| key.clone())
                 .collect();
             ids.into_iter()
-                .filter_map(|id| {
-                    let (kind, item, turn) = state.open.remove(&id)?;
+                .filter_map(|key| {
+                    let call = state.open.remove(&key)?;
                     let response = json!({ "error": reason });
                     let outcome =
                         Outcome { response: &response, failed: true, inline: &[], files: &[] };
-                    Some((turn, answer(kind, &id, &item, &outcome)))
+                    Some((call.turn, answer(call.kind, &key.1, &call.item, &outcome)))
                 })
                 .collect()
         };
@@ -462,6 +581,9 @@ fn model_turn(parts: Vec<Part>, model: &str) -> LlmResponseStream {
 /// backend continues. A call held for approval stays open: the run ends on the hold, and the
 /// result goes to the backend when the held call is resumed.
 ///
+/// One model can serve many drivers, one per GPT-Live session: each driver's run message
+/// names the turn it serves, so a run reads its own driver's backend calls and no other's.
+///
 /// # Example
 ///
 /// ```no_run
@@ -495,6 +617,7 @@ impl LiveResponsesModel {
         Self {
             relay: Arc::new(Relay {
                 model: backend_model.into(),
+                next_driver: AtomicU64::new(1),
                 state: Mutex::new(RelayState::default()),
             }),
         }
@@ -513,16 +636,7 @@ impl Llm for LiveResponsesModel {
         _stream: bool,
     ) -> adk_core::Result<LlmResponseStream> {
         let relay = &self.relay;
-        let answers =
-            relay.take_answers(request.contents.iter().flat_map(|content| &content.parts), None);
-        if !answers.is_empty() {
-            let sent = answers.len();
-            relay.deliver(answers).await?;
-            let note = format!("Sent {sent} tool result(s) to the GPT-Live backend.");
-            return Ok(model_turn(vec![Part::text_part(note)], &relay.model));
-        }
-
-        let Some(turn) = relay.state().next.take() else {
+        let Some((driver, token)) = turn_marker(&request.contents) else {
             return Err(AdkError::new(
                 ErrorComponent::Realtime,
                 ErrorCategory::InvalidInput,
@@ -530,6 +644,27 @@ impl Llm for LiveResponsesModel {
                 "no GPT-Live backend call is waiting; run this model only through a LiveResponsesDriver",
             ));
         };
+        let answers = relay.take_answers(
+            driver,
+            request.contents.iter().rev().flat_map(|content| content.parts.iter().rev()),
+        );
+        let sent = answers.len();
+        let delivered = relay.deliver(answers).await;
+        // A call held in an earlier turn can be resumed at the start of this turn's run: its
+        // answer goes out above, and this turn's calls still follow.
+        let waiting = relay.state().waiting.remove(&token);
+        let Some(turn) = waiting else {
+            delivered?;
+            let note = if sent == 0 {
+                "No GPT-Live backend call is waiting for this run.".to_string()
+            } else {
+                format!("Sent {sent} tool result(s) to the GPT-Live backend.")
+            };
+            return Ok(model_turn(vec![Part::text_part(note)], &relay.model));
+        };
+        if let Err(error) = delivered {
+            tracing::warn!(error.code = %error.code, "gpt-live backend results undelivered");
+        }
         let mut calls = Vec::new();
         let mut unrun = Vec::new();
         {
@@ -545,7 +680,8 @@ impl Llm for LiveResponsesModel {
                             id: Some(id.clone()),
                             thought_signature: None,
                         });
-                        state.open.insert(id, (kind, item.clone(), Arc::clone(&turn)));
+                        let call = OpenCall { kind, item: item.clone(), turn: Arc::clone(&turn) };
+                        state.open.insert((driver, id), call);
                     }
                     None => {
                         tracing::warn!(
@@ -631,8 +767,11 @@ pub struct LiveResponsesDriver {
     runner: Arc<Runner>,
     identity: AdkIdentity,
     relay: Arc<Relay>,
-    /// Items of each backend response in progress, by delegation.
-    collecting: Mutex<HashMap<String, Vec<Value>>>,
+    /// This driver's key in the relay.
+    id: u64,
+    /// Of each backend response in progress, by delegation: the client-actioned items and
+    /// the calls the response answered itself.
+    collecting: Mutex<HashMap<String, Collected>>,
     serial: tokio::sync::Mutex<()>,
     meter: Option<Arc<BackendMeter>>,
 }
@@ -696,6 +835,35 @@ impl BackendMeter {
     }
 }
 
+/// What the driver keeps of one backend response in progress: never hosted results, which
+/// can be large, only the items the client runs and the calls the response answered.
+#[derive(Default)]
+struct Collected {
+    calls: Vec<Value>,
+    /// `(output type, call ID)` of every output item the response carried.
+    answered: HashSet<(String, String)>,
+}
+
+impl Collected {
+    fn push(&mut self, item: &Value) {
+        if let Some(kind) = Kind::of(item) {
+            if self.calls.len() < COLLECT_LIMIT {
+                self.calls.push(item.clone());
+            } else {
+                tracing::warn!(
+                    item.kind = kind.output_type(),
+                    "gpt-live backend response has too many client calls; one dropped"
+                );
+            }
+        } else if let (Some(kind), Some(id)) =
+            (item.get("type").and_then(Value::as_str), item.get("call_id").and_then(Value::as_str))
+            && self.answered.len() < COLLECT_LIMIT
+        {
+            self.answered.insert((kind.to_string(), id.to_string()));
+        }
+    }
+}
+
 impl std::fmt::Debug for LiveResponsesDriver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LiveResponsesDriver")
@@ -705,13 +873,23 @@ impl std::fmt::Debug for LiveResponsesDriver {
     }
 }
 
+impl Drop for LiveResponsesDriver {
+    fn drop(&mut self) {
+        self.relay.unregister(self.id);
+    }
+}
+
 impl LiveResponsesDriver {
     /// A driver that runs backend calls on `runner`, whose agent runs on `model`, in the ADK
     /// session `session_id` of `user_id`.
     ///
+    /// One model serves any number of drivers, each in its own ADK session.
+    ///
     /// # Errors
     ///
-    /// The identity error when the runner's app name is not a valid [`AppName`].
+    /// The identity error when the runner's app name is not a valid [`AppName`], and
+    /// `realtime.openai_live.driver_session_shared` when another driver on `model` already
+    /// runs in that ADK session.
     pub fn new(
         runner: Arc<Runner>,
         model: &LiveResponsesModel,
@@ -719,10 +897,13 @@ impl LiveResponsesDriver {
         session_id: SessionId,
     ) -> adk_core::Result<Self> {
         let app_name = AppName::try_from(runner.app_name().to_string())?;
+        let identity = AdkIdentity::new(app_name, user_id, session_id);
+        let id = model.relay.register(&identity)?;
         Ok(Self {
-            identity: AdkIdentity::new(app_name, user_id, session_id),
+            identity,
             runner,
             relay: Arc::clone(&model.relay),
+            id,
             collecting: Mutex::new(HashMap::new()),
             serial: tokio::sync::Mutex::new(()),
             meter: None,
@@ -786,13 +967,18 @@ impl LiveResponsesDriver {
         live: &Arc<LiveSession>,
         event: &LiveEvent,
     ) -> Option<JoinHandle<()>> {
-        let LiveEvent::ResponseEvent { delegation_id, event } = event else { return None };
+        let LiveEvent::ResponseEvent { delegation_id, event } = event else {
+            if matches!(event, LiveEvent::Closed { .. }) {
+                self.collecting.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            }
+            return None;
+        };
         let key = delegation_id.clone().unwrap_or_default();
         let mut collecting = self.collecting.lock().unwrap_or_else(PoisonError::into_inner);
         match event.get("type").and_then(Value::as_str)? {
             "response.output_item.done" => {
                 if let Some(item) = event.get("item").filter(|item| item.is_object()) {
-                    collecting.entry(key).or_default().push(item.clone());
+                    collecting.entry(key).or_default().push(item);
                 }
                 None
             }
@@ -801,11 +987,11 @@ impl LiveResponsesDriver {
             | "response.failed"
             | "response.incomplete"
             | "response.cancelled") => {
-                let items = collecting.remove(&key).unwrap_or_default();
+                let collected = collecting.remove(&key).unwrap_or_default();
                 drop(collecting);
                 // Only a finished response leaves calls to run; every one may have billed.
                 let calls = match kind {
-                    "response.done" | "response.completed" => client_calls(items),
+                    "response.done" | "response.completed" => client_calls(collected),
                     _ => Vec::new(),
                 };
                 let response = event.get("response").cloned().unwrap_or_default();
@@ -823,8 +1009,7 @@ impl LiveResponsesDriver {
                         meter.commit(&live, &driver.relay.model, &response).await;
                     }
                     if !calls.is_empty() {
-                        let outstanding = AtomicUsize::new(0);
-                        let turn = Arc::new(Turn { session: live, items: calls, outstanding });
+                        let turn = Arc::new(Turn::new(driver.id, live, calls));
                         driver.run_turn(turn).await;
                     }
                 }))
@@ -835,55 +1020,19 @@ impl LiveResponsesDriver {
 
     async fn run_turn(&self, turn: Arc<Turn>) {
         let _serial = self.serial.lock().await;
-        self.relay.state().next = Some(Arc::clone(&turn));
-        let message = Content::new("user").with_text(TURN_PROMPT);
-        let run = self
-            .runner
-            .run(self.identity.user_id.clone(), self.identity.session_id.clone(), message)
-            .await;
-        let mut held = false;
-        // The run's tool results, for calls the agent did not take back to the model, as when
-        // a tool skips summarization.
-        let mut results: Vec<Part> = Vec::new();
-        match run {
-            Ok(mut events) => {
-                while let Some(event) = events.next().await {
-                    match event {
-                        Ok(event) => {
-                            held |= event.actions.tool_confirmation.is_some();
-                            if let Some(content) = event.content() {
-                                results.extend(
-                                    content
-                                        .parts
-                                        .iter()
-                                        .filter(|part| {
-                                            matches!(part, Part::FunctionResponse { .. })
-                                        })
-                                        .cloned(),
-                                );
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(error.code = %error.code, "gpt-live backend run failed");
-                            break;
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(error.code = %error.code, "gpt-live backend run did not start");
-            }
-        }
+        self.relay.state().waiting.insert(turn.token.clone(), Arc::clone(&turn));
+        let message = Content::new("user").with_text(format!("{TURN_PROMPT}\n\n{}", turn.marker()));
+        let outcome = self.drive(message).await;
         // A run that never read its turn leaves it for nobody.
-        let unread = {
-            let mut state = self.relay.state();
-            match &state.next {
-                Some(next) if Arc::ptr_eq(next, &turn) => state.next.take(),
-                _ => None,
-            }
-        };
+        let unread = self.relay.state().waiting.remove(&turn.token);
+        // Results the run produced outside a model call, such as a call that skips
+        // summarization or one resumed at the start of the run.
+        let late = self.relay.take_answers(self.id, outcome.results.iter().rev());
+        if let Err(error) = self.relay.deliver(late).await {
+            tracing::warn!(error.code = %error.code, "gpt-live backend results undelivered");
+        }
         if let Some(unread) = unread {
-            let answers: Vec<_> = unread
+            let answers: Vec<Answer> = unread
                 .items
                 .iter()
                 .filter_map(|item| {
@@ -901,34 +1050,73 @@ impl LiveResponsesDriver {
             }
             return;
         }
-        let late = self.relay.take_answers(results.iter(), Some(&turn));
-        if let Err(error) = self.relay.deliver(late).await {
-            tracing::warn!(error.code = %error.code, "gpt-live backend results undelivered");
-        }
-        if held {
+        // A call neither held nor settled when the run ends never will be.
+        self.relay.fail_open(&turn, &outcome.held, "the tool call returned no result").await;
+        if !outcome.held.is_empty() {
             let pending = "A tool step of this task is waiting for approval. Tell the caller it \
                            needs approval before it can finish.";
             let _ = turn.session.append_context(LiveContext::Thinking, pending, None).await;
-        } else {
-            // A run that ended without settling a call never will.
-            self.relay.fail_open(&turn, "the tool call returned no result").await;
         }
     }
+
+    /// Runs the agent on `message` and reads the run to its end.
+    async fn drive(&self, message: Content) -> RunOutcome {
+        let mut outcome = RunOutcome::default();
+        let run = self
+            .runner
+            .run(self.identity.user_id.clone(), self.identity.session_id.clone(), message)
+            .await;
+        let mut events = match run {
+            Ok(events) => events,
+            Err(error) => {
+                tracing::warn!(error.code = %error.code, "gpt-live backend run did not start");
+                return outcome;
+            }
+        };
+        while let Some(event) = events.next().await {
+            let event = match event {
+                Ok(event) => event,
+                Err(error) => {
+                    tracing::warn!(error.code = %error.code, "gpt-live backend run failed");
+                    break;
+                }
+            };
+            if let Some(id) = event
+                .actions
+                .tool_confirmation
+                .as_ref()
+                .and_then(|request| request.function_call_id.clone())
+            {
+                outcome.held.insert(id);
+            }
+            let Some(content) = event.content() else { continue };
+            for part in &content.parts {
+                if let Part::FunctionResponse { id, .. } = part {
+                    if part.tool_result_status() == Some(ToolResultStatus::Held)
+                        && let Some(id) = id
+                    {
+                        outcome.held.insert(id.clone());
+                    }
+                    outcome.results.push(part.clone());
+                }
+            }
+        }
+        outcome
+    }
+}
+
+/// What a driver's run left: its tool results, oldest first, and the calls it held.
+#[derive(Default)]
+struct RunOutcome {
+    results: Vec<Part>,
+    held: HashSet<String>,
 }
 
 /// The finished items of one backend response the client runs: those the response did not
 /// answer itself.
-fn client_calls(items: Vec<Value>) -> Vec<Value> {
-    let answered: HashSet<(String, String)> = items
-        .iter()
-        .filter_map(|item| {
-            Some((
-                item.get("type")?.as_str()?.to_string(),
-                item.get("call_id")?.as_str()?.to_string(),
-            ))
-        })
-        .collect();
-    items
+fn client_calls(collected: Collected) -> Vec<Value> {
+    let Collected { calls, answered } = collected;
+    calls
         .into_iter()
         .filter(|item| {
             let Some(kind) = Kind::of(item) else { return false };
@@ -975,6 +1163,248 @@ mod tests {
     fn backend_item(item: Value) -> Value {
         json!({"type": "response.event", "delegation_id": "del_1",
             "event": {"type": "response.output_item.done", "output_index": 0, "item": item}})
+    }
+
+    fn function_call(call_id: &str, name: &str, arguments: Value) -> Value {
+        backend_item(json!({"type": "function_call", "id": format!("fc_{call_id}"),
+            "call_id": call_id, "name": name, "arguments": arguments.to_string(),
+            "status": "completed"}))
+    }
+
+    fn response_done(id: &str) -> Value {
+        json!({"type": "response.event", "delegation_id": "del_1",
+            "event": {"type": "response.done", "response": {"id": id, "status": "completed"}}})
+    }
+
+    fn closed() -> Value {
+        json!({"type": "session.closed", "reason": "close_requested"})
+    }
+
+    /// A tool that answers with the arguments' `id` and the ADK session it ran in, and records
+    /// both.
+    struct Echo {
+        name: &'static str,
+        calls: Arc<Mutex<Vec<(String, Value)>>>,
+        native: Option<Value>,
+        gate: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    impl Echo {
+        fn new(name: &'static str, calls: &Arc<Mutex<Vec<(String, Value)>>>) -> Self {
+            Self { name, calls: calls.clone(), native: None, gate: None }
+        }
+    }
+
+    #[async_trait]
+    impl adk_core::Tool for Echo {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            "Echoes its call."
+        }
+
+        fn declaration(&self) -> Value {
+            let mut declaration = json!({"name": self.name, "description": "Echoes its call."});
+            if let Some(native) = &self.native {
+                declaration["x-adk-openai-tool"] = native.clone();
+            }
+            declaration
+        }
+
+        fn is_builtin(&self) -> bool {
+            self.native.is_some()
+        }
+
+        async fn execute(
+            &self,
+            ctx: Arc<dyn adk_core::ToolContext>,
+            args: Value,
+        ) -> adk_core::Result<Value> {
+            self.calls.lock().unwrap().push((ctx.session_id().to_string(), args.clone()));
+            if let Some(gate) = &self.gate {
+                gate.notified().await;
+            }
+            Ok(json!({"order": args["id"], "session": ctx.session_id()}))
+        }
+    }
+
+    /// A runner on `agent` whose ADK sessions `sessions` of user `caller` exist.
+    async fn runner_with(
+        agent: impl adk_core::Agent + 'static,
+        sessions: &[&str],
+        policy: Option<adk_core::DeclarativePolicy>,
+    ) -> Arc<Runner> {
+        use adk_session::{CreateRequest, InMemorySessionService, SessionService};
+        let service = Arc::new(InMemorySessionService::new());
+        for session in sessions {
+            service
+                .create(CreateRequest {
+                    app_name: "desk".into(),
+                    user_id: "caller".into(),
+                    session_id: Some((*session).into()),
+                    state: HashMap::new(),
+                })
+                .await
+                .unwrap();
+        }
+        let mut builder = Runner::builder()
+            .app_name("desk")
+            .agent(Arc::new(agent) as Arc<dyn adk_core::Agent>)
+            .session_service(service as Arc<dyn SessionService>);
+        if let Some(policy) = policy {
+            builder = builder.tool_policy(Arc::new(policy));
+        }
+        Arc::new(builder.build().unwrap())
+    }
+
+    fn driver_in(
+        runner: &Arc<Runner>,
+        model: &LiveResponsesModel,
+        session: &str,
+    ) -> adk_core::Result<LiveResponsesDriver> {
+        LiveResponsesDriver::new(
+            runner.clone(),
+            model,
+            UserId::try_from("caller".to_string()).unwrap(),
+            SessionId::try_from(session.to_string()).unwrap(),
+        )
+    }
+
+    async fn responses_session(url: &str) -> Arc<LiveSession> {
+        let config = LiveConfig::new("Track orders.")
+            .with_delegation(LiveDelegationMode::Responses(ResponsesBackend::new("gpt-6-luna")));
+        Arc::new(client(url).connect(config).await.unwrap())
+    }
+
+    /// Serves `live` with `driver` until the session ends.
+    async fn serve(driver: Arc<LiveResponsesDriver>, live: Arc<LiveSession>) {
+        let follower = driver.attach(live.clone());
+        while live.next_event().await.is_ok() {}
+        follower.await.unwrap();
+    }
+
+    /// Two GPT-Live sessions whose drivers share one model and one runner: each run reads its
+    /// own backend response, runs it in its own ADK session, and answers its own backend.
+    #[tokio::test]
+    async fn concurrent_drivers_on_one_model_keep_calls_identity_and_results_apart() {
+        use adk_agent::LlmAgentBuilder;
+        use adk_core::BeforeModelResult;
+
+        let script = |who: &'static str| {
+            move |mut peer: crate::openai::live::session::tests::Peer, _start: Value| async move {
+                started(&mut peer).await;
+                reply(
+                    &mut peer,
+                    function_call(&format!("call_{who}"), "find_order", json!({"id": who})),
+                )
+                .await;
+                reply(&mut peer, response_done(&format!("resp_{who}"))).await;
+                let output = receive(&mut peer).await;
+                assert_eq!(
+                    (output["type"].as_str(), output["item"]["call_id"].as_str()),
+                    (Some("response.item.create"), Some(format!("call_{who}").as_str()))
+                );
+                let result: Value =
+                    serde_json::from_str(output["item"]["output"].as_str().unwrap()).unwrap();
+                assert_eq!(result, json!({"order": who, "session": format!("call-{who}")}));
+                assert_eq!(receive(&mut peer).await["type"], "response.create");
+                reply(&mut peer, closed()).await;
+            }
+        };
+        let (url_a, server_a) = mock(script("a")).await;
+        let (url_b, server_b) = mock(script("b")).await;
+
+        // Both runs reach their first model call before either reads its turn.
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let model = LiveResponsesModel::new("gpt-6-luna");
+        let agent = LlmAgentBuilder::new("backend")
+            .model(Arc::new(model.clone()))
+            .tool(Arc::new(Echo::new("find_order", &calls)))
+            .before_model_callback(Box::new(move |_ctx, request| {
+                let (barrier, first_calls) = (barrier.clone(), first_calls.clone());
+                Box::pin(async move {
+                    if first_calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                        barrier.wait().await;
+                    }
+                    Ok(BeforeModelResult::Continue(request))
+                })
+            }))
+            .build()
+            .unwrap();
+        let runner = runner_with(agent, &["call-a", "call-b"], None).await;
+        let driver_a = Arc::new(driver_in(&runner, &model, "call-a").unwrap());
+        let driver_b = Arc::new(driver_in(&runner, &model, "call-b").unwrap());
+        let shared = driver_in(&runner, &model, "call-a");
+        assert!(
+            matches!(shared, Err(error) if error.code == "realtime.openai_live.driver_session_shared")
+        );
+
+        let (live_a, live_b) = (responses_session(&url_a).await, responses_session(&url_b).await);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(serve(driver_a, live_a), serve(driver_b, live_b));
+            server_a.await.unwrap();
+            server_b.await.unwrap();
+        })
+        .await
+        .expect("both sessions finish");
+        let mut calls = calls.lock().unwrap().clone();
+        calls.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            calls,
+            vec![
+                ("call-a".to_string(), json!({"id": "a"})),
+                ("call-b".to_string(), json!({"id": "b"}))
+            ]
+        );
+    }
+
+    /// A turn with a held call still answers its other open calls, here a built-in the agent
+    /// skips, so only the held call keeps the backend waiting.
+    #[tokio::test]
+    async fn a_held_turn_still_answers_its_other_open_calls() {
+        use adk_agent::LlmAgentBuilder;
+
+        let (url, server) = mock(|mut peer, _| async move {
+            started(&mut peer).await;
+            reply(&mut peer, function_call("call_m", "move_meeting", json!({"id": "3pm"}))).await;
+            reply(&mut peer, function_call("call_w", "web_lookup", json!({"id": "x"}))).await;
+            reply(&mut peer, response_done("resp_1")).await;
+            let output = receive(&mut peer).await;
+            assert_eq!(output["item"]["call_id"], "call_w");
+            assert!(output["item"]["output"].as_str().unwrap().contains("returned no result"));
+            let pending = receive(&mut peer).await;
+            assert_eq!(pending["type"], "session.thinking.append");
+            assert!(pending["delegation_id"].is_null());
+            assert!(pending["content"].as_str().unwrap().contains("waiting for approval"));
+            reply(&mut peer, closed()).await;
+        })
+        .await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let model = LiveResponsesModel::new("gpt-6-luna");
+        let mut builtin = Echo::new("web_lookup", &calls);
+        builtin.native = Some(json!({"type": "web_search"}));
+        let agent = LlmAgentBuilder::new("backend")
+            .model(Arc::new(model.clone()))
+            .tool(Arc::new(Echo::new("move_meeting", &calls)))
+            .tool(Arc::new(builtin))
+            .build()
+            .unwrap();
+        let policy = adk_core::DeclarativePolicy::builder()
+            .require_approval("move_meeting", "calendar changes need a person")
+            .allow("web_lookup")
+            .build();
+        let runner = runner_with(agent, &["call-1"], Some(policy)).await;
+        let driver = Arc::new(driver_in(&runner, &model, "call-1").unwrap());
+        let live = responses_session(&url).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), serve(driver, live))
+            .await
+            .expect("the session finishes");
+        server.await.unwrap();
+        assert!(calls.lock().unwrap().is_empty(), "the held call has not run");
     }
 
     #[tokio::test]
@@ -1195,8 +1625,15 @@ mod tests {
             json!({"type": "shell_call_output", "call_id": "c3", "output": []}),
             json!({"type": "tool_search_call", "call_id": "c4", "execution": "server"}),
             json!({"type": "message", "role": "assistant", "content": []}),
+            json!({"type": "image_generation_call", "id": "ig_1", "result": "aGVsbG8="}),
         ];
-        let calls = client_calls(items);
+        let mut collected = Collected::default();
+        for item in &items {
+            collected.push(item);
+        }
+        // Hosted results are never kept, only the client calls and what the response answered.
+        assert_eq!(collected.calls.len(), 3);
+        let calls = client_calls(collected);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["call_id"], "c1");
     }
