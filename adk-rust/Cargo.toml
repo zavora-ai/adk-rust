@@ -300,6 +300,9 @@ openai-webrtc = ["realtime", "adk-realtime/openai-webrtc"]
 # GPT-Live (Experimental): sessions, delegation into governed runs, WebRTC creation, SIP and
 # metering; implies `openai-realtime`'s transport and the telephony traits. In no tier.
 openai-live = ["realtime", "adk-realtime/openai-live"]
+# Muse Realtime Voice (Experimental): the voice WebSocket, client and Responses delegation into
+# governed runs, and session-time metering. In no tier.
+muse-voice = ["realtime", "adk-realtime/muse-voice"]
 # Gemini Live Interactions (Experimental): `gemini-live-1` over the stateful Interactions API,
 # `adk_rust::realtime::gemini::interactions`, with session metering. In no tier.
 gemini-live-interactions = ["realtime", "adk-realtime/gemini-interactions"]

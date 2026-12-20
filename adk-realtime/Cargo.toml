@@ -16,7 +16,7 @@ homepage.workspace = true
 
 [package.metadata.docs.rs]
 # openai-webrtc builds the Opus C library with cmake and is left out.
-features = ["full", "openai-live", "gemini-interactions", "heygen-avatar", "did-avatar", "integration", "openai-sip", "livekit-sip", "guardrails", "scripted"]
+features = ["full", "openai-live", "muse-voice", "gemini-interactions", "heygen-avatar", "did-avatar", "integration", "openai-sip", "livekit-sip", "guardrails", "scripted"]
 
 [dependencies]
 # Core ADK dependencies
@@ -201,6 +201,10 @@ openai = ["dep:tokio-tungstenite", "dep:getrandom"]
 # bridge into a governed Runner run (adk-runner). Experimental (STABILITY.md, Feature
 # Carve-Outs).
 openai-live = ["openai", "telephony", "dep:reqwest", "dep:adk-runner"]
+# Meta Muse Realtime Voice (`muse`): the voice WebSocket, session-time metering, and client
+# and Responses delegation as governed Runner runs (adk-runner). Experimental (STABILITY.md,
+# Feature Carve-Outs).
+muse-voice = ["telephony", "dep:tokio-tungstenite", "dep:adk-runner"]
 # Enable Gemini Live API support
 gemini = ["dep:tokio-tungstenite", "dep:adk-gemini"]
 # Gemini Live Interactions (`gemini::interactions`): `gemini-live-1` over the stateful

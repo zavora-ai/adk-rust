@@ -476,6 +476,7 @@
 //! | `vision-local` | `vision` + the on-device backends: RF-DETR, EfficientSAM, SAM 2.1, SigLIP 2, PP-OCRv6, PaddleOCR-VL-1.6 | opt-in |
 //! | `surface` | Agent surfaces: the engine and the web home (`adk-surface`) | opt-in |
 //! | `openai-live` | OpenAI GPT-Live under `realtime::openai::live`; Experimental | opt-in |
+//! | `muse-voice` | Meta Muse Realtime Voice under `realtime::muse`; Experimental | opt-in |
 //! | `harness-browser`, `harness-computer-use`, `harness-payments`, `harness-voice`, `harness-managed` | Harness packs | opt-in |
 //! | `cli` | CLI launcher with serve mode | opt-in |
 //! | `managed-runtime` | Managed agent runtime (`adk-managed`) | opt-in |
@@ -827,7 +828,8 @@ pub use adk_cli::Launcher;
 /// Provides real-time audio/video streaming for voice-enabled agents:
 /// - [`RealtimeAgent`](realtime::RealtimeAgent) - Agent with voice capabilities
 /// - [`RealtimeRunner`](realtime::RealtimeRunner) - Session management and tool execution
-/// - Multiple providers: OpenAI Realtime, Gemini Live, and OpenAI GPT-Live (`openai-live`)
+/// - Multiple providers: OpenAI Realtime, Gemini Live, OpenAI GPT-Live (`openai-live`), and
+///   Meta Muse Realtime Voice (`muse-voice`)
 ///
 /// Available with feature: `realtime`
 #[cfg(feature = "realtime")]

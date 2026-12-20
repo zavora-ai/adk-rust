@@ -126,6 +126,8 @@
 1 adk-rust decisions
 # GPT-Live (spec 3.8 §7.7): `adk_rust::realtime::openai::live`, Experimental and in no tier.
 1 adk-rust openai-live
+# Muse Realtime Voice (spec 3.8 §7.13): `adk_rust::realtime::muse`, Experimental and in no tier.
+1 adk-rust muse-voice
 # Gemini Live Interactions (issue #1622): `adk_rust::realtime::gemini::interactions`,
 # Experimental and in no tier.
 1 adk-rust gemini-live-interactions
@@ -385,6 +387,9 @@
 1 adk-realtime openai
 # GPT-Live: the session against a local mock socket, the append guard, delegation and metering.
 1 adk-realtime openai-live
+# Muse Realtime Voice: recorded sessions of both delegation types replayed against a local
+# socket, governed tool calls, held-call resume and session-time metering.
+1 adk-realtime muse-voice
 # The Gemini Live session: setup, usage reports, the audio stream end on commit.
 1 adk-realtime gemini
 # Gemini Live Interactions: create, attach, tools through the governed path, barge-in, both

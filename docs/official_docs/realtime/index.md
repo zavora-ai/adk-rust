@@ -19,6 +19,7 @@ call your tools and speak the result, all within one connection.
 | **Voice conversations** | Bidirectional PCM16 audio with VAD and barge-in | [Architecture](architecture.md) |
 | **Two providers, one API** | OpenAI Realtime or Gemini Live, swappable per session | [Providers](providers.md) |
 | **GPT-Live** | OpenAI's full-duplex voice model delegates tasks to governed runs, sees the caller's camera on `gpt-live-1.2`, and bills by the minute | [Providers](providers.md#openai-gpt-live) |
+| **Muse Realtime Voice** | Meta's voice model delegates tasks or backend tool calls to governed runs, and bills session time by the minute | [Providers](providers.md#meta-muse-realtime-voice) |
 | **Server-side tools** | The model calls `process_refund(...)`; your Rust runs it under the run's tool policy and the model speaks the result | [Tools](tools.md) |
 | **Multimodal vision** | Stream camera frames — the agent sees what the user shows it | [Multimodal](multimodal.md) |
 | **Affective dialogue** | The agent reads the user's emotional tone and adapts (Gemini native-audio) | [Affective dialogue](affective-dialogue.md) |
@@ -73,6 +74,7 @@ tokio = { version = "1", features = ["full"] }
 | `integration` | `IntegratedRealtimeRunner` — sessions, memory, plugins, tool bridge |
 | `openai-webrtc` | OpenAI over WebRTC (implies `openai`; needs `cmake`) |
 | `openai-live` | OpenAI GPT-Live, `openai::live`: sessions, delegation into governed runs, browser WebRTC with video, SIP and duration metering (implies `openai`, `telephony`; Experimental) |
+| `muse-voice` | Meta Muse Realtime Voice, `muse`: sessions, client and Responses delegation into governed runs, and session-time and backend-token metering (implies `telephony`; Experimental) |
 | `vertex-live` | Gemini via Vertex AI Live (OAuth2 / ADC; implies `gemini`) |
 | `livekit` | LiveKit WebRTC bridge |
 | `guardrails` | Output guardrails on the model's text and transcripts: `output_guardrails(GuardrailSet)` on `RealtimeAgent` and `IntegratedRealtimeRunner` (see [Tools](tools.md#screening-the-models-output)) |

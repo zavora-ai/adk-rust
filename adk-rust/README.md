@@ -232,7 +232,7 @@ fn voice(api_key: &str) -> Result<RealtimeAgent> {
 }
 ```
 
-`realtime` is in the `enterprise` tier and enables `adk-realtime` without a provider transport. Each transport is its own feature: `openai-realtime` (OpenAI WebSocket), `gemini-live` (Gemini Live WebSocket), `vertex-live`, `livekit`, `openai-webrtc`, `openai-live` (OpenAI GPT-Live, Experimental, in no tier; `adk_rust::realtime::openai::live`), and `gemini-live-interactions` (`gemini-live-1` over the Gemini Live Interactions API, Experimental, in no tier; `adk_rust::realtime::gemini::interactions`):
+`realtime` is in the `enterprise` tier and enables `adk-realtime` without a provider transport. Each transport is its own feature: `openai-realtime` (OpenAI WebSocket), `gemini-live` (Gemini Live WebSocket), `vertex-live`, `livekit`, `openai-webrtc`, `openai-live` (OpenAI GPT-Live, Experimental, in no tier; `adk_rust::realtime::openai::live`), `muse-voice` (Meta Muse Realtime Voice, Experimental, in no tier; `adk_rust::realtime::muse`), and `gemini-live-interactions` (`gemini-live-1` over the Gemini Live Interactions API, Experimental, in no tier; `adk_rust::realtime::gemini::interactions`):
 
 ```toml
 [dependencies]

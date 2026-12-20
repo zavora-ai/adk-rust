@@ -407,6 +407,7 @@ All opt-in, no defaults:
 - `livekit` — LiveKit WebRTC bridge
 - `openai-webrtc` — OpenAI WebRTC transport (implies `openai`, requires cmake)
 - `openai-live` — OpenAI GPT-Live: sessions, delegation into governed runs, WebRTC creation, SIP, metering (implies `openai`, `telephony`; Experimental; umbrella `openai-live`, in no tier)
+- `muse-voice` — Meta Muse Realtime Voice: sessions, client and Responses delegation into governed runs, metering (implies `telephony`; Experimental; umbrella `muse-voice`, in no tier)
 - `gemini-interactions` — Gemini Live Interactions: `gemini-live-1` as a stateful interaction, session metering (independent of `gemini`; Experimental; umbrella `gemini-live-interactions`, in no tier)
 - `heygen-avatar`, `did-avatar`, `video-avatar` — Video avatar providers
 - `full` — All providers except WebRTC (no cmake needed)
