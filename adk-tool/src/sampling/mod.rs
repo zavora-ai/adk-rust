@@ -344,7 +344,7 @@ impl SamplingResponse {
     ///
     /// let response = SamplingResponse::new(
     ///     SamplingContent::text("4"),
-    ///     "gemini-2.0-flash",
+    ///     "gemini-helium",
     ///     "endTurn",
     /// );
     /// ```
