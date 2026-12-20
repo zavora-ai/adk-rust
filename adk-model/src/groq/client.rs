@@ -129,6 +129,7 @@ impl GroqClient {
                 top_logprobs: false,
             },
         )?;
+        crate::generation_config::log_unread_request_options("groq", &self.config.model, config);
         // A tool message carries only text, so images a tool returned follow it.
         let messages: Vec<_> = crate::tool_result::with_images(&request.contents)
             .iter()

@@ -1958,6 +1958,12 @@ rule for a level outside its row, whether the request or the client set it, sinc
 answers such a level with HTTP 400: the nearest level under `Clamp`,
 `model.mistral.effort_unsupported` under `Refuse`.
 
+`OpenAIClient` Chat Completions, `OpenAICompatible` and its presets other than `mistral`,
+`GroqClient`, `OllamaModel`, `BedrockClient`, `AzureAIClient` and `OpenRouterClient` read no
+`RequestOptions`. The call runs as if they were unset, and the client logs at debug level the
+controls the request set and any `RequestOptions::model` override, which a provider client
+ignores.
+
 ### Stream Termination
 
 A streamed response is complete only when the provider sends its terminal event. A stream

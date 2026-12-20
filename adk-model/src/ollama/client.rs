@@ -327,6 +327,11 @@ impl Llm for OllamaModel {
                 top_logprobs: true,
             },
         )?;
+        crate::generation_config::log_unread_request_options(
+            "ollama",
+            &model,
+            request.config.as_ref(),
+        );
         // Ollama exposes no effort control (spec 3.1 §7.23).
         if let Some(level) = request.config.as_ref().and_then(|config| config.effort) {
             tracing::debug!(

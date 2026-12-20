@@ -238,6 +238,11 @@ impl Llm for BedrockClient {
             };
             reject_unsupported("bedrock", request.config.as_ref(), supports)?;
         }
+        crate::generation_config::log_unread_request_options(
+            "bedrock",
+            &self.model_id,
+            request.config.as_ref(),
+        );
         // This client sends no reasoning configuration (spec 3.1 §7.23).
         if let Some(level) = request.config.as_ref().and_then(|config| config.effort) {
             tracing::debug!(
