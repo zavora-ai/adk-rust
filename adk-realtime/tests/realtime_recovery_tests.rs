@@ -5,6 +5,9 @@
 //! feature, drive a `RecoverySupervisor` over a scripted transport whose every session can
 //! end, fail or hang on cue.
 
+// The transport's waits, failures and write log serve the feature-gated tests.
+#![cfg_attr(not(feature = "recovery"), allow(dead_code))]
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -20,7 +23,7 @@ use adk_realtime::{
 use async_trait::async_trait;
 use futures::Stream;
 use parking_lot::Mutex;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::watch;
 
 /// One step of a scripted session.
@@ -385,6 +388,7 @@ mod recovery {
     };
     use adk_realtime::runner::ToolHandler;
     use adk_realtime::{BoxedModel, ToolCall};
+    use serde_json::json;
 
     use super::*;
 

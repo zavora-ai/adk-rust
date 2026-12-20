@@ -243,7 +243,8 @@ struct Shared {
     scope: Option<ModelCallScope>,
     model: Option<BoxedModel>,
     config: Mutex<Option<RealtimeConfig>>,
-    /// Lock order: `core`, then `slot`, then `ending`. None is held across an await.
+    /// Lock order: the status channel, then `core`, then `slot`, then `ending`. None is held
+    /// across an await.
     core: Mutex<SupervisorCore>,
     slot: Mutex<Slot>,
     /// The error the stream ends with once the supervisor stops.
@@ -320,12 +321,18 @@ impl Shared {
     }
 
     fn publish(&self) {
-        self.status.send_replace(self.status());
+        // Read under the channel's lock, so a slower publisher never replaces a newer state.
+        self.status.send_if_modified(|status| {
+            let next = self.status();
+            let changed = *status != next;
+            *status = next;
+            changed
+        });
     }
 
     fn count_dropped(&self) {
-        let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-        self.status.send_modify(|status| status.dropped_writes = dropped);
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        self.publish();
     }
 
     fn is_frozen(&self) -> bool {
@@ -536,6 +543,8 @@ impl Shared {
                     );
                     replaced = Some(slot);
                     installed = Some(session);
+                    // The loss this replaces no longer ends the stream.
+                    self.ending.lock().take();
                 }
             }
             (effects, replaced, installed)
@@ -920,15 +929,21 @@ struct EndGuard {
 }
 
 impl EndGuard {
-    fn settle(mut self, input: Input) {
+    fn complete(mut self) {
         self.armed = false;
-        self.shared.apply(input);
+        self.shared.apply(Input::GracefulEndCompleted { generation: self.generation });
     }
 }
 
 impl Drop for EndGuard {
     fn drop(&mut self) {
         if self.armed {
+            {
+                let mut slot = self.shared.slot.lock();
+                if slot.generation == self.generation {
+                    slot.retired = false;
+                }
+            }
             self.shared.apply(Input::GracefulEndAborted { generation: self.generation });
         }
     }
@@ -1095,12 +1110,12 @@ impl RealtimeSession for RecoverySupervisor {
         let guard = EndGuard { shared: Arc::clone(shared), generation, armed: true };
         match tokio::time::timeout(shared.policy.close_timeout(), session.close()).await {
             Ok(Ok(())) => {
-                guard.settle(Input::GracefulEndCompleted { generation });
+                guard.complete();
                 Ok(())
             }
             Ok(Err(error)) => {
-                shared.slot.lock().retired = false;
-                guard.settle(Input::GracefulEndAborted { generation });
+                // The armed guard reopens the generation.
+                drop(guard);
                 Err(error)
             }
             Err(_) => {
@@ -1108,7 +1123,7 @@ impl RealtimeSession for RecoverySupervisor {
                     session.id = %shared.first_session_id,
                     "the realtime session did not close in time; it is ended anyway"
                 );
-                guard.settle(Input::GracefulEndCompleted { generation });
+                guard.complete();
                 Ok(())
             }
         }
@@ -1269,6 +1284,10 @@ impl RealtimeModel for RecoveringModel {
 
     fn supports_realtime(&self) -> bool {
         self.inner.supports_realtime()
+    }
+
+    fn answers_on_its_own(&self) -> bool {
+        self.inner.answers_on_its_own()
     }
 
     fn supported_input_formats(&self) -> Vec<AudioFormat> {
