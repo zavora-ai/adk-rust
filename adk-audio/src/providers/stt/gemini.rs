@@ -17,8 +17,9 @@ use crate::frame::AudioFrame;
 use crate::providers::stt::frame_to_wav_bytes;
 use crate::traits::{SttOptions, SttProvider, Transcript};
 
-/// Default model for Gemini STT (audio understanding).
-const DEFAULT_MODEL: &str = "gemini-3.8-flash";
+/// Default model for Gemini STT (audio understanding): adk-model's
+/// `GEMINI_TRANSCRIPTION_DEFAULT`, stated here because adk-model is optional.
+const DEFAULT_MODEL: &str = "gemini-helium";
 
 /// Gemini STT provider using `generateContent` with audio input.
 ///
@@ -176,5 +177,21 @@ impl SttProvider for GeminiStt {
                       audio"
                 .into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_model_is_the_current_gemini_default() {
+        assert_eq!(GeminiStt::new("key").model, "gemini-helium");
+    }
+
+    #[cfg(feature = "muse")]
+    #[test]
+    fn the_default_model_follows_the_catalog() {
+        assert_eq!(DEFAULT_MODEL, adk_model::catalog::GEMINI_TRANSCRIPTION_DEFAULT);
     }
 }

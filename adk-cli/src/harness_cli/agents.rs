@@ -36,9 +36,9 @@ pub(crate) fn model_choices(
 ) -> Vec<ModelChoice> {
     let mut models: Vec<ModelChoice> = primary.into_iter().collect();
     for (provider, keys, model) in [
-        ("anthropic", &["ANTHROPIC_API_KEY"][..], "claude-sonnet-5-5"),
-        ("openai", &["OPENAI_API_KEY"][..], "gpt-6.1-sol"),
-        ("gemini", &["GOOGLE_API_KEY", "GEMINI_API_KEY"][..], "gemini-3.8-flash"),
+        ("anthropic", &["ANTHROPIC_API_KEY"][..], adk_model::catalog::ANTHROPIC_DEFAULT),
+        ("openai", &["OPENAI_API_KEY"][..], adk_model::catalog::OPENAI_DEFAULT),
+        ("gemini", &["GOOGLE_API_KEY", "GEMINI_API_KEY"][..], adk_model::catalog::GEMINI_DEFAULT),
     ] {
         if keys.iter().any(|key| has_key(key))
             && !models.iter().any(|known| known.provider == provider && known.model == model)
@@ -495,10 +495,24 @@ mod tests {
             choices,
             [
                 ModelChoice::new("anthropic", "claude-sonnet-5-5"),
-                ModelChoice::new("gemini", "gemini-3.8-flash")
+                ModelChoice::new("gemini", "gemini-helium")
             ]
         );
         assert!(model_choices(None, |_| false).is_empty());
+    }
+
+    /// An added agent starts on each provider's catalog default, not an earlier generation.
+    #[test]
+    fn each_provider_offers_its_catalog_default() {
+        use adk_model::catalog::{ANTHROPIC_DEFAULT, GEMINI_DEFAULT, OPENAI_DEFAULT};
+        assert_eq!(
+            model_choices(None, |_| true),
+            [
+                ModelChoice::new("anthropic", ANTHROPIC_DEFAULT),
+                ModelChoice::new("openai", OPENAI_DEFAULT),
+                ModelChoice::new("gemini", GEMINI_DEFAULT),
+            ]
+        );
     }
 
     /// Wave 3 finding 2: an added agent in an area gets only the drivers its definition names.
@@ -550,8 +564,8 @@ mod tests {
         assert_eq!(error.to_string(), "No provider called acme");
         for (provider, model, label) in [
             ("anthropic", "claude-sonnet-5-5", "Anthropic"),
-            ("openai", "gpt-6.1-sol", "OpenAI"),
-            ("gemini", "gemini-3.8-flash", "Gemini"),
+            ("openai", "gpt-6.2-sol", "OpenAI"),
+            ("gemini", "gemini-helium", "Gemini"),
         ] {
             let agent = record(Some(ModelChoice::new(provider, model)));
             match model_of(&agent, false).await {
