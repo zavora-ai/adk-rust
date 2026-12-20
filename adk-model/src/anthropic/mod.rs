@@ -92,6 +92,7 @@ mod credentials;
 mod error;
 mod history;
 mod models;
+mod options;
 mod rate_limit;
 mod request;
 pub mod schema_adapter;

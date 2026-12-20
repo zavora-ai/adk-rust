@@ -362,6 +362,21 @@ impl DeepSeekClient {
             ));
         }
         let options = RequestOptions::from_request(request)?;
+        // DeepSeek has one service tier, caches by prefix on its own, and has no compaction.
+        if let Some(tier) = &options.service_tier {
+            tracing::debug!(service_tier = ?tier, "deepseek serves one tier; service_tier is not sent");
+        }
+        if options.cache.is_some() {
+            tracing::debug!(
+                "deepseek caches prompt prefixes on its own; the cache policy is not sent"
+            );
+        }
+        if let Some(compaction) = &options.compaction {
+            tracing::debug!(compaction = ?compaction, "deepseek has no compaction; the policy is not sent");
+        }
+        if let Some(model) = &options.model {
+            tracing::debug!(model.requested = %model, "a single provider client ignores the request's model");
+        }
         // `extensions["deepseek"]` carries the wire forms, which win over the neutral options.
         let extension = |key: &str| {
             config
@@ -390,6 +405,8 @@ impl DeepSeekClient {
             (None, Some(ToolChoice::Auto)) => Some(Value::from("auto")),
             (None, Some(ToolChoice::None)) => Some(Value::from("none")),
             (None, Some(ToolChoice::Required)) => Some(Value::from("required")),
+            // An empty list allows no tool; the declared tools stay, so the prompt keeps them.
+            (None, Some(ToolChoice::Only(names))) if names.is_empty() => Some(Value::from("none")),
             // DeepSeek has no allowed-tools list, so only the named tools are declared.
             (None, Some(ToolChoice::Only(names))) => {
                 let declared = tools.as_deref().unwrap_or_default();
@@ -526,10 +543,21 @@ impl DeepSeekClient {
             }
         };
         // Thinking is on unless turned off, and DeepSeek answers a forced choice in thinking
-        // mode with HTTP 400.
+        // mode with HTTP 400, except `required` beside a hosted web tool, which acts as `auto`.
+        let hosted_declared = tools.iter().flatten().any(|tool| hosted(&tool));
         let forced = tool_choice.as_ref().is_some_and(|choice| {
-            choice.is_object() || choice.as_str().is_some_and(|mode| mode == "required")
+            choice.is_object()
+                || choice.as_str().is_some_and(|mode| mode == "required" && !hosted_declared)
         });
+        if hosted_declared
+            && thinking != Some(ThinkingMode::Disabled)
+            && tool_choice.as_ref().and_then(Value::as_str) == Some("required")
+        {
+            tracing::debug!(
+                model.name = %self.config.model,
+                "tool_choice required beside a hosted web tool acts as auto in thinking mode"
+            );
+        }
         if forced && thinking != Some(ThinkingMode::Disabled) {
             return Err(refused(
                 TOOL_CHOICE_IN_THINKING,
@@ -672,6 +700,26 @@ impl Llm for DeepSeekClient {
                             .and_then(|value| value.to_str().ok())
                             .and_then(crate::retry::parse_retry_after);
                         let error_text = response.text().await.unwrap_or_default();
+                        // The safety check's input rejection is billed at the cache-hit price
+                        // and final: no retry, and no fallback to another model.
+                        if status_code == 400
+                            && error_text.to_ascii_lowercase().contains("content exists risk")
+                        {
+                            let stop = AdkError::policy_stop(
+                                "deepseek",
+                                "content_exists_risk",
+                                "DeepSeek's safety check rejected the input (HTTP 400 Content \
+                                 Exists Risk); review the request before sending it again",
+                            )
+                            .with_upstream_status(status_code);
+                            let usage = serde_json::from_str::<Value>(&error_text)
+                                .ok()
+                                .and_then(|body| body.get("usage").and_then(convert::usage));
+                            return Err(match usage {
+                                Some(usage) => stop.with_usage_metadata(usage),
+                                None => stop,
+                            });
+                        }
                         let error = AdkError::new(
                             ErrorComponent::Model,
                             crate::retry::category_for_status_code(status_code),

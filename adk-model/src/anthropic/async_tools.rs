@@ -34,10 +34,11 @@ const USER_FOLLOWS: &str = "If a message from the user follows that you have not
      response.";
 
 /// The async tool state of one request: the pending calls, by call ID, with the handle each
-/// runs as.
+/// runs as, and those of them whose final result the history already holds.
 #[derive(Debug, Default)]
 pub(super) struct AsyncTools {
     running: HashMap<String, String>,
+    finished: HashSet<String>,
 }
 
 /// Whether `model` takes async tools under `setting`: automatically where its capability row
@@ -58,9 +59,38 @@ fn enabled(model: &str, setting: Option<bool>) -> bool {
     }
 }
 
-/// The text a running result carries in place of the pending answer.
+/// The text a running result starts with, ahead of the tool's own pending answer.
 fn running_text(handle: &str) -> String {
     format!("The call is still running as {handle}.")
+}
+
+/// The content of a running result: the running text, then the tool's pending answer, so a
+/// status URL or an estimate the tool returned reaches the model.
+fn running_content(handle: &str, answer: Option<ToolResultBlockContent>) -> ToolResultBlockContent {
+    let running = running_text(handle);
+    match answer {
+        Some(ToolResultBlockContent::String(text)) if !text.trim().is_empty() => {
+            ToolResultBlockContent::String(format!("{running}\n{text}"))
+        }
+        Some(ToolResultBlockContent::Array(mut blocks)) if !blocks.is_empty() => {
+            blocks.insert(0, adk_anthropic::Content::Text(adk_anthropic::TextBlock::new(running)));
+            ToolResultBlockContent::Array(blocks)
+        }
+        Some(ToolResultBlockContent::String(_) | ToolResultBlockContent::Array(_)) | None => {
+            ToolResultBlockContent::String(running)
+        }
+    }
+}
+
+/// Whether `content`, a serialized `tool_result` content, starts with `running`.
+fn starts_running(content: &Value, running: &str) -> bool {
+    match content {
+        Value::String(text) => text.starts_with(running),
+        Value::Array(blocks) => blocks.first().is_some_and(|block| {
+            block["type"] == "text" && block["text"].as_str() == Some(running)
+        }),
+        _ => false,
+    }
 }
 
 /// The wait call `part` holds, as its call ID and input.
@@ -92,8 +122,10 @@ pub(super) fn wait_call_block(part: &Part) -> Option<ContentBlock> {
 ///
 /// # Errors
 ///
-/// Returns `model.anthropic.wait_tool_conflict` when the request declares its own tool named
-/// `wait`, which the API refuses beside the wait tool.
+/// Returns `model.anthropic.wait_tool_conflict` when async tools are turned on with
+/// `with_async_tools(true)` and the request declares its own tool named `wait`, which the API
+/// refuses beside the wait tool. Where async tools follow the capability row, such a tool
+/// turns them off for the request instead, before any long-running tool runs.
 pub(super) fn plan(
     model: &str,
     setting: Option<bool>,
@@ -103,15 +135,27 @@ pub(super) fn plan(
     if !enabled(model, setting) {
         return Ok(None);
     }
+    if request.tools.contains_key(WAIT) && setting != Some(true) {
+        tracing::warn!(
+            model.name = %model,
+            "a tool named `wait` takes the wait tool's name; async tools stay off for this \
+             request. Rename the tool to use them"
+        );
+        return Ok(None);
+    }
     let mut state = AsyncTools::default();
     let mut wait_calls = false;
+    let mut answered = Vec::new();
     for part in request.contents.iter().flat_map(|content| &content.parts) {
         if let Some(pending) = PendingToolResult::from_part(part) {
             state.running.insert(pending.call_id, pending.handle);
+        } else if let Part::FunctionResponse { id: Some(id), .. } = part {
+            answered.push(id.clone());
         } else {
             wait_calls |= wait_call(part).is_some();
         }
     }
+    state.finished = answered.into_iter().filter(|id| state.running.contains_key(id)).collect();
     if setting != Some(true) && state.running.is_empty() && !wait_calls {
         return Ok(None);
     }
@@ -206,23 +250,23 @@ impl AsyncTools {
         }
     }
 
-    /// Refuses on-demand compaction while the history holds an async tool result, which the
-    /// API rejects.
+    /// Refuses on-demand compaction while an async call has no final result yet.
     ///
     /// # Errors
     ///
     /// Returns `model.anthropic.async_tools_compaction` when `params` asks for compaction and
-    /// a call ran async.
+    /// a call that ran async is still running.
     pub(super) fn check_compaction(&self, params: &MessageCreateParams) -> Result<(), AdkError> {
-        if params.compaction.is_none() || self.running.is_empty() {
+        let still_running = self.running.keys().any(|id| !self.finished.contains(id));
+        if params.compaction.is_none() || !still_running {
             return Ok(());
         }
         Err(AdkError::new(
             ErrorComponent::Model,
             ErrorCategory::InvalidInput,
             "model.anthropic.async_tools_compaction",
-            "on-demand compaction cannot run while the history holds an async tool result; \
-             compact before the call starts or turn compaction off for this conversation",
+            "on-demand compaction cannot run while an async tool call is still running; \
+             compact once its result arrives, or before the call starts",
         )
         .with_provider("anthropic"))
     }
@@ -264,7 +308,7 @@ impl AsyncTools {
         dropped
     }
 
-    /// Gives the first result of each pending call the running text.
+    /// Puts the running text ahead of the first result of each pending call.
     fn mark_first_results(&self, messages: &mut [MessageParam]) {
         let mut seen = HashSet::new();
         for message in messages.iter_mut().filter(|message| message.role == MessageRole::User) {
@@ -274,7 +318,7 @@ impl AsyncTools {
                     && let Some(handle) = self.running.get(&result.tool_use_id)
                     && seen.insert(result.tool_use_id.clone())
                 {
-                    result.content = Some(ToolResultBlockContent::String(running_text(handle)));
+                    result.content = Some(running_content(handle, result.content.take()));
                     result.is_error = None;
                 }
             }
@@ -337,7 +381,7 @@ impl AsyncTools {
             let mut answer = if late {
                 "A result arrived.".to_string()
             } else if still_running {
-                "No news. The wait ended after 0 seconds.".to_string()
+                "The wait ended without news.".to_string()
             } else {
                 "No call is running.".to_string()
             };
@@ -359,7 +403,7 @@ impl AsyncTools {
     }
 }
 
-/// Sets `status: running` on each result in `body` that carries its call's running text.
+/// Sets `status: running` on each result in `body` that starts with its call's running text.
 ///
 /// Keyed on the text rather than on position, so a thread that sends only its newest messages
 /// leaves a late result final.
@@ -375,7 +419,7 @@ fn mark_running(running: &HashMap<String, String>, body: &mut Value) {
             let Some(text) = block["tool_use_id"].as_str().and_then(|id| running.get(id)) else {
                 continue;
             };
-            if block["content"].as_str() != Some(text.as_str()) {
+            if !starts_running(&block["content"], text) {
                 continue;
             }
             if let Some(block) = block.as_object_mut() {
@@ -449,7 +493,10 @@ mod tests {
     }
 
     fn running() -> AsyncTools {
-        AsyncTools { running: HashMap::from([("toolu_01".to_string(), "job-12".to_string())]) }
+        AsyncTools {
+            running: HashMap::from([("toolu_01".to_string(), "job-12".to_string())]),
+            ..AsyncTools::default()
+        }
     }
 
     fn blocks(message: &MessageParam) -> &Vec<ContentBlock> {
@@ -496,6 +543,64 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_named_wait_turns_automatic_async_tools_off_instead_of_failing_after_the_call() {
+        let mut busy = request(vec![Content { role: "user".to_string(), parts: vec![pending()] }]);
+        busy.tools.insert(WAIT.to_string(), json!({"name": WAIT}));
+        let mut tools = Vec::new();
+        assert!(plan("claude-opus-5-5", None, &busy, &mut tools).unwrap().is_none());
+        assert!(tools.is_empty());
+    }
+
+    #[test]
+    fn a_running_result_keeps_the_tools_pending_answer() {
+        let pending = "{\"status\":\"pending\",\"approval_url\":\"https://example.com/a/7\"}";
+        let mut messages = vec![
+            MessageParam::new_with_blocks(
+                vec![call("toolu_01", "run_tests")],
+                MessageRole::Assistant,
+            ),
+            MessageParam::new_with_blocks(vec![result("toolu_01", pending)], MessageRole::User),
+        ];
+        let mut state = running();
+        state.prepare_messages(&mut messages);
+        let expected = format!("The call is still running as job-12.\n{pending}");
+        assert_eq!(blocks(&messages[1]), &vec![result("toolu_01", &expected)]);
+        let mut body = json!({"messages": messages});
+        state.adapter(None)(&mut body, &mut adk_anthropic::HeaderMap::new()).unwrap();
+        assert_eq!(body["messages"][1]["content"][0]["status"], "running");
+    }
+
+    #[test]
+    fn compaction_is_refused_only_while_an_async_call_is_still_running() {
+        let compacting = || {
+            let mut params = MessageCreateParams::new(
+                1_024,
+                Vec::new(),
+                adk_anthropic::Model::Custom("claude-opus-5-5".to_string()),
+            );
+            params.compaction = Some(adk_anthropic::CompactionParam::summarize());
+            params
+        };
+        let still_running =
+            request(vec![Content { role: "user".to_string(), parts: vec![pending()] }]);
+        let state =
+            plan("claude-opus-5-5", None, &still_running, &mut Vec::new()).unwrap().unwrap();
+        assert_eq!(
+            state.check_compaction(&compacting()).unwrap_err().code,
+            "model.anthropic.async_tools_compaction"
+        );
+
+        let late =
+            PendingToolResult::new("toolu_01", "run_tests", "job-12").complete(json!("227 passed"));
+        let delivered = request(vec![
+            Content { role: "user".to_string(), parts: vec![pending()] },
+            Content { role: "user".to_string(), parts: vec![late] },
+        ]);
+        let state = plan("claude-opus-5-5", None, &delivered, &mut Vec::new()).unwrap().unwrap();
+        assert!(state.check_compaction(&compacting()).is_ok());
+    }
+
+    #[test]
     fn the_first_result_of_a_pending_call_goes_out_running_and_a_late_one_final() {
         let mut messages = vec![
             MessageParam::new_with_blocks(
@@ -519,7 +624,10 @@ mod tests {
         state.prepare_messages(&mut messages);
         assert_eq!(
             blocks(&messages[1]),
-            &vec![result("toolu_01", "The call is still running as job-12.")]
+            &vec![result(
+                "toolu_01",
+                "The call is still running as job-12.\n{\"status\":\"pending\"}"
+            )]
         );
         assert_eq!(blocks(&messages[3]), &vec![result("toolu_01", "227 passed")]);
 
@@ -530,7 +638,7 @@ mod tests {
             json!({
                 "type": "tool_result",
                 "tool_use_id": "toolu_01",
-                "content": "The call is still running as job-12.",
+                "content": "The call is still running as job-12.\n{\"status\":\"pending\"}",
                 "status": "running",
             })
         );
@@ -576,7 +684,7 @@ mod tests {
             ),
         ];
         running().prepare_messages(&mut messages);
-        let answer = format!("No news. The wait ended after 0 seconds. {USER_FOLLOWS}");
+        let answer = format!("The wait ended without news. {USER_FOLLOWS}");
         assert_eq!(
             blocks(&messages[3]),
             &vec![

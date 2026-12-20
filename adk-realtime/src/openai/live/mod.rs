@@ -76,7 +76,7 @@ pub use decisions::{
     DEFAULT_DECISIONS_MODEL, DecisionsBackend, ForceDelegation, LiveDecision, TranscriptSource,
     TranscriptTrigger,
 };
-pub use delegation::{DelegationBridge, DelegationContext, DelegationHandler};
+pub use delegation::{DelegationBridge, DelegationContext, DelegationHandler, HeldDelegation};
 pub use events::{
     AudioDirection, CloseReason, LiveContext, LiveDelegation, LiveEvent, LiveSessionInfo, LiveUsage,
 };

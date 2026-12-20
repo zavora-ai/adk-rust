@@ -513,14 +513,16 @@ async fn a_worker_polls_with_the_environment_key_and_a_worker_id() {
 }
 
 #[tokio::test]
-async fn an_empty_poll_is_none_and_an_out_of_range_wait_is_refused() {
+async fn an_empty_poll_is_none_and_the_wait_is_left_to_the_api() {
     let (base_url, _sent) = capture_one(Value::Null).await;
-    let worker = worker(&base_url);
-    assert!(worker.poll_work("env_1", &PollWorkParams::new()).await.unwrap().is_none());
+    assert!(worker(&base_url).poll_work("env_1", &PollWorkParams::new()).await.unwrap().is_none());
 
-    let error =
-        worker.poll_work("env_1", &PollWorkParams::new().with_block_ms(1_000)).await.unwrap_err();
-    assert!(matches!(error, adk_anthropic::Error::Validation { .. }));
+    let (base_url, sent) = capture_one(Value::Null).await;
+    worker(&base_url)
+        .poll_work("env_1", &PollWorkParams::new().with_block_ms(1_000))
+        .await
+        .unwrap();
+    assert!(sent.await.unwrap().request_line.contains("block_ms=1000"));
 }
 
 #[tokio::test]
@@ -547,4 +549,19 @@ async fn a_worker_acks_and_claims_the_lease() {
         sent.await.unwrap().request_line,
         "POST /v1/environments/env_1/work/work_1/heartbeat?expected_last_heartbeat=NO_HEARTBEAT&desired_ttl_seconds=60 HTTP/1.1"
     );
+}
+
+#[test]
+fn a_work_item_never_serializes_or_prints_its_credentials() {
+    let mut sample = work_sample();
+    sample["session_token"] = json!("tok-123");
+    sample["region"] = json!("eu");
+    let item: adk_anthropic::managed_agents::WorkItem = serde_json::from_value(sample).unwrap();
+    assert_eq!(item.secret.as_deref(), Some("work-secret"));
+
+    let serialized = serde_json::to_string(&item).unwrap();
+    assert!(!serialized.contains("work-secret"), "{serialized}");
+    let printed = format!("{item:?}");
+    assert!(!printed.contains("work-secret") && !printed.contains("tok-123"), "{printed}");
+    assert!(printed.contains("eu"), "{printed}");
 }

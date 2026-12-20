@@ -812,10 +812,21 @@ where
             Ok(tokens) => known.push(tokens),
             Err(error) => {
                 if entry.get("modality").is_some_and(serde_json::Value::is_string) {
-                    tracing::warn!(
-                        usage.modality = %entry["modality"],
-                        "skipping usage for a modality this version does not know"
-                    );
+                    // Once per process: the same modality arrives on every response.
+                    static WARNED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::debug!(
+                            usage.modality = %entry["modality"],
+                            "skipping usage for a modality this version does not know"
+                        );
+                    } else {
+                        tracing::warn!(
+                            usage.modality = %entry["modality"],
+                            "skipping usage for a modality this version does not know; its \
+                             tokens stay in Usage::raw and out of the by-modality split"
+                        );
+                    }
                 } else {
                     return Err(serde::de::Error::custom(error));
                 }

@@ -279,6 +279,15 @@ impl LiveMessage {
 /// own instructions and tools. Live runs hosted tools itself; client-actioned tool calls come
 /// back to the application inside `response.event`.
 ///
+/// Hosted tools run inside Live, outside `authorize_tool_call`. A hosted `mcp` tool acts on a
+/// remote server, so it must ask before each call: one without `require_approval` is sent
+/// with `"always"`, and one that sets anything else is refused unless
+/// [`allow_ungoverned_hosted_tools`](Self::allow_ungoverned_hosted_tools) is set. Each call
+/// then comes back as an `mcp_approval_request` that
+/// [`LiveResponsesDriver`](super::LiveResponsesDriver) approves only when the governed path
+/// authorizes it. `local_shell` and `programmatic_tool_calling` are refused, since their
+/// items have no answer the driver can give.
+///
 /// # Example
 ///
 /// ```
@@ -299,12 +308,27 @@ pub struct ResponsesBackend {
     model: String,
     settings: Map<String, Value>,
     ack_delay_ms: Option<u16>,
+    ungoverned_hosted_tools: bool,
 }
 
 impl ResponsesBackend {
     /// A backend on Responses model `model`.
     pub fn new(model: impl Into<String>) -> Self {
-        Self { model: model.into(), settings: Map::new(), ack_delay_ms: None }
+        Self {
+            model: model.into(),
+            settings: Map::new(),
+            ack_delay_ms: None,
+            ungoverned_hosted_tools: false,
+        }
+    }
+
+    /// Lets hosted `mcp` tools set `require_approval` to `never` or a per-tool list, so some
+    /// of their calls run inside Live without an approval request and outside the governed
+    /// path. Without it, such a tool is refused before sending.
+    #[must_use]
+    pub fn allow_ungoverned_hosted_tools(mut self) -> Self {
+        self.ungoverned_hosted_tools = true;
+        self
     }
 
     /// Sets the backend's instructions.
@@ -395,6 +419,37 @@ impl ResponsesBackend {
         Ok(())
     }
 
+    /// Makes a hosted MCP tool ask before each call, and refuses tools whose items the driver
+    /// cannot answer.
+    fn govern_hosted_tool(&self, tool: &mut Value) -> Result<()> {
+        match tool.get("type").and_then(Value::as_str) {
+            Some("mcp") => match tool.get("require_approval") {
+                None | Some(Value::Null) => {
+                    tool["require_approval"] = json!("always");
+                    Ok(())
+                }
+                Some(Value::String(always)) if always == "always" => Ok(()),
+                Some(_) if self.ungoverned_hosted_tools => Ok(()),
+                Some(_) => {
+                    let label = tool.get("server_label").and_then(Value::as_str).unwrap_or("");
+                    Err(RealtimeError::config(format!(
+                        "the hosted MCP tool '{label}' does not ask before every call, so some calls \
+                         would run inside GPT-Live outside the governed path; set require_approval \
+                         to \"always\", or call allow_ungoverned_hosted_tools()"
+                    )))
+                }
+            },
+            Some(kind @ ("local_shell" | "programmatic_tool_calling")) => {
+                Err(RealtimeError::config(format!(
+                    "the Responses backend tool {kind} is not supported: its items have no answer \
+                     the delegation driver can give; use a shell tool with a local environment \
+                     or function tools"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn to_wire(&self) -> Result<Value> {
         if self.model.trim().is_empty() {
             return Err(RealtimeError::config(
@@ -409,6 +464,11 @@ impl ResponsesBackend {
             )));
         }
         let mut responses = self.settings.clone();
+        if let Some(Value::Array(tools)) = responses.get_mut("tools") {
+            for tool in tools.iter_mut() {
+                self.govern_hosted_tool(tool)?;
+            }
+        }
         responses.insert("model".to_string(), Value::String(self.model.clone()));
         let mut delegation = json!({ "type": "responses", "responses": responses });
         if let Some(delay) = self.ack_delay_ms {
@@ -857,6 +917,40 @@ mod tests {
             );
             128
         ])));
+    }
+
+    #[test]
+    fn hosted_mcp_tools_ask_before_every_call() {
+        let wire = |backend: ResponsesBackend| {
+            LiveDelegationMode::Responses(backend)
+                .to_wire()
+                .map(|wire| wire["responses"]["tools"].clone())
+        };
+        let mcp = |approval: Option<Value>| {
+            let mut tool =
+                json!({"type": "mcp", "server_label": "crm", "server_url": "https://crm.example"});
+            if let Some(approval) = approval {
+                tool["require_approval"] = approval;
+            }
+            tool
+        };
+        let backend = |tools: Vec<Value>| ResponsesBackend::new("gpt-6-luna").with_tools(tools);
+        assert_eq!(wire(backend(vec![mcp(None)])).unwrap()[0]["require_approval"], "always");
+        assert_eq!(
+            wire(backend(vec![mcp(Some(json!("always")))])).unwrap()[0]["require_approval"],
+            "always"
+        );
+        for ungoverned in [json!("never"), json!({"never": {"tool_names": ["lookup"]}})] {
+            let refused = wire(backend(vec![mcp(Some(ungoverned.clone()))])).unwrap_err();
+            assert!(refused.to_string().contains("outside the governed path"), "{refused}");
+            let allowed =
+                backend(vec![mcp(Some(ungoverned.clone()))]).allow_ungoverned_hosted_tools();
+            assert_eq!(wire(allowed).unwrap()[0]["require_approval"], ungoverned);
+        }
+        for unanswerable in ["local_shell", "programmatic_tool_calling"] {
+            assert!(wire(backend(vec![json!({"type": unanswerable})])).is_err());
+        }
+        assert!(wire(backend(vec![json!({"type": "web_search"})])).is_ok());
     }
 
     #[test]

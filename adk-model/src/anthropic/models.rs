@@ -49,6 +49,16 @@ impl From<adk_anthropic::ModelInfo> for ModelInfo {
 }
 
 impl AnthropicClient {
+    /// The client with the token provider's current token, when one is set.
+    async fn authorized(&self) -> Result<std::borrow::Cow<'_, adk_anthropic::Anthropic>, AdkError> {
+        super::credentials::authorize(
+            &self.client,
+            self.token_provider.as_deref(),
+            super::client::request_timeout(&self.config),
+        )
+        .await
+    }
+
     /// List available Claude models.
     ///
     /// Calls `GET /v1/models` and returns all model descriptors from the
@@ -59,7 +69,8 @@ impl AnthropicClient {
     /// Returns `AdkError::Model` with structured error context if the
     /// API returns an error.
     pub async fn list_models(&self) -> Result<Vec<ModelInfo>, AdkError> {
-        let response = self.client.list_models(None).await.map_err(convert_anthropic_error)?;
+        let response =
+            self.authorized().await?.list_models(None).await.map_err(convert_anthropic_error)?;
 
         Ok(response.data.into_iter().map(ModelInfo::from).collect())
     }
@@ -73,7 +84,8 @@ impl AnthropicClient {
     /// Returns `AdkError::Model` with structured error context if the
     /// API returns an error (e.g., model not found).
     pub async fn get_model(&self, model_id: &str) -> Result<ModelInfo, AdkError> {
-        let info = self.client.get_model(model_id).await.map_err(convert_anthropic_error)?;
+        let info =
+            self.authorized().await?.get_model(model_id).await.map_err(convert_anthropic_error)?;
 
         Ok(ModelInfo::from(info))
     }

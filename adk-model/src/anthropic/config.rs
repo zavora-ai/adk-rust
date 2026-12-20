@@ -182,7 +182,8 @@ pub struct AnthropicConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
 
-    /// Beta feature headers (e.g., `"prompt-caching-2024-07-31"`).
+    /// Beta headers every Messages request sends beside those its features need, such as
+    /// `mcp-client-2025-11-20` for an `mcp_toolset` built-in tool.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub beta_features: Vec<String>,
 
@@ -509,7 +510,7 @@ impl AnthropicConfig {
         self
     }
 
-    /// Add a beta feature header value.
+    /// Adds a beta header every Messages request sends.
     pub fn with_beta_feature(mut self, feature: impl Into<String>) -> Self {
         self.beta_features.push(feature.into());
         self

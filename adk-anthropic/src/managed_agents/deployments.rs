@@ -3,6 +3,11 @@
 //! A deployment binds an agent to an environment, credentials, initial events and an
 //! optional cron schedule. Each scheduled or manual fire records a [`DeploymentRun`], which
 //! carries the session it created or the error that stopped it.
+//!
+//! **Unverified:** the research notes name these resources but not their paths, verbs or
+//! fields, so this module follows ADK's reading of the API reference and has not run against
+//! the live API. Budget amounts in particular are sent as US cents in a string; check a
+//! deployment's or session's budget in the Console before relying on it as a spend ceiling.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -232,7 +237,9 @@ impl DeploymentParams {
         self.with_field("async_tools", json!({"type": kind}))
     }
 
-    /// Caps each session at `cents` US cents of list price.
+    /// Caps each session at `cents` US cents of list price, sent as
+    /// `budget.max_list_cost {amount: "<cents>", currency: "usd"}`; the shape and unit are
+    /// unverified against the live API.
     pub fn with_budget_usd_cents(self, cents: u64) -> Self {
         self.with_field("budget", usd_budget(cents))
     }
