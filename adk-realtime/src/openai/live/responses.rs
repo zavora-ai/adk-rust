@@ -1670,8 +1670,9 @@ mod tests {
         .await
     }
 
-    /// Runs `agent` on one Responses session behind `driver`'s settings, waits for the hold,
-    /// and lets `decide` resume it.
+    /// Runs `agent` on one Responses session as the acting agent `desk-voice`, waits for the
+    /// hold, and lets `decide` resume it. The resume matches the held call only when it runs
+    /// under the same acting agent, since the agent is part of the call's fingerprint.
     async fn hold_and_decide<F, Fut>(
         agent: impl adk_core::Agent + 'static,
         model: &LiveResponsesModel,
@@ -1686,7 +1687,10 @@ mod tests {
             .require_approval("move_meeting", "calendar changes need a person")
             .build();
         let runner = runner_with(agent, &["call-1"], Some(policy)).await;
-        let mut driver = driver_in(&runner, model, "call-1").unwrap();
+        let voice = adk_core::AgentPrincipal::new(adk_core::AgentId::new("desk-voice").unwrap());
+        let mut driver = driver_in(&runner, model, "call-1")
+            .unwrap()
+            .with_acting_context(ActingContext::new(voice));
         if let Some(timeout) = timeout {
             driver = driver.with_hold_timeout(timeout);
         }
@@ -1700,7 +1704,10 @@ mod tests {
         })
         .await
         .expect("the call is held");
-        assert_eq!(driver.held()[0].tool_name, "move_meeting");
+        let held = driver.held();
+        assert_eq!(held[0].tool_name, "move_meeting");
+        let acting = held[0].acting.as_deref().map(|acting| acting.agent.id.as_str());
+        assert_eq!(acting, Some("desk-voice"), "the run acts as the session's acting agent");
         decide(driver).await;
         tokio::time::timeout(std::time::Duration::from_secs(10), served)
             .await
