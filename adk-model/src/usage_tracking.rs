@@ -160,7 +160,8 @@ pub fn with_priced_usage_tracking(
 /// Sets `provider`/`model` when absent, records the replay origin, and fills a missing cost
 /// from the catalog at the tier the provider reports serving: the [`ProviderEcho`]'s
 /// `service_tier`, OpenAI's `service_tier`, or Anthropic's `usage.speed`. A tier the catalog
-/// does not price is costed at the standard rate.
+/// does not price for the model leaves the cost unset, with a warning, since the standard
+/// rate would under-count a priority call.
 pub(crate) fn attribute_and_price(response: &mut LlmResponse, provider: &str, model: &str) {
     // The client's own family and requested model, which its `retain_replayable` call names:
     // `response.provider` can be rewritten for billing (OpenCode) and `response.model` is the
@@ -190,12 +191,18 @@ pub(crate) fn attribute_and_price(response: &mut LlmResponse, provider: &str, mo
         None => PriceContext::new(),
     };
     let priced: &UsageMetadata = usage;
-    let price = |model: &str| {
-        catalog
-            .cost_usd_with(provider, model, priced, &context)
-            .or_else(|| catalog.cost_usd(provider, model, priced))
-    };
+    let price = |model: &str| catalog.cost_usd_with(provider, model, priced, &context);
     let cost = response.model.as_deref().and_then(price).or_else(|| price(model));
+    if cost.is_none()
+        && let Some(tier) = served.as_deref().filter(|_| !context.is_standard_tier())
+        && catalog.cost_usd(provider, model, priced).is_some()
+    {
+        tracing::warn!(
+            gen_ai.request.model = %model,
+            service_tier = %tier,
+            "the catalog does not price the tier served for this model; cost left unset"
+        );
+    }
     usage.cost = cost;
 }
 

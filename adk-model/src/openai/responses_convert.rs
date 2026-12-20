@@ -244,7 +244,8 @@ fn input_audio(mime_type: &str, media: Media<'_>) -> Result<Value, AdkError> {
 
 /// The duration in milliseconds of the inline PCM and WAV audio in `request`, tool results
 /// included: the audio whose length the bytes state. The API bills audio by duration but
-/// reports it only inside `input_tokens`.
+/// reports it only inside `input_tokens`. System contents send only their text, so their
+/// audio is not counted.
 pub(super) fn request_audio_millis(request: &LlmRequest) -> u64 {
     let millis = |mime_type: &str, data: &[u8]| -> Option<u64> {
         let mut parameters = mime_type.split(';').map(str::trim);
@@ -288,6 +289,7 @@ pub(super) fn request_audio_millis(request: &LlmRequest) -> u64 {
     request
         .contents
         .iter()
+        .filter(|content| content.role != "system")
         .flat_map(|content| &content.parts)
         .flat_map(|part| match part {
             Part::InlineData { mime_type, data, .. } => vec![millis(mime_type, data)],
@@ -550,6 +552,51 @@ fn content_to_input_items(
                             }),
                     )
                     .collect::<Result<Vec<_>, _>>()?;
+                // Documents go back as `input_file` blocks, which tool output takes on every
+                // GPT-6 model; images move to a message after the output, and video has no
+                // place in a tool's output.
+                let media =
+                    function_response
+                        .inline_data
+                        .iter()
+                        .map(|data| {
+                            (
+                                data.mime_type.as_str(),
+                                Media::Inline { data: &data.data, uri: data.uri.as_deref() },
+                            )
+                        })
+                        .chain(function_response.file_data.iter().map(|file| {
+                            (file.mime_type.as_str(), Media::Reference(&file.file_uri))
+                        }))
+                        .filter(|(mime_type, _)| {
+                            !mime_type.starts_with("audio/") && !mime_type.starts_with("image/")
+                        });
+                let mut files = Vec::new();
+                for (mime_type, media) in media {
+                    if mime_type.starts_with("video/") {
+                        return Err(refuse(
+                            "model.openai_responses.unsupported_media",
+                            format!(
+                                "tool call {call_id} returned a `{mime_type}` video, and OpenAI \
+                                 Responses takes no video in a tool's output; return a file ID \
+                                 the model can read in a user turn instead"
+                            ),
+                        ));
+                    }
+                    let block = serde_json::to_value(media_content(mime_type, media)?).map_err(
+                        |error| {
+                            AdkError::new(
+                                ErrorComponent::Model,
+                                ErrorCategory::Internal,
+                                "model.openai_responses.build_request",
+                                format!("failed to serialize a tool's file: {error}"),
+                            )
+                            .with_provider("openai-responses")
+                        },
+                    )?;
+                    files.push(block);
+                }
+                let audio: Vec<Value> = audio.into_iter().chain(files).collect();
                 if audio.is_empty() {
                     items.push(InputItem::Item(Item::FunctionCallOutput(
                         FunctionCallOutputItemParam {
@@ -792,16 +839,31 @@ fn build_request(
     }
     let options = RequestOptions::from_request(request)
         .map_err(|error| error.with_provider("openai-responses"))?;
+    // A `data:` URL counts as the bytes its base64 payload decodes to.
+    let decoded = |uri: &str| {
+        uri.strip_prefix("data:")
+            .and_then(|rest| rest.split_once(','))
+            .map_or(0, |(_, payload)| payload.len() / 4 * 3)
+    };
     let audio_bytes = request
         .contents
         .iter()
         .flat_map(|content| &content.parts)
         .flat_map(|part| match part {
             Part::InlineData { mime_type, data, .. } => vec![(mime_type.as_str(), data.len())],
+            Part::FileData { mime_type, file_uri, .. } => {
+                vec![(mime_type.as_str(), decoded(file_uri))]
+            }
             Part::FunctionResponse { function_response, .. } => function_response
                 .inline_data
                 .iter()
                 .map(|data| (data.mime_type.as_str(), data.data.len()))
+                .chain(
+                    function_response
+                        .file_data
+                        .iter()
+                        .map(|file| (file.mime_type.as_str(), decoded(&file.file_uri))),
+                )
                 .collect(),
             _ => Vec::new(),
         })
@@ -1291,6 +1353,12 @@ pub(super) fn request_body(
     built.async_tools.declare(&mut body);
     apply_request_options(&mut body, model, request, &built)?;
     apply_config_changes(&mut body, model, request, defaults, &built)?;
+    let has_tool = |body: &Value, kind: &str| {
+        body.get("tools").and_then(Value::as_array).is_some_and(|tools| {
+            tools.iter().any(|tool| tool.get("type").and_then(Value::as_str) == Some(kind))
+        })
+    };
+    let declared = ["clock", "video_read"].map(|kind| has_tool(&body, kind));
     apply_persistent_reasoning(&mut body, model, request, &built)?;
     let references_video =
         body.get("input").and_then(Value::as_array).is_some_and(|items| {
@@ -1307,6 +1375,26 @@ pub(super) fn request_body(
         {
             tools.push(json!({"type": "video_read", "execution": "server"}));
         }
+    }
+    // `allowed_tools` names declared tools only, and the hosted tool-choice enum lists neither
+    // `clock` nor `video_read`, so a tool ADK adds cannot join a restricted choice.
+    let restricted =
+        body.pointer("/tool_choice/type").and_then(Value::as_str) == Some("allowed_tools");
+    if restricted
+        && let Some(added) = ["clock", "video_read"]
+            .into_iter()
+            .zip(declared)
+            .find(|(kind, declared)| !declared && has_tool(&body, kind))
+            .map(|(kind, _)| kind)
+    {
+        return Err(refuse(
+            "model.openai_responses.tool_choice_unsupported",
+            format!(
+                "the request needs the `{added}` tool, which ADK adds for persistent reasoning or \
+                 a video reference, and ToolChoice::Only cannot name it; leave the tool choice \
+                 unset or set it to auto"
+            ),
+        ));
     }
 
     let policy = built.options.compaction.as_ref();
@@ -1457,9 +1545,12 @@ fn apply_config_changes(
     if !input.iter().any(|item| item.get(ConfigChange::MARKER).is_some()) {
         return Ok(());
     }
-    if truncating
-        || built.capabilities.is_some_and(|row| row.config_change == CapabilitySupport::Unsupported)
-    {
+    // Only GPT-6 and later take `configuration_update`, so a model without a row saying so
+    // (an older model, a deployment name, a gateway ID) gets none.
+    let takes_changes = built.capabilities.is_some_and(|row| {
+        matches!(row.config_change, CapabilitySupport::Supported | CapabilitySupport::Beta)
+    });
+    if truncating || !takes_changes {
         tracing::debug!(
             model.name = model,
             truncation.auto = truncating,
@@ -1597,50 +1688,90 @@ fn apply_request_options(
         reasoning.insert("effort".to_string(), json!(effort));
     }
 
-    let tool_choice = match (own("tool_choice"), &options.tool_choice) {
-        (Some(choice), _) => Some(choice.clone()),
-        (None, Some(choice)) => {
-            let mode = |mode: &str, parameter| {
-                if rejects(parameter) {
-                    return Err(refuse(
-                        "model.openai_responses.tool_choice_unsupported",
-                        format!(
-                            "{model} refuses the tool choice `{mode}`; leave the tool choice \
-                             unset or set it to auto"
-                        ),
-                    ));
-                }
-                Ok(json!(mode))
-            };
-            match choice {
-                ToolChoice::Auto => Some(json!("auto")),
-                ToolChoice::None => Some(mode("none", RequestParameter::ToolChoiceNone)?),
-                ToolChoice::Only(names) if names.is_empty() => {
-                    Some(mode("none", RequestParameter::ToolChoiceNone)?)
-                }
-                ToolChoice::Required => Some(mode("required", RequestParameter::ForcedToolChoice)?),
-                ToolChoice::Only(names) => {
-                    let tools = names
-                        .iter()
-                        .map(|name| allowed_tool(request, name))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    Some(json!({"type": "allowed_tools", "mode": "auto", "tools": tools}))
-                }
-                other => {
-                    tracing::debug!(tool_choice = ?other, "tool choice not mapped; left unset");
-                    None
-                }
-            }
+    // An `extensions["openai"]` value wins over the neutral option, and is checked as the
+    // neutral one would be.
+    let mode = |mode: &str, parameter| {
+        if rejects(parameter) {
+            return Err(refuse(
+                "model.openai_responses.tool_choice_unsupported",
+                format!(
+                    "{model} refuses the tool choice `{mode}`; leave the tool choice unset or \
+                     set it to auto"
+                ),
+            ));
         }
+        Ok(json!(mode))
+    };
+    let tool_choice = match (own("tool_choice"), &options.tool_choice) {
+        (Some(choice), _) => {
+            let forced = match choice {
+                Value::String(text) => match text.as_str() {
+                    "none" => Some(("none", RequestParameter::ToolChoiceNone)),
+                    "required" => Some(("required", RequestParameter::ForcedToolChoice)),
+                    _ => None,
+                },
+                Value::Object(object) => match object.get("type").and_then(Value::as_str) {
+                    Some("allowed_tools") => (object.get("mode").and_then(Value::as_str)
+                        == Some("required"))
+                    .then_some(("required", RequestParameter::ForcedToolChoice)),
+                    Some(_) => Some(("a named tool", RequestParameter::ForcedToolChoice)),
+                    None => None,
+                },
+                _ => None,
+            };
+            if let Some((name, parameter)) = forced {
+                mode(name, parameter)?;
+            }
+            Some(choice.clone())
+        }
+        (None, Some(choice)) => match choice {
+            ToolChoice::Auto => Some(json!("auto")),
+            ToolChoice::None => Some(mode("none", RequestParameter::ToolChoiceNone)?),
+            ToolChoice::Only(names) if names.is_empty() => {
+                Some(mode("none", RequestParameter::ToolChoiceNone)?)
+            }
+            ToolChoice::Required => Some(mode("required", RequestParameter::ForcedToolChoice)?),
+            ToolChoice::Only(names) => {
+                let tools: Vec<Value> = names
+                    .iter()
+                    .map(|name| allowed_tool(request, name))
+                    .collect::<Result<_, _>>()?;
+                Some(json!({"type": "allowed_tools", "mode": "auto", "tools": tools}))
+            }
+            other => {
+                tracing::debug!(tool_choice = ?other, "tool choice not mapped; left unset");
+                None
+            }
+        },
         (None, None) => None,
     };
     if let Some(tool_choice) = tool_choice {
         fields.insert("tool_choice".to_string(), tool_choice);
     }
 
-    match (own("service_tier").filter(|tier| tier.is_string()), options.service_tier) {
+    match (own("service_tier").and_then(Value::as_str), options.service_tier) {
         (Some(tier), _) => {
-            fields.insert("service_tier".to_string(), tier.clone());
+            use adk_core::ServiceTier as Tier;
+            let neutral = match tier {
+                "auto" => Tier::Auto,
+                "default" => Tier::Standard,
+                "priority" | "fast" => Tier::Priority,
+                "ultrafast" => Tier::Ultrafast,
+                "flex" => Tier::Flex,
+                "scale" => Tier::Scale,
+                "batch" => Tier::Batch,
+                other => {
+                    return Err(refuse(
+                        "model.openai_responses.service_tier_unsupported",
+                        format!(
+                            "OpenAI Responses has no service tier `{other}`; use auto, default, \
+                             priority, ultrafast, flex or scale"
+                        ),
+                    ));
+                }
+            };
+            service_tier(model, neutral, built)?;
+            fields.insert("service_tier".to_string(), json!(tier));
         }
         (None, Some(tier)) => {
             fields.insert("service_tier".to_string(), json!(service_tier(model, tier, built)?));
@@ -1649,23 +1780,24 @@ fn apply_request_options(
     }
 
     let cache = options.cache.as_ref();
-    match (own("prompt_cache_key"), cache.and_then(|cache| cache.key.as_ref())) {
-        (Some(key), _) => {
-            fields.insert("prompt_cache_key".to_string(), key.clone());
+    let invalid_key = || {
+        refuse(
+            "model.openai_responses.invalid_prompt_cache_key",
+            format!(
+                "the prompt cache key is not a string of at most {MAX_PROMPT_CACHE_KEY_CHARS} \
+                 characters; use a shorter key, such as a hash of it"
+            ),
+        )
+    };
+    let key = match own("prompt_cache_key") {
+        Some(key) => Some(key.as_str().ok_or_else(invalid_key)?),
+        None => cache.and_then(|cache| cache.key.as_deref()),
+    };
+    if let Some(key) = key {
+        if key.chars().count() > MAX_PROMPT_CACHE_KEY_CHARS {
+            return Err(invalid_key());
         }
-        (None, Some(key)) => {
-            if key.chars().count() > MAX_PROMPT_CACHE_KEY_CHARS {
-                return Err(refuse(
-                    "model.openai_responses.invalid_prompt_cache_key",
-                    format!(
-                        "the prompt cache key has more than {MAX_PROMPT_CACHE_KEY_CHARS} \
-                         characters; use a shorter key, such as a hash of it"
-                    ),
-                ));
-            }
-            fields.insert("prompt_cache_key".to_string(), json!(key));
-        }
-        (None, None) => {}
+        fields.insert("prompt_cache_key".to_string(), json!(key));
     }
     let mut cache_options = serde_json::Map::new();
     if let Some(ttl) = cache.and_then(|cache| cache.ttl).and_then(cache_ttl) {
@@ -1683,33 +1815,41 @@ fn apply_request_options(
             ),
         }
     }
-    match own("prompt_cache_options") {
-        Some(own) => {
-            fields.insert("prompt_cache_options".to_string(), own.clone());
-        }
-        None if !cache_options.is_empty() => {
-            fields.insert("prompt_cache_options".to_string(), Value::Object(cache_options));
-        }
-        None => {}
+    // The extension's options win key by key, so the neutral TTL and diagnostics stay unless
+    // it sets them.
+    if let Some(own) = own("prompt_cache_options") {
+        let Some(own) = own.as_object() else {
+            return Err(refuse(
+                "model.openai_responses.invalid_prompt_cache_options",
+                "extensions[\"openai\"][\"prompt_cache_options\"] is not an object; send \
+                 its fields, such as `ttl`, as an object"
+                    .to_string(),
+            ));
+        };
+        cache_options.extend(own.iter().map(|(key, value)| (key.clone(), value.clone())));
+    }
+    if !cache_options.is_empty() {
+        fields.insert("prompt_cache_options".to_string(), Value::Object(cache_options));
     }
 
-    match (own("safety_identifier"), &options.end_user) {
-        (Some(identifier), _) => {
-            fields.insert("safety_identifier".to_string(), identifier.clone());
+    let invalid_identifier = || {
+        refuse(
+            "model.openai_responses.invalid_safety_identifier",
+            format!(
+                "the safety identifier is not a string of at most {MAX_SAFETY_IDENTIFIER_CHARS} \
+                 characters; derive it with EndUser::hashed"
+            ),
+        )
+    };
+    let identifier = match own("safety_identifier") {
+        Some(identifier) => Some(identifier.as_str().ok_or_else(invalid_identifier)?),
+        None => options.end_user.as_ref().map(|user| user.id.as_str()),
+    };
+    if let Some(identifier) = identifier {
+        if identifier.chars().count() > MAX_SAFETY_IDENTIFIER_CHARS {
+            return Err(invalid_identifier());
         }
-        (None, Some(user)) => {
-            if user.id.chars().count() > MAX_SAFETY_IDENTIFIER_CHARS {
-                return Err(refuse(
-                    "model.openai_responses.invalid_safety_identifier",
-                    format!(
-                        "the end user's identifier has more than {MAX_SAFETY_IDENTIFIER_CHARS} \
-                         characters; derive it with EndUser::hashed"
-                    ),
-                ));
-            }
-            fields.insert("safety_identifier".to_string(), json!(user.id));
-        }
-        (None, None) => {}
+        fields.insert("safety_identifier".to_string(), json!(identifier));
     }
     Ok(())
 }
@@ -1734,7 +1874,17 @@ fn allowed_tool(request: &LlmRequest, name: &str) -> Result<Value, AdkError> {
             json!({"type": kind, "name": native.get("name").and_then(Value::as_str).unwrap_or(name)})
         }
         "mcp" => json!({"type": "mcp", "server_label": native.get("server_label")}),
-        hosted => json!({"type": hosted}),
+        // The documented `allowed_tools` entries are functions, custom tools and MCP servers.
+        hosted => {
+            return Err(refuse(
+                "model.openai_responses.tool_choice_unsupported",
+                format!(
+                    "the tool choice names `{name}`, a hosted `{hosted}` tool, and OpenAI \
+                     documents allowed tools as functions, custom tools and MCP servers only; \
+                     leave it out of ToolChoice::Only"
+                ),
+            ));
+        }
     })
 }
 

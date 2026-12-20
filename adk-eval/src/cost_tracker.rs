@@ -141,6 +141,9 @@ impl CostTracker {
     /// (prompt_tokens / 1000.0) * input_cost_per_1k + (completion_tokens / 1000.0) * output_cost_per_1k
     /// ```
     ///
+    /// A served identifier the table does not list by name, such as a dated snapshot
+    /// (`gpt-6.2-sol-2026-11-20`) or a Vertex `@` version, is priced as the model
+    /// [`PricingCatalog::lookup`](adk_model::pricing::PricingCatalog::lookup) resolves it to.
     /// Returns `None` if the model is not found in the pricing table.
     ///
     /// # Arguments
@@ -154,7 +157,11 @@ impl CostTracker {
         prompt_tokens: u64,
         completion_tokens: u64,
     ) -> Option<f64> {
-        self.pricing.get(model).map(|p| {
+        let resolved = || {
+            let price = adk_model::pricing::PricingCatalog::standard().lookup(None, model)?;
+            self.pricing.get(price.model.as_str())
+        };
+        self.pricing.get(model).or_else(resolved).map(|p| {
             (prompt_tokens as f64 / 1000.0) * p.input_cost_per_1k
                 + (completion_tokens as f64 / 1000.0) * p.output_cost_per_1k
         })
@@ -204,6 +211,15 @@ mod tests {
         let tracker = CostTracker::with_pricing(vec![]);
         let cost = tracker.compute_cost("unknown", 100, 50);
         assert!(cost.is_none());
+    }
+
+    #[test]
+    fn a_dated_snapshot_is_priced_as_its_model() {
+        let tracker = CostTracker::new();
+        let model = tracker.compute_cost("gpt-6.2-sol", 1_000, 1_000).expect("a listed model");
+        assert_eq!(tracker.compute_cost("gpt-6.2-sol-2026-11-20", 1_000, 1_000), Some(model));
+        // A Mistral release suffix names another model, which the catalog does not price.
+        assert_eq!(tracker.compute_cost("mistral-large-2411", 1_000, 1_000), None);
     }
 
     #[test]

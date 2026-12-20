@@ -83,7 +83,8 @@ pub enum AsrEncoding {
     /// 24 kHz PCM.
     Pcm24Khz,
     /// An Ogg Opus stream, sent as it is produced. The client reads how much audio it has
-    /// sent from the granule positions of the Ogg pages.
+    /// sent from the granule positions of the Ogg pages, less the stream's starting position
+    /// and pre-skip (RFC 7845), summed over chained streams.
     OggOpus,
 }
 
@@ -457,7 +458,8 @@ impl MuseRealtimeAsrClient {
     /// acknowledged, then streams `audio` and yields the server's events until the session
     /// closes.
     ///
-    /// `audio` is raw PCM16LE mono at the configured encoding's rate, in chunks of any size.
+    /// `audio` is in the configured encoding — raw PCM16LE mono at its rate, or an Ogg Opus
+    /// stream — in chunks of any size.
     /// When it ends the client sends `endStream` and reads the trailing events until the
     /// server closes the session. Dropping the returned stream stops sending, closes the
     /// socket and releases `audio`.
@@ -761,14 +763,40 @@ impl Drop for SessionMeter {
 
 /// How much audio an Ogg Opus stream holds so far, read from its pages' granule positions —
 /// 48 kHz samples for Opus (RFC 7845) — as the stream arrives in chunks of any size.
+///
+/// A stream may start at any granule position, and its first `pre_skip` samples are not
+/// played, so each chained stream counts from the start its first audio page states. Bytes
+/// that do not begin a page are skipped until the next `OggS` capture pattern.
 #[derive(Debug, Default)]
 struct OggClock {
     /// The header of the page being read: 27 fixed bytes, then the segment table.
     header: Vec<u8>,
-    /// Body bytes of the current page still to skip.
+    /// Body bytes of the current page still to read.
     body: usize,
-    /// The end of the latest page that completes a packet, in milliseconds.
-    end_ms: u64,
+    /// The current page's header and body, kept while its chained stream's start is unknown.
+    page: Option<(Vec<u8>, Vec<u8>)>,
+    /// The chained stream being read.
+    link: OggLink,
+    /// Audio of the earlier chained streams, in milliseconds.
+    done_ms: u64,
+}
+
+/// One chained Ogg Opus stream, in 48 kHz samples.
+#[derive(Debug, Default)]
+struct OggLink {
+    /// Samples the decoder drops at the start, from `OpusHead`.
+    pre_skip: u64,
+    /// Granule position the audio starts at, once the first audio page is read.
+    start: Option<u64>,
+    /// Granule position of the latest page that completes a packet.
+    end: u64,
+}
+
+impl OggLink {
+    fn millis(&self) -> u64 {
+        self.start
+            .map_or(0, |start| self.end.saturating_sub(start).saturating_sub(self.pre_skip) / 48)
+    }
 }
 
 impl OggClock {
@@ -776,31 +804,105 @@ impl OggClock {
     fn feed(&mut self, mut bytes: &[u8]) -> u64 {
         while !bytes.is_empty() {
             if self.body > 0 {
-                let skipped = self.body.min(bytes.len());
-                self.body -= skipped;
-                bytes = &bytes[skipped..];
+                let taken = self.body.min(bytes.len());
+                if let Some((_, body)) = &mut self.page {
+                    body.extend_from_slice(&bytes[..taken]);
+                }
+                self.body -= taken;
+                bytes = &bytes[taken..];
+                if self.body == 0
+                    && let Some((header, body)) = self.page.take()
+                {
+                    self.read_page(&header, &body);
+                }
                 continue;
             }
             let wanted = self.header.get(26).map_or(27, |segments| 27 + usize::from(*segments));
             let taken = (wanted - self.header.len()).min(bytes.len());
             self.header.extend_from_slice(&bytes[..taken]);
             bytes = &bytes[taken..];
+            // Re-sync on the capture pattern after bytes that do not begin a page.
+            while !self.header.is_empty()
+                && !b"OggS".starts_with(&self.header[..self.header.len().min(4)])
+            {
+                self.header.remove(0);
+            }
             let Some(segments) = self.header.get(26) else { continue };
             if self.header.len() < 27 + usize::from(*segments) {
                 continue;
             }
-            if self.header.starts_with(b"OggS") {
-                let granule = self.header[6..14].try_into().map_or(u64::MAX, u64::from_le_bytes);
-                // All ones marks a page on which no packet ends.
-                if granule != u64::MAX {
-                    self.end_ms = self.end_ms.max(granule / 48);
+            let header = std::mem::take(&mut self.header);
+            self.body = header[27..].iter().map(|size| usize::from(*size)).sum();
+            let granule = header[6..14].try_into().map_or(u64::MAX, u64::from_le_bytes);
+            // A page that begins a stream, or the first audio page, is read whole; the others
+            // need only their granule position.
+            let begins_stream = header[5] & 0x02 != 0;
+            if begins_stream || (self.link.start.is_none() && granule != 0) {
+                if self.body == 0 {
+                    self.read_page(&header, &[]);
+                } else {
+                    self.page = Some((header, Vec::with_capacity(self.body)));
+                }
+            } else if granule != u64::MAX {
+                self.link.end = self.link.end.max(granule);
+            }
+        }
+        self.done_ms + self.link.millis()
+    }
+
+    /// Reads a page kept whole: an `OpusHead` begins a chained stream, and the first audio
+    /// page states where its audio starts.
+    fn read_page(&mut self, header: &[u8], body: &[u8]) {
+        let granule = header[6..14].try_into().map_or(u64::MAX, u64::from_le_bytes);
+        if body.starts_with(b"OpusHead") {
+            self.done_ms += self.link.millis();
+            let pre_skip =
+                body.get(10..12).map_or(0, |bytes| u16::from_le_bytes([bytes[0], bytes[1]]));
+            self.link = OggLink { pre_skip: u64::from(pre_skip), ..OggLink::default() };
+            return;
+        }
+        // All ones marks a page on which no packet ends; zero, a header page.
+        if granule == u64::MAX || granule == 0 {
+            return;
+        }
+        if self.link.start.is_none() {
+            // A packet ends at each segment under 255 bytes; one carried over from the
+            // previous page has its first byte there, so it is not counted.
+            let mut samples = 0_u64;
+            let mut packet = 0_usize;
+            let mut offset = 0_usize;
+            let mut carried = header[5] & 0x01 != 0;
+            for size in header[27..].iter().map(|size| usize::from(*size)) {
+                offset += size;
+                if size < 255 {
+                    if !carried {
+                        samples += body.get(packet..offset).map_or(0, opus_samples);
+                    }
+                    carried = false;
+                    packet = offset;
                 }
             }
-            self.body = self.header[27..].iter().map(|size| usize::from(*size)).sum();
-            self.header.clear();
+            self.link.start = Some(granule.saturating_sub(samples));
         }
-        self.end_ms
+        self.link.end = self.link.end.max(granule);
     }
+}
+
+/// The 48 kHz samples an Opus packet holds, from its TOC byte (RFC 6716 §3.1).
+fn opus_samples(packet: &[u8]) -> u64 {
+    let Some(&toc) = packet.first() else { return 0 };
+    let config = usize::from(toc >> 3);
+    let frame: u64 = match config {
+        0..=11 => [480, 960, 1_920, 2_880][config % 4],
+        12..=15 => [480, 960][config % 2],
+        _ => [120, 240, 480, 960][config % 4],
+    };
+    let frames = match toc & 0x03 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => packet.get(1).map_or(0, |count| u64::from(count & 0x3F)),
+    };
+    frame * frames
 }
 
 /// Aborts a spawned task when dropped.
@@ -903,28 +1005,47 @@ fn read_error(error: &tungstenite::Error) -> AdkError {
 mod tests {
     use super::*;
 
-    /// One Ogg page ending at `granule` with a body of `body` bytes.
-    fn page(granule: u64, body: usize) -> Vec<u8> {
-        let segments: Vec<u8> = (0..body.div_ceil(255))
-            .map(|index| u8::try_from((body - index * 255).min(255)).unwrap())
-            .collect();
+    /// One Ogg page with header flags `flags`, ending at `granule`, holding `packets`.
+    fn page(flags: u8, granule: u64, packets: &[Vec<u8>]) -> Vec<u8> {
+        let mut segments = Vec::new();
+        for packet in packets {
+            segments.extend(std::iter::repeat_n(255_u8, packet.len() / 255));
+            segments.push(u8::try_from(packet.len() % 255).unwrap());
+        }
         let mut page = b"OggS".to_vec();
-        page.extend([0, 0]);
+        page.extend([0, flags]);
         page.extend(granule.to_le_bytes());
         page.extend([0; 12]);
         page.push(u8::try_from(segments.len()).unwrap());
         page.extend(&segments);
-        page.extend(vec![0xAB; body]);
+        page.extend(packets.concat());
         page
+    }
+
+    /// The two header pages of an Opus stream that drops `pre_skip` samples.
+    fn headers(pre_skip: u16) -> Vec<u8> {
+        let mut head = b"OpusHead".to_vec();
+        head.extend([1, 1]);
+        head.extend(pre_skip.to_le_bytes());
+        head.extend(48_000_u32.to_le_bytes());
+        head.extend([0, 0, 0]);
+        [page(0x02, 0, &[head]), page(0, 0, &[b"OpusTags".to_vec()])].concat()
+    }
+
+    /// A 20 ms CELT packet: TOC configuration 31, one frame.
+    fn packet() -> Vec<u8> {
+        let mut packet = vec![31 << 3];
+        packet.extend([0xAB; 299]);
+        packet
     }
 
     #[test]
     fn the_ogg_clock_reads_granule_positions_across_any_chunking() {
-        // Two header pages, then 20 ms Opus pages; a page with no packet end in between.
-        let mut stream = [page(0, 19), page(0, 60)].concat();
+        // A page with no packet end sits between 20 ms pages; the last page ends at 1 s.
+        let mut stream = headers(0);
         let mut ends = Vec::new();
-        for (index, granule) in [960_u64, 1_920, u64::MAX, 48_000].into_iter().enumerate() {
-            stream.extend(page(granule, 300 + index * 7));
+        for granule in [960_u64, 1_920, u64::MAX, 48_000] {
+            stream.extend(page(0, granule, &[packet()]));
             ends.push(stream.len());
         }
         for chunk in [1, 2, 7, 27, 28, 300, stream.len()] {
@@ -939,5 +1060,41 @@ mod tests {
         assert_eq!(clock.feed(&stream[..ends[0]]), 20);
         assert_eq!(clock.feed(&stream[ends[0]..ends[2]]), 40);
         assert_eq!(clock.feed(&stream[ends[2]..]), 1_000);
+    }
+
+    #[test]
+    fn a_resumed_stream_counts_from_its_first_page_less_pre_skip() {
+        // A capture resumed an hour in: the granule positions start far from zero.
+        let base = 48_000 * 3_600;
+        let mut stream = headers(312);
+        for page_index in 1..=3 {
+            stream.extend(page(0, base + 960 * page_index, &[packet()]));
+        }
+        for chunk in [1, 5, 64, stream.len()] {
+            let mut clock = OggClock::default();
+            let mut read = 0;
+            for piece in stream.chunks(chunk) {
+                read = clock.feed(piece);
+            }
+            // 60 ms of audio less the 312 samples (6.5 ms) the decoder drops.
+            assert_eq!(read, (3 * 960 - 312) / 48, "chunks of {chunk}");
+        }
+    }
+
+    #[test]
+    fn chained_streams_add_up_and_stray_bytes_are_skipped() {
+        let mut stream = Vec::new();
+        for _ in 0..2 {
+            stream.extend(headers(0));
+            for page_index in 1..=50 {
+                stream.extend(page(0, 960 * page_index, &[packet()]));
+                if page_index == 25 {
+                    // Bytes that begin no page, as from a damaged capture.
+                    stream.extend(b"garbage Ogg data");
+                }
+            }
+        }
+        let mut clock = OggClock::default();
+        assert_eq!(clock.feed(&stream), 2_000);
     }
 }

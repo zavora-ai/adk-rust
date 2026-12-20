@@ -66,10 +66,7 @@ pub(super) fn tool_choice(
         Some(ToolChoice::None) => none(),
         Some(ToolChoice::Only(names)) if names.is_empty() => none(),
         Some(ToolChoice::Required) => {
-            // Fable 5.1 has no capability row; Anthropic documents the same 400 for it.
-            let forced_refused = row_rejects(model, RequestParameter::ForcedToolChoice)
-                || super::client::claude_id(model).starts_with("claude-fable-5-1");
-            if forced_refused {
+            if row_rejects(model, RequestParameter::ForcedToolChoice) {
                 return Err(refuse(
                     TOOL_CHOICE_UNSUPPORTED,
                     format!(

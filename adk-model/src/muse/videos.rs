@@ -10,11 +10,19 @@
 //! | [`MuseVideosClient::generate`] | `create`, then `wait` |
 //!
 //! A video is 4 to 30 seconds of 720p with audio, billed at $0.08 per second of the requested
-//! duration. `create` runs under the current run's meter ([`adk_core::meter_usage`]): the spend
-//! hold covers the requested duration (10 seconds when unset, 30 for `auto`), and an accepted
-//! job commits it. Input video is billed at the same rate but its length is not known before
-//! sending, so it is not metered. A failed video whose `error` carries `block_reasons` is a
-//! content-policy block, [`AdkError::policy_stop`], which is never retried.
+//! duration plus $0.08 per second of input video. `create` runs under the current run's meter
+//! ([`adk_core::meter_usage`]): the spend hold covers the requested duration (10 seconds when
+//! unset, 30 for `auto`) and the reference videos' length, and an accepted job commits both.
+//! The reference videos' length is the one declared with
+//! [`VideoRequest::with_reference_video_seconds`], else 30 seconds for each reference to a video
+//! Muse generated (the longest it makes); a reference video by URL or file ID of undeclared
+//! length leaves the cost unknown, so a cost cap refuses the request. A failed video whose
+//! `error` carries `block_reasons` is a content-policy block, [`AdkError::policy_stop`], which is
+//! never retried.
+//!
+//! Once a creation has been sent, a lost or unreadable answer still commits the hold: the job
+//! may exist and bill, so the error carries the call's receipt under
+//! `details.metadata["receipts"]` and is not retryable.
 //!
 //! Every request has a total timeout: 60 seconds, and 10 minutes for downloading content.
 
@@ -50,6 +58,8 @@ const DURATION_SECONDS: std::ops::RangeInclusive<u32> = 4..=30;
 /// The duration billed when a request sets none, and the bound held for `auto`.
 const DEFAULT_DURATION_SECONDS: u32 = 10;
 const AUTO_DURATION_BOUND_SECONDS: u32 = 30;
+/// The longest video Muse generates, so the most a reference to one can bill.
+const MAX_GENERATED_SECONDS: u32 = 30;
 
 /// The length of a Video 2 video.
 ///
@@ -150,6 +160,11 @@ pub struct VideoRequest {
     pub reference_images: Vec<MuseMediaReference>,
     /// Up to 5 reference videos: URLs, Files API IDs or IDs of generated videos.
     pub reference_videos: Vec<MuseMediaReference>,
+    /// The reference videos' total length in seconds, for the spend hold and the receipt:
+    /// Meta bills input video at $0.08 per second, and its length cannot be read before
+    /// sending. `None` holds 30 seconds for each reference to a generated video, and leaves
+    /// the cost unknown for any other reference video.
+    pub reference_video_seconds: Option<u32>,
     /// Up to 5 reference audio clips of at most 128 MiB: URLs or Files API IDs.
     pub reference_audios: Vec<MuseMediaReference>,
     /// The length; 10 seconds when unset.
@@ -175,8 +190,31 @@ impl VideoRequest {
     }
 
     /// Adds a reference video, which the prompt names `@Video<n>`.
+    ///
+    /// Meta bills each second of a reference video. Declare their total length with
+    /// [`with_reference_video_seconds`](Self::with_reference_video_seconds) for a URL or file
+    /// ID, or a cost cap refuses the request.
     pub fn with_reference_video(mut self, video: MuseMediaReference) -> Self {
         self.reference_videos.push(video);
+        self
+    }
+
+    /// Declares the reference videos' total length in seconds, which the spend hold and the
+    /// receipt bill at $0.08 per second beside the generated duration.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_model::muse::{MuseMediaReference, VideoDuration, VideoRequest};
+    ///
+    /// let request = VideoRequest::new("@Video1 in watercolour")
+    ///     .with_reference_video(MuseMediaReference::url("https://example.com/clip.mp4"))
+    ///     .with_reference_video_seconds(12)
+    ///     .with_duration(VideoDuration::Seconds(8));
+    /// assert_eq!(request.reference_video_seconds, Some(12));
+    /// ```
+    pub fn with_reference_video_seconds(mut self, seconds: u32) -> Self {
+        self.reference_video_seconds = Some(seconds);
         self
     }
 
@@ -217,6 +255,18 @@ impl VideoRequest {
             Some(VideoDuration::Auto) => AUTO_DURATION_BOUND_SECONDS,
             None => DEFAULT_DURATION_SECONDS,
         }
+    }
+
+    /// The input video seconds billed: the declared length, else 30 for each reference to a
+    /// generated video; `None` when a reference video by URL or file ID has no declared length.
+    fn input_video_seconds(&self) -> Option<u32> {
+        if let Some(seconds) = self.reference_video_seconds {
+            return Some(seconds);
+        }
+        self.reference_videos.iter().try_fold(0u32, |seconds, reference| match reference {
+            MuseMediaReference::VideoId(_) => Some(seconds.saturating_add(MAX_GENERATED_SECONDS)),
+            MuseMediaReference::Url(_) | MuseMediaReference::FileId(_) => None,
+        })
     }
 }
 
@@ -436,9 +486,12 @@ impl MuseVideosClient {
     /// Before sending, `model.muse.invalid_video_request` for a prompt over 32,000 characters,
     /// too many references, a video ID outside the reference videos, or a duration outside 4
     /// to 30 seconds, and `model.muse.invalid_safety_identifier` for an end user Meta does not
-    /// accept; the current run's refusal (spend limit, budget); then the API error
-    /// (`model.muse.api_error`), or `model.muse.unreadable_response` with the call's receipt
-    /// when an accepted job's answer cannot be read.
+    /// accept; the current run's refusal (spend limit, budget), which under a cost cap includes
+    /// a reference video by URL or file ID whose length was not declared
+    /// ([`VideoRequest::with_reference_video_seconds`]); then the API error
+    /// (`model.muse.api_error`); and with the call's receipt, `model.muse.unreadable_response`
+    /// when an accepted job's answer cannot be read, or `model.muse.request` (not retryable)
+    /// when the request was sent and its answer lost.
     pub async fn create(&self, request: VideoRequest) -> Result<MuseVideo, AdkError> {
         self.create_with_receipt(request).await.map(|(video, _)| video)
     }
@@ -536,13 +589,23 @@ impl MuseVideosClient {
         request: VideoRequest,
     ) -> Result<(MuseVideo, Receipt), AdkError> {
         let body = self.video_body(&request)?;
-        let billed = UsageVector::new()
-            .with(UsageUnit::VideoMillis, u64::from(request.billed_seconds()) * 1_000);
-        let cost = PricingCatalog::standard().unit_cost_micro_usd(
-            Some("muse"),
-            &self.config.model,
-            &billed,
-        );
+        let input_seconds = request.input_video_seconds();
+        let seconds = request.billed_seconds().saturating_add(input_seconds.unwrap_or(0));
+        let billed = UsageVector::new().with(UsageUnit::VideoMillis, u64::from(seconds) * 1_000);
+        // Input video of unknown length leaves the cost unknown, which a cost cap refuses.
+        let cost = input_seconds.and_then(|_| {
+            PricingCatalog::standard().unit_cost_micro_usd(
+                Some("muse"),
+                &self.config.model,
+                &billed,
+            )
+        });
+        if input_seconds.is_none() {
+            tracing::debug!(
+                gen_ai.request.model = %self.config.model,
+                "muse video reference length undeclared; cost unknown"
+            );
+        }
         let mut call = UsageCall::new("muse", self.config.model.clone()).with_units(billed.clone());
         let mut usage = MeteredUsage::new(billed);
         if let Some(cost) = cost {
@@ -551,20 +614,26 @@ impl MuseVideosClient {
         }
         let url = format!("{}/videos", self.base());
         adk_core::meter_usage(call, async {
-            let response = self
+            let receipt = media::receipt(&self.config.model, &usage);
+            let sent = self
                 .client
                 .post(&url)
                 .header("Authorization", format!("Bearer {}", self.config.api_key))
                 .json(&body)
                 .send()
-                .await
-                .map_err(|error| media::transport_error("videos", &error))?;
-            let text = media::read_text(response, "videos").await?;
+                .await;
+            // A connection that never opened or a refused job releases the hold.
+            let text = match media::read_posted(sent, "videos").await? {
+                media::Posted::Answer(text) => text,
+                media::Posted::Lost(error) => {
+                    let error = media::with_receipt(error, &receipt);
+                    return Ok((Err(error), usage.with_receipt(receipt)));
+                }
+            };
             // The job was accepted, so it is billed whether or not its answer can be read.
-            let mut receipt = media::receipt(&self.config.model, &usage);
             Ok(match serde_json::from_str::<MuseVideo>(&text) {
                 Ok(video) => {
-                    receipt = receipt.with_request_id(video.id.clone());
+                    let receipt = receipt.with_request_id(video.id.clone());
                     (Ok((video, receipt.clone())), usage.with_receipt(receipt))
                 }
                 Err(error) => {

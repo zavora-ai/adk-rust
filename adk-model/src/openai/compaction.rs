@@ -129,6 +129,17 @@ impl OpenAIResponsesClient {
             parse_error(format!("failed to read the compaction response body: {e}"))
         })?;
         if !status.is_success() {
+            // A safety stop (`misalignment_policy_violation`, `cyber_policy`) is final here too.
+            let body = serde_json::from_str::<Value>(&text).ok();
+            let error = body.as_ref().and_then(|body| body.get("error"));
+            if let Some(policy) = ["code", "type"]
+                .into_iter()
+                .filter_map(|key| error?.get(key)?.as_str())
+                .find(|code| super::responses_client::wire::POLICY_STOP_CODES.contains(code))
+            {
+                return Err(super::responses_client::wire::policy_stop(policy)
+                    .with_upstream_status(status.as_u16()));
+            }
             let excerpt = adk_core::upstream_excerpt(&text);
             let code = if status == reqwest::StatusCode::NOT_FOUND {
                 "model.openai_responses.compaction_not_found"

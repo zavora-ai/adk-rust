@@ -923,11 +923,15 @@ fn mistral_reasoning_effort(
     };
     let level = match requested {
         None => level,
-        Some(_) if crate::catalog::capabilities("mistral", model).is_none() => {
+        // A model whose row documents no levels (Mistral 5) is sent none.
+        Some(_)
+            if crate::catalog::capabilities("mistral", model)
+                .is_none_or(|row| row.effort_levels.is_empty()) =>
+        {
             tracing::debug!(
                 model.name = model,
                 effort = %level,
-                "mistral model has no capability row; the request's effort is ignored"
+                "mistral model documents no effort levels; the request's effort is ignored"
             );
             return Ok(configured);
         }
@@ -2282,9 +2286,15 @@ mod tests {
         // Small 4 takes none and high, so medium is clamped to the nearest, high.
         let body = body_in(ChatDialect::Mistral, "mistral-small-latest", config.clone()).unwrap();
         assert_eq!(body["reasoning_effort"], "high");
-        // Mistral 5 documents no levels and has no row, so the request's effort is not sent.
-        let body = body_in(ChatDialect::Mistral, "mistral-5-nano", config).unwrap();
+        // Mistral 5 documents no levels, so the request's effort is not sent.
+        let body = body_in(ChatDialect::Mistral, "mistral-5-nano", config.clone()).unwrap();
         assert!(body.get("reasoning_effort").is_none());
+        // GLM 5.3 takes low, high and max; low and high are equally near medium, and the
+        // higher wins.
+        for model in ["zai-glm-5-3", "zai-glm-latest", "zai-glm-5-3-flash"] {
+            let body = body_in(ChatDialect::Mistral, model, config.clone()).unwrap();
+            assert_eq!(body["reasoning_effort"], "high", "{model}");
+        }
     }
 
     fn mistral_body(
