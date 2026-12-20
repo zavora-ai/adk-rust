@@ -41,9 +41,9 @@ use serde_json::{Value, json};
 const RULES_FILE: &str = ".adk/vision.toml";
 /// What the CLI keeps, relative to the project.
 const STATE_DIR: &str = ".adk/vision";
-/// The default model of each describing backend.
-const CLAUDE_MODEL: &str = "claude-haiku-5-5";
-const GEMINI_MODEL: &str = "gemini-3.7-flash";
+/// The default model of each describing backend: each provider's economy model.
+const CLAUDE_MODEL: &str = adk_model::catalog::ANTHROPIC_ECONOMY;
+const GEMINI_MODEL: &str = adk_model::catalog::GEMINI_ECONOMY;
 const NIM_VLM_MODEL: &str = "nvidia/nemotron-3.5-super-vl-120b-a12b";
 /// The detectors the face redactor runs (spec 3.7 Q3): YuNet for faces, RF-DETR Nano for
 /// each person YuNet finds no face for.
@@ -261,7 +261,7 @@ pub enum RunTask {
         /// The question
         #[arg(long, default_value = "Describe this image.")]
         question: String,
-        /// The model (default: `claude-haiku-5-5`, `gemini-3.7-flash`, or
+        /// The model (default: `claude-haiku-5-5`, `gemini-3.5-flash-lite`, or
         /// `nvidia/nemotron-3.5-super-vl-120b-a12b`)
         #[arg(long)]
         model: Option<String>,
@@ -1685,6 +1685,20 @@ mod tests {
     use adk_vision::EgressAction;
 
     use super::*;
+
+    /// The describers default to the catalog's economy models, and `--help` names them.
+    #[test]
+    fn describe_defaults_to_the_economy_models_its_help_names() {
+        use clap::Subcommand;
+        let command = RunTask::augment_subcommands(clap::Command::new("run"));
+        let describe = command.find_subcommand("describe").unwrap();
+        let model = describe.get_arguments().find(|arg| arg.get_id() == "model").unwrap();
+        let help = model.get_help().unwrap().to_string();
+        for default in [CLAUDE_MODEL, GEMINI_MODEL] {
+            assert!(help.contains(&format!("`{default}`")), "{help}");
+        }
+        assert_eq!(GEMINI_MODEL, "gemini-3.5-flash-lite");
+    }
 
     #[test]
     fn rules_allow_and_redact_nothing_until_the_file_restricts_them() {

@@ -12,6 +12,7 @@
 //! | `usage` | the provider's echo ([`ProviderEcho::usage`]), otherwise [`ModalityUsage::from`] the response's `UsageMetadata` |
 //! | `cost_micro_usd` | `UsageMetadata::cost`, in micro-USD; `None` when the response reports none |
 //! | `request_id` | the provider's echo ([`ProviderEcho::request_id`]) |
+//! | `cache_diagnostics` | the provider's echo ([`ProviderEcho::cache_diagnostics`]), when the request asked for them ([`CachePolicy::diagnostics`](crate::CachePolicy::diagnostics)) and the provider reported them |
 //! | `input_digest` | [`Receipt::digest_request`], computed before the request is sent |
 //! | `acting_agent` | the agent the call was made for ([`ModelCallScope::for_run`](crate::ModelCallScope::for_run)) |
 //!
@@ -168,6 +169,12 @@ pub struct Receipt {
     /// The provider's identifier of the request: a request-id header or a response id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// The provider's prompt-cache diagnostics, as it reported them, such as OpenAI's
+    /// `prompt_cache_diagnostics` (`cache_hit`, or `cache_miss` with its reason). `None` when
+    /// the request asked for none or the provider reported none; a receipt stored without the
+    /// field loads with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_diagnostics: Option<Value>,
     /// `sha256:<hex>` over the canonical request body, media included
     /// ([`Receipt::digest_request`]). Empty only on a receipt the scope built for a call billed
     /// in units whose client attached none, since the scope never sees that call's input.
@@ -199,6 +206,7 @@ impl Receipt {
             usage: ModalityUsage::default(),
             cost_micro_usd: None,
             request_id: None,
+            cache_diagnostics: None,
             input_digest: input_digest.into(),
             acting_agent: None,
             at: Utc::now(),
@@ -241,6 +249,12 @@ impl Receipt {
         self
     }
 
+    /// Sets the provider's prompt-cache diagnostics.
+    pub fn with_cache_diagnostics(mut self, diagnostics: Value) -> Self {
+        self.cache_diagnostics = Some(diagnostics);
+        self
+    }
+
     /// Sets the agent the call was made for.
     pub fn with_acting_agent(mut self, agent: AgentId) -> Self {
         self.acting_agent = Some(agent);
@@ -261,6 +275,7 @@ impl Receipt {
         self.tier_served = call.tier_served.or(self.tier_served.take());
         self.provider = call.provider.or(self.provider.take());
         self.request_id = call.request_id.or(self.request_id.take());
+        self.cache_diagnostics = call.cache_diagnostics.or(self.cache_diagnostics.take());
         self.cost_micro_usd = match (self.cost_micro_usd, call.cost_micro_usd) {
             (None, None) => None,
             (total, cost) => Some(total.unwrap_or(0).saturating_add(cost.unwrap_or(0))),
@@ -644,7 +659,7 @@ impl From<&UsageMetadata> for ModalityUsage {
 }
 
 /// What a provider reported about a call that [`LlmResponse`] has no field for: the model and
-/// tier it served, its request id, and usage by modality.
+/// tier it served, its request id, usage by modality, and prompt-cache diagnostics.
 ///
 /// A model client records it on a response with [`attach`](Self::attach), at
 /// `provider_metadata["adk"]["echo"]`; the metering scope reads it into the call's
@@ -682,6 +697,9 @@ pub struct ProviderEcho {
     /// Usage by modality, when the provider reports it in more detail than `UsageMetadata`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ModalityUsage>,
+    /// The provider's prompt-cache diagnostics, as it reported them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_diagnostics: Option<Value>,
 }
 
 impl ProviderEcho {
@@ -714,6 +732,12 @@ impl ProviderEcho {
     /// Sets usage by modality.
     pub fn with_usage(mut self, usage: ModalityUsage) -> Self {
         self.usage = Some(usage);
+        self
+    }
+
+    /// Sets the provider's prompt-cache diagnostics.
+    pub fn with_cache_diagnostics(mut self, diagnostics: Value) -> Self {
+        self.cache_diagnostics = Some(diagnostics);
         self
     }
 
@@ -892,6 +916,7 @@ impl ReceiptDraft {
             current.service_tier = echo.service_tier.or(current.service_tier.take());
             current.request_id = echo.request_id.or(current.request_id.take());
             current.usage = echo.usage.or(current.usage.take());
+            current.cache_diagnostics = echo.cache_diagnostics.or(current.cache_diagnostics.take());
         }
     }
 
@@ -921,6 +946,7 @@ impl ReceiptDraft {
         receipt.tier_served = echo.service_tier;
         receipt.provider = provider;
         receipt.request_id = echo.request_id;
+        receipt.cache_diagnostics = echo.cache_diagnostics;
         receipt.usage = echo
             .usage
             .unwrap_or_else(|| usage.as_ref().map(ModalityUsage::from).unwrap_or_default());
@@ -1018,9 +1044,15 @@ mod tests {
         receipt.id = "rcpt-2".to_string();
         let value = serde_json::to_value(&receipt).unwrap();
         let object = value.as_object().unwrap();
-        for absent in
-            ["servedModel", "tierServed", "provider", "costMicroUsd", "requestId", "actingAgent"]
-        {
+        for absent in [
+            "servedModel",
+            "tierServed",
+            "provider",
+            "costMicroUsd",
+            "requestId",
+            "cacheDiagnostics",
+            "actingAgent",
+        ] {
             assert!(!object.contains_key(absent), "{absent} should be omitted");
         }
 
@@ -1277,6 +1309,46 @@ mod tests {
         let mut draft = ReceiptDraft::new("m".to_string(), String::new(), None, Vec::new());
         draft.observe(&response);
         assert_eq!(draft.finish().unwrap().usage, split);
+    }
+
+    /// Wave A review A-CORE-1: the cache diagnostics a request asked for reach its receipt,
+    /// and a later response without them keeps the earlier ones.
+    #[test]
+    fn echoed_cache_diagnostics_reach_the_receipt() {
+        let diagnostics = json!({"type": "cache_miss", "reason": "tools_changed"});
+        let mut first = LlmResponse { partial: true, ..Default::default() };
+        ProviderEcho::new()
+            .with_cache_diagnostics(diagnostics.clone())
+            .attach(&mut first.provider_metadata);
+        let mut last = LlmResponse { usage_metadata: Some(usage(10, 2)), ..Default::default() };
+        ProviderEcho::new().with_request_id("resp_2").attach(&mut last.provider_metadata);
+        let mut draft = ReceiptDraft::new("m".to_string(), String::new(), None, Vec::new());
+        draft.observe(&first);
+        draft.observe(&last);
+        let receipt = draft.finish().unwrap();
+        assert_eq!(
+            (receipt.cache_diagnostics, receipt.request_id.as_deref()),
+            (Some(diagnostics), Some("resp_2"))
+        );
+    }
+
+    /// A receipt stored before `cacheDiagnostics` existed still loads, and one with them
+    /// round-trips.
+    #[test]
+    fn a_receipt_stored_without_cache_diagnostics_still_loads() {
+        let stored = json!({
+            "id": "rcpt-old",
+            "requestedModel": "gpt-6.2-sol",
+            "inputDigest": "sha256:00",
+            "at": "2026-12-18T09:30:00Z",
+        });
+        let receipt = serde_json::from_value::<Receipt>(stored).unwrap();
+        assert_eq!(receipt.cache_diagnostics, None);
+
+        let receipt = receipt.with_cache_diagnostics(json!({"type": "cache_hit"}));
+        let value = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(value["cacheDiagnostics"], json!({"type": "cache_hit"}));
+        assert_eq!(serde_json::from_value::<Receipt>(value).unwrap(), receipt);
     }
 
     #[tokio::test]

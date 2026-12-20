@@ -36,8 +36,8 @@ public item goes away; features are held to the same standard even though
 ### Why not 25
 
 An earlier estimate of 143 → 25 was wrong, and the resolver is what shows why.
-**24 features are choose-one selectors** — twelve LLM providers, thirteen
-database backends minus the default, six realtime transports. They are
+**27 features are choose-one selectors** — eleven LLM provider clients and
+transports, ten database backends, five realtime transports and `auth-bridge`. They are
 semantically exclusive: `features = ["gemini", "postgres-session"]` is a
 different build from either alone. Collapsing them into one bundle per axis
 would change what a manifest means, not just how long the list is. The

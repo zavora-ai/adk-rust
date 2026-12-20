@@ -57,9 +57,9 @@
 //!
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let model = GeminiModel::new(std::env::var("GOOGLE_API_KEY")?, "gemini-3.8-flash")?;
+//! let model = GeminiModel::new(std::env::var("GOOGLE_API_KEY")?, "gemini-helium")?;
 //! let request = LlmRequest::new(
-//!     "gemini-3.8-flash",
+//!     "gemini-helium",
 //!     vec![Content::new("user").with_text("Name one planet in a short sentence.")],
 //! );
 //!

@@ -63,7 +63,9 @@ pub enum EffectClass {
 
 impl EffectClass {
     /// Every class, lowest gravity first.
-    pub const ALL: [EffectClass; 10] = [
+    ///
+    /// A slice, not an array, so a class added in a minor release does not change its type.
+    pub const ALL: &'static [EffectClass] = &[
         Self::Read,
         Self::WriteLocal,
         Self::Execute,
@@ -189,7 +191,8 @@ impl fmt::Display for EffectClass {
 
 /// The error of parsing an [`EffectClass`] from a name no class has.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("unknown effect class `{text}`; use one of {}", EffectClass::ALL.map(EffectClass::as_str).join(", "))]
+#[error("unknown effect class `{text}`; use one of {}", EffectClass::ALL.iter().map(|class| class.as_str()).collect::<Vec<_>>().join(", "))]
+#[non_exhaustive]
 pub struct UnknownEffectClass {
     /// The text that named no class.
     pub text: String,
@@ -213,7 +216,8 @@ impl FromStr for EffectClass {
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let normalized = text.trim().to_ascii_lowercase().replace('-', "_");
         Self::ALL
-            .into_iter()
+            .iter()
+            .copied()
             .find(|class| class.as_str() == normalized)
             .ok_or_else(|| UnknownEffectClass { text: text.to_string() })
     }
@@ -227,7 +231,7 @@ mod tests {
 
     #[test]
     fn names_round_trip_and_serde_matches_them() {
-        for class in EffectClass::ALL {
+        for &class in EffectClass::ALL {
             assert_eq!(class.as_str().parse::<EffectClass>().unwrap(), class);
             assert_eq!(serde_json::to_value(class).unwrap(), class.as_str());
         }
@@ -244,10 +248,22 @@ mod tests {
         assert_eq!(EffectClass::ALL.iter().min(), Some(&EffectClass::Read));
     }
 
+    /// `ALL` is a slice, so adding a class keeps its type (wave A review A-CORE-6).
+    #[test]
+    fn all_is_a_slice_whose_type_does_not_name_the_class_count() {
+        let all: &'static [EffectClass] = EffectClass::ALL;
+        assert_eq!(all.len(), 10);
+        let error = "teleport".parse::<EffectClass>().unwrap_err();
+        assert_eq!(error.text, "teleport");
+        for class in all {
+            assert!(error.to_string().contains(class.as_str()), "{error}");
+        }
+    }
+
     #[test]
     fn a_tool_effect_implies_a_class_and_back() {
         assert_eq!(EffectClass::from_tool_effect(ToolEffect::NonIdempotent), EffectClass::Other);
-        for class in EffectClass::ALL {
+        for &class in EffectClass::ALL {
             assert_eq!(class.tool_effect() == ToolEffect::ReadOnly, class == EffectClass::Read);
         }
     }

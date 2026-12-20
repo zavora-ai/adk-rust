@@ -157,6 +157,38 @@ pub fn with_priced_usage_tracking(
     Box::pin(tracked) as Pin<Box<_>>
 }
 
+/// Records what a provider reported about the call as the response's [`ProviderEcho`]: the
+/// identifier of its request or response, which the receipt keeps as `request_id`, and the
+/// tier it served. A value already echoed is kept when the provider reported none.
+#[cfg(any(
+    feature = "openai",
+    feature = "gemini",
+    feature = "anthropic",
+    feature = "deepseek",
+    feature = "groq",
+    feature = "muse"
+))]
+pub(crate) fn record_echo(
+    response: &mut LlmResponse,
+    request_id: Option<&str>,
+    tier: Option<&str>,
+) {
+    let request_id = request_id.filter(|id| !id.is_empty());
+    let tier = tier.filter(|tier| !tier.is_empty());
+    if request_id.is_none() && tier.is_none() {
+        return;
+    }
+    let mut echo =
+        ProviderEcho::of_response(response.provider_metadata.as_ref()).unwrap_or_default();
+    if let Some(id) = request_id {
+        echo = echo.with_request_id(id);
+    }
+    if let Some(tier) = tier {
+        echo = echo.with_service_tier(tier);
+    }
+    echo.attach(&mut response.provider_metadata);
+}
+
 /// Sets `provider`/`model` when absent, records the replay origin, and fills a missing cost
 /// from the catalog at the tier the provider reports serving: the [`ProviderEcho`]'s
 /// `service_tier`, OpenAI's `service_tier`, or Anthropic's `usage.speed`. A tier the catalog

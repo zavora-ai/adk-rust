@@ -750,9 +750,9 @@ replacing any options there, and `from_config` or `from_request` reads it back.
 | `tool_choice` | `ToolChoice` | `Auto`, `None`, `Required`, or `Only(names)`: the model may call only the named tools, while every tool stays declared |
 | `service_tier` | `ServiceTier` | `Auto`, `Standard`, `Priority`, `Ultrafast`, `Flex`, `Batch` or `Scale` |
 | `cache` | `CachePolicy` | A cache routing `key`, a `ttl` (`CacheTtl::Short` or `Long`), `breakpoints` after content indexes, and `diagnostics` |
-| `end_user` | `EndUser` | An opaque end-user identifier; `EndUser::hashed(salt, user_id)` makes one from a salted SHA-256 of the user ID |
+| `end_user` | `EndUser` | An opaque end-user identifier; `EndUser::hashed(salt, user_id)` makes one from a salted SHA-256 of the user ID, and `EndUserIdentity::hashed_session_user(salt).fill(&mut request, user_id)` sets that identifier unless the request already names an end user |
 | `compaction` | `CompactionPolicy` | `Auto { threshold_tokens }`, `OnDemand`, or `Standalone` |
-| `model` | `String` | A model of the same provider for this call only; a wrapper holding one client per model honours it |
+| `model` | `String` | The model for this call only; a wrapper holding several models, such as `RoutedLlm`, honours it across providers, and a single provider client ignores it and logs at debug level |
 
 | Rule | Behaviour |
 |------|-----------|

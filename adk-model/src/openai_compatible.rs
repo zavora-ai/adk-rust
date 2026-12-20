@@ -868,6 +868,13 @@ pub(crate) fn build_request_json(
     {
         mistral_service_options(options, fields)?;
     }
+    if let Some(route) = mistral_options.as_ref().and_then(|options| options.model.as_ref()) {
+        tracing::debug!(
+            model.name = model,
+            request.model_override = %route,
+            "a provider client serves its own model; the per-request model override is ignored"
+        );
+    }
 
     inject_assistant_reasoning(&mut body, &contents, &owners, reasoning_replay_field);
 
@@ -987,6 +994,16 @@ fn mistral_service_options(
         fields.insert("prompt_cache_key".to_string(), serde_json::Value::from(key));
     }
     Ok(())
+}
+
+/// What a Chat Completions body or stream chunk reports about the call: its `id`, which the
+/// receipt keeps as the request id, and on OpenAI's own API the `service_tier` it served.
+/// Other servers name their tiers outside the rate cards (Mistral reports its tier in `usage`,
+/// read by [`echo_mistral_tier`]), so their top-level tier is not echoed.
+fn chat_echo(provider_name: &str, body: &serde_json::Value) -> (Option<String>, Option<String>) {
+    let text = |key: &str| body.get(key).and_then(serde_json::Value::as_str).map(str::to_string);
+    let tier = (provider_name == "openai").then(|| text("service_tier")).flatten();
+    (text("id"), tier)
 }
 
 /// Records the tier Mistral reports serving, `usage.service_tier`, as the response's
@@ -1204,6 +1221,14 @@ impl Llm for OpenAICompatible {
         );
         let model = self.model.clone();
         let provider_name = self.provider_name.clone();
+        // Mistral reads the request options in `build_request_json`; other dialects read none.
+        if self.dialect != ChatDialect::Mistral {
+            crate::generation_config::log_unread_request_options(
+                &provider_name,
+                &model,
+                request.config.as_ref(),
+            );
+        }
         let attribution = (self.provider_name.clone(), self.model.clone());
         let http = self.http.clone();
         let retry_config = self.retry_config.clone();
@@ -1288,6 +1313,8 @@ impl Llm for OpenAICompatible {
                 // The model declined in `delta.refusal`, so the turn finishes with `Refusal`.
                 let mut refused = false;
                 let mut ended = false;
+                // The response id and served tier the chunks report, echoed on the final response.
+                let mut echoed: (Option<String>, Option<String>) = (None, None);
 
                 'body: while !ended {
                     match byte_stream.next().await {
@@ -1349,16 +1376,24 @@ impl Llm for OpenAICompatible {
                                 ))?;
                             }
                             let usage_metadata = parse_usage_from_chunk(&chunk_json);
+                            let (chunk_id, chunk_tier) = chat_echo(&provider_name, &chunk_json);
+                            echoed = (chunk_id.or(echoed.0), chunk_tier.or(echoed.1));
 
                             let choice = match chunk_json.get("choices").and_then(|c| c.get(0)) {
                                 Some(c) => c,
                                 None => {
                                     if let Some(usage_metadata) = usage_metadata {
-                                        yield LlmResponse {
+                                        let mut response = LlmResponse {
                                             usage_metadata: Some(usage_metadata),
                                             partial: true,
                                             ..Default::default()
                                         };
+                                        crate::usage_tracking::record_echo(
+                                            &mut response,
+                                            echoed.0.as_deref(),
+                                            echoed.1.as_deref(),
+                                        );
+                                        yield response;
                                     }
                                     continue;
                                 }
@@ -1516,7 +1551,7 @@ impl Llm for OpenAICompatible {
 
                                     let mut buffered = text_tool_buffer.flush();
                                     buffered.extend(parts);
-                                    let response = LlmResponse {
+                                    let mut response = LlmResponse {
                                         content: Some(Content {
                                             role: "model".to_string(),
                                             parts: buffered,
@@ -1536,6 +1571,11 @@ impl Llm for OpenAICompatible {
                                         model: None,
                                         provider: None,
                                     };
+                                    crate::usage_tracking::record_echo(
+                                        &mut response,
+                                        echoed.0.as_deref(),
+                                        echoed.1.as_deref(),
+                                    );
                                     yield response;
                                     continue;
                                 }
@@ -1546,7 +1586,7 @@ impl Llm for OpenAICompatible {
                                     parts.push(Part::Text { text: delta_text });
                                 }
 
-                                let response = LlmResponse {
+                                let mut response = LlmResponse {
                                     content: if parts.is_empty() { None } else {
                                         Some(Content {
                                             role: "model".to_string(),
@@ -1566,6 +1606,11 @@ impl Llm for OpenAICompatible {
                                     model: None,
                                     provider: None,
                                 };
+                                crate::usage_tracking::record_echo(
+                                    &mut response,
+                                    echoed.0.as_deref(),
+                                    echoed.1.as_deref(),
+                                );
                                 yield response;
                                 continue;
                             }
@@ -1714,11 +1759,13 @@ impl Llm for OpenAICompatible {
                     Err(crate::stream_error::reported(&provider_name, error_codes.stream_error, error))?;
                 }
 
-                let response = convert::from_raw_openai_response(
+                let (request_id, tier) = chat_echo(&provider_name, &response);
+                let mut response = convert::from_raw_openai_response(
                     &provider_name,
                     &response,
                     &declared_tools,
                 );
+                crate::usage_tracking::record_echo(&mut response, request_id.as_deref(), tier.as_deref());
                 yield if dialect == ChatDialect::Mistral { echo_mistral_tier(response) } else { response };
             };
 

@@ -7,6 +7,9 @@ on:
   # check to be reported for that ref before it can advance.
   merge_group:
     types: [checks_requested]
+  # Runs the check on `main` before a release candidate:
+  # `gh workflow run semver.yml --ref main`.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,29 +17,93 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  PROTOC: protoc
   # The kind of release the next publish will be: `minor` fails breakage, and `major`,
   # during a major release candidate, accepts every change. `scripts/validate-pr.sh`
   # reads this value.
   SEMVER_RELEASE_TYPE: minor
-  # Non-default features checked on top of `--default-features`, as
-  # `crate=feature,feature` entries. The SQLx-exposing API (pools, `from_pool`
-  # constructors, migration runners) sits behind these, so the default build
-  # never reaches it. A feature absent from the published baseline is skipped
-  # there with a warning and its items count as additions.
-  # `scripts/validate-pr.sh` reads this value.
-  SEMVER_EXTRA_FEATURES: "adk-session=sqlite,postgres adk-memory=sqlite-memory,graph-memory,database-memory adk-graph=sqlite,postgres adk-auth=postgres-audit adk-rag=pgvector"
+  # Every crate STABILITY.md marks Stable, checked strictly. `adk-rust` is left out because it
+  # only re-exports, and `adk-rust-macros` because a proc-macro crate has no rustdoc JSON for
+  # cargo-semver-checks to read. `scripts/check-stability-labels.sh` fails when this list and
+  # STABILITY.md disagree, and `scripts/validate-pr.sh` reads it. The order spreads the longest
+  # builds over the round-robin shards of the `check` job.
+  SEMVER_STABLE_CRATES: >-
+    adk-cli adk-realtime adk-model adk-auth adk-server adk-tool
+    adk-graph adk-session adk-sandbox adk-agent adk-rag adk-memory
+    adk-gemini adk-eval adk-core adk-anthropic adk-code adk-deploy
+    adk-runner adk-skill adk-artifact adk-guardrail adk-telemetry adk-browser
+    cargo-adk adk-plugin adk-action adk-retry-reflect adk-devtools adk-gcp
+  # Every other published crate, checked warn-only: the Beta and Experimental tiers do not
+  # carry the Stable API commitment. `scripts/check-stability-labels.sh` checks this list too.
+  SEMVER_WARN_CRATES: >-
+    adk-surface adk-harness adk-kernel adk-vision adk-website adk-site
+    adk-awp adk-drivers adk-acp adk-payments adk-audio adk-computer-use
+    adk-managed adk-enterprise adk-bench adk-codeact-monty adk-mistralrs awp-types
+    adk-vision-sam-codec
+  # Non-default features checked on top of `--default-features`, as `crate=feature,feature`
+  # entries: the features of the crate's pairs in scripts/feature-coverage-pairs.txt and of its
+  # docs.rs build, less the features STABILITY.md gives a lower tier (`adk-tool` `mcp-server`
+  # and `code-embedded-python`, `adk-code` `embedded-python` and `vertex-sandbox`,
+  # `adk-sandbox` `sandbox-windows` and the remote backends, `adk-realtime` `openai-live`), the
+  # features that reach a Beta or Experimental crate or an Alpha backend (`adk-server` `awp*`,
+  # `cargo-adk` `bench`, the `adk-memory` Redis, MongoDB and Neo4j backends, and the `adk-cli`
+  # features that only change the binary), and three native builds the feature-coverage shards
+  # already compile (`adk-rag` `lancedb` and `onnx`, `adk-realtime` `openai-webrtc`). A feature
+  # absent from the published baseline is skipped there with a warning and its items count as
+  # additions. `scripts/validate-pr.sh` reads this value.
+  SEMVER_EXTRA_FEATURES: >-
+    adk-core=rustls,conformance,cron,webhooks,egress-dns,egress-client,webhook-delivery,auth-bridge,ort
+    adk-agent=guardrails,enhanced-plugins,skills,skills-progressive-disclosure,sandbox,coding,codeact,team-tools,record-payloads,ambient
+    adk-model=all-providers,gemini-vertex,gemini-interactions,openai-ws,openai-responses-full,muse-responses,muse-realtime,systemone,gemini-decisions
+    adk-gemini=vertex,interactions,decisions
+    adk-tool=memory-tools,graph-memory-tools,mcp,http-transport,code,code-embedded-js,code-docker,slack,bigquery,spanner,mcp-sampling,mcp-apps,example-store,vertex-agent-registry
+    adk-runner=skills,sandbox-runner,context-compaction
+    adk-session=sqlite,database,postgres,redis,mongodb,firestore,neo4j,vertex-session,encrypted-session
+    adk-server=a2a-v1,yaml-agent,agent-registry,a2a-interceptors,openai-webhooks,webhook-ingress,background,google-triggers,approvals,mcp,agent-engine,vertex-remote-engine
+    adk-graph=full,postgres,redis,mongodb,neo4j,firestore,node-cache,redis-cache,delta-checkpoint,time-travel,functional,conformance
+    adk-memory=embedding-trait,sqlite-memory,graph-memory,database-memory,vertex-memory,conformance
+    adk-anthropic=managed-agents,files
+    adk-artifact=gcs
+    adk-auth=sso,auth-bridge,aws-secrets,azure-keyvault,gcp-secrets,postgres-audit,otlp-audit,signed-audit,token-exchange,web-bot-auth,agent-federation
+    adk-telemetry=otlp,json,gcp,sqlite
+    adk-guardrail=model-armor
+    adk-skill=vertex-skill-registry,progressive-disclosure
+    adk-cli=optimize
+    adk-rag=gemini,openai,qdrant,pgvector,agent-retrieval,vertex-rag
+    adk-deploy=gcp,aws,azure
+    adk-realtime=full,telephony,openai-sip,livekit-sip,heygen-avatar,did-avatar,integration,guardrails,scripted
+    adk-eval=personas,embedding,ci-helpers,statistics,experiments,vertex-eval
+    adk-code=embedded-js,docker
+    adk-sandbox=wasm,egress-proxy,workspace,workspace-docker,sandbox-macos,sandbox-linux,process-tree
 
 concurrency:
   group: semver-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  semver:
+  # Shard N of a tier checks every crate whose position in the tier's list is N modulo the
+  # shard count, so the lists above are the only place a crate is named.
+  check:
+    name: semver (${{ matrix.tier }} ${{ matrix.shard }}/${{ matrix.shards }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { tier: stable, shard: 0, shards: 6 }
+          - { tier: stable, shard: 1, shards: 6 }
+          - { tier: stable, shard: 2, shards: 6 }
+          - { tier: stable, shard: 3, shards: 6 }
+          - { tier: stable, shard: 4, shards: 6 }
+          - { tier: stable, shard: 5, shards: 6 }
+          - { tier: warn, shard: 0, shards: 3 }
+          - { tier: warn, shard: 1, shards: 3 }
+          - { tier: warn, shard: 2, shards: 3 }
     steps:
-    # A `major` release accepts every change, so no check can fail; the job reports the
-    # required `semver` context without building.
+    # A `major` release accepts every change, so no check can fail; the shard reports
+    # without building.
     - name: Major release candidate
       if: env.SEMVER_RELEASE_TYPE == 'major'
       run: echo "SEMVER_RELEASE_TYPE is major, which accepts every change; nothing to check."
@@ -52,13 +119,21 @@ jobs:
       with:
         enable-cache: 'false'
 
+    # protoc and the ALSA and udev headers the feature sets above build against, as in the
+    # feature-coverage shards.
+    - name: Install system dependencies
+      if: env.SEMVER_RELEASE_TYPE != 'major'
+      timeout-minutes: 10
+      uses: ./.github/actions/apt-install
+      with:
+        packages: protobuf-compiler libasound2-dev libudev-dev
+
     - name: Install cargo-semver-checks
       if: env.SEMVER_RELEASE_TYPE != 'major'
       uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
       with:
         tool: cargo-semver-checks
 
-    # Stable-tier leaf crates only (skip adk-rust umbrella — it just re-exports).
     # `--release-type` states the kind of release the next publish will be: with
     # `minor`, additive API changes pass and breaking ones fail; with `major`, every
     # change passes and the `breaking` changelog fragments record the breaking-change
@@ -66,8 +141,12 @@ jobs:
     # compares the version numbers and fails every addition until the workspace
     # version is bumped, which forced a release-candidate bump before any new API
     # could merge. The bump happens in the release preparation pull request.
-    - name: Semver checks — Stable crates (strict)
+    - name: Semver checks
       if: env.SEMVER_RELEASE_TYPE != 'major'
+      env:
+        TIER: ${{ matrix.tier }}
+        SHARD: ${{ matrix.shard }}
+        SHARDS: ${{ matrix.shards }}
       run: |
         extra_features() {
           local entry
@@ -75,44 +154,43 @@ jobs:
             if [ "${entry%%=*}" = "$1" ]; then echo "--features ${entry#*=}"; fi
           done
         }
-        FAILED=0
-        for crate in adk-core adk-agent adk-model adk-gemini adk-tool adk-runner adk-session adk-server adk-graph adk-memory adk-anthropic; do
+        if [ "$TIER" = stable ]; then crates=$SEMVER_STABLE_CRATES; else crates=$SEMVER_WARN_CRATES; fi
+        position=0
+        failed=""
+        for crate in $crates; do
+          mine=$((position % SHARDS == SHARD))
+          position=$((position + 1))
+          if [ "$mine" -eq 0 ]; then continue; fi
           echo "Checking $crate..."
+          # shellcheck disable=SC2046 # the flags split into words on purpose
           if ! cargo semver-checks check-release -p "$crate" --default-features $(extra_features "$crate") --release-type "$SEMVER_RELEASE_TYPE"; then
-            echo "::error::$crate has a breaking change"
-            FAILED=1
+            if [ "$TIER" = stable ]; then
+              echo "::error::$crate has a breaking change"
+              failed="$failed $crate"
+            else
+              echo "::warning::$crate has a breaking change"
+            fi
           fi
         done
-        if [ "$FAILED" -ne 0 ]; then
-          echo "::error::Semver breakage detected in Stable-tier crates"
+        if [ -n "$failed" ]; then
+          echo "::error::Semver breakage detected in Stable-tier crates:$failed"
           exit 1
         fi
 
-    # Every other published crate. Warn-only because these tiers do not carry the
-    # Stable API commitment (see STABILITY.md).
-    #
-    # Absent on purpose: `adk-computer-use`, `adk-devtools`, and `adk-codeact-monty`
-    # are new (unpublished before 2.0.0) and have no published baseline to diff
-    # against, and `adk-rust-macros` exposes no library target for
-    # cargo-semver-checks to read. Add the first three here once 2.0.0 is on
-    # crates.io.
-    - name: Semver checks — Beta/Experimental (warn only)
-      if: env.SEMVER_RELEASE_TYPE != 'major'
+  # The context branch protection requires: it passes only when every shard passed.
+  semver:
+    name: semver
+    if: always()
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+    - name: Require every shard to pass
+      env:
+        RESULT: ${{ needs.check.result }}
       run: |
-        extra_features() {
-          local entry
-          for entry in $SEMVER_EXTRA_FEATURES; do
-            if [ "${entry%%=*}" = "$1" ]; then echo "--features ${entry#*=}"; fi
-          done
-        }
-        for crate in adk-artifact adk-auth \
-          adk-telemetry adk-guardrail adk-plugin adk-skill \
-          adk-cli adk-realtime adk-browser adk-eval adk-audio \
-          adk-acp adk-awp awp-types adk-action adk-code adk-deploy \
-          adk-managed adk-enterprise adk-payments adk-rag adk-sandbox \
-          adk-retry-reflect adk-mistralrs adk-bench cargo-adk; do
-          echo "Checking $crate..."
-          if ! cargo semver-checks check-release -p "$crate" --default-features $(extra_features "$crate") --release-type "$SEMVER_RELEASE_TYPE"; then
-            echo "::warning::$crate has a breaking change"
-          fi
-        done
+        if [ "$RESULT" != success ]; then
+          echo "::error::A semver shard did not pass: $RESULT"
+          exit 1
+        fi
+        echo "Every semver shard passed."

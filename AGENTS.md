@@ -178,9 +178,12 @@ expensive axes move to a later tier.
   scaffolds), a compile-only macOS build, a Windows build with the code only
   Windows has (the restricted-token enforcer, process trees, owner-only files, the
   kernel's named pipe and service, the external generators' path), and `semver`
-  (stable strict against the release type in `semver.yml`'s `SEMVER_RELEASE_TYPE`:
+  (every Stable crate strict, with the non-default features in `SEMVER_EXTRA_FEATURES`,
+  against the release type in `semver.yml`'s `SEMVER_RELEASE_TYPE`:
   `minor` fails breakage; `major`, during a major release candidate, accepts every
-  change, so the job reports without building; everything else warn-only). A `scope`
+  change, so the job reports without building; everything else warn-only; nine shards
+  report into the one `semver` context, and `gh workflow run semver.yml --ref main` runs it
+  on `main`). A `scope`
   job skips the Rust jobs when a change touches only `docs/` or Markdown, and runs
   `postgres`, `templates`, `kernel-scenarios`, `website-scenarios`, `windows` and
   `surface-e2e` only when the change can affect a crate they build
@@ -351,7 +354,7 @@ docs/official_docs/    Comprehensive documentation site content
 - `azure-ai` — Azure AI Inference endpoints
 - `gemini-decisions` — `GeminiDecisionModel`, Gemini Decisions as a `DecisionModel` on AI Studio and Google Cloud (implies `gemini`); not in `all-providers`
 - `systemone` — `DecisionModel` backends: `SystemOneDecisionModel` (System One `/v1/systemone`, vLLM `/v1/decisions`) and `LogprobDecisionModel` (label-token readout over OpenAI-compatible chat); not in `all-providers`
-- `all-providers` — enables all real feature flags
+- `all-providers` — the eleven chat provider flags: `gemini`, `openai`, `anthropic`, `deepseek`, `ollama`, `groq`, `muse`, `openrouter`, `opencode`, `bedrock`, `azure-ai`; the backend, transport and decision flags stay opt-in
 - Fireworks, Together, Mistral, Perplexity, Cerebras, SambaNova and xAI have no feature of their own: enable `openai` and use the `OpenAICompatibleConfig` presets.
 
 ### Gemini model selection
@@ -596,6 +599,8 @@ DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
 - A crate's tier lives in `STABILITY.md` and in the `> **Stability:**` label under its README's
   badges; change both together. `scripts/check-stability-labels.sh` (in `doc-gates`) fails when
   they disagree or a publishable crate is missing from the table.
+- An example names no model `adk-model/src/catalog.rs` lists as retired;
+  `scripts/check-retired-models.sh` (in `doc-gates`) fails on one, outside a scripted-server line.
 - Keep `AGENTS.md` under 60 KB — agent harnesses truncate larger instruction files. Detail about a
   crate belongs in its README, and about a feature in `adk-rust/Cargo.toml`.
 - Add a changelog fragment under `changelog.d/` for user-facing changes (`<section>.<slug>.md`,

@@ -849,7 +849,7 @@ mod tests {
 
     #[test]
     fn every_effect_class_parses_and_prints_as_itself() {
-        for class in EffectClass::ALL {
+        for &class in EffectClass::ALL {
             assert_eq!(class.as_str().parse::<EffectClass>().unwrap(), class);
             assert_eq!(serde_json::to_value(class).unwrap(), class.as_str());
         }
@@ -862,10 +862,13 @@ mod tests {
 
     #[test]
     fn only_publish_public_and_financial_are_never_auto_allowed() {
-        let never: Vec<_> =
-            EffectClass::ALL.into_iter().filter(|class| class.is_never_auto_allowed()).collect();
+        let never: Vec<_> = EffectClass::ALL
+            .iter()
+            .copied()
+            .filter(|class| class.is_never_auto_allowed())
+            .collect();
         assert_eq!(never, [EffectClass::PublishPublic, EffectClass::Financial]);
-        for class in EffectClass::ALL {
+        for &class in EffectClass::ALL {
             let effect = class.tool_effect();
             assert_eq!(effect == ToolEffect::ReadOnly, class == EffectClass::Read, "{class}");
         }

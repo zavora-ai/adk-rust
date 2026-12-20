@@ -263,6 +263,11 @@ impl Llm for OpenRouterClient {
             OpenRouterRequestOptions::from_generate_config(request.config.as_ref())?
                 .unwrap_or_default();
         let model_name = effective_model_name(self, &request);
+        crate::generation_config::log_unread_request_options(
+            "openrouter",
+            &model_name,
+            request.config.as_ref(),
+        );
         // Native items reach this provider only from the turns its own origin marks.
         adk_core::history::retain_replayable(
             &mut request.contents,

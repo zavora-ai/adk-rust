@@ -1327,7 +1327,7 @@ fn build_request(
 /// | `service_tier` | `service_tier`: `auto`, `default`, `priority`, `ultrafast`, `flex`, `scale` | `extensions["openai"]["service_tier"]` wins; a tier the model's row does not list, and `batch`, are refused |
 /// | `cache.key` | `prompt_cache_key`, at most 64 characters | `extensions["openai"]["prompt_cache_key"]` wins |
 /// | `cache.ttl` | `prompt_cache_options: {mode: "implicit", ttl: "30m" or "12h"}` | `extensions["openai"]["prompt_cache_options"]` wins |
-/// | `cache.diagnostics` | `prompt_cache_options.comparison_response_id`: the request's `previous_response_id`; the response's `prompt_cache_diagnostics` is in `provider_metadata["openai"]` | without a previous response, nothing is asked |
+/// | `cache.diagnostics` | `prompt_cache_options.comparison_response_id`: the request's `previous_response_id`; the response's `prompt_cache_diagnostics` is in `provider_metadata["openai"]` and the receipt's `cache_diagnostics` | without a previous response, nothing is asked |
 /// | `cache.breakpoints` | `prompt_cache_breakpoint: {mode: "explicit", ttl?}` on the content's last input block | a content with no input block, or system text sent as `instructions`, takes none |
 /// | `end_user` | `safety_identifier`, at most 128 characters | `extensions["openai"]["safety_identifier"]` wins |
 /// | `compaction` | `Auto`: `context_management`; `OnDemand`: a trailing `compaction_trigger` item; `Standalone`: nothing | `auto_compaction` and `compact_threshold` win; refused when the model's row lists no compaction |
@@ -1960,6 +1960,9 @@ pub(super) fn from_projection(response: &Projection) -> LlmResponse {
     }
     if let Some(tier) = response.service_tier.as_ref().and_then(Value::as_str) {
         echo = echo.with_service_tier(tier);
+    }
+    if let Some(diagnostics) = &response.prompt_cache_diagnostics {
+        echo = echo.with_cache_diagnostics(diagnostics.clone());
     }
     echo.attach(&mut provider_metadata);
     let mut citation_sources = Vec::new();

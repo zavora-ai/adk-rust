@@ -117,6 +117,44 @@ async fn documented_text_stream_reaches_the_turn() {
     assert_eq!(last.interaction_id.as_deref(), Some("v1_..."));
 }
 
+/// Wave A review A-CORE-2: the receipt of a streamed turn names the interaction as its request.
+/// `Interaction` does not model `service_tier`, so the tier served stays unreported.
+#[tokio::test]
+async fn the_receipt_keeps_the_interaction_id_as_the_request_id() {
+    use adk_core::{InMemoryReceiptSink, ModelCallScope};
+    use std::sync::Arc;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(COUNT_STREAM, "text/event-stream"))
+        .mount(&server)
+        .await;
+    let model = GeminiModel::new_with_base_url(
+        "test-key",
+        "gemini-4-hydrogen",
+        format!("{}/v1beta/", server.uri()),
+    )
+    .unwrap()
+    .with_retry_config(RetryConfig::disabled())
+    .use_interactions_api(true)
+    .unwrap();
+    let sink = Arc::new(InMemoryReceiptSink::new());
+    let request = LlmRequest::new("gemini-4-hydrogen", vec![Content::new("user").with_text("Hi")]);
+    let responses: Vec<_> = ModelCallScope::new()
+        .with_receipt_sink(sink.clone())
+        .generate(&model, request, true)
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(responses.iter().all(Result::is_ok));
+    let receipt = sink.receipts().await.pop().expect("one receipt");
+    assert_eq!(
+        (receipt.request_id.as_deref(), receipt.tier_served.as_deref()),
+        (Some("v1_..."), None)
+    );
+}
+
 /// The "Streaming with function calling" stream with Google Search of
 /// <https://aistudio.google.com/docs/streaming#streaming-with-tools>.
 const FUNCTION_CALL_STREAM: &str = r#"event: interaction.created

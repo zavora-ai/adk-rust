@@ -13,7 +13,9 @@ The `adk-bench` crate and the `cargo adk bench` command benchmark ADK-Rust agent
 | Token overhead | Reported by external harnesses only, in their EBP output |
 | CV (coefficient of variation) | Stability across runs; a high CV is reported as a warning |
 
-Model calls use `temperature = 0` and a fixed seed (`DeterministicConfig`).
+Model calls use `temperature = 0` and a fixed seed (`DeterministicConfig`); a model whose capability
+row refuses or ignores `temperature` or `top_p`, such as the default `gemini-helium`, is sent the
+seed alone.
 
 ## Quick Start
 

@@ -57,7 +57,7 @@ adk-rust vision models verify
 | `adk-rust vision run detect <image> [--classes a,b] [--threshold 0.5]` | `rf-detr-n` | any RF-DETR manifest id (`rf-detr-n-q4f16`, `rf-detr-s`, `rf-detr-m`, your own), `sam-3.1` by concept |
 | `adk-rust vision run segment <image> (--box x0,y0,x1,y1 \| --point x,y \| --concept <text>)` | `efficientsam-ti` | `sam2.1-hiera-tiny`, `sam2.1-hiera-tiny-q4`, `sam-3.1` |
 | `adk-rust vision run read <image> [--markdown]` | `pp-ocrv6-tiny` | `pp-ocrv6-small`, `pp-ocrv6-medium`, `paddleocr-vl-1.6`, `nim` |
-| `adk-rust vision run describe <image> [--question <text>] [--model <id>] [--regions]` | `claude` (`claude-haiku-5-5`) | `gemini` (`gemini-3.7-flash`), `nim` (`nvidia/nemotron-3.5-super-vl-120b-a12b`) |
+| `adk-rust vision run describe <image> [--question <text>] [--model <id>] [--regions]` | `claude` (`claude-haiku-5-5`) | `gemini` (`gemini-3.5-flash-lite`), `nim` (`nvidia/nemotron-3.5-super-vl-120b-a12b`) |
 
 Every `run` takes:
 

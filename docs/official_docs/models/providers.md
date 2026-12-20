@@ -1069,7 +1069,7 @@ fn build() -> anyhow::Result<OpenAIResponsesClient> {
 | Option | Set with | Sent |
 |--------|----------|------|
 | Safety check | `DeepSeekClient::with_safety_check(DeepSeekSafety::High)`, or `extensions["deepseek"]["safety_check"]` (`"low"`, `"high"` or the wire object) for one call | `safety_check: {"level": "high"}` |
-| End user | `RequestOptions::end_user`, which the runner fills only when the application opts in | `user_id`, 1 to 512 ASCII bytes; another identifier fails with `model.deepseek.invalid_user_id` |
+| End user | `RequestOptions::end_user`, set by the application | `user_id`, 1 to 512 ASCII bytes; another identifier fails with `model.deepseek.invalid_user_id` |
 | Tool choice | `RequestOptions::tool_choice`, or the wire form in `extensions["deepseek"]["tool_choice"]` | `auto`, `none`, `required`; `ToolChoice::Only` declares only the named tools and sends `auto`, since DeepSeek has no allowed-tools list, and an empty `Only` sends `none` with the tools kept |
 | Service tier, cache policy, compaction | — | Not sent, with a `debug` log: DeepSeek serves one tier, caches prompt prefixes on its own, and has no compaction |
 | Title | `extensions["deepseek"]["title"] = true` | `title: {"enabled": true}`; the title returns in `provider_metadata["deepseek"]["title"]` on non-streaming calls |
@@ -1957,6 +1957,12 @@ its policy, so `mistral-small-latest` runs `medium` as `high`. Mistral Large 4 f
 rule for a level outside its row, whether the request or the client set it, since the API
 answers such a level with HTTP 400: the nearest level under `Clamp`,
 `model.mistral.effort_unsupported` under `Refuse`.
+
+`OpenAIClient` Chat Completions, `OpenAICompatible` and its presets other than `mistral`,
+`GroqClient`, `OllamaModel`, `BedrockClient`, `AzureAIClient` and `OpenRouterClient` read no
+`RequestOptions`. The call runs as if they were unset, and the client logs at debug level the
+controls the request set and any `RequestOptions::model` override, which a provider client
+ignores.
 
 ### Stream Termination
 

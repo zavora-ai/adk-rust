@@ -757,6 +757,9 @@ impl Llm for DeepSeekClient {
                 let mut answered = false;
                 // A finished generation that fails the call, raised once its usage is read.
                 let mut rejected: Option<AdkError> = None;
+                // The response id every chunk carries; the receipt keeps it as the request id.
+                // DeepSeek serves one tier, so no tier is echoed.
+                let mut response_id: Option<String> = None;
 
                 'body: while let Some(chunk_result) = byte_stream.next().await {
                     let chunk = match chunk_result {
@@ -791,11 +794,16 @@ impl Llm for DeepSeekClient {
                             }
                             match serde_json::from_value::<ChatCompletionResponse>(value) {
                                 Ok(chunk_response) => {
+                                    if !chunk_response._id.is_empty() {
+                                        response_id = Some(chunk_response._id.clone());
+                                    }
                                     if chunk_response.choices.is_empty() {
                                         if let Some(error) = rejected.take() {
                                             rejected = Some(with_billed_usage(error, chunk_response.usage.as_ref(), &model));
                                         } else if let Some(usage) = chunk_response.usage.as_ref().and_then(convert::usage) {
-                                            yield LlmResponse { usage_metadata: Some(usage), partial: true, ..Default::default() };
+                                            let mut response = LlmResponse { usage_metadata: Some(usage), partial: true, ..Default::default() };
+                                            crate::usage_tracking::record_echo(&mut response, response_id.as_deref(), None);
+                                            yield response;
                                         }
                                         continue;
                                     }
@@ -904,6 +912,7 @@ impl Llm for DeepSeekClient {
                                                 );
                                                 response.usage_metadata = chunk_response.usage.as_ref().and_then(convert::usage);
                                                 response.interrupted = interrupted;
+                                                crate::usage_tracking::record_echo(&mut response, response_id.as_deref(), None);
                                                 yield response;
                                                 continue;
                                             }
@@ -927,7 +936,7 @@ impl Llm for DeepSeekClient {
                                                 .as_ref()
                                                 .is_none_or(|c| !c.has_function_calls());
 
-                                            yield LlmResponse {
+                                            let mut response = LlmResponse {
                                                 content,
                                                 usage_metadata: chunk_response.usage.as_ref().and_then(convert::usage),
                                                 finish_reason,
@@ -937,6 +946,8 @@ impl Llm for DeepSeekClient {
                                                 error_message: (!refusal.is_empty()).then(|| std::mem::take(&mut refusal)),
                                                 ..Default::default()
                                             };
+                                            crate::usage_tracking::record_echo(&mut response, response_id.as_deref(), None);
+                                            yield response;
                                         } else {
                                             // Emit partial text content and accumulate
                                             if let Some(delta) = &choice.delta
@@ -1001,7 +1012,8 @@ impl Llm for DeepSeekClient {
                 {
                     Err(insufficient_resources(chat_response.usage.as_ref(), &model))?;
                 }
-                let response = convert::from_response(&chat_response);
+                let mut response = convert::from_response(&chat_response);
+                crate::usage_tracking::record_echo(&mut response, Some(&chat_response._id), None);
                 let blank = response.content.as_ref().is_none_or(|content| {
                     !content.has_function_calls()
                         && content.parts.iter().filter_map(Part::text).all(|text| text.trim().is_empty())

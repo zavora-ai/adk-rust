@@ -38,6 +38,7 @@ pub(crate) fn build_request_body(
             top_logprobs: false,
         },
     )?;
+    crate::generation_config::log_unread_request_options("azure-ai", model, config);
     // The Azure AI Inference API exposes no effort control (spec 3.1 §7.23).
     if let Some(level) = config.and_then(|config| config.effort) {
         tracing::debug!(

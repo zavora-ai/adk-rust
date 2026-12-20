@@ -11,6 +11,10 @@ The check fails when a publishable crate (from `cargo metadata`) is missing from
 the table names a crate that is not a publishable workspace member, when a README has no label
 before its first `## ` section, more than one label, or a label without the absolute
 `STABILITY.md` link, and when a label names a different tier from the table.
+
+It also holds `.github/workflows/semver.yml` to the table: every Stable crate is in
+`SEMVER_STABLE_CRATES`, checked strictly, every other publishable crate in `SEMVER_WARN_CRATES`,
+and each `SEMVER_EXTRA_FEATURES` entry names a Stable crate and features that crate declares.
 """
 
 from __future__ import annotations
@@ -27,6 +31,10 @@ TIERS = ("Stable", "Beta", "Experimental")
 STABILITY_URL = "https://github.com/zavora-ai/adk-rust/blob/main/STABILITY.md"
 TABLE_ROW = re.compile(r"^\|\s*`(?P<crate>[^`]+)`\s*\|\s*\*\*(?P<tier>[A-Za-z]+)\*\*\s*\|")
 LABEL = re.compile(r"^> \*\*Stability:\*\* (?P<tier>[A-Za-z]+)\b")
+SEMVER_WORKFLOW = ROOT / ".github" / "workflows" / "semver.yml"
+# Crates cargo-semver-checks does not read: the umbrella only re-exports, and a proc-macro crate
+# has no rustdoc JSON.
+SEMVER_EXEMPT = frozenset({"adk-rust", "adk-rust-macros"})
 
 
 def parse_tiers(text: str) -> tuple[dict[str, str], list[str]]:
@@ -83,8 +91,8 @@ def readme_label(text: str) -> tuple[str | None, list[str]]:
     return tier, errors
 
 
-def publishable_crates() -> dict[str, Path]:
-    """Each publishable workspace member and the README its manifest names."""
+def publishable_packages() -> list[dict]:
+    """The `cargo metadata` entry of each publishable workspace member."""
     output = subprocess.run(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"],
         cwd=ROOT,
@@ -92,15 +100,69 @@ def publishable_crates() -> dict[str, Path]:
         capture_output=True,
         text=True,
     ).stdout
-    crates: dict[str, Path] = {}
-    for package in json.loads(output)["packages"]:
-        # `publish` is null when the crate may go to any registry and [] for `publish = false`.
-        if package.get("publish") == []:
+    # `publish` is null when the crate may go to any registry and [] for `publish = false`.
+    return [package for package in json.loads(output)["packages"] if package.get("publish") != []]
+
+
+def readme_path(package: dict) -> Path:
+    """The README a package's manifest names."""
+    return Path(package["manifest_path"]).parent / (package.get("readme") or "README.md")
+
+
+def semver_env(text: str, key: str) -> str | None:
+    """A top-level `env:` value of semver.yml, written on one line or as a `>-` block."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if not line.startswith(f"  {key}:"):
             continue
-        manifest_dir = Path(package["manifest_path"]).parent
-        readme = package.get("readme") or "README.md"
-        crates[package["name"]] = manifest_dir / readme
-    return crates
+        value = line[len(key) + 3 :].strip()
+        if value != ">-":
+            return value.strip('"')
+        words = []
+        for follow in lines[i + 1 :]:
+            if not follow.startswith("    "):
+                break
+            words.append(follow.strip())
+        return " ".join(words)
+    return None
+
+
+def check_semver(tiers: dict[str, str], features: dict[str, set[str]], workflow: str) -> list[str]:
+    """Problems between the STABILITY.md tiers and the crate lists of semver.yml.
+
+    `features` maps each publishable crate to the features its manifest declares.
+    """
+    errors: list[str] = []
+    lists: dict[str, list[str]] = {}
+    for key in ("SEMVER_STABLE_CRATES", "SEMVER_WARN_CRATES"):
+        value = semver_env(workflow, key)
+        if value is None:
+            errors.append(f"semver.yml: no {key} in the workflow's env")
+        lists[key] = (value or "").split()
+        for crate, count in Counter(lists[key]).items():
+            if count > 1:
+                errors.append(f"semver.yml: `{crate}` appears {count} times in {key}")
+    stable, warn = set(lists["SEMVER_STABLE_CRATES"]), set(lists["SEMVER_WARN_CRATES"])
+    for crate in sorted((stable | warn) - features.keys()):
+        errors.append(f"semver.yml: `{crate}` is not a publishable workspace member")
+    for crate in sorted(features.keys() & tiers.keys() - SEMVER_EXEMPT):
+        tier = tiers[crate]
+        wanted, other = ("SEMVER_STABLE_CRATES", warn) if tier == "Stable" else ("SEMVER_WARN_CRATES", stable)
+        if crate in other:
+            errors.append(f"semver.yml: {tier} crate `{crate}` belongs in {wanted}, not the other list")
+        elif crate not in set(lists[wanted]):
+            errors.append(f"semver.yml: {tier} crate `{crate}` is missing from {wanted}")
+    for crate in sorted((stable | warn) & SEMVER_EXEMPT):
+        errors.append(f"semver.yml: cargo-semver-checks cannot read `{crate}`; remove it from the lists")
+    for entry in (semver_env(workflow, "SEMVER_EXTRA_FEATURES") or "").split():
+        crate, _, names = entry.partition("=")
+        if crate not in stable:
+            errors.append(f"semver.yml: SEMVER_EXTRA_FEATURES names `{crate}`, which is not in SEMVER_STABLE_CRATES")
+            continue
+        for name in names.split(","):
+            if name not in features.get(crate, set()):
+                errors.append(f"semver.yml: SEMVER_EXTRA_FEATURES gives `{crate}` the feature `{name}`, which it does not declare")
+    return errors
 
 
 def check(tiers: dict[str, str], readmes: dict[str, str | None]) -> list[str]:
@@ -127,13 +189,16 @@ def check(tiers: dict[str, str], readmes: dict[str, str | None]) -> list[str]:
 
 def main() -> int:
     tiers, errors = parse_tiers((ROOT / "STABILITY.md").read_text(encoding="utf-8"))
+    packages = publishable_packages()
     readmes = {
-        crate: path.read_text(encoding="utf-8") if path.is_file() else None
-        for crate, path in publishable_crates().items()
+        package["name"]: path.read_text(encoding="utf-8") if (path := readme_path(package)).is_file() else None
+        for package in packages
     }
     errors += check(tiers, readmes)
+    features = {package["name"]: set(package["features"]) for package in packages}
+    errors += check_semver(tiers, features, SEMVER_WORKFLOW.read_text(encoding="utf-8"))
     if errors:
-        print("stability labels: STABILITY.md and the crate READMEs disagree", file=sys.stderr)
+        print("stability labels: STABILITY.md, the crate READMEs and semver.yml disagree", file=sys.stderr)
         for error in errors:
             print(f"  {error}", file=sys.stderr)
         return 1

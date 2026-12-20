@@ -650,6 +650,8 @@ jobs:
         # Stability guard: every publishable crate has one tier in STABILITY.md, and its
         # README's label, which crates.io shows, names the same tier.
         bash scripts/check-stability-labels.sh
+        # Retired-model guard: no example names a model the catalog lists as retired.
+        bash scripts/check-retired-models.sh
         python3 -m unittest discover -s scripts/tests
 
   # ── Scaffolds: cargo-adk generated projects compile ────────────

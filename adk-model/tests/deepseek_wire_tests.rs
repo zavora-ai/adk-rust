@@ -977,3 +977,41 @@ async fn live_flash_reads_an_image_a_tool_returned() {
     assert!(error.is_none(), "{error:?}");
     assert!(responses.iter().any(|response| response.content.is_some()));
 }
+
+/// Wave A review A-CORE-2: the response `id` of the recorded Flash-1214 stream and of a
+/// recorded unary answer is the receipt's request id. DeepSeek serves one tier, so none is
+/// reported.
+#[tokio::test]
+async fn the_receipt_keeps_the_recorded_response_id_as_the_request_id() {
+    use adk_core::{InMemoryReceiptSink, ModelCallScope};
+    use std::sync::Arc;
+
+    let streamed = server_answering(event_stream(FLASH_1214_PARALLEL_CALLS.to_string())).await;
+    let unary = server_answering(
+        ResponseTemplate::new(200).set_body_raw(FLASH_HOSTED_WEB_TOOLS, "application/json"),
+    )
+    .await;
+    for (server, stream, id) in
+        [(&streamed, true, "5c0e1a2b-7f3d-4e8a-9b21-1214a0c0ffee"), (&unary, false, "c-hosted-1")]
+    {
+        let mut request = ask("deepseek-flash");
+        if !stream {
+            hosted_web_tools(&mut request);
+        }
+        let sink = Arc::new(InMemoryReceiptSink::new());
+        let responses: Vec<_> = ModelCallScope::new()
+            .with_receipt_sink(sink.clone())
+            .generate(&client(server, DeepSeekConfig::v4_flash("key")), request, stream)
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(responses.iter().all(Result::is_ok), "{responses:?}");
+        let receipt = sink.receipts().await.pop().expect("one receipt");
+        assert_eq!(
+            (receipt.request_id.as_deref(), receipt.tier_served.as_deref()),
+            (Some(id), None),
+            "stream: {stream}"
+        );
+    }
+}

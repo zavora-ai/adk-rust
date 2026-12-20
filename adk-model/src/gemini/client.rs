@@ -1469,7 +1469,7 @@ impl GeminiModel {
             metadata.insert("logprobs".to_string(), logprobs);
         }
 
-        Ok(LlmResponse {
+        let mut response = LlmResponse {
             content,
             usage_metadata,
             finish_reason,
@@ -1484,7 +1484,11 @@ impl GeminiModel {
             interaction_id: None,
             model: resp.model_version.clone().filter(|version| !version.is_empty()),
             provider: None,
-        })
+        };
+        // The receipt keeps `responseId` as the request id. `GenerationResponse` does not model
+        // the response's service tier, so no tier is echoed.
+        crate::usage_tracking::record_echo(&mut response, resp.response_id.as_deref(), None);
+        Ok(response)
     }
 
     fn gemini_function_response_payload(response: serde_json::Value) -> serde_json::Value {

@@ -268,7 +268,9 @@ pub struct CachePolicy {
     /// Indexes into `LlmRequest::contents` after which a cache breakpoint is placed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub breakpoints: Vec<usize>,
-    /// Asks for the provider's cache diagnostics, for the call's receipt.
+    /// Asks for the provider's cache diagnostics, which the call's receipt carries in
+    /// [`Receipt::cache_diagnostics`](crate::Receipt::cache_diagnostics) when the provider
+    /// reports them (OpenAI Responses, comparing with the request's previous response).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub diagnostics: bool,
 }
@@ -345,6 +347,84 @@ impl EndUser {
     /// An end user whose identifier the caller has already made opaque.
     pub fn opaque(id: impl Into<String>) -> Self {
         Self { id: id.into() }
+    }
+}
+
+/// Whether a run fills [`RequestOptions::end_user`] from its session's user (spec 3.8 §7.2).
+///
+/// The application opts in with [`EndUserIdentity::hashed_session_user`]; the identifier is
+/// then [`EndUser::hashed`] of the session's user ID with the application's salt, so the
+/// provider never receives the raw user ID. The salt is redacted from `Debug` output.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::{Content, EndUser, EndUserIdentity, LlmRequest, RequestOptions};
+///
+/// let identity = EndUserIdentity::hashed_session_user(b"application salt");
+/// let mut request = LlmRequest::new("gpt-6.3-astra", vec![Content::new("user").with_text("Hi")]);
+/// identity.fill(&mut request, "user-42").unwrap();
+///
+/// let options = RequestOptions::from_request(&request).unwrap();
+/// assert_eq!(options.end_user, Some(EndUser::hashed(b"application salt", "user-42")));
+/// assert!(!format!("{identity:?}").contains("application salt"));
+/// assert_eq!(EndUserIdentity::default().end_user("user-42"), None);
+/// ```
+#[derive(Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EndUserIdentity {
+    /// The run leaves `end_user` as the application set it. The default.
+    #[default]
+    Off,
+    /// The run names the session's user, hashed with the salt this variant holds.
+    #[non_exhaustive]
+    HashedSessionUser {
+        /// The application secret [`EndUser::hashed`] salts the user ID with.
+        salt: Vec<u8>,
+    },
+}
+
+impl std::fmt::Debug for EndUserIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Off => f.write_str("Off"),
+            Self::HashedSessionUser { .. } => {
+                f.debug_struct("HashedSessionUser").field("salt", &"[REDACTED]").finish()
+            }
+        }
+    }
+}
+
+impl EndUserIdentity {
+    /// Names each request's end user by the session's user ID, hashed with `salt`.
+    pub fn hashed_session_user(salt: impl AsRef<[u8]>) -> Self {
+        Self::HashedSessionUser { salt: salt.as_ref().to_vec() }
+    }
+
+    /// The end user a request made for `user_id` names, or `None` when the identity is off.
+    pub fn end_user(&self, user_id: &str) -> Option<EndUser> {
+        match self {
+            Self::Off => None,
+            Self::HashedSessionUser { salt } => Some(EndUser::hashed(salt, user_id)),
+        }
+    }
+
+    /// Sets [`RequestOptions::end_user`] on `request` for `user_id`, unless the identity is off
+    /// or the request already names an end user.
+    ///
+    /// # Errors
+    ///
+    /// Returns `request_options.invalid` when the request's `extensions["adk"]` entry does not
+    /// parse as [`RequestOptions`].
+    pub fn fill(&self, request: &mut LlmRequest, user_id: &str) -> Result<()> {
+        let Some(end_user) = self.end_user(user_id) else {
+            return Ok(());
+        };
+        let options = RequestOptions::from_request(request)?;
+        if options.end_user.is_none() {
+            options.with_end_user(end_user).apply_to_request(request);
+        }
+        Ok(())
     }
 }
 
@@ -738,5 +818,49 @@ mod tests {
         let decoded: GenerateContentConfig = serde_json::from_str(&text).unwrap();
         assert_eq!(RequestOptions::from_config(&decoded).unwrap(), options);
         assert_eq!(decoded.extensions["adk"]["effort_policy"], "refuse");
+    }
+
+    fn hello() -> LlmRequest {
+        LlmRequest::new("m", vec![crate::Content::new("user").with_text("Hi")])
+    }
+
+    /// Wave A review A-CORE-4: an opted-in identity names the session's user, hashed.
+    #[test]
+    fn a_hashed_session_user_identity_fills_the_salted_hash_of_the_user() {
+        let mut request = hello();
+        RequestOptions::new().with_effort(EffortLevel::High).apply_to_request(&mut request);
+        EndUserIdentity::hashed_session_user(b"salt").fill(&mut request, "ana").unwrap();
+        assert_eq!(
+            RequestOptions::from_request(&request).unwrap(),
+            RequestOptions::new()
+                .with_effort(EffortLevel::High)
+                .with_end_user(EndUser::hashed(b"salt", "ana"))
+        );
+    }
+
+    #[test]
+    fn an_end_user_identity_keeps_the_end_user_a_request_names() {
+        let mut request = hello();
+        RequestOptions::new()
+            .with_end_user(EndUser::opaque("app-chosen"))
+            .apply_to_request(&mut request);
+        EndUserIdentity::hashed_session_user(b"salt").fill(&mut request, "ana").unwrap();
+        assert_eq!(
+            RequestOptions::from_request(&request).unwrap().end_user,
+            Some(EndUser::opaque("app-chosen"))
+        );
+    }
+
+    #[test]
+    fn the_default_end_user_identity_fills_nothing() {
+        let mut request = hello();
+        EndUserIdentity::default().fill(&mut request, "ana").unwrap();
+        assert!(request.config.is_none());
+    }
+
+    #[test]
+    fn an_end_user_identity_never_prints_its_salt() {
+        let identity = EndUserIdentity::hashed_session_user(b"s3cret-salt");
+        assert_eq!(format!("{identity:?}"), r#"HashedSessionUser { salt: "[REDACTED]" }"#);
     }
 }

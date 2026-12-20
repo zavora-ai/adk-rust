@@ -252,17 +252,22 @@ fn gemini_model() -> anyhow::Result<BoxedModel> {
 | Model (AI Studio) | Use |
 |-------------------|-----|
 | `models/gemini-3.1-flash-live-preview` | Conversations with tools and video frames; the catalog default (`GEMINI_LIVE_DEFAULT`) and the examples' default |
-| `models/gemini-3.8-live` | The newer model, with built-in reasoning: it refuses a thinking level, so none is sent, and its tools are declared `BLOCKING`. Camera frames reach it through `realtimeInput.video` |
-| `models/gemini-3.8-live-extended-thinking` | Configurable background reasoning: `RealtimeConfig::with_thinking_level(Effort::Low)`, `Medium` or `High`; the model requires a level, and ADK sends `medium` unless you set one. It accepts only non-blocking tools and speaks while they run; its `turnComplete` can come while it still works (`interactionStatus: IN_PROGRESS`), and each `turnComplete` ends a response. See the note below on tool use |
+| `models/gemini-3.8-live` | Deprecated (Google names `gemini-live-1`). Built-in reasoning: it refuses a thinking level, so none is sent, and its tools are declared `BLOCKING`. Camera frames reach it through `realtimeInput.video` |
+| `models/gemini-3.8-live-extended-thinking` | Deprecated (Google names `gemini-live-1`). Configurable background reasoning: `RealtimeConfig::with_thinking_level(Effort::Low)`, `Medium` or `High`; the model requires a level, and ADK sends `medium` unless you set one. It accepts only non-blocking tools and speaks while they run; its `turnComplete` can come while it still works (`interactionStatus: IN_PROGRESS`), and each `turnComplete` ends a response. See the note below on tool use |
 | `models/gemini-2.5-flash-native-audio-preview-12-2025` | Native audio, required for [affective dialogue](affective-dialogue.md); the catalog lists it as deprecated |
 | `models/gemini-3.5-live-translate-preview` | Translation; see the [`live_translation` example](examples.md#live_translation) |
+
+Google lists `gemini-live-1` (GA 2026-12-16) as the replacement for 3.1 Flash Live Preview and
+both 3.8 Live models. `GEMINI_LIVE_DEFAULT` stays on the preview until `gemini-live-1` has a
+published price, and ADK keys no per-model rule on `gemini-live-1`, so a session on it gets the
+generic setup: no tool behavior declared and a thinking level only when you set one.
 
 - **Transport**: WebSocket (`gemini` feature) to AI Studio, or Vertex AI Live
   (`vertex-live`, OAuth2 / ADC — see [Realtime Agents](../agents/realtime-agents.md#vertex-ai-live-google-cloud)).
   `GeminiLiveBackend::studio` connects to AI Studio's `v1alpha` endpoint.
 - **Model names differ by endpoint**: `gemini-live-2.5-flash-native-audio` is the Vertex AI
   name, which Vertex AI retires on 2026-12-13 in favour of `gemini-3.8-live`; AI Studio
-  answers it with an error. Vertex AI lists `gemini-3.8-live` and not
+  answers it with an error. Vertex AI lists `gemini-3.8-live`, itself deprecated, and not
   `gemini-3.1-flash-live-preview`.
 - **Bare ids**: AI Studio's setup takes the resource name `models/{id}` and closes the socket
   with 1007 on a bare id, so `GeminiRealtimeModel::new` adds the prefix: `gemini-3.1-flash-live-preview`

@@ -1074,6 +1074,36 @@ mod served_tier {
         let body = sent_body("gpt-6.2-sol", with_options(hello("gpt-6.2-sol"), options)).await;
         assert_eq!(body.get("prompt_cache_options"), None);
     }
+
+    /// Wave A review A-CORE-1: the diagnostics reach the receipt a sink stores, not only the
+    /// response metadata.
+    #[tokio::test]
+    async fn the_receipt_carries_the_cache_diagnostics_asked_for() {
+        let diagnostics = json!({"type": "cache_hit"});
+        let server = server_answering(completed(
+            "gpt-6.2-sol",
+            json!({"prompt_cache_diagnostics": diagnostics}),
+        ))
+        .await;
+        let request = with_openai(
+            with_options(
+                hello("gpt-6.2-sol"),
+                RequestOptions::new().with_cache(CachePolicy::new().with_diagnostics()),
+            ),
+            json!({"previous_response_id": "resp_1"}),
+        );
+        let sink = Arc::new(InMemoryReceiptSink::new());
+        let scope = ModelCallScope::new().with_receipt_sink(sink.clone());
+        scope
+            .generate(&client(&server, "gpt-6.2-sol"), request, false)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let receipt = sink.receipts().await.pop().expect("one receipt");
+        assert_eq!(receipt.cache_diagnostics, Some(diagnostics));
+    }
 }
 
 mod audio_input {
