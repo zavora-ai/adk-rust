@@ -206,3 +206,74 @@ fn from_env_prefers_the_api_key_then_the_auth_token() {
         assert!(!headers.contains_key("authorization"));
     }
 }
+
+#[tokio::test]
+async fn model_listing_uses_the_token_provider() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"type": "model", "id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5",
+                      "created_at": "2026-11-01T00:00:00Z"}],
+            "has_more": false, "first_id": "claude-sonnet-5-5", "last_id": "claude-sonnet-5-5"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models/claude-sonnet-5-5"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "model", "id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5",
+            "created_at": "2026-11-01T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+    let client = AnthropicClient::new(
+        AnthropicConfig::new("", "claude-sonnet-5-5").with_base_url(server.uri()),
+    )
+    .unwrap()
+    .with_token_provider(Arc::new(Counting(AtomicUsize::new(0))));
+
+    assert_eq!(client.list_models().await.unwrap()[0].id, "claude-sonnet-5-5");
+    assert_eq!(client.get_model("claude-sonnet-5-5").await.unwrap().id, "claude-sonnet-5-5");
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 2);
+    for (index, sent) in received.iter().enumerate() {
+        assert_eq!(sent.headers["authorization"], format!("Bearer token-{}", index + 1));
+        assert!(sent.headers.get("x-api-key").is_none());
+    }
+}
+
+/// Never answers.
+struct Hung;
+
+#[async_trait]
+impl AnthropicTokenProvider for Hung {
+    async fn token(&self) -> Result<String, AdkError> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn a_hung_token_provider_fails_within_the_request_timeout() {
+    let server = MockServer::start().await;
+    let mut config = AnthropicConfig::new("", "claude-sonnet-5-5").with_base_url(server.uri());
+    config.request_timeout_secs = Some(1);
+    let client = AnthropicClient::new(config)
+        .unwrap()
+        .with_token_provider(Arc::new(Hung))
+        .with_retry_config(RetryConfig::disabled());
+
+    let error = tokio::time::timeout(Duration::from_secs(10), async {
+        match client.generate_content(request(), false).await {
+            Ok(stream) => stream.try_collect::<Vec<_>>().await.unwrap_err(),
+            Err(error) => error,
+        }
+    })
+    .await
+    .expect("the token fetch is bounded");
+    assert_eq!(
+        (error.code.as_str(), error.category),
+        ("model.anthropic.token_timeout", ErrorCategory::Timeout)
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

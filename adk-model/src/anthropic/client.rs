@@ -334,9 +334,7 @@ impl AnthropicClient {
         client = client
             .with_max_retries(0)
             .with_detailed_errors(true)
-            .with_timeout(std::time::Duration::from_secs(
-                config.request_timeout_secs.unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECS),
-            ))
+            .with_timeout(request_timeout(&config))
             .map_err(|e| AdkError::model(format!("Failed to create Anthropic client: {e}")))?;
         if let Some(version) = &config.api_version {
             client = client.with_api_version(version.clone()).map_err(convert_anthropic_error)?;
@@ -855,6 +853,27 @@ impl AnthropicClient {
             }
         }
 
+        // From `2026-10-21` the API also rejects a document in an assistant turn.
+        let assistant_document = messages.iter().any(|message| {
+            message.role == adk_anthropic::MessageRole::Assistant
+                && matches!(&message.content, adk_anthropic::MessageParamContent::Array(blocks)
+                    if blocks.iter().any(|block| matches!(block, ContentBlock::Document(_))))
+        });
+        if version_rejects_sampling && assistant_document {
+            let version = anthropic_config.api_version.as_deref().unwrap_or_default();
+            return Err(AdkError::new(
+                ErrorComponent::Model,
+                ErrorCategory::InvalidInput,
+                "model.anthropic.version_unsupported_content",
+                format!(
+                    "anthropic-version {version} rejects a document block in an assistant turn; \
+                     move the document to a user turn, or set an earlier version with \
+                     AnthropicConfig::with_api_version"
+                ),
+            )
+            .with_provider("anthropic"));
+        }
+
         // The request's cache TTL wins over the client's and turns on automatic caching.
         let cache = options.cache.as_ref();
         let request_ttl = cache.and_then(|cache| cache.ttl).and_then(super::options::cache_ttl);
@@ -1025,6 +1044,13 @@ impl AnthropicClient {
         keep_compaction_block_first(&mut params.messages);
         Ok(params)
     }
+}
+
+/// The total time one request may take, which also bounds a token provider's answer.
+pub(super) fn request_timeout(config: &AnthropicConfig) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        config.request_timeout_secs.unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECS),
+    )
 }
 
 /// Keeps a compaction block only where the API accepts one — first in the first message — and
@@ -1449,11 +1475,15 @@ impl Llm for AnthropicClient {
     /// Opens the pooled connections of the request and stream clients with a `GET
     /// /v1/models` each; no tokens are spent.
     async fn prewarm(&self) -> Result<(), AdkError> {
-        super::credentials::authorize(&self.client, self.token_provider.as_deref())
-            .await?
-            .prewarm()
-            .await
-            .map_err(convert_anthropic_error)
+        super::credentials::authorize(
+            &self.client,
+            self.token_provider.as_deref(),
+            request_timeout(&self.config),
+        )
+        .await?
+        .prewarm()
+        .await
+        .map_err(convert_anthropic_error)
     }
 
     #[tracing::instrument(
@@ -1507,7 +1537,7 @@ impl Llm for AnthropicClient {
                         let async_adapter = shape_async_tools(model_ref, async_setting, &request, &mut params, &mut unmodelled_tools, user_adapter)?;
                         let holds_waits = async_adapter.is_some();
                         let adapter = async_adapter.as_ref().or(user_adapter);
-                        let client = super::credentials::authorize(client_ref, provider).await?;
+                        let client = super::credentials::authorize(client_ref, provider, request_timeout(cfg)).await?;
                         let client_ref = client.as_ref();
                         params.stream = true;
                         let forms = super::toolsets::ToolsetForms::of(params.tools.as_deref().unwrap_or_default());
@@ -1578,7 +1608,7 @@ impl Llm for AnthropicClient {
                         let async_adapter = shape_async_tools(model_ref, async_setting, &request, &mut params, &mut unmodelled_tools, user_adapter)?;
                         let holds_waits = async_adapter.is_some();
                         let adapter = async_adapter.as_ref().or(user_adapter);
-                        let client = super::credentials::authorize(client_ref, provider).await?;
+                        let client = super::credentials::authorize(client_ref, provider, request_timeout(cfg)).await?;
                         let client_ref = client.as_ref();
                         let forms = super::toolsets::ToolsetForms::of(params.tools.as_deref().unwrap_or_default());
                         // A compaction request remembers its tools for the conversation that
@@ -2032,6 +2062,27 @@ mod tests {
             .unwrap()
             .with_default_headers(headers);
         assert_eq!(client.anthropic_config().api_version.as_deref(), Some("2026-10-21"));
+    }
+
+    #[test]
+    fn api_version_2026_10_21_refuses_a_document_in_an_assistant_turn() {
+        let pdf = Content::new("model").with_inline_data("application/pdf", b"%PDF-1.7".to_vec());
+        let request = make_request(vec![
+            Content::new("user").with_text("Summarize the report."),
+            pdf,
+            Content::new("user").with_text("And the totals?"),
+        ]);
+        let current =
+            AnthropicConfig::new("test", "claude-sonnet-5-5").with_api_version("2026-10-21");
+        let error =
+            AnthropicClient::build_message_params("claude-sonnet-5-5", 4096, &request, &current)
+                .expect_err("an assistant document is refused under 2026-10-21");
+        assert_eq!(error.code, "model.anthropic.version_unsupported_content");
+        let earlier = AnthropicConfig::new("test", "claude-sonnet-5-5");
+        assert!(
+            AnthropicClient::build_message_params("claude-sonnet-5-5", 4096, &request, &earlier)
+                .is_ok()
+        );
     }
 
     #[test]
