@@ -761,7 +761,6 @@ async fn live_a_client_delegation_is_answered_and_spoken() {
         }
     })
     .await;
-    println!("spoken after the delegation: {said:?}");
     session.close().await.unwrap();
     silence.abort();
     delegations.await.unwrap();
