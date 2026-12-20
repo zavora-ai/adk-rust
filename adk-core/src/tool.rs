@@ -697,6 +697,23 @@ pub trait ToolContext: CallbackContext {
         None
     }
 
+    /// Returns the resource lanes of the invocation this call belongs to
+    /// ([`InvocationContext::resource_lanes`](crate::InvocationContext::resource_lanes)), so an
+    /// agent-as-tool adapter's sub-agent queues on its caller's lanes.
+    ///
+    /// The default is [`LaneRegistry::shared`](crate::LaneRegistry::shared); `LlmAgent` and
+    /// `CodeActAgent` return their invocation's lanes.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let lanes = ctx.resource_lanes();
+    /// let permit = lanes.try_acquire("app/desktop");
+    /// ```
+    fn resource_lanes(&self) -> Arc<dyn crate::ResourceLanes> {
+        crate::LaneRegistry::shared()
+    }
+
     /// Returns the parent run configuration, when exposed by the runtime.
     fn run_config(&self) -> Option<&RunConfig> {
         None

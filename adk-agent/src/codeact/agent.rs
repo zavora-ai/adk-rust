@@ -3586,6 +3586,9 @@ impl ToolContext for CodeToolContext {
     fn function_call_id(&self) -> &str {
         &self.function_call_id
     }
+    fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
+        self.inner.resource_lanes()
+    }
     fn idempotency_key(&self) -> String {
         self.idempotency_key.clone()
     }

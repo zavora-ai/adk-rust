@@ -2475,6 +2475,10 @@ impl ToolContext for AgentToolContext {
         &self.function_call_id
     }
 
+    fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
+        self.parent_ctx.resource_lanes()
+    }
+
     fn agent_tool_names(&self) -> Option<Vec<String>> {
         self.agent_tools.clone()
     }
