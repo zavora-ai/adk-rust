@@ -80,6 +80,21 @@ mod openai_live {
     }
 }
 
+#[cfg(feature = "muse-voice")]
+mod muse_voice {
+    /// `muse-voice` forwards `adk-realtime/muse-voice`, so Muse Realtime Voice's configuration,
+    /// tool model and pricing are reachable under `adk_rust::realtime`.
+    #[test]
+    fn muse_realtime_voice_is_reachable() {
+        use adk_rust::realtime::metering::{DurationPricing, DurationUsage};
+        use adk_rust::realtime::muse::{DEFAULT_MODEL, MuseToolModel, MuseVoiceConfig};
+        assert_eq!(MuseVoiceConfig::new("hi").model(), DEFAULT_MODEL);
+        assert_eq!(adk_rust::Llm::name(&MuseToolModel::new("muse-spark-1.3")), "muse-spark-1.3");
+        let minute = DurationUsage::new(60_000, 0);
+        assert_eq!(DurationPricing::muse_realtime_voice().cost_micro_usd(&minute), 20_000);
+    }
+}
+
 #[cfg(feature = "code-tools")]
 mod code_tools {
     use adk_rust::Tool;

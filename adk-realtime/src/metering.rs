@@ -356,6 +356,22 @@ impl DurationPricing {
         if without_video { Self::per_minute(0.05, 0.02) } else { Self::gpt_live() }
     }
 
+    /// Meta Muse Realtime Voice's published price: $0.02 per session minute, active or
+    /// standby (<https://dev.meta.ai/docs/pricing-rate-limits>, retrieved 2026-12-19). The rate
+    /// card in `adk-model`'s catalog holds the same price under provider `muse`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_realtime::metering::{DurationPricing, DurationUsage};
+    ///
+    /// let usage = DurationUsage::new(90_000, 30_000);
+    /// assert_eq!(DurationPricing::muse_realtime_voice().cost_micro_usd(&usage), 40_000);
+    /// ```
+    pub fn muse_realtime_voice() -> Self {
+        Self::per_minute(0.02, 0.02)
+    }
+
     /// The cost of `usage` in micro-USD: every kind of time priced per millisecond, summed,
     /// and rounded up once, so the cost of a total equals the sum of the costs committed on
     /// the way to it when each is taken as a difference of totals.

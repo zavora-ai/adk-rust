@@ -20,7 +20,7 @@ runner.
 
 - **RealtimeAgent** — implements `adk_core::Agent` with instructions, tools, sub-agent handoff,
   and agent and tool callbacks
-- **Providers** — OpenAI Realtime API, Gemini Live API, Vertex AI Live API
+- **Providers** — OpenAI Realtime API, Gemini Live API, Vertex AI Live API, Meta Muse Realtime Voice
 - **Transports** — WebSocket, WebRTC (OpenAI), and a LiveKit bridge
 - **Audio** — PCM16 and G.711 (µ-law, A-law) encodings; Opus on the WebRTC transport
 - **Voice activity detection** — server-side VAD, and `Manual` or `Automatic` interruption handling
@@ -68,6 +68,7 @@ runner.
 | Google Gemini Live | `gemini-3.1-flash-live-preview` (default); `gemini-3.8-live` and `gemini-3.8-live-extended-thinking`, both deprecated | WebSocket | `gemini` |
 | Vertex AI Live | `gemini-3.8-live` (deprecated) | WebSocket with OAuth2 (ADC) | `vertex-live` |
 | LiveKit | any of the above | WebRTC bridge | `livekit` |
+| Meta Muse Realtime Voice | `muse-realtime-voice-1.0` | WebSocket; no WebRTC, SIP or ephemeral tokens | `muse-voice` (Experimental) |
 
 | Gemini Live model | Choose it for | Setup |
 |-------------------|---------------|-------|
@@ -265,6 +266,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 and publishes model audio to the room. `bridge_input(track, &runner)` feeds a participant's audio
 track into a `RealtimeRunner`; `bridge_gemini_input` does the same at Gemini's 16 kHz.
 
+### Muse Realtime Voice
+
+```toml
+adk-realtime = { version = "3.0.0", features = ["muse-voice"] }
+```
+
+Muse Realtime Voice (`muse`) carries a whole voice conversation over one WebSocket: PCM16 at
+24 kHz in both directions, the key in the handshake frame only. The voice model delegates work
+it cannot do in conversation, and both delegation types run tools through
+`adk_core::authorize_tool_call`:
+
+| Delegation | What reaches the application | Adapter |
+|------------|------------------------------|---------|
+| `MuseDelegation::Client` | `DelegationCreated`, with no task text | `MuseDelegationBridge` runs the conversation as a governed `Runner` run and sends the answer as the delegation's commentary, then asks for a reply: Muse does not speak a commentary on its own |
+| `MuseDelegation::Responses` | `ToolCall` for each function call of the Muse backend | `MuseToolDriver` runs each step's calls on an `LlmAgent` over `MuseToolModel`, returns each output, and lets the backend continue; the voice model speaks the answer |
+
+A call held for approval keeps its delegation open and resumes through the runner's held-call
+path (`resume`). `MuseVoiceMeter` meters session time at $0.02 a minute and the backend's tokens
+from `delegation.response.done`; a capped run that cannot price the backend refuses the session
+before it connects.
+
+```rust,ignore
+use adk_realtime::muse::{MuseDelegation, MuseVoiceConfig, MuseVoiceEvent, MuseVoiceSessions};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = MuseVoiceConfig::new("You track orders. Be brief.")
+        .with_voice("jade")
+        .with_delegation(MuseDelegation::Client)
+        .with_delegation_instructions("The backend looks up orders and delivery windows.");
+    let session = MuseVoiceSessions::new(std::env::var("META_API_KEY")?).connect(config).await?;
+    session.append_audio(&[0; 4_800]).await?;
+    while let Ok(event) = session.next_event().await {
+        match event {
+            MuseVoiceEvent::DelegationCreated { delegation_id } => {
+                session.send_result(&delegation_id, "Order 1042 arrives today.").await?;
+            }
+            MuseVoiceEvent::Closed { .. } => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+```
+
 ## Mid-session context mutation
 
 `RealtimeRunner::update_session` swaps instructions and tools without dropping the call:
@@ -405,6 +451,7 @@ provider's reason.
 | `vertex-live` | Vertex AI Live API with ADC (implies `gemini`) | GCP credentials |
 | `openai-live` | OpenAI GPT-Live (`openai::live`): `LiveSessions`, `LiveSession` and `OpenAILiveModel`, speech eagerness and caller audio to the Responses backend, `gpt-live-1.2` browser video with sharing sync and video metering, context appends, duration and decision-token metering per session (`LiveMeter`, on the client's clock, across sideband reattaches), `close_on_freeze`, store, fork and reconnect, browser WebRTC session creation with a `DataChannelPolicy` and standby, the `LiveSideband`, Decisions delegation and transcript triggers read as `DecisionResponse`s, SIP calls in and out with DTMF on the `telephony` traits, the `DelegationBridge` into a governed `Runner` run, and the `LiveResponsesDriver` that runs the calls a Responses backend leaves to the client as governed runs (implies `openai`, `telephony`); Experimental | |
 | `openai-webrtc` | OpenAI WebRTC transport with Opus (implies `openai`) | cmake |
+| `muse-voice` | Meta Muse Realtime Voice (`muse`): `MuseVoiceSessions`, `MuseVoiceSession` and `MuseVoiceModel`, client delegation through `MuseDelegationBridge` and Responses delegation through `MuseToolDriver`, both as governed runs, session-time and delegated-token metering (`MuseVoiceMeter`) (implies `telephony`). Experimental | a Meta API key |
 | `livekit` | LiveKit WebRTC bridge | a LiveKit server |
 | `telephony` | Provider-neutral call control (`CallControl`, `CallAnswerer`, `OutboundDialer`), `hang_up_on_freeze`, and the call-control tools | |
 | `openai-sip` | OpenAI Realtime SIP: webhook verification, accept, reject, refer, hang up, and a session attached to a call (implies `openai`, `telephony`) | an OpenAI SIP trunk |
