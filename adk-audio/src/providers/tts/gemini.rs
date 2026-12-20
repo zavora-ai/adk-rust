@@ -4,9 +4,6 @@
 //! (<https://aistudio.google.com/docs/speech-generation>):
 //! - `gemini-3.8-flash-tts` — studio-grade, expressive, multi-speaker (default)
 //! - `gemini-3.8-flash-lite-tts` — fast, cost-efficient, multi-speaker
-//! - `gemini-3.1-flash-tts-preview` — shuts down on 2026-12-18
-//! - `gemini-2.5-flash-preview-tts` — shuts down on 2026-12-18
-//! - `gemini-2.5-pro-preview-tts` — shuts down on 2026-12-18
 
 use std::pin::Pin;
 
@@ -26,12 +23,6 @@ pub mod models {
     pub const GEMINI_3_8_FLASH_TTS: &str = "gemini-3.8-flash-tts";
     /// Gemini 3.8 Flash-Lite TTS — fast and cost-efficient, multi-speaker.
     pub const GEMINI_3_8_FLASH_LITE_TTS: &str = "gemini-3.8-flash-lite-tts";
-    /// Gemini 3.1 Flash TTS preview. Shuts down on 2026-12-18; use [`GEMINI_3_8_FLASH_TTS`].
-    pub const GEMINI_3_1_FLASH_TTS: &str = "gemini-3.1-flash-tts-preview";
-    /// Gemini 2.5 Flash TTS — fast, multi-speaker.
-    pub const GEMINI_2_5_FLASH_TTS: &str = "gemini-2.5-flash-preview-tts";
-    /// Gemini 2.5 Pro TTS — high-fidelity, multi-speaker.
-    pub const GEMINI_2_5_PRO_TTS: &str = "gemini-2.5-pro-preview-tts";
 }
 
 /// Speaker configuration for multi-speaker TTS.

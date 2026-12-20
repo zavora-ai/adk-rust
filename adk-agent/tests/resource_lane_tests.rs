@@ -242,7 +242,7 @@ async fn a_call_waiting_for_approval_holds_no_lane() {
     let waiting = start(&first, "s1", Some(config)).await;
     let other = async {
         asked.notified().await;
-        assert!(lanes.try_acquire("desktop").is_some(), "the approval wait holds the lane");
+        assert!(lanes.try_acquire("desk/desktop").is_some(), "the approval wait holds the lane");
         let events = finish(start(&second, "s2", None).await, Vec::new()).await;
         approve.notify_one();
         events
@@ -257,4 +257,66 @@ async fn a_call_waiting_for_approval_holds_no_lane() {
     assert_eq!(answers(&second_events), [json!({ "status": "done" })]);
     assert_eq!(lane_states(&first_events), [LaneState::Acquired]);
     assert_eq!(answers(&first_events), [json!({ "status": "done" })]);
+}
+
+/// A tool on the `desktop` lane that records whether the lanes its context reaches show the
+/// lane held, as they do when they are its invocation's.
+struct SeesItsLanes {
+    held: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl Tool for SeesItsLanes {
+    fn name(&self) -> &str {
+        "look"
+    }
+    fn description(&self) -> &str {
+        "looks at the desktop"
+    }
+    fn resource_lane(&self) -> Option<&str> {
+        Some("desktop")
+    }
+    async fn execute(&self, ctx: Arc<dyn ToolContext>, _args: Value) -> Result<Value> {
+        let held = ctx.resource_lanes().try_acquire("desk/desktop").is_none();
+        self.held.store(held, Ordering::SeqCst);
+        Ok(json!({ "status": "done" }))
+    }
+}
+
+/// E-TOOL-4: a tool's context reaches its invocation's resource lanes, so an agent-as-tool
+/// adapter's sub-agent queues on its caller's lanes.
+#[tokio::test]
+async fn a_tool_context_reaches_its_invocations_lanes() {
+    let lanes = Arc::new(LaneRegistry::new());
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sessions = Arc::new(InMemorySessionService::new());
+    sessions
+        .create(CreateRequest {
+            app_name: "desk".to_string(),
+            user_id: "ana".to_string(),
+            session_id: Some("s1".to_string()),
+            state: Default::default(),
+        })
+        .await
+        .unwrap();
+    let model = ScriptedLlm::new(
+        "scripted",
+        [ScriptedResponse::function_call("look", json!({})), ScriptedResponse::text("done")],
+    );
+    let agent = LlmAgentBuilder::new("desk")
+        .model(Arc::new(model) as Arc<dyn Llm>)
+        .tool(Arc::new(SeesItsLanes { held: held.clone() }))
+        .build()
+        .unwrap();
+    let runner = Runner::builder()
+        .app_name("desk")
+        .agent(Arc::new(agent))
+        .session_service(sessions as Arc<dyn SessionService>)
+        .resource_lanes(lanes)
+        .build()
+        .unwrap();
+
+    finish(start(&runner, "s1", None).await, Vec::new()).await;
+
+    assert!(held.load(Ordering::SeqCst), "the context reaches the lanes the call holds");
 }

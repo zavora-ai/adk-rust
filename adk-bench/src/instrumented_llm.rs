@@ -2,7 +2,8 @@
 //!
 //! Wraps any `Llm` implementation and forces deterministic configuration
 //! (temperature=0, top_p=1.0, seed=42) while recording precise timing
-//! for each `generate_content` call.
+//! for each `generate_content` call. With a provider named, a sampling parameter the
+//! model's capability row refuses or ignores is left out, so the request stays valid.
 //!
 //! # Example
 //!
@@ -11,7 +12,7 @@
 //! use adk_bench::InstrumentedLlm;
 //!
 //! let inner: Arc<dyn Llm> = /* your model */;
-//! let instrumented = InstrumentedLlm::new(inner);
+//! let instrumented = InstrumentedLlm::new(inner).with_provider("gemini");
 //! // Use instrumented as any Llm implementation
 //! let records = instrumented.records().await;
 //! ```
@@ -20,6 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use adk_core::{GenerateContentConfig, Llm, LlmRequest, LlmResponseStream};
+use adk_model::catalog::{RequestParameter, capabilities};
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
@@ -65,11 +67,13 @@ impl Default for DeterministicConfig {
 /// Wraps any [`Llm`] implementation, forwarding calls while recording
 /// precise timestamps for framework overhead calculation. Forces
 /// deterministic configuration on every request to ensure reproducible
-/// benchmark results.
+/// benchmark results, except for the sampling parameters the model's capability row
+/// refuses or ignores ([`with_provider`](Self::with_provider)).
 pub struct InstrumentedLlm {
     inner: Arc<dyn Llm>,
     records: Arc<Mutex<Vec<LlmCallRecord>>>,
     deterministic_config: DeterministicConfig,
+    provider: Option<String>,
 }
 
 impl InstrumentedLlm {
@@ -80,7 +84,27 @@ impl InstrumentedLlm {
             inner,
             records: Arc::new(Mutex::new(Vec::new())),
             deterministic_config: DeterministicConfig::default(),
+            provider: None,
         }
+    }
+
+    /// Names the provider of the wrapped model, so its capability row
+    /// ([`adk_model::catalog::capabilities`]) decides which sampling parameters are sent.
+    ///
+    /// `temperature` and `top_p` are left out for a model whose row lists them as refused or
+    /// ignored, such as `gemini-helium`; the seed is always sent. Without a provider, or for a
+    /// model without a row, both are sent.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use adk_bench::InstrumentedLlm;
+    ///
+    /// let instrumented = InstrumentedLlm::new(gemini_model).with_provider("gemini");
+    /// ```
+    pub fn with_provider(mut self, provider: impl Into<String>) -> Self {
+        self.provider = Some(provider.into());
+        self
     }
 
     /// Sets a custom deterministic configuration, consuming and returning self.
@@ -131,10 +155,22 @@ impl Llm for InstrumentedLlm {
         mut req: LlmRequest,
         stream: bool,
     ) -> adk_core::Result<LlmResponseStream> {
-        // Force deterministic config on the request
+        // Force deterministic config on the request, leaving out what the model refuses
+        // or ignores: a refused parameter would fail every call of the run.
+        let row =
+            self.provider.as_deref().and_then(|provider| capabilities(provider, self.inner.name()));
+        let sent = |parameter: RequestParameter| {
+            row.is_none_or(|row| {
+                !row.rejects.contains(&parameter) && !row.ignores.contains(&parameter)
+            })
+        };
         let config = req.config.get_or_insert_with(GenerateContentConfig::default);
-        config.temperature = Some(self.deterministic_config.temperature);
-        config.top_p = Some(self.deterministic_config.top_p);
+        if sent(RequestParameter::Temperature) {
+            config.temperature = Some(self.deterministic_config.temperature);
+        }
+        if sent(RequestParameter::TopP) {
+            config.top_p = Some(self.deterministic_config.top_p);
+        }
         if let Some(seed) = self.deterministic_config.seed {
             config.seed = Some(seed);
         }
@@ -165,5 +201,73 @@ impl Llm for InstrumentedLlm {
 
     fn schema_adapter(&self) -> &dyn adk_core::schema_adapter::SchemaAdapter {
         self.inner.schema_adapter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Records each request it is sent and answers with an empty stream.
+    struct Recorder {
+        model: &'static str,
+        sent: Arc<Mutex<Vec<LlmRequest>>>,
+    }
+
+    #[async_trait]
+    impl Llm for Recorder {
+        fn name(&self) -> &str {
+            self.model
+        }
+
+        async fn generate_content(
+            &self,
+            req: LlmRequest,
+            _stream: bool,
+        ) -> adk_core::Result<LlmResponseStream> {
+            self.sent.lock().await.push(req);
+            Ok(Box::pin(futures::stream::empty()))
+        }
+    }
+
+    /// The `temperature`, `top_p` and seed of the request the wrapped model receives.
+    async fn sent_sampling(
+        model: &'static str,
+        provider: Option<&str>,
+    ) -> (Option<f32>, Option<f32>, Option<i64>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut llm = InstrumentedLlm::new(Arc::new(Recorder { model, sent: sent.clone() }));
+        if let Some(provider) = provider {
+            llm = llm.with_provider(provider);
+        }
+        drop(llm.generate_content(LlmRequest::new(model, Vec::new()), false).await.unwrap());
+        let config = sent.lock().await.remove(0).config.unwrap();
+        (config.temperature, config.top_p, config.seed)
+    }
+
+    #[tokio::test]
+    async fn the_default_gemini_model_is_sent_no_sampling_parameter() {
+        // `cargo adk bench` runs `GEMINI_DEFAULT`, whose row ignores both and whose client
+        // refuses a request that carries either.
+        let sampling = sent_sampling(adk_model::catalog::GEMINI_DEFAULT, Some("gemini")).await;
+        assert_eq!(sampling, (None, None, Some(42)));
+    }
+
+    #[tokio::test]
+    async fn a_model_that_refuses_sampling_is_sent_none() {
+        assert_eq!(sent_sampling("gemini-3.8-flash", Some("gemini")).await, (None, None, Some(42)));
+    }
+
+    #[tokio::test]
+    async fn a_model_that_takes_sampling_is_sent_both() {
+        let sampling = sent_sampling("gemini-3.5-flash-lite", Some("gemini")).await;
+        assert_eq!(sampling, (Some(0.0), Some(1.0), Some(42)));
+    }
+
+    #[tokio::test]
+    async fn without_a_provider_or_a_row_both_are_sent() {
+        let both = (Some(0.0), Some(1.0), Some(42));
+        assert_eq!(sent_sampling("gemini-helium", None).await, both);
+        assert_eq!(sent_sampling("my-fine-tune", Some("openai")).await, both);
     }
 }

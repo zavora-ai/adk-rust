@@ -81,6 +81,35 @@ impl SessionActivity {
         ActivityGuard { runs: self.runs.clone(), identity }
     }
 
+    /// Records a turn on `identity` only when no turn runs on it, in one step, so of two
+    /// callers that claim an idle session exactly one succeeds.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::identity::AdkIdentity;
+    /// use adk_runner::SessionActivity;
+    ///
+    /// let activity = SessionActivity::new();
+    /// let identity = AdkIdentity::new(
+    ///     "app".try_into().unwrap(),
+    ///     "alice".try_into().unwrap(),
+    ///     "s1".try_into().unwrap(),
+    /// );
+    /// let claim = activity.try_enter(identity.clone()).expect("the session is idle");
+    /// assert!(activity.try_enter(identity.clone()).is_none(), "a turn runs on it");
+    /// drop(claim);
+    /// assert!(activity.try_enter(identity).is_some());
+    /// ```
+    pub fn try_enter(&self, identity: AdkIdentity) -> Option<ActivityGuard> {
+        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        if runs.contains_key(&identity) {
+            return None;
+        }
+        runs.insert(identity.clone(), 1);
+        Some(ActivityGuard { runs: self.runs.clone(), identity })
+    }
+
     /// Whether a turn runs on `identity`.
     pub fn is_active(&self, identity: &AdkIdentity) -> bool {
         self.runs.lock().unwrap_or_else(|e| e.into_inner()).contains_key(identity)

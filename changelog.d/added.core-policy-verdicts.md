@@ -7,7 +7,11 @@
   `authorize_tool_call_outcome` returns every outcome as a `ToolGateOutcome`;
   `authorize_tool_call` keeps its signature and refuses a call returned unmade or not made now.
   An approval at or after the window's close is a denial, a handler that has not answered when it
-  closes declines the call, and `ToolGate::with_clock` reads the time from a `ManualClock`.
+  closes declines the call, and `ToolGate::with_clock` reads the time from a `ManualClock`. The
+  window is fixed when a call is first held: `LlmAgent` records it in the held response
+  (`confirmation_pending_response_until`, read back with `held_call_window`) and `CodeActAgent`
+  beside its checkpoint, and `CallFacts::with_held_window` passes it on resume, where a later
+  evaluation can close the window earlier but never extend it.
   `LlmAgent`, `CodeActAgent` and the realtime runners pass each call's `CallFacts`: the tool's
   `effect_class` and `Tool::call_intent`, so `PolicyCall` and `GateCall` now carry the effect
   class and the declared effect, and an `IntentTool` call that sets a hidden argument is returned

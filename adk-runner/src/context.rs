@@ -337,7 +337,8 @@ struct PendingFunctionCall {
     invocation_id: Option<String>,
 }
 
-/// A call whose current answer is a confirmation-pending response.
+/// A call whose current answer stands in for a result still to come: a confirmation-pending
+/// response, or a long-running call's [`PendingToolResult`](adk_core::PendingToolResult).
 struct HeldAnswer {
     /// Where the pending response sits in the source history.
     response: PartLocation,
@@ -361,9 +362,11 @@ struct HeldAnswer {
 /// reject a response without its call.
 ///
 /// A call held for confirmation is answered with a confirmation-pending response,
-/// and a later run that resumes the call persists its real response. The later
-/// response supersedes the pending one in place, so every call keeps exactly one
-/// response and providers that reject duplicates accept the history.
+/// and a later run that resumes the call persists its real response. A long-running call
+/// answered pending ([`PendingToolResult`](adk_core::PendingToolResult)) is answered later by
+/// its delivered result. The later response supersedes the pending one in place, so every call
+/// keeps exactly one response, paired with its call in every later turn, and providers that
+/// reject duplicates accept the history.
 fn close_interrupted_tool_calls(history: Vec<HistoryContent>) -> Vec<Content> {
     let mut pending = Vec::<PendingFunctionCall>::new();
     let mut removed_parts = std::collections::HashSet::<PartLocation>::new();
@@ -420,7 +423,9 @@ fn close_interrupted_tool_calls(history: Vec<HistoryContent>) -> Vec<Content> {
                     let location = PartLocation { content: content_index, part: part_index };
                     if let Some(index) = matching_index {
                         let call = pending.remove(index);
-                        if adk_core::is_confirmation_pending(&function_response.response) {
+                        if adk_core::is_confirmation_pending(&function_response.response)
+                            || adk_core::PendingToolResult::from_part(part).is_some()
+                        {
                             held_answers.push(HeldAnswer {
                                 response: location,
                                 id: id.clone(),
@@ -453,10 +458,13 @@ fn close_interrupted_tool_calls(history: Vec<HistoryContent>) -> Vec<Content> {
                         Some(response_id) => held.id.as_deref() == Some(response_id.as_str()),
                         None => held.id.is_none() && held.name == function_response.name,
                     }) {
-                        // The resumed call's response takes the pending response's place.
+                        // The resumed call's response, or the delivered result, takes the pending
+                        // response's place.
                         removed_parts.insert(location);
                         superseded.insert(held_answers[index].response, part.clone());
-                        if !adk_core::is_confirmation_pending(&function_response.response) {
+                        if !adk_core::is_confirmation_pending(&function_response.response)
+                            && adk_core::PendingToolResult::from_part(part).is_none()
+                        {
                             held_answers.remove(index);
                         }
                     } else {

@@ -291,7 +291,9 @@ bundled file expects the repository root:
 
 ## Design principles
 
-- **Real LLM calls** — no mocks; `InstrumentedLlm` sends temperature 0, `top_p` 1.0, and seed 42.
+- **Real LLM calls** — no mocks; `InstrumentedLlm` sends temperature 0, `top_p` 1.0, and seed 42,
+  leaving out the sampling parameters the model's capability row refuses or ignores (`gemini-helium`,
+  the default, takes the seed only).
 - **Overhead isolation** — `InstrumentedLlm` records per-call timing; framework overhead is the
   total turn time minus the LLM round trip.
 - **Same inputs** — every framework gets the same workload, model, and `BENCH_START_EPOCH_NS`

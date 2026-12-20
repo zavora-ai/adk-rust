@@ -4,8 +4,4 @@
   are sent as `context_management` instead of request metadata. `compact_response` calls
   `POST /responses/compact` with `previous_response_id`, where it posted to a path the API
   does not serve. Requests sent over the WebSocket transport carry the body HTTP sends: the
-  `max` reasoning effort, the request adapter's edits and `context_management`. From the
-  capability table, `temperature` and `top_p` are left out for models that refuse them, system
-  text goes first in `input` as a `developer` message on GPT-6.2 and later, which bill
-  `instructions` uncached, and replayed assistant text carries `phase: final_answer` on models
-  that take message phases.
+  `max` reasoning effort, the request adapter's edits and `context_management`.

@@ -205,16 +205,16 @@ mod tests {
 
     #[test]
     fn shorthand_serializes_to_string() {
-        let model_ref = ModelRef::Shorthand("gemini-2.5-flash".to_string());
+        let model_ref = ModelRef::Shorthand("gemini-helium".to_string());
         let json = serde_json::to_string(&model_ref).unwrap();
-        assert_eq!(json, r#""gemini-2.5-flash""#);
+        assert_eq!(json, r#""gemini-helium""#);
     }
 
     #[test]
     fn shorthand_deserializes_from_string() {
-        let json = r#""gpt-4.1""#;
+        let json = r#""gpt-6.2-sol""#;
         let model_ref: ModelRef = serde_json::from_str(json).unwrap();
-        assert_eq!(model_ref, ModelRef::Shorthand("gpt-4.1".to_string()));
+        assert_eq!(model_ref, ModelRef::Shorthand("gpt-6.2-sol".to_string()));
     }
 
     #[test]
@@ -229,23 +229,22 @@ mod tests {
 
     #[test]
     fn structured_serializes_to_object() {
-        let model_ref = ModelRef::structured(Provider::Openai, "gpt-4.1");
+        let model_ref = ModelRef::structured(Provider::Openai, "gpt-6.2-sol");
         let json = serde_json::to_value(&model_ref).unwrap();
 
         assert_eq!(json["provider"], "openai");
-        assert_eq!(json["model"], "gpt-4.1");
+        assert_eq!(json["model"], "gpt-6.2-sol");
         // speed is None, should not be present
         assert!(json.get("speed").is_none());
     }
 
     #[test]
     fn structured_with_speed_serializes() {
-        let model_ref =
-            ModelRef::structured_with_speed(Provider::Gemini, "gemini-2.5-flash", "fast");
+        let model_ref = ModelRef::structured_with_speed(Provider::Gemini, "gemini-helium", "fast");
         let json = serde_json::to_value(&model_ref).unwrap();
 
         assert_eq!(json["provider"], "gemini");
-        assert_eq!(json["model"], "gemini-2.5-flash");
+        assert_eq!(json["model"], "gemini-helium");
         assert_eq!(json["speed"], "fast");
     }
 
@@ -267,13 +266,13 @@ mod tests {
 
     #[test]
     fn structured_deserializes_from_object() {
-        let json = r#"{"provider":"openai","model":"gpt-4.1"}"#;
+        let json = r#"{"provider":"openai","model":"gpt-6.2-sol"}"#;
         let model_ref: ModelRef = serde_json::from_str(json).unwrap();
         assert_eq!(
             model_ref,
             ModelRef::Structured {
                 provider: Provider::Openai,
-                model: ModelConfig::Name("gpt-4.1".to_string()),
+                model: ModelConfig::Name("gpt-6.2-sol".to_string()),
                 speed: None,
             }
         );
@@ -281,13 +280,13 @@ mod tests {
 
     #[test]
     fn structured_with_speed_deserializes_from_object() {
-        let json = r#"{"provider":"gemini","model":"gemini-2.5-flash","speed":"fast"}"#;
+        let json = r#"{"provider":"gemini","model":"gemini-helium","speed":"fast"}"#;
         let model_ref: ModelRef = serde_json::from_str(json).unwrap();
         assert_eq!(
             model_ref,
             ModelRef::Structured {
                 provider: Provider::Gemini,
-                model: ModelConfig::Name("gemini-2.5-flash".to_string()),
+                model: ModelConfig::Name("gemini-helium".to_string()),
                 speed: Some("fast".to_string()),
             }
         );
@@ -394,9 +393,9 @@ mod tests {
 
     #[test]
     fn model_config_name_serializes_to_string() {
-        let config = ModelConfig::Name("gpt-4.1".to_string());
+        let config = ModelConfig::Name("gpt-6.2-sol".to_string());
         let json = serde_json::to_string(&config).unwrap();
-        assert_eq!(json, r#""gpt-4.1""#);
+        assert_eq!(json, r#""gpt-6.2-sol""#);
     }
 
     #[test]
@@ -436,14 +435,14 @@ mod tests {
 
     #[test]
     fn from_str_creates_shorthand() {
-        let model_ref: ModelRef = "gemini-2.5-flash".into();
-        assert_eq!(model_ref, ModelRef::Shorthand("gemini-2.5-flash".to_string()));
+        let model_ref: ModelRef = "gemini-helium".into();
+        assert_eq!(model_ref, ModelRef::Shorthand("gemini-helium".to_string()));
     }
 
     #[test]
     fn from_string_creates_shorthand() {
-        let model_ref: ModelRef = String::from("gpt-4.1").into();
-        assert_eq!(model_ref, ModelRef::Shorthand("gpt-4.1".to_string()));
+        let model_ref: ModelRef = String::from("gpt-6.2-sol").into();
+        assert_eq!(model_ref, ModelRef::Shorthand("gpt-6.2-sol".to_string()));
     }
 
     // ─── Default ─────────────────────────────────────────────────────

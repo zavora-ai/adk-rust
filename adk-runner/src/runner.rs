@@ -1040,6 +1040,20 @@ impl Runner {
         user_content: Content,
         run_config: Option<RunConfig>,
     ) -> Result<RunnerInvocation> {
+        self.start_invocation(user_id, session_id, user_content, run_config, None).await
+    }
+
+    /// [`start_with_config`](Self::start_with_config), running `agent_name` when it names an
+    /// agent of the tree that can be resumed directly, as for a late tool result its issuing
+    /// agent waits for.
+    pub(crate) async fn start_invocation(
+        &self,
+        user_id: UserId,
+        session_id: SessionId,
+        user_content: Content,
+        run_config: Option<RunConfig>,
+        agent_name: Option<String>,
+    ) -> Result<RunnerInvocation> {
         let invocation_id = InvocationId::try_from(format!("inv-{}", uuid::Uuid::new_v4()))?;
         let stream_invocation_id = invocation_id.to_string();
         let app_name = self.app_name.clone();
@@ -1268,8 +1282,13 @@ impl Runner {
                 }
             };
 
-            // Find which agent should handle this request
-            let agent_to_run = Self::find_agent_to_run(&root_agent, session.as_ref());
+            // Find which agent should handle this request: a late tool result goes to the
+            // agent that made the call.
+            let agent_to_run = agent_name
+                .as_deref()
+                .and_then(|name| Self::find_agent(&root_agent, name))
+                .filter(|agent| Self::is_transferable(&root_agent, agent))
+                .unwrap_or_else(|| Self::find_agent_to_run(&root_agent, session.as_ref()));
 
             // A resumed sub-agent gets the same parent and peer targets as on the
             // transfer path, so it can still hand the conversation on.

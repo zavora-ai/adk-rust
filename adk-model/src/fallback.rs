@@ -223,7 +223,7 @@ impl std::fmt::Display for FallbackTrigger {
 ///     "overloaded",
 /// );
 /// let primary = Arc::new(ScriptedLlm::new("claude-sonnet-5-5", [ScriptedResponse::error(overloaded)]));
-/// let backup = Arc::new(ScriptedLlm::new("gemini-3.7-flash", [ScriptedResponse::text("Mars.")]));
+/// let backup = Arc::new(ScriptedLlm::new("gemini-helium", [ScriptedResponse::text("Mars.")]));
 ///
 /// let model = FallbackLlm::builder(primary)
 ///     .fallback(backup.clone())
@@ -233,8 +233,8 @@ impl std::fmt::Display for FallbackTrigger {
 /// let request = LlmRequest::new(model.name(), vec![Content::new("user").with_text("Name a planet.")]);
 /// let response = model.generate_content(request, false).await?.next().await.unwrap()?;
 /// assert_eq!(response.content.unwrap().parts[0].text(), Some("Mars."));
-/// assert_eq!(response.provider_metadata.unwrap()["fallback"]["model"], "gemini-3.7-flash");
-/// assert_eq!(backup.last_request().unwrap().model, "gemini-3.7-flash");
+/// assert_eq!(response.provider_metadata.unwrap()["fallback"]["model"], "gemini-helium");
+/// assert_eq!(backup.last_request().unwrap().model, "gemini-helium");
 /// # Ok(())
 /// # }
 /// ```

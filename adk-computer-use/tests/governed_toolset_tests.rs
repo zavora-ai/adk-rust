@@ -422,8 +422,10 @@ fn every_member_but_wait_takes_the_desktop_lane() {
 #[tokio::test]
 async fn a_desktop_action_waits_while_another_session_holds_the_desktop() {
     let lanes = Arc::new(adk_core::LaneRegistry::new());
-    let held = adk_core::ResourceLanes::try_acquire(lanes.as_ref(), COMPUTER_LANE)
-        .expect("the desktop is free");
+    // Another session of the same app holds the desktop: lanes are named per app.
+    let held =
+        adk_core::ResourceLanes::try_acquire(lanes.as_ref(), &format!("desk/{COMPUTER_LANE}"))
+            .expect("the desktop is free");
     let actuator = Arc::new(RecordingActuator::default());
     let model =
         ScriptedModel::new(vec![batch(&[("left_click", json!({ "coordinate": [10, 20] }), "c1")])]);

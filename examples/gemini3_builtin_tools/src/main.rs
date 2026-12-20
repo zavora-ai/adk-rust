@@ -39,8 +39,8 @@ use std::sync::Arc;
 
 const APP_NAME: &str = "gemini3-builtin-tools-example";
 const MODEL_NAME: &str = "gemini-3.8-flash";
-const MAPS_MODEL_NAME: &str = "gemini-2.5-flash";
-const COMPUTER_USE_MODEL_NAME: &str = "gemini-2.5-computer-use-preview-10-2025";
+const MAPS_MODEL_NAME: &str = "gemini-3.5-flash-lite";
+const COMPUTER_USE_MODEL_NAME: &str = "gemini-helium";
 
 #[derive(Debug)]
 enum ScenarioOutcome {

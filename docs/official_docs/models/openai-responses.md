@@ -678,8 +678,10 @@ impl Tool for ApplyPatch {
 
 An `mcp_approval_request` is a call to the `OpenAIMcpTool` with the request's server label. The
 agent authorizes it like any call and, once authorized, answers it without running the
-built-in tool, so the provider makes the approved MCP call. With no policy every request is
-approved; `require_tool_confirmation` with the tool's name puts each request before a person.
+built-in tool, so the provider makes the approved MCP call. A request is approved only by a
+run policy that allows it or by a confirmation decision (a call-ID decision, a stored approval,
+the confirmation handler or a person). With no policy the agent requires confirmation for every
+request, so it waits for a person; a policy that denies it answers `approve: false`.
 See [Tool Authorization](../security/tool-authorization.md#provider-client-calls).
 
 ### Configuration Changes
@@ -718,15 +720,16 @@ fn raise_effort_and_add_refunds(history: &mut Vec<Content>) {
 ### Async Tools
 
 On a model whose capability row offers async tools (GPT-6 Astra and later), a long-running
-tool — `Tool::is_long_running()` true — runs asynchronously: the model goes on while the tool
-runs, and the result arrives in a later request on the call's original `call_id`.
+tool — `Tool::is_long_running()` true — can run asynchronously: the model goes on while the
+tool runs, and the result arrives in a later request on the call's original `call_id`.
 
 | Step | Sent |
 |------|------|
 | Declaration | The function tool with `async: true`; a hosted tool is never async |
 | The call in the history | A `function_call` with `async: true` |
-| The tool's immediate answer, a `PendingToolResult` | Nothing, while the call runs |
-| The result, from `Runner::deliver_tool_result` | A `function_call_output` on the original `call_id` |
+| The tool answers `PendingToolResult::running_answer(handle)` | Nothing, while the call runs |
+| The tool answers anything else | A `function_call_output` with that answer: it is final |
+| The result, from `Runner::deliver_tool_result` | A `function_call_output` on the original `call_id`, in that request and every later one |
 
 The Responses API has no place for an immediate answer: an output on the call's ID is its
 result. The model therefore never reads the pending answer or its handle. A tool the model
@@ -734,12 +737,26 @@ should check on or wait for takes a handle in its arguments — OpenAI's pattern
 conversation-unique `task_handle` parameter the model chooses — and a synchronous status or
 wait tool takes the same handle.
 
-`LlmAgent` records a long-running tool's immediate answer as an `adk_core::PendingToolResult`
-and the turn goes on. When the work finishes, `Runner::deliver_tool_result` sends the result
-under the call's ID as the session's next message and runs the agent on it; a call whose
-latest answer is not pending fails with `agent.deliver_tool_result.not_pending`. A model
-without async tools receives the long-running tool as an ordinary function tool and the
-immediate answer as its output, as in 3.0.
+`LlmAgent` records a pending answer — `{"status": "pending", "handle": ...}`, as
+`PendingToolResult::running_answer` builds it — as an `adk_core::PendingToolResult`, and the
+turn goes on. Any other answer of a long-running tool is its final result, as in 3.0, so a tool
+that finishes at once (an MCP task tool, a sandbox) answers with its result. A run leaves at most
+`LlmAgentBuilder::max_pending_tool_calls` calls pending (4 by default); a further long-running
+call is answered `not_run`.
+
+When the work finishes, `Runner::deliver_tool_result` sends the result under the call's ID as
+the session's next message and runs the agent that made the call on it:
+
+| Delivery | Behaviour |
+|----------|-----------|
+| The call's latest answer is not pending | Fails with `agent.deliver_tool_result.not_pending` |
+| A turn runs on the session — the run that made the call, another delivery, any other run | Fails with `agent.deliver_tool_result.session_busy`; of two concurrent deliveries exactly one goes on |
+| The agent that made the call is not in the runner's tree | Fails with `agent.deliver_tool_result.no_agent` |
+| The issuing agent's tool guardrails withhold or revise the result | The screened result is saved and sent, as for a result received in a run |
+
+A model without async tools receives the long-running tool as an ordinary function tool, the
+pending answer as its output while the call runs, and the delivered result in its place
+afterwards.
 
 ```rust
 use adk_core::{SessionId, UserId};
@@ -763,8 +780,8 @@ async fn render_finished(runner: &Runner, call_id: &str, url: &str) -> adk_core:
 }
 ```
 
-> **Note:** deliver a result once the run that made the call has finished; a delivery during
-> that run starts a second run on the session.
+> **Note:** a delivery refused with `session_busy` can be sent again once the turn ends; the
+> result is not saved until a delivery goes on.
 
 ### Persistent Reasoning
 
@@ -1191,6 +1208,12 @@ async fn compact(
 `compact_response(response_id)` compacts a stored conversation the same way, by
 `previous_response_id`. Its response holds the window's model turn, the compaction ID in
 `provider_metadata["openai"]["compaction_id"]`, and the pass's usage.
+
+> **Note:** porting from 3.0 — `compact_response` put an ID in
+> `provider_metadata["openai"]["response_id"]`, and 3.1 leaves that key unset. The compaction
+> ID is not a response ID, so code that chained the next request's `previous_response_id` from
+> `response_id` sends the returned window as the next request's history instead, as
+> `compact_history` callers do.
 
 | Outcome | Result |
 |---------|--------|

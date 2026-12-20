@@ -133,10 +133,20 @@ for crate in $DIRECT; do
     done
 done
 
-STABLE="adk-core adk-agent adk-model adk-gemini adk-tool adk-runner adk-session adk-server adk-graph adk-memory adk-anthropic"
-# Same release type and extra feature sets as the CI semver job.
-RELEASE_TYPE=$(sed -n 's/^  SEMVER_RELEASE_TYPE: *//p' .github/workflows/semver.yml)
-EXTRA_FEATURES=$(sed -n 's/^  SEMVER_EXTRA_FEATURES: *"\(.*\)"$/\1/p' .github/workflows/semver.yml)
+# A top-level `env:` value of semver.yml, written on one line or as a `>-` block.
+semver_env() {
+    awk -v key="$1" '
+        $0 ~ "^  " key ": *>-$" { block = 1; next }
+        block && /^    / { sub(/^ +/, ""); value = value (value == "" ? "" : " ") $0; next }
+        block { exit }
+        $0 ~ "^  " key ": " { sub("^  " key ": *", ""); gsub(/"/, ""); value = $0; exit }
+        END { print value }
+    ' .github/workflows/semver.yml
+}
+# Same Stable crates, release type and extra feature sets as the CI semver job.
+STABLE=$(semver_env SEMVER_STABLE_CRATES)
+RELEASE_TYPE=$(semver_env SEMVER_RELEASE_TYPE)
+EXTRA_FEATURES=$(semver_env SEMVER_EXTRA_FEATURES)
 if command -v cargo-semver-checks >/dev/null 2>&1; then
     for crate in $DIRECT; do
         features=()
@@ -167,7 +177,8 @@ step "documentation gates" bash -c '
     bash scripts/check-release-consistency.sh &&
     bash scripts/changelog-assemble.sh --check &&
     bash scripts/check-publish-order.sh &&
-    bash scripts/check-stability-labels.sh'
+    bash scripts/check-stability-labels.sh &&
+    bash scripts/check-retired-models.sh'
 
 if [ "$WITH_EXAMPLES" -eq 1 ] && [ -n "$DIRECT" ]; then
     export CARGO_TARGET_DIR="$CARGO_TARGET_DIR/examples-check"

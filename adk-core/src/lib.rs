@@ -380,13 +380,14 @@ pub use governance::{
     BuiltinToolWithholding, CONFIRMATION_PENDING_STATUS, CallFacts,
     DEFAULT_TOOL_CONFIRMATION_TIMEOUT, DRAW_TOOL_NAMES, GOVERNANCE_FROZEN_CODE,
     GOVERNANCE_STALE_CODE, GovernanceControl, GovernanceMirrorConfig, GovernanceWatch,
-    GovernedCall, HeldToolCall, InMemoryApprovalStore, NOT_NOW_RETRIES, NOT_NOW_WAIT_LIMIT,
-    PendingApproval, REQUESTED_CALL_ID_PREFIX, REQUESTED_CALL_METADATA_KEY, RequestedCall,
-    RequestedCallSeal, RequestedVia, RequestedViaKind, SealedCall, StandingGrant, ToolApproval,
-    ToolAuthorization, ToolCallScreen, ToolGate, ToolGateOutcome, WithheldBuiltinTool,
-    authorize_tool_call, authorize_tool_call_outcome, builtin_tool_configuration,
-    confirm_tool_call, confirmation_decision_available, confirmation_pending_response,
-    held_call_compaction_limit, held_tool_calls, is_confirmation_pending, record_standing_grant,
+    GovernedCall, HELD_WINDOW_FIELD, HeldToolCall, InMemoryApprovalStore, NOT_NOW_RETRIES,
+    NOT_NOW_WAIT_LIMIT, PendingApproval, REQUESTED_CALL_ID_PREFIX, REQUESTED_CALL_METADATA_KEY,
+    RequestedCall, RequestedCallSeal, RequestedVia, RequestedViaKind, SealedCall, StandingGrant,
+    ToolApproval, ToolAuthorization, ToolCallScreen, ToolGate, ToolGateOutcome,
+    WithheldBuiltinTool, authorize_tool_call, authorize_tool_call_outcome,
+    builtin_tool_configuration, confirm_tool_call, confirmation_decision_available,
+    confirmation_pending_response, confirmation_pending_response_until, held_call_compaction_limit,
+    held_call_window, held_tool_calls, is_confirmation_pending, record_standing_grant,
     supersede_pending_responses, untrusted_block, withdraw_held_call, workflow_resume_positions,
 };
 pub use governance_state::{
@@ -403,8 +404,8 @@ pub use intra_compaction::{
     IntraCompactionConfig, NativeCompactionRequest,
 };
 pub use lane::{
-    LaneEvent, LanePermit, LaneRegistry, LaneState, ResourceLanes, TOOL_LANE_KEY,
-    take_resource_lane,
+    LaneEvent, LanePermit, LaneRegistry, LaneState, ResourceLanes, TOOL_LANE_KEY, carry_held_lanes,
+    take_resource_lane, wait_while_task_paused,
 };
 pub use lease::{InMemoryLeaseStore, Lease, LeaseStore};
 pub use metering::{
@@ -426,8 +427,9 @@ pub use policy::{
     PolicyRule, PolicyVerdict, StrictestPolicy, ToolPolicy, ToolPolicyRequest,
 };
 pub use post_condition::{
-    DecisionPostCondition, POST_CONDITION_UNMET_CODE, PostCondition, PostConditionOutcome,
-    perform_checked, verify_post_condition,
+    DEFAULT_POST_CONDITION_TIMEOUT, DecisionPostCondition, POST_CONDITION_UNMET_CODE,
+    PostCondition, PostConditionCheck, PostConditionOutcome, UnconfirmedCall, perform_checked,
+    verify_post_condition,
 };
 pub use principal::{
     ActingContext, AgentId, AgentPrincipal, PrincipalError, SubjectKind, SubjectRef,
