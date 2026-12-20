@@ -366,6 +366,11 @@ impl SessionMemory {
         *self.pending_meter.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(meter);
     }
 
+    /// The session's meter, once one is attached.
+    pub(crate) fn meter(&self) -> Option<&Arc<LiveMeter>> {
+        self.meter.get()
+    }
+
     fn link(&self) -> Option<Arc<Link>> {
         self.link.lock().unwrap_or_else(std::sync::PoisonError::into_inner).upgrade()
     }
@@ -543,6 +548,12 @@ impl LiveSession {
     /// Whether this socket ended: it read `session.closed`, or it dropped.
     pub(crate) fn has_ended(&self) -> bool {
         self.link.ended.load(Ordering::SeqCst)
+    }
+
+    /// Whether this socket saw the session end: it read `session.closed`, or it is a
+    /// WebSocket session's own socket and dropped.
+    fn saw_the_end(&self) -> bool {
+        self.has_ended() && self.memory.closed.load(Ordering::SeqCst)
     }
 
     /// Whether the session can still take commands.
@@ -933,7 +944,8 @@ impl LiveSession {
         if let Some(receipt) = decision {
             meter.record_decision(&receipt).await;
         }
-        if self.memory.closed.load(Ordering::SeqCst) {
+        // Finished by the socket that saw the end, which holds the final usage.
+        if self.saw_the_end() {
             meter.finish(self.final_usage()).await;
         }
         match (event, meter.refused_error()) {
@@ -1022,7 +1034,7 @@ impl LiveSession {
 
     /// The meter the session's time is metered with, once one is attached.
     pub fn meter(&self) -> Option<&Arc<LiveMeter>> {
-        self.memory.meter.get()
+        self.memory.meter()
     }
 
     /// Reads the next event, with the receipt of a decision Live asked whose questions this
@@ -1232,7 +1244,7 @@ impl LiveSession {
     ///
     /// [`RealtimeError::ConnectionError`] when the writer had to be abandoned.
     pub async fn close(&self) -> Result<()> {
-        if (!self.sideband || self.memory.closed.load(Ordering::SeqCst))
+        if (!self.sideband || self.saw_the_end())
             && let Some(meter) = self.memory.meter.get()
         {
             meter.finish(self.final_usage()).await;
@@ -1288,7 +1300,7 @@ impl Drop for LiveSession {
         self.tap.close();
         // A WebSocket session ends with its socket and still commits the time it was billed;
         // a sideband's session goes on, and so does its meter.
-        if self.sideband && !self.memory.closed.load(Ordering::SeqCst) {
+        if self.sideband && !self.saw_the_end() {
             return;
         }
         if let Some(meter) = self.memory.meter.get().cloned()

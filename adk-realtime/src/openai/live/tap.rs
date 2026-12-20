@@ -1,6 +1,7 @@
 //! The per-subscriber queues behind [`LiveSession::subscribe`](super::LiveSession::subscribe).
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use tokio::sync::Notify;
@@ -92,15 +93,19 @@ impl Queue {
 #[derive(Default)]
 pub(crate) struct Tap {
     subscribers: Mutex<Vec<Weak<Queue>>>,
+    /// Set once the session ended, so a later subscription ends at once.
+    closed: AtomicBool,
 }
 
 impl Tap {
     pub(crate) fn subscribe(&self) -> LiveSubscription {
         let queue = Arc::new(Queue::default());
-        self.subscribers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Arc::downgrade(&queue));
+        let mut subscribers = self.subscribers.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.closed.load(Ordering::SeqCst) {
+            queue.close();
+        } else {
+            subscribers.push(Arc::downgrade(&queue));
+        }
         LiveSubscription { queue }
     }
 
@@ -124,15 +129,11 @@ impl Tap {
         kept
     }
 
-    /// Ends every subscription once its queue is read.
+    /// Ends every subscription once its queue is read, and every later one at once.
     pub(crate) fn close(&self) {
-        for queue in self
-            .subscribers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .drain(..)
-            .filter_map(|queue| queue.upgrade())
-        {
+        let mut subscribers = self.subscribers.lock().unwrap_or_else(PoisonError::into_inner);
+        self.closed.store(true, Ordering::SeqCst);
+        for queue in subscribers.drain(..).filter_map(|queue| queue.upgrade()) {
             queue.close();
         }
     }
@@ -272,6 +273,13 @@ mod tests {
         assert!(matches!(events.recv().await, Err(RecvError::Lagged(_))));
         assert!(matches!(events.recv().await, Err(RecvError::Closed)));
         assert!(tap.send(&control(0)), "a closed subscriber takes nothing more");
+    }
+
+    #[tokio::test]
+    async fn a_subscription_after_the_end_ends_at_once() {
+        let tap = Tap::default();
+        tap.close();
+        assert!(matches!(tap.subscribe().recv().await, Err(RecvError::Closed)));
     }
 
     #[tokio::test]

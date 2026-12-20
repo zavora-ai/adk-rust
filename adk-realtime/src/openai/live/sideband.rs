@@ -164,7 +164,12 @@ impl LiveSideband {
         tracing::debug!(session.id = %self.session_id, "gpt-live sideband attached");
         let session = LiveSession::new(transport, info, shape, Some(Arc::clone(&self.memory)));
         session.remember_decisions(self.decisions.clone());
-        session.attach_kept_meter().await?;
+        if let Err(refused) = session.attach_kept_meter().await {
+            // Closed through Live before the attach is dropped, which would cut the socket
+            // before `session.close` is sent; a session that ignores it is hung up.
+            let _ = crate::RealtimeSession::close(&session).await;
+            return Err(refused);
+        }
         Ok(session)
     }
 }
@@ -398,5 +403,33 @@ mod tests {
         }
         assert_eq!(bills[0], (vec![50_834, 50_834, 108_334], 130_000));
         assert_eq!(bills[1], (vec![108_334], 130_000));
+    }
+
+    /// A sideband whose first minute is refused closes the session through Live and keeps the
+    /// refused meter, so no later attach runs unmetered.
+    #[tokio::test]
+    async fn a_refused_first_minute_on_a_sideband_closes_the_session() {
+        use adk_core::{InMemorySpendLedger, ModelCallScope, SpendKey, SpendLimits, SpendPeriod};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/v1/live/sessions", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut peer = accept_hdr_async(stream, |_: &Request, response: Response| Ok(response))
+                .await
+                .unwrap();
+            assert_eq!(receive(&mut peer).await["type"], "session.close");
+            send(&mut peer, json!({"type": "session.closed", "reason": "close_requested"})).await;
+            assert_eq!(receive(&mut peer).await["type"], "<close>");
+        });
+        let limits = SpendLimits::new().limit(SpendKey::org("acme").per(SpendPeriod::Day), 1_000);
+        let scope = ModelCallScope::new()
+            .with_spend_ledger(Arc::new(InMemorySpendLedger::new(limits)), "acme");
+        let sideband = LiveSideband::new(client(&url), "live_web1")
+            .with_meter(LiveMeter::new(scope, "gpt-live-1.2"));
+        let refused = sideband.attach().await;
+        assert!(matches!(refused, Err(RealtimeError::SpendRefused(_))), "{refused:?}");
+        assert!(sideband.memory.meter().is_some_and(|meter| meter.is_refused()));
+        tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
     }
 }
