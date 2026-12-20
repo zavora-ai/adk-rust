@@ -1909,8 +1909,10 @@ caller's lanes; one that does not falls back to the process's registry, as an `A
 sub-agent's context does. A tool wrapper forwards `Tool::resource_lane`, or the wrapped tool's
 calls take no lane. A tool that runs a delegated agent on a task of its own wraps the task's
 future with `adk_core::carry_held_lanes`, so the delegate's calls take the lane from it;
-`LlmAgent` does this for agent-delegation tools. The desktop tools of `adk-computer-use` take the
-`desktop` lane (`COMPUTER_LANE`). Realtime runners do not take lanes.
+`LlmAgent` does this for agent-delegation tools. A tool reads its invocation's lanes with
+`ToolContext::resource_lanes` (`LaneRegistry::shared` for a context that does not forward them).
+The desktop tools of `adk-computer-use` take the `desktop` lane (`COMPUTER_LANE`). Realtime
+runners do not take lanes.
 
 ```rust
 use adk_core::{LaneRegistry, Result, Tool, ToolContext};
