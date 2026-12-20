@@ -423,7 +423,7 @@ plus the deprecated `gemini-3.7-flash` and `gemini-3.5-flash`, whose endpoints r
 | Gemini 4 | `gemini-4-carbon`, `gemini-4-argon`, `gemini-4-neon`, `gemini-4-hydrogen` |
 | Gemini 3 | `gemini-3.8-flash`, `gemini-3.7-flash`, `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-3.1-pro-preview`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-3-flash-preview` |
 | Gemini 2.5 | `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.5-flash-lite` |
-| Image and speech | `gemini-3-pro-image`, `gemini-3.1-flash-image`, `gemini-3.1-flash-tts-preview` |
+| Image | `gemini-3-pro-image`, `gemini-3.1-flash-image` |
 | Gemma | `gemma-4-31b-it`, `gemma-4-26b-a4b-it` |
 | Lyria | `lyria-3.5`, `lyria-3-clip-preview`, `lyria-3-pro-preview` |
 
@@ -432,7 +432,9 @@ New applications should start with `gemini-helium`, the catalog default. From 20
 the Gemini API routes `gemini-2.5-pro` to `gemini-3.8-flash` and `gemini-2.5-flash` to
 `gemini-3.5-flash-lite`, from 2026-12-15 it routes `gemini-4-argon` to `gemini-4-carbon`, and
 `gemini-3.1-flash-tts-preview` shut down on 2026-12-18
-([deprecations](https://aistudio.google.com/docs/deprecations)).
+([deprecations](https://aistudio.google.com/docs/deprecations)), so the transport refuses it
+with `model.gemini.interactions.unsupported_target`; `gemini-3.8-flash-tts` replaces it on the
+`generateContent` path.
 
 **Agent targets:**
 
