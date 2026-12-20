@@ -802,9 +802,14 @@ async fn tour(client: &Anthropic) -> adk_anthropic::Result<()> {
 ```
 
 `create_skill`, `get_skill`, `update_skill` and `list_skills` send the beta Skills shapes and
-are deprecated in 3.1. `list_files` and `get_file` keep `FileObject`, which also reads the
-generally available shape. `FilesClient` (`files` feature) still sends the
-`files-api-2025-04-14` beta header, under which the API keeps the beta shapes.
+are deprecated in 3.1. `list_files` is deprecated too: the generally available answer has no
+`has_more`, so it reads only the first page; page with `list_files_page`. `get_file` keeps
+`FileObject`, which also reads the generally available shape. `FilesClient` (`files` feature)
+stays on the `files-api-2025-04-14` beta header in 3.x, under which the API keeps the beta
+shapes it reads.
+
+> **Note:** upload, download and Skill creation requests are sent once, never retried: these
+> endpoints take no idempotency key, so a retry can create a second file or Skill.
 
 ### Managed Agents: updates, deployments and the work queue
 
@@ -822,7 +827,17 @@ bodies send only the fields set; `with_field(key, Value::Null)` clears a nullabl
 | Work queue | `poll_work` (`None` when the queue is empty), `ack_work`, `heartbeat_work` (`NO_HEARTBEAT` claims the lease), `get_work` |
 
 `ManagedAgentsClient::from_bearer_token` authenticates with `Authorization: Bearer`, as a worker
-holding the environment key does.
+holding the environment key does. Non-streaming calls give up after 600 seconds
+(`with_request_timeout`) and every call after 60 seconds without a connection; event streams are
+bounded per read by `with_sse_timeout`.
+
+> **Note:** the update, deployment, deployment run and work queue paths and fields — budgets,
+> schedules, `async_tools`, `include_archived`, `trigger_type`, the work item fields,
+> `Anthropic-Worker-ID` and `NO_HEARTBEAT` — follow ADK's reading of the API reference and have
+> not been verified against the live API. A budget is sent as US cents in a string; check it in
+> the Console before relying on it as a spend ceiling. So are the Files `ids[]` and
+> `expires_in_seconds` parameters and the Skills version paths; the client leaves their limits
+> to the API.
 
 ```rust
 use adk_anthropic::managed_agents::{DeploymentParams, DeploymentSchedule, ManagedAgentsClient};

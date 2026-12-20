@@ -271,9 +271,7 @@ async fn a_hung_token_provider_fails_within_the_request_timeout() {
     })
     .await
     .expect("the token fetch is bounded");
-    assert_eq!(
-        (error.code.as_str(), error.category),
-        ("model.anthropic.token_timeout", ErrorCategory::Timeout)
-    );
+    assert_eq!(error.code, "model.anthropic.token_timeout");
+    assert_eq!(error.category, ErrorCategory::Timeout);
     assert!(server.received_requests().await.unwrap().is_empty());
 }

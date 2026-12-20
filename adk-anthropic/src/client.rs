@@ -858,8 +858,9 @@ impl Anthropic {
 
     /// Retry wrapper that implements exponential backoff with header-based retry-after.
     ///
-    /// An error response's `x-should-retry` header decides whether it is retried; without
-    /// the header, [`Error::is_retryable`] decides.
+    /// An error response's `x-should-retry: false` stops a retry, and `true` retries any
+    /// status but a 4xx, which [`Error::is_retryable`] still decides; without the header,
+    /// [`Error::is_retryable`] decides.
     async fn retry_with_backoff<F, Fut, T>(&self, operation: F) -> Result<T>
     where
         F: Fn() -> Fut,
@@ -878,7 +879,14 @@ impl Anthropic {
             match result {
                 Ok(result) => return Ok(result),
                 Err(error) => {
-                    if !should_retry.unwrap_or_else(|| error.is_retryable()) {
+                    let client_error =
+                        error.status_code().is_some_and(|status| (400..500).contains(&status));
+                    let retry = match should_retry {
+                        Some(true) if client_error => error.is_retryable(),
+                        Some(header) => header,
+                        None => error.is_retryable(),
+                    };
+                    if !retry {
                         return Err(error);
                     }
 
@@ -2067,6 +2075,9 @@ impl Anthropic {
     // --- Files API (Req 21) ---
 
     /// Upload a file via multipart form upload.
+    ///
+    /// The upload is sent once, never retried: the endpoint takes no idempotency key, so a
+    /// retry can store the file twice.
     pub async fn upload_file(
         &self,
         data: Vec<u8>,
@@ -2074,60 +2085,21 @@ impl Anthropic {
         filename: &str,
         purpose: &str,
     ) -> Result<FileObject> {
-        let start = Instant::now();
-        CLIENT_REQUESTS.click();
-
-        let mime_type = mime_type.to_string();
-        let filename = filename.to_string();
-        let purpose = purpose.to_string();
-
-        let result = self
-            .retry_with_backoff(|| {
-                let data = data.clone();
-                let mime_type = mime_type.clone();
-                let filename = filename.clone();
-                let purpose = purpose.clone();
-                async move {
-                    let url = self.build_url("files");
-                    let part = reqwest::multipart::Part::bytes(data)
-                        .file_name(filename)
-                        .mime_str(&mime_type)
-                        .map_err(|e| {
-                            Error::validation(
-                                format!("Invalid MIME type: {e}"),
-                                Some("mime_type".to_string()),
-                            )
-                        })?;
-                    let form =
-                        reqwest::multipart::Form::new().text("purpose", purpose).part("file", part);
-
-                    let response = self
-                        .client
-                        .post(&url)
-                        .headers(self.default_headers())
-                        .multipart(form)
-                        .send()
-                        .await
-                        .map_err(|e| self.map_request_error(e))?;
-
-                    if !response.status().is_success() {
-                        return Err(self.process_error_response(response).await);
-                    }
-
-                    response.json::<FileObject>().await.map_err(|e| {
-                        Error::serialization(
-                            format!("Failed to parse file response: {e}"),
-                            Some(Box::new(e)),
-                        )
-                    })
-                }
-            })
-            .await;
-        CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
-        if result.is_err() {
-            CLIENT_REQUEST_ERRORS.click();
-        }
-        result
+        self.post_multipart("files", || {
+            let part = reqwest::multipart::Part::bytes(data.clone())
+                .file_name(filename.to_string())
+                .mime_str(mime_type)
+                .map_err(|e| {
+                    Error::validation(
+                        format!("Invalid MIME type: {e}"),
+                        Some("mime_type".to_string()),
+                    )
+                })?;
+            Ok(reqwest::multipart::Form::new()
+                .text("purpose", purpose.to_string())
+                .part("file", part))
+        })
+        .await
     }
 
     /// Get metadata for a file.
@@ -2165,6 +2137,14 @@ impl Anthropic {
     }
 
     /// List files with pagination.
+    ///
+    /// The generally available API answers with `next_page` and no `has_more`, which
+    /// therefore reads `false` after the first page, and refuses the `before_id` and
+    /// `after_id` cursors; [`list_files_page`](Self::list_files_page) pages through it.
+    #[deprecated(
+        since = "3.1.0",
+        note = "reads only the first page of the generally available Files API, whose answer has no has_more; use list_files_page"
+    )]
     pub async fn list_files(
         &self,
         before_id: Option<&str>,
@@ -2339,34 +2319,35 @@ impl Anthropic {
         let start = Instant::now();
         CLIENT_REQUESTS.click();
         let url = self.build_url(endpoint);
-        let result = self
-            .retry_with_backoff(|| async {
-                let mut headers = self.default_headers();
-                // reqwest sets the multipart content type with its boundary.
-                headers.remove(header::CONTENT_TYPE);
-                let response = self
-                    .client
-                    .post(&url)
-                    .headers(headers)
-                    .multipart(form()?)
-                    .send()
-                    .await
-                    .map_err(|e| self.map_request_error(e))?;
-                if !response.status().is_success() {
-                    return Err(self.process_error_response(response).await);
+        // Sent once: a retried upload can create a second Skill, version or file, and these
+        // endpoints take no idempotency key.
+        let result = async {
+            let mut headers = self.default_headers();
+            // reqwest sets the multipart content type with its boundary.
+            headers.remove(header::CONTENT_TYPE);
+            let response = self
+                .client
+                .post(&url)
+                .headers(headers)
+                .multipart(form()?)
+                .send()
+                .await
+                .map_err(|e| self.map_request_error(e))?;
+            if !response.status().is_success() {
+                return Err(self.process_error_response(response).await);
+            }
+            response.json::<T>().await.map_err(|e| {
+                if e.is_timeout() || e.is_body() {
+                    self.map_request_error(e)
+                } else {
+                    Error::serialization(
+                        format!("Failed to parse response: {e}"),
+                        Some(Box::new(e)),
+                    )
                 }
-                response.json::<T>().await.map_err(|e| {
-                    if e.is_timeout() || e.is_body() {
-                        self.map_request_error(e)
-                    } else {
-                        Error::serialization(
-                            format!("Failed to parse response: {e}"),
-                            Some(Box::new(e)),
-                        )
-                    }
-                })
             })
-            .await;
+        }
+        .await;
         CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
         if result.is_err() {
             CLIENT_REQUEST_ERRORS.click();
@@ -2376,13 +2357,13 @@ impl Anthropic {
 
     /// Lists files a page at a time, in the generally available shape: `{data, next_page}`.
     ///
-    /// Pass a page's `next_page` back with [`FileListParams::with_page`], or ask for up to
-    /// 100 files by ID with [`FileListParams::ids`].
+    /// Pass a page's `next_page` back with [`FileListParams::with_page`], or ask for files by
+    /// ID with [`FileListParams::ids`], sent as `ids[]`. The `ids[]` parameter is unverified
+    /// against the live API, and limits on it are left to the API.
     ///
     /// # Errors
     ///
-    /// Returns a validation error when `params` combines IDs with a page or limit, or holds
-    /// more than 100 IDs, and the API's error when the request fails.
+    /// Returns the API's error when the request fails.
     ///
     /// # Example
     ///
@@ -2404,18 +2385,6 @@ impl Anthropic {
     /// # }
     /// ```
     pub async fn list_files_page(&self, params: &FileListParams) -> Result<FilePage> {
-        if !params.ids.is_empty() && (params.page.is_some() || params.limit.is_some()) {
-            return Err(Error::validation(
-                "File IDs return one page and take no page token or limit; list by IDs or by page",
-                Some("ids".to_string()),
-            ));
-        }
-        if params.ids.len() > 100 {
-            return Err(Error::validation(
-                format!("At most 100 file IDs per request, got {}", params.ids.len()),
-                Some("ids".to_string()),
-            ));
-        }
         let mut query = Vec::new();
         if let Some(page) = &params.page {
             query.push(("page".to_string(), page.clone()));
@@ -2479,17 +2448,6 @@ impl Anthropic {
         filename: &str,
         expires_in_seconds: Option<u64>,
     ) -> Result<FileMetadata> {
-        if let Some(seconds) = expires_in_seconds
-            && !(3_600..=7_776_000).contains(&seconds)
-        {
-            return Err(Error::validation(
-                format!(
-                    "expires_in_seconds must be between 3600 (one hour) and 7776000 (90 days), \
-                     got {seconds}"
-                ),
-                Some("expires_in_seconds".to_string()),
-            ));
-        }
         self.post_multipart("files", || {
             let part = reqwest::multipart::Part::bytes(data.clone())
                 .file_name(filename.to_string())
@@ -2571,6 +2529,8 @@ impl Anthropic {
     }
 
     /// Uploads a new version of a Skill: a full snapshot of its files.
+    ///
+    /// The `skills/{id}/versions` paths are unverified against the live API.
     ///
     /// # Errors
     ///

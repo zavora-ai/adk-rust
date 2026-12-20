@@ -95,26 +95,21 @@ async fn a_files_page_sends_the_page_token_and_reads_next_page() {
 }
 
 #[tokio::test]
-async fn files_by_id_send_each_id_and_refuse_a_page_or_too_many() {
+async fn files_by_id_send_each_id_and_leave_their_limits_to_the_api() {
     let (base_url, server) = serve_once(FILE_PAGE).await;
     let client = client(base_url);
     client.list_files_page(&FileListParams::ids(["file_1", "file_2"])).await.unwrap();
     let request = server.await.unwrap();
     assert_eq!(request_line(&request), "GET /v1/files?ids%5B%5D=file_1&ids%5B%5D=file_2 HTTP/1.1");
 
-    let mixed = FileListParams::ids(["file_1"]).with_limit(5);
-    assert!(matches!(
-        client.list_files_page(&mixed).await,
-        Err(adk_anthropic::Error::Validation { .. })
-    ));
-    let too_many = FileListParams::ids((0..101).map(|index| format!("file_{index}")));
-    assert!(matches!(
-        client.list_files_page(&too_many).await,
-        Err(adk_anthropic::Error::Validation { .. })
-    ));
+    let (base_url, server) = serve_once(FILE_PAGE).await;
+    let many = FileListParams::ids((0..101).map(|index| format!("file_{index}")));
+    crate::client(base_url).list_files_page(&many).await.unwrap();
+    assert!(request_line(&server.await.unwrap()).contains("ids%5B%5D=file_100"));
 }
 
 #[tokio::test]
+#[allow(deprecated)] // The deprecated method keeps reading the GA page it is pointed at.
 async fn the_existing_list_files_reads_the_generally_available_page() {
     let (base_url, _server) = serve_once(FILE_PAGE).await;
     let list = client(base_url).list_files(None, None, None).await.unwrap();
@@ -141,13 +136,13 @@ async fn an_upload_with_an_expiry_sends_expires_in_seconds() {
     assert!(request.contains("name=\"expires_in_seconds\"\r\n\r\n86400\r\n"));
     assert!(request.contains("name=\"file\"; filename=\"report.pdf\""));
 
-    for seconds in [3_599, 7_776_001] {
-        let error = client
-            .upload_file_with_expiry(b"x".to_vec(), "text/plain", "x.txt", Some(seconds))
-            .await
-            .unwrap_err();
-        assert!(matches!(error, adk_anthropic::Error::Validation { .. }), "{seconds}");
-    }
+    // The documented range is unverified, so the API decides on any value.
+    let (base_url, server) = serve_once(FILE).await;
+    crate::client(base_url)
+        .upload_file_with_expiry(b"x".to_vec(), "text/plain", "x.txt", Some(60))
+        .await
+        .unwrap();
+    assert!(server.await.unwrap().contains("name=\"expires_in_seconds\"\r\n\r\n60\r\n"));
 }
 
 /// The response sample of Create Skill.
