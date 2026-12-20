@@ -290,9 +290,9 @@ Interactions transports. A `function_calling_config` that a tool declares throug
 | `RequestOptions` | `generateContent` | Interactions |
 |------------------|-------------------|--------------|
 | `effort` | `thinkingLevel`, in place of `GenerateContentConfig::effort`; checked against the model's [capability row](#model-capabilities): the nearest level under `EffortPolicy::Clamp`, `model.gemini.effort_unsupported` under `EffortPolicy::Refuse` | `thinking_level`, under the same rule |
-| `tool_choice` | `toolConfig.function_calling_config.mode`: `Auto` → `AUTO`, `None` → `NONE`, `Required` → `ANY`, `Only(names)` → `ANY` with `allowed_function_names`; an undeclared name fails with `model.gemini.unknown_tool_choice` | `generation_config.tool_choice`: `Auto`, `None`, `Required` → `any`; `Only` fails with `model.gemini.tool_choice_unsupported` |
-| `service_tier` | Not sent | `service_tier`: `Standard`, `Flex` or `Priority`; `Auto` sends none; any other tier fails with `model.gemini.service_tier_unsupported` |
-| `cache`, `end_user` | Not sent; Gemini has no end-user field | Not sent |
+| `tool_choice` | `toolConfig.function_calling_config.mode`: `Auto` → `AUTO`, `None` and an empty `Only` → `NONE`, `Required` → `ANY`; `Only` with names fails with `model.gemini.tool_choice_unsupported`, since `ANY` with `allowed_function_names` forces a call on every turn — declare only the tools the model may call | `generation_config.tool_choice`: `Auto`, `None` and an empty `Only`, `Required` → `any`; `Only` with names fails with `model.gemini.tool_choice_unsupported` |
+| `service_tier` | Not sent: `Auto` and `Standard` run at the standard tier, and any other tier fails with `model.gemini.service_tier_unsupported` before sending | `service_tier`: `Standard`, `Flex` or `Priority`; `Auto` sends none; any other tier fails with `model.gemini.service_tier_unsupported`. The tier served is not read back, so the receipt prices the standard tier |
+| `cache`, `end_user`, `compaction` | Not sent, with a `debug` log; Gemini has no end-user field, and caches implicitly (`GenerateContentConfig::cached_content` names an explicit cache) | Not sent, with a `debug` log |
 
 ### Failed, Blocked, and Unfinished Responses
 
@@ -565,9 +565,10 @@ and `text` chunks become the reply text, in the order they arrive. Every compati
 reads list-shaped `content` this way; a provider that returns a string is read as before.
 
 Mistral Large 4 (`mistral-large-4`, `mistral-large-4-0`, `mistral-large-latest`,
-`mistral-large`) always reasons and takes reasoning effort `low`, `medium` or `high`;
-`none`, `minimal`, `xhigh` and `max` fail before sending with
-`model.mistral.reasoning_effort_unsupported`. Mistral Small 4 (`mistral-small-2603`,
+`mistral-large`) always reasons and takes reasoning effort `low`, `medium` or `high`, and
+answers `none`, `minimal`, `xhigh` and `max` with HTTP 400: the client sends the nearest of its
+levels (`low` for `none` and `minimal`, `high` for `xhigh` and `max`), or under
+`EffortPolicy::Refuse` fails before sending with `model.mistral.effort_unsupported`. Mistral Small 4 (`mistral-small-2603`,
 `mistral-small-latest`) and Medium 3.5 take `none` and `high`. A request's effort
 (`RequestOptions::effort`, else `GenerateContentConfig::effort`) reaches each of them without a
 client-level setting, checked against the model's [capability row](#model-capabilities) under the
@@ -578,7 +579,7 @@ and still wins:
 
 | Request option | Mistral field |
 |----------------|---------------|
-| `ServiceTier::Auto`, `Standard`, `Priority` | `service_tier`: `auto`, `standard_only`, `priority`; other tiers fail with `model.mistral.service_tier_unsupported` |
+| `ServiceTier::Auto`, `Standard`, `Priority` | `service_tier`: `auto`, `standard_only`, `priority`; other tiers fail with `model.mistral.service_tier_unsupported`. Mistral's `fast` tier has no neutral tier: `ServiceTier::Ultrafast` is refused, and `extensions["openai"]["service_tier"] = "fast"` sends it |
 | `CachePolicy::key` | `prompt_cache_key` |
 | Tier served, `usage.service_tier` | The response's `ProviderEcho`, so the receipt's `tier_served` and the price follow it: Priority Tier at 1.75× on the Mistral rate card |
 
@@ -842,6 +843,23 @@ fn build() -> Result<AnthropicClient, adk_core::AdkError> {
 `claude-opus-4-5` is deprecated and retires on 2027-01-22; Claude Sonnet 4.5, Opus 4.1, Opus 4,
 Sonnet 4 and the Claude 3 models are retired.
 
+### Request options
+
+`AnthropicClient` reads `RequestOptions` from `extensions["adk"]` on every Messages request and
+token count. A request option wins over the client's `AnthropicConfig`; a request adapter runs
+after both and can still change the body.
+
+| `RequestOptions` | Messages field | Checks |
+|------------------|----------------|--------|
+| `effort` | `output_config.effort`, `low` to `max`, in place of `GenerateContentConfig::effort` and `AnthropicConfig::effort`; `xhigh` and `max` raise the default output cap and the automatic task budget as a configured effort does | Checked against the model's [capability row](#model-capabilities): the nearest level under `EffortPolicy::Clamp`, `model.anthropic.effort_unsupported` under `EffortPolicy::Refuse`. A model with no effort control (Claude Sonnet 4.5, Haiku 4.5 and earlier) ignores it with a debug log, or refuses it under `Refuse` |
+| `tool_choice` | `Auto` sends nothing (the API's default); `None` and an empty `Only` send `{"type": "none"}`; `Required` sends `{"type": "any"}` | `Required` fails with `model.anthropic.tool_choice_unsupported` on `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-fable-5-2` and `claude-fable-5-1`, which return 400 for a forced choice, and on a request with no tool; `Only(names)` always fails, since the Messages API has no allowed-tools list |
+| `service_tier` | `Priority` sends `speed: "fast"`; `Standard` sends no `speed`, whatever `AnthropicConfig::fast_mode` says; `Auto` keeps the client's setting | `Priority` fails with `model.anthropic.service_tier_unsupported` on a model without fast mode; `Batch` (use Message Batches), `Flex`, `Ultrafast` and `Scale` always fail |
+| `cache.ttl` | `cache_control: {"type": "ephemeral", "ttl": "5m"}` for `Short` or `"1h"` for `Long`, at the top level and on every breakpoint, in place of `AnthropicConfig::prompt_cache_ttl` | Turns on automatic caching when `AnthropicConfig::prompt_caching` is off |
+| `cache.breakpoints` | `cache_control` on the last block of the message a content became, or on the system prompt for a `system` content | An index past the contents fails with `model.anthropic.invalid_cache_breakpoint`; a content left out of the request takes none. Anthropic accepts at most four breakpoints per request |
+| `cache.key`, `cache.diagnostics` | Not sent | Debug log |
+| `end_user` | `metadata.user_id` | — |
+| `compaction`, `model` | Not sent | Debug log; on-demand compaction is [native compaction](anthropic.md#on-demand-compaction) |
+
 ---
 
 ## DeepSeek
@@ -921,7 +939,8 @@ messages. Neither model accepts images in an assistant message.
 
 ### Files
 
-`DeepSeekFiles` uploads, lists, retrieves and deletes files through `/files`. A
+`DeepSeekFiles` uploads, lists, retrieves and deletes files through `/files`, on the account
+base URL even when `beta` or `strict_tools` sends chat to `/beta`. A
 `Part::FileData` whose `file_uri` is a file ID (`file-…`) is sent by reference in the messages
 that take images; any other `file_uri` is described in text, as before.
 
@@ -935,6 +954,7 @@ that take images; any other `file_uri` is described in text, as before.
 | `DeepSeekFilePurpose` | `user_data`, `text_recognition` or `rich_layout_recognition`, sent before the file as DeepSeek requires |
 | `expires_after` | `expires_after[anchor]=created_at` and `expires_after[seconds]`; a lifetime outside one hour to thirty days fails with `model.deepseek.invalid_file_expiry` before sending |
 | Timeouts | 600 seconds in total for an upload, 60 seconds for a list, retrieve or delete |
+| Answer size | An answer over 16 MiB fails with `model.deepseek.response_too_large` instead of being read whole |
 
 ```rust
 use std::time::Duration;
@@ -1050,15 +1070,20 @@ fn build() -> anyhow::Result<OpenAIResponsesClient> {
 |--------|----------|------|
 | Safety check | `DeepSeekClient::with_safety_check(DeepSeekSafety::High)`, or `extensions["deepseek"]["safety_check"]` (`"low"`, `"high"` or the wire object) for one call | `safety_check: {"level": "high"}` |
 | End user | `RequestOptions::end_user`, which the runner fills only when the application opts in | `user_id`, 1 to 512 ASCII bytes; another identifier fails with `model.deepseek.invalid_user_id` |
-| Tool choice | `RequestOptions::tool_choice`, or the wire form in `extensions["deepseek"]["tool_choice"]` | `auto`, `none`, `required`; `ToolChoice::Only` declares only the named tools and sends `auto`, since DeepSeek has no allowed-tools list |
+| Tool choice | `RequestOptions::tool_choice`, or the wire form in `extensions["deepseek"]["tool_choice"]` | `auto`, `none`, `required`; `ToolChoice::Only` declares only the named tools and sends `auto`, since DeepSeek has no allowed-tools list, and an empty `Only` sends `none` with the tools kept |
+| Service tier, cache policy, compaction | — | Not sent, with a `debug` log: DeepSeek serves one tier, caches prompt prefixes on its own, and has no compaction |
 | Title | `extensions["deepseek"]["title"] = true` | `title: {"enabled": true}`; the title returns in `provider_metadata["deepseek"]["title"]` on non-streaming calls |
 
 DeepSeek answers a forced tool choice — `required` or a named function — with HTTP 400 in
 thinking mode, so the client refuses one before sending with
 `model.deepseek.tool_choice_in_thinking_mode` unless the call turns thinking off (effort `none`).
+`required` beside a hosted web tool acts as `auto`, so it is sent.
 A reply the safety check blocks finishes with `FinishReason::Safety`, its `refusal` text in
 `LlmResponse::error_message`; `completion_tokens_details.safety_tokens` stays in
-`UsageMetadata::provider_usage`. With a safety check or a title, DeepSeek ignores `temperature`
+`UsageMetadata::provider_usage`. An input the safety check rejects (HTTP 400
+`Content Exists Risk`, billed at the cache-hit price) fails with a policy stop
+(`AdkError::is_policy_stop`), carrying the usage when DeepSeek reports it, so neither a retry
+nor `FallbackLlm` sends it again. With a safety check or a title, DeepSeek ignores `temperature`
 and `top_p`, and a title adds up to five seconds.
 
 ```rust
@@ -1928,9 +1953,10 @@ fn main() -> Result<()> {
 ```
 
 `OpenAICompatible` with provider `mistral` checks a request's effort against these rows under
-its policy, so `mistral-small-latest` runs `medium` as `high`. Mistral Large 4 refuses a level
-outside its row before sending, whatever the policy, with code
-`model.mistral.reasoning_effort_unsupported`, since it always reasons.
+its policy, so `mistral-small-latest` runs `medium` as `high`. Mistral Large 4 follows the same
+rule for a level outside its row, whether the request or the client set it, since the API
+answers such a level with HTTP 400: the nearest level under `Clamp`,
+`model.mistral.effort_unsupported` under `Refuse`.
 
 ### Stream Termination
 

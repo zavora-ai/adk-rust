@@ -688,6 +688,12 @@ fn with_confidence(answer: adk_core::Result<Answer>, reported: &Value) -> Read {
 const SOURCE_MEMORY: usize = 512;
 /// Utterances remembered as already delegated.
 const FIRED_MEMORY: usize = 64;
+/// Words Live must say for the caller's next words to start a new utterance, so a backchannel
+/// such as "mm-hm" does not split one request.
+const TURN_WORDS: usize = 4;
+/// Caller silence that, with Live having spoken, starts a new utterance however little Live
+/// said.
+const TURN_GAP_MS: u64 = 1_000;
 
 /// Forces a delegation when a caller-transcript trigger's predicate passes a threshold, by
 /// sending `response.create` — Live's documented way to delegate a request it would answer
@@ -696,7 +702,8 @@ const FIRED_MEMORY: usize = 64;
 /// | Rule | Behaviour |
 /// |------|-----------|
 /// | Fires on | An [`AnswerStatus::Answered`] binary answer to `question`, from an input trigger, at or above `threshold`; a refused, unsure or unavailable answer never fires |
-/// | Once per utterance | An utterance starts with the first caller transcript after Live spoke. A decision counts against the utterance of the transcript delta it answered, so a late or repeated one cannot fire twice |
+/// | Once per utterance | An utterance starts with the first caller transcript after Live said at least four words, or after Live spoke and the caller was silent for a second; a short backchannel ("mm-hm") does not split one request |
+/// | Current utterance only | A decision counts against the utterance of the transcript delta it answered and fires only while that utterance is the current one: a late decision for an utterance the caller has moved past, or one whose delta is unknown, never fires |
 /// | Not after Live delegated | A [`LiveEvent::DelegationCreated`] marks the current utterance as delegated |
 ///
 /// The threshold is the application's: read it from a calibrated
@@ -727,7 +734,11 @@ pub struct ForceDelegation {
 #[derive(Debug, Default)]
 struct ForceState {
     utterance: u64,
+    /// Words Live said since the caller's last transcript.
+    live_words: usize,
     live_spoke: bool,
+    /// Where the caller's last transcript ended, on the input timeline.
+    input_end_ms: Option<u64>,
     sources: VecDeque<(String, u64)>,
     fired: VecDeque<u64>,
 }
@@ -774,11 +785,17 @@ impl ForceDelegation {
         let fire = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             match event {
-                LiveEvent::InputTranscript { event_id, .. } => {
-                    if state.utterance == 0 || state.live_spoke {
+                LiveEvent::InputTranscript { event_id, start_ms, end_ms, .. } => {
+                    let silence =
+                        state.input_end_ms.map_or(u64::MAX, |end| start_ms.saturating_sub(end));
+                    let turn = state.live_spoke
+                        && (state.live_words >= TURN_WORDS || silence >= TURN_GAP_MS);
+                    if state.utterance == 0 || turn {
                         state.utterance += 1;
-                        state.live_spoke = false;
                     }
+                    state.live_spoke = false;
+                    state.live_words = 0;
+                    state.input_end_ms = Some(*end_ms);
                     if let Some(id) = event_id {
                         if state.sources.len() == SOURCE_MEMORY {
                             state.sources.pop_front();
@@ -788,8 +805,9 @@ impl ForceDelegation {
                     }
                     false
                 }
-                LiveEvent::OutputTranscript { .. } => {
+                LiveEvent::OutputTranscript { delta, .. } => {
                     state.live_spoke = true;
+                    state.live_words += delta.split_whitespace().count();
                     false
                 }
                 LiveEvent::DelegationCreated { .. } => {
@@ -811,8 +829,10 @@ impl ForceDelegation {
                         .source_event_id
                         .as_ref()
                         .and_then(|id| state.sources.iter().rev().find(|(source, _)| source == id))
-                        .map_or(state.utterance, |(_, utterance)| *utterance);
-                    passes && state.mark(utterance)
+                        .map(|(_, utterance)| *utterance);
+                    // Decisions arrive out of order; only the current utterance's may act.
+                    let current = state.utterance;
+                    passes && utterance == Some(current) && state.mark(current)
                 }
                 _ => false,
             }
@@ -1034,9 +1054,9 @@ mod tests {
             ], "usage": {"input_tokens": 50, "output_tokens": 0}}}})
     }
 
-    fn transcript(side: &str, event_id: &str, delta: &str) -> Value {
+    fn spoken(side: &str, event_id: &str, delta: &str, start_ms: u64, end_ms: u64) -> Value {
         json!({"type": format!("session.{side}_transcript.delta"), "event_id": event_id,
-            "delta": delta, "start_ms": 0, "end_ms": 1})
+            "delta": delta, "start_ms": start_ms, "end_ms": end_ms})
     }
 
     /// Spec 3.8 scenario S1, recorded: every decision becomes one native `DecisionResponse`
@@ -1051,30 +1071,51 @@ mod tests {
             assert_eq!(trigger["event_type"], "session.input_transcript.delta");
             assert_eq!(trigger["decisions"]["questions"].as_array().map(Vec::len), Some(3));
             started(&mut peer).await;
+            // Caller transcripts carry input-timeline times; Live's carry output-timeline times.
             let rounds = [
                 vec![
-                    transcript("input", "evt_1", "Book"),
-                    transcript("input", "evt_2", " a flight"),
+                    spoken("input", "evt_1", "Book", 0, 300),
+                    spoken("input", "evt_2", " a flight", 300, 900),
                     trigger_decision("evt_2", 0.9),
                 ],
                 vec![
                     // Out of order, for the same utterance.
                     trigger_decision("evt_1", 0.8),
-                    transcript("output", "evt_3", "Sure."),
-                    transcript("input", "evt_4", "And email Sam"),
+                    // A short reply, then the caller speaks after a pause: a new utterance.
+                    spoken("output", "evt_3", "Sure.", 0, 400),
+                    spoken("input", "evt_4", "And email Sam", 2_500, 3_300),
                     trigger_decision("evt_4", 0.2),
                     trigger_decision("evt_4", 0.95),
                 ],
                 vec![
                     // Late, for the first utterance.
                     trigger_decision("evt_2", 0.99),
-                    transcript("output", "evt_5", "Done."),
-                    transcript("input", "evt_6", "Cancel it"),
+                    spoken("output", "evt_5", "Done.", 400, 700),
+                    spoken("input", "evt_6", "Cancel it", 5_000, 5_600),
                     json!({"type": "session.delegation.created",
                         "delegation": {"id": "del_1", "type": "delegation", "target": "client"}}),
                     trigger_decision("evt_6", 0.99),
-                    json!({"type": "session.closed", "reason": "close_requested"}),
+                    spoken("output", "evt_11", "I cancelled the booking.", 700, 2_000),
+                    // A backchannel mid-sentence keeps one request one utterance.
+                    spoken("input", "evt_7", "Move my", 8_000, 8_400),
+                    spoken("output", "evt_12", "Mm-hm.", 2_000, 2_300),
+                    spoken("input", "evt_8", " three pm meeting", 8_500, 9_200),
+                    trigger_decision("evt_7", 0.9),
+                    trigger_decision("evt_8", 0.9),
                 ],
+                vec![
+                    spoken("output", "evt_13", "I moved it to four.", 2_300, 3_500),
+                    spoken("input", "evt_9", "Thanks", 11_000, 11_400),
+                    trigger_decision("evt_9", 0.1),
+                    // A decision for a transcript delta never seen.
+                    trigger_decision("evt_unknown", 0.99),
+                    spoken("output", "evt_14", "Anything else I can do?", 3_500, 4_800),
+                    spoken("input", "evt_10", "Text Sam", 14_000, 14_500),
+                    // Late, for an utterance the caller has moved past.
+                    trigger_decision("evt_9", 0.9),
+                    trigger_decision("evt_10", 0.9),
+                ],
+                vec![json!({"type": "session.closed", "reason": "close_requested"})],
             ];
             let mut sent = Vec::new();
             for round in rounds {
@@ -1083,9 +1124,10 @@ mod tests {
                 }
                 sent.push(receive(&mut peer).await["type"].clone());
             }
+            let forced = json!("response.create");
             assert_eq!(
                 sent,
-                [json!("response.create"), json!("response.create"), json!("<close>")]
+                [forced.clone(), forced.clone(), forced.clone(), forced, json!("<close>")]
             );
         })
         .await;
@@ -1106,7 +1148,7 @@ mod tests {
         }
         live.close().await.unwrap();
         server.await.unwrap();
-        assert_eq!((decisions.len(), forced), (6, 2));
+        assert_eq!((decisions.len(), forced), (12, 4));
         for decision in &decisions {
             assert_eq!(decision.trigger_id.as_deref(), Some("trg_in"));
             assert_eq!(decision.response.answers.len(), 3);

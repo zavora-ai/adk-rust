@@ -4,5 +4,6 @@
   arrives. Each `decision.event` reads as `LiveEvent::Decision` carrying a
   `DecisionResponse` with `Readout::Native` and a receipt. `LiveSession::set_triggers`,
   `force_delegation` (`response.create`) and `create_decision` (`decision.create`) are new, and
-  `ForceDelegation` forces a delegation at most once per utterance when a predicate passes a
-  threshold. `LiveDelegationMode` no longer implements `Eq`.
+  `ForceDelegation` forces a delegation at most once per utterance, and only for the caller's
+  current utterance, when a predicate passes a threshold; a short backchannel from Live does
+  not split an utterance. `LiveDelegationMode` no longer implements `Eq`.

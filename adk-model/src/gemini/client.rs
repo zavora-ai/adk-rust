@@ -1671,7 +1671,26 @@ impl GeminiModel {
     ) -> Result<LlmResponseStream> {
         let mut builder = self.client.generate_content();
         let thinking_config = self.request_thinking_config(&req);
-        let tool_choice = adk_core::RequestOptions::from_request(&req)?.tool_choice;
+        let options = adk_core::RequestOptions::from_request(&req)?;
+        // generateContent sends no tier, so a flex or priority request would run, and be
+        // held and priced, at a tier it was not served at.
+        match options.service_tier {
+            None | Some(adk_core::ServiceTier::Auto | adk_core::ServiceTier::Standard) => {}
+            Some(other) => {
+                return Err(adk_core::AdkError::new(
+                    ErrorComponent::Model,
+                    ErrorCategory::InvalidInput,
+                    "model.gemini.service_tier_unsupported",
+                    format!(
+                        "GeminiModel's generateContent transport sends no service tier, so it \
+                         cannot run {other:?}; use the Interactions transport \
+                         (use_interactions_api) for flex or priority, or the Batch API"
+                    ),
+                )
+                .with_provider("gemini"));
+            }
+        }
+        let tool_choice = options.tool_choice;
 
         // Build a map of function_name → thought_signature from FunctionCall parts
         // in model content. Gemini 3.x requires thought_signature on FunctionResponse
@@ -1954,22 +1973,24 @@ impl GeminiModel {
                     adk_core::ToolChoice::Auto => (FunctionCallingMode::Auto, None),
                     adk_core::ToolChoice::None => (FunctionCallingMode::None, None),
                     adk_core::ToolChoice::Required => (FunctionCallingMode::Any, None),
+                    // An empty list allows no tool.
+                    adk_core::ToolChoice::Only(names) if names.is_empty() => {
+                        (FunctionCallingMode::None, None)
+                    }
+                    // `ANY` with `allowed_function_names` forces a call on every turn, and
+                    // which mode only allows the names is unconfirmed, so a list is refused.
                     adk_core::ToolChoice::Only(names) => {
-                        if let Some(unknown) =
-                            names.iter().find(|name| !req.tools.contains_key(name))
-                        {
-                            return Err(adk_core::AdkError::new(
-                                ErrorComponent::Model,
-                                ErrorCategory::InvalidInput,
-                                "model.gemini.unknown_tool_choice",
-                                format!(
-                                    "ToolChoice::Only names `{unknown}`, which the request does \
-                                     not declare; name declared tools only"
-                                ),
-                            )
-                            .with_provider("gemini"));
-                        }
-                        (FunctionCallingMode::Any, Some(names))
+                        return Err(adk_core::AdkError::new(
+                            ErrorComponent::Model,
+                            ErrorCategory::InvalidInput,
+                            "model.gemini.tool_choice_unsupported",
+                            format!(
+                                "Gemini has no confirmed mode that lets the model call only \
+                                 {names:?} without forcing a call on every turn; declare only \
+                                 those tools, or use ToolChoice::Required to force a call"
+                            ),
+                        )
+                        .with_provider("gemini"));
                     }
                     other => {
                         return Err(adk_core::AdkError::new(
@@ -2631,6 +2652,26 @@ impl Llm for GeminiModel {
             tracing::debug!(
                 model.name = %self.model_name,
                 "gemini has no end-user field; RequestOptions::end_user is not sent"
+            );
+        }
+        if options.cache.is_some() {
+            tracing::debug!(
+                model.name = %self.model_name,
+                "gemini caches implicitly; RequestOptions::cache is not sent, and \
+                 GenerateContentConfig::cached_content names an explicit cache"
+            );
+        }
+        if let Some(compaction) = &options.compaction {
+            tracing::debug!(
+                model.name = %self.model_name,
+                compaction = ?compaction,
+                "gemini has no compaction; RequestOptions::compaction is not sent"
+            );
+        }
+        if let Some(model) = &options.model {
+            tracing::debug!(
+                model.requested = %model,
+                "a single provider client ignores the request's model"
             );
         }
         self.validate_request_contract(&req, stream)?;

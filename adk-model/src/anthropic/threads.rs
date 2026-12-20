@@ -70,10 +70,17 @@ impl Threads {
     /// Puts `params` on its conversation's thread: a continue request with only the new
     /// messages when the thread holds the rest unchanged, a create request otherwise.
     ///
+    /// `unmodelled_tools` are the tools the body gains beside `params.tools`; they are part of
+    /// the thread's fixed fields, and a continue request sends them no more than the others.
+    ///
     /// `None` leaves the request without a thread: a compaction request or a conversation that
     /// carries a compaction block (threads cannot hold one), or a conversation the API would
     /// not thread.
-    pub(crate) fn prepare(&self, params: &mut MessageCreateParams) -> Option<ThreadPlan> {
+    pub(crate) fn prepare(
+        &self,
+        params: &mut MessageCreateParams,
+        unmodelled_tools: &[serde_json::Value],
+    ) -> Option<ThreadPlan> {
         let key = super::tool_changes::conversation_key(&params.model, params)?;
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if params.requires_compaction_beta() {
@@ -84,7 +91,7 @@ impl Threads {
             return None;
         }
         let full = params.clone();
-        let fixed = fixed_fields(params);
+        let fixed = fixed_fields(params, unmodelled_tools);
         let now = Instant::now();
         inner.threads.retain(|_, thread| now.duration_since(thread.used) < THREAD_TTL);
         // Each response continues once: the thread is recorded again from this request's reply.
@@ -148,7 +155,7 @@ impl Threads {
 }
 
 /// A hash of the fields a thread fixes: a change to any of them needs a new thread.
-fn fixed_fields(params: &MessageCreateParams) -> u64 {
+fn fixed_fields(params: &MessageCreateParams, unmodelled_tools: &[serde_json::Value]) -> u64 {
     let fixed = serde_json::json!({
         "model": params.model,
         "tool_choice": params.tool_choice,
@@ -162,6 +169,7 @@ fn fixed_fields(params: &MessageCreateParams) -> u64 {
         "extra_betas": params.betas,
         "system": params.system,
         "tools": params.tools,
+        "unmodelled_tools": unmodelled_tools,
     });
     let mut hasher = DefaultHasher::new();
     fixed.to_string().hash(&mut hasher);

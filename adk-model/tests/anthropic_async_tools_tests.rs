@@ -91,15 +91,15 @@ async fn a_pending_result_goes_out_running_beside_the_wait_tool() {
 
     let body = sent_bodies(&server).await.pop().unwrap();
     assert_eq!(body["tools"][1], json!({"type": "wait_20261101", "name": "wait"}));
+    let result = &body["messages"][2]["content"][0];
     assert_eq!(
-        body["messages"][2]["content"][0],
-        json!({
-            "type": "tool_result",
-            "tool_use_id": "toolu_01",
-            "content": "The call is still running as job-12.",
-            "status": "running",
-        })
+        (&result["tool_use_id"], &result["status"]),
+        (&json!("toolu_01"), &json!("running"))
     );
+    // The running text leads; the tool's own pending answer follows it.
+    let content = result["content"].as_str().unwrap();
+    assert!(content.starts_with("The call is still running as job-12.\n"), "{content}");
+    assert!(content.contains("pending"), "{content}");
 }
 
 #[tokio::test]
@@ -172,7 +172,7 @@ async fn a_wait_call_ends_the_turn_and_the_next_message_answers_it() {
         answer[0]["content"]
             .as_str()
             .unwrap()
-            .starts_with("No news. The wait ended after 0 seconds. If a message from the user")
+            .starts_with("The wait ended without news. If a message from the user")
     );
     assert_eq!(answer[1], json!({"type": "text", "text": "Any news?"}));
 }
@@ -213,9 +213,9 @@ async fn a_late_result_after_a_wait_is_final_and_says_a_result_arrived() {
 }
 
 #[tokio::test]
-async fn a_tool_named_wait_is_refused_while_async_tools_are_on() {
+async fn a_tool_named_wait_is_refused_when_async_tools_are_turned_on() {
     let server = MockServer::start().await;
-    let client = client_for(&server, "claude-opus-5-5");
+    let client = client_for(&server, "claude-opus-5-5").with_async_tools(true);
     let mut request = running_call("claude-opus-5-5");
     request.tools.insert(
         "wait".to_string(),
@@ -228,6 +228,24 @@ async fn a_tool_named_wait_is_refused_while_async_tools_are_on() {
     };
     assert_eq!(error.code, "model.anthropic.wait_tool_conflict");
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_tool_named_wait_turns_automatic_async_tools_off_for_the_request() {
+    let server = MockServer::start().await;
+    respond(&server, reply(json!([{"type": "text", "text": "Started."}]), "end_turn")).await;
+    let client = client_for(&server, "claude-opus-5-5");
+    let mut request = running_call("claude-opus-5-5");
+    request.tools.insert(
+        "wait".to_string(),
+        json!({"name": "wait", "description": "Waits.", "parameters": {"type": "object"}}),
+    );
+
+    client.generate_content(request, false).await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+
+    let body = sent_bodies(&server).await.pop().unwrap();
+    assert!(body["tools"].as_array().unwrap().iter().all(|tool| tool["type"] != "wait_20261101"));
+    assert_eq!(body["messages"][2]["content"][0].get("status"), None);
 }
 
 #[tokio::test]

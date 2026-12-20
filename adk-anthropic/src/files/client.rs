@@ -15,7 +15,10 @@ const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 /// Client for the Anthropic Files API.
 ///
 /// Provides methods to upload, download, list, get, and delete files.
-/// All requests include the `files-api-2025-04-14` beta header.
+/// All requests include the `files-api-2025-04-14` beta header, under which the API keeps
+/// the beta shapes this client reads; it stays on the beta in 3.x. The generally available
+/// Files API is on [`Anthropic`](crate::Anthropic): `list_files_page`,
+/// `upload_file_with_expiry`, `get_file` and `delete_file`.
 ///
 /// # Example
 ///

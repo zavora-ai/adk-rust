@@ -99,7 +99,7 @@ adk-rust = { version = "3.0.0", features = ["openai-live"] }
 | `LiveResponsesDriver`, `LiveResponsesModel` | Under Responses delegation, runs the calls the backend leaves to the client as governed `Runner` runs and sends each result back as its output item |
 | `LiveSessions::create_webrtc` | Creates a browser's WebRTC session from its SDP offer (`WebRtcOffer`), forwarded unchanged; returns the SDP answer and the session |
 | `DataChannelPolicy` | What the browser may send and receive on the `oai-events` data channel; by default it sends only mute, unmute and close |
-| `LiveDecision`, `ForceDelegation` | Each `decision.event` read against the session's questions as an `adk_core::DecisionResponse` with `Readout::Native`; `ForceDelegation` sends `response.create` once per utterance when a predicate passes the application's threshold |
+| `LiveDecision`, `ForceDelegation` | Each `decision.event` read against the session's questions as an `adk_core::DecisionResponse` with `Readout::Native`; `ForceDelegation` sends `response.create` once per utterance when a predicate passes the application's threshold, only for the caller's current utterance — a late decision for an earlier one, or one for an unknown transcript delta, never fires — and a new utterance starts only after Live said at least four words or the caller was silent for a second, so a backchannel does not split one request |
 | `incoming_live_call`, `LiveSipCall`, `LiveSipDialer`, `SipTrunk` | SIP calls: inbound accept, decline, transfer and hang up; outbound dialling through your trunk; DTMF and call progress on the sideband ([Telephony](telephony.md#openai-gpt-live-sip)) |
 | `LiveSideband` | The server's connection to a session a browser or a call carries (`/attach`): the same `LiveEvent`s and controls, the replay of each attach deduplicated by event ID, and `LiveEvent::ReflectedAudio`; `with_meter` meters the session across attaches |
 
@@ -108,11 +108,19 @@ adk-rust = { version = "3.0.0", features = ["openai-live"] }
   `create_response`, `interrupt`, `send_tool_response` and `send_video_frame` return
   `RealtimeError::ProviderError`, and a `RealtimeConfig` that declares tools is refused.
 - **Delegation**: a client delegation carries no task text, so the bridge sends the run the
-  conversation so far. `authorize_tool_call` decides every tool of the run; a held call is
-  reported to Live as waiting for approval. The caller's next utterance is steered into the
-  run (`Runner::steer`), a newer delegation or `DelegationBridge::stop` discards the older
-  run's result, and the result goes back as one commentary append of at most 500 estimated
-  tokens. When Live announces camera frames with a client delegation (`video_frame_count`),
+  conversation: the first delegation's run gets the conversation so far, and each later one
+  the conversation since the previous delegation, as the earlier runs' messages are in the
+  ADK session already. The run's root agent acts as the runner's configured principal, or
+  as the Live session's acting agent with `DelegationBridge::with_acting_context`.
+  `authorize_tool_call` decides every tool of the run. A held call is reported to Live as
+  waiting for approval, the Live delegation stays open, and `DelegationBridge::held` lists
+  it; `DelegationBridge::resume(delegation_id, approval)` runs the runner's held-call path
+  with the decision — the call is never authorized as a new one — and speaks the result.
+  The caller's next utterance is steered into the newest run (`Runner::steer`); one a run
+  returns unread reaches the next delegation's message. Parallel delegations each speak
+  their result, `DelegationBridge::stop` discards the results of the runs in flight and
+  drops held delegations, and each result goes back as one commentary append of at most 500
+  estimated tokens. When Live announces camera frames with a client delegation (`video_frame_count`),
   the bridge waits up to two seconds for them (`FrameAssembler` puts the chunks back
   together) and passes them to the run as image parts. GPT-Live 1.2's guide says client
   delegations receive no frames, so nothing depends on their arriving.
@@ -121,16 +129,29 @@ adk-rust = { version = "3.0.0", features = ["openai-live"] }
   tool search to the application, inside `LiveEvent::ResponseEvent`. `LiveResponsesDriver`
   collects each finished item from the inner `response.output_item.done` and, when the
   backend's response is done, runs its calls as one `Runner` run of an `LlmAgent` on
-  `LiveResponsesModel`, whose turn is those calls: `authorize_tool_call` decides each one as
+  `LiveResponsesModel`, whose turn is those calls, optionally as the Live session's acting
+  agent (`LiveResponsesDriver::with_acting_context`): `authorize_tool_call` decides each one as
   in any run, and an MCP approval request is approved only when its call is authorized. Each
   result or refusal goes back with `response.item.create` as the matching output item, and
-  `response.create` follows the response's last answer. A held call stays open and reaches the
-  backend when it is resumed; Live hears that the task waits for approval. Runs go one at a
-  time. Images to the backend are not sent: the item that carries one is not documented.
+  `response.create` follows the response's last answer. Runs go one at a time, and each
+  driver needs its own ADK session: a second driver on the same session is refused, and
+  drivers that share one `LiveResponsesModel` keep their calls and results apart.
+  Images to the backend are not sent: the item that carries one is not documented.
+
+  | Case | What the driver does |
+  |------|----------------------|
+  | A call is held for approval | Answers the response's other calls, tells Live through a thinking append that the task waits for approval, and lists the call in `held()`. `resume(call_id, approval)` runs the runner's held-call path — the call is never authorized as a new call — and sends its result to the backend; a call still held after `with_hold_timeout` (ten minutes by default) is answered as not approved in time |
+  | A computer call is refused, or returns no screenshot | Answers it with a blank placeholder screenshot and a developer message saying why, so the backend continues |
+  | Live rejects an answer (`error` naming its event) | Logs the error code, drops the turn's open calls and tells Live through a thinking append that the task failed, instead of waiting |
+  | A hosted `mcp` tool | Sent with `require_approval: "always"` when it sets none, so each call comes back as an approval request the governed path decides; any other value is refused unless `ResponsesBackend::allow_ungoverned_hosted_tools` is set |
+  | A `local_shell` or `programmatic_tool_calling` tool | Refused before sending: the driver has no answer for their items |
+
   `LiveResponsesDriver::with_meter` commits each backend response's token usage from its
-  nested `response.done`, with a receipt naming the backend model, and closes the session
-  when the scope refuses it; Live starts backend calls itself, so the usage is committed
-  after the fact.
+  nested `response.done`, with a receipt naming the backend model. Live starts backend calls
+  itself, so the usage is committed after the fact: spend the scope refuses is still
+  recorded past the cap, and the session is then closed. An unpriced backend model is
+  recorded as units and a receipt without a cost, and the session closes when a cost cap is
+  set.
 - **Decisions**: `LiveDelegationMode::Decisions` has OpenAI Decisions answer fixed
   questions for each delegation, and `LiveConfig::with_triggers` asks questions of the
   caller's or Live's transcript (at most two triggers, one per transcript;

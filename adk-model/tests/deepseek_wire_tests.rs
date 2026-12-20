@@ -859,3 +859,121 @@ async fn hosted_web_tools_are_refused_before_sending_where_deepseek_rejects_them
     );
     assert!(server.received_requests().await.expect("recorded").is_empty(), "nothing is sent");
 }
+
+/// DeepSeek treats `required` beside a hosted web tool as `auto`, so thinking mode takes it.
+#[tokio::test]
+async fn required_beside_a_hosted_web_tool_is_sent_in_thinking_mode() {
+    use adk_core::{RequestOptions, ToolChoice};
+
+    let server =
+        server_answering(ResponseTemplate::new(200).set_body_json(completion("Sunny.", "stop")))
+            .await;
+    let client = client(&server, DeepSeekConfig::v4_flash("key"));
+    let mut request = ask("deepseek-flash");
+    hosted_tool(&mut request, "deepseek_web_search", json!({"type": "deepseek_web_search"}));
+    let request =
+        with_options(request, RequestOptions::default().with_tool_choice(ToolChoice::Required));
+    let (_, error) = collect(&client, request, false).await;
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(sent_body(&server).await["tool_choice"], "required");
+}
+
+/// An empty `ToolChoice::Only` allows no tool: `tool_choice: "none"` with the tools kept.
+#[tokio::test]
+async fn an_empty_only_sends_none_and_keeps_the_tools() {
+    use adk_core::{RequestOptions, ToolChoice};
+
+    let server =
+        server_answering(ResponseTemplate::new(200).set_body_json(completion("Sunny.", "stop")))
+            .await;
+    let client = client(&server, DeepSeekConfig::v4_flash("key"));
+    let mut request = ask("deepseek-flash");
+    weather_tools(&mut request);
+    let request =
+        with_options(request, RequestOptions::default().with_tool_choice(ToolChoice::Only(vec![])));
+    let (_, error) = collect(&client, request, false).await;
+    assert!(error.is_none(), "{error:?}");
+    let body = sent_body(&server).await;
+    assert_eq!(body["tool_choice"], "none");
+    assert_eq!(body["tools"].as_array().map(Vec::len), Some(2));
+}
+
+/// The safety check's input rejection is a final policy stop carrying the billed usage, so
+/// neither a retry nor a fallback sends the same input again.
+#[tokio::test]
+async fn a_content_exists_risk_rejection_is_a_policy_stop_with_its_usage() {
+    let server = server_answering(ResponseTemplate::new(400).set_body_json(json!({
+        "error": {"message": "Content Exists Risk", "type": "invalid_request_error"},
+        "usage": {"prompt_tokens": 12, "completion_tokens": 0, "total_tokens": 12,
+                  "prompt_cache_hit_tokens": 12, "prompt_cache_miss_tokens": 0}
+    })))
+    .await;
+    let client = DeepSeekClient::new(DeepSeekConfig::v4_flash("key").with_base_url(server.uri()))
+        .expect("client builds");
+    let (_, error) = collect(&client, ask("deepseek-flash"), false).await;
+    let error = error.expect("rejected");
+    assert!(error.is_policy_stop(), "{error:?}");
+    assert!(!error.is_retryable());
+    assert_eq!(error.details.upstream_status_code, Some(400));
+    assert_eq!(error.usage_metadata().map(|usage| usage.prompt_token_count), Some(12));
+    // The default retry policy does not send it again.
+    assert_eq!(server.received_requests().await.expect("recorded").len(), 1);
+}
+
+/// A tiny valid PNG, for the live tool-image test.
+const ONE_PIXEL_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+fn live_client() -> DeepSeekClient {
+    let api_key = std::env::var("DEEPSEEK_API_KEY").expect("DEEPSEEK_API_KEY is set");
+    DeepSeekClient::new(DeepSeekConfig::v4_flash(api_key)).expect("client builds")
+}
+
+#[tokio::test]
+#[ignore = "calls the DeepSeek API; requires DEEPSEEK_API_KEY"]
+async fn live_flash_answers_at_low_effort() {
+    use adk_core::{EffortLevel, RequestOptions};
+
+    let request = with_options(
+        LlmRequest::new("deepseek-flash", vec![Content::new("user").with_text("Say hello.")]),
+        RequestOptions::default().with_effort(EffortLevel::Low),
+    );
+    let (responses, error) = collect(&live_client(), request, false).await;
+    assert!(error.is_none(), "{error:?}");
+    assert!(responses.iter().any(|response| response.content.is_some()));
+}
+
+#[tokio::test]
+#[ignore = "calls the DeepSeek API; requires DEEPSEEK_API_KEY"]
+async fn live_flash_searches_with_the_hosted_web_tool() {
+    let mut request = LlmRequest::new(
+        "deepseek-flash",
+        vec![Content::new("user").with_text("Search the web: what is the latest Rust release?")],
+    );
+    hosted_tool(&mut request, "deepseek_web_search", json!({"type": "deepseek_web_search"}));
+    let (responses, error) = collect(&live_client(), request, false).await;
+    assert!(error.is_none(), "{error:?}");
+    let usage = responses.iter().find_map(|response| response.usage_metadata.clone());
+    assert!(usage.is_some_and(|usage| !usage.builtin_tool_uses.is_empty()));
+}
+
+#[tokio::test]
+#[ignore = "calls the DeepSeek API; requires DEEPSEEK_API_KEY"]
+async fn live_flash_reads_an_image_a_tool_returned() {
+    use base64::Engine;
+
+    let mut request = screenshot_turn("deepseek-flash");
+    let png = base64::engine::general_purpose::STANDARD.decode(ONE_PIXEL_PNG).expect("PNG");
+    if let Some(Part::FunctionResponse { function_response, .. }) =
+        request.contents.last_mut().and_then(|content| content.parts.first_mut())
+    {
+        function_response.inline_data[0].data = png;
+    }
+    request.tools.insert(
+        "screenshot".to_string(),
+        json!({"name": "screenshot", "description": "Takes a screenshot", "parameters": {"type": "object"}}),
+    );
+    let (responses, error) = collect(&live_client(), request, false).await;
+    assert!(error.is_none(), "{error:?}");
+    assert!(responses.iter().any(|response| response.content.is_some()));
+}

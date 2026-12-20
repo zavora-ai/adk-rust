@@ -246,7 +246,7 @@ async fn returns_long_delays_without_retrying() {
 const FIXTURE_FAILURE: &str = r#"{"error":{"type":"api_error","message":"Fixture failure"}}"#;
 
 #[tokio::test]
-async fn x_should_retry_overrides_the_status() {
+async fn x_should_retry_stops_a_retry_and_never_retries_a_client_error() {
     // `false` stops a status that is otherwise retried.
     let (url, requests) =
         endpoint_responding(503, "X-Should-Retry: false\r\n".to_string(), FIXTURE_FAILURE).await;
@@ -258,7 +258,7 @@ async fn x_should_retry_overrides_the_status() {
     assert_eq!(requests.load(Ordering::SeqCst), 1);
     assert_eq!(error.status_code(), Some(503));
 
-    // `true` retries a status that otherwise is not.
+    // `true` never retries a 4xx the status does not retry.
     let (url, requests) =
         endpoint_responding(400, "X-Should-Retry: true\r\n".to_string(), FIXTURE_FAILURE).await;
     let client = Anthropic::new_with_base_url("fixture-key", url).unwrap().with_max_retries(2);
@@ -266,8 +266,18 @@ async fn x_should_retry_overrides_the_status() {
         .send(MessageCreateParams::simple("Hello", KnownModel::ClaudeSonnet46))
         .await
         .unwrap_err();
-    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
     assert_eq!(error.status_code(), Some(400));
+
+    // `true` retries a server error.
+    let (url, requests) =
+        endpoint_responding(500, "X-Should-Retry: true\r\n".to_string(), FIXTURE_FAILURE).await;
+    let client = Anthropic::new_with_base_url("fixture-key", url).unwrap().with_max_retries(2);
+    client
+        .send(MessageCreateParams::simple("Hello", KnownModel::ClaudeSonnet46))
+        .await
+        .unwrap_err();
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
 
     // Any other value leaves the decision to the status.
     let (url, requests) =
@@ -275,6 +285,31 @@ async fn x_should_retry_overrides_the_status() {
     let client = Anthropic::new_with_base_url("fixture-key", url).unwrap().with_max_retries(2);
     client
         .send(MessageCreateParams::simple("Hello", KnownModel::ClaudeSonnet46))
+        .await
+        .unwrap_err();
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_multipart_upload_is_sent_once_even_when_the_server_asks_for_a_retry() {
+    let (url, requests) =
+        endpoint_responding(503, "X-Should-Retry: true\r\n".to_string(), FIXTURE_FAILURE).await;
+    let client = Anthropic::new_with_base_url("fixture-key", url).unwrap().with_max_retries(2);
+    let error = client
+        .upload_file_with_expiry(b"hello".to_vec(), "text/plain", "hello.txt", None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status_code(), Some(503));
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+    let (url, requests) =
+        endpoint_responding(503, "X-Should-Retry: true\r\n".to_string(), FIXTURE_FAILURE).await;
+    let client = Anthropic::new_with_base_url("fixture-key", url).unwrap().with_max_retries(2);
+    client
+        .create_skill_files(
+            vec![adk_anthropic::SkillFile::new("writer/SKILL.md", "---\nname: writer\n---\n")],
+            None,
+        )
         .await
         .unwrap_err();
     assert_eq!(requests.load(Ordering::SeqCst), 1);
