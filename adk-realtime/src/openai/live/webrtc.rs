@@ -33,6 +33,11 @@ const CLOSE: &str = "session.close";
 /// Live answers a blocked event with an [`Info`](super::LiveEvent::Info) notice whose code is
 /// `data_channel_permissions`.
 ///
+/// | The page under the default | What it means |
+/// |----------------------------|---------------|
+/// | Receives every server event | Transcripts, usage, delegations, `decision.event` answers and, under Responses delegation, `response.event`s with the backend's tool arguments and outputs; narrow it with [`allow_server_event`](Self::allow_server_event) |
+/// | Can send `session.input_audio.unmute` | A page can undo a mute the server applied, such as a hold; a server that owns muting watches for [`InputUnmuted`](super::LiveEvent::InputUnmuted) and mutes again |
+///
 /// # Example
 ///
 /// ```
@@ -77,7 +82,8 @@ impl DataChannelPolicy {
     }
 
     /// Lets the browser send `event_type` too, such as `session.commentary.append` for a page
-    /// that answers delegations itself.
+    /// that answers delegations itself. On [`allow_all`](Self::allow_all), which already
+    /// allows every client event, it changes nothing.
     #[must_use]
     pub fn allow_client_event(mut self, event_type: impl Into<String>) -> Self {
         if let Some(events) = &mut self.client_events {
