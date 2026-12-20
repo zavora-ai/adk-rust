@@ -1573,6 +1573,25 @@ impl PricingCatalog {
         request: &LlmRequest,
         max_output_tokens: Option<u64>,
     ) -> Option<u64> {
+        self.max_cost_micro_usd_at(
+            provider,
+            model,
+            request,
+            max_output_tokens,
+            requested_tier(request),
+        )
+    }
+
+    /// [`max_cost_micro_usd`](Self::max_cost_micro_usd) at `tier`, for a client that sends a
+    /// tier the request does not name, such as Anthropic fast mode set on the client.
+    pub(crate) fn max_cost_micro_usd_at(
+        &self,
+        provider: Option<&str>,
+        model: &str,
+        request: &LlmRequest,
+        max_output_tokens: Option<u64>,
+        tier: Option<PriceTier>,
+    ) -> Option<u64> {
         if provider == Some("ollama") {
             return (!model.contains("cloud")).then_some(0);
         }
@@ -1586,7 +1605,7 @@ impl PricingCatalog {
                     .or_else(|| self.lookup(provider, model)?.max_output_tokens)
                     .or_else(|| card.output_is_free().then_some(0))?;
                 let prompt = request_input_token_bound(request)?;
-                let context = PriceContext { tier: requested_tier(request), ..PriceContext::new() };
+                let context = PriceContext { tier, ..PriceContext::new() };
                 let today = card.max_cost_usd(prompt, output, &context.priced_at(now))?;
                 let next = card.max_cost_usd(prompt, output, &context.priced_at(tomorrow))?;
                 (card.vendor(), today.max(next))
@@ -1594,10 +1613,7 @@ impl PricingCatalog {
             None => {
                 // Only a rate card prices a tier above the standard rate; a discount tier is
                 // bounded by the standard rate.
-                if matches!(
-                    requested_tier(request),
-                    Some(PriceTier::Priority | PriceTier::Ultrafast)
-                ) {
+                if matches!(tier, Some(PriceTier::Priority | PriceTier::Ultrafast)) {
                     return None;
                 }
                 let price = self.lookup(provider, model)?;
@@ -2362,12 +2378,16 @@ fn standard_catalog() -> PricingCatalog {
         cached(Mistral, "codestral-latest", 0.3, 0.9, 0.03),
         // Third-party models Mistral hosts (https://docs.mistral.ai/models/zai-glm-5-4,
         // /zai-glm-5-3, /zai-glm-5-3-flash and /deepseek-v4-flash-1017), priced so a cost cap
-        // admits them; no role constant recommends them. The DeepSeek id is the one its model
-        // card lists; Mistral's pricing page spells it `deepseek-v4-flash-1017`.
+        // admits them; no role constant recommends them. `zai-glm-5` and `zai-glm-latest` are
+        // GLM 5.3's aliases. The DeepSeek id is the one its model card lists, and the pricing
+        // page's spelling `deepseek-v4-flash-1017` is priced too.
         cached(Mistral, "zai-glm-5-4", 1.40, 4.40, 0.18),
         cached(Mistral, "zai-glm-5-3", 1.40, 4.40, 0.14),
+        cached(Mistral, "zai-glm-5", 1.40, 4.40, 0.14),
+        cached(Mistral, "zai-glm-latest", 1.40, 4.40, 0.14),
         cached(Mistral, "zai-glm-5-3-flash", 0.15, 0.50, 0.03),
         cached(Mistral, "deepseek-v4-1-flash-1017", 0.30, 1.20, 0.007),
+        cached(Mistral, "deepseek-v4-flash-1017", 0.30, 1.20, 0.007),
     ];
 
     // Maximum output tokens per request, reasoning included, used to bound requests that
@@ -2486,8 +2506,11 @@ fn standard_catalog() -> PricingCatalog {
         ("mistral-5-0-nano", 262_144),
         ("zai-glm-5-4", 131_072),
         ("zai-glm-5-3", 131_072),
+        ("zai-glm-5", 131_072),
+        ("zai-glm-latest", 131_072),
         ("zai-glm-5-3-flash", 131_072),
         ("deepseek-v4-1-flash-1017", 131_072),
+        ("deepseek-v4-flash-1017", 131_072),
         ("mistral-small-2603", 262_144),
         ("mistral-small-latest", 262_144),
         ("ministral-14b-2512", 262_144),
@@ -2622,8 +2645,11 @@ fn standard_catalog() -> PricingCatalog {
         ("mistral-5-0-nano", 1_000_000),
         ("zai-glm-5-4", 1_000_000),
         ("zai-glm-5-3", 1_000_000),
+        ("zai-glm-5", 1_000_000),
+        ("zai-glm-latest", 1_000_000),
         ("zai-glm-5-3-flash", 1_000_000),
         ("deepseek-v4-1-flash-1017", 1_000_000),
+        ("deepseek-v4-flash-1017", 1_000_000),
         ("mistral-medium-3-5", 256_000),
         ("mistral-large-2512", 256_000),
         ("mistral-small-2603", 256_000),
@@ -2776,6 +2802,7 @@ fn standard_rate_cards(prices: &[ModelPrice]) -> Vec<RateCard> {
             "mistral-small-2603",
             "mistral-small-latest",
             "mistral-medium-3-5",
+            "mistral-medium-latest",
             "mistral-5-flash",
             "mistral-5-0-flash",
             "mistral-5-nano",
@@ -3204,6 +3231,35 @@ mod tests {
             "PRICING_EFFECTIVE_DATE {PRICING_EFFECTIVE_DATE} predates the catalog's {}",
             crate::catalog::CATALOG_AS_OF
         );
+    }
+
+    #[test]
+    fn mistral_hosted_aliases_are_priced_as_their_models() {
+        let catalog = PricingCatalog::standard();
+        let date = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+        let rates = |model: &str| {
+            let price = catalog.lookup(Some("mistral"), model).expect(model);
+            (price.rates_for(0, date), price.max_output_tokens)
+        };
+        for (alias, model) in [
+            ("zai-glm-5", "zai-glm-5-3"),
+            ("zai-glm-latest", "zai-glm-5-3"),
+            ("deepseek-v4-flash-1017", "deepseek-v4-1-flash-1017"),
+            ("mistral-medium-latest", "mistral-medium-3-5"),
+        ] {
+            assert_eq!(rates(alias), rates(model), "{alias}");
+            assert_eq!(
+                catalog.context_window(Some("mistral"), alias),
+                catalog.context_window(Some("mistral"), model),
+                "{alias}"
+            );
+        }
+        // Mistral Medium's alias carries its model's Priority and batch card.
+        let card = |model: &str| {
+            let card = catalog.rate_card(Some("mistral"), model).expect(model);
+            [PriceTier::Priority, PriceTier::Batch].map(|tier| card.tier_multiplier(tier, date))
+        };
+        assert_eq!(card("mistral-medium-latest"), card("mistral-medium-3-5"));
     }
 
     #[test]

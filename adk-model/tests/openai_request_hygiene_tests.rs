@@ -126,7 +126,8 @@ async fn a_chained_gpt_6_3_astra_request_keeps_instructions_and_the_request_tier
         .with_prompt_cache_retention(PromptCacheRetention::TwentyFourHours);
     let openai = json!({
         "previous_response_id": "resp_1",
-        "service_tier": "flex",
+        // 6.3 Astra is not served at flex, so the request asks for the standard tier.
+        "service_tier": "default",
         "prompt_cache_retention": "in_memory",
     });
     let body = sent_body(config, conversation("gpt-6.3-astra", openai)).await;
@@ -138,7 +139,13 @@ async fn a_chained_gpt_6_3_astra_request_keeps_instructions_and_the_request_tier
             &body["service_tier"],
             &body["prompt_cache_retention"]
         ),
-        (&json!("Be brief."), &user("Hi"), &json!("resp_1"), &json!("flex"), &json!("in_memory"))
+        (
+            &json!("Be brief."),
+            &user("Hi"),
+            &json!("resp_1"),
+            &json!("default"),
+            &json!("in_memory")
+        )
     );
 }
 

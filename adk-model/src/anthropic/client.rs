@@ -1414,12 +1414,26 @@ impl Llm for AnthropicClient {
         let output = crate::pricing::request_output_cap(request).unwrap_or_else(|| {
             u64::from(Self::default_output_cap(&self.model, self.max_tokens, request, &self.config))
         });
-        let executor = crate::pricing::PricingCatalog::standard().max_cost_micro_usd(
-            Some("anthropic"),
-            self.name(),
-            request,
-            Some(output),
-        )?;
+        // Fast mode set on the client is billed at the priority tier the request does not name.
+        let requested = adk_core::RequestOptions::from_request(request)
+            .ok()
+            .and_then(|options| options.service_tier);
+        let fast = super::options::fast_mode(&self.model, requested, self.config.fast_mode)
+            .unwrap_or(false);
+        let tier = fast.then_some(crate::pricing::PriceTier::Priority);
+        let catalog = crate::pricing::PricingCatalog::standard();
+        let executor = match tier {
+            Some(tier) => catalog.max_cost_micro_usd_at(
+                Some("anthropic"),
+                self.name(),
+                request,
+                Some(output),
+                Some(tier),
+            ),
+            None => {
+                catalog.max_cost_micro_usd(Some("anthropic"), self.name(), request, Some(output))
+            }
+        }?;
         // Advisor calls are billed at the advisor's rates, apart from the executor's usage.
         let advisor = super::advisor::advisor_cost_bound_micro_usd(request, output)?;
         Some(executor.saturating_add(advisor))
@@ -1873,6 +1887,37 @@ mod tests {
                 .unwrap()
         };
         assert!(cost(Effort::Max) > cost(Effort::High));
+    }
+
+    #[test]
+    fn client_fast_mode_is_held_at_the_priority_tier() {
+        let request = make_request(vec![Content::new("user").with_text("hello")]);
+        let bound = |fast: bool, request: &LlmRequest| {
+            let config = AnthropicConfig::new("test", "claude-opus-5-5").with_fast_mode(fast);
+            AnthropicClient::new(config).unwrap().max_cost_micro_usd(request).unwrap()
+        };
+        let catalog = crate::pricing::PricingCatalog::standard();
+        let config = AnthropicConfig::new("test", "claude-opus-5-5");
+        let max_tokens = AnthropicClient::new(config.clone()).unwrap().max_tokens;
+        let output =
+            AnthropicClient::default_output_cap("claude-opus-5-5", max_tokens, &request, &config);
+        let priority = catalog
+            .max_cost_micro_usd_at(
+                Some("anthropic"),
+                "claude-opus-5-5",
+                &request,
+                Some(u64::from(output)),
+                Some(crate::pricing::PriceTier::Priority),
+            )
+            .unwrap();
+        assert_eq!(bound(true, &request), priority);
+        assert!(bound(true, &request) > bound(false, &request));
+        // A request that asks for the standard tier turns fast mode off, and is held so.
+        let mut standard = request.clone();
+        adk_core::RequestOptions::new()
+            .with_service_tier(adk_core::ServiceTier::Standard)
+            .apply_to_request(&mut standard);
+        assert_eq!(bound(true, &standard), bound(false, &request));
     }
 
     #[test]

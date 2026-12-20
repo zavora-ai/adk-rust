@@ -702,10 +702,25 @@ static ROWS: &[CapabilityRow] = &[
     },
     CapabilityRow {
         provider: "mistral",
-        models: &["mistral-small-2603", "mistral-small-latest", "mistral-medium-3-5"],
+        models: &[
+            "mistral-small-2603",
+            "mistral-small-latest",
+            "mistral-medium-3-5",
+            "mistral-medium-latest",
+        ],
         capabilities: ModelCapabilities {
             effort_levels: &[EffortLevel::None, EffortLevel::High],
             tiers: STANDARD_PRIORITY_BATCH,
+            ..UNDOCUMENTED
+        },
+    },
+    // GLM 5.3 and 5.3 Flash, which Mistral hosts (/inference/conversations/reasoning): low,
+    // high and max; their tiers are not on a card.
+    CapabilityRow {
+        provider: "mistral",
+        models: &["zai-glm-5-3", "zai-glm-5", "zai-glm-latest", "zai-glm-5-3-flash"],
+        capabilities: ModelCapabilities {
+            effort_levels: &[EffortLevel::Low, EffortLevel::High, EffortLevel::Max],
             ..UNDOCUMENTED
         },
     },
