@@ -96,7 +96,8 @@ pub use runtime::{
     VerificationOutcome,
 };
 pub use toolset::{
-    COMPUTER_BATCH_HALT_TEXT, COMPUTER_TOOLSET, ComputerUseMember, ComputerUseToolset,
+    COMPUTER_BATCH_HALT_TEXT, COMPUTER_LANE, COMPUTER_TOOLSET, ComputerUseMember,
+    ComputerUseToolset,
 };
 
 // Wire contracts are re-exported at the crate root for ergonomic access.
