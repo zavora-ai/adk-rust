@@ -289,6 +289,38 @@ async fn become_billing_agent(runner: &RealtimeRunner) -> adk_realtime::Result<(
 See [SESSION_MANAGEMENT.md](SESSION_MANAGEMENT.md) and the `openai_session_update` and
 `gemini_context_mutation` examples.
 
+## Session recovery
+
+The runner does not reconnect on its own. With the `recovery` feature (Experimental), a
+`RecoveryPolicy` and a provider's `RealtimeRecovery` hook opt a session in to recovery: when
+its transport drops, or the provider announces a rotation, a `RecoverySupervisor` opens the
+next generation of the same provider session and the runner carries on.
+
+```rust
+use std::sync::Arc;
+
+use adk_realtime::recovery::{RealtimeRecovery, RecoveryPolicy};
+use adk_realtime::{BoxedModel, RealtimeRunner};
+
+fn supervised(model: BoxedModel, hook: Arc<dyn RealtimeRecovery>) -> adk_realtime::Result<RealtimeRunner> {
+    RealtimeRunner::builder()
+        .model(model)
+        .recovery(RecoveryPolicy::new().with_max_attempts(5), hook)
+        .build()
+}
+```
+
+| Provider | Hook | Recovers through |
+|----------|------|------------------|
+| Gemini Live, Vertex AI Live | `GeminiLiveRecovery` (`gemini`) | Session resumption handles; `goAway` starts a rotation once the session is idle |
+| GPT-Live sideband (SIP, WebRTC) | `LiveSidebandRecovery` (`openai-live`) | Reattaching the sideband; the meter and delivered events carry over |
+| GPT-Live WebSocket, OpenAI Realtime, LiveKit, WebRTC | none | No resumption handle, so they stay manual |
+
+Tool calls in flight keep their call IDs and run once, a held call stays held, the meter and
+spend cap carry over, a governance freeze stops recovery, and terminal errors — spend, auth,
+an expired session — surface unchanged. See
+[Session recovery](../docs/official_docs/realtime/recovery.md).
+
 ## Interruption detection
 
 ```rust
@@ -415,6 +447,7 @@ provider's reason.
 | `integration` | `IntegratedRealtimeRunner`: sessions, memory, and plugins around `RealtimeRunner` | |
 | `guardrails` | Output guardrails on the model's text and transcripts (`adk-guardrail`) | |
 | `scripted` | `ScriptedRealtimeModel`: a provider-free model that answers each client action from a script, for tests | |
+| `recovery` | Opt-in session recovery (`recovery`): `RecoverySupervisor`, `RealtimeRunnerBuilder::recovery`, the `RealtimeRecovery` hook and a bounded `RecoveryPolicy`; with `gemini` the Gemini Live hook, with `openai-live` the GPT-Live sideband hook; Experimental | |
 | `record-payloads` | Quotes provider frames in OpenAI schema-drift warnings; without it they are redacted | |
 | `full` | `openai`, `gemini`, `vertex-live`, `livekit` | |
 | `full-webrtc` | `full` and `openai-webrtc` | cmake |

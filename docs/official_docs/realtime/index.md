@@ -161,3 +161,4 @@ needed. See [Building web apps](building-web-apps.md).
 6. **[Memory](memory.md)** — knowledge-graph long-term memory.
 7. **[Building web apps](building-web-apps.md)** — the browser bridge.
 8. **[Examples](examples.md)** — four runnable apps.
+9. **[Session recovery](recovery.md)** — opt-in reconnection of long-lived sessions (Experimental).

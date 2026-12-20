@@ -110,6 +110,11 @@ ALIASES: dict[str, tuple[str, str, str]] = {
     "postgres-session": ("keep", "a distinct database client", "postgres-session"),
     "realtime": ("canonical", "the realtime crate", "realtime"),
     "video-avatar": ("keep", "avatar providers over the realtime transports", "video-avatar"),
+    "realtime-recovery": (
+        "keep",
+        "compiles the recovery module of adk-realtime (#1623): RecoverySupervisor reconnects a session through a provider's RealtimeRecovery hook; it links nothing beyond adk-realtime",
+        "",
+    ),
     "example-store": ("keep", "few-shot store, distinct from the Agent Registry", "example-store"),
     "vertex-agent-registry": ("keep", "Agent Registry, distinct from the Example Store", "vertex-agent-registry"),
     "vertex-rag": ("keep", "RAG Engine retrieval", "vertex-rag"),

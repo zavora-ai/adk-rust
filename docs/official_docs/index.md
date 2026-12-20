@@ -144,6 +144,7 @@ A dedicated, newcomer-friendly guide to building voice + multimodal agents — a
 - [Providers](realtime/providers.md) - OpenAI Realtime & Gemini Live models, voices, and how to choose
 - [Tools](realtime/tools.md) - Server-side actions: native handlers, bridged `adk_core::Tool`s, parallel calls; screened tool results and output guardrails
 - [Telephony](realtime/telephony.md) - Phone calls: OpenAI Realtime SIP, governed transfer, hang-up, DTMF and dialling tools, freeze ends the call
+- [Session Recovery](realtime/recovery.md) - Opt-in, bounded reconnection of long-lived sessions through provider hooks: Gemini Live resumption, GPT-Live sideband reattach (Experimental)
 - [Multimodal](realtime/multimodal.md) - Video input via `send_video_frame` and browser camera capture
 - [Speech with adk-audio](audio/speech.md) - STT and TTS providers and their defaults, live transcription with `TranscriptEvent` (the 3.0 change), on-device Whisper, Distil-Whisper, Moonshine, Kokoro, Chatterbox and Qwen3-TTS, model downloads, and speech as agent tools
 - [Affective Dialogue](realtime/affective-dialogue.md) - Emotion-aware responses on Gemini native-audio

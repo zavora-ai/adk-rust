@@ -226,7 +226,9 @@ pub trait EventHandler: Send + Sync {
     /// The runner does **not** reconnect automatically. Reconnection is deliberate: it
     /// requires deciding what context to replay and, on Gemini, whether a resumption token
     /// is still valid. Without this hook `run` returned `Ok(())` on transport loss, which a
-    /// caller could not tell apart from a graceful [`RealtimeRunner::close`].
+    /// caller could not tell apart from a graceful [`RealtimeRunner::close`]. Opting in to
+    /// recovery (`RealtimeRunnerBuilder::recovery`, `recovery` feature) reconnects providers
+    /// that can resume a session; this hook then runs only when recovery stops.
     ///
     /// # Example
     ///
@@ -295,6 +297,9 @@ pub struct RealtimeRunnerBuilder {
     expose_tool_error_messages: bool,
     pricing: Option<RealtimePricing>,
     agent_name: String,
+    /// Opt-in session recovery; `None` keeps the manual-reconnect contract.
+    #[cfg(feature = "recovery")]
+    recovery: Option<(crate::recovery::RecoveryPolicy, Arc<dyn crate::recovery::RealtimeRecovery>)>,
 }
 
 impl Default for RealtimeRunnerBuilder {
@@ -321,7 +326,43 @@ impl RealtimeRunnerBuilder {
             expose_tool_error_messages: false,
             pricing: None,
             agent_name: DEFAULT_REALTIME_AGENT_NAME.to_string(),
+            #[cfg(feature = "recovery")]
+            recovery: None,
         }
+    }
+
+    /// Recovers the session through `hook` within `policy` when its transport is lost or the
+    /// provider asks for a rotation (`recovery` feature). Without it the runner does not
+    /// reconnect, as [`EventHandler::on_disconnect`] describes.
+    ///
+    /// The runner's meter, spend cap, tool governance and kill switch sit above the
+    /// supervised session, so a recovery neither resets them nor re-authorizes a call in
+    /// flight; a frozen kill switch also stops recovery.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::sync::Arc;
+    ///
+    /// use adk_realtime::recovery::{RealtimeRecovery, RecoveryPolicy};
+    /// use adk_realtime::{BoxedModel, RealtimeRunner};
+    ///
+    /// fn supervised(model: BoxedModel, hook: Arc<dyn RealtimeRecovery>) -> RealtimeRunner {
+    ///     RealtimeRunner::builder()
+    ///         .model(model)
+    ///         .recovery(RecoveryPolicy::new(), hook)
+    ///         .build()
+    ///         .expect("a model is set")
+    /// }
+    /// ```
+    #[cfg(feature = "recovery")]
+    pub fn recovery(
+        mut self,
+        policy: crate::recovery::RecoveryPolicy,
+        hook: Arc<dyn crate::recovery::RealtimeRecovery>,
+    ) -> Self {
+        self.recovery = Some((policy, hook));
+        self
     }
 
     /// Names the agent every tool call is governed and metered under: the gate's agent
@@ -614,6 +655,19 @@ impl RealtimeRunnerBuilder {
             governance.config.governance.push(control.clone());
         }
 
+        #[cfg(feature = "recovery")]
+        let (model, recovery) = match self.recovery {
+            Some((policy, hook)) => {
+                let supervised = governance.config.governance.iter().cloned().fold(
+                    crate::recovery::RecoveringModel::new(model, hook, policy),
+                    crate::recovery::RecoveringModel::with_governance,
+                );
+                let handle = supervised.handle();
+                (Arc::new(supervised) as BoxedModel, Some(handle))
+            }
+            None => (model, None),
+        };
+
         // Every response is metered in the run's spend ledger, as `LlmAgent` meters a call.
         let meter = ResponseMeter::for_run(
             &governance.config,
@@ -643,6 +697,8 @@ impl RealtimeRunnerBuilder {
             expose_tool_error_messages: self.expose_tool_error_messages,
             meter,
             agent_name: self.agent_name,
+            #[cfg(feature = "recovery")]
+            recovery,
         })
     }
 }
@@ -719,6 +775,9 @@ pub struct RealtimeRunner {
     meter: Option<ResponseMeter>,
     /// The agent every tool call is governed and metered under.
     agent_name: String,
+    /// The supervised session's handle, when recovery is configured.
+    #[cfg(feature = "recovery")]
+    recovery: Option<crate::recovery::RecoveryHandle>,
 }
 
 impl RealtimeRunner {
@@ -756,6 +815,24 @@ impl RealtimeRunner {
     /// runner's kill switch among its `governance` controls.
     pub fn run_config(&self) -> &adk_core::RunConfig {
         &self.governance.config
+    }
+
+    /// The recovery handle of the runner's session, when
+    /// [`RealtimeRunnerBuilder::recovery`] configured recovery (`recovery` feature): its
+    /// status, a watch on every change, and planned rotations.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_realtime::RealtimeRunner;
+    ///
+    /// fn recoveries(runner: &RealtimeRunner) -> u32 {
+    ///     runner.recovery().and_then(|handle| handle.status()).map_or(0, |status| status.recoveries)
+    /// }
+    /// ```
+    #[cfg(feature = "recovery")]
+    pub fn recovery(&self) -> Option<&crate::recovery::RecoveryHandle> {
+        self.recovery.as_ref()
     }
 
     /// Connect to the realtime provider.

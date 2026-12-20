@@ -239,6 +239,8 @@ fn voice(api_key: &str) -> Result<RealtimeAgent> {
 adk-rust = { version = "3.0.0", features = ["openai-realtime"] }
 ```
 
+`realtime-recovery` (Experimental, in no tier; `adk_rust::realtime::recovery`) adds opt-in recovery of long-lived sessions: a supervisor reconnects a Gemini Live session or a GPT-Live sideband when its transport drops, within bounded retries.
+
 See the [adk-realtime README](../adk-realtime/README.md).
 
 ## Declarative Security

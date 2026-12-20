@@ -476,6 +476,7 @@
 //! | `vision-local` | `vision` + the on-device backends: RF-DETR, EfficientSAM, SAM 2.1, SigLIP 2, PP-OCRv6, PaddleOCR-VL-1.6 | opt-in |
 //! | `surface` | Agent surfaces: the engine and the web home (`adk-surface`) | opt-in |
 //! | `openai-live` | OpenAI GPT-Live under `realtime::openai::live`; Experimental | opt-in |
+//! | `realtime-recovery` | Opt-in recovery of long-lived realtime sessions under `realtime::recovery`; Experimental | opt-in |
 //! | `harness-browser`, `harness-computer-use`, `harness-payments`, `harness-voice`, `harness-managed` | Harness packs | opt-in |
 //! | `cli` | CLI launcher with serve mode | opt-in |
 //! | `managed-runtime` | Managed agent runtime (`adk-managed`) | opt-in |

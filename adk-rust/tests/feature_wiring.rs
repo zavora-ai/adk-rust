@@ -80,6 +80,18 @@ mod openai_live {
     }
 }
 
+#[cfg(feature = "realtime-recovery")]
+mod realtime_recovery {
+    /// `realtime-recovery` forwards `adk-realtime/recovery`, so the supervisor and its policy
+    /// are reachable under `adk_rust::realtime`.
+    #[test]
+    fn session_recovery_is_reachable() {
+        use adk_rust::realtime::recovery::{GenerationPhase, RecoveryPolicy};
+        assert_eq!(RecoveryPolicy::new().max_attempts(), 3);
+        assert!(GenerationPhase::Open.admits_writes());
+    }
+}
+
 #[cfg(feature = "code-tools")]
 mod code_tools {
     use adk_rust::Tool;
