@@ -89,7 +89,8 @@ pub use eval::{
 pub use graph::{build_reference_graph, build_reference_graph_with_checkpointer};
 #[cfg(feature = "openai-computer")]
 pub use openai::{
-    ElementResolver, OPENAI_COMPUTER_TOOL, OPENAI_SAFETY_CHECKS_TOOL, OpenAIComputerTool,
+    ElementResolver, OPENAI_COMPUTER_TOOL, OPENAI_SAFETY_CHECKS_TOOL, OPENAI_SCREEN_TOOL,
+    OpenAIComputerTool,
 };
 pub use runtime::{
     ComputerUseMcpConfig, ComputerUseMcpRuntime, ComputerUseRuntime, TraceCorrelation,
