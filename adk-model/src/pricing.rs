@@ -2651,6 +2651,7 @@ fn standard_catalog() -> PricingCatalog {
         ("deepseek-v4-1-flash-1017", 1_000_000),
         ("deepseek-v4-flash-1017", 1_000_000),
         ("mistral-medium-3-5", 256_000),
+        ("mistral-medium-latest", 256_000),
         ("mistral-large-2512", 256_000),
         ("mistral-small-2603", 256_000),
         ("ministral-14b-2512", 256_000),
@@ -3146,7 +3147,7 @@ mod tests {
         // Every model with a recorded window is priced, so none is silently dropped.
         let recorded =
             catalog.prices().iter().filter(|p| p.context_window_tokens.is_some()).count();
-        assert_eq!(recorded, 118);
+        assert_eq!(recorded, 122);
     }
 
     #[test]
