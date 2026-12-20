@@ -308,9 +308,10 @@ adk-rust = { version = "3.0.0", features = ["muse-voice"] }
 | `MuseVoiceMeter` | Meters session time and the backend's tokens in the run's spend ledger and budget |
 | `MuseTranscript` | The conversation the delegations and continuations read, at most 512 messages |
 
-- **Behind the realtime traits**: `send_text` becomes a developer instruction, spoken once no
-  reply is playing, as Muse takes no typed user turn; `interrupt` sends `response.cancel`,
-  and a cancelled reply ends with `response.done` status `cancelled`. `clear_audio`,
+- **Behind the realtime traits**: `send_text` becomes a developer instruction, spoken at the
+  next reply, as Muse takes no typed user turn; `create_response` sends `response.create` once
+  no reply is playing; `interrupt` sends `response.cancel`, and a cancelled reply ends with
+  `response.done` status `cancelled`. `clear_audio`,
   `send_tool_response` and `send_video_frame` return `RealtimeError::ProviderError`,
   `mutate_context` needs a new session, and a `RealtimeConfig` that declares tools or audio
   other than PCM16 is refused. A safety stop arrives as `ServerEvent::Error` with code

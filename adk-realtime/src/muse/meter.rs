@@ -439,18 +439,19 @@ impl MuseVoiceMeter {
     }
 
     /// Commits `usage` that already happened: under its own reservation while the ledger
-    /// allows it, else carried by the session's open hold into its next commit, since the
-    /// spend happened either way, and the session closes.
+    /// allows it, else carried by the session's open hold into its next commit, or recorded
+    /// without a reservation after the session's last commit, since the spend happened either
+    /// way; the session closes.
     async fn commit_after(&self, call: UsageCall, usage: MeteredUsage) {
         match self.scope.begin_usage(&call).await {
             Ok(hold) => hold.commit(usage).await,
             Err(error) => {
                 let mut state = self.state.lock().await;
                 if state.holds.is_empty() {
-                    tracing::warn!(session.id = %state.session_id, error.code = %error.code, "muse usage after the session's last commit could not be committed; its receipt is kept");
+                    let session_id = state.session_id.clone();
                     drop(state);
-                    if let Some(receipt) = usage.receipt {
-                        self.scope.record_receipt(receipt).await;
+                    if let Err(unrecorded) = self.scope.commit_unreserved(&call, usage).await {
+                        tracing::warn!(session.id = %session_id, error.code = %unrecorded.code, "muse usage after the session's last commit could not be committed");
                     }
                     return;
                 }
@@ -615,5 +616,30 @@ mod tests {
         assert!(receipts.iter().any(|receipt| receipt.requested_model == "muse-spark-1.3"
             && receipt.request_id.as_deref() == Some("del_1")
             && receipt.cost_micro_usd == Some(10_000)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_backend_tokens_after_the_last_commit_are_recorded_past_the_cap() {
+        // The 30 s session commits 10,000 of 25,000; a 20,000 backend step reported after
+        // the end has no hold to ride, and a second finds the ledger already over the cap.
+        let (scope, ledger, sink) = scope(Some(25_000));
+        let meter = Arc::new(
+            MuseVoiceMeter::new(scope, "muse-realtime-voice-1.0")
+                .with_delegation_pricing(|_| Some(20_000)),
+        );
+        meter.reserve_first(true).await.unwrap();
+        meter.start("voice_4", Instant::now()).await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        meter.finish().await;
+        let usage = DelegationUsage {
+            input_tokens: 1_000,
+            output_tokens: 100,
+            ..DelegationUsage::default()
+        };
+        meter.record_delegation("muse-spark-1.3", Some("del_2"), &usage).await;
+        meter.record_delegation("muse-spark-1.3", Some("del_3"), &usage).await;
+        assert_eq!(spent(&ledger).await, 10_000 + 2 * 20_000);
+        let costs: Vec<_> = sink.receipts().await.iter().map(|r| r.cost_micro_usd).collect();
+        assert_eq!(costs, [Some(10_000), Some(20_000), Some(20_000)]);
     }
 }

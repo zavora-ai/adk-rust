@@ -17,7 +17,7 @@ use adk_realtime::muse::{
     MuseToolModel, MuseVoiceConfig, MuseVoiceEvent, MuseVoiceMeter, MuseVoiceSession,
     MuseVoiceSessions, TurnDetection,
 };
-use adk_realtime::{RealtimeError, RealtimeSession, ServerEvent};
+use adk_realtime::{RealtimeError, RealtimeSession, RealtimeSessionExt, ServerEvent};
 use adk_runner::Runner;
 use adk_session::{CreateRequest, InMemorySessionService, SessionService};
 use async_trait::async_trait;
@@ -594,27 +594,24 @@ async fn a_recorded_instruction_is_spoken_on_request_and_a_reply_can_be_cancelle
     )
     .await;
     let session = client(&url).connect(MuseVoiceConfig::new("x")).await.unwrap();
-    RealtimeSession::send_text(
+    // The trait's text turn: one instruction and one response.create, in that order.
+    let first = RealtimeSessionExt::send_text_and_wait(
         &session,
         "Tell the caller, in one sentence, that order 1042 ships today.",
     )
     .await
     .unwrap();
+    assert!(matches!(first.last(), Some(ServerEvent::ResponseDone { .. })));
+    session.instruct("Read the caller a long list of ten shipping tips.").await.unwrap();
+    RealtimeSession::create_response(&session).await.unwrap();
     let mut statuses = Vec::new();
     while let Ok(event) = session.next_event().await {
         match event {
-            MuseVoiceEvent::ResponseDone { status, .. } => {
-                statuses.push(status.unwrap_or_default());
-                if statuses.len() == 1 {
-                    session
-                        .instruct("Read the caller a long list of ten shipping tips.")
-                        .await
-                        .unwrap();
-                    session.create_response().await.unwrap();
-                }
-            }
-            MuseVoiceEvent::ResponseCreated { .. } if statuses.len() == 1 => {
+            MuseVoiceEvent::ResponseCreated { .. } => {
                 RealtimeSession::interrupt(&session).await.unwrap();
+            }
+            MuseVoiceEvent::ResponseDone { status, .. } => {
+                statuses.push(status.unwrap_or_default())
             }
             MuseVoiceEvent::Closed { .. } => break,
             _ => {}
@@ -623,7 +620,7 @@ async fn a_recorded_instruction_is_spoken_on_request_and_a_reply_can_be_cancelle
     let seen = server.await.unwrap();
     assert_eq!(seen[1]["message"]["item"]["type"], "instruction");
     assert_eq!(seen[1]["message"]["item"]["role"], "developer");
-    assert_eq!(statuses, vec!["completed".to_string(), "cancelled".to_string()]);
+    assert_eq!(statuses, vec!["cancelled".to_string()]);
 }
 
 #[tokio::test]

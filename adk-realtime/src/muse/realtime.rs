@@ -52,6 +52,7 @@ use crate::session::{BoxedSession, ContextMutationOutcome, DisconnectReason, Rea
 /// );
 /// let session = model.connect(RealtimeConfig::default().with_voice("jade")).await?;
 /// session.send_text("The caller typed: are you open on Sunday?").await?;
+/// session.create_response().await?;
 /// # Ok(()) }
 /// ```
 pub struct MuseVoiceModel {
@@ -299,9 +300,10 @@ fn server_event(event: MuseVoiceEvent) -> Option<ServerEvent> {
 /// | Operation | On Muse |
 /// |-----------|---------|
 /// | `send_audio`, `send_audio_base64` | `input_audio_buffer.append`, PCM16 at 24 kHz |
-/// | `send_text` | a developer instruction, spoken once no reply is playing: Muse takes no typed user turn |
+/// | `send_text` | a developer instruction, spoken at the next reply: Muse takes no typed user turn |
 /// | `commit_audio` | `input_audio_buffer.commit`, under [`TurnDetection::Manual`](super::TurnDetection::Manual) only |
-/// | `create_response`, `interrupt` | `response.create`, `response.cancel` |
+/// | `create_response` | `response.create`, sent once no reply is playing ([`MuseVoiceSession::reply_when_idle`]) |
+/// | `interrupt` | `response.cancel` |
 /// | `next_event` | audio, transcripts, speech, replies, errors; a safety stop arrives as `ServerEvent::Error` with code `model.policy_stop`; delegation events arrive as `ServerEvent::Unknown` and on [`MuseVoiceSession::subscribe`]; `None` after the close |
 /// | `mutate_context` | needs a new session: Muse takes its configuration once, in the handshake |
 /// | `clear_audio`, `send_tool_response`, `send_video_frame` | refused with [`RealtimeError::ProviderError`]: Muse has no buffer clear, runs no tools in the session and takes no video |
@@ -339,8 +341,7 @@ impl RealtimeSession for MuseVoiceSession {
     }
 
     async fn send_text(&self, text: &str) -> Result<()> {
-        self.instruct(text).await?;
-        self.reply_when_idle().await
+        self.instruct(text).await
     }
 
     async fn send_video_frame(&self, _mime_type: &str, _data_base64: &str) -> Result<()> {
@@ -366,7 +367,7 @@ impl RealtimeSession for MuseVoiceSession {
     }
 
     async fn create_response(&self) -> Result<()> {
-        MuseVoiceSession::create_response(self).await
+        self.reply_when_idle().await
     }
 
     async fn interrupt(&self) -> Result<()> {
@@ -381,7 +382,7 @@ impl RealtimeSession for MuseVoiceSession {
                 RealtimeSession::send_text(self, &text.join("")).await
             }
             ClientEvent::InputAudioBufferCommit => MuseVoiceSession::commit_audio(self).await,
-            ClientEvent::ResponseCreate { .. } => MuseVoiceSession::create_response(self).await,
+            ClientEvent::ResponseCreate { .. } => self.reply_when_idle().await,
             ClientEvent::ResponseCancel => self.cancel_response().await,
             ClientEvent::SessionUpdate { .. }
             | ClientEvent::UpdateSession { .. }
