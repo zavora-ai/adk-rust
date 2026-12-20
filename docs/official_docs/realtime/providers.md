@@ -107,6 +107,9 @@ adk-rust = { version = "3.0.0", features = ["openai-live"] }
   instruction-only `mutate_context` an instructions append. `commit_audio`, `clear_audio`,
   `create_response`, `interrupt`, `send_tool_response` and `send_video_frame` return
   `RealtimeError::ProviderError`, and a `RealtimeConfig` that declares tools is refused.
+  `OpenAILiveModel::answers_on_its_own` is `true`, so `RealtimeAgent` sends the user's typed
+  text without asking for a response. `RealtimeAgent` closes the session on every path that
+  ends the run, an error included, and when a runner drops its stream after the first error.
 - **Delegation**: a client delegation carries no task text, so the bridge sends the run the
   conversation: the first delegation's run gets the conversation so far, and each later one
   the conversation since the previous delegation, as the earlier runs' messages are in the

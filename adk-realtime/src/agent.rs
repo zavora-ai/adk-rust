@@ -903,12 +903,15 @@ impl Agent for RealtimeAgent {
 
             // ===== CONNECT TO REALTIME SESSION =====
             let session = match connect_scope.within(model.connect(config)).await {
-                Ok(s) => s,
+                Ok(s) => Arc::new(s),
                 Err(e) => {
                     yield Err(AdkError::model(format!("Failed to connect: {}", e)));
                     return;
                 }
             };
+            // A runner stops reading at the run's first error and drops this stream, so the
+            // session is closed then too, not only where the run closes it.
+            let mut closer = CloseOnDrop(Some(session.clone()));
 
             // Yield session started event
             let mut start_event = Event::new(&invocation_id);
@@ -992,7 +995,7 @@ impl Agent for RealtimeAgent {
                             Ok(false) => continue,
                             Err(error) => {
                                 yield Err(error);
-                                let _ = session.close().await;
+                                closer.close().await;
                                 return;
                             }
                         }
@@ -1004,7 +1007,7 @@ impl Agent for RealtimeAgent {
                             && let Err(exceeded) = tracker.begin_tool_calls(1)
                         {
                             yield Err(exceeded.into());
-                            let _ = session.close().await;
+                            closer.close().await;
                             return;
                         }
                         let outcome = match dispatch_tool(
@@ -1024,7 +1027,7 @@ impl Agent for RealtimeAgent {
                             Ok(outcome) => outcome,
                             Err(error) => {
                                 yield Err(error);
-                                let _ = session.close().await;
+                                closer.close().await;
                                 return;
                             }
                         };
@@ -1054,7 +1057,7 @@ impl Agent for RealtimeAgent {
                             .await
                         {
                             yield Err(AdkError::model(format!("Failed to send resumed result: {e}")));
-                            let _ = session.close().await;
+                            closer.close().await;
                             return;
                         }
                     }
@@ -1067,11 +1070,15 @@ impl Agent for RealtimeAgent {
             for part in &user_content.parts {
                 if let Part::Text { text } = part {
                     if let Err(e) = session.send_text(text).await {
+                        closer.close().await;
                         yield Err(AdkError::model(format!("Failed to send text: {}", e)));
                         return;
                     }
-                    // Request a response
-                    if let Err(e) = session.create_response().await {
+                    // A model that decides when to answer (GPT-Live) refuses the request.
+                    if !model.answers_on_its_own()
+                        && let Err(e) = session.create_response().await
+                    {
+                        closer.close().await;
                         yield Err(AdkError::model(format!("Failed to create response: {}", e)));
                         return;
                     }
@@ -1239,7 +1246,7 @@ impl Agent for RealtimeAgent {
                                     && let Err(e) = meter.begin_response().await
                                 {
                                     yield Err(AdkError::model(e.to_string()));
-                                    let _ = session.close().await;
+                                    closer.close().await;
                                     return;
                                 }
                             }
@@ -1258,7 +1265,7 @@ impl Agent for RealtimeAgent {
                                     Err(error) => {
                                         let _ = session.interrupt().await;
                                         yield Err(error);
-                                        let _ = session.close().await;
+                                        closer.close().await;
                                         return;
                                     }
                                 };
@@ -1311,7 +1318,7 @@ impl Agent for RealtimeAgent {
                                     Err(error) => {
                                         let _ = session.interrupt().await;
                                         yield Err(error);
-                                        let _ = session.close().await;
+                                        closer.close().await;
                                         return;
                                     }
                                 };
@@ -1365,7 +1372,7 @@ impl Agent for RealtimeAgent {
                                         transfer_event.actions.transfer_to_agent = Some(target);
                                         yield Ok(transfer_event);
 
-                                        let _ = session.close().await;
+                                        closer.close().await;
                                         return;
                                     }
                                     // A transfer with no readable target is answered, not followed.
@@ -1377,7 +1384,7 @@ impl Agent for RealtimeAgent {
                                     };
                                     if let Err(e) = session.send_tool_response(response).await {
                                         yield Err(AdkError::model(format!("Failed to send tool response: {}", e)));
-                                        let _ = session.close().await;
+                                        closer.close().await;
                                         return;
                                     }
                                     continue;
@@ -1402,7 +1409,7 @@ impl Agent for RealtimeAgent {
                                     });
                                     yield Ok(budget_event);
                                     yield Err(exceeded.into());
-                                    let _ = session.close().await;
+                                    closer.close().await;
                                     return;
                                 }
 
@@ -1438,7 +1445,7 @@ impl Agent for RealtimeAgent {
                                         Err(error) => {
                                             // The kill switch or the approval service ended the run.
                                             yield Err(error);
-                                            let _ = session.close().await;
+                                            closer.close().await;
                                             return;
                                         }
                                     }
@@ -1464,7 +1471,7 @@ impl Agent for RealtimeAgent {
 
                                 // Check for escalation
                                 if actions.escalate || actions.skip_summarization {
-                                    let _ = session.close().await;
+                                    closer.close().await;
                                     return;
                                 }
 
@@ -1475,7 +1482,7 @@ impl Agent for RealtimeAgent {
                                 };
                                 if let Err(e) = session.send_tool_response(response).await {
                                     yield Err(AdkError::model(format!("Failed to send tool response: {}", e)));
-                                    let _ = session.close().await;
+                                    closer.close().await;
                                     return;
                                 }
                             }
@@ -1497,7 +1504,7 @@ impl Agent for RealtimeAgent {
                                             Err(error) => {
                                                 let _ = session.interrupt().await;
                                                 yield Err(error);
-                                                let _ = session.close().await;
+                                                closer.close().await;
                                                 return;
                                             }
                                         };
@@ -1528,7 +1535,7 @@ impl Agent for RealtimeAgent {
                                         Ok(usage) => usage,
                                         Err(e) => {
                                             yield Err(AdkError::model(e.to_string()));
-                                            let _ = session.close().await;
+                                            closer.close().await;
                                             return;
                                         }
                                     },
@@ -1574,6 +1581,8 @@ impl Agent for RealtimeAgent {
                     }
                 }
             }
+            // The session failed or ended; either way it is closed before the run finishes.
+            closer.close().await;
 
             // What the user said last is kept even when the session ended before the model
             // answered it.
@@ -1657,6 +1666,31 @@ impl Agent for RealtimeAgent {
         };
 
         Ok(Box::pin(s))
+    }
+}
+
+/// Closes a run's realtime session once: where the run closes it, or when the run's stream is
+/// dropped first, as a runner drops it after the run's first error.
+struct CloseOnDrop(Option<Arc<crate::session::BoxedSession>>);
+
+impl CloseOnDrop {
+    /// Closes the session now, unless it already was.
+    async fn close(&mut self) {
+        if let Some(session) = self.0.take() {
+            let _ = session.close().await;
+        }
+    }
+}
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if let Some(session) = self.0.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                let _ = session.close().await;
+            });
+        }
     }
 }
 
