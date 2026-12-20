@@ -268,7 +268,9 @@ pub struct CachePolicy {
     /// Indexes into `LlmRequest::contents` after which a cache breakpoint is placed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub breakpoints: Vec<usize>,
-    /// Asks for the provider's cache diagnostics, for the call's receipt.
+    /// Asks for the provider's cache diagnostics, which the call's receipt carries in
+    /// [`Receipt::cache_diagnostics`](crate::Receipt::cache_diagnostics) when the provider
+    /// reports them (OpenAI Responses, comparing with the request's previous response).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub diagnostics: bool,
 }

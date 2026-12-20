@@ -334,6 +334,7 @@ a spend ledger or a receipt sink, and stores it in each `ReceiptSink` the scope 
 | `usage` | `ModalityUsage`: the echo's split when the provider reports one, else derived from `UsageMetadata` |
 | `costMicroUsd` | `UsageMetadata::cost` in micro-USD; absent when the provider reported none |
 | `requestId` | The provider's echo (`ProviderEcho::request_id`) |
+| `cacheDiagnostics` | The provider's echo (`ProviderEcho::cache_diagnostics`): the prompt-cache diagnostics `CachePolicy::diagnostics` asked for, when the provider reports them; absent otherwise, and on receipts stored before the field existed |
 | `inputDigest` | `Receipt::digest_request`: SHA-256 over the canonical request body, media included |
 | `actingAgent` | The run's acting agent (`ModelCallScope::for_run`) |
 | `at` | When the receipt was made |
