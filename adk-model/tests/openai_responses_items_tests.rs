@@ -331,3 +331,40 @@ async fn settled_incomplete_states_end_the_turn() {
         assert_eq!(error.code, "model.openai_responses.invalid_terminal");
     }
 }
+
+#[tokio::test]
+async fn a_computer_call_refused_before_any_screenshot_is_sent_as_text() {
+    let call = json!({"type": "computer_call", "id": "cu_1", "call_id": "call_cu",
+        "status": "completed", "actions": [{"type": "screenshot"}], "pending_safety_checks": []});
+    let mut refusal = Part::FunctionResponse {
+        function_response: adk_core::FunctionResponseData::new(
+            "computer",
+            json!({"error": "denied by policy"}),
+        ),
+        id: Some("call_cu".to_string()),
+        annotations: None,
+    };
+    refusal.set_tool_result_status(adk_core::ToolResultStatus::Refused, None);
+    let request = LlmRequest::new(
+        "fixture-model",
+        vec![
+            Content::new("user").with_text("Open the settings."),
+            Content {
+                role: "model".to_string(),
+                parts: vec![OpaqueItem::new("openai", "computer_call", call).to_part()],
+            },
+            Content { role: "function".to_string(), parts: vec![refusal] },
+        ],
+    );
+    let reply = ResponseTemplate::new(200).set_body_json(response(json!([])));
+    let (result, sent) = generate_with(reply, request, false).await;
+    result.unwrap();
+    assert_eq!(
+        sent["input"],
+        json!([
+            {"type": "message", "role": "user", "content": "Open the settings."},
+            {"type": "message", "role": "user", "content": [{"type": "input_text",
+                "text": "The computer action call_cu was not run: denied by policy"}]},
+        ])
+    );
+}

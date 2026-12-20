@@ -410,26 +410,29 @@ fn build(model: Arc<dyn Llm>) -> anyhow::Result<LlmAgent> {
 ```
 
 The `openai` extension also takes `previous_response_id`, `store`, `include`,
-`max_tool_calls`, `background`, `conversation_id`, `prompt_id`, `prompt_cache_key`,
-`prompt_cache_retention`, `parallel_tool_calls`, `safety_identifier`, `service_tier`,
-`built_in_tools`, `webhook_url` (sent as `metadata.webhook_url`, a tag the response echoes),
-and the [server-side compaction](#compaction) keys `auto_compaction` and `compact_threshold`.
-`tool_choice`, `prompt_cache_key`, `prompt_cache_options` and `safety_identifier` are sent as
-given.
+`max_tool_calls`, `background`, `conversation_id`, `prompt_id`, `prompt_cache_retention`,
+`parallel_tool_calls`, `built_in_tools`, `webhook_url` (sent as `metadata.webhook_url`, a tag
+the response echoes), and the [server-side compaction](#compaction) keys `auto_compaction` and
+`compact_threshold`. Its `tool_choice`, `service_tier`, `prompt_cache_key`,
+`prompt_cache_options` and `safety_identifier` win over their
+[request options](#request-options) and pass the same checks.
 
 ### Request Options
 
 The provider-neutral `adk_core::RequestOptions`, stored in the request's `adk` extension, map
 to Responses fields. The model's capability row (`adk_model::catalog::capabilities`) decides
-what is refused before sending; a key of the `openai` extension wins over its neutral
-counterpart.
+what is refused before sending. A key of the `openai` extension wins over its neutral
+counterpart and is checked as the value sent: a `tool_choice` of `none`, `required` or a named
+tool against the row, a `service_tier` string against the tiers below, `prompt_cache_key` and
+`safety_identifier` against their lengths. `prompt_cache_options` must be an object, and its
+keys win one by one over those the neutral `cache` sets.
 
 | `RequestOptions` | Sent as | Checks |
 |------------------|---------|--------|
 | `effort` | `reasoning.effort`, `max` included; wins over `GenerateContentConfig::effort` | A level the row does not list is clamped, or under `EffortPolicy::Refuse` fails with `model.openai.effort_unsupported`; a model that takes no effort ignores it |
-| `tool_choice` | `auto`, `none`, `required`; `Only(names)` as `{"type": "allowed_tools", "mode": "auto", "tools": [...]}`, each declared tool referenced by type and name (an MCP tool by `server_label`, a hosted tool by type); `Only([])` as `none` | A name the request does not declare fails with `model.openai_responses.unknown_tool_choice`; a choice the row rejects with `model.openai_responses.tool_choice_unsupported` |
-| `service_tier` | `auto`, `default` (`Standard`), `priority`, `ultrafast`, `flex`, `scale`; wins over the client's tier | A tier the row does not list, and `Batch`, fail with `model.openai_responses.service_tier_unsupported` |
-| `cache.key` | `prompt_cache_key` | More than 64 characters fails with `model.openai_responses.invalid_prompt_cache_key` |
+| `tool_choice` | `auto`, `none`, `required`; `Only(names)` as `{"type": "allowed_tools", "mode": "auto", "tools": [...]}`, each declared function or custom tool referenced by type and name, an MCP tool by `server_label`; `Only([])` as `none` | A name the request does not declare fails with `model.openai_responses.unknown_tool_choice`; a hosted tool in `Only`, a choice the row rejects, and `Only` on a request that needs a tool ADK adds (`clock` for persistent reasoning, `video_read` for a video reference) fail with `model.openai_responses.tool_choice_unsupported` |
+| `service_tier` | `auto`, `default` (`Standard`), `priority`, `ultrafast`, `flex`, `scale`; wins over the client's tier | A tier the row does not list, `Batch`, and an extension string outside these (or `fast`) fail with `model.openai_responses.service_tier_unsupported` |
+| `cache.key` | `prompt_cache_key` | More than 64 characters fails with `model.openai_responses.invalid_prompt_cache_key`, the limit async-openai 0.41 documents |
 | `cache.ttl` | `prompt_cache_options: {"mode": "implicit", "ttl": "30m"}` (`Short`) or `"12h"` (`Long`) | — |
 | `cache.diagnostics` | `prompt_cache_options.comparison_response_id`: the request's `previous_response_id`; the response's `prompt_cache_diagnostics` (`cache_hit`, `cache_miss` with its reason, ...) is in `provider_metadata["openai"]` | Without a `previous_response_id`, nothing is asked |
 | `cache.breakpoints` | `prompt_cache_breakpoint: {"mode": "explicit", "ttl"?}` on the last input block of each indexed content: a user message, a tool result, or system text sent as a leading `developer` message | An index past the request's contents fails with `model.openai_responses.invalid_cache_breakpoint`; an assistant turn, and system text sent as `instructions`, take none |
@@ -503,7 +506,10 @@ request fails before it is sent:
 | Any other type | Refused: `model.openai_responses.unsupported_file_type`, `InvalidInput` |
 | `FileData` with another URI, such as `gs://`, `s3://` or a path | Refused: `model.openai_responses.unsupported_file_uri`, `InvalidInput` |
 
-Images a tool returns go to the model in a user message after the tool results.
+Images a tool returns go to the model in a user message after the tool results. Documents a
+tool returns go in its `function_call_output` as `input_file` blocks, after the result's text,
+under the same rules as the table above. A tool's video is refused with
+`model.openai_responses.unsupported_media`: tool output takes no video.
 
 The hosted `video_read` tool reads the referenced video during the response; its
 `video_metadata_call`, `video_read_call` and output items become
@@ -611,15 +617,18 @@ nothing.
 
 | Answer | Read from the tool's result |
 |--------|-----------------------------|
-| `shell_call_output` | an `output` array as given; else `stdout`, `stderr`, `exit_code` and `timed_out`; else the result as `stdout` (as `stderr` with exit code 1 for a refused or failed call). `max_output_length` is echoed from the call |
-| `apply_patch_call_output` | `status` (`completed` or `failed`, else from the call's outcome) and `output` (else the result text) |
-| `computer_call_output` | an `output` screenshot object as given; else the first image in `inline_data` (as a data URL) or `file_data` (a `file-` ID or URL). `acknowledged_safety_checks` is sent only when the result carries it |
+| `shell_call_output` | an `output` array as given; else `stdout`, `stderr`, `exit_code` and `timed_out`; else the result as `stdout` (as `stderr` with exit code 1 for a refused, unmade or failed call). `max_output_length` is echoed from the call |
+| `apply_patch_call_output` | `status` (`completed` or `failed`, else from the call's outcome; `failed` for a refused or unmade call) and `output` (else the result text) |
+| `computer_call_output` | an `output` screenshot object as given; else the first image in `inline_data` (as a data URL) or `file_data` (a `file-` ID or URL); for a refused, unmade or not-run call, else the last screenshot an earlier computer call was answered with. `acknowledged_safety_checks` is sent when the call ran and the result carries it, limited to the IDs in the call's `pending_safety_checks` |
 | `custom_tool_call_output` | the result text |
 | `tool_search_output` | `tools` |
-| `mcp_approval_response` | `approve: true` when the call was authorized; `approve: false` with the refusal as `reason` otherwise; nothing while the call is held for a decision |
+| `mcp_approval_response` | `approve: true` when the call was authorized; `approve: false` with the refusal as `reason` otherwise, and when the request's `arguments` are not valid JSON |
 
-A `caller` on the call item is echoed on its answer. A computer call answered without a
-screenshot is refused before sending with `model.openai_responses.computer_screenshot_required`.
+A `caller` on the call item is echoed on its answer. A call held for a decision is left
+unanswered until a later run decides it. A computer call refused before any screenshot exists
+is left out of the request, and a user message states that it was not run and why. A computer
+call that ran and was answered without a screenshot is refused before sending with
+`model.openai_responses.computer_screenshot_required`.
 
 ```rust
 use adk_core::{Result, Tool, ToolContext};
@@ -704,6 +713,12 @@ runs, and the result arrives in a later request on the call's original `call_id`
 | The call in the history | A `function_call` with `async: true` |
 | The tool's immediate answer, a `PendingToolResult` | Nothing, while the call runs |
 | The result, from `Runner::deliver_tool_result` | A `function_call_output` on the original `call_id` |
+
+The Responses API has no place for an immediate answer: an output on the call's ID is its
+result. The model therefore never reads the pending answer or its handle. A tool the model
+should check on or wait for takes a handle in its arguments — OpenAI's pattern is a
+conversation-unique `task_handle` parameter the model chooses — and a synchronous status or
+wait tool takes the same handle.
 
 `LlmAgent` records a long-running tool's immediate answer as an `adk_core::PendingToolResult`
 and the turn goes on. When the work finishes, `Runner::deliver_tool_result` sends the result

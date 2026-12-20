@@ -10,6 +10,10 @@
 //!
 //! A model without async tools gets the long-running tool as an ordinary function tool and
 //! the pending answer as its output, as before.
+//!
+//! The Responses API takes no immediate answer: an output on the call's ID is its result, so
+//! the pending answer's handle never reaches the model. A tool the model checks on takes the
+//! handle in its arguments, as OpenAI's `task_handle` pattern does.
 
 use std::collections::HashSet;
 

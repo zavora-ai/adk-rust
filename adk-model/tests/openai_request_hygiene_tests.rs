@@ -285,3 +285,20 @@ async fn an_unknown_stored_conversation_is_not_found() {
         ("model.openai_responses.compaction_not_found", ErrorCategory::NotFound, Some(404))
     );
 }
+
+#[tokio::test]
+async fn a_compaction_stopped_by_a_safety_policy_is_a_final_policy_stop() {
+    for policy in ["cyber_policy", "misalignment_policy_violation"] {
+        let server = compaction_server(
+            403,
+            json!({"error": {"message": "This request was stopped.", "type": "invalid_request_error",
+                "code": policy}}),
+        )
+        .await;
+        let model = client(&server, OpenAIResponsesConfig::new("test-key", "gpt-6.3-astra"));
+        let error = model.compact_response("resp_1").await.unwrap_err();
+        assert!(error.is_policy_stop(), "{policy}: {error}");
+        assert!(!error.is_retryable(), "{policy}");
+        assert_eq!(error.details.upstream_status_code, Some(403));
+    }
+}
