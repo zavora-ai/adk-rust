@@ -3,6 +3,9 @@
 //! A field the client cannot send, or whose result it cannot return, would be left out, so the
 //! generation would run as if it were unset: a seed that does not make the output reproducible,
 //! or a stop sequence that does not stop it. The request fails instead, naming the field.
+//!
+//! [`log_unread_request_options`] covers the neutral `RequestOptions` of a client that reads
+//! none of them: the call runs as if they were unset, and a `debug` event says so.
 
 use adk_core::{AdkError, ErrorCategory, ErrorComponent, GenerateContentConfig};
 
@@ -50,6 +53,66 @@ pub(crate) fn reject_unsupported(
         ),
     )
     .with_provider(provider))
+}
+
+/// Logs at `debug` the [`RequestOptions`](adk_core::RequestOptions) `config` sets, for a client
+/// that reads none of them, so a caller can see why an option had no effect (spec 3.8 §7.2):
+/// each control set, and the per-request model override, which a provider client ignores.
+#[cfg(any(
+    feature = "openai",
+    feature = "openrouter",
+    feature = "groq",
+    feature = "azure-ai",
+    feature = "bedrock",
+    feature = "ollama"
+))]
+pub(crate) fn log_unread_request_options(
+    provider: &str,
+    model: &str,
+    config: Option<&GenerateContentConfig>,
+) {
+    let Some(config) = config else {
+        return;
+    };
+    let options = match adk_core::RequestOptions::from_config(config) {
+        Ok(options) => options,
+        Err(error) => {
+            tracing::debug!(
+                provider,
+                model.name = model,
+                error = %error,
+                "this client reads no request options; the request's options are not sent"
+            );
+            return;
+        }
+    };
+    let unsent: Vec<&str> = [
+        ("effort", options.effort.is_some()),
+        ("tool_choice", options.tool_choice.is_some()),
+        ("service_tier", options.service_tier.is_some()),
+        ("cache", options.cache.is_some()),
+        ("end_user", options.end_user.is_some()),
+        ("compaction", options.compaction.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(option, set)| set.then_some(option))
+    .collect();
+    if !unsent.is_empty() {
+        tracing::debug!(
+            provider,
+            model.name = model,
+            options = ?unsent,
+            "this client reads no request options; these are not sent"
+        );
+    }
+    if let Some(route) = &options.model {
+        tracing::debug!(
+            provider,
+            model.name = model,
+            request.model_override = %route,
+            "a provider client serves its own model; the per-request model override is ignored"
+        );
+    }
 }
 
 #[cfg(test)]

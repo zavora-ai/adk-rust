@@ -265,7 +265,8 @@ proptest! {
 /// The classes a standing grant may cover.
 fn grantable() -> Vec<EffectClass> {
     EffectClass::ALL
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|class| !class.is_never_auto_allowed() && *class != EffectClass::Other)
         .collect()
 }

@@ -440,7 +440,7 @@ pub use queue_source::{
 pub use receipt::{InMemoryReceiptSink, ModalityUsage, ProviderEcho, Receipt, ReceiptSink};
 pub use request_context::RequestContext;
 pub use request_options::{
-    CachePolicy, CacheTtl, CompactionPolicy, EffortLevel, EffortPolicy, EndUser,
+    CachePolicy, CacheTtl, CompactionPolicy, EffortLevel, EffortPolicy, EndUser, EndUserIdentity,
     REQUEST_OPTIONS_INVALID_CODE, RequestOptions, ServiceTier, ToolChoice,
 };
 pub use review::{

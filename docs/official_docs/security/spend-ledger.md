@@ -334,9 +334,28 @@ a spend ledger or a receipt sink, and stores it in each `ReceiptSink` the scope 
 | `usage` | `ModalityUsage`: the echo's split when the provider reports one, else derived from `UsageMetadata` |
 | `costMicroUsd` | `UsageMetadata::cost` in micro-USD; absent when the provider reported none |
 | `requestId` | The provider's echo (`ProviderEcho::request_id`) |
+| `cacheDiagnostics` | The provider's echo (`ProviderEcho::cache_diagnostics`): the prompt-cache diagnostics `CachePolicy::diagnostics` asked for, when the provider reports them; absent otherwise, and on receipts stored before the field existed |
 | `inputDigest` | `Receipt::digest_request`: SHA-256 over the canonical request body, media included |
 | `actingAgent` | The run's acting agent (`ModelCallScope::for_run`) |
 | `at` | When the receipt was made |
+
+Each model client records what its provider reports in a `ProviderEcho`:
+
+| Client | `requestId` | `tierServed` |
+|--------|-------------|--------------|
+| OpenAI Responses (`OpenAIResponsesClient`; Muse with `MuseApi::Responses`) | The response `id` | `service_tier` |
+| OpenAI Chat Completions (`OpenAIClient`) | The response `id` | `service_tier` |
+| OpenAI-compatible presets (`OpenAICompatible`) | The response `id` | Not echoed: each server names its tiers apart from the rate cards |
+| Mistral (`OpenAICompatibleConfig::mistral`) | The response `id` | `usage.service_tier` |
+| Anthropic (`AnthropicClient`) | The message `id`; the `request-id` header is not exposed on a successful response | `usage.speed` |
+| Gemini `generateContent` (`GeminiModel`) | `responseId` | Not reported: `adk_gemini::GenerationResponse` has no service-tier field |
+| Gemini Interactions (`GeminiModel::use_interactions_api`) | The interaction `id` | Not reported: `adk_gemini::Interaction` has no `service_tier` field |
+| DeepSeek (`DeepSeekClient`) | The response `id` | None: DeepSeek serves one tier |
+| Muse Chat Completions (`MuseClient`) | The response `id` | None: Muse serves one tier |
+| Groq (`GroqClient`) | The response `id` | Not read |
+| Ollama, Bedrock, Azure AI Inference, OpenRouter | Not read | Not read |
+
+The call is priced at the tier the echo reports.
 
 | `ModalityUsage` field | Counts |
 |-----------------------|--------|

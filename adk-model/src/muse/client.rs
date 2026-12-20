@@ -722,6 +722,9 @@ impl Llm for MuseClient {
                 // answer or a tool call may be truncated.
                 let mut finished = false;
                 let mut ended = false;
+                // The response id the chunks carry; the receipt keeps it as the request id.
+                // Muse serves one tier, so no tier is echoed.
+                let mut response_id: Option<String> = None;
 
                 // Accumulate tool calls across chunks
                 let mut tool_call_accumulators: std::collections::HashMap<u32, (String, String, String)> =
@@ -774,6 +777,9 @@ impl Llm for MuseClient {
                             .map_err(|error| {
                                 crate::stream_error::undecodable("muse", INVALID_CHUNK, &error)
                             })?;
+                        if !chunk_response._id.is_empty() {
+                            response_id = Some(chunk_response._id.clone());
+                        }
                         if let Some(choice) = chunk_response.choices.first() {
                             // Handle tool call accumulation
                             if let Some(delta) = &choice.delta
@@ -844,6 +850,7 @@ impl Llm for MuseClient {
                                         finish_reason,
                                     );
                                     response.usage_metadata = chunk_response.usage_metadata();
+                                    crate::usage_tracking::record_echo(&mut response, response_id.as_deref(), None);
                                     yield response;
                                     continue;
                                 }
@@ -857,7 +864,7 @@ impl Llm for MuseClient {
                                             parts.push(Part::Text { text: text.clone() });
                                         }
 
-                                yield LlmResponse {
+                                let mut response = LlmResponse {
                                     content: if parts.is_empty() {
                                         None
                                     } else {
@@ -879,6 +886,8 @@ impl Llm for MuseClient {
                                     model: None,
                                     provider: None,
                                 };
+                                crate::usage_tracking::record_echo(&mut response, response_id.as_deref(), None);
+                                yield response;
                             } else {
                                 // Emit partial text content
                                 if let Some(delta) = &choice.delta
@@ -935,7 +944,9 @@ impl Llm for MuseClient {
                         adk_core::json_error_summary(&e)
                     )))?;
 
-                yield convert::from_response(&chat_response);
+                let mut response = convert::from_response(&chat_response);
+                crate::usage_tracking::record_echo(&mut response, Some(&chat_response._id), None);
+                yield response;
             }
         };
 

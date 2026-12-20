@@ -302,7 +302,7 @@ HTTP only when the WebSocket failed before writing the request. `ResponsesTransp
 | `adk_core::ConfigChange` in a model turn | A `configuration_update` item in its place; left out for a model without updates or a truncating request |
 | `RequestOptions::compaction` | `context_management` (`Auto`), a trailing `compaction_trigger` (`OnDemand`), or nothing (`Standalone`, use `compact_history`) |
 | `persistent_reasoning` / `renew_reasoning_deadline` in the `openai` extension | `reasoning.experimental.persistent` with the `clock` tool and no effort; a renewing `configuration_update`; timing and reasoning items replay in order, and the latest deadline is in `provider_metadata` |
-| Final response | `LlmResponse::model` is the served model; a `ProviderEcho` gives the receipt the served model, the served tier (priced at its rates) and the response ID; `prompt_cache_diagnostics` is in `provider_metadata["openai"]` |
+| Final response | `LlmResponse::model` is the served model; a `ProviderEcho` gives the receipt the served model, the served tier (priced at its rates), the response ID and the `prompt_cache_diagnostics`, which are also in `provider_metadata["openai"]` |
 | `adk_core::RequestOptions` | `reasoning.effort` (`max` included), `tool_choice` (`allowed_tools` for `Only`), `service_tier`, `prompt_cache_key`, `prompt_cache_options`, `prompt_cache_breakpoint`, `safety_identifier`; an effort, tool choice or tier the model's capability row lacks is clamped or refused before sending |
 | `misalignment_policy_violation` or `cyber_policy` | `model.policy_stop`, never retried |
 | `incomplete` for `steered`, `reasoning_deadline_exceeded` or `max_messages` | `FinishReason::Steered`, `DeadlineExceeded` or `Other` |

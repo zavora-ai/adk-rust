@@ -157,7 +157,7 @@ pub fn to_llm_response(interaction: &Interaction) -> LlmResponse {
         turn_complete = false;
     }
 
-    LlmResponse {
+    let mut response = LlmResponse {
         content,
         usage_metadata,
         finish_reason,
@@ -166,7 +166,12 @@ pub fn to_llm_response(interaction: &Interaction) -> LlmResponse {
         provider_metadata,
         interaction_id,
         ..Default::default()
-    }
+    };
+    // The receipt keeps the interaction id as the request id. `Interaction` does not model
+    // the response's `service_tier`, so no tier is echoed.
+    let id = response.interaction_id.clone();
+    crate::usage_tracking::record_echo(&mut response, id.as_deref(), None);
+    response
 }
 
 /// Converts an Interactions response [`IxContent`] block into an ADK [`Part`].
@@ -1055,6 +1060,8 @@ fn complete_chunk(interaction: Interaction, acc: &mut SseAccumulator) -> LlmResp
     if response.finish_reason.is_none() {
         response.finish_reason = Some(FinishReason::Stop);
     }
+    let id = response.interaction_id.clone();
+    crate::usage_tracking::record_echo(&mut response, id.as_deref(), None);
     response
 }
 
@@ -1907,8 +1914,10 @@ mod tests {
         assert_eq!(metadata["gemini"]["status"], "completed");
     }
 
+    /// Without server steps the metadata holds only the receipt's echo: the interaction id
+    /// as the request id (wave A review A-CORE-2).
     #[test]
-    fn no_provider_metadata_without_server_steps() {
+    fn no_gemini_metadata_without_server_steps_only_the_echoed_interaction_id() {
         let interaction = interaction_with(
             "v1_plain",
             InteractionStatus::Completed,
@@ -1916,7 +1925,10 @@ mod tests {
         );
 
         let response = to_llm_response(&interaction);
-        assert!(response.provider_metadata.is_none());
+        let metadata = response.provider_metadata.as_ref().expect("the echo");
+        assert_eq!(metadata.get("gemini"), None);
+        let echo = adk_core::ProviderEcho::of_response(Some(metadata)).expect("an echo");
+        assert_eq!(echo, adk_core::ProviderEcho::new().with_request_id("v1_plain"));
     }
 
     #[test]

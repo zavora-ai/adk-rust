@@ -181,3 +181,46 @@ async fn a_thread_sends_only_new_messages_and_a_refused_continue_falls_back_to_t
         .collect();
     assert!(betas[0].contains("message-threads-2026-08-12"), "{betas:?}");
 }
+
+/// Wave A review A-CORE-2: a Messages answer's `id` is the receipt's request id and its
+/// `usage.speed` the tier served, so a fast-mode call's receipt says it was served fast.
+#[tokio::test]
+async fn the_receipt_keeps_the_message_id_and_the_speed_served() {
+    use adk_core::{InMemoryReceiptSink, ModelCallScope};
+    use std::sync::Arc;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg_01XFDUDYJgAACzvnptvVoYEL", "type": "message", "role": "assistant",
+            "model": "claude-opus-5-5",
+            "content": [{"type": "text", "text": "Done."}],
+            "stop_reason": "end_turn", "stop_sequence": null,
+            "usage": {"input_tokens": 12, "output_tokens": 3, "speed": "fast"}
+        })))
+        .mount(&server)
+        .await;
+    let client = AnthropicClient::new(
+        AnthropicConfig::new("test", "claude-opus-5-5")
+            .with_fast_mode(true)
+            .with_base_url(server.uri()),
+    )
+    .unwrap()
+    .with_retry_config(RetryConfig::disabled());
+    let sink = Arc::new(InMemoryReceiptSink::new());
+    let request = LlmRequest::new("claude-opus-5-5", vec![Content::new("user").with_text("Hi")]);
+    ModelCallScope::new()
+        .with_receipt_sink(sink.clone())
+        .generate(&client, request, false)
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let receipt = sink.receipts().await.pop().expect("one receipt");
+    assert_eq!(
+        (receipt.request_id.as_deref(), receipt.tier_served.as_deref()),
+        (Some("msg_01XFDUDYJgAACzvnptvVoYEL"), Some("fast"))
+    );
+}

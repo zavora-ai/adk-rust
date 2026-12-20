@@ -544,6 +544,18 @@ pub fn from_anthropic_message(
     if let Some(details) = details.and_then(|details| serde_json::to_value(details).ok()) {
         provider_metadata.get_or_insert_with(|| serde_json::json!({}))["stop_details"] = details;
     }
+    // The receipt keeps the message id as the request id and `usage.speed` as the tier served:
+    // the `request-id` header is not exposed on a successful response.
+    let mut echo = adk_core::ProviderEcho::new();
+    if !message.id.is_empty() {
+        echo = echo.with_request_id(message.id.clone());
+    }
+    if let Some(speed) = message.usage.raw.as_ref().and_then(|raw| raw.get("speed")?.as_str()) {
+        echo = echo.with_service_tier(speed);
+    }
+    if echo != adk_core::ProviderEcho::default() {
+        echo.attach(&mut provider_metadata);
+    }
 
     (
         LlmResponse {
