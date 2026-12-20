@@ -126,6 +126,8 @@
 1 adk-rust decisions
 # GPT-Live (spec 3.8 §7.7): `adk_rust::realtime::openai::live`, Experimental and in no tier.
 1 adk-rust openai-live
+# Realtime session recovery (#1623): `adk_rust::realtime::recovery`, Experimental, in no tier.
+1 adk-rust realtime-recovery
 # Muse Realtime Voice (spec 3.8 §7.13): `adk_rust::realtime::muse`, Experimental and in no tier.
 1 adk-rust muse-voice
 # Gemini Live Interactions (issue #1622): `adk_rust::realtime::gemini::interactions`,
@@ -392,6 +394,9 @@
 1 adk-realtime muse-voice
 # The Gemini Live session: setup, usage reports, the audio stream end on commit.
 1 adk-realtime gemini
+# Session recovery (#1623): the supervisor's core and shell, linted alone; the combined test
+# build adds `gemini` and `openai-live`, whose recovery hooks it then tests.
+1 adk-realtime recovery doc
 # Gemini Live Interactions: create, attach, tools through the governed path, barge-in, both
 # cancel spellings and session metering against wiremock and a local socket.
 1 adk-realtime gemini-interactions

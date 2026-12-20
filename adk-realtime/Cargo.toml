@@ -16,7 +16,7 @@ homepage.workspace = true
 
 [package.metadata.docs.rs]
 # openai-webrtc builds the Opus C library with cmake and is left out.
-features = ["full", "openai-live", "muse-voice", "gemini-interactions", "heygen-avatar", "did-avatar", "integration", "openai-sip", "livekit-sip", "guardrails", "scripted"]
+features = ["full", "openai-live", "muse-voice", "gemini-interactions", "heygen-avatar", "did-avatar", "integration", "openai-sip", "livekit-sip", "guardrails", "scripted", "recovery"]
 
 [dependencies]
 # Core ADK dependencies
@@ -233,6 +233,11 @@ video-avatar = []
 # Video avatar providers
 heygen-avatar = ["video-avatar", "livekit", "dep:reqwest"]
 did-avatar = ["video-avatar", "dep:str0m", "dep:reqwest"]
+# Opt-in recovery of long-lived sessions (`recovery`): `RecoverySupervisor` reconnects a
+# session through a provider's `RealtimeRecovery` hook under a bounded `RecoveryPolicy`.
+# Compiles a module only; with `gemini` or `openai-live` it adds their hooks. Experimental
+# (STABILITY.md, Feature Carve-Outs).
+recovery = []
 # Enable all providers and transports (except openai-webrtc which requires cmake)
 full = ["openai", "gemini", "vertex-live", "livekit"]
 # Enable everything including WebRTC (requires cmake installed)

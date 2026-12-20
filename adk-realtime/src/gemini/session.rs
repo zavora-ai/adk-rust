@@ -1164,6 +1164,16 @@ impl GeminiRealtimeSession {
             }]);
         }
 
+        // `goAway` announces the connection's end (`timeLeft`), so a supervisor can rotate
+        // to a resumed connection before it.
+        if let Some(go_away) = value.get("goAway") {
+            tracing::debug!("received a Gemini Live goAway");
+            return Ok(vec![ServerEvent::SessionUpdated {
+                event_id: uuid::Uuid::new_v4().to_string(),
+                session: json!({ "goAway": go_away }),
+            }]);
+        }
+
         // Check for tool calls
         if let Some(tool_call) = value.get("toolCall")
             && let Some(calls) = tool_call.get("functionCalls").and_then(|c| c.as_array())
@@ -2673,6 +2683,18 @@ mod tests {
             handle(r#"{"sessionResumptionUpdate":{"newHandle":"","resumable":false}}"#),
             None
         );
+    }
+
+    /// `goAway` reaches callers as a session update carrying the time left, which a
+    /// recovery hook reads as a planned rotation.
+    #[tokio::test]
+    async fn go_away_is_delivered_with_its_time_left() {
+        let (session, _server) = session_on_loopback(ActivityDetection::Automatic).await;
+        let events = session.translate_gemini_event(r#"{"goAway":{"timeLeft":"9.5s"}}"#).unwrap();
+        let [ServerEvent::SessionUpdated { session, .. }] = events.as_slice() else {
+            panic!("one session update: {events:?}");
+        };
+        assert_eq!(session, &json!({"goAway": {"timeLeft": "9.5s"}}));
     }
 
     /// `serverContent.interrupted` (recorded) is the server's report that the user's speech

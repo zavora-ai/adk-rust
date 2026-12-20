@@ -300,6 +300,10 @@ openai-webrtc = ["realtime", "adk-realtime/openai-webrtc"]
 # GPT-Live (Experimental): sessions, delegation into governed runs, WebRTC creation, SIP and
 # metering; implies `openai-realtime`'s transport and the telephony traits. In no tier.
 openai-live = ["realtime", "adk-realtime/openai-live"]
+# Opt-in recovery of long-lived realtime sessions (Experimental): `RecoverySupervisor` and the
+# `RealtimeRecovery` hooks of whichever transports are on. Compiles a module, links nothing.
+# In no tier.
+realtime-recovery = ["realtime", "adk-realtime/recovery"]
 # Muse Realtime Voice (Experimental): the voice WebSocket, client and Responses delegation into
 # governed runs, and session-time metering. In no tier.
 muse-voice = ["realtime", "adk-realtime/muse-voice"]
