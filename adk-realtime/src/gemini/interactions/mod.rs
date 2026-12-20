@@ -259,6 +259,12 @@ impl RealtimeModel for GeminiInteractionsModel {
         &self.model_id
     }
 
+    /// The service answers a typed turn and every tool result on its own; the session's
+    /// `create_response` sends nothing.
+    fn answers_on_its_own(&self) -> bool {
+        true
+    }
+
     fn supported_input_formats(&self) -> Vec<AudioFormat> {
         vec![AudioFormat::pcm16_16khz()]
     }

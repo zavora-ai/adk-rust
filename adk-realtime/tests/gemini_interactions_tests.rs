@@ -397,6 +397,95 @@ async fn a_reconnection_request_is_surfaced_as_a_session_update() {
     server.await.unwrap();
 }
 
+/// The service answers a typed turn on its own, so `RealtimeAgent` sends the user's text once
+/// and asks for no response; the reply is yielded once, and the run ends with the interaction.
+#[tokio::test]
+async fn a_realtime_agent_sends_a_typed_turn_once_and_yields_one_reply() {
+    use adk_core::{Content, Part};
+    use adk_realtime::RealtimeAgent;
+    use adk_runner::Runner;
+    use adk_session::{CreateRequest, InMemorySessionService, SessionService};
+
+    let rest = rest().await;
+    let (sent, frames) = oneshot::channel();
+    let (url, server) = live(move |mut peer| async move {
+        let mut received = vec![receive(&mut peer).await];
+        for frame in [
+            json!({"event_type": "interaction.status_update", "status": "in_progress"}),
+            json!({"event_type": "output.transcript.start", "transcript_id": "tr_0", "source": "model"}),
+            json!({"event_type": "output.transcript.delta", "transcript_id": "tr_0", "text": "Four."}),
+            json!({"event_type": "output.transcript.stop", "transcript_id": "tr_0"}),
+            json!({"event_type": "interaction.status_update", "status": "idle", "usage": usage(20, 8)}),
+        ] {
+            send(&mut peer, frame).await;
+        }
+        // Whatever else the client sends before the service ends the interaction.
+        while let Ok(Some(Ok(message))) =
+            tokio::time::timeout(Duration::from_millis(300), peer.next()).await
+        {
+            if let Message::Text(text) = message {
+                received.push(serde_json::from_str::<Value>(&text).unwrap());
+            }
+        }
+        send(&mut peer, json!({"event_type": "interaction.completed", "usage": usage(20, 8)}))
+            .await;
+        close(&mut peer).await;
+        sent.send(received).unwrap();
+    })
+    .await;
+
+    let model = model(&rest, &url);
+    assert!(model.answers_on_its_own());
+    let agent = RealtimeAgent::builder("voice").model(Arc::new(model)).build().unwrap();
+    let sessions = Arc::new(InMemorySessionService::new());
+    sessions
+        .create(CreateRequest {
+            app_name: "app".into(),
+            user_id: "ana".into(),
+            session_id: Some("s1".into()),
+            state: Default::default(),
+        })
+        .await
+        .unwrap();
+    let runner = Runner::builder()
+        .app_name("app")
+        .agent(Arc::new(agent))
+        .session_service(sessions as Arc<dyn SessionService>)
+        .build()
+        .unwrap();
+    let events: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(10),
+        runner
+            .run_str("ana", "s1", Content::new("user").with_text("What is two plus two?"))
+            .await
+            .unwrap()
+            .collect::<Vec<_>>(),
+    )
+    .await
+    .expect("the run ends with the interaction");
+    let replies: Vec<String> = events
+        .iter()
+        .map(|event| event.as_ref().expect("no error"))
+        .filter(|event| !event.llm_response.partial)
+        .filter_map(|event| event.llm_response.content.as_ref())
+        .filter(|content| content.role == "model")
+        .flat_map(|content| &content.parts)
+        .filter_map(|part| match part {
+            Part::Text { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(replies, ["Four."]);
+
+    assert_eq!(
+        frames.await.unwrap(),
+        [
+            json!({"event_type": "input", "content": [{"type": "text", "text": "What is two plus two?"}]})
+        ]
+    );
+    server.await.unwrap();
+}
+
 fn metered(limit: u64) -> (ModelCallScope, Arc<InMemorySpendLedger>, Arc<InMemoryReceiptSink>) {
     let limits = SpendLimits::new().limit(SpendKey::org("acme").per(SpendPeriod::Day), limit);
     let ledger = Arc::new(InMemorySpendLedger::new(limits));
