@@ -229,7 +229,7 @@ fn real_model_from_env() -> Result<Arc<dyn Llm>> {
     #[cfg(feature = "openai")]
     {
         if let Some(api_key) = env_value("OPENAI_API_KEY") {
-            let config = OpenAIConfig::new(api_key, env_or("OPENAI_MODEL", "gpt-5-mini"));
+            let config = OpenAIConfig::new(api_key, env_or("OPENAI_MODEL", "gpt-6.1-terra"));
             return Ok(Arc::new(OpenAIClient::new(config)?));
         }
     }
@@ -239,7 +239,7 @@ fn real_model_from_env() -> Result<Arc<dyn Llm>> {
         if let Some(api_key) = env_value("GOOGLE_API_KEY").or_else(|| env_value("GEMINI_API_KEY")) {
             return Ok(Arc::new(GeminiModel::new(
                 api_key,
-                env_or("GEMINI_MODEL", "gemini-2.5-flash"),
+                env_or("GEMINI_MODEL", "gemini-3.5-flash-lite"),
             )?));
         }
     }

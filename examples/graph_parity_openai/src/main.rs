@@ -18,7 +18,7 @@
 //! cargo run --manifest-path examples/graph_parity_openai/Cargo.toml
 //! ```
 //!
-//! Set `GRAPH_MODEL` to choose a model; it defaults to `gpt-5-mini`.
+//! Set `GRAPH_MODEL` to choose a model; it defaults to `gpt-6.1-terra`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -205,7 +205,7 @@ async fn main() -> anyhow::Result<()> {
 
     let api_key = std::env::var("OPENAI_API_KEY")
         .map_err(|_| anyhow::anyhow!("set OPENAI_API_KEY to run this example"))?;
-    let model_id = std::env::var("GRAPH_MODEL").unwrap_or_else(|_| "gpt-5-mini".to_string());
+    let model_id = std::env::var("GRAPH_MODEL").unwrap_or_else(|_| "gpt-6.1-terra".to_string());
     println!("model: {model_id}\n");
 
     let model = Arc::new(OpenAIClient::new(OpenAIConfig::new(api_key, &model_id))?);

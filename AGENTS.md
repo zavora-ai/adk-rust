@@ -599,6 +599,8 @@ DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
 - A crate's tier lives in `STABILITY.md` and in the `> **Stability:**` label under its README's
   badges; change both together. `scripts/check-stability-labels.sh` (in `doc-gates`) fails when
   they disagree or a publishable crate is missing from the table.
+- An example names no model `adk-model/src/catalog.rs` lists as retired;
+  `scripts/check-retired-models.sh` (in `doc-gates`) fails on one, outside a scripted-server line.
 - Keep `AGENTS.md` under 60 KB — agent harnesses truncate larger instruction files. Detail about a
   crate belongs in its README, and about a feature in `adk-rust/Cargo.toml`.
 - Add a changelog fragment under `changelog.d/` for user-facing changes (`<section>.<slug>.md`,

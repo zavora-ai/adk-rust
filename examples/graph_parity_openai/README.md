@@ -1,7 +1,7 @@
 # Graph parity over the OpenAI API
 
 A code-review pipeline that exercises four capabilities of `adk-graph` in one
-run, against `gpt-5-mini`.
+run, against `gpt-6.1-terra`.
 
 | Capability | Where it shows |
 |------------|----------------|
@@ -29,7 +29,7 @@ export OPENAI_API_KEY=sk-...
 cargo run --manifest-path examples/graph_parity_openai/Cargo.toml
 ```
 
-Set `GRAPH_MODEL` to use a different model. The default is `gpt-5-mini`.
+Set `GRAPH_MODEL` to use a different model. The default is `gpt-6.1-terra`.
 
 ## What the output proves
 
