@@ -570,6 +570,14 @@ impl Tool for ScreenedVisionTool {
         self.inner.effect_class()
     }
 
+    fn call_intent(&self, args: &serde_json::Value) -> adk_core::CallIntent {
+        self.inner.call_intent(args)
+    }
+
+    fn resource_lane(&self) -> Option<&str> {
+        self.inner.resource_lane()
+    }
+
     fn egress(&self, args: &Value) -> adk_core::egress::ToolEgress {
         self.inner.egress(args)
     }
@@ -622,5 +630,16 @@ impl Tool for ScreenedVisionTool {
             );
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wrapper_conformance::{assert_forwards_governance, sentinel};
+
+    #[test]
+    fn a_screened_vision_tool_forwards_call_intent_and_resource_lane() {
+        assert_forwards_governance("ScreenedVisionTool", &ScreenedVisionTool { inner: sentinel() });
     }
 }

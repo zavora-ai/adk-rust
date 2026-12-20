@@ -303,3 +303,49 @@ async fn the_charters_handoff_threshold_decides_when_a_lead_is_ready() {
     let score = leads.rescore(&lead.id).await.unwrap();
     assert_eq!((score.value, score.threshold, score.ready), (60.0, 50.0, true));
 }
+
+/// The outbox's sequence-step send behind an `IntentTool` on a lane: a declared effect, a
+/// hidden argument and the lane must reach the governed path through the nurture wrapper.
+struct DeclaringSend;
+
+#[async_trait::async_trait]
+impl adk_core::Tool for DeclaringSend {
+    fn name(&self) -> &str {
+        "email_send_sequence_step"
+    }
+
+    fn description(&self) -> &str {
+        "sends a sequence step"
+    }
+
+    fn call_intent(&self, args: &serde_json::Value) -> adk_core::CallIntent {
+        let declared = args["effect"].as_str().and_then(|name| name.parse().ok());
+        adk_core::CallIntent::default()
+            .with_declared_effect(declared)
+            .unmade("`force` is set by a person")
+    }
+
+    fn resource_lane(&self) -> Option<&str> {
+        Some("outbox")
+    }
+
+    async fn execute(
+        &self,
+        _ctx: Arc<dyn adk_core::ToolContext>,
+        _args: serde_json::Value,
+    ) -> adk_core::Result<serde_json::Value> {
+        Ok(json!({}))
+    }
+}
+
+#[tokio::test]
+async fn the_nurture_wrapper_forwards_call_intent_and_resource_lane() {
+    use adk_core::Tool as _;
+
+    let f = fixture().await;
+    let tools =
+        nurture_tools(vec![Arc::new(DeclaringSend)], f.leads.clone(), None, Arc::new(f.clock));
+    let args = json!({ "effect": "publish_public", "force": true });
+    assert_eq!(tools[0].call_intent(&args), DeclaringSend.call_intent(&args));
+    assert_eq!(tools[0].resource_lane(), Some("outbox"));
+}

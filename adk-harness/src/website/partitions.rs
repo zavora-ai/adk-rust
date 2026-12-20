@@ -162,6 +162,14 @@ impl Tool for PublicCapability {
         self.inner.effect_class()
     }
 
+    fn call_intent(&self, args: &serde_json::Value) -> adk_core::CallIntent {
+        self.inner.call_intent(args)
+    }
+
+    fn resource_lane(&self) -> Option<&str> {
+        self.inner.resource_lane()
+    }
+
     fn egress(&self, args: &serde_json::Value) -> adk_core::egress::ToolEgress {
         self.inner.egress(args)
     }
@@ -408,5 +416,16 @@ impl HarnessAgentBuilder {
             .add_operator_policy(Arc::new(adk_drivers::DriverCapPolicy::new(
                 kit.driver_budget.clone(),
             )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wrapper_conformance::{assert_forwards_governance, sentinel};
+
+    #[test]
+    fn a_public_capability_forwards_call_intent_and_resource_lane() {
+        assert_forwards_governance("PublicCapability", &PublicCapability { inner: sentinel() });
     }
 }

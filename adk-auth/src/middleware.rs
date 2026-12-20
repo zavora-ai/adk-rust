@@ -59,6 +59,16 @@ macro_rules! impl_protected_tool {
                 ($inner).effect_class()
             }
 
+            fn call_intent(&self, args: &Value) -> adk_core::CallIntent {
+                let $self_ident = self;
+                ($inner).call_intent(args)
+            }
+
+            fn resource_lane(&self) -> Option<&str> {
+                let $self_ident = self;
+                ($inner).resource_lane()
+            }
+
             fn egress(&self, args: &Value) -> adk_core::egress::ToolEgress {
                 let $self_ident = self;
                 ($inner).egress(args)
@@ -174,6 +184,16 @@ macro_rules! impl_protected_tool {
             fn effect_class(&self) -> adk_core::EffectClass {
                 let $self_ident = self;
                 ($inner).effect_class()
+            }
+
+            fn call_intent(&self, args: &Value) -> adk_core::CallIntent {
+                let $self_ident = self;
+                ($inner).call_intent(args)
+            }
+
+            fn resource_lane(&self) -> Option<&str> {
+                let $self_ident = self;
+                ($inner).resource_lane()
             }
 
             fn egress(&self, args: &Value) -> adk_core::egress::ToolEgress {

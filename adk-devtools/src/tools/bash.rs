@@ -273,6 +273,10 @@ impl Tool for BashTool {
         }))
     }
 
+    fn effect_class(&self) -> adk_core::EffectClass {
+        adk_core::EffectClass::Execute
+    }
+
     /// What the launcher's commands reach on the network ([`CommandLauncher::egress`]).
     fn egress(&self, _args: &Value) -> adk_core::egress::ToolEgress {
         self.launcher.egress()

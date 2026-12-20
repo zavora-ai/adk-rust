@@ -541,3 +541,56 @@ proptest! {
         })?;
     }
 }
+
+/// A crossing keeps what the wrapped tool declares to the governed path: its class, a call's
+/// declared effect and hidden-argument note, and the lane it drives.
+#[tokio::test]
+async fn a_crossing_tool_forwards_call_intent_and_resource_lane() {
+    use adk_core::{CallIntent, EffectClass, Tool, ToolContext};
+    use adk_kernel::CrossingTool;
+
+    struct Desktop;
+    #[async_trait::async_trait]
+    impl Tool for Desktop {
+        fn name(&self) -> &str {
+            "delete_file"
+        }
+        fn description(&self) -> &str {
+            "deletes a file on the work desktop"
+        }
+        fn effect_class(&self) -> EffectClass {
+            EffectClass::Delete
+        }
+        fn call_intent(&self, args: &Value) -> CallIntent {
+            let declared = args["effect"].as_str().and_then(|name| name.parse().ok());
+            CallIntent::default()
+                .with_declared_effect(declared)
+                .unmade("`force` is set by a person")
+        }
+        fn resource_lane(&self) -> Option<&str> {
+            Some("desktop")
+        }
+        async fn execute(
+            &self,
+            _ctx: Arc<dyn ToolContext>,
+            _args: Value,
+        ) -> adk_core::Result<Value> {
+            Ok(json!({}))
+        }
+    }
+
+    let Setup { partitions, .. } = setup().await;
+    let policy = policy(&partitions, "home", true);
+    let tool = CrossingTool::new(
+        Arc::new(Desktop),
+        &policy,
+        "work",
+        CrossingResource::Driver,
+        CrossingAccess::Write,
+        "desktop",
+    );
+    let args = json!({ "effect": "send_external", "force": true });
+    assert_eq!(tool.effect_class(), EffectClass::Delete);
+    assert_eq!(tool.call_intent(&args), Desktop.call_intent(&args));
+    assert_eq!(tool.resource_lane(), Some("desktop"));
+}
