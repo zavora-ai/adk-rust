@@ -10,8 +10,10 @@ use super::events::LiveEvent;
 const MAX_CHUNKS: u32 = 1_024;
 /// The largest frame kept; an inline image part takes at most 10 MB.
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
-/// Most frames kept per delegation.
+/// Most frames kept per delegation, and most frames in progress per delegation.
 const MAX_FRAMES: usize = 16;
+/// Most bytes of frames in progress kept in all; the oldest frame in progress goes first.
+const MAX_BUFFERED_BYTES: usize = 32 * 1024 * 1024;
 /// Most delegations whose frames are kept at once; the oldest is dropped first.
 const MAX_DELEGATIONS: usize = 8;
 
@@ -47,13 +49,17 @@ struct Partial {
     chunks: Vec<Option<Bytes>>,
     received: usize,
     bytes: usize,
+    /// When the frame's first chunk arrived, in arrival order.
+    seq: u64,
 }
 
 /// Reassembles the camera frames of client delegations from [`LiveEvent::VideoChunk`]s.
 ///
 /// Chunks may arrive in any order and more than once; a frame is complete when every chunk
 /// has arrived. Memory is bounded: frames over 8 MiB or 1,024 chunks are dropped, at most 16
-/// frames are kept per delegation, and only the 8 newest delegations are kept. GPT-Live 1.2's
+/// complete frames and 16 frames in progress are kept per delegation, frames in progress hold
+/// at most 32 MiB in all — the oldest frame in progress is dropped first — and only the 8
+/// newest delegations are kept. GPT-Live 1.2's
 /// guide says client delegations receive no frames while its reference defines the event, so
 /// nothing may depend on a frame arriving.
 ///
@@ -84,6 +90,8 @@ pub struct FrameAssembler {
     complete: HashMap<String, BTreeMap<u32, DelegationFrame>>,
     /// Delegations by first chunk, oldest first.
     order: VecDeque<String>,
+    /// The arrival number of the last frame begun.
+    begun: u64,
 }
 
 impl FrameAssembler {
@@ -121,12 +129,21 @@ impl FrameAssembler {
         }
         self.track(delegation_id);
         let key = (delegation_id.clone(), frame_index);
+        if !self.partial.contains_key(&key) {
+            let open = self.partial.keys().filter(|(id, _)| id == delegation_id).count();
+            if open >= MAX_FRAMES {
+                self.drop_oldest(|(id, _)| id == delegation_id);
+            }
+            self.begun += 1;
+        }
+        let seq = self.begun;
         let partial = self.partial.entry(key.clone()).or_insert_with(|| Partial {
             mime_type: mime_type.clone(),
             offset_ms: *offset_ms,
             chunks: vec![None; chunk_count as usize],
             received: 0,
             bytes: 0,
+            seq,
         });
         if partial.chunks.len() != chunk_count as usize || partial.mime_type != *mime_type {
             tracing::debug!("gpt-live video chunk disagrees with its frame; frame dropped");
@@ -145,7 +162,12 @@ impl FrameAssembler {
         }
         *slot = Some(data.clone());
         partial.received += 1;
-        if partial.received < partial.chunks.len() {
+        let done = partial.received == partial.chunks.len();
+        // A frame holds at most 8 MiB, so dropping other frames always brings the total under.
+        while self.partial.values().map(|partial| partial.bytes).sum::<usize>() > MAX_BUFFERED_BYTES
+            && self.drop_oldest(|other| *other != key)
+        {}
+        if !done {
             return None;
         }
         let partial = self.partial.remove(&key)?;
@@ -186,6 +208,21 @@ impl FrameAssembler {
             .remove(delegation_id)
             .map(|frames| frames.into_values().collect())
             .unwrap_or_default()
+    }
+
+    /// Drops the oldest frame in progress among those `eligible` picks; `false` when it picks
+    /// none.
+    fn drop_oldest(&mut self, eligible: impl Fn(&(String, u32)) -> bool) -> bool {
+        let oldest = self
+            .partial
+            .iter()
+            .filter(|(key, _)| eligible(key))
+            .min_by_key(|(_, partial)| partial.seq)
+            .map(|(key, _)| key.clone());
+        let Some(oldest) = oldest else { return false };
+        tracing::debug!("gpt-live video frame in progress dropped to bound memory");
+        self.partial.remove(&oldest);
+        true
     }
 
     /// Records `delegation_id`, dropping the oldest delegation past the limit.
@@ -304,6 +341,41 @@ pub(crate) mod tests {
                 expected.sort_by_key(|frame| frame.frame_index);
                 prop_assert_eq!(assembler.take(&id), expected);
             }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        /// Frames that never complete stay within the per-delegation and total bounds, and a
+        /// frame that completes afterwards still assembles.
+        #[test]
+        fn frames_that_never_complete_stay_bounded(
+            starts in proptest::collection::vec((0u8..3, 0u32..200, 2u32..8, 0usize..3), 1..300),
+        ) {
+            // Chunks share one buffer, so the test holds megabytes in name only.
+            let mib = Bytes::from(vec![0u8; 1024 * 1024]);
+            let mut assembler = FrameAssembler::new();
+            for (delegation, frame_index, chunk_count, mibs) in starts {
+                let event = LiveEvent::VideoChunk {
+                    delegation_id: format!("del_{delegation}"),
+                    frame_index,
+                    offset_ms: None,
+                    mime_type: "image/jpeg".to_string(),
+                    chunk_index: 0,
+                    chunk_count,
+                    data: if mibs == 0 { Bytes::from_static(b"x") } else { mib.slice(..mibs * 512 * 1024) },
+                };
+                prop_assert!(assembler.push(&event).is_none());
+                for delegation in 0u8..3 {
+                    let id = format!("del_{delegation}");
+                    let open = assembler.partial.keys().filter(|(owner, _)| *owner == id).count();
+                    prop_assert!(open <= MAX_FRAMES);
+                }
+                let buffered: usize = assembler.partial.values().map(|partial| partial.bytes).sum();
+                prop_assert!(buffered <= MAX_BUFFERED_BYTES);
+            }
+            prop_assert!(assembler.push(&chunk("del_9", 0, "image/png", 0, 1, b"x")).is_some());
         }
     }
 

@@ -67,6 +67,10 @@ impl Tool for VertexSandboxTool {
         true
     }
 
+    fn effect_class(&self) -> adk_core::EffectClass {
+        adk_core::EffectClass::Execute
+    }
+
     fn parameters_schema(&self) -> Option<Value> {
         Some(json!({
             "type": "object",

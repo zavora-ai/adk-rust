@@ -214,8 +214,13 @@ let stream = scope.generate(model.as_ref(), request, false).await?;
 Out of scope: evaluation judges, prompt optimizers and simulators in `adk-eval` run in the
 evaluation harness, not on behalf of a run; wrap their model in `MeteredLlm` with an explicit
 scope to meter them. `OpenAIResponsesClient::compact_history` and `compact_response` are
-called by application code, not by the runner. Realtime sessions (`adk-realtime`) are billed per session and audio
-minute and do not go through the `Llm` trait.
+called by application code, not by the runner. Realtime sessions (`adk-realtime`) do not go
+through the `Llm` trait: `RealtimeAgent` and `RealtimeRunner` meter each response
+(`ResponseMeter`), and connect inside the run's `ModelCallScope`, where a GPT-Live session
+is metered by duration (`LiveMeter`) — each next minute reserved on the client's clock ahead
+of use, Live's running totals committed once each with an `openai-live` receipt, and the
+session closed on a refusal. A GPT-Live session connected outside any scope is not metered
+and logs a warning.
 
 ### Calls billed in units
 

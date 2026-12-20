@@ -84,7 +84,10 @@ fn guard_call(runner: &Runner, call: Arc<dyn CallControl>) -> CallFreezeGuard {
 ```
 
 Hold the guard for as long as the call lives. `POST /api/admin/freeze` on `adk-server`, or
-`runner.governance().freeze(reason)`, then ends every guarded call.
+`runner.governance().freeze(reason)`, then ends every guarded call. A refused hang-up is tried
+four more times, half a second apart and doubling, and a call still up is logged as an error.
+A GPT-Live session on a WebSocket or a sideband also takes `LiveSession::close_on_freeze`,
+which sends `session.close` and stops a session still open ten seconds later.
 
 ## OpenAI Realtime SIP
 
@@ -244,13 +247,13 @@ default.
 | Step | API | Request |
 |------|-----|---------|
 | A call arrives | `incoming_live_call(event_type, &data)` on a verified webhook | `live.transport.incoming`, or the deprecated `live.call.incoming`; the `IncomingCall` carries `sip_media_security` (`rtp` or `srtp`) |
-| Answer | `LiveSessions::accept_call(id, &LiveConfig)`, or `OpenAILiveModel` as a `CallAnswerer` | `POST /v1/live/sessions/{id}/accept` with `{"session": {"type": "live", ...}}`, no audio format |
+| Answer | `LiveSessions::accept_call(id, &LiveConfig)`, or `OpenAILiveModel` as a `CallAnswerer`, whose call has no sideband yet | `POST /v1/live/sessions/{id}/accept` with `{"session": {"type": "live", ...}}`, no audio format |
 | Decline | `reject_call(id, Some(486))` | `POST .../reject` with `{"status_code": 486}` |
 | Transfer | `refer_call(id, &CallTarget)`, `LiveSipCall::transfer` | `POST .../refer` with `{"target_uri": "tel:+14155550123"}` |
 | Hang up | `hang_up_call(id)`, `LiveSipCall::hang_up` | `POST .../hangup` |
-| Place a call | `create_sip(&to, &SipTrunk, &LiveConfig)`, or `LiveSipDialer` as an `OutboundDialer` | `POST /v1/live/sessions` with `transport: {type: "sip", destination, trunk}`; returns once the callee's phone rings |
-| DTMF | `LiveSession::send_dtmf` on the sideband, or `LiveSipCall::with_sideband(..).send_dtmf` | one `transport.dtmf.send` per tone |
-| Progress | `LiveEvent::CallProgress` on the sideband | `transport.ringing`, `answered`, `failed`, `dtmf.received`, `dtmf.sent` as `telephony::CallProgress` |
+| Place a call | `create_sip(&to, &SipTrunk, &LiveConfig)`, or `LiveSipDialer` as an `OutboundDialer` | `POST /v1/live/sessions` with `transport: {type: "sip", destination, trunk}`; returns once the callee's phone rings, with the session read from `session.id`, `session`, `id` or `session_id` |
+| DTMF | `LiveSession::send_dtmf` on the sideband, or `LiveSipCall::with_sideband(..).send_dtmf` | one `transport.dtmf.send` per tone, back to back; Live paces what it plays |
+| Progress | `LiveEvent::CallProgress` on the sideband | `transport.ringing`, `answered`, `failed`, `dtmf.received`, `dtmf.sent` as `telephony::CallProgress`; a DTMF event whose keys are in no field this version reads arrives whole as `LiveEvent::Unread` |
 
 ```rust
 use std::sync::Arc;
@@ -291,8 +294,23 @@ async fn on_webhook(event_type: &str, data: &Value) -> Result<(), Box<dyn std::e
   retry can ring the callee twice; `adk-realtime` never retries and logs a warning.
 - **One accept wins**: OpenAI also sends `realtime.call.incoming` for the same call, and a
   later accept is refused with `decision_already_made`.
+- **An unread reply is hung up**: OpenAI documents no body for the outbound reply. One that
+  names no session where expected fails `create_sip` with `RealtimeError::MessageError` after
+  every session ID found elsewhere in it is hung up, and its field names are logged, so a
+  placed call is never left ringing out of reach.
 - **DTMF needs the sideband**: a `LiveSipCall` without one reports DTMF unsupported, and so
   does the call `LiveSipDialer` returns until you build a `LiveSipCall` with a sideband for it.
+  A sequence that fails part-way returns `RealtimeError::ProviderError` naming the event IDs
+  of the tones already sent, which play anyway.
+- **An answered call needs its sideband**: the call `OpenAILiveModel` returns as a
+  `CallAnswerer` is not yet metered, served or guarded. Attach a `LiveSideband` with
+  `with_config` and `with_meter`, keep reading it, serve client delegations with a
+  `DelegationBridge` — Live waits on each delegation otherwise — and hold
+  `hang_up_on_freeze` for the call.
+- **Metering**: `LiveSideband::with_meter` meters the call's time in the run's spend ledger
+  from the first attach; the meter belongs to the session, so a sideband that drops and
+  attaches again bills nothing twice and loses no time. A refused minute asks Live to close
+  and hangs up a call still open ten seconds later.
 - **Limits**: a call rings for at most 3 minutes and lasts at most 2 hours; neither is
   configurable.
 
@@ -455,6 +473,11 @@ cargo nextest run -p adk-realtime --features livekit-sip,scripted --test telepho
 | `an_outbound_call_carries_the_trunk_and_is_never_retried` | The outbound body carries the trunk and destination; a `502` is one request; invalid trunks are refused before sending |
 | `a_freeze_hangs_up_a_live_call` | A kill-switch freeze hangs up a GPT-Live call through `hang_up_on_freeze` |
 | `dtmf_and_call_progress_travel_on_the_sideband` | One `transport.dtmf.send` per tone, and the five `transport.*` events as `CallProgress` |
+| `an_outbound_call_without_a_readable_session_is_hung_up` | The outbound session is read from `id` or `session_id` too; a reply naming none hangs up the session ID it carries |
+| `dtmf_keys_are_read_from_known_fields_or_surfaced_whole` | DTMF keys in another known field are read; keys in an unknown field reach the application as `LiveEvent::Unread` |
+| `a_dtmf_sequence_that_fails_part_way_names_the_tones_sent` | A failure mid-sequence reports the event IDs of the tones sent |
+| `a_refused_hang_up_after_a_freeze_is_retried_until_it_succeeds` | `hang_up_on_freeze` retries a refused hang-up with backoff |
+| `a_sideband_that_drops_twice_bills_as_an_uninterrupted_call` | A sideband meter survives drops: the same bill as one uninterrupted attach, nothing billed at a drop |
 
 ## See also
 

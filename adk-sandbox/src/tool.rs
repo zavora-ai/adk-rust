@@ -185,6 +185,10 @@ impl adk_core::Tool for SandboxTool {
         REQUIRED_SCOPES
     }
 
+    fn effect_class(&self) -> adk_core::EffectClass {
+        adk_core::EffectClass::Execute
+    }
+
     fn parameters_schema(&self) -> Option<Value> {
         Some(json!({
             "type": "object",
@@ -463,6 +467,12 @@ mod tests {
     fn test_required_scopes() {
         let tool = SandboxTool::new(Arc::new(MockBackend::success("", 0)));
         assert_eq!(tool.required_scopes(), &["code:execute"]);
+    }
+
+    #[test]
+    fn sandbox_exec_reports_the_execute_effect_class() {
+        let tool = SandboxTool::new(Arc::new(MockBackend::success("", 0)));
+        assert_eq!(tool.effect_class(), adk_core::EffectClass::Execute);
     }
 
     #[test]

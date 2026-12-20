@@ -229,6 +229,14 @@ impl Tool for AuditedLoadSkill {
         self.inner.effect_class()
     }
 
+    fn call_intent(&self, args: &serde_json::Value) -> adk_core::CallIntent {
+        self.inner.call_intent(args)
+    }
+
+    fn resource_lane(&self) -> Option<&str> {
+        self.inner.resource_lane()
+    }
+
     fn egress(&self, args: &serde_json::Value) -> adk_core::egress::ToolEgress {
         self.inner.egress(args)
     }
@@ -316,6 +324,16 @@ pub(crate) fn wire(root: &Path, config: &SkillsConfig) -> Result<SkillsWiring> {
 mod tests {
     use super::*;
     use adk_core::{ToolContext, ToolEffect, ToolOrigin};
+
+    #[test]
+    fn the_audited_load_skill_forwards_call_intent_and_resource_lane() {
+        let audited = AuditedLoadSkill {
+            inner: crate::wrapper_conformance::sentinel(),
+            index: Arc::new(SkillIndex::new(Vec::new())),
+            root: PathBuf::new(),
+        };
+        crate::wrapper_conformance::assert_forwards_governance("AuditedLoadSkill", &audited);
+    }
 
     /// `load_skill` as the skill toolset declares it: its own declaration and annotations.
     #[derive(Debug)]

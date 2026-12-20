@@ -177,6 +177,14 @@ impl Tool for LocalOnlyTool {
         self.inner.effect_class()
     }
 
+    fn call_intent(&self, args: &serde_json::Value) -> adk_core::CallIntent {
+        self.inner.call_intent(args)
+    }
+
+    fn resource_lane(&self) -> Option<&str> {
+        self.inner.resource_lane()
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         self.inner.is_concurrency_safe()
     }
@@ -1540,5 +1548,57 @@ impl Agent for Verifier {
             .map_err(|err| AdkError::agent(format!("the opinion could not be encoded: {err}")))?;
         let event = text_event(ctx.as_ref(), &self.name, text);
         Ok(Box::pin(futures::stream::iter([Ok(event)])))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adk_core::{CallIntent, EffectClass};
+
+    /// A local tool that declares an effect, a hidden argument and a lane.
+    struct Declaring;
+
+    #[async_trait]
+    impl Tool for Declaring {
+        fn name(&self) -> &str {
+            "crop"
+        }
+
+        fn description(&self) -> &str {
+            "crops a frame"
+        }
+
+        fn effect_class(&self) -> EffectClass {
+            EffectClass::WriteLocal
+        }
+
+        fn call_intent(&self, args: &Value) -> CallIntent {
+            let declared = args["effect"].as_str().and_then(|name| name.parse().ok());
+            CallIntent::default()
+                .with_declared_effect(declared)
+                .unmade("`force` is set by a person")
+        }
+
+        fn resource_lane(&self) -> Option<&str> {
+            Some("camera")
+        }
+
+        async fn execute(
+            &self,
+            _ctx: Arc<dyn ToolContext>,
+            _args: Value,
+        ) -> adk_core::Result<Value> {
+            Ok(Value::Null)
+        }
+    }
+
+    #[test]
+    fn a_local_only_tool_forwards_call_intent_and_resource_lane() {
+        let guarded = LocalOnlyTool::new(Arc::new(Declaring), "perceiver");
+        let args = json!({ "effect": "send_external", "force": true });
+        assert_eq!(guarded.effect_class(), EffectClass::WriteLocal);
+        assert_eq!(guarded.call_intent(&args), Declaring.call_intent(&args));
+        assert_eq!(guarded.resource_lane(), Some("camera"));
     }
 }

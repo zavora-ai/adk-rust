@@ -1450,6 +1450,15 @@ impl adk_core::InvocationContext for GraphInvocationContext {
         self.parent.as_ref().map(|parent| parent.request_metadata()).unwrap_or_default()
     }
 
+    // A node's agent queues on the caller's lanes, so its desktop call and the caller's take
+    // the same registry.
+    fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
+        match &self.parent {
+            Some(parent) => parent.resource_lanes(),
+            None => adk_core::LaneRegistry::shared(),
+        }
+    }
+
     async fn get_secret(&self, name: &str) -> adk_core::Result<Option<String>> {
         match &self.parent {
             Some(parent) => parent.get_secret(name).await,

@@ -9,8 +9,8 @@
 //! it, and `Runner::interrupt` could not reach the agent at all.
 
 use adk_core::{
-    Agent, Content, EventStream, InvocationContext, Part, Result, RunConfig, SecretRequest,
-    Session, State,
+    Agent, Content, EventStream, InvocationContext, LaneRegistry, Part, ResourceLanes, Result,
+    RunConfig, SecretRequest, Session, State,
 };
 use adk_graph::edge::{END, START};
 use adk_graph::graph::StateGraph;
@@ -32,6 +32,14 @@ struct Observed {
     cancelled: bool,
     has_memory: bool,
     authenticated: bool,
+    /// Whether the agent's lanes are the caller's registry.
+    caller_lanes: bool,
+}
+
+/// The caller's lane registry, distinct from the process-wide one.
+fn caller_lanes() -> Arc<dyn ResourceLanes> {
+    static LANES: std::sync::OnceLock<Arc<LaneRegistry>> = std::sync::OnceLock::new();
+    LANES.get_or_init(|| Arc::new(LaneRegistry::new())).clone()
 }
 
 /// An agent that records the capabilities of the context it runs under.
@@ -64,6 +72,10 @@ impl Agent for ObservingAgent {
             cancelled: ctx.is_cancelled(),
             has_memory: ctx.memory().is_some(),
             authenticated: ctx.is_authenticated(),
+            caller_lanes: std::ptr::addr_eq(
+                Arc::as_ptr(&ctx.resource_lanes()),
+                Arc::as_ptr(&caller_lanes()),
+            ),
         };
         *self.observed.lock().unwrap() = Some(observed);
         Ok(Box::pin(futures::stream::empty()))
@@ -196,6 +208,9 @@ impl InvocationContext for SentinelContext {
     fn request_metadata(&self) -> HashMap<String, Value> {
         HashMap::from([("tenant".to_string(), json!("acme"))])
     }
+    fn resource_lanes(&self) -> Arc<dyn ResourceLanes> {
+        caller_lanes()
+    }
     async fn get_secret(&self, _name: &str) -> Result<Option<String>> {
         Ok(Some("sentinel-secret".to_string()))
     }
@@ -258,6 +273,15 @@ async fn a_graph_run_preserves_the_callers_identity_and_services() {
 }
 
 #[tokio::test]
+async fn a_node_agent_queues_on_the_callers_resource_lanes() {
+    let observed = run_in_graph(Some(Arc::new(SentinelContext::new(false)))).await;
+    assert!(
+        observed.caller_lanes,
+        "a desktop call inside a graph node took another registry than the caller's"
+    );
+}
+
+#[tokio::test]
 async fn cancellation_reaches_an_agent_inside_a_graph() {
     let observed = run_in_graph(Some(Arc::new(SentinelContext::new(true)))).await;
     assert!(
@@ -288,4 +312,5 @@ async fn standalone_execution_still_works_without_a_parent() {
     assert!(!observed.has_memory);
     assert!(!observed.cancelled);
     assert!(!observed.authenticated);
+    assert!(!observed.caller_lanes);
 }

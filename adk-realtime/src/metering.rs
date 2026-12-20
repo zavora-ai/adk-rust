@@ -337,6 +337,25 @@ impl DurationPricing {
         Self::per_minute(0.05, 0.02).with_video_per_minute(0.02)
     }
 
+    /// GPT-Live's published prices for `model`: [`gpt_live`](Self::gpt_live), without the
+    /// video price on `gpt-live-1` and `gpt-live-1.1`, which take no video. A model this
+    /// version does not know is priced with video, the dearer case.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_realtime::metering::DurationPricing;
+    ///
+    /// assert_eq!(DurationPricing::gpt_live_for("gpt-live-1.2"), DurationPricing::gpt_live());
+    /// assert_eq!(DurationPricing::gpt_live_for("gpt-live-1.1").video_per_minute_usd, 0.0);
+    /// ```
+    pub fn gpt_live_for(model: &str) -> Self {
+        let without_video = ["gpt-live-1", "gpt-live-1.1"].iter().any(|base| {
+            model == *base || model.strip_prefix(base).is_some_and(|rest| rest.starts_with('-'))
+        });
+        if without_video { Self::per_minute(0.05, 0.02) } else { Self::gpt_live() }
+    }
+
     /// The cost of `usage` in micro-USD: every kind of time priced per millisecond, summed,
     /// and rounded up once, so the cost of a total equals the sum of the costs committed on
     /// the way to it when each is taken as a difference of totals.

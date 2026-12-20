@@ -611,23 +611,36 @@ when it is not `completed`, or when no declared tool runs it. A call names the t
 `Tool::name`, so a tool that runs calls declares itself with `is_builtin()` false; the `adk-tool`
 wrappers (`OpenAIShellTool`, `OpenAIApplyPatchTool`, ...) are built-in declarations and run
 nothing.
-`adk_computer_use::OpenAIComputerTool` (feature `openai-computer`) runs `computer_call`s over a
-`ComputerActuator`, each action on the governed path; see
+
+When the request also declares the members of the computer tool — tools whose declaration
+carries `x-adk-openai-computer-member`, as `adk_computer_use::OpenAIComputerTool` (feature
+`openai-computer`) offers them — a `computer_call` `C` becomes several calls, so each action
+takes the governed path on its own. The members are not sent to the API; the computer tool's
+declaration stands for them. See
 [OpenAI's computer tool](../computer-use/toolsets.md#openais-computer-tool).
+
+| Call ID | Tool | Arguments |
+|---------|------|-----------|
+| `C` | the declared computer tool | `actions`, and `pending_safety_checks` when there are any |
+| `C/0`, `C/1`, ... | the member whose `actions` name the action: `type/button`, else `type`, else `*` | the action |
+| `C/screen` | the member marked `{"screen": true}` | `{}` |
+
+Their answers fold into the one `computer_call_output` the call takes, sent at the last of
+them; the others are left out of the request.
 
 | Answer | Read from the tool's result |
 |--------|-----------------------------|
 | `shell_call_output` | an `output` array as given; else `stdout`, `stderr`, `exit_code` and `timed_out`; else the result as `stdout` (as `stderr` with exit code 1 for a refused, unmade or failed call). `max_output_length` is echoed from the call |
 | `apply_patch_call_output` | `status` (`completed` or `failed`, else from the call's outcome; `failed` for a refused or unmade call) and `output` (else the result text) |
-| `computer_call_output` | an `output` screenshot object as given; else the first image in `inline_data` (as a data URL) or `file_data` (a `file-` ID or URL); for a refused, unmade or not-run call, else the last screenshot an earlier computer call was answered with. `acknowledged_safety_checks` is sent when the call ran and the result carries it, limited to the IDs in the call's `pending_safety_checks` |
+| `computer_call_output` | an `output` screenshot object as given; else the first image in `inline_data` (as a data URL) or `file_data` (a `file-` ID or URL) — of the latest answer of the call and its actions that carries one, else of the previous computer call's answer. `acknowledged_safety_checks` is sent only when the answer to the call itself carries it and ran — not refused, not run, failed, unmade or held — limited to the IDs in the call's `pending_safety_checks` |
 | `custom_tool_call_output` | the result text |
 | `tool_search_output` | `tools` |
 | `mcp_approval_response` | `approve: true` when the call was authorized; `approve: false` with the refusal as `reason` otherwise, and when the request's `arguments` are not valid JSON |
 
-A `caller` on the call item is echoed on its answer. A call held for a decision is left
-unanswered until a later run decides it. A computer call refused before any screenshot exists
-is left out of the request, and a user message states that it was not run and why. A computer
-call that ran and was answered without a screenshot is refused before sending with
+A `caller` on the call item is echoed on its answer. A call held for a decision — a computer
+call when the call or any of its actions is held — is left unanswered until a later run
+decides it. A computer call whose answers carry no screenshot, with no earlier computer call
+answered with one, is refused before sending with
 `model.openai_responses.computer_screenshot_required`.
 
 ```rust

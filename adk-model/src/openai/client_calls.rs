@@ -18,6 +18,19 @@
 //! declared tool is left as the item alone. In a request's history the function call is left
 //! out, since the item replays in its place, and the function response becomes the item's
 //! answer ([`Replay`]).
+//!
+//! When the request also declares the members of the computer tool ([`COMPUTER_MEMBER_KEY`]),
+//! a `computer_call` `C` becomes several calls, so the agent governs each action on its own:
+//!
+//! | Call ID | Tool | Arguments |
+//! |---------|------|-----------|
+//! | `C` | the declared computer tool | as above |
+//! | `C/0`, `C/1`, ... | the member that performs each action | the action |
+//! | `C/screen` | the member that captures the screen | `{}` |
+//!
+//! Their answers fold into the one `computer_call_output` the call takes: the latest
+//! screenshot among them, else the latest an earlier computer call was answered with, and the
+//! `acknowledged_safety_checks` the answer to `C` carries.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -26,6 +39,12 @@ use adk_core::{AdkError, Content, LlmRequest, LlmResponse, OpaqueItem, Part, Too
 use serde_json::{Value, json};
 
 use crate::attachment;
+
+/// Declaration key of a tool that performs a `computer_call`'s actions on calls of its own:
+/// `{"actions": [...]}` names the actions a member performs, each as `type/button`, `type`, or
+/// `*` for any action no other member names, and `{"screen": true}` marks the tool that
+/// captures the screen the call is answered with.
+pub(super) const COMPUTER_MEMBER_KEY: &str = "x-adk-openai-computer-member";
 
 /// The argument that marks a call as a provider's request to approve a call it runs itself.
 ///
@@ -163,32 +182,111 @@ fn native_item(part: &Part) -> Option<Value> {
     }
 }
 
-/// The request's tools with a native OpenAI declaration: the tool's name and the declaration.
-pub(super) struct ClientTools(Vec<(String, Value)>);
+/// The request's tools with a native OpenAI declaration (the tool's name and the
+/// declaration), and the members of its computer tool.
+pub(super) struct ClientTools {
+    native: Vec<(String, Value)>,
+    computer: ComputerMembers,
+}
+
+/// The tools that perform a `computer_call`'s actions on calls of their own.
+#[derive(Default)]
+struct ComputerMembers {
+    /// The tool that performs each action key, in declaration order.
+    actions: Vec<(String, String)>,
+    /// The tool that captures the closing screen.
+    screen: Option<String>,
+}
+
+impl ComputerMembers {
+    fn of(request: &LlmRequest) -> Self {
+        let mut members = Self::default();
+        for (name, declaration) in &request.tools {
+            let Some(marker) = declaration.get(COMPUTER_MEMBER_KEY) else { continue };
+            if marker.get("screen").and_then(Value::as_bool) == Some(true) {
+                members.screen = Some(name.clone());
+            }
+            for key in marker.get("actions").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(key) = key.as_str() {
+                    members.actions.push((key.to_owned(), name.clone()));
+                }
+            }
+        }
+        members
+    }
+
+    /// The member that performs `action`: by `type/button`, then `type`, then `*`.
+    fn member(&self, action: &Value) -> Option<&str> {
+        let kind = action.get("type").and_then(Value::as_str).unwrap_or_default();
+        let performs = |key: &str| {
+            self.actions.iter().find(|(action, _)| action == key).map(|(_, name)| name.as_str())
+        };
+        action
+            .get("button")
+            .and_then(Value::as_str)
+            .and_then(|button| performs(&format!("{kind}/{button}")))
+            .or_else(|| performs(kind))
+            .or_else(|| performs("*"))
+    }
+
+    /// The calls a `computer_call` `id` with `args` becomes after the call to the computer
+    /// tool, or `None` when the members do not cover it.
+    fn expand(&self, id: &str, args: &Value) -> Option<Vec<Part>> {
+        let screen = self.screen.as_ref()?;
+        let actions = args.get("actions")?.as_array()?;
+        let mut calls = actions
+            .iter()
+            .enumerate()
+            .map(|(index, action)| {
+                Some(Part::FunctionCall {
+                    name: self.member(action)?.to_owned(),
+                    args: action.clone(),
+                    id: Some(format!("{id}/{index}")),
+                    thought_signature: None,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        calls.push(Part::FunctionCall {
+            name: screen.clone(),
+            args: json!({}),
+            id: Some(format!("{id}/screen")),
+            thought_signature: None,
+        });
+        Some(calls)
+    }
+}
+
+/// Whether `declaration` is a member of the computer tool, which the computer tool's own
+/// declaration stands for on the wire.
+pub(super) fn is_computer_member(declaration: &Value) -> bool {
+    declaration.get(COMPUTER_MEMBER_KEY).is_some()
+}
 
 impl ClientTools {
     pub(super) fn of(request: &LlmRequest) -> Self {
-        Self(
-            request
+        Self {
+            native: request
                 .tools
                 .iter()
                 .filter_map(|(name, declaration)| {
                     Some((name.clone(), declaration.get("x-adk-openai-tool")?.clone()))
                 })
                 .collect(),
-        )
+            computer: ComputerMembers::of(request),
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.native.is_empty()
     }
 
     /// Adds a `Part::FunctionCall` after each item of `response` the client runs: with the
     /// item's answer ID, the arguments the module table lists, and the name of the declared
-    /// tool that runs it. A call the response also answers ran on the provider; a call not
-    /// yet `completed`, or without a declared tool, gets none.
+    /// tool that runs it, followed by one call per action of a `computer_call` when the
+    /// computer tool's members are declared. A call the response also answers ran on the
+    /// provider; a call not yet `completed`, or without a declared tool, gets none.
     pub(super) fn expose(&self, response: &mut LlmResponse) {
-        if self.0.is_empty() || response.partial {
+        if self.native.is_empty() || response.partial {
             return;
         }
         let Some(content) = response.content.as_mut() else { return };
@@ -198,36 +296,42 @@ impl ClientTools {
             .flatten()
             .filter_map(|item| Some((item.get("type")?.as_str()?, item.get("call_id")?.as_str()?)))
             .collect();
-        let calls: Vec<Option<Part>> = items
+        let calls: Vec<Vec<Part>> = items
             .iter()
             .map(|item| {
-                let item = item.as_ref()?;
-                let kind = Kind::of(item)?;
-                let id = kind.answer_id(item)?;
+                let Some(item) = item.as_ref() else { return Vec::new() };
+                let Some(kind) = Kind::of(item) else { return Vec::new() };
+                let Some(id) = kind.answer_id(item) else { return Vec::new() };
                 // The model may still be producing a call; only a finished one runs.
                 if item.get("status").and_then(Value::as_str).is_some_and(|s| s != "completed")
                     || answered.contains(&(kind.output_type(), id))
                 {
-                    return None;
+                    return Vec::new();
                 }
                 let Some((name, _)) =
-                    self.0.iter().find(|(name, native)| kind.declared_by(native, name, item))
+                    self.native.iter().find(|(name, native)| kind.declared_by(native, name, item))
                 else {
                     tracing::debug!(
                         item.kind = kind.output_type(),
                         "no declared tool runs the client call; it is left unanswered"
                     );
-                    return None;
+                    return Vec::new();
                 };
-                Some(Part::FunctionCall {
+                let args = kind.arguments(item);
+                let actions = match kind {
+                    Kind::Computer => self.computer.expand(id, &args).unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let call = Part::FunctionCall {
                     name: name.clone(),
-                    args: kind.arguments(item),
+                    args,
                     id: Some(id.to_owned()),
                     thought_signature: None,
-                })
+                };
+                std::iter::once(call).chain(actions).collect()
             })
             .collect();
-        if calls.iter().all(Option::is_none) {
+        if calls.iter().all(Vec::is_empty) {
             return;
         }
         let parts = std::mem::take(&mut content.parts);
@@ -244,23 +348,22 @@ impl ClientTools {
 #[derive(Default)]
 pub(super) struct Replay {
     calls: HashSet<String>,
+    /// The computer calls, whose actions' calls are `C/0`, `C/1`, ... and `C/screen`.
+    computer: HashSet<String>,
     /// The answer item by call ID; `None` leaves a response out, as for an approval still
     /// waiting for a decision.
     answers: HashMap<String, Option<Value>>,
-    /// Computer calls that did not run before any screenshot existed: the item is left out and
-    /// the answer is a message saying why.
-    dropped: HashSet<String>,
 }
 
 impl Replay {
-    /// Reads the client calls of `contents`, and returns them with `contents` less the media
-    /// of their answers, which the answer items carry.
+    /// Reads the client calls of `contents`, and returns them with `contents` less what their
+    /// answer items stand for: each call's answer is its last function response, without its
+    /// media, which the answer item carries, and the call's other responses are left out.
     ///
     /// # Errors
     ///
-    /// `model.openai_responses.computer_screenshot_required` when a computer call that ran
-    /// is answered with no screenshot, or one that did not run has neither a screenshot nor an
-    /// earlier one to repeat.
+    /// `model.openai_responses.computer_screenshot_required` when neither the answers to a
+    /// computer call nor the answer to an earlier one carry a screenshot.
     pub(super) fn of(contents: &[Content]) -> Result<(Self, Cow<'_, [Content]>), AdkError> {
         let mut calls = HashMap::new();
         for content in contents.iter().filter(|c| matches!(c.role.as_str(), "model" | "assistant"))
@@ -276,52 +379,73 @@ impl Replay {
         if calls.is_empty() {
             return Ok((Self::default(), Cow::Borrowed(contents)));
         }
+        let computer: HashSet<String> = calls
+            .iter()
+            .filter(|(_, (kind, _))| *kind == Kind::Computer)
+            .map(|(id, _)| id.clone())
+            .collect();
+        // Each call's responses, by position, in the order the calls were first answered.
+        let mut groups: Vec<(&str, Vec<(usize, usize)>)> = Vec::new();
+        for (index, content) in contents.iter().enumerate() {
+            for (position, part) in content.parts.iter().enumerate() {
+                let Part::FunctionResponse { id: Some(id), .. } = part else { continue };
+                let Some(root) = root_of(&calls, &computer, id) else { continue };
+                match groups.iter_mut().find(|(call, _)| *call == root) {
+                    Some((_, responses)) => responses.push((index, position)),
+                    None => groups.push((root, vec![(index, position)])),
+                }
+            }
+        }
         let mut answers = HashMap::new();
-        let mut dropped = HashSet::new();
-        // The screen as the last answered computer call left it, for a call that did not run.
-        let mut screen: Option<Value> = None;
-        for part in contents.iter().flat_map(|content| &content.parts) {
-            if let Part::FunctionResponse { id: Some(id), .. } = part
-                && let Some((kind, item)) = calls.get(id)
-            {
-                let answered = answer(*kind, id, item, part, screen.as_ref())?;
-                if answered.as_ref().is_some_and(|answer| answer["type"] == "message") {
-                    dropped.insert(id.clone());
-                }
-                if let Some(output) = answered
-                    .as_ref()
-                    .filter(|answer| answer["type"] == "computer_call_output")
-                    .map(|answer| answer["output"].clone())
-                {
-                    screen = Some(output);
-                }
-                answers.insert(id.clone(), answered);
-            }
+        let mut carriers = HashSet::new();
+        let mut last_screen: Option<Value> = None;
+        for (root, responses) in &groups {
+            let (kind, item) = &calls[*root];
+            let parts: Vec<&Part> = responses
+                .iter()
+                .map(|(index, position)| &contents[*index].parts[*position])
+                .collect();
+            let Some(last) = parts.last() else { continue };
+            let Part::FunctionResponse { id: Some(id), .. } = last else { continue };
+            let answer = match kind {
+                Kind::Computer => computer_answer(root, item, &parts, last_screen.as_ref())?.map(
+                    |(answer, screen)| {
+                        last_screen = Some(screen);
+                        answer
+                    },
+                ),
+                _ => answer(*kind, root, item, last)?,
+            };
+            answers.insert(id.clone(), answer);
+            carriers.extend(responses.last().copied());
         }
+        let answered: HashSet<(usize, usize)> =
+            groups.iter().flat_map(|(_, responses)| responses.iter().copied()).collect();
         let mut stripped = contents.to_vec();
-        for part in stripped.iter_mut().flat_map(|content| &mut content.parts) {
-            if let Part::FunctionResponse { id: Some(id), function_response, .. } = part
-                && answers.contains_key(id.as_str())
-            {
-                function_response.inline_data.clear();
-                function_response.file_data.clear();
-            }
+        for (index, content) in stripped.iter_mut().enumerate() {
+            let mut position = 0;
+            content.parts.retain_mut(|part| {
+                let at = (index, position);
+                position += 1;
+                if !answered.contains(&at) {
+                    return true;
+                }
+                if let Part::FunctionResponse { function_response, .. } = part {
+                    function_response.inline_data.clear();
+                    function_response.file_data.clear();
+                }
+                carriers.contains(&at)
+            });
         }
-        Ok((Self { calls: calls.into_keys().collect(), answers, dropped }, Cow::Owned(stripped)))
-    }
-
-    /// Whether `part` is the item of a computer call that is left out of the request, its
-    /// answer sent as a message instead.
-    pub(super) fn drops(&self, part: &Part) -> bool {
-        native_item(part).is_some_and(|item| {
-            Kind::of(&item) == Some(Kind::Computer)
-                && Kind::Computer.answer_id(&item).is_some_and(|id| self.dropped.contains(id))
-        })
+        Ok((Self { calls: calls.into_keys().collect(), computer, answers }, Cow::Owned(stripped)))
     }
 
     /// Whether the function call `id` stands for a client call, whose item replays instead.
     pub(super) fn replaces_call(&self, id: Option<&str>) -> bool {
-        id.is_some_and(|id| self.calls.contains(id))
+        id.is_some_and(|id| {
+            self.calls.contains(id)
+                || id.split_once('/').is_some_and(|(root, _)| self.computer.contains(root))
+        })
     }
 
     /// The answer the function response `id` becomes: `Some(None)` leaves it out, `None` sends
@@ -331,18 +455,144 @@ impl Replay {
     }
 }
 
-/// The answer item for the client call `item` of `kind`, from the function response `part`;
-/// `screen` is the last screenshot an earlier computer call was answered with.
+/// The client call a function response `id` answers: the call `id`, or the computer call an
+/// action's call `C/...` belongs to.
+fn root_of<'a>(
+    calls: &'a HashMap<String, (Kind, Value)>,
+    computer: &HashSet<String>,
+    id: &str,
+) -> Option<&'a str> {
+    let root = match calls.get_key_value(id) {
+        Some((root, _)) => root,
+        None => {
+            let (root, _) = id.split_once('/')?;
+            calls.get_key_value(root).filter(|(root, _)| computer.contains(*root))?.0
+        }
+    };
+    Some(root.as_str())
+}
+
+/// The screenshot a function response carries, as a `computer_screenshot`.
+fn screenshot_of(part: &Part) -> Option<Value> {
+    let Part::FunctionResponse { function_response, .. } = part else { return None };
+    let stated = function_response
+        .response
+        .get("output")
+        .filter(|output| output.get("type").and_then(Value::as_str) == Some("computer_screenshot"))
+        .cloned();
+    let inline = || {
+        function_response.inline_data.iter().find(|data| data.mime_type.starts_with("image/")).map(
+            |data| {
+                json!({
+                    "type": "computer_screenshot",
+                    "image_url": format!(
+                        "data:{};base64,{}",
+                        data.mime_type,
+                        attachment::encode_base64(&data.data)
+                    ),
+                })
+            },
+        )
+    };
+    let file = || {
+        function_response.file_data.iter().find(|file| file.mime_type.starts_with("image/")).map(
+            |file| {
+                let source =
+                    if file.file_uri.starts_with("file-") { "file_id" } else { "image_url" };
+                json!({ "type": "computer_screenshot", source: file.file_uri })
+            },
+        )
+    };
+    stated.or_else(inline).or_else(file)
+}
+
+/// The `computer_call_output` for the computer call `id` from the function responses that
+/// answer it and its actions, in order, with the screenshot it carries. The screenshot is the
+/// latest among them, else `earlier`, the one the previous computer call was answered with: a
+/// call or action that did not run left the screen as it was. `None` while the call or one of
+/// its actions is held for a decision, which a later run answers.
+fn computer_answer(
+    id: &str,
+    item: &Value,
+    responses: &[&Part],
+    earlier: Option<&Value>,
+) -> Result<Option<(Value, Value)>, AdkError> {
+    let mut latest: HashMap<&str, Option<ToolResultStatus>> = HashMap::new();
+    for part in responses {
+        if let Part::FunctionResponse { id: Some(call), .. } = part {
+            latest.insert(call.as_str(), part.tool_result_status());
+        }
+    }
+    if latest.values().any(|status| *status == Some(ToolResultStatus::Held)) {
+        return Ok(None);
+    }
+    let screenshot = responses
+        .iter()
+        .rev()
+        .find_map(|part| screenshot_of(part))
+        .or_else(|| earlier.cloned())
+        .ok_or_else(|| {
+            AdkError::new(
+                adk_core::ErrorComponent::Model,
+                adk_core::ErrorCategory::InvalidInput,
+                "model.openai_responses.computer_screenshot_required",
+                format!(
+                    "OpenAI answers computer call {id} only with a screenshot, and neither its \
+                     results nor an earlier computer call's answer carry one; return the \
+                     screen as an image in a result of the call"
+                ),
+            )
+            .with_provider("openai-responses")
+        })?;
+    let mut answer =
+        json!({ "type": "computer_call_output", "call_id": id, "output": screenshot.clone() });
+    // Only the executor knows whether a person approved the safety checks. An answer to the
+    // call that did not run acknowledges none, and a check the call did not ask about is
+    // never acknowledged.
+    let pending: Vec<&Value> = item
+        .get("pending_safety_checks")
+        .and_then(Value::as_array)
+        .map(|checks| checks.iter().filter_map(|check| check.get("id")).collect())
+        .unwrap_or_default();
+    let acknowledged: Vec<Value> = responses
+        .iter()
+        .rev()
+        .filter(|part| {
+            matches!(part, Part::FunctionResponse { id: Some(call), .. } if call == id)
+                && part.tool_result_status().is_none_or(|status| {
+                    !status.is_error()
+                        && !matches!(status, ToolResultStatus::Unmade | ToolResultStatus::Held)
+                })
+        })
+        .find_map(|part| match part {
+            Part::FunctionResponse { function_response, .. } => {
+                function_response.response.get("acknowledged_safety_checks")?.as_array()
+            }
+            _ => None,
+        })
+        .map(|checks| {
+            checks
+                .iter()
+                .filter(|check| check.get("id").is_some_and(|id| pending.contains(&id)))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if !acknowledged.is_empty() {
+        answer["acknowledged_safety_checks"] = Value::Array(acknowledged);
+    }
+    if let Some(caller) = item.get("caller").filter(|caller| !caller.is_null()) {
+        answer["caller"] = caller.clone();
+    }
+    Ok(Some((answer, screenshot)))
+}
+
+/// The answer item for the client call `item` of `kind`, from the function response `part`.
+/// A computer call's answer is [`computer_answer`].
 ///
 /// A held call is left unanswered until a later run decides it. An unmade call is answered as
 /// failed, so the model never reads a patch or command that did not run as one that did.
-fn answer(
-    kind: Kind,
-    id: &str,
-    item: &Value,
-    part: &Part,
-    screen: Option<&Value>,
-) -> Result<Option<Value>, AdkError> {
+fn answer(kind: Kind, id: &str, item: &Value, part: &Part) -> Result<Option<Value>, AdkError> {
     let Part::FunctionResponse { function_response, .. } = part else { return Ok(None) };
     let status = part.tool_result_status();
     if status == Some(ToolResultStatus::Held) {
@@ -350,10 +600,6 @@ fn answer(
     }
     let failed =
         status.is_some_and(|status| status.is_error() || status == ToolResultStatus::Unmade);
-    let not_run = matches!(
-        status,
-        Some(ToolResultStatus::Refused | ToolResultStatus::NotRun | ToolResultStatus::Unmade)
-    );
     let response = &function_response.response;
     let text = crate::tool_result::serialize_tool_result(response);
     // A refusal or failure explains itself in `error`.
@@ -412,92 +658,8 @@ fn answer(
             answer
         }
         Kind::Computer => {
-            let stated = response
-                .get("output")
-                .filter(|output| {
-                    output.get("type").and_then(Value::as_str) == Some("computer_screenshot")
-                })
-                .cloned();
-            let inline = || {
-                function_response
-                    .inline_data
-                    .iter()
-                    .find(|data| data.mime_type.starts_with("image/"))
-                    .map(|data| {
-                        json!({
-                            "type": "computer_screenshot",
-                            "image_url": format!(
-                                "data:{};base64,{}",
-                                data.mime_type,
-                                attachment::encode_base64(&data.data)
-                            ),
-                        })
-                    })
-            };
-            let file = || {
-                function_response
-                    .file_data
-                    .iter()
-                    .find(|file| file.mime_type.starts_with("image/"))
-                    .map(|file| {
-                        let source = if file.file_uri.starts_with("file-") {
-                            "file_id"
-                        } else {
-                            "image_url"
-                        };
-                        json!({ "type": "computer_screenshot", source: file.file_uri })
-                    })
-            };
-            // A call refused or not run left the screen as it was, so the last screenshot
-            // still shows it; with none to repeat, the call is left out and its refusal sent
-            // as text, since an output must carry a screenshot.
-            let unchanged = || screen.filter(|_| not_run).cloned();
-            let screenshot = stated.or_else(inline).or_else(file).or_else(unchanged);
-            if screenshot.is_none() && not_run {
-                return Ok(Some(json!({
-                    "type": "message", "role": "user", "content": [{
-                        "type": "input_text",
-                        "text": format!("The computer action {id} was not run: {message}"),
-                    }],
-                })));
-            }
-            let screenshot = screenshot.ok_or_else(|| {
-                AdkError::new(
-                    adk_core::ErrorComponent::Model,
-                    adk_core::ErrorCategory::InvalidInput,
-                    "model.openai_responses.computer_screenshot_required",
-                    format!(
-                        "OpenAI answers computer call {id} only with a screenshot, and its \
-                             result carries none; return the screen as an image in the tool's \
-                             result, also when an action is refused or not run"
-                    ),
-                )
-                .with_provider("openai-responses")
-            })?;
-            let mut answer =
-                json!({ "type": "computer_call_output", "call_id": id, "output": screenshot });
-            // Only a call that ran acknowledges checks, and only ones the call asked about.
-            let pending: Vec<&Value> = item
-                .get("pending_safety_checks")
-                .and_then(Value::as_array)
-                .map(|checks| checks.iter().filter_map(|check| check.get("id")).collect())
-                .unwrap_or_default();
-            let acknowledged: Vec<Value> = response
-                .get("acknowledged_safety_checks")
-                .and_then(Value::as_array)
-                .filter(|_| !not_run)
-                .map(|checks| {
-                    checks
-                        .iter()
-                        .filter(|check| check.get("id").is_some_and(|id| pending.contains(&id)))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !acknowledged.is_empty() {
-                answer["acknowledged_safety_checks"] = Value::Array(acknowledged);
-            }
-            answer
+            return computer_answer(id, item, &[part], None)
+                .map(|answer| answer.map(|(answer, _)| answer));
         }
         Kind::Custom => json!({ "type": "custom_tool_call_output", "call_id": id, "output": text }),
         Kind::ToolSearch => {
@@ -754,9 +916,15 @@ mod tests {
                 "acknowledged_safety_checks": [{"id": "sc_1"}],
                 "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,AQID"}}))
         );
-        // A call that ran must return the screen.
-        let unscreened = replay_answer(
+        let refused = replay_answer(
             computer.clone(),
+            function_response("call_cu", json!({"error": "no"}), Some(ToolResultStatus::Refused)),
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, "model.openai_responses.computer_screenshot_required");
+        // A call that ran must return the screen too.
+        let unscreened = replay_answer(
+            computer,
             function_response(
                 "call_cu",
                 json!({"error": "crashed"}),
@@ -765,20 +933,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(unscreened.code, "model.openai_responses.computer_screenshot_required");
-        // One refused before any screenshot existed is answered as text.
-        assert_eq!(
-            replay_answer(
-                computer,
-                function_response(
-                    "call_cu",
-                    json!({"error": "no"}),
-                    Some(ToolResultStatus::Refused)
-                ),
-            )
-            .unwrap(),
-            Some(json!({"type": "message", "role": "user", "content": [{"type": "input_text",
-                "text": "The computer action call_cu was not run: no"}]}))
-        );
 
         let custom = json!({"type": "custom_tool_call", "call_id": "call_ct", "name": "run_sql", "input": "x"});
         assert_eq!(
@@ -810,6 +964,20 @@ mod tests {
             let held = function_response(&id, note.clone(), Some(ToolResultStatus::Held));
             assert_eq!(replay_answer(item, held).unwrap(), None);
         }
+        // A held computer call is left unanswered too, whether it or one of its actions waits.
+        let computer = json!({"type": "computer_call", "call_id": "call_cu", "actions": []});
+        let held = function_response("call_cu", note.clone(), Some(ToolResultStatus::Held));
+        assert_eq!(replay_answer(computer.clone(), held).unwrap(), None);
+        let contents = function_contents(
+            computer,
+            vec![
+                function_response("call_cu/0", note, Some(ToolResultStatus::Held)),
+                image_response("call_cu/screen"),
+            ],
+        );
+        let (replay, _) = Replay::of(&contents).unwrap();
+        assert_eq!(replay.answer(Some("call_cu/screen")), Some(None));
+
         let unmade = |id: &str| {
             function_response(
                 id,
@@ -861,7 +1029,7 @@ mod tests {
         assert_eq!(
             replay.answer(Some("call_2")).unwrap().cloned(),
             Some(json!({"type": "computer_call_output", "call_id": "call_2",
-                "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,AQID"}}))
+                "output": {"type": "computer_screenshot", "image_url": SCREEN}}))
         );
     }
 
@@ -916,6 +1084,182 @@ mod tests {
             )
             .unwrap(),
             None
+        );
+    }
+
+    fn computer_request() -> LlmRequest {
+        let mut request = request_with(&[("computer", json!({ "type": "computer" }))]);
+        for (name, marker) in [
+            ("computer.left_click", json!({"actions": ["click/left", "click"]})),
+            ("computer.type", json!({"actions": ["type"]})),
+            ("computer.unsupported_action", json!({"actions": ["*"]})),
+            ("computer.capture_screen", json!({"screen": true})),
+        ] {
+            request
+                .tools
+                .insert(name.to_string(), json!({ "name": name, COMPUTER_MEMBER_KEY: marker }));
+        }
+        request
+    }
+
+    #[test]
+    fn a_computer_call_becomes_one_call_per_action_when_its_members_are_declared() {
+        let checks = json!([{"id": "sc_1", "code": "malicious_instructions"}]);
+        let actions = json!([
+            {"type": "click", "button": "left", "x": 1, "y": 2},
+            {"type": "click", "x": 3, "y": 4},
+            {"type": "type", "text": "hi"},
+            {"type": "zoom"},
+        ]);
+        let mut response = model_turn(vec![json!({"type": "computer_call", "call_id": "call_cu",
+            "status": "completed", "pending_safety_checks": checks, "actions": actions})]);
+        ClientTools::of(&computer_request()).expose(&mut response);
+
+        assert_eq!(
+            calls(&response),
+            vec![
+                (
+                    "computer".into(),
+                    json!({"actions": actions, "pending_safety_checks": checks}),
+                    "call_cu".into()
+                ),
+                ("computer.left_click".into(), actions[0].clone(), "call_cu/0".into()),
+                ("computer.left_click".into(), actions[1].clone(), "call_cu/1".into()),
+                ("computer.type".into(), actions[2].clone(), "call_cu/2".into()),
+                ("computer.unsupported_action".into(), actions[3].clone(), "call_cu/3".into()),
+                ("computer.capture_screen".into(), json!({}), "call_cu/screen".into()),
+            ]
+        );
+    }
+
+    fn function_contents(item: Value, responses: Vec<Part>) -> Vec<Content> {
+        let kind = item["type"].as_str().unwrap().to_owned();
+        let mut contents = vec![Content {
+            role: "model".into(),
+            parts: vec![OpaqueItem::new("openai", kind, item).to_part()],
+        }];
+        contents.extend(
+            responses
+                .into_iter()
+                .map(|part| Content { role: "function".into(), parts: vec![part] }),
+        );
+        contents
+    }
+
+    fn image_response(id: &str) -> Part {
+        function_response(
+            id,
+            json!({"response": "Screenshot captured.",
+                "inline_data": [{"mime_type": "image/png", "data": [1, 2, 3]}]}),
+            None,
+        )
+    }
+
+    fn left(contents: &[Content]) -> Vec<String> {
+        contents
+            .iter()
+            .flat_map(|content| &content.parts)
+            .filter_map(|part| match part {
+                Part::FunctionResponse { id, .. } => id.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const SCREEN: &str = "data:image/png;base64,AQID";
+
+    #[test]
+    fn the_answers_to_a_computer_calls_actions_fold_into_one_output() {
+        let checks = json!([{"id": "sc_1", "code": "malicious_instructions"}]);
+        let contents = function_contents(
+            json!({"type": "computer_call", "call_id": "call_cu", "actions": [],
+                "pending_safety_checks": checks}),
+            vec![
+                function_response("call_cu", json!({"acknowledged_safety_checks": checks}), None),
+                function_response("call_cu/0", json!("OK"), Some(ToolResultStatus::Succeeded)),
+                function_response(
+                    "call_cu/1",
+                    json!({"error": "shortcuts need a supervisor"}),
+                    Some(ToolResultStatus::Refused),
+                ),
+                function_response(
+                    "call_cu/2",
+                    json!("Not executed: an earlier computer action in this turn failed."),
+                    Some(ToolResultStatus::NotRun),
+                ),
+                image_response("call_cu/screen"),
+            ],
+        );
+        let (replay, stripped) = Replay::of(&contents).unwrap();
+
+        // One answer, at the last response; the rest of the call's responses are left out.
+        assert_eq!(left(&stripped), vec!["call_cu/screen".to_string()]);
+        assert_eq!(
+            replay.answer(Some("call_cu/screen")),
+            Some(Some(&json!({"type": "computer_call_output", "call_id": "call_cu",
+                "acknowledged_safety_checks": checks,
+                "output": {"type": "computer_screenshot", "image_url": SCREEN}})))
+        );
+        for call in ["call_cu", "call_cu/0", "call_cu/3", "call_cu/screen"] {
+            assert!(replay.replaces_call(Some(call)), "{call}");
+        }
+        assert!(!replay.replaces_call(Some("call_other/0")));
+    }
+
+    #[test]
+    fn a_computer_call_answered_without_a_screenshot_takes_the_previous_one() {
+        let mut contents = function_contents(
+            json!({"type": "computer_call", "call_id": "call_1", "actions": []}),
+            vec![image_response("call_1/screen")],
+        );
+        // The kill switch refused every call of the second computer call, the capture too.
+        contents.extend(function_contents(
+            json!({"type": "computer_call", "call_id": "call_2", "actions": []}),
+            vec![
+                function_response(
+                    "call_2",
+                    json!({"error": "frozen"}),
+                    Some(ToolResultStatus::NotRun),
+                ),
+                function_response(
+                    "call_2/screen",
+                    json!({"error": "frozen"}),
+                    Some(ToolResultStatus::NotRun),
+                ),
+            ],
+        ));
+        let (replay, _) = Replay::of(&contents).unwrap();
+        assert_eq!(
+            replay.answer(Some("call_2/screen")),
+            Some(Some(&json!({"type": "computer_call_output", "call_id": "call_2",
+                "output": {"type": "computer_screenshot", "image_url": SCREEN}})))
+        );
+
+        // With no screenshot anywhere in the history, OpenAI cannot be answered.
+        let refused = Replay::of(&contents[2..]).err().expect("no screenshot to answer with");
+        assert_eq!(refused.code, "model.openai_responses.computer_screenshot_required");
+    }
+
+    #[test]
+    fn a_resumed_action_is_answered_once() {
+        let contents = function_contents(
+            json!({"type": "computer_call", "call_id": "call_cu", "actions": []}),
+            vec![
+                function_response(
+                    "call_cu/0",
+                    json!({"status": "pending"}),
+                    Some(ToolResultStatus::Held),
+                ),
+                image_response("call_cu/screen"),
+                // A later run resumed the held action once a person approved it.
+                function_response("call_cu/0", json!("OK"), Some(ToolResultStatus::Succeeded)),
+            ],
+        );
+        let (replay, stripped) = Replay::of(&contents).unwrap();
+        assert_eq!(left(&stripped), vec!["call_cu/0".to_string()]);
+        assert_eq!(
+            replay.answer(Some("call_cu/0")).flatten().unwrap()["output"]["image_url"],
+            SCREEN
         );
     }
 }

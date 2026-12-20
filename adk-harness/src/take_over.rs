@@ -1342,6 +1342,14 @@ impl Tool for ScopedTool {
         self.inner.effect_class()
     }
 
+    fn call_intent(&self, args: &serde_json::Value) -> adk_core::CallIntent {
+        self.inner.call_intent(args)
+    }
+
+    fn resource_lane(&self) -> Option<&str> {
+        self.inner.resource_lane()
+    }
+
     fn egress(&self, args: &serde_json::Value) -> adk_core::egress::ToolEgress {
         self.inner.egress(args)
     }
@@ -1436,6 +1444,18 @@ impl Toolset for ScopedToolset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scoped_tool_forwards_call_intent_and_resource_lane() {
+        let timeout = Duration::from_secs(30);
+        let scoped = ScopedTool::wrap(crate::wrapper_conformance::sentinel(), timeout);
+        crate::wrapper_conformance::assert_forwards_governance("ScopedTool", scoped.as_ref());
+        let shell = ScopedTool::wrap_shell(crate::wrapper_conformance::sentinel(), timeout);
+        crate::wrapper_conformance::assert_forwards_governance(
+            "ScopedTool (shell)",
+            shell.as_ref(),
+        );
+    }
 
     fn secrets(values: &[&str]) -> Vec<Zeroizing<String>> {
         values.iter().map(|value| Zeroizing::new((*value).to_string())).collect()

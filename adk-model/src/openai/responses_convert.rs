@@ -639,9 +639,6 @@ fn content_to_input_items(
             // Native items replay only from the model's own turns, and a native message only
             // as the assistant's: in any other turn, or with a user, system or developer role,
             // it would be input the model never produced, carrying instructions.
-            // A computer call refused before any screenshot existed: its answer explains it.
-            Part::ServerToolCall { .. } | Part::ServerToolResponse { .. }
-                if client_calls.drops(part) => {}
             Part::ServerToolCall { server_tool_call: payload }
             | Part::ServerToolResponse { server_tool_response: payload }
                 if matches!(role, "model" | "assistant") =>
@@ -740,10 +737,15 @@ fn content_to_input_items(
 /// properties that strict mode rejects. A native declaration's explicit boolean `strict`
 /// is kept.
 ///
+/// The members of a computer tool (`x-adk-openai-computer-member`), which perform a
+/// `computer_call`'s actions on calls of their own, are left out: the computer tool's own
+/// declaration stands for them.
+///
 /// Tools keep their declaration order.
 pub fn convert_tools(tools: &adk_core::ToolDeclarations) -> Result<Vec<Tool>, AdkError> {
     tools
         .iter()
+        .filter(|(_, decl)| !super::client_calls::is_computer_member(decl))
         .map(|(name, decl)| {
             if let Some(provider_tool) = decl.get("x-adk-openai-tool") {
                 // A typed variant is kept only when it carries every declared field.
@@ -1611,12 +1613,20 @@ fn apply_config_changes(
         }
         let tools = match &change.tools {
             Some(ToolSetChange::Replace(declarations)) => Some(json!({
-                "replace": declarations.iter().map(definition).collect::<Result<Vec<_>, _>>()?,
+                "replace": declarations
+                    .iter()
+                    .filter(|declaration| !super::client_calls::is_computer_member(declaration))
+                    .map(definition)
+                    .collect::<Result<Vec<_>, _>>()?,
             })),
             Some(ToolSetChange::Incremental { add, remove }) => {
                 let mut tools = serde_json::Map::new();
                 if !add.is_empty() {
-                    let add = add.iter().map(definition).collect::<Result<Vec<_>, _>>()?;
+                    let add = add
+                        .iter()
+                        .filter(|declaration| !super::client_calls::is_computer_member(declaration))
+                        .map(definition)
+                        .collect::<Result<Vec<_>, _>>()?;
                     tools.insert("add".to_string(), Value::Array(add));
                 }
                 if !remove.is_empty() {
@@ -2558,6 +2568,30 @@ mod tests {
                 "filename": "document.pdf",
                 "file_data": "data:application/pdf;base64,JVBERg=="
             }])
+        );
+    }
+
+    #[test]
+    fn computer_members_are_left_out_of_the_tools_sent() {
+        let mut tools = adk_core::ToolDeclarations::new();
+        tools.insert(
+            "computer".to_string(),
+            serde_json::json!({"name": "computer", "x-adk-openai-tool": {"type": "computer"}}),
+        );
+        tools.insert(
+            "computer.left_click".to_string(),
+            serde_json::json!({"name": "computer.left_click",
+                "x-adk-openai-computer-member": {"actions": ["click/left", "click"]}}),
+        );
+        tools.insert(
+            "computer.capture_screen".to_string(),
+            serde_json::json!({"name": "computer.capture_screen",
+                "x-adk-openai-computer-member": {"screen": true}}),
+        );
+        let converted = convert_tools(&tools).expect("tool conversion should succeed");
+        assert_eq!(
+            serde_json::to_value(&converted).unwrap(),
+            serde_json::json!([{"type": "computer"}])
         );
     }
 

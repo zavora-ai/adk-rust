@@ -255,29 +255,37 @@ person's desktop.
 
 OpenAI's GA `computer` tool sends a `computer_call` with a batch of `actions` and, at times,
 `pending_safety_checks`. With the `openai-computer` feature of `adk-computer-use`,
-`OpenAIComputerTool` declares the tool (`{"type": "computer"}`), and the OpenAI Responses client
-hands it each completed call as one function call
-([Client-Executed Calls](../models/openai-responses.md#client-executed-calls)). The tool puts
-every action through the governed path on its own:
+`OpenAIComputerTool` is a toolset: the `computer` tool, which declares `{"type": "computer"}`,
+one member tool per kind of action, and `computer.capture_screen`. The OpenAI Responses client
+expands each completed `computer_call` `C` into one function call per action
+([Client-Executed Calls](../models/openai-responses.md#client-executed-calls)), so the agent puts
+every action through its own governed path, as it does each member call of Claude's toolset:
 
-1. **Safety checks.** Pending checks go to a person first as
+| Call ID | Tool | Does |
+|---------|------|------|
+| `C` | `computer` | Acknowledges the pending safety checks once a person approves them |
+| `C/0`, `C/1`, ... | The member for each action, below | Performs the action once the governed path authorizes it |
+| `C/screen` | `computer.capture_screen` | Captures the screen, also after the batch stopped |
+
+1. **Safety checks.** The `computer` call asks a person first, as
    `computer.acknowledge_safety_checks`, a call that always needs confirmation; its arguments
-   are the checks' `code` and `message` and the batch. Only an approval acknowledges them. A
-   refusal runs no action; a held decision runs none either, and the same call made again runs
-   once a person approves it. A tool policy cannot acknowledge a check, only deny it.
-2. **Each action, in order.** An action is read, checked against the display and what the
-   actuator performs, and authorized as the matching computer use member, with the action's wire
-   object as its arguments. Authorization stops at the first action that is not allowed, so the
-   whole batch is decided before anything acts, on the screenshot the model planned it on.
-3. **Actuation.** The authorized actions run with `perform_batch`, which stops at the first
-   failure.
-4. **Answer.** The call is answered with the screen as an image — the batch's last screenshot,
-   or a new one — each action's outcome (`performed`, `refused`, `held`, `failed` or `not_run`
-   with the halt text), and `acknowledged_safety_checks` when a person approved them. The
-   Responses client sends it as the `computer_call_output`.
+   are the checks' `code` and `message` and the batch. Only a decision from the run's
+   confirmation handler or approval store acknowledges them; a `tool_approvals` entry does not,
+   and a tool policy can only deny them. A refusal or a held decision fails the `computer` call,
+   which stops the batch; the same call made again runs once a person approves it.
+2. **Each action, in order.** Each action is its own call, governed as any tool call: tool
+   policy, confirmations, the decision gate, guardrails, budgets, the kill switch before each
+   call, the resource lane and the action ledger, which records each action's call, verdict and
+   outcome. The calls share the `computer` batch: the first action that is refused, held or fails
+   stops the rest, which are answered with the halt text and never reach the actuator. A held
+   action ends the run, as any held call does, and the next run resumes it once a person
+   decides.
+3. **Answer.** `computer.capture_screen` runs after the batch, whatever became of it. The
+   Responses client folds the answers into one `computer_call_output`: the latest screenshot
+   among them, and `acknowledged_safety_checks` when a person approved them.
 
-| Action | Governed as | Performed as |
-|--------|-------------|--------------|
+| Action | Member | Performed as |
+|--------|--------|--------------|
 | `click` (`left`, `right`, `wheel`) | `computer.left_click`, `computer.right_click`, `computer.middle_click` | `ClickTarget` on the resolved element; else `Click` at the pixel |
 | `click` (`back`, `forward`) | `computer.back_click`, `computer.forward_click` | `ExtraButton` |
 | `double_click` | `computer.double_click` | As `click`, twice |
@@ -288,11 +296,13 @@ every action through the governed path on its own:
 | `type` | `computer.type` | `Type` |
 | `wait` | `computer.wait` | Two seconds, as OpenAI's samples wait |
 | `screenshot` | `computer.screenshot` | `Screenshot` |
+| Any other | `computer.unsupported_action` | Nothing |
 
 The member names are the ones Claude's toolset uses, so one tool policy governs both providers.
-Allow the call itself (`computer`) as well: it reaches the governed path first, as one call with
-the whole batch. An action the actuator does not perform — `scroll` and the side buttons on
-`McpComputerActuator` — fails before it is governed and stops the batch.
+Allow `computer` and `computer.capture_screen` as well. An action that cannot be performed — an
+unknown type, a coordinate off the display, or a kind the actuator does not perform, such as
+`scroll` and the side buttons on `McpComputerActuator` — is returned unmade before any policy or
+person sees it, and stops the batch.
 
 OpenAI's actions name pixels only. `with_element_resolver` takes an `ElementResolver` that finds
 the accessibility element at a pixel of the screen the model planned on; a click without
@@ -329,15 +339,23 @@ fn operator(
 ) -> std::result::Result<LlmAgent, AdkError> {
     let model = OpenAIResponsesClient::new(OpenAIResponsesConfig::new(api_key, "gpt-6.2-sol"))?;
     let computer = OpenAIComputerTool::new(desktop).with_element_resolver(Arc::new(snapshot));
-    LlmAgentBuilder::new("operator").model(Arc::new(model)).tool(Arc::new(computer)).build()
+    LlmAgentBuilder::new("operator").model(Arc::new(model)).toolset(Arc::new(computer)).build()
 }
 ```
 
 > **Note:** `computer_call_output` carries only the screenshot and the acknowledged checks, so
-> the model reads a halted batch from the screen; the per-action outcomes stay in the session's
-> function response and the audit trail. A held action does not end the run: it is recorded for
-> its approver, and the model's next call with the same action runs it once approved. Several
-> `computer_call`s in one response run as separate batches.
+> the model reads a halted batch from the screen; each action's outcome stays in the session's
+> function responses and the action ledger. When no answer of a call carries a screenshot — the
+> kill switch also refused the capture — the call is answered with the screenshot of the
+> previous computer call. Several `computer_call`s in one response run as separate batches.
+
+### Resource lanes
+
+Every member that touches the desktop, of both toolsets, takes the `desktop` resource lane
+(`COMPUTER_LANE`), so two sessions driving one desktop act one at a time, with a `Queued` event
+while a call waits. A pause (`computer.wait`) takes none. `with_resource_lane` names another
+lane, one per desktop when a process drives several; `without_resource_lane` takes none. A lane
+is held for one call, so the calls of two sessions' batches can still alternate.
 
 ## Security
 
@@ -361,9 +379,15 @@ model. The governed path decides what runs; isolation limits what a mistake can 
 - A desktop `ComputerActuator` that needs no server (X11, macOS, Windows): use
   `McpComputerActuator`, or supply your own actuator.
 - `ComputerUseToolset` members for paths, modified moves and targeted clicks.
-- A held `computer_call` action that ends the run and resumes the batch where it stopped, and
-  the advisory decision gate and guardrail screen on each action of a `computer_call`: both need
-  the governed path to accept nested calls.
+- A held `computer.acknowledge_safety_checks` decision that ends the run: the `computer` call
+  asks inside its own execution, so a held decision fails it, and only a confirmation the agent
+  itself requires would park the run. The decision's source is not visible to the tool, so a
+  confirmation handler's approval counts as a person's.
+- A computer call answered without any screenshot in the session's history — the kill switch
+  refused its capture before any earlier call was answered — still fails the next request.
+- The governed arguments of a click name its pixel, not the element it resolves to, and carry
+  no screenshot as evidence.
+- A lane held for a whole batch rather than for each call.
 - `ScrollBy` and side buttons on `McpComputerActuator`; OpenAI's `scroll` units are not
   documented beyond integers.
 - `McpComputerActuator::perform_batch` over the server's `run_steps`, which checks every step

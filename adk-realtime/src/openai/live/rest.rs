@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::events::sanitize;
+use super::events::{LiveSessionInfo, sanitize};
 use super::session::LiveSessions;
 use crate::error::{RealtimeError, Result};
 
@@ -22,6 +22,57 @@ pub(super) fn check_resource_id(what: &str, id: &str) -> Result<()> {
         return Ok(());
     }
     Err(RealtimeError::config(format!("a GPT-Live {what} is 1 to 256 letters, digits, _ or -")))
+}
+
+/// The session a creation reply names: `session.id`, as documented for WebRTC, else a
+/// `session` string or a top-level `id` or `session_id`, since OpenAI documents no body for an
+/// outbound call's reply. `None` when none is a valid session ID.
+pub(super) fn created_session(created: &Value) -> Option<LiveSessionInfo> {
+    let mut session: LiveSessionInfo =
+        serde_json::from_value(created["session"].clone()).unwrap_or_default();
+    if session.id.is_empty()
+        && let Some(id) = ["/session", "/id", "/session_id"]
+            .iter()
+            .find_map(|pointer| created.pointer(pointer).and_then(Value::as_str))
+    {
+        session.id = id.to_string();
+    }
+    check_session_id(&session.id).then_some(session)
+}
+
+/// Whether `id` has the documented session ID form, `live_` and up to 128 letters, digits,
+/// `_` or `-`.
+fn check_session_id(id: &str) -> bool {
+    id.strip_prefix("live_").is_some_and(|rest| {
+        (1..=128).contains(&rest.len())
+            && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
+}
+
+/// Every distinct session ID anywhere in `value`, for hanging up a session whose reply put
+/// its ID where it was not expected.
+pub(super) fn session_ids_in(value: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::String(text) if check_session_id(text) && !ids.contains(text) => {
+                ids.push(text.clone());
+            }
+            Value::Array(items) => pending.extend(items),
+            Value::Object(fields) => pending.extend(fields.values()),
+            Value::String(_) | Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+    ids
+}
+
+/// The top-level field names of a reply, sanitised, for a log that keeps its values out.
+pub(super) fn field_names(value: &Value) -> Vec<String> {
+    value
+        .as_object()
+        .map(|fields| fields.keys().take(16).map(|key| sanitize(key, 64)).collect())
+        .unwrap_or_default()
 }
 
 impl LiveSessions {
