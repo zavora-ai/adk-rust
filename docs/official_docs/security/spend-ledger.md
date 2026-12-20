@@ -339,6 +339,24 @@ a spend ledger or a receipt sink, and stores it in each `ReceiptSink` the scope 
 | `actingAgent` | The run's acting agent (`ModelCallScope::for_run`) |
 | `at` | When the receipt was made |
 
+Each model client records what its provider reports in a `ProviderEcho`:
+
+| Client | `requestId` | `tierServed` |
+|--------|-------------|--------------|
+| OpenAI Responses (`OpenAIResponsesClient`; Muse with `MuseApi::Responses`) | The response `id` | `service_tier` |
+| OpenAI Chat Completions (`OpenAIClient`) | The response `id` | `service_tier` |
+| OpenAI-compatible presets (`OpenAICompatible`) | The response `id` | Not echoed: each server names its tiers apart from the rate cards |
+| Mistral (`OpenAICompatibleConfig::mistral`) | The response `id` | `usage.service_tier` |
+| Anthropic (`AnthropicClient`) | The message `id`; the `request-id` header is not exposed on a successful response | `usage.speed` |
+| Gemini `generateContent` (`GeminiModel`) | `responseId` | Not reported: `adk_gemini::GenerationResponse` has no service-tier field |
+| Gemini Interactions (`GeminiModel::use_interactions_api`) | The interaction `id` | Not reported: `adk_gemini::Interaction` has no `service_tier` field |
+| DeepSeek (`DeepSeekClient`) | The response `id` | None: DeepSeek serves one tier |
+| Muse Chat Completions (`MuseClient`) | The response `id` | None: Muse serves one tier |
+| Groq (`GroqClient`) | The response `id` | Not read |
+| Ollama, Bedrock, Azure AI Inference, OpenRouter | Not read | Not read |
+
+The call is priced at the tier the echo reports.
+
 | `ModalityUsage` field | Counts |
 |-----------------------|--------|
 | `inputText`, `inputImage`, `inputAudio`, `inputVideo` | Prompt tokens per modality, cached and cache-written tokens included |

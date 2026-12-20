@@ -293,3 +293,46 @@ async fn preserves_http_retry_hints() {
         }
     }
 }
+
+/// Wave A review A-CORE-2: a `generateContent` answer's `responseId` is the receipt's request
+/// id. `GenerationResponse` does not model a service tier, so the tier served stays unreported.
+#[tokio::test]
+async fn the_receipt_keeps_the_response_id_as_the_request_id() {
+    use adk_core::{InMemoryReceiptSink, ModelCallScope};
+    use std::sync::Arc;
+
+    let body = json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": [{"text": "Paris."}]},
+            "finishReason": "STOP",
+            "index": 0
+        }],
+        "usageMetadata": {"promptTokenCount": 8, "candidatesTokenCount": 2, "totalTokenCount": 10},
+        "modelVersion": MODEL,
+        "responseId": "mKpVae6xL4PzgLUPyNTQ8Ac"
+    });
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
+    let model =
+        GeminiModel::new_with_base_url("test-key", MODEL, format!("{}/v1beta/", server.uri()))
+            .unwrap()
+            .with_retry_config(adk_model::retry::RetryConfig::disabled());
+    let sink = Arc::new(InMemoryReceiptSink::new());
+    let request = LlmRequest::new(MODEL, vec![Content::new("user").with_text("Capital?")]);
+    let responses: Vec<_> = ModelCallScope::new()
+        .with_receipt_sink(sink.clone())
+        .generate(&model, request, false)
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(responses.iter().all(Result::is_ok));
+    let receipt = sink.receipts().await.pop().expect("one receipt");
+    assert_eq!(
+        (receipt.request_id.as_deref(), receipt.tier_served.as_deref()),
+        (Some("mKpVae6xL4PzgLUPyNTQ8Ac"), None)
+    );
+}

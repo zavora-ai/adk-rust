@@ -8,4 +8,8 @@
   each `ReceiptSink` — set with `Runner::builder().receipt_sink`,
   `RunConfig::builder().receipt_sink` or `ModelCallScope::with_receipt_sink`;
   `InMemoryReceiptSink` keeps them in memory. Model clients report the provider's echo
-  (served model, tier, request id, cache diagnostics) with `ProviderEcho`.
+  (served model, tier, request id, cache diagnostics) with `ProviderEcho`: OpenAI Responses
+  and Chat Completions, the OpenAI-compatible presets, Mistral, Anthropic, Gemini
+  (`generateContent` and Interactions), DeepSeek, Muse and Groq record the response or
+  message id as the request id, and OpenAI (`service_tier`), Mistral (`usage.service_tier`)
+  and Anthropic (`usage.speed`) the tier served.
