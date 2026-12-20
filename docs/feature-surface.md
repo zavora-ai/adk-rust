@@ -1,7 +1,7 @@
 # The `adk-rust` feature surface
 
 `adk-rust` is both a re-export facade and a dependency menu. Every new capability
-arrives as a new top-level feature, so the menu has grown to **157 features**
+arrives as a new top-level feature, so the menu has grown to **158 features**
 across 44 crates. This records what the surface currently is, which parts of it
 are load-bearing, and the rule that keeps it from growing further.
 
@@ -24,9 +24,9 @@ everyone.
 
 | Bucket | Count | Disposition |
 |---|---:|---|
-| Features | 157 | What `--report` lists by axis. Unadvertised members of a bundle keep working and keep their feature key. |
+| Features | 158 | What `--report` lists by axis. Unadvertised members of a bundle keep working and keep their feature key. |
 | Deprecated no-ops | 0 | The 19 aliases were folded into their siblings in 3.0.0; see [below](#the-19-aliases-removed-in-300). |
-| **Total** | **157** | |
+| **Total** | **158** | |
 
 Nothing is removed in a minor release. `STABILITY.md` (Deprecation Policy)
 requires an `#[deprecated]` announcement and an N+2 minor grace period before a
@@ -49,7 +49,7 @@ achievable reduction is the advertised surface, not the feature count.
 |---|---:|---|---|
 | tier | 7 | — | `minimal` (default), `standard`, `enterprise`, `full`, `gemini-agent-platform{,-full}` |
 | capability | 55 | — | `agents`, `models`, `tools`, `server`, `runner`, `eval`, …; `realtime-recovery` forwards `adk-realtime/recovery`, session recovery (#1623), which compiles a module and links nothing, recorded as `kind="keep"`, Experimental and in no tier |
-| choose-one | 27 | — | providers, database backends, realtime transports; `mistralrs` links `adk-mistralrs`, in-process local inference (spec 3.1 §8.4); `openai-live` forwards `adk-realtime/openai-live`, GPT-Live (spec 3.8 §7.7), which links `adk-runner` and the telephony traits beside the OpenAI WebSocket transport, Experimental and in no tier |
+| choose-one | 28 | — | providers, database backends, realtime transports; `mistralrs` links `adk-mistralrs`, in-process local inference (spec 3.1 §8.4); `openai-live` forwards `adk-realtime/openai-live`, GPT-Live (spec 3.8 §7.7), which links `adk-runner` and the telephony traits beside the OpenAI WebSocket transport, Experimental and in no tier; `muse-voice` forwards `adk-realtime/muse-voice`, Muse Realtime Voice (spec 3.8 §7.13), which links the WebSocket transport, `adk-runner` and the telephony traits, Experimental and in no tier |
 | cli | 7 | `cli` | `cli` compiles DeepSeek and Groq, which share its reqwest stack; `cli-mistralrs` links `adk-mistralrs` through the CLI (spec 3.1 §8.1) |
 | action | 4 | `action` / `action-full` | `action` includes the database and email placeholders, `action-http` the RSS node |
 | media | 10 | `audio` / `audio-onnx` | `audio-onnx` compiles every ONNX speech model on one `ort` runtime |

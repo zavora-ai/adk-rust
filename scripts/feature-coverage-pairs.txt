@@ -128,6 +128,8 @@
 1 adk-rust openai-live
 # Realtime session recovery (#1623): `adk_rust::realtime::recovery`, Experimental, in no tier.
 1 adk-rust realtime-recovery
+# Muse Realtime Voice (spec 3.8 §7.13): `adk_rust::realtime::muse`, Experimental and in no tier.
+1 adk-rust muse-voice
 
 # adk-server (shard 3), adk-kernel (2), adk-cli (5, 8 and 10) and adk-surface (9).
 # The background run store and its persistence are behind `background`; nothing compiled
@@ -384,6 +386,9 @@
 1 adk-realtime openai
 # GPT-Live: the session against a local mock socket, the append guard, delegation and metering.
 1 adk-realtime openai-live
+# Muse Realtime Voice: recorded sessions of both delegation types replayed against a local
+# socket, governed tool calls, held-call resume and session-time metering.
+1 adk-realtime muse-voice
 # The Gemini Live session: setup, usage reports, the audio stream end on commit.
 1 adk-realtime gemini
 # Session recovery (#1623): the supervisor's core and shell, linted alone; the combined test

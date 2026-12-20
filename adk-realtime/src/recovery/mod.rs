@@ -23,7 +23,7 @@
 //! |----------|------|------------------|
 //! | Gemini Live, Vertex AI Live (`gemini`) | `GeminiLiveRecovery` | Session resumption handles; `goAway` starts a planned rotation |
 //! | GPT-Live sideband (`openai-live`) | `LiveSidebandRecovery` | Reattaching the sideband; the meter and delivered events carry over |
-//! | GPT-Live primary WebSocket, OpenAI Realtime, LiveKit, WebRTC | none | No resumption handle: a reconnect would be a new conversation, so they stay manual |
+//! | GPT-Live primary WebSocket, OpenAI Realtime, Muse Realtime Voice, LiveKit, WebRTC | none | No resumption handle: a reconnect would be a new conversation, so they stay manual |
 //!
 //! The supervisor is a pure core and a thin shell: every transition runs synchronously in a
 //! state machine that returns the effects to carry out, and the shell carries them out —

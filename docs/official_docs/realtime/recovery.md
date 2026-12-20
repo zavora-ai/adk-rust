@@ -50,7 +50,7 @@ else would silently start a new conversation.
 | Gemini Live, Vertex AI Live | `gemini`, `vertex-live` | `GeminiLiveRecovery` | Session resumption handles; `goAway` starts a planned rotation once the session is idle |
 | GPT-Live sideband (SIP, WebRTC) | `openai-live` | `LiveSidebandRecovery` | Reattaching the sideband; see [Telephony](telephony.md#keeping-the-sideband-attached) |
 | GPT-Live WebSocket | `openai-live` | none | The primary socket has no resumption handle: when it drops, the session ends |
-| OpenAI Realtime, LiveKit, OpenAI WebRTC | `openai`, `livekit`, `openai-webrtc` | none | No resumption handle |
+| OpenAI Realtime, Muse Realtime Voice, LiveKit, OpenAI WebRTC | `openai`, `muse-voice`, `livekit`, `openai-webrtc` | none | No resumption handle |
 
 ## The policy
 

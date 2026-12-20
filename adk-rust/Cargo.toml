@@ -304,6 +304,9 @@ openai-live = ["realtime", "adk-realtime/openai-live"]
 # `RealtimeRecovery` hooks of whichever transports are on. Compiles a module, links nothing.
 # In no tier.
 realtime-recovery = ["realtime", "adk-realtime/recovery"]
+# Muse Realtime Voice (Experimental): the voice WebSocket, client and Responses delegation into
+# governed runs, and session-time metering. In no tier.
+muse-voice = ["realtime", "adk-realtime/muse-voice"]
 
 # v0.7.0 competitive parity features (opt-in only, NOT included in standard or full)
 # YAML agent config and hot reload (forwarded to adk-server)

@@ -32,6 +32,7 @@
 //! | `gemini` | Gemini Live API |
 //! | `vertex-live` | Vertex AI Live API with Application Default Credentials |
 //! | `livekit` | LiveKit WebRTC bridge |
+//! | `muse-voice` | Meta Muse Realtime Voice over WebSocket (the `muse` module); Experimental |
 //! | `heygen-avatar`, `did-avatar` | Video avatar providers |
 //! | `integration` | `IntegratedRealtimeRunner` with sessions, memory, and plugins |
 //!
@@ -122,6 +123,9 @@ pub mod gemini;
 
 #[cfg(feature = "livekit")]
 pub mod livekit;
+
+#[cfg(feature = "muse-voice")]
+pub mod muse;
 
 #[cfg(feature = "video-avatar")]
 pub mod avatar;
