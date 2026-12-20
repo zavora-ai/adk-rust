@@ -408,12 +408,12 @@ impl Replay {
             let Some(last) = parts.last() else { continue };
             let Part::FunctionResponse { id: Some(id), .. } = last else { continue };
             let answer = match kind {
-                Kind::Computer => {
-                    let (answer, screen) =
-                        computer_answer(root, item, &parts, last_screen.as_ref())?;
-                    last_screen = Some(screen);
-                    Some(answer)
-                }
+                Kind::Computer => computer_answer(root, item, &parts, last_screen.as_ref())?.map(
+                    |(answer, screen)| {
+                        last_screen = Some(screen);
+                        answer
+                    },
+                ),
                 _ => answer(*kind, root, item, last)?,
             };
             answers.insert(id.clone(), answer);
@@ -508,13 +508,24 @@ fn screenshot_of(part: &Part) -> Option<Value> {
 
 /// The `computer_call_output` for the computer call `id` from the function responses that
 /// answer it and its actions, in order, with the screenshot it carries. The screenshot is the
-/// latest among them, else `earlier`, the one the previous computer call was answered with.
+/// latest among them, else `earlier`, the one the previous computer call was answered with: a
+/// call or action that did not run left the screen as it was. `None` while the call or one of
+/// its actions is held for a decision, which a later run answers.
 fn computer_answer(
     id: &str,
     item: &Value,
     responses: &[&Part],
     earlier: Option<&Value>,
-) -> Result<(Value, Value), AdkError> {
+) -> Result<Option<(Value, Value)>, AdkError> {
+    let mut latest: HashMap<&str, Option<ToolResultStatus>> = HashMap::new();
+    for part in responses {
+        if let Part::FunctionResponse { id: Some(call), .. } = part {
+            latest.insert(call.as_str(), part.tool_result_status());
+        }
+    }
+    if latest.values().any(|status| *status == Some(ToolResultStatus::Held)) {
+        return Ok(None);
+    }
     let screenshot = responses
         .iter()
         .rev()
@@ -535,38 +546,60 @@ fn computer_answer(
         })?;
     let mut answer =
         json!({ "type": "computer_call_output", "call_id": id, "output": screenshot.clone() });
-    // Only the executor knows whether a person approved the safety checks; a refused or failed
-    // answer acknowledges none.
-    if let Some(checks) = responses
+    // Only the executor knows whether a person approved the safety checks. An answer to the
+    // call that did not run acknowledges none, and a check the call did not ask about is
+    // never acknowledged.
+    let pending: Vec<&Value> = item
+        .get("pending_safety_checks")
+        .and_then(Value::as_array)
+        .map(|checks| checks.iter().filter_map(|check| check.get("id")).collect())
+        .unwrap_or_default();
+    let acknowledged: Vec<Value> = responses
         .iter()
         .rev()
         .filter(|part| {
             matches!(part, Part::FunctionResponse { id: Some(call), .. } if call == id)
-                && part.tool_result_status().is_none_or(|status| !status.is_error())
+                && part.tool_result_status().is_none_or(|status| {
+                    !status.is_error()
+                        && !matches!(status, ToolResultStatus::Unmade | ToolResultStatus::Held)
+                })
         })
         .find_map(|part| match part {
-            Part::FunctionResponse { function_response, .. } => function_response
-                .response
-                .get("acknowledged_safety_checks")
-                .filter(|checks| checks.as_array().is_some_and(|checks| !checks.is_empty()))
-                .cloned(),
+            Part::FunctionResponse { function_response, .. } => {
+                function_response.response.get("acknowledged_safety_checks")?.as_array()
+            }
             _ => None,
         })
-    {
-        answer["acknowledged_safety_checks"] = checks;
+        .map(|checks| {
+            checks
+                .iter()
+                .filter(|check| check.get("id").is_some_and(|id| pending.contains(&id)))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if !acknowledged.is_empty() {
+        answer["acknowledged_safety_checks"] = Value::Array(acknowledged);
     }
     if let Some(caller) = item.get("caller").filter(|caller| !caller.is_null()) {
         answer["caller"] = caller.clone();
     }
-    Ok((answer, screenshot))
+    Ok(Some((answer, screenshot)))
 }
 
 /// The answer item for the client call `item` of `kind`, from the function response `part`.
 /// A computer call's answer is [`computer_answer`].
+///
+/// A held call is left unanswered until a later run decides it. An unmade call is answered as
+/// failed, so the model never reads a patch or command that did not run as one that did.
 fn answer(kind: Kind, id: &str, item: &Value, part: &Part) -> Result<Option<Value>, AdkError> {
     let Part::FunctionResponse { function_response, .. } = part else { return Ok(None) };
     let status = part.tool_result_status();
-    let failed = status.is_some_and(ToolResultStatus::is_error);
+    if status == Some(ToolResultStatus::Held) {
+        return Ok(None);
+    }
+    let failed =
+        status.is_some_and(|status| status.is_error() || status == ToolResultStatus::Unmade);
     let response = &function_response.response;
     let text = crate::tool_result::serialize_tool_result(response);
     // A refusal or failure explains itself in `error`.
@@ -625,7 +658,8 @@ fn answer(kind: Kind, id: &str, item: &Value, part: &Part) -> Result<Option<Valu
             answer
         }
         Kind::Computer => {
-            return computer_answer(id, item, &[part], None).map(|(answer, _)| Some(answer));
+            return computer_answer(id, item, &[part], None)
+                .map(|answer| answer.map(|(answer, _)| answer));
         }
         Kind::Custom => json!({ "type": "custom_tool_call_output", "call_id": id, "output": text }),
         Kind::ToolSearch => {
@@ -640,15 +674,25 @@ fn answer(kind: Kind, id: &str, item: &Value, part: &Part) -> Result<Option<Valu
             })
         }
         Kind::McpApproval => {
-            if status == Some(ToolResultStatus::Held) {
-                return Ok(None);
-            }
-            let approve = matches!(status, None | Some(ToolResultStatus::Succeeded))
+            // Arguments that are not JSON reached the policy as `{}`, so it never saw what
+            // OpenAI would run: the call is declined.
+            let unreadable = match item.get("arguments") {
+                Some(Value::String(text)) => serde_json::from_str::<Value>(text).err(),
+                _ => None,
+            };
+            let approve = unreadable.is_none()
+                && matches!(status, None | Some(ToolResultStatus::Succeeded))
                 && response.get("approve").and_then(Value::as_bool) == Some(true);
             let mut answer = json!({
                 "type": "mcp_approval_response", "approval_request_id": id, "approve": approve,
             });
-            if !approve {
+            if let Some(error) = unreadable {
+                answer["reason"] = format!(
+                    "the MCP call's arguments are not valid JSON ({error}), so no policy could \
+                     check them; the call is declined"
+                )
+                .into();
+            } else if !approve {
                 answer["reason"] = message.into();
             }
             return Ok(Some(answer));
@@ -860,9 +904,11 @@ mod tests {
             )
         );
 
-        let computer = json!({"type": "computer_call", "call_id": "call_cu", "actions": []});
+        let computer = json!({"type": "computer_call", "call_id": "call_cu", "actions": [],
+            "pending_safety_checks": [{"id": "sc_1", "code": "malicious_instructions"}]});
+        // A check the call did not ask about is not acknowledged.
         let screenshot = json!({"inline_data": [{"mime_type": "image/png", "data": [1, 2, 3]}],
-            "acknowledged_safety_checks": [{"id": "sc_1"}]});
+            "acknowledged_safety_checks": [{"id": "sc_1"}, {"id": "sc_9"}]});
         assert_eq!(
             replay_answer(computer.clone(), function_response("call_cu", screenshot, None))
                 .unwrap(),
@@ -871,11 +917,22 @@ mod tests {
                 "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,AQID"}}))
         );
         let refused = replay_answer(
-            computer,
+            computer.clone(),
             function_response("call_cu", json!({"error": "no"}), Some(ToolResultStatus::Refused)),
         )
         .unwrap_err();
         assert_eq!(refused.code, "model.openai_responses.computer_screenshot_required");
+        // A call that ran must return the screen too.
+        let unscreened = replay_answer(
+            computer,
+            function_response(
+                "call_cu",
+                json!({"error": "crashed"}),
+                Some(ToolResultStatus::Failed),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(unscreened.code, "model.openai_responses.computer_screenshot_required");
 
         let custom = json!({"type": "custom_tool_call", "call_id": "call_ct", "name": "run_sql", "input": "x"});
         assert_eq!(
@@ -893,6 +950,99 @@ mod tests {
             Some(json!({"type": "tool_search_output", "execution": "client", "call_id": "call_ts",
                 "status": "completed", "tools": [{"type": "function", "name": "crm_lookup"}]}))
         );
+    }
+
+    #[test]
+    fn a_held_call_is_left_unanswered_and_an_unmade_one_is_failed() {
+        let shell = json!({"type": "shell_call", "call_id": "call_sh",
+            "action": {"commands": ["rm -rf build"]}});
+        let patch = json!({"type": "apply_patch_call", "call_id": "call_ap",
+            "operation": {"type": "delete_file", "path": "a"}});
+        let note = json!("waiting for a confirmation");
+        for item in [shell.clone(), patch.clone()] {
+            let id = item["call_id"].as_str().unwrap().to_owned();
+            let held = function_response(&id, note.clone(), Some(ToolResultStatus::Held));
+            assert_eq!(replay_answer(item, held).unwrap(), None);
+        }
+        // A held computer call is left unanswered too, whether it or one of its actions waits.
+        let computer = json!({"type": "computer_call", "call_id": "call_cu", "actions": []});
+        let held = function_response("call_cu", note.clone(), Some(ToolResultStatus::Held));
+        assert_eq!(replay_answer(computer.clone(), held).unwrap(), None);
+        let contents = function_contents(
+            computer,
+            vec![
+                function_response("call_cu/0", note, Some(ToolResultStatus::Held)),
+                image_response("call_cu/screen"),
+            ],
+        );
+        let (replay, _) = Replay::of(&contents).unwrap();
+        assert_eq!(replay.answer(Some("call_cu/screen")), Some(None));
+
+        let unmade = |id: &str| {
+            function_response(
+                id,
+                json!("not made: the policy returned it"),
+                Some(ToolResultStatus::Unmade),
+            )
+        };
+        assert_eq!(
+            replay_answer(shell, unmade("call_sh")).unwrap().unwrap()["output"][0]["outcome"],
+            json!({"type": "exit", "exit_code": 1})
+        );
+        assert_eq!(
+            replay_answer(patch, unmade("call_ap")).unwrap().unwrap()["status"],
+            json!("failed")
+        );
+    }
+
+    #[test]
+    fn a_computer_call_that_did_not_run_repeats_the_last_screenshot() {
+        let call = |id: &str, checks: Value| {
+            OpaqueItem::new(
+                "openai",
+                "computer_call",
+                json!({"type": "computer_call", "call_id": id, "actions": [],
+                    "pending_safety_checks": checks}),
+            )
+            .to_part()
+        };
+        let shown = json!({"inline_data": [{"mime_type": "image/png", "data": [1, 2, 3]}]});
+        let refused = json!({"error": "denied by policy",
+            "acknowledged_safety_checks": [{"id": "sc_2"}]});
+        let contents = vec![
+            Content { role: "model".into(), parts: vec![call("call_1", json!([]))] },
+            Content {
+                role: "function".into(),
+                parts: vec![function_response("call_1", shown, None)],
+            },
+            Content {
+                role: "model".into(),
+                parts: vec![call("call_2", json!([{"id": "sc_2", "code": "irrelevant_domain"}]))],
+            },
+            Content {
+                role: "function".into(),
+                parts: vec![function_response("call_2", refused, Some(ToolResultStatus::Refused))],
+            },
+        ];
+        let (replay, _) = Replay::of(&contents).unwrap();
+        // The refused call repeats the screen and acknowledges nothing.
+        assert_eq!(
+            replay.answer(Some("call_2")).unwrap().cloned(),
+            Some(json!({"type": "computer_call_output", "call_id": "call_2",
+                "output": {"type": "computer_screenshot", "image_url": SCREEN}}))
+        );
+    }
+
+    #[test]
+    fn an_approval_with_unreadable_arguments_is_declined() {
+        let request = json!({"type": "mcp_approval_request", "id": "mcpr_2", "server_label": "docs",
+            "name": "delete", "arguments": "{\"path\": "});
+        let answer =
+            replay_answer(request, function_response("mcpr_2", json!({"approve": true}), None))
+                .unwrap()
+                .unwrap();
+        assert_eq!(answer["approve"], json!(false));
+        assert!(answer["reason"].as_str().unwrap().contains("not valid JSON"), "{answer}");
     }
 
     #[test]
@@ -1022,7 +1172,8 @@ mod tests {
     fn the_answers_to_a_computer_calls_actions_fold_into_one_output() {
         let checks = json!([{"id": "sc_1", "code": "malicious_instructions"}]);
         let contents = function_contents(
-            json!({"type": "computer_call", "call_id": "call_cu", "actions": []}),
+            json!({"type": "computer_call", "call_id": "call_cu", "actions": [],
+                "pending_safety_checks": checks}),
             vec![
                 function_response("call_cu", json!({"acknowledged_safety_checks": checks}), None),
                 function_response("call_cu/0", json!("OK"), Some(ToolResultStatus::Succeeded)),

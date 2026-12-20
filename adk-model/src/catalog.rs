@@ -412,6 +412,8 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ModelCatalogEntry::default("xai", XAI_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::active("xai", "grok-4.6", ModelRole::Balanced),
     ModelCatalogEntry::active("xai", "grok-4.3", ModelRole::Economy),
+    // The coding model xAI names as the replacement of grok-code-fast-1.
+    ModelCatalogEntry::active("xai", "grok-build-0.1", ModelRole::Balanced),
     ModelCatalogEntry::default("minimax", MINIMAX_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::active("minimax", "MiniMax-M3.1-Flash", ModelRole::Economy),
     ModelCatalogEntry::default("zhipu", ZHIPU_DEFAULT, ModelRole::Balanced),
@@ -756,12 +758,13 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         "gemini-live-1",
         None,
     ),
-    // Google names `gemini-3.8-live` as the replacement of each of these.
+    // Google named `gemini-3.8-live` as the replacement of each of these, and `gemini-live-1`
+    // now replaces it in turn.
     ModelCatalogEntry::obsolete(
         "gemini-live",
         "gemini-2.5-flash-native-audio-preview-12-2025",
         ModelLifecycle::Deprecated,
-        "gemini-3.8-live",
+        "gemini-live-1",
         Some("2027-03-31"),
     ),
     // ── Retired: requests fail ──
@@ -770,7 +773,7 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         "gemini-live",
         "gemini-live-2.5-flash-native-audio",
         ModelLifecycle::Retired,
-        "gemini-3.8-live",
+        "gemini-live-1",
         Some("2026-12-13"),
     ),
     ModelCatalogEntry::obsolete(
@@ -798,7 +801,7 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         "gemini",
         "gemini-3.1-flash-lite-preview",
         ModelLifecycle::Retired,
-        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash-lite",
         Some("2026-05-25"),
     ),
     ModelCatalogEntry::obsolete(
@@ -1102,7 +1105,7 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
         "gemini-live",
         "gemini-live-2.5-flash-preview",
         ModelLifecycle::Retired,
-        "gemini-3.8-live",
+        "gemini-live-1",
         Some("2025-12-09"),
     ),
     ModelCatalogEntry::obsolete(
@@ -1397,15 +1400,20 @@ mod tests {
                 "{provider}/{model}"
             );
         }
-        // Every replacement is itself a catalogued model that is not retired.
+        // Every replacement is a catalogued model still offered: a migration hint never sends a
+        // caller to another deprecated, retired or unknown model.
         for entry in MODEL_CATALOG {
             let Some(replacement) = entry.replacement else { continue };
             let target = lookup_model(entry.provider, replacement);
             assert!(
-                target.is_none_or(|target| target.lifecycle != ModelLifecycle::Retired),
-                "{} replaces {} with a retired model",
+                target.is_some_and(|target| matches!(
+                    target.lifecycle,
+                    ModelLifecycle::Active | ModelLifecycle::Preview
+                )),
+                "{}/{} names {replacement}, which is {:?}",
                 entry.provider,
-                entry.model
+                entry.model,
+                target.map(|target| target.lifecycle)
             );
         }
     }
@@ -1516,7 +1524,7 @@ mod tests {
                 "gemini-live",
                 "gemini-live-2.5-flash-native-audio",
                 ModelLifecycle::Retired,
-                "gemini-3.8-live",
+                "gemini-live-1",
                 Some("2026-12-13"),
             )
         );
@@ -1524,7 +1532,7 @@ mod tests {
         for model in ["gemini-live-2.5-flash-native-audio", "gemini-live-2.5-flash-preview"] {
             let error = validate_model_selection("gemini-live", model)
                 .expect_err("a retired Live model must be rejected");
-            assert!(error.to_string().contains("gemini-3.8-live"), "{model}: {error}");
+            assert!(error.to_string().contains("gemini-live-1"), "{model}: {error}");
         }
     }
 
@@ -1680,6 +1688,95 @@ mod tests {
             assert!(card.duration_rates().is_some(), "{}", entry.model);
         }
     }
+
+    /// Every `*_DEFAULT` constant is priced, or recorded here as unpriced with the reason.
+    #[test]
+    fn every_default_is_priced_or_a_recorded_exception() {
+        use adk_core::{UsageUnit, UsageVector};
+
+        let pricing = crate::pricing::PricingCatalog::standard();
+        let priced = |provider: &str, model: &str| {
+            let per_unit = [UsageUnit::Images, UsageUnit::VideoMillis, UsageUnit::AudioMillis]
+                .into_iter()
+                .any(|unit| {
+                    let units = UsageVector::new().with(unit, 1_000);
+                    pricing.unit_cost_micro_usd(Some(provider), model, &units).is_some()
+                });
+            pricing.lookup(Some(provider), model).is_some()
+                || pricing.rate_card(Some(provider), model).is_some()
+                || per_unit
+        };
+        let mut mismatched = Vec::new();
+        for (name, provider, model) in [
+            ("GEMINI_DEFAULT", "gemini", GEMINI_DEFAULT),
+            ("OPENAI_DEFAULT", "openai", OPENAI_DEFAULT),
+            ("ANTHROPIC_DEFAULT", "anthropic", ANTHROPIC_DEFAULT),
+            ("DEEPSEEK_DEFAULT", "deepseek", DEEPSEEK_DEFAULT),
+            ("GROQ_DEFAULT", "groq", GROQ_DEFAULT),
+            ("MUSE_DEFAULT", "muse", MUSE_DEFAULT),
+            ("MUSE_VIDEO_DEFAULT", "muse", MUSE_VIDEO_DEFAULT),
+            ("MUSE_REALTIME_DEFAULT", "muse", MUSE_REALTIME_DEFAULT),
+            ("MISTRAL_DEFAULT", "mistral", MISTRAL_DEFAULT),
+            ("XAI_DEFAULT", "xai", XAI_DEFAULT),
+            ("OPENAI_LIVE_DEFAULT", "openai-live", OPENAI_LIVE_DEFAULT),
+            ("OPENAI_DECISION_DEFAULT", "openai-decisions", OPENAI_DECISION_DEFAULT),
+            ("GEMINI_DECISION_DEFAULT", "gemini-decisions", GEMINI_DECISION_DEFAULT),
+            ("GEMINI_TRANSCRIPTION_DEFAULT", "gemini", GEMINI_TRANSCRIPTION_DEFAULT),
+            ("OPENAI_REALTIME_DEFAULT", "openai", OPENAI_REALTIME_DEFAULT),
+            ("OPENAI_LIVE_TRANSCRIPTION_DEFAULT", "openai", OPENAI_LIVE_TRANSCRIPTION_DEFAULT),
+            ("GEMINI_TTS_DEFAULT", "gemini", GEMINI_TTS_DEFAULT),
+            ("GEMINI_EMBEDDING_DEFAULT", "gemini", GEMINI_EMBEDDING_DEFAULT),
+            ("OPENAI_EMBEDDING_DEFAULT", "openai", OPENAI_EMBEDDING_DEFAULT),
+            ("GEMINI_LIVE_DEFAULT", "gemini", GEMINI_LIVE_DEFAULT),
+            ("OLLAMA_DEFAULT", "ollama", OLLAMA_DEFAULT),
+            ("OPENROUTER_DEFAULT", "openrouter", OPENROUTER_DEFAULT),
+            ("OPENCODE_DEFAULT", "opencode", OPENCODE_DEFAULT),
+            ("FIREWORKS_DEFAULT", "fireworks", FIREWORKS_DEFAULT),
+            ("TOGETHER_DEFAULT", "together", TOGETHER_DEFAULT),
+            ("PERPLEXITY_DEFAULT", "perplexity", PERPLEXITY_DEFAULT),
+            ("CEREBRAS_DEFAULT", "cerebras", CEREBRAS_DEFAULT),
+            ("SAMBANOVA_DEFAULT", "sambanova", SAMBANOVA_DEFAULT),
+            ("MINIMAX_DEFAULT", "minimax", MINIMAX_DEFAULT),
+            ("ZHIPU_DEFAULT", "zhipu", ZHIPU_DEFAULT),
+            ("BAIDU_DEFAULT", "baidu", BAIDU_DEFAULT),
+            ("COHERE_DEFAULT", "cohere", COHERE_DEFAULT),
+            ("DEEPGRAM_DEFAULT", "deepgram", DEEPGRAM_DEFAULT),
+            ("CARTESIA_DEFAULT", "cartesia", CARTESIA_DEFAULT),
+        ] {
+            let recorded = UNPRICED_DEFAULTS.iter().any(|(unpriced, _)| *unpriced == name);
+            if priced(provider, model) == recorded {
+                mismatched.push(format!("{name} ({provider}/{model})"));
+            }
+        }
+        assert!(
+            mismatched.is_empty(),
+            "price these or record them in UNPRICED_DEFAULTS, and drop a recorded exception once \
+             it is priced: {mismatched:?}"
+        );
+    }
+
+    /// Defaults the standard catalog does not price, each with the reason.
+    const UNPRICED_DEFAULTS: &[(&str, &str)] = &[
+        ("GEMINI_LIVE_DEFAULT", "a preview model kept until gemini-live-1 is priced (D-3)"),
+        ("OPENAI_REALTIME_DEFAULT", "audio token rates are not in the research notes"),
+        ("OPENAI_LIVE_TRANSCRIPTION_DEFAULT", "no rate in the research notes"),
+        ("GEMINI_TTS_DEFAULT", "speech output rates are not in the research notes"),
+        ("OPENAI_EMBEDDING_DEFAULT", "embedding rates are not in the research notes"),
+        ("OLLAMA_DEFAULT", "local inference, priced at zero by provider"),
+        ("OPENROUTER_DEFAULT", "the router bills the upstream model's price"),
+        ("OPENCODE_DEFAULT", "OpenCode Go is a subscription; Zen bills the upstream price"),
+        ("FIREWORKS_DEFAULT", "OpenAI-compatible preset with no rate in the research notes"),
+        ("TOGETHER_DEFAULT", "OpenAI-compatible preset with no rate in the research notes"),
+        ("PERPLEXITY_DEFAULT", "OpenAI-compatible preset with no rate in the research notes"),
+        ("CEREBRAS_DEFAULT", "OpenAI-compatible preset with no rate in the research notes"),
+        ("SAMBANOVA_DEFAULT", "OpenAI-compatible preset with no rate in the research notes"),
+        ("MINIMAX_DEFAULT", "OpenAI-compatible preset with no rate in the research notes"),
+        ("ZHIPU_DEFAULT", "OpenAI-compatible preset with no rate in the research notes"),
+        ("BAIDU_DEFAULT", "OpenAI-compatible preset with no rate in the research notes"),
+        ("COHERE_DEFAULT", "OpenAI-compatible preset with no rate in the research notes"),
+        ("DEEPGRAM_DEFAULT", "speech providers in adk-audio price their own calls"),
+        ("CARTESIA_DEFAULT", "speech providers in adk-audio price their own calls"),
+    ];
 
     /// The role constants name active, priced models of their provider, never the default.
     #[test]

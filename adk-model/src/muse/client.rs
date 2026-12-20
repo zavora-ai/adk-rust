@@ -106,17 +106,27 @@ const MAX_SAFETY_IDENTIFIER_CHARS: usize = 64;
 /// Meta's request fields for the neutral options: `safety_identifier` from
 /// `RequestOptions::end_user`, and `prompt_cache_key` and `prompt_cache_retention` (`in_memory`
 /// for `CacheTtl::Short`, `24h` for `CacheTtl::Long`) from `RequestOptions::cache`. A tool
-/// choice of `Auto` is Meta's default and sends nothing; `service_tier` and `compaction` have no
-/// Meta field.
+/// choice of `Auto` is Meta's default and sends nothing; `service_tier`, `compaction` and
+/// `model` have no Meta field and are dropped with a `debug` log.
+///
+/// `overrides` is `extensions["muse"]`, whose values win: a neutral value it replaces is not
+/// checked, and the `safety_identifier` it sends is checked instead.
 ///
 /// # Errors
 ///
-/// Returns `model.muse.invalid_safety_identifier` for an end-user identifier that is empty or
-/// longer than 64 characters, and `model.unsupported_config` for a tool choice other than
-/// `Auto`, which Meta refuses with HTTP 400.
-fn option_fields(options: &RequestOptions) -> Result<serde_json::Map<String, Value>, AdkError> {
-    if let Some(choice) =
-        options.tool_choice.as_ref().filter(|choice| !matches!(choice, ToolChoice::Auto))
+/// Returns `model.muse.invalid_safety_identifier` for a `safety_identifier` sent that is empty,
+/// not a string or longer than 64 characters, and `model.unsupported_config` for a neutral tool
+/// choice other than `Auto`, which Meta refuses with HTTP 400.
+fn option_fields(
+    options: &RequestOptions,
+    overrides: Option<&Value>,
+) -> Result<serde_json::Map<String, Value>, AdkError> {
+    let overridden = |key: &str| {
+        overrides.and_then(|overrides| overrides.get(key)).filter(|value| !value.is_null())
+    };
+    if overridden("tool_choice").is_none()
+        && let Some(choice) =
+            options.tool_choice.as_ref().filter(|choice| !matches!(choice, ToolChoice::Auto))
     {
         return Err(AdkError::new(
             ErrorComponent::Model,
@@ -129,22 +139,32 @@ fn option_fields(options: &RequestOptions) -> Result<serde_json::Map<String, Val
         )
         .with_provider("muse"));
     }
-    let mut fields = serde_json::Map::new();
-    if let Some(user) = &options.end_user {
-        let length = user.id.chars().count();
+    let invalid_identifier = |length: usize| {
+        AdkError::new(
+            ErrorComponent::Model,
+            ErrorCategory::InvalidInput,
+            "model.muse.invalid_safety_identifier",
+            format!(
+                "Meta's safety_identifier takes 1 to {MAX_SAFETY_IDENTIFIER_CHARS} characters, \
+                 and the one sent has {length}; use EndUser::hashed, which gives 64 hex \
+                 characters"
+            ),
+        )
+        .with_provider("muse")
+    };
+    let fits = |identifier: &str| {
+        let length = identifier.chars().count();
         if length == 0 || length > MAX_SAFETY_IDENTIFIER_CHARS {
-            return Err(AdkError::new(
-                ErrorComponent::Model,
-                ErrorCategory::InvalidInput,
-                "model.muse.invalid_safety_identifier",
-                format!(
-                    "Meta's safety_identifier takes 1 to {MAX_SAFETY_IDENTIFIER_CHARS} \
-                     characters, and the end user's identifier has {length}; use \
-                     EndUser::hashed, which gives 64 hex characters"
-                ),
-            )
-            .with_provider("muse"));
+            Err(invalid_identifier(length))
+        } else {
+            Ok(())
         }
+    };
+    let mut fields = serde_json::Map::new();
+    if let Some(identifier) = overridden("safety_identifier") {
+        fits(identifier.as_str().ok_or_else(|| invalid_identifier(0))?)?;
+    } else if let Some(user) = &options.end_user {
+        fits(&user.id)?;
         fields.insert("safety_identifier".to_string(), Value::from(user.id.clone()));
     }
     if let Some(cache) = &options.cache {
@@ -158,6 +178,15 @@ fn option_fields(options: &RequestOptions) -> Result<serde_json::Map<String, Val
         };
         if let Some(retention) = retention {
             fields.insert("prompt_cache_retention".to_string(), Value::from(retention));
+        }
+    }
+    for (option, set) in [
+        ("service_tier", options.service_tier.is_some()),
+        ("compaction", options.compaction.is_some()),
+        ("model", options.model.is_some()),
+    ] {
+        if set {
+            tracing::debug!(option, "the Meta Model API has no field for this option; not sent");
         }
     }
     Ok(fields)
@@ -441,7 +470,9 @@ impl MuseClient {
         .filter_map(|key| option(key).map(|value| (key.to_string(), value.clone())))
         .collect();
         // The neutral options fill what `extensions["muse"]` leaves unset.
-        for (key, value) in option_fields(&RequestOptions::from_request(&request)?)? {
+        for (key, value) in
+            option_fields(&RequestOptions::from_request(&request)?, options.as_ref())?
+        {
             forwarded.entry(key).or_insert(value);
         }
         let wire_effort = wire_effort.map(str::to_string);
@@ -536,7 +567,7 @@ impl MuseClient {
         let reasoning_effort =
             self.requested_effort(request, None)?.map(|level| level.as_str().to_string());
         // `extensions["muse"]` wins over the neutral options.
-        let neutral = option_fields(&RequestOptions::from_request(request)?)?;
+        let neutral = option_fields(&RequestOptions::from_request(request)?, options)?;
         let field = |key: &str| {
             options
                 .and_then(|options| options.get(key))
@@ -576,11 +607,19 @@ impl MuseClient {
 #[async_trait]
 impl Llm for MuseClient {
     fn max_cost_micro_usd(&self, request: &adk_core::LlmRequest) -> Option<u64> {
+        // The cap sent: the request's or the client's, raised to Meta's minimum.
+        let output_cap = request
+            .config
+            .as_ref()
+            .and_then(|config| config.max_output_tokens)
+            .and_then(|tokens| u32::try_from(tokens).ok())
+            .or(self.config.max_tokens)
+            .map(|cap| u64::from(cap.max(super::config::MUSE_MIN_MAX_TOKENS)));
         crate::pricing::PricingCatalog::standard().max_cost_micro_usd(
             Some("muse"),
             self.name(),
             request,
-            None,
+            output_cap,
         )
     }
 
@@ -1248,6 +1287,50 @@ mod tests {
         RequestOptions::default().with_tool_choice(ToolChoice::Required).apply(&mut config);
         let error = client.build_request(&request(config), false).unwrap_err();
         assert_eq!(error.code, "model.unsupported_config");
+    }
+
+    #[test]
+    fn the_merged_value_sent_is_the_one_checked() {
+        use adk_core::EndUser;
+
+        let client = MuseClient::new(MuseConfig::ember_1_1("test-key")).unwrap();
+        let wire = |config| {
+            serde_json::to_value(client.build_request(&request(config), false).unwrap()).unwrap()
+        };
+        // An extension identifier past Meta's 64 characters is refused before sending.
+        for identifier in
+            [serde_json::json!("x".repeat(100)), serde_json::json!(""), serde_json::json!(42)]
+        {
+            let config = muse_options(serde_json::json!({ "safety_identifier": identifier }));
+            let error = client.build_request(&request(config), false).unwrap_err();
+            assert_eq!(error.code, "model.muse.invalid_safety_identifier");
+        }
+        // The extension's identifier replaces an end user Meta would refuse.
+        let mut config = muse_options(serde_json::json!({"safety_identifier": "tenant-7"}));
+        RequestOptions::default().with_end_user(EndUser::opaque("")).apply(&mut config);
+        assert_eq!(wire(config)["safety_identifier"], "tenant-7");
+        // The extension's `auto` replaces a neutral forced choice.
+        let mut config = muse_options(serde_json::json!({"tool_choice": "auto"}));
+        RequestOptions::default().with_tool_choice(ToolChoice::Required).apply(&mut config);
+        assert_eq!(wire(config)["tool_choice"], "auto");
+    }
+
+    #[test]
+    fn a_cost_cap_bounds_spark_by_the_output_cap_sent() {
+        use adk_core::Llm;
+
+        let client = MuseClient::new(MuseConfig::new("test-key", "muse-spark-1.3")).unwrap();
+        // Spark has no recorded output limit, so a request without a cap cannot be bounded.
+        assert_eq!(client.max_cost_micro_usd(&request(GenerateContentConfig::default())), None);
+        let capped = |tokens| {
+            client.max_cost_micro_usd(&request(GenerateContentConfig {
+                max_output_tokens: Some(tokens),
+                ..Default::default()
+            }))
+        };
+        assert!(capped(4096).is_some());
+        // A cap under Meta's minimum is sent as the minimum, so the bound is the minimum's.
+        assert_eq!(capped(10), capped(crate::muse::config::MUSE_MIN_MAX_TOKENS as i32));
     }
 
     #[test]

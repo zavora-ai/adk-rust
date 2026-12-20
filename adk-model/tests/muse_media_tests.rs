@@ -21,8 +21,12 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn ledger() -> Arc<InMemorySpendLedger> {
+    ledger_of(10_000_000)
+}
+
+fn ledger_of(limit: u64) -> Arc<InMemorySpendLedger> {
     let key = SpendKey::org("studio").per(SpendPeriod::Day);
-    Arc::new(InMemorySpendLedger::new(SpendLimits::new().limit(key, 10_000_000)))
+    Arc::new(InMemorySpendLedger::new(SpendLimits::new().limit(key, limit)))
 }
 
 async fn muse_spent(ledger: &InMemorySpendLedger) -> u64 {
@@ -219,8 +223,166 @@ async fn a_video_is_created_with_its_documented_body_and_metered_on_its_duration
     );
     assert_eq!((created.id.as_str(), created.status), ("video_1", VideoStatus::Queued));
     assert_eq!(created.extra["model"], "muse-video-2.0");
-    // Eight seconds at $0.08 per second.
-    assert_eq!(muse_spent(&ledger).await, 640_000);
+    // Eight seconds generated and 30 for the generated reference video, at $0.08 per second.
+    assert_eq!(muse_spent(&ledger).await, 3_040_000);
+}
+
+#[tokio::test]
+async fn five_thirty_second_reference_videos_hold_the_full_amount() {
+    let server = MockServer::start().await;
+    answering(&server, "POST", "/videos", video("video_9", "queued", None)).await;
+    let generated = || {
+        (0..5)
+            .fold(VideoRequest::new("@Video1 to @Video5 cut together"), |request, index| {
+                request.with_reference_video(MuseMediaReference::video_id(format!("video_{index}")))
+            })
+            .with_duration(VideoDuration::Seconds(8))
+    };
+    let declared = || {
+        (0..5)
+            .fold(VideoRequest::new("@Video1 to @Video5 cut together"), |request, index| {
+                request.with_reference_video(MuseMediaReference::url(format!(
+                    "https://example.com/clip-{index}.mp4"
+                )))
+            })
+            .with_reference_video_seconds(150)
+            .with_duration(VideoDuration::Seconds(8))
+    };
+    for request in [generated, declared] {
+        // 158 seconds at $0.08 is $12.64, past the $10 cap: refused before sending.
+        let capped = ModelCallScope::new().with_spend_ledger(ledger(), "studio");
+        let error = capped.within(videos(&server).create(request())).await.unwrap_err();
+        assert_eq!(error.code, "spend.limit_exceeded");
+        assert!(server.received_requests().await.unwrap().is_empty(), "nothing is sent");
+
+        let roomy = ledger_of(20_000_000);
+        let scope = ModelCallScope::new().with_spend_ledger(roomy.clone(), "studio");
+        scope.within(videos(&server).create(request())).await.unwrap();
+        assert_eq!(muse_spent(&roomy).await, 12_640_000);
+        server.reset().await;
+        answering(&server, "POST", "/videos", video("video_9", "queued", None)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_reference_video_of_undeclared_length_is_refused_under_a_cost_cap() {
+    let server = MockServer::start().await;
+    answering(&server, "POST", "/videos", video("video_10", "queued", None)).await;
+    let request = || {
+        VideoRequest::new("@Video1 in watercolour")
+            .with_reference_video(MuseMediaReference::file_id("file-clip"))
+            .with_duration(VideoDuration::Seconds(8))
+    };
+    let capped = ModelCallScope::new().with_spend_ledger(ledger_of(u64::MAX / 4), "studio");
+    let error = capped.within(videos(&server).create(request())).await.unwrap_err();
+    assert_eq!(error.code, "spend.limit_exceeded");
+    assert!(server.received_requests().await.unwrap().is_empty(), "nothing is sent");
+    // With no cap the request is sent.
+    videos(&server).create(request()).await.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+/// A server that answers each request with `reply`, raw, and closes the connection; the
+/// handle returns how many requests it read.
+async fn answering_raw(reply: &'static str) -> (String, tokio::task::JoinHandle<usize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move {
+        let mut served = 0;
+        while let Ok(Ok((mut socket, _))) =
+            tokio::time::timeout(Duration::from_millis(500), listener.accept()).await
+        {
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 8192];
+            loop {
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                request.extend_from_slice(&buffer[..read]);
+                let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                let complete = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    body.len() >= length
+                });
+                if read == 0 || complete {
+                    break;
+                }
+            }
+            served += 1;
+            let _ = socket.write_all(reply.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+        served
+    });
+    (url, handle)
+}
+
+/// A 200 whose body is cut off after one byte.
+const CUT_OFF: &str =
+    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 400\r\n\r\n{";
+
+#[tokio::test]
+async fn a_sent_video_whose_answer_is_lost_commits_the_hold_with_its_receipt() {
+    for reply in [CUT_OFF, ""] {
+        let (url, served) = answering_raw(reply).await;
+        let client =
+            MuseVideosClient::new(MuseConfig::new("test-key", "").with_base_url(url)).unwrap();
+        let ledger = ledger();
+        let scope = ModelCallScope::new().with_spend_ledger(ledger.clone(), "studio");
+        let request = VideoRequest::new("a paper boat").with_duration(VideoDuration::Seconds(8));
+        let error = scope.within(client.create(request)).await.unwrap_err();
+
+        assert_eq!(error.code, "model.muse.request");
+        assert!(!error.is_retryable(), "{error}");
+        let receipt = &error.details.metadata["receipts"][0];
+        assert_eq!(
+            (&receipt["requestedModel"], &receipt["costMicroUsd"]),
+            (&json!("muse-video-2.0"), &json!(640_000))
+        );
+        assert_eq!(muse_spent(&ledger).await, 640_000);
+        assert_eq!(served.await.unwrap(), 1, "the creation is sent once");
+    }
+}
+
+#[tokio::test]
+async fn a_sent_image_generation_whose_answer_is_lost_is_committed_and_not_retried() {
+    for reply in [CUT_OFF, ""] {
+        let (url, served) = answering_raw(reply).await;
+        let client = MuseImagesClient::new(
+            MuseConfig::new("test-key", MUSE_IMAGE_2_MODEL).with_base_url(url),
+        )
+        .unwrap();
+        let ledger = ledger();
+        let scope = ModelCallScope::new().with_spend_ledger(ledger.clone(), "studio");
+        let error = scope
+            .within(client.generate_image(ImageRequest::new("a red barn").with_n(2)))
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code, "model.muse.request");
+        assert!(!error.is_retryable(), "{error}");
+        assert_eq!(error.details.metadata["receipts"][0]["costMicroUsd"], json!(20_000));
+        assert_eq!(muse_spent(&ledger).await, 20_000);
+        assert_eq!(served.await.unwrap(), 1, "the generation is sent once");
+    }
+}
+
+#[tokio::test]
+async fn an_image_generation_answered_5xx_is_not_sent_again() {
+    let server = MockServer::start().await;
+    answering(&server, "POST", "/images/generations", ResponseTemplate::new(503)).await;
+    let ledger = ledger();
+    let scope = ModelCallScope::new().with_spend_ledger(ledger.clone(), "studio");
+    let error = scope
+        .within(images(&server).generate_image(ImageRequest::new("a red barn")))
+        .await
+        .unwrap_err();
+    assert_eq!((error.code, error.category), ("model.muse.api_error", ErrorCategory::Unavailable));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(muse_spent(&ledger).await, 0);
 }
 
 #[tokio::test]

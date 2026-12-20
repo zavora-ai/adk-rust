@@ -418,6 +418,8 @@ static ROWS: &[CapabilityRow] = &[
         models: &["gpt-6.2-sol"],
         capabilities: ModelCapabilities {
             effort_levels: LOW_TO_MAX,
+            // OpenAI's selection guide runs 6.2 Sol at medium by default.
+            default_effort: Some(EffortLevel::Medium),
             rejects: TEMPERATURE_AND_TOP_P,
             tiers: &[
                 ServiceTier::Standard,
@@ -524,6 +526,23 @@ static ROWS: &[CapabilityRow] = &[
             ..CLAUDE_5
         },
     },
+    // Fable 5.1 and 5 follow the Claude 5 sampling and thinking rules, and a forced tool choice
+    // also returns 400 on 5.1; their effort levels and tiers are not tabulated.
+    CapabilityRow {
+        provider: "anthropic",
+        models: &["claude-fable-5-1"],
+        capabilities: ModelCapabilities {
+            effort_levels: &[],
+            rejects: CLAUDE_5_AUTO_TOOL_CHOICE,
+            tiers: STANDARD,
+            ..CLAUDE_5
+        },
+    },
+    CapabilityRow {
+        provider: "anthropic",
+        models: &["claude-fable-5"],
+        capabilities: ModelCapabilities { effort_levels: &[], tiers: STANDARD, ..CLAUDE_5 },
+    },
     // Gemini: https://aistudio.google.com/docs/thinking, /docs/flex-inference and
     // /docs/priority-inference, and the Gemini 4 model pages.
     // Gemini Helium (/docs/models/gemini-helium, 2026-12-19): every level from `minimal`, no
@@ -538,6 +557,11 @@ static ROWS: &[CapabilityRow] = &[
             rejects: &[RequestParameter::TopK, RequestParameter::ExplicitCache],
             ignores: TEMPERATURE_AND_TOP_P,
             tiers: STANDARD_PRIORITY_FLEX_BATCH,
+            // Search and Maps grounding, code execution, computer use, URL context and file
+            // search (/docs/models/gemini-helium).
+            web_search: CapabilitySupport::Supported,
+            code_execution: CapabilitySupport::Supported,
+            computer_use: CapabilitySupport::Supported,
             ..GEMINI
         },
     },
@@ -581,6 +605,39 @@ static ROWS: &[CapabilityRow] = &[
             default_effort: Some(EffortLevel::Minimal),
             tiers: STANDARD_PRIORITY_FLEX_BATCH,
             ..GEMINI
+        },
+    },
+    // Gemini 3.6 Flash offers flex and priority; its thinking levels are not tabulated.
+    CapabilityRow {
+        provider: "gemini",
+        models: &["gemini-3.6-flash"],
+        capabilities: ModelCapabilities {
+            tiers: &[ServiceTier::Standard, ServiceTier::Priority, ServiceTier::Flex],
+            ..GEMINI
+        },
+    },
+    CapabilityRow { provider: "gemini", models: &["gemini-3.1-pro-preview"], capabilities: GEMINI },
+    // Gemini Live: gemini-live-1 and gemini-4-live take `minimal` to `high` and
+    // gemini-live-duplex-1 `low` to `high`; Google Search is the only built-in tool the Live
+    // API offers.
+    CapabilityRow {
+        provider: "gemini-live",
+        models: &["gemini-live-1", "gemini-4-live"],
+        capabilities: ModelCapabilities {
+            effort_levels: MINIMAL_TO_HIGH,
+            web_search: CapabilitySupport::Supported,
+            code_execution: CapabilitySupport::Unsupported,
+            ..UNDOCUMENTED
+        },
+    },
+    CapabilityRow {
+        provider: "gemini-live",
+        models: &["gemini-live-duplex-1"],
+        capabilities: ModelCapabilities {
+            effort_levels: LOW_TO_HIGH,
+            web_search: CapabilitySupport::Supported,
+            code_execution: CapabilitySupport::Unsupported,
+            ..UNDOCUMENTED
         },
     },
     // DeepSeek: https://api-docs.deepseek.com/guides/thinking_mode; `none` turns thinking
@@ -632,7 +689,7 @@ static ROWS: &[CapabilityRow] = &[
         },
     },
     // Mistral: https://docs.mistral.ai/inference/conversations/reasoning. Mistral 5 Flash and
-    // Nano document no effort levels and have no row.
+    // Nano document no effort levels; Priority Tier and batch are priced on their cards.
     CapabilityRow {
         provider: "mistral",
         models: MISTRAL_LARGE_4_MODELS,
@@ -640,10 +697,30 @@ static ROWS: &[CapabilityRow] = &[
     },
     CapabilityRow {
         provider: "mistral",
-        models: &["mistral-small-2603", "mistral-small-latest", "mistral-medium-3-5"],
+        models: &["mistral-5-flash", "mistral-5-0-flash", "mistral-5-nano", "mistral-5-0-nano"],
+        capabilities: ModelCapabilities { tiers: STANDARD_PRIORITY_BATCH, ..UNDOCUMENTED },
+    },
+    CapabilityRow {
+        provider: "mistral",
+        models: &[
+            "mistral-small-2603",
+            "mistral-small-latest",
+            "mistral-medium-3-5",
+            "mistral-medium-latest",
+        ],
         capabilities: ModelCapabilities {
             effort_levels: &[EffortLevel::None, EffortLevel::High],
             tiers: STANDARD_PRIORITY_BATCH,
+            ..UNDOCUMENTED
+        },
+    },
+    // GLM 5.3 and 5.3 Flash, which Mistral hosts (/inference/conversations/reasoning): low,
+    // high and max; their tiers are not on a card.
+    CapabilityRow {
+        provider: "mistral",
+        models: &["zai-glm-5-3", "zai-glm-5", "zai-glm-latest", "zai-glm-5-3-flash"],
+        capabilities: ModelCapabilities {
+            effort_levels: &[EffortLevel::Low, EffortLevel::High, EffortLevel::Max],
             ..UNDOCUMENTED
         },
     },
@@ -771,6 +848,7 @@ pub fn validate_effort(
             "deepseek" => "model.deepseek.effort_unsupported",
             "muse" => "model.muse.effort_unsupported",
             "mistral" => "model.mistral.effort_unsupported",
+            "gemini-live" => "model.gemini-live.effort_unsupported",
             _ => "model.effort_unsupported",
         };
         let accepted = capabilities
@@ -876,15 +954,21 @@ mod tests {
 
     #[test]
     fn tiers_match_the_rate_cards() {
+        // Tiers a row offers that no card prices, so a request for one is unbounded.
+        const UNPRICED: &[(&str, ServiceTier, &str)] = &[
+            ("gemini-3.8-flash", ServiceTier::Priority, "+75–100%, no per-model figure"),
+            ("gemini-3.8-flash", ServiceTier::Batch, "batch published for Gemini 4 only"),
+            ("gemini-3.5-flash-lite", ServiceTier::Priority, "+75–100%, no per-model figure"),
+            ("gemini-3.5-flash-lite", ServiceTier::Batch, "batch published for Gemini 4 only"),
+            ("gemini-3.6-flash", ServiceTier::Priority, "+75–100%, no per-model figure"),
+        ];
         let pricing = PricingCatalog::standard();
         let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
         let mut checked = 0;
         for row in ROWS {
             for model in row.models {
-                let Some(card) = pricing.rate_card(Some(row.provider), model) else {
-                    continue;
-                };
-                checked += 1;
+                let card = pricing.rate_card(Some(row.provider), model);
+                checked += usize::from(card.is_some());
                 for (tier, priced) in [
                     (ServiceTier::Standard, PriceTier::Standard),
                     (ServiceTier::Priority, PriceTier::Priority),
@@ -892,8 +976,21 @@ mod tests {
                     (ServiceTier::Flex, PriceTier::Flex),
                     (ServiceTier::Batch, PriceTier::Batch),
                 ] {
+                    // Without a card, the model's own price covers the standard tier only.
+                    let Some(card) = card else {
+                        if tier != ServiceTier::Standard {
+                            let excused = UNPRICED.iter().any(|(m, t, _)| m == model && *t == tier);
+                            assert!(
+                                excused || !row.capabilities.tiers.contains(&tier),
+                                "{}/{model} offers {tier:?} and has no rate card",
+                                row.provider
+                            );
+                        }
+                        continue;
+                    };
+                    let excused = UNPRICED.iter().any(|(m, t, _)| m == model && *t == tier);
                     assert_eq!(
-                        row.capabilities.tiers.contains(&tier),
+                        row.capabilities.tiers.contains(&tier) && !excused,
                         card.tier_multiplier(priced, date).is_some(),
                         "{}/{model} {tier:?}",
                         row.provider
@@ -901,8 +998,55 @@ mod tests {
                 }
             }
         }
-        // At least the eight GPT-6, four Gemini 4 and four Claude 5 models with cards.
-        assert!(checked >= 16, "{checked} rows checked");
+        // The eight GPT-6, four Gemini 4, Helium, two Gemini Flash and four Claude 5 models,
+        // and the Mistral rows.
+        assert!(checked >= 19, "{checked} rows checked");
+    }
+
+    /// Every current text and live model of a provider with a capability table has a row.
+    #[test]
+    fn every_current_model_of_a_tabled_provider_has_a_row() {
+        use crate::catalog::{MODEL_CATALOG, ModelLifecycle, ModelRole};
+
+        // Earlier generations and models whose capability pages the research does not cover.
+        const UNTABLED: &[&str] = &[
+            "gemini-2.5-flash-lite",
+            "gpt-6-cyber",
+            "claude-mythos-5-2",
+            "claude-mythos-5-1",
+            "claude-mythos-5",
+            "claude-opus-5",
+            "claude-sonnet-5",
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5",
+            // Speech to speech, with no reasoning or tool parameters of its own.
+            "muse-realtime-voice-1.0",
+            // The Live default until gemini-live-1 is priced (D-3).
+            "gemini-3.1-flash-live-preview",
+        ];
+        let tabled =
+            ["openai", "anthropic", "gemini", "gemini-live", "deepseek", "muse", "mistral"];
+        let missing: Vec<_> = MODEL_CATALOG
+            .iter()
+            .filter(|entry| {
+                tabled.contains(&entry.provider)
+                    && !UNTABLED.contains(&entry.model)
+                    && matches!(entry.lifecycle, ModelLifecycle::Active | ModelLifecycle::Preview)
+                    && matches!(
+                        entry.role,
+                        ModelRole::Balanced
+                            | ModelRole::Flagship
+                            | ModelRole::Economy
+                            | ModelRole::Realtime
+                    )
+                    && find_row(entry.provider, entry.model).is_none()
+            })
+            .map(|entry| format!("{}/{}", entry.provider, entry.model))
+            .collect();
+        assert!(missing.is_empty(), "no capability row: {missing:?}");
     }
 
     #[test]
@@ -1044,9 +1188,9 @@ mod tests {
             compaction: CapabilitySupport::Unsupported,
             cached_instructions: CapabilitySupport::Unknown,
             message_phases: CapabilitySupport::Unknown,
-            web_search: CapabilitySupport::Unknown,
-            code_execution: CapabilitySupport::Unknown,
-            computer_use: CapabilitySupport::Unknown,
+            web_search: CapabilitySupport::Supported,
+            code_execution: CapabilitySupport::Supported,
+            computer_use: CapabilitySupport::Supported,
             audio_input: CapabilitySupport::Unknown,
             video_input: CapabilitySupport::Unknown,
             context_window_tokens: Some(1_048_576),

@@ -126,7 +126,8 @@ async fn a_chained_gpt_6_3_astra_request_keeps_instructions_and_the_request_tier
         .with_prompt_cache_retention(PromptCacheRetention::TwentyFourHours);
     let openai = json!({
         "previous_response_id": "resp_1",
-        "service_tier": "flex",
+        // 6.3 Astra is not served at flex, so the request asks for the standard tier.
+        "service_tier": "default",
         "prompt_cache_retention": "in_memory",
     });
     let body = sent_body(config, conversation("gpt-6.3-astra", openai)).await;
@@ -138,7 +139,13 @@ async fn a_chained_gpt_6_3_astra_request_keeps_instructions_and_the_request_tier
             &body["service_tier"],
             &body["prompt_cache_retention"]
         ),
-        (&json!("Be brief."), &user("Hi"), &json!("resp_1"), &json!("flex"), &json!("in_memory"))
+        (
+            &json!("Be brief."),
+            &user("Hi"),
+            &json!("resp_1"),
+            &json!("default"),
+            &json!("in_memory")
+        )
     );
 }
 
@@ -284,4 +291,21 @@ async fn an_unknown_stored_conversation_is_not_found() {
         (error.code, error.category, error.details.upstream_status_code),
         ("model.openai_responses.compaction_not_found", ErrorCategory::NotFound, Some(404))
     );
+}
+
+#[tokio::test]
+async fn a_compaction_stopped_by_a_safety_policy_is_a_final_policy_stop() {
+    for policy in ["cyber_policy", "misalignment_policy_violation"] {
+        let server = compaction_server(
+            403,
+            json!({"error": {"message": "This request was stopped.", "type": "invalid_request_error",
+                "code": policy}}),
+        )
+        .await;
+        let model = client(&server, OpenAIResponsesConfig::new("test-key", "gpt-6.3-astra"));
+        let error = model.compact_response("resp_1").await.unwrap_err();
+        assert!(error.is_policy_stop(), "{policy}: {error}");
+        assert!(!error.is_retryable(), "{policy}");
+        assert_eq!(error.details.upstream_status_code, Some(403));
+    }
 }

@@ -149,11 +149,7 @@ mod request_options {
             request,
             RequestOptions::new()
                 .with_effort(EffortLevel::Max)
-                .with_tool_choice(ToolChoice::Only(vec![
-                    "lookup".to_string(),
-                    "web_search".to_string(),
-                    "crm".to_string(),
-                ]))
+                .with_tool_choice(ToolChoice::Only(vec!["lookup".to_string(), "crm".to_string()]))
                 .with_service_tier(ServiceTier::Priority)
                 .with_cache(
                     CachePolicy::new()
@@ -196,7 +192,6 @@ mod request_options {
                 "reasoning": {"effort": "max"},
                 "tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": [
                     {"type": "function", "name": "lookup"},
-                    {"type": "web_search"},
                     {"type": "mcp", "server_label": "crm"},
                 ]},
                 "service_tier": "priority",
@@ -342,6 +337,68 @@ mod request_options {
     }
 
     #[tokio::test]
+    async fn extension_options_are_checked_like_the_neutral_ones() {
+        for (openai, code) in [
+            (json!({"service_tier": "batch"}), "model.openai_responses.service_tier_unsupported"),
+            // 6.3 Astra is not served at flex.
+            (json!({"service_tier": "flex"}), "model.openai_responses.service_tier_unsupported"),
+            (json!({"service_tier": "gold"}), "model.openai_responses.service_tier_unsupported"),
+            (
+                json!({"prompt_cache_key": "k".repeat(65)}),
+                "model.openai_responses.invalid_prompt_cache_key",
+            ),
+            (
+                json!({"safety_identifier": "u".repeat(129)}),
+                "model.openai_responses.invalid_safety_identifier",
+            ),
+            (
+                json!({"prompt_cache_options": "12h"}),
+                "model.openai_responses.invalid_prompt_cache_options",
+            ),
+        ] {
+            let error =
+                refused("gpt-6.3-astra", with_openai(hello("gpt-6.3-astra"), openai.clone())).await;
+            assert_eq!(error.code, code, "{openai}");
+        }
+        // A valid extension value is sent as given, and its cache options merge with the
+        // neutral ones key by key.
+        let request = with_openai(
+            with_options(
+                hello("gpt-6.3-astra"),
+                RequestOptions::new().with_cache(CachePolicy::new().with_ttl(CacheTtl::Long)),
+            ),
+            json!({"service_tier": "fast", "prompt_cache_options": {"mode": "explicit"}}),
+        );
+        let body = sent_body("gpt-6.3-astra", request).await;
+        assert_eq!(
+            (&body["service_tier"], &body["prompt_cache_options"]),
+            (&json!("fast"), &json!({"mode": "explicit", "ttl": "12h"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn only_names_declared_functions_custom_tools_and_mcp_servers() {
+        let only = |names: &[&str]| {
+            RequestOptions::new().with_tool_choice(ToolChoice::Only(
+                names.iter().map(|name| (*name).to_string()).collect(),
+            ))
+        };
+        let mut request = with_options(hello("gpt-6.3-astra"), only(&["web_search"]));
+        request.tools = tools();
+        let error = refused("gpt-6.3-astra", request).await;
+        assert_eq!(error.code, "model.openai_responses.tool_choice_unsupported");
+
+        // Persistent reasoning adds `clock`, which a restricted choice cannot name.
+        let mut request = with_openai(
+            with_options(hello("gpt-6.3-astra"), only(&["lookup"])),
+            json!({"persistent_reasoning": true}),
+        );
+        request.tools = tools();
+        let error = refused("gpt-6.3-astra", request).await;
+        assert_eq!(error.code, "model.openai_responses.tool_choice_unsupported");
+    }
+
+    #[tokio::test]
     async fn the_cache_key_and_end_user_are_bounded() {
         let long_key =
             RequestOptions::new().with_cache(CachePolicy::new().with_key("k".repeat(65)));
@@ -384,6 +441,42 @@ mod request_options {
         let past = RequestOptions::new().with_cache(CachePolicy::new().with_breakpoint(3));
         let error = refused("gpt-6.1-sol", with_options(request, past)).await;
         assert_eq!(error.code, "model.openai_responses.invalid_cache_breakpoint");
+    }
+
+    #[tokio::test]
+    async fn a_tool_returning_a_document_sends_it_as_an_input_file_and_a_video_is_refused() {
+        let returning = |mime_type: &str, uri: &str| {
+            let response = FunctionResponseData::with_file_data(
+                "fetch",
+                json!({"ok": true}),
+                vec![adk_core::FileDataPart {
+                    mime_type: mime_type.to_string(),
+                    file_uri: uri.to_string(),
+                    annotations: None,
+                }],
+            );
+            LlmRequest::new(
+                "gpt-6.3-astra",
+                vec![Content {
+                    role: "user".to_string(),
+                    parts: vec![Part::FunctionResponse {
+                        function_response: response,
+                        id: Some("call_1".to_string()),
+                        annotations: None,
+                    }],
+                }],
+            )
+        };
+        let body = sent_body("gpt-6.3-astra", returning("application/pdf", "file-abc")).await;
+        assert_eq!(
+            body["input"][0],
+            json!({"type": "function_call_output", "call_id": "call_1", "output": [
+                {"type": "input_text", "text": "{\"ok\":true}"},
+                {"type": "input_file", "file_id": "file-abc"},
+            ]})
+        );
+        let error = refused("gpt-6.3-astra", returning("video/mp4", "file-vid")).await;
+        assert_eq!(error.code, "model.openai_responses.unsupported_media");
     }
 
     #[tokio::test]
@@ -521,6 +614,11 @@ mod configuration_updates {
         ]);
         let body = sent_body("gpt-5.6-terra", conversation("gpt-5.6-terra", &change())).await;
         assert_eq!(body["input"], without_change);
+        // A model with no capability row, such as a fallback or a deployment name, gets none.
+        for model in ["gpt-4.1", "my-azure-deployment"] {
+            let body = sent_body(model, conversation(model, &change())).await;
+            assert_eq!(body["input"], without_change, "{model}");
+        }
 
         let mut request = conversation("gpt-6.2-sol", &change());
         request.tools.insert(
@@ -1128,6 +1226,19 @@ mod audio_input {
                     .collect(),
                 "model.openai_responses.audio_too_large",
             ),
+            (
+                // Two `data:` URLs under the 50 MiB URL limit decode to 72 MiB together.
+                (0..2)
+                    .map(|_| {
+                        user(vec![Part::FileData {
+                            mime_type: "audio/wav".to_string(),
+                            file_uri: format!("data:audio/wav;base64,{}", "A".repeat(48 << 20)),
+                            annotations: None,
+                        }])
+                    })
+                    .collect(),
+                "model.openai_responses.audio_too_large",
+            ),
         ] {
             let error = refused("gpt-6.3-astra", LlmRequest::new("gpt-6.3-astra", contents)).await;
             assert_eq!(error.code, code);
@@ -1145,13 +1256,24 @@ mod audio_input {
             }}),
         ))
         .await;
+        // System contents send only their text, so their audio is not counted.
+        let system = Content {
+            role: "system".to_string(),
+            parts: vec![
+                Part::Text { text: "Be brief.".to_string() },
+                Part::inline_data("audio/wav", wav()),
+            ],
+        };
         let request = LlmRequest::new(
             "gpt-6.3-astra",
-            vec![user(vec![
-                Part::inline_data("audio/pcm;rate=16000", pcm(59)),
-                Part::inline_data("audio/wav", wav()),
-                Part::Text { text: "Summarize the call.".to_string() },
-            ])],
+            vec![
+                system,
+                user(vec![
+                    Part::inline_data("audio/pcm;rate=16000", pcm(59)),
+                    Part::inline_data("audio/wav", wav()),
+                    Part::Text { text: "Summarize the call.".to_string() },
+                ]),
+            ],
         );
         let sink = Arc::new(InMemoryReceiptSink::new());
         let scope = ModelCallScope::new().with_receipt_sink(sink.clone());
