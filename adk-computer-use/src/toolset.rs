@@ -272,6 +272,10 @@ impl ComputerUseToolset {
     ///
     /// #[async_trait]
     /// impl ComputerActuator for NoOp {
+    ///     fn display_size(&self) -> Option<(u32, u32)> {
+    ///         Some((1280, 800))
+    ///     }
+    ///
     ///     async fn perform(&self, _action: ComputerAction) -> Result<ActuationOutput> {
     ///         Ok(ActuationOutput::Done)
     ///     }
