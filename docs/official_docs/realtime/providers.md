@@ -152,9 +152,9 @@ adk-rust = { version = "3.0.0", features = ["openai-live"] }
   `LiveResponsesDriver::with_meter` commits each backend response's token usage from its
   nested `response.done`, with a receipt naming the backend model. Live starts backend calls
   itself, so the usage is committed after the fact: spend the scope refuses is still
-  recorded past the cap, and the session is then closed. An unpriced backend model is
-  recorded as units and a receipt without a cost, and the session closes when a cost cap is
-  set.
+  recorded past the cap with `ModelCallScope::commit_unreserved`, the ledger already over it
+  included, and the session is then closed. An unpriced backend model is recorded as units
+  and a receipt without a cost, and the session closes when a cost cap is set.
 - **Decisions**: `LiveDelegationMode::Decisions` has OpenAI Decisions answer fixed
   questions for each delegation, and `LiveConfig::with_triggers` asks questions of the
   caller's or Live's transcript (at most two triggers, one per transcript;
@@ -171,7 +171,8 @@ adk-rust = { version = "3.0.0", features = ["openai-live"] }
   Decisions endpoint — $0.10 per million input tokens, $0.01 cached, output free — or those
   of `LiveMeter::with_decision_pricing`. Live asks before the client hears of it, so the
   tokens are committed after the fact; when the ledger refuses them, the session's open hold
-  carries them and the session closes.
+  carries them and the session closes, and tokens read after the session's last commit are
+  recorded without a reservation.
 - **Speech eagerness and caller audio** (`gpt-live-1.2`): `LiveConfig::with_speech_eagerness`
   sets how readily Live replies when the caller pauses — `Low`, `Medium` (the API's default)
   or `High`; OpenAI recommends `Low` when Live answers during the caller's pauses. It is

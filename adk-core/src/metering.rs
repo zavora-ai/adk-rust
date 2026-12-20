@@ -1052,6 +1052,82 @@ impl ModelCallScope {
             }
         }
     }
+
+    /// Records usage a call incurred without a reservation, as [`UsageHold::commit`]
+    /// records it: the cost in the spend ledger ([`SpendLedger::commit_unreserved`]), the
+    /// cost and units in the run budget, and the receipt in the scope's sinks.
+    ///
+    /// For a call the vendor ran although [`begin_usage`](Self::begin_usage) refused it,
+    /// such as a response a full-duplex session made before the refusal reached it. Nothing
+    /// is checked, a frozen kill switch and an exceeded cap included: the spend already
+    /// happened, and later reservations must see it. An unpriced call, which reserved no
+    /// bound to commit in its place, records nothing in the ledger, logs a warning, and
+    /// counts as unpriced in the run budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns the ledger's error when it does not record the cost. The budget and the
+    /// receipt are recorded either way.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use adk_core::{
+    ///     InMemorySpendLedger, MeteredUsage, ModelCallScope, SpendKey, SpendLedger, SpendLimits,
+    ///     SpendPeriod, UsageCall, UsageUnit, UsageVector,
+    /// };
+    ///
+    /// # async fn demo() -> adk_core::Result<()> {
+    /// let limits = SpendLimits::new().limit(SpendKey::org("acme").per(SpendPeriod::Day), 5_000);
+    /// let ledger = Arc::new(InMemorySpendLedger::new(limits));
+    /// let scope = ModelCallScope::new().with_spend_ledger(ledger.clone(), "acme");
+    ///
+    /// let call = UsageCall::new("openai", "gpt-6-luna").with_max_cost_micro_usd(7_000);
+    /// assert!(scope.begin_usage(&call).await.is_err());
+    /// let usage = MeteredUsage::new(UsageVector::new().with(UsageUnit::InputTokens, 3_500))
+    ///     .with_cost_micro_usd(7_000);
+    /// scope.commit_unreserved(&call, usage).await?;
+    /// assert_eq!(ledger.spent(&SpendKey::org("acme"), SpendPeriod::Day).await?, 7_000);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn commit_unreserved(&self, call: &UsageCall, mut usage: MeteredUsage) -> Result<()> {
+        if let Some(tracker) = &self.budget {
+            tracker.record_units(
+                &call.model,
+                &UsageVector::new(),
+                &usage.units,
+                usage.cost_micro_usd,
+            );
+        }
+        let recorded = match (&self.spend, self.vendor_spend_key(&call.vendor)) {
+            (Some(spend), Some(key)) => match usage.cost_micro_usd {
+                Some(amount) => spend.ledger.commit_unreserved(&key, amount).await,
+                None => {
+                    tracing::warn!(
+                        spend.key = %key,
+                        "unreserved usage reported no cost; nothing is recorded in the spend ledger"
+                    );
+                    Ok(())
+                }
+            },
+            _ => Ok(()),
+        };
+        if !self.receipt_sinks.is_empty() {
+            let mut receipt = usage.receipt.take().unwrap_or_else(|| {
+                Receipt::new(call.model.clone(), String::new()).with_provider(call.vendor.clone())
+            });
+            if receipt.acting_agent.is_none() {
+                receipt.acting_agent = self.acting_agent.clone();
+            }
+            if receipt.cost_micro_usd.is_none() {
+                receipt.cost_micro_usd = usage.cost_micro_usd;
+            }
+            record_receipt(&self.receipt_sinks, &receipt).await;
+        }
+        recorded
+    }
 }
 
 /// One call billed in units: the vendor and model it is billed under, the most it can
@@ -1530,6 +1606,57 @@ mod tests {
         assert_eq!(tracker.usage().cost_micro_usd, 20_000);
         assert_eq!(tracker.usage().model_calls, 0);
         assert_eq!(tracker.units(), UsageVector::new().with(UsageUnit::Images, 2));
+    }
+
+    #[tokio::test]
+    async fn refused_usage_that_already_happened_is_recorded_past_the_cap() {
+        let ledger = capped(25_000);
+        let tracker = Arc::new(BudgetTracker::new(RunBudget::new()));
+        let sink = Arc::new(crate::InMemoryReceiptSink::new());
+        let scope = ModelCallScope::new()
+            .with_budget(tracker.clone())
+            .with_spend_ledger(ledger.clone(), "acme")
+            .with_receipt_sink(sink.clone())
+            .with_acting_agent(AgentId::new("urn:adk:agent:desk/router").unwrap());
+        scope.meter(image_call(2), async { Ok(((), images(2))) }).await.unwrap();
+        // Two more images do not fit, and once committed the ledger is past its cap, so a
+        // third does not fit an empty reservation either.
+        for _ in 0..2 {
+            assert!(scope.begin_usage(&image_call(2)).await.is_err());
+            scope.commit_unreserved(&image_call(2), images(2)).await.unwrap();
+        }
+
+        let key = SpendKey::org("acme").with_vendor("muse");
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 60_000);
+        assert_eq!(tracker.usage().cost_micro_usd, 60_000);
+        assert_eq!(tracker.units(), UsageVector::new().with(UsageUnit::Images, 6));
+        let receipts = sink.receipts().await;
+        assert_eq!(receipts.len(), 3);
+        let refused = &receipts[2];
+        assert_eq!(
+            (refused.requested_model.as_str(), refused.provider.as_deref(), refused.cost_micro_usd),
+            ("muse-image-1.0", Some("muse"), Some(20_000))
+        );
+        assert_eq!(
+            refused.acting_agent.as_ref().map(AgentId::as_str),
+            Some("urn:adk:agent:desk/router")
+        );
+    }
+
+    #[tokio::test]
+    async fn unpriced_unreserved_usage_counts_as_unpriced_and_commits_no_cost() {
+        let ledger = capped(1_000);
+        let tracker = Arc::new(BudgetTracker::new(RunBudget::new().max_cost_usd(5.0)));
+        let scope = ModelCallScope::new()
+            .with_budget(tracker.clone())
+            .with_spend_ledger(ledger.clone(), "acme");
+        let tokens = UsageVector::new().with(UsageUnit::InputTokens, 900);
+        scope
+            .commit_unreserved(&UsageCall::new("deepgram", "nova-3"), MeteredUsage::new(tokens))
+            .await
+            .unwrap();
+        assert_eq!(ledger.spent(&SpendKey::org("acme"), SpendPeriod::Day).await.unwrap(), 0);
+        assert_eq!(tracker.check().unwrap_err().code(), "budget.cost_unknown");
     }
 
     #[tokio::test]
