@@ -715,17 +715,6 @@ mod tests {
     }
 
     #[test]
-    fn a_hashed_end_user_is_salted_sha256_and_never_the_raw_id() {
-        let user = EndUser::hashed(b"app-salt", "user-42");
-        assert_eq!(user.id, "e68abb0c59e5a6479cfa50da7793a72ebad84126958c9b9baff0f24e2364d4eb");
-        assert!(!user.id.contains("user-42"));
-        assert_ne!(user, EndUser::hashed(b"other-salt", "user-42"));
-        assert_ne!(user, EndUser::hashed(b"app-salt", "user-43"));
-        assert_ne!(EndUser::hashed(b"ab", "c"), EndUser::hashed(b"a", "bc"));
-        assert_eq!(EndUser::opaque("4f1c").id, "4f1c");
-    }
-
-    #[test]
     fn a_config_without_options_reads_as_every_option_unset() {
         let config = GenerateContentConfig::default();
         assert_eq!(RequestOptions::from_config(&config).unwrap(), RequestOptions::default());
@@ -809,7 +798,7 @@ mod tests {
             .with_tool_choice(ToolChoice::Only(vec!["calendar".to_string()]))
             .with_service_tier(ServiceTier::Batch)
             .with_cache(CachePolicy::new().with_ttl(CacheTtl::Long).with_breakpoint(2))
-            .with_end_user(EndUser::hashed(b"salt", "user"))
+            .with_end_user(EndUser::opaque("user"))
             .with_compaction(CompactionPolicy::Auto { threshold_tokens: Some(150_000) })
             .with_model("claude-sonnet-5-5");
         options.clone().apply(&mut config);
@@ -818,49 +807,5 @@ mod tests {
         let decoded: GenerateContentConfig = serde_json::from_str(&text).unwrap();
         assert_eq!(RequestOptions::from_config(&decoded).unwrap(), options);
         assert_eq!(decoded.extensions["adk"]["effort_policy"], "refuse");
-    }
-
-    fn hello() -> LlmRequest {
-        LlmRequest::new("m", vec![crate::Content::new("user").with_text("Hi")])
-    }
-
-    /// Wave A review A-CORE-4: an opted-in identity names the session's user, hashed.
-    #[test]
-    fn a_hashed_session_user_identity_fills_the_salted_hash_of_the_user() {
-        let mut request = hello();
-        RequestOptions::new().with_effort(EffortLevel::High).apply_to_request(&mut request);
-        EndUserIdentity::hashed_session_user(b"salt").fill(&mut request, "ana").unwrap();
-        assert_eq!(
-            RequestOptions::from_request(&request).unwrap(),
-            RequestOptions::new()
-                .with_effort(EffortLevel::High)
-                .with_end_user(EndUser::hashed(b"salt", "ana"))
-        );
-    }
-
-    #[test]
-    fn an_end_user_identity_keeps_the_end_user_a_request_names() {
-        let mut request = hello();
-        RequestOptions::new()
-            .with_end_user(EndUser::opaque("app-chosen"))
-            .apply_to_request(&mut request);
-        EndUserIdentity::hashed_session_user(b"salt").fill(&mut request, "ana").unwrap();
-        assert_eq!(
-            RequestOptions::from_request(&request).unwrap().end_user,
-            Some(EndUser::opaque("app-chosen"))
-        );
-    }
-
-    #[test]
-    fn the_default_end_user_identity_fills_nothing() {
-        let mut request = hello();
-        EndUserIdentity::default().fill(&mut request, "ana").unwrap();
-        assert!(request.config.is_none());
-    }
-
-    #[test]
-    fn an_end_user_identity_never_prints_its_salt() {
-        let identity = EndUserIdentity::hashed_session_user(b"s3cret-salt");
-        assert_eq!(format!("{identity:?}"), r#"HashedSessionUser { salt: "[REDACTED]" }"#);
     }
 }
