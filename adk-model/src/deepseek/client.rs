@@ -43,7 +43,7 @@ const INVALID_USER_ID: &str = "model.deepseek.invalid_user_id";
 const MAX_USER_ID_BYTES: usize = 512;
 
 /// An `InvalidInput` error with `code`, refused before sending.
-fn refused(code: &'static str, message: String) -> AdkError {
+pub(super) fn refused(code: &'static str, message: String) -> AdkError {
     AdkError::new(ErrorComponent::Model, ErrorCategory::InvalidInput, code, message)
         .with_provider("deepseek")
 }
@@ -281,8 +281,10 @@ impl DeepSeekClient {
     /// `model.deepseek.effort_unsupported` when the request's effort has no DeepSeek level
     /// and its `EffortPolicy` is `Refuse`; `model.deepseek.tool_choice_in_thinking_mode` for a
     /// forced tool choice while thinking is on; `model.deepseek.tool_choice_unsupported` for a
-    /// tool choice naming an undeclared tool; and `model.deepseek.invalid_user_id` for an end
-    /// user DeepSeek's `user_id` does not accept.
+    /// tool choice naming an undeclared tool or a hosted web tool;
+    /// `model.deepseek.hosted_tool_unsupported` for a hosted web tool on a model other than
+    /// `deepseek-flash`, with the hosted-tool errors of [`convert::convert_tools`]; and
+    /// `model.deepseek.invalid_user_id` for an end user DeepSeek's `user_id` does not accept.
     fn build_request(
         &self,
         request: &LlmRequest,
@@ -304,19 +306,20 @@ impl DeepSeekClient {
             tracing::debug!("deepseek ignores frequency_penalty and presence_penalty; not sent");
         }
         // `deepseek-flash`, and the retired Flash names it serves, take images in `tool` and
-        // `system` messages; other models get a tool's images in a user message after it.
-        let images_beyond_user = matches!(
+        // `system` messages, where other models get a tool's images in a user message after
+        // it, and serve the hosted web tools.
+        let flash = matches!(
             self.config.model.as_str(),
             "deepseek-flash" | "deepseek-v4-flash" | "deepseek-v4-flash-vision-exp"
         );
-        let contents = if images_beyond_user {
+        let contents = if flash {
             std::borrow::Cow::Borrowed(request.contents.as_slice())
         } else {
             crate::tool_result::with_images(&request.contents)
         };
         let mut messages: Vec<_> = contents
             .iter()
-            .flat_map(|content| convert::content_to_messages(content, images_beyond_user))
+            .flat_map(|content| convert::content_to_messages(content, flash))
             .collect();
 
         // Chat Completions' structured-output contract is JSON Output: `response_format`
@@ -342,8 +345,22 @@ impl DeepSeekClient {
         let mut tools = if request.tools.is_empty() {
             None
         } else {
-            Some(convert::convert_tools(&request.tools, self.config.strict_tools))
+            Some(convert::convert_tools(&request.tools, self.config.strict_tools)?)
         };
+        let hosted = |tool: &&convert::Tool| tool.function.is_none();
+        if let Some(tool) = tools.iter().flatten().find(hosted)
+            && !flash
+        {
+            return Err(refused(
+                convert::HOSTED_TOOL_UNSUPPORTED,
+                format!(
+                    "DeepSeek serves its hosted {} on deepseek-flash only, not {}; send the \
+                     request to deepseek-flash, or use adk_tool::DeepSeekWebSearchTool with \
+                     OpenAIResponsesClient for web search on deepseek-v4-pro",
+                    tool.tool_type, self.config.model
+                ),
+            ));
+        }
         let options = RequestOptions::from_request(request)?;
         // `extensions["deepseek"]` carries the wire forms, which win over the neutral options.
         let extension = |key: &str| {
@@ -353,7 +370,22 @@ impl DeepSeekClient {
                 .filter(|value| !value.is_null())
         };
         let tool_choice = match (extension("tool_choice"), &options.tool_choice) {
-            (Some(raw), _) => Some(raw.clone()),
+            (Some(raw), _) => {
+                let named = raw.pointer("/function/name").or_else(|| raw.get("type"));
+                if let Some(name) = named.and_then(Value::as_str).filter(|name| {
+                    convert::HOSTED_WEB_TOOLS.contains(name)
+                        || tools.iter().flatten().filter(hosted).any(|tool| tool.name == *name)
+                }) {
+                    return Err(refused(
+                        TOOL_CHOICE_UNSUPPORTED,
+                        format!(
+                            "DeepSeek returns HTTP 400 for a tool_choice naming the hosted \
+                             {name}; send auto, and the model calls it when it needs it"
+                        ),
+                    ));
+                }
+                Some(raw.clone())
+            }
             (None, None) => None,
             (None, Some(ToolChoice::Auto)) => Some(Value::from("auto")),
             (None, Some(ToolChoice::None)) => Some(Value::from("none")),
@@ -361,9 +393,8 @@ impl DeepSeekClient {
             // DeepSeek has no allowed-tools list, so only the named tools are declared.
             (None, Some(ToolChoice::Only(names))) => {
                 let declared = tools.as_deref().unwrap_or_default();
-                if let Some(unknown) = names
-                    .iter()
-                    .find(|name| !declared.iter().any(|tool| &tool.function.name == *name))
+                if let Some(unknown) =
+                    names.iter().find(|name| !declared.iter().any(|tool| &tool.name == *name))
                 {
                     return Err(refused(
                         TOOL_CHOICE_UNSUPPORTED,
@@ -374,7 +405,7 @@ impl DeepSeekClient {
                     ));
                 }
                 if let Some(tools) = tools.as_mut() {
-                    tools.retain(|tool| names.contains(&tool.function.name));
+                    tools.retain(|tool| names.contains(&tool.name));
                 }
                 Some(Value::from("auto"))
             }

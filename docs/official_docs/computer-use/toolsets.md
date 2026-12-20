@@ -251,6 +251,94 @@ person's desktop.
 > **Note:** `ComputerUseToolset` offers no member for the new actions yet, so a model cannot ask
 > for them through it.
 
+### OpenAI's computer tool
+
+OpenAI's GA `computer` tool sends a `computer_call` with a batch of `actions` and, at times,
+`pending_safety_checks`. With the `openai-computer` feature of `adk-computer-use`,
+`OpenAIComputerTool` declares the tool (`{"type": "computer"}`), and the OpenAI Responses client
+hands it each completed call as one function call
+([Client-Executed Calls](../models/openai-responses.md#client-executed-calls)). The tool puts
+every action through the governed path on its own:
+
+1. **Safety checks.** Pending checks go to a person first as
+   `computer.acknowledge_safety_checks`, a call that always needs confirmation; its arguments
+   are the checks' `code` and `message` and the batch. Only an approval acknowledges them. A
+   refusal runs no action; a held decision runs none either, and the same call made again runs
+   once a person approves it. A tool policy cannot acknowledge a check, only deny it.
+2. **Each action, in order.** An action is read, checked against the display and what the
+   actuator performs, and authorized as the matching computer use member, with the action's wire
+   object as its arguments. Authorization stops at the first action that is not allowed, so the
+   whole batch is decided before anything acts, on the screenshot the model planned it on.
+3. **Actuation.** The authorized actions run with `perform_batch`, which stops at the first
+   failure.
+4. **Answer.** The call is answered with the screen as an image — the batch's last screenshot,
+   or a new one — each action's outcome (`performed`, `refused`, `held`, `failed` or `not_run`
+   with the halt text), and `acknowledged_safety_checks` when a person approved them. The
+   Responses client sends it as the `computer_call_output`.
+
+| Action | Governed as | Performed as |
+|--------|-------------|--------------|
+| `click` (`left`, `right`, `wheel`) | `computer.left_click`, `computer.right_click`, `computer.middle_click` | `ClickTarget` on the resolved element; else `Click` at the pixel |
+| `click` (`back`, `forward`) | `computer.back_click`, `computer.forward_click` | `ExtraButton` |
+| `double_click` | `computer.double_click` | As `click`, twice |
+| `drag` | `computer.left_click_drag` | `DragPath`; `Drag` for two points when the actuator has no `DragPath` |
+| `move` | `computer.mouse_move` | `MoveTo`; `MoveWith` with modifier keys |
+| `scroll` | `computer.scroll` | `ScrollBy` by `scroll_x`, `scroll_y` |
+| `keypress` | `computer.key` | `Key`, the keys joined with `+` (`CTRL`, `ENTER` → `ctrl+Return`) |
+| `type` | `computer.type` | `Type` |
+| `wait` | `computer.wait` | Two seconds, as OpenAI's samples wait |
+| `screenshot` | `computer.screenshot` | `Screenshot` |
+
+The member names are the ones Claude's toolset uses, so one tool policy governs both providers.
+Allow the call itself (`computer`) as well: it reaches the governed path first, as one call with
+the whole batch. An action the actuator does not perform — `scroll` and the side buttons on
+`McpComputerActuator` — fails before it is governed and stops the batch.
+
+OpenAI's actions name pixels only. `with_element_resolver` takes an `ElementResolver` that finds
+the accessibility element at a pixel of the screen the model planned on; a click without
+modifier keys then goes to that element by reference wherever `supports_target` allows it, so it
+lands on the control even if it moved, and a reference that no longer matches is refused.
+
+```rust
+use std::sync::Arc;
+
+use adk_agent::{LlmAgent, LlmAgentBuilder};
+use adk_computer_use::{ElementResolver, OpenAIComputerTool};
+use adk_core::{AdkError, ComputerActuator, Result, ScreenPoint};
+use adk_model::openai::{OpenAIResponsesClient, OpenAIResponsesConfig};
+use async_trait::async_trait;
+
+/// The elements of the last accessibility snapshot: reference and `[x0, y0, x1, y1]` bounds.
+struct Snapshot(Vec<(String, [i64; 4])>);
+
+#[async_trait]
+impl ElementResolver for Snapshot {
+    async fn element_at(&self, at: ScreenPoint) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .iter()
+            .find(|(_, [x0, y0, x1, y1])| (*x0..*x1).contains(&at.x) && (*y0..*y1).contains(&at.y))
+            .map(|(reference, _)| reference.clone()))
+    }
+}
+
+fn operator(
+    api_key: &str,
+    desktop: Arc<dyn ComputerActuator>,
+    snapshot: Snapshot,
+) -> std::result::Result<LlmAgent, AdkError> {
+    let model = OpenAIResponsesClient::new(OpenAIResponsesConfig::new(api_key, "gpt-6.2-sol"))?;
+    let computer = OpenAIComputerTool::new(desktop).with_element_resolver(Arc::new(snapshot));
+    LlmAgentBuilder::new("operator").model(Arc::new(model)).tool(Arc::new(computer)).build()
+}
+```
+
+> **Note:** `computer_call_output` carries only the screenshot and the acknowledged checks, so
+> the model reads a halted batch from the screen; the per-action outcomes stay in the session's
+> function response and the audit trail. A held action does not end the run: it is recorded for
+> its approver, and the model's next call with the same action runs it once approved. Several
+> `computer_call`s in one response run as separate batches.
+
 ## Security
 
 Run the browser or desktop in a dedicated container or virtual machine with a fresh profile that
@@ -273,6 +361,11 @@ model. The governed path decides what runs; isolation limits what a mistake can 
 - A desktop `ComputerActuator` that needs no server (X11, macOS, Windows): use
   `McpComputerActuator`, or supply your own actuator.
 - `ComputerUseToolset` members for paths, modified moves and targeted clicks.
+- A held `computer_call` action that ends the run and resumes the batch where it stopped, and
+  the advisory decision gate and guardrail screen on each action of a `computer_call`: both need
+  the governed path to accept nested calls.
+- `ScrollBy` and side buttons on `McpComputerActuator`; OpenAI's `scroll` units are not
+  documented beyond integers.
 - `McpComputerActuator::perform_batch` over the server's `run_steps`, which checks every step
   before any runs.
 - `read_console` and `read_network` need a browser automation layer that captures console and

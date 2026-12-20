@@ -434,3 +434,59 @@ async fn a_long_end_user_is_refused_before_sending() {
     collect(&client, request(config), true).await.unwrap();
     assert_eq!(sent_body(&server).await["safety_identifier"].as_str().map(str::len), Some(64));
 }
+
+#[tokio::test]
+async fn built_in_tool_calls_are_metered_per_tool() {
+    let server = MockServer::start().await;
+    let response = completed(json!([
+        {"type": "web_search_call", "id": "ws_1", "status": "completed",
+            "action": {"type": "search", "query": "barn prices"}},
+        {"type": "web_search_call", "id": "ws_2", "status": "completed",
+            "action": {"type": "search", "query": "barn paint"}},
+        {"type": "code_interpreter_call", "id": "ci_1", "status": "completed",
+            "container_id": "cntr_1", "code": "print(6 * 7)", "outputs": null},
+        {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": "Red.", "annotations": []}]}
+    ]))["response"]
+        .clone();
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response))
+        .mount(&server)
+        .await;
+    let mut searching = request(GenerateContentConfig::default());
+    for (name, tool) in [
+        ("web_search", json!({ "type": "web_search" })),
+        (
+            "code_interpreter",
+            json!({ "type": "code_interpreter", "container": { "type": "auto" } }),
+        ),
+    ] {
+        searching
+            .tools
+            .insert(name.to_string(), json!({ "name": name, "x-adk-openai-tool": tool }));
+    }
+    let responses = collect(&client(&server), searching, false).await.unwrap();
+    let usage = responses.last().unwrap().usage_metadata.clone().unwrap();
+    assert_eq!(
+        usage.builtin_tool_uses,
+        [
+            adk_core::BuiltinToolUse::new("code_execution", 1),
+            adk_core::BuiltinToolUse::new("web_search", 2),
+        ]
+    );
+    let catalog = PricingCatalog::standard();
+    let tokens = adk_core::UsageMetadata { builtin_tool_uses: Vec::new(), ..usage.clone() };
+    let tokens = catalog.cost_usd(Some("muse"), "muse-spark-1.3", &tokens).unwrap();
+    // Two searches at $2.50 per 1,000; code interpreter is free during Meta's pilot.
+    let cost = usage.cost.unwrap();
+    assert!((cost - tokens - 0.005).abs() < 1e-12, "{cost} vs {tokens}");
+    let sent = sent_body(&server).await;
+    let types: Vec<&str> = sent["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["type"].as_str())
+        .collect();
+    assert_eq!(types, ["web_search", "code_interpreter"]);
+}

@@ -710,3 +710,152 @@ async fn the_responses_endpoint_receives_the_schema_as_json_schema() {
     assert_eq!(body["text"]["format"]["type"], "json_schema");
     assert_eq!(body["text"]["format"]["schema"]["properties"], json!({"city": {"type": "string"}}));
 }
+
+/// A `deepseek-flash` answer that searched and read a page with the hosted web tools, in the
+/// documented shape: `server_tool_calls` with each call's `signature`, a `url_citation`
+/// annotation, and `usage.server_tool_use` (spec 3.8 §7.9 item 7).
+const FLASH_HOSTED_WEB_TOOLS: &str = include_str!("fixtures/deepseek/flash-hosted-web-tools.json");
+
+fn hosted_tool(request: &mut LlmRequest, name: &str, hosted: Value) {
+    request.tools.insert(
+        name.to_string(),
+        json!({"name": name, "description": name, "x-adk-deepseek-tool": hosted}),
+    );
+}
+
+fn hosted_web_tools(request: &mut LlmRequest) {
+    for name in ["deepseek_web_search", "deepseek_read_url"] {
+        hosted_tool(request, name, json!({"type": name}));
+    }
+}
+
+/// Spec 3.8 §7.9 item 7: the hosted tools are declared by type, their steps come back as an
+/// opaque item that the next request sends back unchanged, signatures included, and the
+/// annotations and `server_tool_use` become citations and built-in tool uses.
+#[tokio::test]
+async fn hosted_web_tools_replay_server_tool_calls_with_their_signatures() {
+    use adk_core::{BuiltinToolUse, CitationMetadata, CitationSource, OpaqueItem};
+
+    let fixture: Value = serde_json::from_str(FLASH_HOSTED_WEB_TOOLS).expect("fixture parses");
+    let steps = fixture["choices"][0]["message"]["server_tool_calls"].clone();
+    let server = server_answering(ResponseTemplate::new(200).set_body_json(fixture.clone())).await;
+    let client = client(&server, DeepSeekConfig::v4_flash("key"));
+
+    let mut request = ask("deepseek-flash");
+    hosted_web_tools(&mut request);
+    weather_tools(&mut request);
+    let (responses, error) = collect(&client, request.clone(), false).await;
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(
+        sent_body(&server).await["tools"],
+        json!([
+            {"type": "deepseek_web_search"},
+            {"type": "deepseek_read_url"},
+            {"type": "function", "function": {
+                "name": "get_weather", "description": "get_weather", "parameters": {"type": "object"}
+            }},
+            {"type": "function", "function": {
+                "name": "get_time", "description": "get_time", "parameters": {"type": "object"}
+            }},
+        ])
+    );
+
+    let answer = &responses[0];
+    let content = answer.content.clone().expect("the answer has content");
+    assert_eq!(
+        content.parts,
+        vec![
+            OpaqueItem::new("deepseek", "server_tool_calls", steps.clone()).to_part(),
+            Part::Text { text: "Paris is sunny today, with a high of 21 °C.".to_string() },
+        ]
+    );
+    assert_eq!(
+        answer.citation_metadata,
+        Some(CitationMetadata {
+            citation_sources: vec![CitationSource {
+                uri: Some("https://weather.example/paris".to_string()),
+                title: Some("Paris forecast".to_string()),
+                start_index: Some(0),
+                end_index: Some(43),
+                license: None,
+                publication_date: None,
+            }],
+        })
+    );
+    assert_eq!(
+        answer.usage_metadata.as_ref().map(|usage| usage.builtin_tool_uses.clone()),
+        Some(vec![BuiltinToolUse::new("web_search", 1), BuiltinToolUse::new("web_fetch", 1)])
+    );
+
+    // The next turn sends the assistant message back with `server_tool_calls` unchanged.
+    request.contents.push(content);
+    request.contents.push(Content::new("user").with_text("And tomorrow?"));
+    let (_, error) = collect(&client, request, false).await;
+    assert!(error.is_none(), "{error:?}");
+    let requests = server.received_requests().await.expect("recorded requests");
+    let replayed: Value = serde_json::from_slice(&requests[1].body).expect("a JSON body");
+    assert_eq!(
+        replayed["messages"][1],
+        json!({
+            "role": "assistant",
+            "content": "Paris is sunny today, with a high of 21 °C.",
+            "server_tool_calls": steps,
+        })
+    );
+    assert_eq!(
+        replayed["messages"][1]["server_tool_calls"][0]["calls"][1]["signature"],
+        "sig-read-02"
+    );
+}
+
+/// Spec 3.8 §7.9 item 7: what DeepSeek answers with HTTP 400 for the hosted tools, and a hosted
+/// tool on a model that does not serve it, is refused before anything is sent.
+#[tokio::test]
+async fn hosted_web_tools_are_refused_before_sending_where_deepseek_rejects_them() {
+    let server =
+        server_answering(ResponseTemplate::new(200).set_body_json(completion("Sunny.", "stop")))
+            .await;
+    let flash = client(&server, DeepSeekConfig::v4_flash("key"));
+    let pro = client(&server, DeepSeekConfig::v4_pro("key"));
+
+    let mut on_pro = ask("deepseek-v4-pro");
+    hosted_web_tools(&mut on_pro);
+    let mut with_option = ask("deepseek-flash");
+    hosted_tool(
+        &mut with_option,
+        "deepseek_web_search",
+        json!({"type": "deepseek_web_search", "allowed_domains": ["example.com"]}),
+    );
+    let mut twice = ask("deepseek-flash");
+    hosted_tool(&mut twice, "search", json!({"type": "deepseek_web_search"}));
+    hosted_tool(&mut twice, "search_again", json!({"type": "deepseek_web_search"}));
+    let mut unknown = ask("deepseek-flash");
+    hosted_tool(&mut unknown, "image_search", json!({"type": "deepseek_image_search"}));
+    let mut named = ask("deepseek-flash");
+    hosted_web_tools(&mut named);
+    let named = with_deepseek_extension(
+        named,
+        json!({"tool_choice": {"type": "function", "function": {"name": "deepseek_web_search"}}}),
+    );
+
+    let mut codes = Vec::new();
+    for (client, request) in
+        [(&pro, on_pro), (&flash, with_option), (&flash, twice), (&flash, unknown), (&flash, named)]
+    {
+        let (_, error) = collect(client, request, false).await;
+        let error = error.expect("the request is refused");
+        assert_eq!(error.category, ErrorCategory::InvalidInput, "{error}");
+        codes.push(error.code);
+    }
+    assert_eq!(
+        codes,
+        vec![
+            "model.deepseek.hosted_tool_unsupported",
+            "model.deepseek.hosted_tool_option",
+            "model.deepseek.duplicate_hosted_tool",
+            "model.deepseek.hosted_tool_unsupported",
+            "model.deepseek.tool_choice_unsupported",
+        ]
+    );
+    assert!(server.received_requests().await.expect("recorded").is_empty(), "nothing is sent");
+}

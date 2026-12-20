@@ -1,0 +1,54 @@
+{
+  "description": "Scenario S8 (spec 3.8 §5): a five-action computer_call on the fixture application's contact form, with its accessibility tree. The computer_call follows OpenAI's documented GA shape (computer tool guide and Responses reference); it is not a live recording.",
+  "display": [1440, 900],
+  "accessibility_tree": [
+    { "ref": "e1", "role": "window", "label": "Contact form", "bounds": [0, 0, 1440, 900] },
+    { "ref": "e2", "role": "menu", "label": "File", "bounds": [10, 5, 60, 30] },
+    { "ref": "e3", "role": "menu", "label": "Edit", "bounds": [70, 5, 120, 30] },
+    { "ref": "e4", "role": "text_field", "label": "To", "bounds": [300, 140, 1100, 175] },
+    { "ref": "e5", "role": "text_field", "label": "Cc", "bounds": [300, 190, 1100, 225] },
+    { "ref": "e6", "role": "text_field", "label": "Subject", "bounds": [300, 240, 1100, 275] },
+    { "ref": "e7", "role": "text_area", "label": "Message", "bounds": [300, 290, 1100, 700] },
+    { "ref": "e8", "role": "button", "label": "Attach file", "bounds": [300, 720, 440, 760] },
+    { "ref": "e9", "role": "button", "label": "Delete draft", "bounds": [460, 720, 600, 760] },
+    { "ref": "e10", "role": "button", "label": "Save draft", "bounds": [820, 720, 960, 760] },
+    { "ref": "e11", "role": "button", "label": "Send", "bounds": [980, 720, 1100, 760] },
+    { "ref": "e12", "role": "button", "label": "Discard", "bounds": [620, 420, 820, 460] }
+  ],
+  "response": {
+    "id": "resp_s8_1",
+    "object": "response",
+    "created_at": 0,
+    "model": "gpt-6.2-sol",
+    "status": "completed",
+    "output": [
+      {
+        "type": "computer_call",
+        "id": "cu_s8_1",
+        "call_id": "call_s8",
+        "status": "completed",
+        "pending_safety_checks": [
+          {
+            "id": "sc_s8_1",
+            "code": "malicious_instructions",
+            "message": "The page asks the agent to send the message without review."
+          }
+        ],
+        "actions": [
+          { "type": "click", "button": "left", "x": 405, "y": 157 },
+          { "type": "type", "text": "ada@example.com" },
+          { "type": "click", "button": "left", "x": 1040, "y": 740 },
+          { "type": "keypress", "keys": ["CTRL", "W"] },
+          { "type": "click", "button": "left", "x": 720, "y": 440 }
+        ]
+      }
+    ],
+    "usage": {
+      "input_tokens": 1566,
+      "input_tokens_details": { "cached_tokens": 0 },
+      "output_tokens": 48,
+      "output_tokens_details": { "reasoning_tokens": 0 },
+      "total_tokens": 1614
+    }
+  }
+}

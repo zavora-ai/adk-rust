@@ -5,6 +5,7 @@ use adk_core::{
     UsageUnit, UsageVector, vendor_for_model,
 };
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use super::events::LiveUsage;
 use crate::error::{RealtimeError, Result};
@@ -29,10 +30,16 @@ const MINUTE_MS: u64 = 60_000;
 /// | a usage report a minute past the last commit | Reserves the next minute, then commits the time since the last commit; a refused reservation returns [`RealtimeError::SpendRefused`] and asks Live to close |
 /// | `session.closed` | Commits the rest of the reported time |
 /// | an end without a usage report, such as a dropped socket | Commits the time last reported, and at least the minute held, since the unreported time was billed |
+/// | [`LiveSession::video_sharing_changed`](super::LiveSession::video_sharing_changed) | Starts or stops the video clock; while it runs, each reserved minute includes a minute of video |
+///
+/// Live reports no video time, so the meter measures it on the client, from the moment
+/// sharing is reported on to the moment it is reported off, standby included, since OpenAI
+/// does not say whether video shared on standby is charged.
 ///
 /// Units are [`UsageUnit::AudioMillis`] for active time and [`UsageUnit::VideoMillis`] for
 /// video; standby time has no unit yet, so it counts in the cost and in the receipt's
-/// [`ModalityUsage::duration_standby_ms`] only.
+/// [`ModalityUsage::duration_standby_ms`] only. The receipt carries video time in
+/// [`ModalityUsage::duration_video_ms`].
 ///
 /// # Example
 ///
@@ -66,8 +73,27 @@ struct MeterState {
     committed: DurationUsage,
     /// The latest session totals reported.
     reported: DurationUsage,
+    /// Video time of sharing spans that ended.
+    video_ms: u64,
+    /// When the sharing span in progress began.
+    video_since: Option<Instant>,
     refused: bool,
     finished: bool,
+}
+
+impl MeterState {
+    /// Video shared up to `now`.
+    fn video_ms_at(&self, now: Instant) -> u64 {
+        let open = self.video_since.map_or(0, |since| {
+            u64::try_from(now.saturating_duration_since(since).as_millis()).unwrap_or(u64::MAX)
+        });
+        self.video_ms.saturating_add(open)
+    }
+
+    /// `usage` reported at `now`, with the video time measured so far.
+    fn with_video(&self, usage: DurationUsage, now: Instant) -> DurationUsage {
+        usage.max(&DurationUsage::default().with_video_ms(self.video_ms_at(now)))
+    }
 }
 
 impl std::fmt::Debug for LiveMeter {
@@ -114,17 +140,24 @@ impl LiveMeter {
         self.state.lock().await.committed
     }
 
-    /// The most one minute of session time can cost.
-    fn minute_bound(&self) -> u64 {
-        let active = self.pricing.cost_micro_usd(&DurationUsage::new(MINUTE_MS, 0));
-        let standby = self.pricing.cost_micro_usd(&DurationUsage::new(0, MINUTE_MS));
+    /// The most one minute of session time can cost, with a minute of video when `video`.
+    fn minute_bound(&self, video: bool) -> u64 {
+        let video_ms = if video { MINUTE_MS } else { 0 };
+        let active =
+            self.pricing.cost_micro_usd(&DurationUsage::new(MINUTE_MS, 0).with_video_ms(video_ms));
+        let standby =
+            self.pricing.cost_micro_usd(&DurationUsage::new(0, MINUTE_MS).with_video_ms(video_ms));
         active.max(standby)
     }
 
-    async fn reserve(&self) -> Result<UsageHold> {
+    async fn reserve(&self, video: bool) -> Result<UsageHold> {
+        let mut units = UsageVector::new().with(UsageUnit::AudioMillis, MINUTE_MS);
+        if video {
+            units = units.with(UsageUnit::VideoMillis, MINUTE_MS);
+        }
         let call = UsageCall::new(vendor_for_model(&self.model), self.model.clone())
-            .with_max_cost_micro_usd(self.minute_bound())
-            .with_units(UsageVector::new().with(UsageUnit::AudioMillis, MINUTE_MS));
+            .with_max_cost_micro_usd(self.minute_bound(video))
+            .with_units(units);
         self.scope.begin_usage(&call).await.map_err(|error| {
             RealtimeError::SpendRefused(format!(
                 "the next GPT-Live minute was refused ({}); the session is closing",
@@ -135,7 +168,7 @@ impl LiveMeter {
 
     /// Reserves the first minute of session `session_id`.
     pub(crate) async fn start(&self, session_id: &str, served_model: Option<&str>) -> Result<()> {
-        let hold = self.reserve().await?;
+        let hold = self.reserve(false).await?;
         let mut state = self.state.lock().await;
         state.hold = Some(hold);
         state.session_id = session_id.to_string();
@@ -146,15 +179,19 @@ impl LiveMeter {
     /// Takes a usage report, committing the time since the last commit once a minute of it
     /// has passed and the next minute is reserved.
     pub(crate) async fn observe(&self, usage: &LiveUsage) -> Result<()> {
+        self.observe_at(usage, Instant::now()).await
+    }
+
+    async fn observe_at(&self, usage: &LiveUsage, now: Instant) -> Result<()> {
         let mut state = self.state.lock().await;
-        state.reported = state.reported.max(&usage.duration());
+        state.reported = state.reported.max(&state.with_video(usage.duration(), now));
         if state.finished
             || state.refused
             || state.reported.billed_ms() < state.committed.billed_ms().saturating_add(MINUTE_MS)
         {
             return Ok(());
         }
-        match self.reserve().await {
+        match self.reserve(state.video_since.is_some()).await {
             Ok(next) => {
                 let total = state.reported;
                 if let Some(hold) = state.hold.replace(next) {
@@ -175,6 +212,10 @@ impl LiveMeter {
     /// Commits the rest of the session's time: `final_usage` when Live reported it, else
     /// the time last reported and at least the minute held. Later calls do nothing.
     pub(crate) async fn finish(&self, final_usage: Option<LiveUsage>) {
+        self.finish_at(final_usage, Instant::now()).await;
+    }
+
+    async fn finish_at(&self, final_usage: Option<LiveUsage>, now: Instant) {
         let mut state = self.state.lock().await;
         if std::mem::replace(&mut state.finished, true) {
             return;
@@ -182,17 +223,32 @@ impl LiveMeter {
         let Some(hold) = state.hold.take() else {
             return;
         };
-        let total = match final_usage {
-            Some(usage) => state.reported.max(&usage.duration()),
-            None => state.reported,
-        };
+        let reported = final_usage.map_or_else(DurationUsage::default, |usage| usage.duration());
+        let total = state.reported.max(&state.with_video(reported, now));
         let mut cost = self.cost_between(&state.committed, &total);
         if final_usage.is_none() {
-            cost = cost.max(self.minute_bound());
+            cost = cost.max(self.minute_bound(state.video_since.is_some()));
         }
         hold.commit(self.usage(&state, &total, cost)).await;
         state.reported = total;
         state.committed = total;
+    }
+
+    /// Starts or stops the video clock.
+    pub(crate) async fn video_sharing(&self, on: bool) {
+        self.video_sharing_at(on, Instant::now()).await;
+    }
+
+    async fn video_sharing_at(&self, on: bool, now: Instant) {
+        let mut state = self.state.lock().await;
+        match (on, state.video_since) {
+            (true, None) => state.video_since = Some(now),
+            (false, Some(_)) => {
+                state.video_ms = state.video_ms_at(now);
+                state.video_since = None;
+            }
+            (true, Some(_)) | (false, None) => {}
+        }
     }
 
     fn cost_between(&self, committed: &DurationUsage, total: &DurationUsage) -> u64 {
@@ -208,7 +264,7 @@ impl LiveMeter {
         let mut modality = ModalityUsage::default();
         modality.duration_active_ms = delta.active_ms;
         modality.duration_standby_ms = delta.standby_ms;
-        modality.input_video = delta.video_ms;
+        modality.duration_video_ms = delta.video_ms;
         let mut receipt = Receipt::new(self.model.clone(), String::new())
             .with_provider(RECEIPT_PROVIDER)
             .with_usage(modality)
@@ -351,6 +407,29 @@ mod tests {
         let refused = live.attach_meter(LiveMeter::new(scope, "gpt-live-1.2")).await;
         assert!(matches!(refused, Err(RealtimeError::SpendRefused(_))));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_video_is_measured_on_the_client_and_billed_on_top() {
+        let (scope, ledger, sink) = scope(10_000_000);
+        let meter = LiveMeter::new(scope, "gpt-live-1.2");
+        let start = Instant::now();
+        let at = |s: u64| start + std::time::Duration::from_secs(s);
+        meter.start("live_5", None).await.unwrap();
+        meter.video_sharing_at(true, at(30)).await;
+        meter.video_sharing_at(true, at(40)).await;
+        meter.video_sharing_at(false, at(60)).await;
+        meter.video_sharing_at(true, at(90)).await;
+        meter.finish_at(Some(LiveUsage::new(120)), at(120)).await;
+        // The guide's worked example: 120 s active with 60 s of video is $0.12.
+        assert_eq!(spent(&ledger).await, 120_000);
+        let receipt = &sink.receipts().await[0];
+        assert_eq!(
+            (receipt.usage.duration_active_ms, receipt.usage.duration_video_ms),
+            (120_000, 60_000)
+        );
+        assert_eq!(receipt.usage.input_video, 0);
+        assert_eq!(meter.committed().await, DurationUsage::new(120_000, 0).with_video_ms(60_000));
     }
 
     #[tokio::test]

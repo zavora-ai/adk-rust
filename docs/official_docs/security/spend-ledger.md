@@ -107,7 +107,7 @@ committed cost never exceeds it and a cap is never overshot.
 | Input rate | The highest of the uncached, cache-read and cache-write rates, at the long-context tier when the input bound reaches it |
 | Output tokens | The request's output cap (`max_output_tokens`, reasoning and thinking included), or the model's published output limit when the request sets none |
 | Output rate | The model's output rate at the same tier |
-| Built-in tool fees | Per-response fees once each; per-use fees × each declared built-in tool's `max_uses` |
+| Built-in tool fees | Per-response fees once each; per-use fees × the uses the request allows: each declared built-in tool's `max_uses`, or `max_tool_calls` in `extensions["openai"]` (OpenAI) or `extensions["muse"]` (Muse), which caps a response's built-in tool calls. A tool the vendor prices at zero, or that the client executes (computer use), needs no cap; any other uncapped built-in tool leaves the call unbounded |
 
 | Provider | Output tokens used for the bound |
 |----------|----------------------------------|
@@ -225,7 +225,8 @@ per character, not per token. They go through `ModelCallScope::meter`, or
 
 | Call | Unit | Price | Vendor key |
 |------|------|-------|------------|
-| `MuseImagesClient::generate`, `edit` | `images` returned | $0.01 per image (`muse-image-1.0`); the hold covers the requested `n` | `muse` |
+| `MuseImagesClient::generate`, `edit`, `generate_image`, `edit_images` | `images` returned | $0.01 per image (`muse-image-1.0`, `muse-image-2.0`); the hold covers the requested `n`, which is committed when a successful answer cannot be read | `muse` |
+| `MuseVideosClient::create`, `generate` | `videoMillis` requested | $0.08 per second (`muse-video-2.0`); 10 seconds when unset, 30 for `auto`; committed when the job is accepted | `muse` |
 | `MuseAsrClient::transcribe` | `audioMillis` reported | $0.18 per hour, whole seconds rounded down; the hold covers the WAV file's duration, or the 10-minute file limit when the header cannot be read | `muse` |
 | `TranscribeTool` | `audioMillis` sent | The provider's `AudioBilling` rate; none for the bundled cloud providers | The provider's |
 | `SpeakTool` | `characters` sent | The provider's `AudioBilling` rate; none for the bundled cloud providers | The provider's |

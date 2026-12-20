@@ -1,0 +1,74 @@
+{
+  "id": "c-hosted-1",
+  "object": "chat.completion",
+  "created": 1765000000,
+  "model": "deepseek-flash",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Paris is sunny today, with a high of 21 °C.",
+        "server_tool_calls": [
+          {
+            "index": 0,
+            "reasoning_content": "Search for today's forecast, then read the source.",
+            "calls": [
+              {
+                "index": 0,
+                "id": "srvtoolu_01",
+                "type": "deepseek_web_search",
+                "kind": "search",
+                "action": { "type": "search", "queries": ["paris weather today"] },
+                "status": "completed",
+                "sources": [
+                  {
+                    "url": "https://weather.example/paris",
+                    "title": "Paris forecast",
+                    "snippet": "Sunny, high of 21 °C.",
+                    "site_name": "Weather Example",
+                    "site_icon": "https://weather.example/icon.png",
+                    "published_at": "2026-12-20T06:00:00Z"
+                  }
+                ],
+                "page": null,
+                "signature": "sig-search-01",
+                "error": null
+              },
+              {
+                "index": 1,
+                "id": "srvtoolu_02",
+                "type": "deepseek_read_url",
+                "kind": "read_link",
+                "action": { "type": "read_link", "url": "https://weather.example/paris" },
+                "status": "completed",
+                "sources": [],
+                "page": null,
+                "signature": "sig-read-02",
+                "error": null
+              }
+            ]
+          }
+        ],
+        "annotations": [
+          {
+            "type": "url_citation",
+            "url_citation": {
+              "url": "https://weather.example/paris",
+              "title": "Paris forecast",
+              "start_index": 0,
+              "end_index": 43
+            }
+          }
+        ]
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 900,
+    "completion_tokens": 30,
+    "total_tokens": 930,
+    "server_tool_use": { "tool_search": 1, "tool_fetch": 1, "tool_image_search": 0 }
+  }
+}

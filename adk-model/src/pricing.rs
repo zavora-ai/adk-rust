@@ -44,7 +44,7 @@
 //! | `gpt-6-sol` | priority 2×, batch and flex 0.5× | regional 1.1× |
 //! | `gpt-6.1-terra`, `gpt-6-luna` | priority 2×, batch and flex 0.5× | background `2h` 0.7×, `8h` 0.6×; regional 1.1× |
 //! | `gpt-6-luna` on `openai-decisions` | — | input only: $0.10, cached $0.01, output free; regional 1.1× |
-//! | `gpt-live-1.2`, `gpt-live-1.1`, `gpt-live-1` | — | $0.05 per active minute, $0.02 per standby minute; `gpt-live-1.2`'s $0.02 per minute of shared video is not modelled |
+//! | `gpt-live-1.2`, `gpt-live-1.1`, `gpt-live-1` | — | $0.05 per active minute, $0.02 per standby minute; on `gpt-live-1.2`, $0.02 more per minute of shared video |
 //! | `gemini-decision-2` | priority 1.8× | input only: $0.10, output free; regional (`us`, `eu`) 1.1× |
 //! | `gemini-decision-1` | — | input only: $0.10, output free |
 //! | `gemini-4-hydrogen`, `-neon`, `-carbon`, `-argon` | priority 1.8×, flex and batch 0.5× | cache writes at 1.25× input from 2027-01-12 |
@@ -82,7 +82,9 @@
 //! - Cache storage (Gemini per-hour storage) is not a per-request cost.
 //! - Built-in tool fees ([`BuiltinToolFee`])
 //!   apply on the vendor's own API only, ignore free allowances, and leave
-//!   container-billed tools unpriced.
+//!   container-billed tools unpriced. Meta's `code_interpreter` is recorded at $0 until its
+//!   pilot ends at 23:59 UTC on 2027-01-15 ([`PricingCatalog::builtin_tool_fee_ends`]), and is
+//!   unpriced after it.
 //! - DeepSeek's off-peak discount ([`OffPeak`]) applies outside the published
 //!   UTC peak hours on weekdays; Chinese public holidays, which are off-peak in
 //!   full, are billed at the peak rate, which over-estimates.
@@ -631,6 +633,9 @@ impl BackgroundWindow {
 /// let live = DurationRates::per_minute(0.05, 0.02);
 /// // 90 s active and 30 s on standby.
 /// assert!((live.cost_usd(90_000, 30_000) - 0.085).abs() < 1e-12);
+/// // GPT-Live 1.2: 120 s active with video shared for 60 s of it.
+/// let video = live.with_video_per_minute(0.02);
+/// assert!((video.cost_usd(120_000, 0) + video.video_cost_usd(60_000) - 0.12).abs() < 1e-12);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -639,12 +644,31 @@ pub struct DurationRates {
     pub active_per_minute_usd: f64,
     /// USD per minute while the session is on standby.
     pub standby_per_minute_usd: f64,
+    /// USD per minute while video is shared, on top of the session's time.
+    pub video_per_minute_usd: f64,
 }
 
 impl DurationRates {
-    /// `active` USD per active minute and `standby` USD per standby minute.
+    /// `active` USD per active minute and `standby` USD per standby minute, with no video
+    /// price.
     pub const fn per_minute(active: f64, standby: f64) -> Self {
-        Self { active_per_minute_usd: active, standby_per_minute_usd: standby }
+        Self {
+            active_per_minute_usd: active,
+            standby_per_minute_usd: standby,
+            video_per_minute_usd: 0.0,
+        }
+    }
+
+    /// Sets the price per minute of shared video.
+    #[must_use]
+    pub const fn with_video_per_minute(mut self, usd: f64) -> Self {
+        self.video_per_minute_usd = usd;
+        self
+    }
+
+    /// Cost in USD of `video_ms` milliseconds of shared video.
+    pub fn video_cost_usd(&self, video_ms: u64) -> f64 {
+        video_ms as f64 * self.video_per_minute_usd / 60_000.0
     }
 
     /// Cost in USD of `active_ms` active and `standby_ms` standby milliseconds.
@@ -936,17 +960,19 @@ impl RateCard {
     }
 
     /// Cost in USD of `usage` served as `context` describes: its tokens and, for a session,
-    /// its active and standby time. `None` when the card does not price the tier, window or
-    /// uplift, or the usage reports session time the card has no price for.
+    /// its active, standby and shared-video time. `None` when the card does not price the
+    /// tier, window or uplift, or the usage reports session time the card has no price for.
     pub fn cost_usd(&self, usage: &ModalityUsage, context: &PriceContext) -> Option<f64> {
         let at = context.at.unwrap_or_else(Utc::now);
         let factor = self.factor(context, at, true)?;
         let rates = self.base_rates(prompt_tokens(usage), at.date_naive()).scaled(factor);
         let session = match self.duration {
             Some(duration) => {
-                duration.cost_usd(usage.duration_active_ms, usage.duration_standby_ms) * factor
+                (duration.cost_usd(usage.duration_active_ms, usage.duration_standby_ms)
+                    + duration.video_cost_usd(usage.duration_video_ms))
+                    * factor
             }
-            None if usage.duration_active_ms > 0 || usage.duration_standby_ms > 0 => return None,
+            None if has_session_time(usage) => return None,
             None => 0.0,
         };
         Some(token_cost_usd(usage, &rates) + session)
@@ -1085,6 +1111,8 @@ pub struct PricingCatalog {
     prices: Vec<ModelPrice>,
     cards: Vec<RateCard>,
     fees: Vec<BuiltinToolFee>,
+    /// The fees recorded with an end, by their index in `fees`.
+    fee_ends: Vec<(usize, DateTime<Utc>)>,
     units: Vec<UnitPrice>,
 }
 
@@ -1096,6 +1124,7 @@ impl PricingCatalog {
             prices: Vec::new(),
             cards: Vec::new(),
             fees: Vec::new(),
+            fee_ends: Vec::new(),
             units: Vec::new(),
         }
     }
@@ -1236,6 +1265,33 @@ impl PricingCatalog {
         self
     }
 
+    /// Adds `fee`, in force until `ends`: a pilot or promotional price the vendor has said
+    /// will change.
+    ///
+    /// From `ends` on the kind is unpriced: its uses add nothing to a cost, and a request that
+    /// declares the tool is bounded only by a cap on its uses.
+    /// [`builtin_tool_fee_ends`](Self::builtin_tool_fee_ends) reads the end back.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_model::pricing::{BuiltinToolFee, PriceVendor, PricingCatalog};
+    /// use chrono::{TimeZone, Utc};
+    ///
+    /// let ends = Utc.with_ymd_and_hms(2027, 1, 15, 23, 59, 0).unwrap();
+    /// let pilot = BuiltinToolFee::per_use(PriceVendor::Meta, "code_execution", 0.0);
+    /// let catalog = PricingCatalog::new("pilot").with_builtin_tool_fee_until(pilot, ends);
+    /// assert_eq!(
+    ///     catalog.builtin_tool_fee_ends(Some("muse"), "muse-spark-1.3", "code_execution"),
+    ///     Some(ends)
+    /// );
+    /// ```
+    pub fn with_builtin_tool_fee_until(mut self, fee: BuiltinToolFee, ends: DateTime<Utc>) -> Self {
+        self.fee_ends.push((self.fees.len(), ends));
+        self.fees.push(fee);
+        self
+    }
+
     /// Every built-in tool fee in the catalog.
     pub fn builtin_tool_fees(&self) -> &[BuiltinToolFee] {
         &self.fees
@@ -1318,20 +1374,59 @@ impl PricingCatalog {
     /// Resolves the fee for `kind` on `model` as served by `provider`.
     ///
     /// Fees apply only on the vendor's own API ([`PriceVendor::first_party`]);
-    /// `None` for `provider` matches any vendor.
+    /// `None` for `provider` matches any vendor. A fee recorded with an end
+    /// ([`with_builtin_tool_fee_until`](Self::with_builtin_tool_fee_until)) resolves until then.
     pub fn builtin_tool_fee(
         &self,
         provider: Option<&str>,
         model: &str,
         kind: &str,
     ) -> Option<&BuiltinToolFee> {
+        self.builtin_tool_fee_at(provider, model, kind, Utc::now())
+    }
+
+    /// When the fee for `kind` on `model` as served by `provider` stops applying, for a fee
+    /// recorded with an end, such as a free pilot; `None` for a fee without one, or no fee.
+    ///
+    /// The end is returned after it has passed too, so it marks when the price must be read
+    /// again. See [`with_builtin_tool_fee_until`](Self::with_builtin_tool_fee_until).
+    pub fn builtin_tool_fee_ends(
+        &self,
+        provider: Option<&str>,
+        model: &str,
+        kind: &str,
+    ) -> Option<DateTime<Utc>> {
         let vendor = self.lookup(provider, model).map(|price| price.vendor);
-        self.fees.iter().find(|fee| {
-            fee.kind == kind
-                && vendor.is_none_or(|vendor| vendor == fee.vendor)
-                && provider.is_none_or(|provider| fee.vendor.first_party(provider))
-                && fee.applies_to(model)
-        })
+        self.fees
+            .iter()
+            .enumerate()
+            .filter(|(_, fee)| fee_matches(fee, vendor, provider, model, kind))
+            .find_map(|(index, _)| {
+                self.fee_ends.iter().find(|(fee, _)| *fee == index).map(|(_, ends)| *ends)
+            })
+    }
+
+    fn builtin_tool_fee_at(
+        &self,
+        provider: Option<&str>,
+        model: &str,
+        kind: &str,
+        at: DateTime<Utc>,
+    ) -> Option<&BuiltinToolFee> {
+        let vendor = self.lookup(provider, model).map(|price| price.vendor);
+        self.fees
+            .iter()
+            .enumerate()
+            .find(|(index, fee)| {
+                fee_matches(fee, vendor, provider, model, kind) && self.fee_in_force(*index, at)
+            })
+            .map(|(_, fee)| fee)
+    }
+
+    /// Whether the fee at `index` in `fees` applies at `at`: always, unless it was recorded
+    /// with an end that has passed.
+    fn fee_in_force(&self, index: usize, at: DateTime<Utc>) -> bool {
+        self.fee_ends.iter().all(|(fee, ends)| *fee != index || at < *ends)
     }
 
     /// Fees in USD for the built-in tool uses in `usage`. Unpriced kinds add nothing.
@@ -1407,11 +1502,14 @@ impl PricingCatalog {
     /// `max_output_tokens` is the output cap the client sends with the request; `None`
     /// uses the model's maximum output ([`ModelPrice::max_output_tokens`]), or zero on an
     /// endpoint whose output is free. Built-in tool
-    /// fees are included: per-response fees once each, per-use fees up to each declared
-    /// built-in tool's `max_uses`. The bound is `None` for an unpriced model, a model with
-    /// neither output cap, a request whose input size is unknown
-    /// ([`request_input_token_bound`]), or a request declaring a fee-bearing built-in tool
-    /// without `max_uses`. Local Ollama models bound at zero.
+    /// fees are included: per-response fees once each, per-use fees up to the uses the
+    /// request allows — each declared built-in tool's `max_uses`, or `max_tool_calls` in
+    /// `extensions["openai"]` (OpenAI) or `extensions["muse"]` (Meta), which caps a response's
+    /// built-in tool calls across tools. A declared tool the vendor prices at zero, or that
+    /// the client executes (computer use), needs no cap. The bound is `None` for an unpriced
+    /// model, a model with neither output cap, a request whose input size is unknown
+    /// ([`request_input_token_bound`]), or a request declaring any other built-in tool without
+    /// a cap. Local Ollama models bound at zero.
     ///
     /// A model with a [`RateCard`] is bounded at the tier the request asks for in
     /// `extensions["openai"]["service_tier"]` or `extensions["adk"]["service_tier"]`, the
@@ -1466,15 +1564,17 @@ impl PricingCatalog {
                 (price.vendor, today.max(next))
             }
         };
-        let usd = usd + self.builtin_tool_fee_bound_usd(provider, model, vendor, request)?;
+        let usd = usd + self.builtin_tool_fee_bound_usd(provider, model, vendor, request, now)?;
         // One extra micro-USD absorbs floating-point rounding in the commit.
         adk_core::usd_to_micro_usd(usd).map(|micro| micro.saturating_add(1))
     }
 
     /// Upper bound in USD on the built-in tool fees one response to `request` can incur.
     ///
-    /// Per-response fees count once each. Per-use fees are bounded only when every
-    /// built-in tool the request declares caps its uses (`max_uses`); otherwise the
+    /// Per-response fees count once each. Per-use fees are bounded only when the request
+    /// caps the uses of every declared built-in tool that can bear one: each tool's
+    /// `max_uses`, or the request's `max_tool_calls`, which caps them all. A declared tool
+    /// the vendor prices at zero, or that the client executes, needs no cap. Otherwise the
     /// fees, and so the request, cannot be bounded.
     fn builtin_tool_fee_bound_usd(
         &self,
@@ -1482,21 +1582,28 @@ impl PricingCatalog {
         model: &str,
         vendor: PriceVendor,
         request: &LlmRequest,
+        at: DateTime<Utc>,
     ) -> Option<f64> {
         let declared: Vec<&serde_json::Value> =
             request.tools.values().filter_map(adk_core::builtin_tool_configuration).collect();
         if declared.is_empty() {
             return Some(0.0);
         }
-        let applicable = self.fees.iter().filter(|fee| {
-            fee.usd > 0.0
-                && fee.vendor == vendor
-                && provider.is_none_or(|provider| fee.vendor.first_party(provider))
-                && fee.applies_to(model)
-        });
+        let applicable: Vec<&BuiltinToolFee> = self
+            .fees
+            .iter()
+            .enumerate()
+            .filter(|(index, fee)| {
+                fee.vendor == vendor
+                    && provider.is_none_or(|provider| fee.vendor.first_party(provider))
+                    && fee.applies_to(model)
+                    && self.fee_in_force(*index, at)
+            })
+            .map(|(_, fee)| fee)
+            .collect();
         let mut per_response = 0.0;
         let mut per_use: Option<f64> = None;
-        for fee in applicable {
+        for fee in applicable.iter().filter(|fee| fee.usd > 0.0) {
             match fee.unit {
                 FeeUnit::PerResponse => per_response += fee.usd,
                 FeeUnit::PerUse => per_use = Some(per_use.map_or(fee.usd, |max| max.max(fee.usd))),
@@ -1505,10 +1612,37 @@ impl PricingCatalog {
         let Some(per_use) = per_use else {
             return Some(per_response);
         };
-        let mut uses = 0u64;
-        for configuration in declared {
-            uses = uses.saturating_add(configuration.get("max_uses")?.as_u64()?);
+        let billed: Vec<&serde_json::Value> = declared
+            .into_iter()
+            .filter(|configuration| match declared_kind(configuration) {
+                Some(kind) if CLIENT_EXECUTED_KINDS.contains(&kind) => false,
+                Some(kind) => {
+                    let mut fees = applicable.iter().filter(|fee| fee.kind == kind).peekable();
+                    fees.peek().is_none() || fees.any(|fee| fee.usd > 0.0)
+                }
+                None => true,
+            })
+            .collect();
+        if billed.is_empty() {
+            return Some(per_response);
         }
+        let per_tool = billed.iter().try_fold(0u64, |uses, configuration| {
+            Some(uses.saturating_add(configuration.get("max_uses")?.as_u64()?))
+        });
+        // The namespace the vendor's own client sends as `max_tool_calls`.
+        let namespace = match vendor {
+            PriceVendor::OpenAI => Some("openai"),
+            PriceVendor::Meta => Some("muse"),
+            _ => None,
+        };
+        let per_response_calls = namespace.and_then(|namespace| {
+            request.config.as_ref()?.extensions.get(namespace)?.get("max_tool_calls")?.as_u64()
+        });
+        let uses = match (per_tool, per_response_calls) {
+            (Some(per_tool), Some(calls)) => per_tool.min(calls),
+            (Some(uses), None) | (None, Some(uses)) => uses,
+            (None, None) => return None,
+        };
         Some(per_response + uses as f64 * per_use)
     }
 
@@ -1629,7 +1763,7 @@ impl PricingCatalog {
             return card.cost_usd(usage, context);
         }
         let price = self.lookup(provider, model)?;
-        if !context.is_standard() || usage.duration_active_ms > 0 || usage.duration_standby_ms > 0 {
+        if !context.is_standard() || has_session_time(usage) {
             return None;
         }
         let at = context.at.unwrap_or_else(Utc::now);
@@ -1637,8 +1771,50 @@ impl PricingCatalog {
     }
 }
 
+/// Whether `usage` reports a live session's time, which only a session card prices.
+fn has_session_time(usage: &ModalityUsage) -> bool {
+    usage.duration_active_ms > 0 || usage.duration_standby_ms > 0 || usage.duration_video_ms > 0
+}
+
 /// The tier a request asks for: `extensions["openai"]["service_tier"]`, else
 /// `extensions["adk"]["service_tier"]`.
+/// Whether `fee` is the one for `kind` on `model` as served by `provider`, whose catalog
+/// vendor is `vendor` (`None` when the model is unpriced).
+fn fee_matches(
+    fee: &BuiltinToolFee,
+    vendor: Option<PriceVendor>,
+    provider: Option<&str>,
+    model: &str,
+    kind: &str,
+) -> bool {
+    fee.kind == kind
+        && vendor.is_none_or(|vendor| vendor == fee.vendor)
+        && provider.is_none_or(|provider| fee.vendor.first_party(provider))
+        && fee.applies_to(model)
+}
+
+/// Built-in tool kinds the client executes, which no vendor bills beyond tokens.
+const CLIENT_EXECUTED_KINDS: [&str; 3] = ["computer", "computer_use", "computer_use_preview"];
+
+/// The [`BuiltinToolUse::kind`](adk_core::BuiltinToolUse::kind) a built-in tool's
+/// provider-native configuration declares: its `type` without an Anthropic version date
+/// (`web_search_20250305`), with OpenAI's `code_interpreter` and `web_search_preview` named as
+/// their uses are. `None` for a configuration without a `type`, such as Gemini's.
+fn declared_kind(configuration: &serde_json::Value) -> Option<&str> {
+    let kind = configuration.get("type")?.as_str()?;
+    let kind = match kind.rsplit_once('_') {
+        Some((base, date)) if date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit()) => {
+            base
+        }
+        _ => kind,
+    };
+    Some(match kind {
+        "code_interpreter" => "code_execution",
+        "web_search_preview" => "web_search",
+        kind => kind,
+    })
+}
+
 fn requested_tier(request: &LlmRequest) -> Option<PriceTier> {
     let extensions = &request.config.as_ref()?.extensions;
     ["openai", "adk"]
@@ -2365,13 +2541,24 @@ fn standard_catalog() -> PricingCatalog {
             None => price,
         })
         .collect::<Vec<_>>();
-    PricingCatalog {
+    let catalog = PricingCatalog {
         version: PRICING_EFFECTIVE_DATE.to_string(),
         cards: standard_rate_cards(&prices),
         prices,
         fees: standard_fees(),
+        fee_ends: Vec::new(),
         units: standard_unit_prices(),
-    }
+    };
+    // https://dev.meta.ai/docs/pricing-rate-limits (fetched 2026-12-19): `code_interpreter` is
+    // "free until 23:59 UTC on 2027-01-15" during a pilot; its price after the pilot is
+    // unpublished, so the kind is unpriced from then on.
+    let pilot_ends = NaiveDate::from_ymd_opt(2027, 1, 15)
+        .and_then(|date| date.and_hms_opt(23, 59, 0))
+        .map_or(DateTime::<Utc>::MIN_UTC, |end| end.and_utc());
+    catalog.with_builtin_tool_fee_until(
+        BuiltinToolFee::per_use(PriceVendor::Meta, "code_execution", 0.0),
+        pilot_ends,
+    )
 }
 
 /// Published tier, background, regional and per-minute prices, verified on 2026-12-18.
@@ -2499,8 +2686,12 @@ fn standard_rate_cards(prices: &[ModelPrice]) -> Vec<RateCard> {
         // GPT-Live sessions (https://developers.openai.com/api/docs/guides/live): $0.05 per
         // active minute and $0.02 per standby minute, billed per second; the Responses calls a
         // session makes are billed separately. gpt-live-1.2 adds $0.02 per minute while video
-        // is shared, which `DurationRates` does not yet carry.
-        RateCard::session(OpenAI, "gpt-live-1.2", DurationRates::per_minute(0.05, 0.02)),
+        // is shared (https://developers.openai.com/api/docs/pricing#live-session-duration).
+        RateCard::session(
+            OpenAI,
+            "gpt-live-1.2",
+            DurationRates::per_minute(0.05, 0.02).with_video_per_minute(0.02),
+        ),
         RateCard::session(OpenAI, "gpt-live-1.1", DurationRates::per_minute(0.05, 0.02)),
         RateCard::session(OpenAI, "gpt-live-1", DurationRates::per_minute(0.05, 0.02)),
         // Gemini Decisions (https://aistudio.google.com/docs/pricing and
@@ -2570,15 +2761,19 @@ fn standard_unit_prices() -> Vec<UnitPrice> {
     ]
 }
 
-/// Published built-in tool fees, verified on 2026-10-11.
+/// Published built-in tool fees, verified on 2026-10-11; Meta's on 2026-12-19.
 ///
 /// Free monthly or daily allowances are not tracked, so a run inside an allowance
 /// is over-estimated. Kinds without a per-use fee here (Anthropic and OpenAI code
 /// execution, billed per container; OpenAI image generation and MCP; Gemini 3 Maps,
-/// billed per Maps query, which responses do not report) add no fee.
+/// billed per Maps query, which responses do not report) add no fee. Meta's
+/// `code_interpreter` pilot is added in `standard_catalog`, with its end.
 fn standard_fees() -> Vec<BuiltinToolFee> {
-    use PriceVendor::{Anthropic, Google, OpenAI};
+    use PriceVendor::{Anthropic, Google, Meta, OpenAI};
     vec![
+        // https://dev.meta.ai/docs/pricing-rate-limits (fetched 2026-12-19): `web_search`
+        // "$2.50 per 1,000 queries, plus token costs"; one query per `web_search_call` item.
+        BuiltinToolFee::per_use(Meta, "web_search", 0.0025),
         // https://platform.claude.com/docs/en/about-claude/pricing (fetched 2026-10-11):
         // web search "$10 per 1,000 searches"; web fetch "no additional cost".
         BuiltinToolFee::per_use(Anthropic, "web_search", 0.010),
@@ -3042,6 +3237,120 @@ mod tests {
         assert_eq!(bound, (tokens * 0.30 + 35_000.0 + 25_000.0).ceil() as u64 + 1);
     }
 
+    fn pilot_end() -> DateTime<Utc> {
+        use chrono::TimeZone;
+        Utc.with_ymd_and_hms(2027, 1, 15, 23, 59, 0).unwrap()
+    }
+
+    #[test]
+    fn muse_built_in_tools_are_metered_per_tool() {
+        let catalog = PricingCatalog::standard();
+        let during = pilot_end() - chrono::Duration::minutes(1);
+        let fee = |model: &str, kind: &str, at| {
+            catalog.builtin_tool_fee_at(Some("muse"), model, kind, at).map(|fee| fee.usd)
+        };
+        for model in ["muse-spark-1.3", "muse-ember-1.1", "muse-wonder-1.0"] {
+            // Web search: $2.50 per 1,000 queries.
+            assert_eq!(fee(model, "web_search", during), Some(0.0025), "{model}");
+            assert_eq!(fee(model, "web_search", pilot_end()), Some(0.0025), "{model}");
+            // Code interpreter: $0 during the pilot, unpriced after it.
+            assert_eq!(fee(model, "code_execution", during), Some(0.0), "{model}");
+            assert_eq!(fee(model, "code_execution", pilot_end()), None, "{model}");
+            // Computer use runs on the client: tokens only.
+            assert_eq!(fee(model, "computer", during), None, "{model}");
+        }
+        assert_eq!(
+            catalog.builtin_tool_fee_ends(Some("muse"), "muse-spark-1.3", "code_execution"),
+            Some(pilot_end())
+        );
+        assert_eq!(
+            catalog.builtin_tool_fee_ends(Some("muse"), "muse-spark-1.3", "web_search"),
+            None
+        );
+
+        let used = tool_usage(&[("web_search", 4), ("code_execution", 3)]);
+        let fees = catalog.builtin_tool_cost_usd(Some("muse"), "muse-spark-1.3", &used);
+        assert!((fees - 0.01).abs() < 1e-12, "{fees}");
+        let tokens_only =
+            catalog.cost_usd(Some("muse"), "muse-spark-1.3", &UsageMetadata::default()).unwrap();
+        let cost = catalog.cost_usd(Some("muse"), "muse-spark-1.3", &used).unwrap();
+        assert!((cost - tokens_only - 0.01).abs() < 1e-12, "{cost}");
+        // Off Meta's own API the fee does not apply.
+        assert!(
+            catalog.builtin_tool_fee(Some("openrouter"), "muse-spark-1.3", "web_search").is_none()
+        );
+    }
+
+    #[test]
+    fn muse_built_in_tools_are_bounded_by_their_price_and_max_tool_calls() {
+        let catalog = PricingCatalog::standard();
+        let during = pilot_end() - chrono::Duration::minutes(1);
+        let declaring =
+            |tools: &[serde_json::Value], namespace: &str, options: serde_json::Value| {
+                let mut request = text_request("muse-spark-1.3", "look it up");
+                for tool in tools {
+                    let name = tool["type"].as_str().unwrap().to_string();
+                    request.tools.insert(
+                        name.clone(),
+                        serde_json::json!({ "name": name, "x-adk-openai-tool": tool }),
+                    );
+                }
+                let mut config = adk_core::GenerateContentConfig::default();
+                config.extensions.insert(namespace.to_string(), options);
+                request.config = Some(config);
+                request
+            };
+        let bound = |request: &LlmRequest, at| {
+            catalog.builtin_tool_fee_bound_usd(
+                Some("muse"),
+                "muse-spark-1.3",
+                PriceVendor::Meta,
+                request,
+                at,
+            )
+        };
+        let code =
+            serde_json::json!({ "type": "code_interpreter", "container": { "type": "auto" } });
+        let computer = serde_json::json!({ "type": "computer" });
+        let search = serde_json::json!({ "type": "web_search" });
+
+        // Free during the pilot, and run on the client: no cap needed.
+        let free = declaring(&[code.clone(), computer.clone()], "muse", serde_json::json!({}));
+        assert_eq!(bound(&free, during), Some(0.0));
+        // After the pilot the price is unknown, so code interpreter needs a cap.
+        assert_eq!(bound(&free, pilot_end()), None);
+        let capped = declaring(&[code], "muse", serde_json::json!({ "max_tool_calls": 2 }));
+        assert_eq!(bound(&capped, pilot_end()), Some(0.005));
+
+        // Web search bills per query, so the request must cap its built-in tool calls.
+        let searching = declaring(std::slice::from_ref(&search), "muse", serde_json::json!({}));
+        assert_eq!(bound(&searching, during), None);
+        let capped = declaring(
+            &[search.clone(), computer],
+            "muse",
+            serde_json::json!({ "max_tool_calls": 4 }),
+        );
+        assert!((bound(&capped, during).unwrap() - 0.01).abs() < 1e-12);
+        // `extensions["openai"]` is not sent to Meta, so it caps nothing.
+        let elsewhere = declaring(&[search], "openai", serde_json::json!({ "max_tool_calls": 4 }));
+        assert_eq!(bound(&elsewhere, during), None);
+        assert!(
+            catalog
+                .max_cost_micro_usd(Some("muse"), "muse-spark-1.3", &capped, Some(1_000))
+                .is_some()
+        );
+
+        // OpenAI's computer tool runs on the client, so it no longer leaves a request unbounded.
+        let mut operator = text_request("gpt-4.1", "fill in the form");
+        operator.tools.insert(
+            "computer".to_string(),
+            serde_json::json!({ "name": "computer", "x-adk-openai-tool": { "type": "computer" } }),
+        );
+        assert!(
+            catalog.max_cost_micro_usd(Some("openai"), "gpt-4.1", &operator, Some(1_000)).is_some()
+        );
+    }
+
     #[test]
     fn a_request_referencing_a_file_uri_cannot_be_bounded() {
         let mut request = text_request("gpt-4.1", "describe");
@@ -3477,6 +3786,21 @@ mod tests {
             // 90.5 s × $0.05/min + 45 s × $0.02/min, billed per second without rounding.
             assert_eq!(catalog.receipt_cost_micro_usd(&receipt), Some(90_417), "{model}");
         }
+        // The published worked example: a two-minute active call with one minute of video
+        // costs $0.12 on gpt-live-1.2; 1.1 takes no video, so its card has no video price.
+        let mut video = ModalityUsage::default();
+        video.duration_active_ms = 120_000;
+        video.duration_video_ms = 60_000;
+        let priced = |model: &str| {
+            let receipt = Receipt::new(model, "sha256:00")
+                .with_provider("openai-live")
+                .with_usage(video.clone());
+            catalog.receipt_cost_micro_usd(&receipt)
+        };
+        assert_eq!(
+            (priced("gpt-live-1.2"), priced("gpt-live-1.1")),
+            (Some(120_000), Some(100_000))
+        );
         // A session's length is not bounded by its request.
         let request = text_request("gpt-live-1.1", "hi");
         assert_eq!(

@@ -476,7 +476,9 @@ impl MuseClient {
     ///
     /// Returns `model.unsupported_config` when the config sets stop sequences or penalties,
     /// which Meta's Chat Completions rejects, or `top_logprobs`, which it does not document,
-    /// or when `extensions["muse"]` sets a `tool_choice` other than `auto`.
+    /// when `extensions["muse"]` sets a `tool_choice` other than `auto`, or when the request
+    /// declares a built-in tool (web search, code interpreter, computer use), which Meta offers
+    /// on Responses only.
     fn build_request(
         &self,
         request: &LlmRequest,
@@ -495,6 +497,21 @@ impl MuseClient {
         )?;
         let options = config.and_then(|c| c.extensions.get("muse"));
         refuse_forced_tool_choice(options)?;
+        if let Some(name) = request.tools.iter().find_map(|(name, declaration)| {
+            adk_core::builtin_tool_configuration(declaration).map(|_| name)
+        }) {
+            return Err(AdkError::new(
+                ErrorComponent::Model,
+                ErrorCategory::InvalidInput,
+                "model.unsupported_config",
+                format!(
+                    "Meta's Chat Completions has no built-in tools, so `{name}` cannot run; \
+                     built-in tools run on Responses: set \
+                     MuseConfig::with_api(MuseApi::Responses) (feature `muse-responses`)"
+                ),
+            )
+            .with_provider("muse"));
+        }
         // A tool message carries only text, so images a tool returned follow it.
         let messages: Vec<_> = crate::tool_result::with_images(&request.contents)
             .iter()
@@ -1005,6 +1022,35 @@ mod tests {
             )
             .unwrap();
         assert_eq!(unset.tool_choice, None);
+    }
+
+    #[test]
+    fn built_in_tools_are_refused_on_chat_completions() {
+        let client = MuseClient::new(MuseConfig::new("test-key", "muse-spark-1.3")).unwrap();
+        for (name, native) in [
+            ("web_search", serde_json::json!({ "type": "web_search" })),
+            ("code_interpreter", serde_json::json!({ "type": "code_interpreter" })),
+            ("computer", serde_json::json!({ "type": "computer" })),
+        ] {
+            let mut request = request(GenerateContentConfig::default());
+            request.tools.insert(
+                name.to_string(),
+                serde_json::json!({ "name": name, "x-adk-openai-tool": native }),
+            );
+            let error = client.build_request(&request, false).expect_err("Responses only");
+            assert_eq!(error.code, "model.unsupported_config", "{name}");
+            assert_eq!(error.category, ErrorCategory::InvalidInput);
+            assert_eq!(error.details.provider.as_deref(), Some("muse"));
+            assert!(error.message.contains(&format!("`{name}`")), "{}", error.message);
+            assert!(error.message.contains("MuseApi::Responses"), "{}", error.message);
+        }
+
+        let mut functions = request(GenerateContentConfig::default());
+        functions.tools.insert(
+            "lookup".to_string(),
+            serde_json::json!({ "name": "lookup", "parameters": { "type": "object" } }),
+        );
+        assert_eq!(client.build_request(&functions, false).unwrap().tools.unwrap().len(), 1);
     }
 
     #[test]

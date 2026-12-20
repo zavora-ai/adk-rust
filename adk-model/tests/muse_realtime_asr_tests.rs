@@ -1,6 +1,7 @@
 //! The Muse realtime transcription client against a scripted WebSocket server: the
 //! ack-gated handshake with the key only in its frame, event mapping and turn attribution,
-//! the `endStream` drain, close codes, the lead window, dropping the stream, and metering.
+//! the `endStream` drain, close codes, the lead window, dropping the stream, metering, and the
+//! handshake options: Ogg Opus, partial mode, speaker labels and progress events.
 #![cfg(feature = "muse-realtime")]
 
 use std::sync::{Arc, Mutex};
@@ -10,7 +11,10 @@ use adk_core::{
     ErrorCategory, InMemorySpendLedger, ModelCallScope, SpendKey, SpendLedger, SpendLimits,
     SpendPeriod,
 };
-use adk_model::muse::{AsrEvent, MuseConfig, MuseRealtimeAsrClient, RealtimeAsrOptions};
+use adk_model::muse::{
+    AsrEncoding, AsrEvent, AsrMode, AsrPartialMode, AsrSpeakerLabelEmission, MuseConfig,
+    MuseRealtimeAsrClient, RealtimeAsrOptions,
+};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -375,4 +379,127 @@ async fn a_session_without_a_transcript_is_not_billed() {
     let _: Vec<_> = events.collect().await;
     server.await.unwrap();
     assert_eq!(muse_spent(&ledger).await, 0);
+}
+
+/// The handshake a session with `options` sends.
+async fn handshake_of(options: RealtimeAsrOptions) -> Value {
+    let (handshake_tx, handshake_rx) = oneshot::channel();
+    let (base, _, server) = serve(|mut socket| async move {
+        let _ = handshake_tx.send(ack(&mut socket).await);
+        until_end(&mut socket).await;
+        close(&mut socket, CloseCode::Normal, "").await;
+    })
+    .await;
+    let events = client(&base).with_options(options).transcribe(chunks(1, 320)).await;
+    let _: Vec<_> = events.expect("session opens").collect().await;
+    server.await.unwrap();
+    handshake_rx.await.unwrap()
+}
+
+#[tokio::test]
+async fn the_handshake_carries_every_option() {
+    assert_eq!(
+        handshake_of(RealtimeAsrOptions::default()).await,
+        json!({
+            "authorization": { "accessToken": "Bearer test-key" },
+            "audioEncoding": "PCM_16KHZ",
+            "model": "muse-voice-transcribe-1.0",
+            "mode": "ENDPOINTING",
+            "partialMode": "CUMULATIVE",
+            "emitAudioProgress": true,
+            "languageBias": [],
+            "keywords": [],
+        })
+    );
+    let options = RealtimeAsrOptions::default()
+        .with_encoding(AsrEncoding::OggOpus)
+        .with_mode(AsrMode::Diarization)
+        .with_partial_mode(AsrPartialMode::Delta)
+        .with_speaker_label_emission(AsrSpeakerLabelEmission::Slow)
+        .with_audio_progress(false)
+        .with_language_bias(["en-US"])
+        .with_keywords(["ADK-Rust"]);
+    assert_eq!(
+        handshake_of(options).await,
+        json!({
+            "authorization": { "accessToken": "Bearer test-key" },
+            "audioEncoding": "OGG_OPUS",
+            "model": "muse-voice-transcribe-1.0",
+            "mode": "DIARIZATION",
+            "partialMode": "DELTA",
+            "speakerLabelEmissionMode": "SLOW",
+            "emitAudioProgress": false,
+            "languageBias": ["en-US"],
+            "keywords": ["ADK-Rust"],
+        })
+    );
+}
+
+/// One Ogg page ending at `granule` (48 kHz samples), with a 100-byte body.
+fn ogg_page(granule: u64) -> Vec<u8> {
+    let mut page = b"OggS".to_vec();
+    page.extend([0, 0]);
+    page.extend(granule.to_le_bytes());
+    page.extend([0; 12]);
+    page.extend([1, 100]);
+    page.extend([0xAB; 100]);
+    page
+}
+
+#[tokio::test]
+async fn ogg_opus_audio_waits_inside_the_lead_window_by_its_granule_positions() {
+    let (counts_tx, counts_rx) = oneshot::channel();
+    let (base, _, server) = serve(|mut socket| async move {
+        ack(&mut socket).await;
+        let before = audio_frames_until_quiet(&mut socket).await;
+        send(&mut socket, json!({ "type": "audioProgress", "audioProcessedMs": 150 })).await;
+        let after = before + audio_frames_until_quiet(&mut socket).await;
+        let _ = counts_tx.send((before, after));
+        close(&mut socket, CloseCode::Normal, "").await;
+    })
+    .await;
+    // One 50 ms page per frame under a 100 ms lead window, as the PCM test sends.
+    let pages = futures::stream::iter((1..=20_u64).map(|page| ogg_page(page * 2_400)));
+    let client = client(&base).with_options(
+        RealtimeAsrOptions::default()
+            .with_encoding(AsrEncoding::OggOpus)
+            .with_lead_window(Duration::from_millis(100)),
+    );
+    let mut events = client.transcribe(pages).await.expect("session opens");
+    let reader = tokio::spawn(async move { while events.next().await.is_some() {} });
+    let (before, after) = counts_rx.await.expect("counts");
+    server.await.unwrap();
+    reader.await.unwrap();
+    assert_eq!((before, after), (3, 6));
+}
+
+#[tokio::test]
+async fn without_progress_events_audio_keeps_to_real_time_and_bills_the_audio_sent() {
+    let (base, _, server) = serve(|mut socket| async move {
+        let handshake = ack(&mut socket).await;
+        assert_eq!(handshake["emitAudioProgress"], false);
+        let acknowledged = tokio::time::Instant::now();
+        assert_eq!(until_end(&mut socket).await, 30 * 1_600);
+        let took = acknowledged.elapsed();
+        // 1,500 ms of audio no more than 200 ms ahead of real time.
+        assert!(took >= Duration::from_millis(1_200), "{took:?}");
+        send(&mut socket, json!({ "type": "transcript", "transcript": "hello", "final": true }))
+            .await;
+        close(&mut socket, CloseCode::Normal, "").await;
+    })
+    .await;
+    let ledger = Arc::new(InMemorySpendLedger::default());
+    let scope = ModelCallScope::new().with_spend_ledger(ledger.clone(), "studio");
+    let client = client(&base).with_options(
+        RealtimeAsrOptions::default()
+            .with_audio_progress(false)
+            .with_lead_window(Duration::from_millis(200)),
+    );
+    let events = scope.within(client.transcribe(chunks(30, 1_600))).await.expect("opens");
+    let events: Vec<_> = events.collect().await;
+    server.await.unwrap();
+    // No event reports the audio processed, so the 1,500 ms sent is billed: one whole second
+    // at $0.18 per hour.
+    assert_eq!(events.last().unwrap().as_ref().unwrap(), &AsrEvent::Usage { audio_ms: 1_500 });
+    assert_eq!(muse_spent(&ledger).await, 50);
 }

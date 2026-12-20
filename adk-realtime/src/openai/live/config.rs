@@ -24,6 +24,9 @@ pub const INPUT_MESSAGE_LIMIT: usize = 128;
 /// Most characters of a `safety_identifier`.
 const SAFETY_IDENTIFIER_LIMIT: usize = 128;
 
+/// The creation-only field of `delegation.responses` that sends the caller's audio.
+const INCLUDE_INPUT_AUDIO: &str = "include_input_audio";
+
 /// The audio format of a session's input and output on the primary WebSocket. It is fixed
 /// at startup.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -153,6 +156,57 @@ impl Voice {
             Self::Custom { .. } => {
                 Err(RealtimeError::config("a custom voice ID is 1 to 128 characters"))
             }
+        }
+    }
+}
+
+/// How readily Live starts to reply when the caller pauses (`session.speech_eagerness`).
+///
+/// Fixed when the session starts: no update changes it, and a fork inherits it. OpenAI
+/// recommends [`Low`](Self::Low) when Live answers during the caller's pauses. Snapshots
+/// older than `gpt-live-1.2` omit it, so the value a session reports is an `Option`.
+///
+/// # Example
+///
+/// ```
+/// use adk_realtime::openai::live::{LiveConfig, SpeechEagerness};
+///
+/// let config = LiveConfig::new("Let the caller finish.").with_speech_eagerness(SpeechEagerness::Low);
+/// assert_eq!(config.speech_eagerness(), Some(SpeechEagerness::Low));
+/// assert_eq!(SpeechEagerness::default().as_str(), "medium");
+/// ```
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum SpeechEagerness {
+    /// Waits longer before replying.
+    Low,
+    /// The API's default.
+    #[default]
+    Medium,
+    /// Replies at the shortest pause.
+    High,
+}
+
+impl SpeechEagerness {
+    /// The value's wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// The value a wire name names, or `None` for one this version does not know.
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
         }
     }
 }
@@ -309,9 +363,36 @@ impl ResponsesBackend {
         self
     }
 
+    /// Sets whether each delegated request carries up to 15 s of the caller's latest turn
+    /// (`include_input_audio`) besides the transcript. The backend model must take audio
+    /// input, such as `gpt-6.3-astra`, and the project needs access to Live audio delegation.
+    ///
+    /// Set at session creation only: [`LiveSession::update_delegation`](super::LiveSession::update_delegation)
+    /// and [`ForkOptions`](super::ForkOptions) refuse a backend that sets it, even to `false`,
+    /// since Live rejects the change and a fork inherits the source's value.
+    #[must_use]
+    pub fn include_input_audio(self, include: bool) -> Self {
+        self.with_setting(INCLUDE_INPUT_AUDIO, Value::Bool(include))
+    }
+
+    /// Whether the backend sets `include_input_audio`, and to what.
+    pub fn includes_input_audio(&self) -> Option<bool> {
+        self.settings.get(INCLUDE_INPUT_AUDIO).and_then(Value::as_bool)
+    }
+
     /// The backend model.
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// Refuses `include_input_audio` in a change to a running or stored session.
+    pub(crate) fn check_unchanged_input_audio(&self, change: &str) -> Result<()> {
+        if self.settings.contains_key(INCLUDE_INPUT_AUDIO) {
+            return Err(RealtimeError::config(format!(
+                "include_input_audio is fixed when a session is created; {change} refuses it, even false"
+            )));
+        }
+        Ok(())
     }
 
     fn to_wire(&self) -> Result<Value> {
@@ -430,6 +511,7 @@ pub struct LiveConfig {
     triggers: Vec<TranscriptTrigger>,
     safety_identifier: Option<String>,
     store: Option<bool>,
+    speech_eagerness: Option<SpeechEagerness>,
 }
 
 impl LiveConfig {
@@ -446,6 +528,7 @@ impl LiveConfig {
             triggers: Vec::new(),
             safety_identifier: None,
             store: None,
+            speech_eagerness: None,
         }
     }
 
@@ -530,6 +613,19 @@ impl LiveConfig {
         self
     }
 
+    /// Sets how readily Live replies when the caller pauses. Fixed for the session; unset,
+    /// the API uses [`SpeechEagerness::Medium`].
+    #[must_use]
+    pub fn with_speech_eagerness(mut self, eagerness: SpeechEagerness) -> Self {
+        self.speech_eagerness = Some(eagerness);
+        self
+    }
+
+    /// The speech eagerness the session starts with, when set.
+    pub fn speech_eagerness(&self) -> Option<SpeechEagerness> {
+        self.speech_eagerness
+    }
+
     /// The model the session runs on.
     pub fn model(&self) -> &str {
         &self.model
@@ -589,6 +685,9 @@ impl LiveConfig {
         }
         if let Some(store) = self.store {
             session["store"] = json!(store);
+        }
+        if let Some(eagerness) = self.speech_eagerness {
+            session["speech_eagerness"] = json!(eagerness.as_str());
         }
         Ok(session)
     }
@@ -683,6 +782,52 @@ mod tests {
             LiveConfig::new("x").with_audio_format(LiveAudioFormat::Pcm16k).start_event().unwrap()
                 ["session"]["audio"]["format"],
             json!({"type": "audio/pcm", "rate": 16000})
+        );
+    }
+
+    #[test]
+    fn speech_eagerness_and_caller_audio_start_the_session() {
+        let backend = ResponsesBackend::new("gpt-6.3-astra").include_input_audio(true);
+        assert_eq!(backend.includes_input_audio(), Some(true));
+        let start = LiveConfig::new("Let the caller finish.")
+            .with_speech_eagerness(SpeechEagerness::Low)
+            .with_delegation(LiveDelegationMode::Responses(backend))
+            .start_event()
+            .unwrap();
+        assert_eq!(
+            start,
+            json!({"type": "session.start", "session": {
+                "model": "gpt-live-1.2",
+                "instructions": "Let the caller finish.",
+                "delegation": {"type": "responses", "responses": {
+                    "model": "gpt-6.3-astra", "include_input_audio": true}},
+                "audio": {"format": {"type": "audio/pcm", "rate": 24000}, "output": {"voice": "marin"}},
+                "speech_eagerness": "low"
+            }})
+        );
+        // Unset, the field is left to the API's default.
+        assert!(
+            LiveConfig::new("x").start_event().unwrap()["session"]
+                .get("speech_eagerness")
+                .is_none()
+        );
+        for (eagerness, wire) in [
+            (SpeechEagerness::Low, "low"),
+            (SpeechEagerness::Medium, "medium"),
+            (SpeechEagerness::High, "high"),
+        ] {
+            assert_eq!(serde_json::to_value(eagerness).unwrap(), json!(wire));
+            assert_eq!(SpeechEagerness::from_wire(wire), Some(eagerness));
+        }
+        assert_eq!(SpeechEagerness::from_wire("eager"), None);
+        assert!(
+            ResponsesBackend::new("gpt-6-luna")
+                .include_input_audio(false)
+                .check_unchanged_input_audio("an update")
+                .is_err()
+        );
+        assert!(
+            ResponsesBackend::new("gpt-6-luna").check_unchanged_input_audio("an update").is_ok()
         );
     }
 

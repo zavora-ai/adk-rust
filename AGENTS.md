@@ -403,6 +403,7 @@ All opt-in, no defaults:
 - `vertex-live` — Vertex AI Live API (OAuth2 via ADC, implies `gemini`)
 - `livekit` — LiveKit WebRTC bridge
 - `openai-webrtc` — OpenAI WebRTC transport (implies `openai`, requires cmake)
+- `openai-live` — OpenAI GPT-Live: sessions, delegation into governed runs, WebRTC creation, SIP, metering (implies `openai`, `telephony`; Experimental; umbrella `openai-live`, in no tier)
 - `heygen-avatar`, `did-avatar`, `video-avatar` — Video avatar providers
 - `full` — All providers except WebRTC (no cmake needed)
 - `full-webrtc` — Everything including WebRTC (requires cmake)

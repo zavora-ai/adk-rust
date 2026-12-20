@@ -125,6 +125,21 @@ pub struct ModelCapabilities {
     /// Phase labels on assistant messages that a follow-up request sends back (OpenAI
     /// `phase`: `commentary` or `final_answer`).
     pub message_phases: CapabilitySupport,
+    /// Provider-hosted web search (`web_search`), on the API that carries built-in tools:
+    /// Responses for OpenAI and Muse, whose Chat Completions has none. Its fee, if any, is in
+    /// the standard pricing catalog ([`PricingCatalog::builtin_tool_fee`]).
+    pub web_search: CapabilitySupport,
+    /// Provider-hosted code execution (`code_interpreter` on OpenAI and Muse Responses).
+    pub code_execution: CapabilitySupport,
+    /// The provider's computer-use tool (`computer` on OpenAI and Muse Responses), whose
+    /// actions the client performs.
+    pub computer_use: CapabilitySupport,
+    /// Audio parts as model input, in user messages or tool results (OpenAI `input_audio`).
+    /// A client refuses an audio part before sending when this is `Unsupported`.
+    pub audio_input: CapabilitySupport,
+    /// Video parts as model input (OpenAI `input_video_reference` read by `video_read`). A
+    /// client refuses a video part before sending when this is `Unsupported`.
+    pub video_input: CapabilitySupport,
     /// The most tokens a request may carry, from the standard pricing catalog
     /// ([`PricingCatalog::context_window`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -206,6 +221,11 @@ const UNDOCUMENTED: ModelCapabilities = ModelCapabilities {
     compaction: CapabilitySupport::Unknown,
     cached_instructions: CapabilitySupport::Unknown,
     message_phases: CapabilitySupport::Unknown,
+    web_search: CapabilitySupport::Unknown,
+    code_execution: CapabilitySupport::Unknown,
+    computer_use: CapabilitySupport::Unknown,
+    audio_input: CapabilitySupport::Unknown,
+    video_input: CapabilitySupport::Unknown,
     context_window_tokens: None,
     max_output_tokens: None,
 };
@@ -259,14 +279,16 @@ const STANDARD_PRIORITY_FLEX_BATCH: &[ServiceTier] =
     &[ServiceTier::Standard, ServiceTier::Priority, ServiceTier::Flex, ServiceTier::Batch];
 
 /// GPT-6 on the Responses API: `configuration_update`, the three compaction modes and message
-/// phases on every model, persistent reasoning on 6.3 Astra alone, and `instructions` in the
-/// cached prefix before 6.2.
+/// phases on every model, persistent reasoning, audio input and `video_read` on 6.3 Astra
+/// alone, and `instructions` in the cached prefix before 6.2.
 const GPT_6: ModelCapabilities = ModelCapabilities {
     persistent_reasoning: CapabilitySupport::Unsupported,
     config_change: CapabilitySupport::Supported,
     compaction: CapabilitySupport::Supported,
     cached_instructions: CapabilitySupport::Supported,
     message_phases: CapabilitySupport::Supported,
+    audio_input: CapabilitySupport::Unsupported,
+    video_input: CapabilitySupport::Unsupported,
     ..UNDOCUMENTED
 };
 /// GPT-6.2 and later: `instructions` follow the input, uncached.
@@ -312,7 +334,9 @@ const GEMINI_4: ModelCapabilities = ModelCapabilities {
 };
 
 /// Meta Muse reasoning models: `stop`, the penalties and any tool choice but `auto` return 400,
-/// one standard tier, and compaction left to the client.
+/// one standard tier, compaction left to the client, and `web_search`, `code_interpreter` and
+/// `computer` on Responses only (https://dev.meta.ai/docs/search-grounding, /docs/code-execution
+/// and /docs/computer-use, fetched 2026-12-19).
 const MUSE: ModelCapabilities = ModelCapabilities {
     rejects: &[
         RequestParameter::StopSequences,
@@ -324,6 +348,9 @@ const MUSE: ModelCapabilities = ModelCapabilities {
     async_tools: CapabilitySupport::Unsupported,
     config_change: CapabilitySupport::Unsupported,
     compaction: CapabilitySupport::Unsupported,
+    web_search: CapabilitySupport::Supported,
+    code_execution: CapabilitySupport::Supported,
+    computer_use: CapabilitySupport::Supported,
     ..UNDOCUMENTED
 };
 
@@ -351,7 +378,8 @@ struct CapabilityRow {
 /// Capability rows, verified on 2026-12-18 against each provider's documentation.
 static ROWS: &[CapabilityRow] = &[
     // OpenAI: https://developers.openai.com/api/docs/guides/reasoning, /guides/latest-model,
-    // /guides/deployment-checklist, /guides/async-tool-calling and /guides/persistent-reasoning.
+    // /guides/deployment-checklist, /guides/async-tool-calling, /guides/persistent-reasoning,
+    // /guides/audio-understanding and /guides/tools-video-understanding.
     // 6.2 and later, and the Astra line, reject `temperature` and `top_p`; tiers follow the
     // rate cards in `pricing`.
     CapabilityRow {
@@ -364,6 +392,8 @@ static ROWS: &[CapabilityRow] = &[
             tiers: STANDARD_PRIORITY_BATCH,
             async_tools: CapabilitySupport::Supported,
             persistent_reasoning: CapabilitySupport::Beta,
+            audio_input: CapabilitySupport::Supported,
+            video_input: CapabilitySupport::Supported,
             ..GPT_6_2
         },
     },
@@ -903,6 +933,11 @@ mod tests {
                 compaction: Supported,
                 cached_instructions: Unsupported,
                 message_phases: Supported,
+                web_search: Unknown,
+                code_execution: Unknown,
+                computer_use: Unknown,
+                audio_input: Supported,
+                video_input: Supported,
                 context_window_tokens: Some(922_000),
                 max_output_tokens: Some(128_000),
             })
@@ -927,6 +962,11 @@ mod tests {
                 compaction: Beta,
                 cached_instructions: Unknown,
                 message_phases: Unknown,
+                web_search: Unknown,
+                code_execution: Unknown,
+                computer_use: Unknown,
+                audio_input: Unknown,
+                video_input: Unknown,
                 context_window_tokens: Some(1_000_000),
                 max_output_tokens: Some(128_000),
             })
@@ -950,10 +990,31 @@ mod tests {
                 compaction: Unsupported,
                 cached_instructions: Unknown,
                 message_phases: Unknown,
+                web_search: Unknown,
+                code_execution: Unknown,
+                computer_use: Unknown,
+                audio_input: Unknown,
+                video_input: Unknown,
                 context_window_tokens: Some(1_048_576),
                 max_output_tokens: Some(65_536),
             })
         );
+    }
+
+    #[test]
+    fn audio_and_video_input_are_gpt_6_3_astra_only_among_gpt_6() {
+        use CapabilitySupport::{Supported, Unknown, Unsupported};
+
+        let media = |provider: &str, model: &str| {
+            let row = capabilities(provider, model).unwrap();
+            (row.audio_input, row.video_input)
+        };
+        assert_eq!(media("openai", "gpt-6.3-astra-2026-12-11"), (Supported, Supported));
+        for model in ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna"] {
+            assert_eq!(media("openai", model), (Unsupported, Unsupported), "{model}");
+        }
+        assert_eq!(media("openai", "gpt-5.6"), (Unknown, Unknown));
+        assert_eq!(media("anthropic", "claude-sonnet-5-5"), (Unknown, Unknown));
     }
 
     /// Gemini Helium (<https://aistudio.google.com/docs/models/gemini-helium>): `minimal` to
@@ -983,6 +1044,11 @@ mod tests {
             compaction: CapabilitySupport::Unsupported,
             cached_instructions: CapabilitySupport::Unknown,
             message_phases: CapabilitySupport::Unknown,
+            web_search: CapabilitySupport::Unknown,
+            code_execution: CapabilitySupport::Unknown,
+            computer_use: CapabilitySupport::Unknown,
+            audio_input: CapabilitySupport::Unknown,
+            video_input: CapabilitySupport::Unknown,
             context_window_tokens: Some(1_048_576),
             max_output_tokens: Some(65_536),
         });
@@ -1133,6 +1199,11 @@ mod tests {
                 "compaction": "unsupported",
                 "cachedInstructions": "unknown",
                 "messagePhases": "unknown",
+                "webSearch": "supported",
+                "codeExecution": "supported",
+                "computerUse": "supported",
+                "audioInput": "unknown",
+                "videoInput": "unknown",
                 "contextWindowTokens": 1_048_576,
                 "maxOutputTokens": 524_288,
             })

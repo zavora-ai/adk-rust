@@ -305,7 +305,24 @@ pub struct LiveSession {
     sideband: Option<Arc<std::sync::Mutex<EventIds>>>,
     /// The questions `decision.event`s answer.
     decisions: std::sync::Mutex<DecisionSets>,
+    /// Whether the caller shares video, as last reported, for repeating on resume.
+    sharing: std::sync::Mutex<Sharing>,
 }
+
+/// The video-sharing state the session told Live, and whether a change on standby still has
+/// to be repeated when the session resumes.
+#[derive(Debug, Default)]
+struct Sharing {
+    on: Option<bool>,
+    paused: bool,
+    repeat_on_resume: bool,
+}
+
+/// The silent instructions the live-conversations guide sends when sharing stops and resumes.
+const SHARING_STOPPED: &str = "The camera is off. Treat earlier images as history, not as what \
+     the caller shows now. Don't announce this change.";
+const SHARING_RESUMED: &str = "Sharing has resumed. Use the current images for what the caller \
+     shows now. Don't announce this change.";
 
 impl std::fmt::Debug for LiveSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -342,6 +359,7 @@ impl LiveSession {
             delegations: std::sync::Mutex::new(VecDeque::new()),
             sideband,
             decisions: std::sync::Mutex::new(DecisionSets::default()),
+            sharing: std::sync::Mutex::new(Sharing::default()),
         }
     }
 
@@ -540,7 +558,9 @@ impl LiveSession {
     ///
     /// # Errors
     ///
-    /// [`RealtimeError::ConfigError`] for another delegation type or an invalid setting.
+    /// [`RealtimeError::ConfigError`] for another delegation type, an invalid setting, or a
+    /// Responses backend that sets [`include_input_audio`](super::ResponsesBackend::include_input_audio),
+    /// which is fixed at creation.
     pub async fn update_delegation(&self, delegation: &LiveDelegationMode) -> Result<String> {
         if self.shape.delegation != UNKNOWN_DELEGATION && delegation.kind() != self.shape.delegation
         {
@@ -549,6 +569,9 @@ impl LiveSession {
                 self.shape.delegation,
                 delegation.kind()
             )));
+        }
+        if let LiveDelegationMode::Responses(backend) = delegation {
+            backend.check_unchanged_input_audio("a delegation update")?;
         }
         let event_id = self
             .command(json!({
@@ -606,8 +629,34 @@ impl LiveSession {
         Ok(sent)
     }
 
+    /// Queues an input item for the Responses backend (`response.item.create`), such as the
+    /// `function_call_output` answering a call the backend left to the client, and returns its
+    /// event ID. The backend reads it on the next `response.create`
+    /// ([`force_delegation`](Self::force_delegation)).
+    ///
+    /// # Errors
+    ///
+    /// [`RealtimeError::ConfigError`] when the item is not an object with a `type`, or when
+    /// the session uses another delegation type; [`RealtimeError::SessionClosed`] once the
+    /// session is closing.
+    pub async fn create_response_item(&self, item: Value) -> Result<String> {
+        if !matches!(self.shape.delegation, "responses" | UNKNOWN_DELEGATION) {
+            return Err(RealtimeError::config(format!(
+                "the session uses {} delegation; response.item.create needs Responses delegation",
+                self.shape.delegation
+            )));
+        }
+        if item.get("type").and_then(Value::as_str).is_none() {
+            return Err(RealtimeError::config("a Responses input item is an object with a type"));
+        }
+        // The notes document the event and its item types, not the field that carries the
+        // item; `item` follows every other `*.item.create` event of OpenAI's realtime APIs.
+        self.command(json!({ "type": "response.item.create", "item": item })).await
+    }
+
     /// Asks Live to delegate now (`response.create`), as when a trigger says the caller wants
-    /// something done that Live would otherwise answer itself. Returns the event ID.
+    /// something done that Live would otherwise answer itself, or lets a waiting Responses
+    /// delegation continue once every output it needs is queued. Returns the event ID.
     /// [`ForceDelegation`](super::ForceDelegation) decides when, at most once per utterance.
     ///
     /// # Errors
@@ -626,6 +675,61 @@ impl LiveSession {
     /// [`RealtimeError::SessionClosed`] once the session is closing.
     pub async fn create_decision(&self) -> Result<String> {
         self.command(json!({ "type": "decision.create" })).await
+    }
+
+    /// Tells Live that the caller started or stopped sharing video, with the silent
+    /// `session.instructions.append` the live-conversations guide recommends, and starts or
+    /// stops an attached [`LiveMeter`]'s video clock, since Live reports no video time.
+    /// Returns the event ID.
+    ///
+    /// Video is an H.264 track the browser negotiated when the session was created
+    /// ([`WebRtcOffer`](super::WebRtcOffer)); call this when the page attaches a track to its
+    /// video sender or detaches it. A change made on standby ([`LiveEvent::Paused`]) is sent
+    /// again when the session resumes.
+    ///
+    /// # Errors
+    ///
+    /// As [`append_context`](Self::append_context).
+    pub async fn video_sharing_changed(&self, on: bool) -> Result<String> {
+        {
+            let mut sharing =
+                self.sharing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            sharing.on = Some(on);
+            sharing.repeat_on_resume = sharing.paused;
+        }
+        if let Some(meter) = self.meter.get() {
+            meter.video_sharing(on).await;
+        }
+        self.append_sharing(on).await
+    }
+
+    async fn append_sharing(&self, on: bool) -> Result<String> {
+        let content = if on { SHARING_RESUMED } else { SHARING_STOPPED };
+        self.append_context(LiveContext::Instructions, content, None).await
+    }
+
+    /// Follows standby, and repeats on resume a sharing change made on standby.
+    async fn follow_standby(&self, event: &LiveEvent) {
+        let repeat = {
+            let mut sharing =
+                self.sharing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match event {
+                LiveEvent::Paused => {
+                    sharing.paused = true;
+                    None
+                }
+                LiveEvent::Resumed => {
+                    sharing.paused = false;
+                    std::mem::take(&mut sharing.repeat_on_resume).then_some(sharing.on).flatten()
+                }
+                _ => None,
+            }
+        };
+        if let Some(on) = repeat
+            && let Err(error) = self.append_sharing(on).await
+        {
+            tracing::warn!(session.id = %self.info.id, error.kind = error.kind(), "video sharing state not repeated");
+        }
     }
 
     /// Sends a command with a generated event ID and returns the ID.
@@ -660,6 +764,9 @@ impl LiveSession {
     /// next minute, after which the session is closing and reads continue until it ends.
     pub async fn next_event(&self) -> Result<LiveEvent> {
         let event = self.read_event().await;
+        if let Ok(event @ (LiveEvent::Paused | LiveEvent::Resumed)) = &event {
+            self.follow_standby(event).await;
+        }
         if let Some(meter) = self.meter.get() {
             if self.ended.load(Ordering::SeqCst) {
                 meter.finish(self.final_usage()).await;
@@ -1130,6 +1237,8 @@ pub(crate) mod tests {
         let other =
             LiveDelegationMode::Responses(crate::openai::live::ResponsesBackend::new("gpt-6-luna"));
         assert!(live.update_delegation(&other).await.is_err());
+        let output = json!({"type": "function_call_output", "call_id": "call_1", "output": "x"});
+        assert!(live.create_response_item(output).await.is_err());
         let update = live
             .update_delegation(&LiveDelegationMode::Client { ack_delay_ms: Some(600) })
             .await
@@ -1162,7 +1271,53 @@ pub(crate) mod tests {
         assert!(
             matches!(refused, Err(RealtimeError::ConfigError(message)) if message.contains("Responses"))
         );
+        // Caller audio is fixed at creation: an update refuses it, even `false`, unsent.
+        let fixed =
+            crate::openai::live::ResponsesBackend::new("gpt-6.3-astra").include_input_audio(false);
+        assert!(matches!(
+            live.update_delegation(&LiveDelegationMode::Responses(fixed)).await,
+            Err(RealtimeError::ConfigError(_))
+        ));
+        assert!(live.create_response_item(json!({"call_id": "call_1"})).await.is_err());
         live.append_context(LiveContext::Thinking, "The page changed.", None).await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn video_sharing_is_told_silently_and_repeated_after_standby() {
+        let (url, server) = mock(|mut peer, _| async move {
+            started(&mut peer).await;
+            let on = receive(&mut peer).await;
+            assert_eq!(
+                (&on["type"], &on["delegation_id"]),
+                (&json!("session.instructions.append"), &Value::Null)
+            );
+            let content = on["content"].as_str().unwrap();
+            assert!(
+                content.starts_with("Sharing has resumed") && content.contains("Don't announce")
+            );
+            reply(&mut peer, json!({"type": "session.paused"})).await;
+            let off = receive(&mut peer).await;
+            assert!(off["content"].as_str().unwrap().starts_with("The camera is off"));
+            reply(&mut peer, json!({"type": "session.resumed"})).await;
+            // The change made on standby is told again once the session resumes.
+            let repeated = receive(&mut peer).await;
+            assert_eq!(repeated["content"], off["content"]);
+            assert_ne!(repeated["event_id"], off["event_id"]);
+            reply(&mut peer, json!({"type": "session.paused"})).await;
+            reply(&mut peer, json!({"type": "session.resumed"})).await;
+            reply(&mut peer, json!({"type": "session.closed", "reason": "close_requested"})).await;
+        })
+        .await;
+        let live = client(&url).connect(LiveConfig::new("hi")).await.unwrap();
+        live.video_sharing_changed(true).await.unwrap();
+        assert_eq!(live.next_event().await.unwrap(), LiveEvent::Paused);
+        live.video_sharing_changed(false).await.unwrap();
+        assert_eq!(live.next_event().await.unwrap(), LiveEvent::Resumed);
+        // A standby without a change repeats nothing.
+        assert_eq!(live.next_event().await.unwrap(), LiveEvent::Paused);
+        assert_eq!(live.next_event().await.unwrap(), LiveEvent::Resumed);
+        assert!(matches!(live.next_event().await.unwrap(), LiveEvent::Closed { .. }));
         server.await.unwrap();
     }
 
