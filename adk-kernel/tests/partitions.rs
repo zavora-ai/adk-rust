@@ -570,6 +570,9 @@ async fn a_crossing_tool_forwards_call_intent_and_resource_lane() {
         fn resource_lane(&self) -> Option<&str> {
             Some("desktop")
         }
+        fn requires_confirmation(&self, args: &Value) -> bool {
+            args.get("force").is_some()
+        }
         async fn execute(
             &self,
             _ctx: Arc<dyn ToolContext>,
@@ -593,4 +596,5 @@ async fn a_crossing_tool_forwards_call_intent_and_resource_lane() {
     assert_eq!(tool.effect_class(), EffectClass::Delete);
     assert_eq!(tool.call_intent(&args), Desktop.call_intent(&args));
     assert_eq!(tool.resource_lane(), Some("desktop"));
+    assert!(tool.requires_confirmation(&args), "the crossing drops the confirmation requirement");
 }

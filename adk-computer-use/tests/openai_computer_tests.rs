@@ -11,7 +11,7 @@
 use adk_agent::LlmAgentBuilder;
 use adk_computer_use::{
     COMPUTER_BATCH_HALT_TEXT, COMPUTER_LANE, ElementResolver, OPENAI_COMPUTER_TOOL,
-    OPENAI_SAFETY_CHECKS_TOOL, OPENAI_SCREEN_TOOL, OpenAIComputerTool,
+    OPENAI_SCREEN_TOOL, OpenAIComputerTool,
 };
 use adk_core::egress::ToolEgress;
 use adk_core::{
@@ -274,6 +274,7 @@ fn held_requests(events: &[Result<Event>]) -> Vec<ToolConfirmationRequest> {
         .collect()
 }
 
+/// An automated handler: approves every call, and asks no person.
 #[derive(Debug)]
 struct Approve;
 
@@ -281,6 +282,21 @@ struct Approve;
 impl ToolConfirmationHandler for Approve {
     async fn decide(&self, _request: &ToolConfirmationRequest) -> Result<ToolConfirmationDecision> {
         Ok(ToolConfirmationDecision::Approve)
+    }
+}
+
+/// A person at a console who approves every call.
+#[derive(Debug)]
+struct Person;
+
+#[async_trait]
+impl ToolConfirmationHandler for Person {
+    async fn decide(&self, _request: &ToolConfirmationRequest) -> Result<ToolConfirmationDecision> {
+        Ok(ToolConfirmationDecision::Approve)
+    }
+
+    fn asks_a_person(&self) -> bool {
+        true
     }
 }
 
@@ -298,6 +314,10 @@ impl ToolConfirmationHandler for Declines {
         } else {
             ToolConfirmationDecision::Approve
         })
+    }
+
+    fn asks_a_person(&self) -> bool {
+        true
     }
 }
 
@@ -592,36 +612,86 @@ async fn safety_checks_are_acknowledged_only_when_a_person_approves() {
     let checks = json!([{"id": "sc_1", "code": "malicious_instructions", "message": "Odd page."}]);
     let typing = [("type", json!({"type": "type", "text": "hi"}))];
 
-    // Approved: the checks are acknowledged and the batch runs.
+    // A person approves: the checks are acknowledged and the batch runs.
     let actuator = Arc::new(RecordingActuator::default());
     let model = ScriptedModel::new(vec![computer_call("call_1", Some(checks.clone()), &typing)]);
-    let config = RunConfig::builder().tool_confirmation_handler(Arc::new(Approve)).build();
+    let config = RunConfig::builder().tool_confirmation_handler(Arc::new(Person)).build();
     run_agent(OpenAIComputerTool::new(actuator.clone()), model.clone(), config).await;
     assert_eq!(actuator.kinds(), vec![ComputerActionKind::Type, ComputerActionKind::Screenshot]);
     assert_eq!(model.answers()["call_1"].0["acknowledged_safety_checks"], checks);
 
-    // Declined: nothing runs and nothing is acknowledged.
+    // A person declines: nothing runs and nothing is acknowledged.
     let actuator = Arc::new(RecordingActuator::default());
     let model = ScriptedModel::new(vec![computer_call("call_1", Some(checks.clone()), &typing)]);
     let config = RunConfig::builder()
-        .tool_confirmation_handler(Arc::new(Declines(OPENAI_SAFETY_CHECKS_TOOL)))
+        .tool_confirmation_handler(Arc::new(Declines(OPENAI_COMPUTER_TOOL)))
         .build();
+    run_agent(OpenAIComputerTool::new(actuator.clone()), model.clone(), config).await;
+    assert_eq!(actuator.kinds(), vec![ComputerActionKind::Screenshot]);
+    let answers = model.answers();
+    assert_eq!(answers["call_1"].1, Some(ToolResultStatus::Refused));
+    assert!(answers["call_1"].0.get("acknowledged_safety_checks").is_none(), "{answers:?}");
+    assert!(halted(&answers["call_1/0"]), "{answers:?}");
+    assert_eq!(answers["call_1/screen"].2, 1);
+
+    // E-CU-6: an automated handler approves the call, which is no person's decision on the
+    // checks: they are not acknowledged and no action runs.
+    let actuator = Arc::new(RecordingActuator::default());
+    let model = ScriptedModel::new(vec![computer_call("call_1", Some(checks.clone()), &typing)]);
+    let config = RunConfig::builder().tool_confirmation_handler(Arc::new(Approve)).build();
     run_agent(OpenAIComputerTool::new(actuator.clone()), model.clone(), config).await;
     assert_eq!(actuator.kinds(), vec![ComputerActionKind::Screenshot]);
     let answers = model.answers();
     assert_eq!(answers["call_1"].1, Some(ToolResultStatus::Failed));
     assert!(answers["call_1"].0.get("acknowledged_safety_checks").is_none(), "{answers:?}");
     assert!(halted(&answers["call_1/0"]), "{answers:?}");
-    assert_eq!(answers["call_1/screen"].2, 1);
 
-    // No one to ask, and a policy that allows everything: a policy cannot acknowledge them.
+    // No one to ask, and a policy that allows everything: a policy cannot acknowledge them, so
+    // the call waits for a decision.
     let actuator = Arc::new(RecordingActuator::default());
     let model = ScriptedModel::new(vec![computer_call("call_1", Some(checks), &typing)]);
     let policy = DeclarativePolicy::builder().allow("*").build();
     let config = RunConfig::builder().tool_policy(Arc::new(policy)).build();
-    run_agent(OpenAIComputerTool::new(actuator.clone()), model.clone(), config).await;
+    let (_, events) = run_agent(OpenAIComputerTool::new(actuator.clone()), model, config).await;
     assert_eq!(actuator.kinds(), vec![ComputerActionKind::Screenshot]);
-    assert_eq!(model.answers()["call_1"].1, Some(ToolResultStatus::Failed));
+    let held = held_requests(&events);
+    assert_eq!(held.len(), 1, "{events:?}");
+    assert_eq!(held[0].tool_name, OPENAI_COMPUTER_TOOL);
+}
+
+/// E-CU-2: a safety-check decision that does not exist yet holds the computer call through the
+/// agent's held-call path: the run parks, and the next run resumes the call with the person's
+/// decision and acknowledges the checks.
+#[tokio::test]
+async fn a_held_safety_check_decision_parks_the_run_and_resumes_once_a_person_approves() {
+    let checks = json!([{"id": "sc_1", "code": "malicious_instructions", "message": "Odd page."}]);
+    let typing = [("type", json!({"type": "type", "text": "hi"}))];
+    let store = Arc::new(InMemoryApprovalStore::new());
+    let actuator = Arc::new(RecordingActuator::default());
+    let model = ScriptedModel::new(vec![computer_call("call_1", Some(checks.clone()), &typing)]);
+    let config = RunConfig::builder().approval_store(store.clone()).build();
+    let (runner, first) =
+        run_agent(OpenAIComputerTool::new(actuator.clone()), model.clone(), config).await;
+
+    // The run ends on the held computer call; the typing after it did not run.
+    let held = held_requests(&first);
+    assert_eq!(held.len(), 1, "{first:?}");
+    assert_eq!(held[0].tool_name, OPENAI_COMPUTER_TOOL);
+    assert_eq!(held[0].function_call_id.as_deref(), Some("call_1"));
+    assert_eq!(actuator.kinds(), vec![ComputerActionKind::Screenshot]);
+    let scope = ApprovalScope::new("desk", "user", "session");
+    let pending = store.pending(&scope).await.unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0].request.tool_name, OPENAI_COMPUTER_TOOL);
+
+    // A person decides in the store; the next run resumes the held call before the model is
+    // asked, and its answer acknowledges the checks.
+    store.decide(&scope, &held[0].fingerprint(), ToolApproval::approve()).await.unwrap();
+    run(&runner).await;
+    let answers = model.answers();
+    assert!(ran(&answers["call_1"]), "{answers:?}");
+    assert_eq!(answers["call_1"].0["acknowledged_safety_checks"], checks);
+    assert_eq!(actuator.kinds(), vec![ComputerActionKind::Screenshot], "no halted action reruns");
 }
 
 #[tokio::test]
@@ -629,35 +699,27 @@ async fn safety_checks_are_not_acknowledged_by_a_standing_fingerprint_approval()
     let checks = json!([{"id": "sc_1", "code": "malicious_instructions", "message": "Odd page."}]);
     let typing = [("type", json!({"type": "type", "text": "hi"}))];
 
-    // Held in a store: a person's decision there acknowledges the checks of the next call.
+    // The fingerprint of the held computer call.
     let store = Arc::new(InMemoryApprovalStore::new());
+    let model = ScriptedModel::new(vec![computer_call("call_1", Some(checks.clone()), &typing)]);
+    let config = RunConfig::builder().approval_store(store).build();
     let actuator = Arc::new(RecordingActuator::default());
-    let model = ScriptedModel::new(vec![
-        computer_call("call_1", Some(checks.clone()), &typing),
-        done(),
-        computer_call("call_2", Some(checks.clone()), &typing),
-    ]);
-    let config = RunConfig::builder().approval_store(store.clone()).build();
-    let (runner, _) =
-        run_agent(OpenAIComputerTool::new(actuator.clone()), model.clone(), config).await;
-    let scope = ApprovalScope::new("desk", "user", "session");
-    let pending = store.pending(&scope).await.unwrap();
-    assert_eq!(pending.len(), 1, "{pending:?}");
-    assert_eq!(pending[0].request.tool_name, OPENAI_SAFETY_CHECKS_TOOL);
-    let fingerprint = pending[0].fingerprint.clone();
-    store.decide(&scope, &fingerprint, ToolApproval::approve()).await.unwrap();
-    run(&runner).await;
-    assert_eq!(model.answers()["call_2"].0["acknowledged_safety_checks"], checks);
+    let (_, first) = run_agent(OpenAIComputerTool::new(actuator), model, config).await;
+    let fingerprint = held_requests(&first)[0].fingerprint();
 
-    // The same decision as a `tool_approvals` entry is no person's decision on these checks.
+    // The same call approved as a `tool_approvals` entry runs, but acknowledges nothing.
     let actuator = Arc::new(RecordingActuator::default());
     let model = ScriptedModel::new(vec![computer_call("call_1", Some(checks), &typing)]);
     let mut config = RunConfig::default();
     config.tool_approvals.insert(fingerprint, ToolApproval::approve());
-    run_agent(OpenAIComputerTool::new(actuator.clone()), model.clone(), config).await;
+    let (_, events) =
+        run_agent(OpenAIComputerTool::new(actuator.clone()), model.clone(), config).await;
+    assert!(held_requests(&events).is_empty(), "the standing approval decided the call");
     assert_eq!(actuator.kinds(), vec![ComputerActionKind::Screenshot]);
     let answers = model.answers();
+    assert_eq!(answers["call_1"].1, Some(ToolResultStatus::Failed));
     assert!(answers["call_1"].0.get("acknowledged_safety_checks").is_none(), "{answers:?}");
+    assert!(halted(&answers["call_1/0"]), "{answers:?}");
 }
 
 #[tokio::test]
@@ -854,14 +916,12 @@ fn screenshot_output(acknowledged: Option<Value>) -> Value {
 #[tokio::test]
 async fn s8_each_action_is_governed_in_order_and_clicks_resolve_by_reference() {
     let (actions, governed, outputs) =
-        scenario_s8(RunConfig::builder().tool_confirmation_handler(Arc::new(Approve)).build())
-            .await;
+        scenario_s8(RunConfig::builder().tool_confirmation_handler(Arc::new(Person)).build()).await;
 
     assert_eq!(
         governed,
         vec![
             "computer",
-            OPENAI_SAFETY_CHECKS_TOOL,
             "computer.left_click",
             "computer.type",
             "computer.left_click",
@@ -893,8 +953,8 @@ async fn s8_refusing_the_third_action_performs_none_after_it() {
         RunConfig::builder().tool_confirmation_handler(Arc::new(Declines("call_s8/2"))).build(),
     )
     .await;
-    // The policy saw the call, the safety checks, the first three actions and the capture.
-    assert_eq!(governed.len(), 6, "{governed:?}");
+    // The policy saw the call, the first three actions and the capture.
+    assert_eq!(governed.len(), 5, "{governed:?}");
     assert_eq!(governed.last().map(String::as_str), Some(OPENAI_SCREEN_TOOL));
 
     assert_eq!(
@@ -913,7 +973,7 @@ async fn s8_refusing_the_third_action_performs_none_after_it() {
 async fn s8_declined_safety_checks_are_not_acknowledged() {
     let (actions, _, outputs) = scenario_s8(
         RunConfig::builder()
-            .tool_confirmation_handler(Arc::new(Declines(OPENAI_SAFETY_CHECKS_TOOL)))
+            .tool_confirmation_handler(Arc::new(Declines(OPENAI_COMPUTER_TOOL)))
             .build(),
     )
     .await;

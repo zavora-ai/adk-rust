@@ -13,7 +13,7 @@
 //! | 1a | [`Node::will_act`] | A node that does nothing here completes with no writes and no decision; one that cannot act fails without asking anyone |
 //! | 1b | An action ledger and a checkpointer | Without either the node is not run ([`GovernedError::Unavailable`]): its call could not be kept to once |
 //! | 2 | Action-ledger lookup | A completed call is answered from its record and the effect log; a failed one fails again; one begun without an outcome fails closed |
-//! | 3 | [`adk_core::authorize_tool_call`] | Pending: the node pauses and the call waits in the inbox. Refused: not run. Execute: begin, run, complete, append to the effect log |
+//! | 3 | [`adk_core::authorize_tool_call_outcome`] | Pending: the node pauses and the call waits in the inbox, under the approval window the policy set. Refused, returned unmade or not made now: not run. Execute: begin, run, complete, append to the effect log |
 //!
 //! The ledger lookup comes before the governed path, unlike `LlmAgent`'s order: a call
 //! that already happened is answered from its record, so it never creates a decision
@@ -26,7 +26,9 @@
 //! record, and a fork whose call changed waits for a person.
 //!
 //! A node resuming its own pause before a decision exists pauses again without asking
-//! anyone again; a call that changed while it waited, or that a record answers, has its
+//! anyone again. The approval window is fixed when the call is first held: the checkpoint
+//! keeps it beside the request, and the resumed call is evaluated under it, so a later
+//! evaluation can close it earlier but never extend it; a call that changed while it waited, or that a record answers, has its
 //! waiting decision withdrawn. A governed node inside a subgraph keys its record by the
 //! parent's lineage.
 //!
@@ -64,8 +66,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use adk_core::{
-    ActionOutcome, ActionRecord, ApprovalScope, GovernedCall, RunConfig, ToolAuthorization,
-    ToolConfirmationRequest, ToolEffect, ToolGate, ToolOrigin,
+    ActionOutcome, ActionRecord, ApprovalScope, CallFacts, GovernedCall, RunConfig,
+    ToolAuthorization, ToolConfirmationRequest, ToolEffect, ToolGate, ToolGateOutcome, ToolOrigin,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -453,6 +455,8 @@ pub(crate) struct GovernedDispatch {
     pub(crate) occurrence: u32,
     /// The request this node paused with, when this dispatch resumes that pause.
     pub(crate) held: Option<ToolConfirmationRequest>,
+    /// When that request's approval window closes, fixed when it was first held.
+    pub(crate) held_window: Option<DateTime<Utc>>,
     pub(crate) checkpointer: Option<Arc<dyn Checkpointer>>,
     pub(crate) thread_id: String,
     /// The id of the checkpoint that will record this step.
@@ -465,8 +469,17 @@ pub(crate) struct GovernedRun {
     pub(crate) output: Result<NodeOutput>,
     pub(crate) status: NodeStatus,
     pub(crate) effect_key: Option<String>,
-    /// The request the node paused with, when it paused for a decision.
-    pub(crate) held: Option<ToolConfirmationRequest>,
+    /// The call the node paused with, when it paused for a decision.
+    pub(crate) held: Option<WaitingCall>,
+}
+
+/// A governed node's call waiting for a decision.
+#[derive(Clone, Debug)]
+pub(crate) struct WaitingCall {
+    /// The request the node paused with.
+    pub(crate) request: ToolConfirmationRequest,
+    /// When its approval window closes, fixed when the call was first held.
+    pub(crate) window: Option<DateTime<Utc>>,
 }
 
 impl GovernedRun {
@@ -670,7 +683,7 @@ pub(crate) async fn dispatch(dispatch: GovernedDispatch, ctx: &NodeContext) -> G
                         output: Ok(NodeOutput::new().with_interrupt(interrupt)),
                         status: NodeStatus::Paused,
                         effect_key: Some(key),
-                        held: Some(held),
+                        held: Some(WaitingCall { request: held, window: dispatch.held_window }),
                     };
                 }
                 Ok(true) => resuming = Some(held),
@@ -701,10 +714,18 @@ pub(crate) async fn dispatch(dispatch: GovernedDispatch, ctx: &NodeContext) -> G
     .with_effect(dispatch.effect)
     .requiring_confirmation(dispatch.governed.requires_approval);
     call.origin = Some(ToolOrigin::new(format!("graph:{agent_name}"), &dispatch.declaration, None));
+    let facts =
+        CallFacts::default().with_held_window(dispatch.held_window.filter(|_| resuming.is_some()));
     if let Some(held) = resuming {
         call = call.resuming(held);
     }
-    let args = match adk_core::authorize_tool_call(&gate, call).await {
+    let outcome = adk_core::authorize_tool_call_outcome(&gate, call, facts).await;
+    let window = match &outcome {
+        Ok(ToolGateOutcome::Pending { expires_at, .. }) => *expires_at,
+        _ => None,
+    };
+    // A call returned unmade or not made now is refused, as `authorize_tool_call` refuses it.
+    let args = match outcome.map(ToolGateOutcome::into_authorization) {
         Ok(ToolAuthorization::Execute { args, .. }) => args,
         Ok(ToolAuthorization::Pending { request, reason }) => {
             tracing::info!(node = %node, reason = %reason, "governed node waits for a decision");
@@ -713,7 +734,7 @@ pub(crate) async fn dispatch(dispatch: GovernedDispatch, ctx: &NodeContext) -> G
                 output: Ok(NodeOutput::new().with_interrupt(interrupt)),
                 status: NodeStatus::Paused,
                 effect_key: Some(key),
-                held: Some(request),
+                held: Some(WaitingCall { request, window }),
             };
         }
         Ok(ToolAuthorization::Refuse { reason, .. }) => {

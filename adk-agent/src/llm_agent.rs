@@ -2226,6 +2226,8 @@ struct AgentToolContext {
     idempotency_key: Option<String>,
     /// The names of the calling agent's tools, recorded by the dispatcher.
     agent_tools: Option<Vec<String>>,
+    /// What let the call run, as the governed path reported it.
+    confirmation_source: Option<adk_core::ConfirmationSource>,
     actions: Mutex<EventActions>,
     progress_tx: Option<tokio::sync::mpsc::Sender<Event>>,
     /// Where a marker goes when the progress queue is full.
@@ -2267,6 +2269,7 @@ impl AgentToolContext {
             tool_name: None,
             idempotency_key: None,
             agent_tools: None,
+            confirmation_source: None,
             actions: Mutex::new(EventActions::default()),
             progress_tx: None,
             progress_overflow: ProgressOverflow::default(),
@@ -2292,6 +2295,12 @@ impl AgentToolContext {
     /// Record the names of the calling agent's tools.
     fn with_agent_tools(mut self, tools: impl IntoIterator<Item = String>) -> Self {
         self.agent_tools = Some(tools.into_iter().collect());
+        self
+    }
+
+    /// Record what let the call run.
+    fn with_confirmation_source(mut self, source: Option<adk_core::ConfirmationSource>) -> Self {
+        self.confirmation_source = source;
         self
     }
 
@@ -2481,6 +2490,10 @@ impl ToolContext for AgentToolContext {
 
     fn agent_tool_names(&self) -> Option<Vec<String>> {
         self.agent_tools.clone()
+    }
+
+    fn confirmation_source(&self) -> Option<adk_core::ConfirmationSource> {
+        self.confirmation_source
     }
 
     /// A resumed held call keeps the key it was first dispatched under, so a payment or
@@ -3389,6 +3402,7 @@ impl ToolExecutor<'_> {
         // ===== GOVERNED PATH: POLICY, GUARDRAILS, CONFIRMATION =====
         // Runtime-injected requirements such as team relationship approval gate execution
         // exactly like the agent's own confirmation policy.
+        let mut confirmation_source = None;
         if response_content.is_none()
             && let Some(tool) = self.tool_map.get(&name)
         {
@@ -3413,11 +3427,14 @@ impl ToolExecutor<'_> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(&adk_core::tool_call_fingerprint(&name, &final_args));
+            // A tool can require a decision for a call it is asked to make (OpenAI's computer
+            // tool with pending safety checks).
             let mut call =
                 GovernedCall::for_tool(tool.as_ref(), function_call_id.clone(), final_args.clone())
                     .requiring_confirmation(
                         self.tool_confirmation_policy.requires_confirmation(&name)
                             || self.ctx.requires_tool_confirmation(&name)
+                            || tool.requires_confirmation(&final_args)
                             || unvouched_provider_approval
                             || repeats_unconfirmed,
                     );
@@ -3434,9 +3451,10 @@ impl ToolExecutor<'_> {
             let facts = adk_core::CallFacts::of(tool.as_ref(), &final_args)
                 .with_held_window(held_window.filter(|_| resumed.is_some()));
             match authorize_tool_call_outcome(&gate, call, facts).await {
-                Ok(ToolGateOutcome::Execute { args, confirmation, .. }) => {
+                Ok(ToolGateOutcome::Execute { args, confirmation, source, .. }) => {
                     final_args = args;
                     tool_actions.tool_confirmation_decision = confirmation;
+                    confirmation_source = Some(source);
                 }
                 Ok(ToolGateOutcome::Refuse { reason, confirmation, .. }) => {
                     // A guardrail's reason can quote the arguments it refused.
@@ -3552,6 +3570,7 @@ impl ToolExecutor<'_> {
                             .with_tool_name(tool.name())
                             .with_agent_tools(self.tool_map.keys().cloned())
                             .with_idempotency_key(resumed_ledger_key.clone())
+                            .with_confirmation_source(confirmation_source)
                             .with_progress(
                                 self.progress_tx.clone(),
                                 self.progress_overflow.clone(),

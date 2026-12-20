@@ -107,6 +107,9 @@ adk-rust = { version = "3.0.0", features = ["openai-live"] }
   instruction-only `mutate_context` an instructions append. `commit_audio`, `clear_audio`,
   `create_response`, `interrupt`, `send_tool_response` and `send_video_frame` return
   `RealtimeError::ProviderError`, and a `RealtimeConfig` that declares tools is refused.
+  `OpenAILiveModel::answers_on_its_own` is `true`, so `RealtimeAgent` sends the user's typed
+  text without asking for a response. `RealtimeAgent` closes the session on every path that
+  ends the run, an error included, and when a runner drops its stream after the first error.
 - **Delegation**: a client delegation carries no task text, so the bridge sends the run the
   conversation: the first delegation's run gets the conversation so far, and each later one
   the conversation since the previous delegation, as the earlier runs' messages are in the
@@ -149,9 +152,9 @@ adk-rust = { version = "3.0.0", features = ["openai-live"] }
   `LiveResponsesDriver::with_meter` commits each backend response's token usage from its
   nested `response.done`, with a receipt naming the backend model. Live starts backend calls
   itself, so the usage is committed after the fact: spend the scope refuses is still
-  recorded past the cap, and the session is then closed. An unpriced backend model is
-  recorded as units and a receipt without a cost, and the session closes when a cost cap is
-  set.
+  recorded past the cap with `ModelCallScope::commit_unreserved`, the ledger already over it
+  included, and the session is then closed. An unpriced backend model is recorded as units
+  and a receipt without a cost, and the session closes when a cost cap is set.
 - **Decisions**: `LiveDelegationMode::Decisions` has OpenAI Decisions answer fixed
   questions for each delegation, and `LiveConfig::with_triggers` asks questions of the
   caller's or Live's transcript (at most two triggers, one per transcript;
@@ -168,7 +171,8 @@ adk-rust = { version = "3.0.0", features = ["openai-live"] }
   Decisions endpoint — $0.10 per million input tokens, $0.01 cached, output free — or those
   of `LiveMeter::with_decision_pricing`. Live asks before the client hears of it, so the
   tokens are committed after the fact; when the ledger refuses them, the session's open hold
-  carries them and the session closes.
+  carries them and the session closes, and tokens read after the session's last commit are
+  recorded without a reservation.
 - **Speech eagerness and caller audio** (`gpt-live-1.2`): `LiveConfig::with_speech_eagerness`
   sets how readily Live replies when the caller pauses — `Low`, `Medium` (the API's default)
   or `High`; OpenAI recommends `Low` when Live answers during the caller's pauses. It is

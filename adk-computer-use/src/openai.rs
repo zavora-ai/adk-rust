@@ -18,10 +18,9 @@ use std::time::Duration;
 
 use adk_core::egress::ToolEgress;
 use adk_core::{
-    ActuationOutput, AdkError, ApprovalScope, BatchGroup, CallIntent, ComputerAction,
-    ComputerActionKind, ComputerActuator, ExtraMouseButton, GovernedCall, InlineDataPart,
-    MouseButton, ReadonlyContext, Result, ScreenPoint, ScreenTarget, Tool, ToolAuthorization,
-    ToolConfirmationDecision, ToolContext, ToolEffect, ToolGate, ToolOrigin, Toolset,
+    ActuationOutput, AdkError, BatchGroup, CallIntent, ComputerAction, ComputerActionKind,
+    ComputerActuator, ConfirmationSource, ExtraMouseButton, InlineDataPart, MouseButton,
+    ReadonlyContext, Result, ScreenPoint, ScreenTarget, Tool, ToolContext, ToolEffect, Toolset,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
@@ -29,12 +28,10 @@ use serde_json::{Map, Value, json};
 use crate::toolset::{COMPUTER_BATCH_HALT_TEXT, COMPUTER_LANE, COMPUTER_TOOLSET};
 
 /// The name of the tool `adk-model` calls first with each `computer_call`, which declares
-/// `{"type": "computer"}` and acknowledges the call's pending safety checks.
+/// `{"type": "computer"}` and acknowledges the call's pending safety checks. A call with
+/// pending safety checks always needs a confirmation decision, and acknowledges them only
+/// when a person made it; a tool policy can still deny it.
 pub const OPENAI_COMPUTER_TOOL: &str = "computer";
-
-/// The governed call that asks a person to acknowledge a `computer_call`'s pending safety
-/// checks. It always needs a person's decision; a tool policy can still deny it.
-pub const OPENAI_SAFETY_CHECKS_TOOL: &str = "computer.acknowledge_safety_checks";
 
 /// The name of the tool `adk-model` calls last with each `computer_call`, which captures the
 /// screen the call is answered with.
@@ -96,7 +93,7 @@ pub trait ElementResolver: Send + Sync {
 ///
 /// | Call ID | Tool | Does |
 /// |---------|------|------|
-/// | `C` | [`OPENAI_COMPUTER_TOOL`] | Asks a person to acknowledge the pending safety checks, as [`OPENAI_SAFETY_CHECKS_TOOL`]; a refusal or a held decision stops the batch |
+/// | `C` | [`OPENAI_COMPUTER_TOOL`] | With pending safety checks, needs a confirmation decision ([`Tool::requires_confirmation`]) and acknowledges them when a person made it; a refusal, a held decision or a decision no person made stops the batch |
 /// | `C/0`, `C/1`, ... | One member per action, below | Performs that action, once the agent's governed path authorizes it |
 /// | `C/screen` | [`OPENAI_SCREEN_TOOL`] | Captures the screen, also after the batch stopped |
 ///
@@ -122,9 +119,14 @@ pub trait ElementResolver: Send + Sync {
 /// and stops the batch. A click with modifier keys stays a pixel click, since an element
 /// target holds no keys.
 ///
-/// Safety checks are acknowledged only on a decision from the run's confirmation handler or
-/// approval store; a `tool_approvals` entry does not count, as it is no person's decision on
-/// the checks in front of them.
+/// Safety checks are acknowledged only on a person's decision
+/// ([`ConfirmationSource::is_person`]): one keyed by the call's ID, one recorded in the run's
+/// approval store, or one from a confirmation handler that
+/// [asks a person](adk_core::ToolConfirmationHandler::asks_a_person). The call is held through
+/// the agent's held-call path until such a decision exists, so the run parks and resumes it. A
+/// `tool_approvals` entry, a standing grant, a reviewer or any other handler is no person's
+/// decision on the checks in front of them: the call is answered with an error and the batch
+/// stops.
 ///
 /// # Example
 ///
@@ -580,63 +582,40 @@ impl Tool for ComputerCallTool {
         ToolEgress::None
     }
 
-    /// A person's decision on the safety checks is waited for, not timed out (spec 3.8 §12 E9).
-    fn timeout_override(&self) -> Option<Option<Duration>> {
-        Some(None)
+    /// A call with pending safety checks waits for a decision on the agent's governed path,
+    /// held and resumed like any held call (spec 3.8 V-I11).
+    fn requires_confirmation(&self, args: &Value) -> bool {
+        !pending_safety_checks(args).is_empty()
     }
 
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value> {
-        let checks: Vec<Value> = args
-            .get("pending_safety_checks")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let checks = pending_safety_checks(&args);
         if checks.is_empty() {
             return Ok(Value::String("OK".into()));
         }
-        let Some(config) = ctx.run_config() else {
-            return Err(AdkError::tool(
-                "Error: the runtime exposes no run configuration, so no person can acknowledge \
-                 the computer call's safety checks",
-            ));
-        };
-        // A fingerprint pre-approval is no person's decision on the checks in front of them.
-        let mut config = config.clone();
-        config.tool_approvals.clear();
-        let gate = ToolGate::new(
-            &config,
-            ctx.agent_name(),
-            ctx.invocation_id(),
-            ApprovalScope::new(ctx.app_name(), ctx.user_id(), ctx.session_id()),
-        )
-        .with_acting_context(ctx.acting_context());
-        // A person's decision binds to what the checks say and to the actions, not to check
-        // IDs, which a repeated call carries anew.
-        let stated: Vec<Value> = checks
-            .iter()
-            .map(|check| json!({ "code": check.get("code"), "message": check.get("message") }))
-            .collect();
-        let mut call = GovernedCall::new(
-            OPENAI_SAFETY_CHECKS_TOOL,
-            format!("{}/safety_checks", ctx.function_call_id()),
-            json!({ "safety_checks": stated, "actions": args.get("actions") }),
-        )
-        .with_egress(ToolEgress::None)
-        .requiring_confirmation(true);
-        call.origin = Some(ToolOrigin::of(self));
-        let refusal = match adk_core::authorize_tool_call(&gate, call).await? {
-            ToolAuthorization::Execute {
-                confirmation: Some(ToolConfirmationDecision::Approve),
-                ..
-            } => return Ok(json!({ "acknowledged_safety_checks": checks })),
-            ToolAuthorization::Execute { .. } => "no person approved them".to_string(),
-            ToolAuthorization::Refuse { reason, .. }
-            | ToolAuthorization::Pending { reason, .. } => reason,
-        };
-        Err(AdkError::tool(format!(
-            "Not executed: the computer call's safety checks are not acknowledged: {refusal}"
-        )))
+        // A standing approval, a grant, a reviewer or an automated handler is no person's
+        // decision on the checks in front of them.
+        match ctx.confirmation_source() {
+            Some(ConfirmationSource::Person) => Ok(json!({ "acknowledged_safety_checks": checks })),
+            source => Err(AdkError::tool(format!(
+                "Not executed: the computer call's safety checks are not acknowledged: only a \
+                 person acknowledges them, and the call was let run by {}",
+                match source {
+                    Some(ConfirmationSource::Handler) => "the confirmation handler",
+                    Some(ConfirmationSource::StandingApproval) => "a standing approval",
+                    Some(ConfirmationSource::StandingGrant) => "a standing grant",
+                    Some(ConfirmationSource::Reviewer) => "the reviewer",
+                    Some(ConfirmationSource::Policy) => "the policy, with no confirmation",
+                    _ => "a decision whose source is not known",
+                }
+            ))),
+        }
     }
+}
+
+/// The `pending_safety_checks` of a computer call's arguments.
+fn pending_safety_checks(args: &Value) -> Vec<Value> {
+    args.get("pending_safety_checks").and_then(Value::as_array).cloned().unwrap_or_default()
 }
 
 /// One kind of OpenAI action as a governed tool.
