@@ -99,7 +99,8 @@ The cost is committed under the provider the response reports in `LlmResponse::p
 ### Hard caps
 
 The reservation is an upper bound on the call's cost, `Llm::max_cost_micro_usd`, so the
-committed cost never exceeds it and a cap is never overshot.
+committed cost never exceeds it and a cap is never overshot — apart from the result tokens of
+server-run built-in tools, which the note under the table describes.
 
 | Bound term | Value |
 |------------|-------|
@@ -107,7 +108,12 @@ committed cost never exceeds it and a cap is never overshot.
 | Input rate | The highest of the uncached, cache-read and cache-write rates, at the long-context tier when the input bound reaches it |
 | Output tokens | The request's output cap (`max_output_tokens`, reasoning and thinking included), or the model's published output limit when the request sets none |
 | Output rate | The model's output rate at the same tier |
-| Built-in tool fees | Per-response fees once each; per-use fees × the uses the request allows: each declared built-in tool's `max_uses`, or `max_tool_calls` in `extensions["openai"]` (OpenAI) or `extensions["muse"]` (Muse), which caps a response's built-in tool calls. A tool the vendor prices at zero, or that the client executes (computer use), needs no cap; any other uncapped built-in tool leaves the call unbounded |
+| Built-in tool fees | Each declared built-in tool at its own recorded fee, never another tool's: a per-response fee once; a per-use fee, zero included, × the uses the request allows — the tool's `max_uses`, or `max_tool_calls` in `extensions["openai"]` (OpenAI) or `extensions["muse"]` (Muse), which caps a response's built-in tool calls together and is counted against the dearest tools first. A fee recorded with an end (Meta's `code_interpreter` pilot) counts only while it stays in force for the next day. A tool the client executes (computer use, Anthropic's bash and text editor, OpenAI's `apply_patch` and a `local` shell) needs neither. A server-run tool with no recorded fee — OpenAI's `code_interpreter` and hosted shell (billed by container time), MCP, image generation, Anthropic code execution — or a per-use tool without a cap leaves the call unbounded |
+
+> **Note:** the input tokens a server-run built-in tool's results add — search results,
+> fetched pages — are billed by the provider but not bounded by the request's size, so they
+> are not in the reservation. A tight cap on a run that uses server-run tools can be exceeded
+> by those tokens; cap the tools' uses (`max_uses`, `max_tool_calls`) to limit them.
 
 | Provider | Output tokens used for the bound |
 |----------|----------------------------------|
