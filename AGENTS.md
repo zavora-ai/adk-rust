@@ -178,9 +178,12 @@ expensive axes move to a later tier.
   scaffolds), a compile-only macOS build, a Windows build with the code only
   Windows has (the restricted-token enforcer, process trees, owner-only files, the
   kernel's named pipe and service, the external generators' path), and `semver`
-  (stable strict against the release type in `semver.yml`'s `SEMVER_RELEASE_TYPE`:
+  (every Stable crate strict, with the non-default features in `SEMVER_EXTRA_FEATURES`,
+  against the release type in `semver.yml`'s `SEMVER_RELEASE_TYPE`:
   `minor` fails breakage; `major`, during a major release candidate, accepts every
-  change, so the job reports without building; everything else warn-only). A `scope`
+  change, so the job reports without building; everything else warn-only; nine shards
+  report into the one `semver` context, and `gh workflow run semver.yml --ref main` runs it
+  on `main`). A `scope`
   job skips the Rust jobs when a change touches only `docs/` or Markdown, and runs
   `postgres`, `templates`, `kernel-scenarios`, `website-scenarios`, `windows` and
   `surface-e2e` only when the change can affect a crate they build

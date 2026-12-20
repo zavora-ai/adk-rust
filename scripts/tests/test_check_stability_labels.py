@@ -113,5 +113,79 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(CHECK.check(self.tiers, readmes), ["adk-kernel: no README to carry the stability label"])
 
 
+WORKFLOW = """env:
+  SEMVER_RELEASE_TYPE: minor
+  SEMVER_STABLE_CRATES: >-
+    adk-core
+    adk-model
+  SEMVER_WARN_CRATES: "adk-kernel"
+  SEMVER_EXTRA_FEATURES: >-
+    adk-model=openai,anthropic
+
+jobs:
+"""
+
+
+class CheckSemverTests(unittest.TestCase):
+    """Covers holding semver.yml's crate lists to the Crate Tiers table."""
+
+    def setUp(self) -> None:
+        self.tiers = {"adk-core": "Stable", "adk-model": "Stable", "adk-kernel": "Beta", "adk-rust": "Stable"}
+        self.features = {
+            "adk-core": set(),
+            "adk-model": {"gemini", "openai", "anthropic"},
+            "adk-kernel": set(),
+            "adk-rust": {"full"},
+        }
+
+    def test_reads_one_line_and_block_values(self) -> None:
+        self.assertEqual(CHECK.semver_env(WORKFLOW, "SEMVER_RELEASE_TYPE"), "minor")
+        self.assertEqual(CHECK.semver_env(WORKFLOW, "SEMVER_STABLE_CRATES"), "adk-core adk-model")
+        self.assertEqual(CHECK.semver_env(WORKFLOW, "SEMVER_WARN_CRATES"), "adk-kernel")
+        self.assertIsNone(CHECK.semver_env(WORKFLOW, "SEMVER_MISSING"))
+
+    def test_lists_that_follow_the_table_pass(self) -> None:
+        self.assertEqual(CHECK.check_semver(self.tiers, self.features, WORKFLOW), [])
+
+    def test_a_stable_crate_left_out_or_warn_only_fails(self) -> None:
+        missing = WORKFLOW.replace("    adk-model\n", "")
+        self.assertIn(
+            "semver.yml: Stable crate `adk-model` is missing from SEMVER_STABLE_CRATES",
+            CHECK.check_semver(self.tiers, self.features, missing),
+        )
+        warn_only = WORKFLOW.replace("    adk-model\n", "").replace('"adk-kernel"', '"adk-kernel adk-model"')
+        self.assertIn(
+            "semver.yml: Stable crate `adk-model` belongs in SEMVER_STABLE_CRATES, not the other list",
+            CHECK.check_semver(self.tiers, self.features, warn_only),
+        )
+
+    def test_a_beta_crate_checked_strictly_fails(self) -> None:
+        strict = WORKFLOW.replace("    adk-model\n", "    adk-model\n    adk-kernel\n")
+        self.assertEqual(
+            CHECK.check_semver(self.tiers, self.features, strict),
+            ["semver.yml: Beta crate `adk-kernel` belongs in SEMVER_WARN_CRATES, not the other list"],
+        )
+
+    def test_an_unknown_crate_or_feature_and_an_exempt_crate_fail(self) -> None:
+        text = WORKFLOW.replace("adk-model=openai,anthropic", "adk-model=openai,bedrock adk-kernel=x")
+        text = text.replace('"adk-kernel"', '"adk-kernel adk-gone adk-rust"')
+        self.assertEqual(
+            CHECK.check_semver(self.tiers, self.features, text),
+            [
+                "semver.yml: `adk-gone` is not a publishable workspace member",
+                "semver.yml: cargo-semver-checks cannot read `adk-rust`; remove it from the lists",
+                "semver.yml: SEMVER_EXTRA_FEATURES gives `adk-model` the feature `bedrock`, which it does not declare",
+                "semver.yml: SEMVER_EXTRA_FEATURES names `adk-kernel`, which is not in SEMVER_STABLE_CRATES",
+            ],
+        )
+
+    def test_the_real_workflow_names_every_crate_of_the_table(self) -> None:
+        text = CHECK.SEMVER_WORKFLOW.read_text(encoding="utf-8")
+        tiers, _ = CHECK.parse_tiers((CHECK.ROOT / "STABILITY.md").read_text(encoding="utf-8"))
+        named = set(CHECK.semver_env(text, "SEMVER_STABLE_CRATES").split())
+        stable = {crate for crate, tier in tiers.items() if tier == "Stable"} - CHECK.SEMVER_EXEMPT
+        self.assertEqual(named, stable)
+
+
 if __name__ == "__main__":
     unittest.main()
