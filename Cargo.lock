@@ -558,7 +558,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "walkdir",
+ "walkdir 3.1.1",
  "windows-sys 0.61.2",
 ]
 
@@ -1450,7 +1450,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "walkdir",
+ "walkdir 3.1.1",
  "zip 9.6.0",
 ]
 
@@ -5266,7 +5266,7 @@ dependencies = [
  "serde_json",
  "tinytemplate",
  "tokio",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -5292,7 +5292,7 @@ dependencies = [
  "serde_json",
  "tinytemplate",
  "tokio",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -5539,7 +5539,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
- "walkdir",
+ "walkdir 2.5.1",
  "which 7.0.3",
 ]
 
@@ -9938,7 +9938,7 @@ checksum = "887a16b4537d82227af54d3372971cfa5e0cde53322e60f57584056c16ada1b4"
 dependencies = [
  "anyhow",
  "log",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -10236,7 +10236,7 @@ dependencies = [
  "jni-sys 0.3.1",
  "log",
  "thiserror 1.0.69",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-sys 0.45.0",
 ]
 
@@ -10253,7 +10253,7 @@ dependencies = [
  "log",
  "simd_cesu8",
  "thiserror 2.0.21",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-link 0.2.1",
 ]
 
@@ -12096,7 +12096,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -12951,7 +12951,7 @@ dependencies = [
  "notify-types",
  "objc2-core-foundation",
  "objc2-core-services",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-sys 0.61.2",
  "xxhash-rust",
 ]
@@ -13482,7 +13482,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
- "walkdir",
+ "walkdir 2.5.1",
  "wasm-bindgen-futures",
  "web-time",
 ]
@@ -13549,7 +13549,7 @@ dependencies = [
  "ureq 2.12.1",
  "url",
  "uuid 1.29.2",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -16235,7 +16235,7 @@ checksum = "e98f580cf7a2863aeb6827800283f52cbe6fb3f3bb7c1843783f903c16dcb8ad"
 dependencies = [
  "rust-embed-impl",
  "rust-embed-utils",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -16249,7 +16249,7 @@ dependencies = [
  "quote",
  "rust-embed-utils",
  "syn 2.0.119",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -16259,7 +16259,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "915e33dccbe7deb2b8a342dc4c517503fe85e0230ddbae40a4fb0220493dad9b"
 dependencies = [
  "sha2 0.11.1",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -18220,7 +18220,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "thiserror 2.0.21",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -18234,7 +18234,7 @@ dependencies = [
  "enum-as-inner",
  "libc",
  "thiserror 1.0.69",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -20010,12 +20010,24 @@ checksum = "317211a0dc0ceedd78fb2ca9a44aed3d7b9b26f81870d485c07122b4350673b7"
 
 [[package]]
 name = "walkdir"
-version = "2.5.0"
+version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29790946404f91d9c5d06f9874efddea1dc06c5efe94541a7d6863108e3a5e4b"
+checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "walkdir"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d99cfc326f8bdfc7d9b8db9c2f02873a493eb56853f75a568893b4a9eaa843c2"
+dependencies = [
+ "cc",
+ "libc",
+ "same-file",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
