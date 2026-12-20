@@ -30,7 +30,7 @@ use tokio::sync::watch;
 #[derive(Clone)]
 enum Step {
     /// Delivers the event.
-    Event(ServerEvent),
+    Event(Box<ServerEvent>),
     /// Waits for the next text the client sends.
     WaitText,
     /// Waits for the next tool output or tool response the client sends.
@@ -41,6 +41,13 @@ enum Step {
     Fail(fn() -> RealtimeError),
     /// Waits until the session is closed.
     Hang,
+}
+
+impl Step {
+    // Boxed so one large event does not size every scripted step.
+    fn event(event: ServerEvent) -> Self {
+        Self::Event(Box::new(event))
+    }
 }
 
 /// What one connect does.
@@ -240,7 +247,7 @@ impl RealtimeSession for ScriptSession {
             match step {
                 Some(Step::Event(event)) => {
                     self.steps.lock().pop_front();
-                    return Some(Ok(event));
+                    return Some(Ok(*event));
                 }
                 Some(Step::WaitText) => {
                     let wanted = self.consumed.lock().0 + 1;
@@ -353,9 +360,9 @@ async fn without_a_policy_a_lost_transport_ends_the_run_and_nothing_reconnects()
     let model = ScriptModel::new(vec![
         Connect::Session {
             id: "s1",
-            steps: vec![Step::Event(transcript("Hello")), Step::Eof(None)],
+            steps: vec![Step::event(transcript("Hello")), Step::Eof(None)],
         },
-        Connect::Session { id: "s2", steps: vec![Step::Event(transcript("again")), Step::Hang] },
+        Connect::Session { id: "s2", steps: vec![Step::event(transcript("again")), Step::Hang] },
     ]);
     let seen = Arc::new(Seen::default());
     let runner = RealtimeRunner::builder()
@@ -548,14 +555,14 @@ mod recovery {
         let model = ScriptModel::new(vec![
             Connect::Session {
                 id: "s1",
-                steps: vec![Step::Event(transcript("Hello, ")), Step::Eof(None)],
+                steps: vec![Step::event(transcript("Hello, ")), Step::Eof(None)],
             },
             Connect::Session {
                 id: "s2",
                 steps: vec![
-                    Step::Event(transcript("how can I help?")),
+                    Step::event(transcript("how can I help?")),
                     Step::WaitText,
-                    Step::Event(transcript(" Booked.")),
+                    Step::event(transcript(" Booked.")),
                     Step::Eof(Some(1000)),
                 ],
             },
@@ -591,16 +598,16 @@ mod recovery {
             Connect::Session {
                 id: "s1",
                 steps: vec![
-                    Step::Event(response_created()),
-                    Step::Event(transcript("one ")),
-                    Step::Event(response_done()),
-                    Step::Event(go_away()),
+                    Step::event(response_created()),
+                    Step::event(transcript("one ")),
+                    Step::event(response_done()),
+                    Step::event(go_away()),
                     Step::Hang,
                 ],
             },
             Connect::Session {
                 id: "s2",
-                steps: vec![Step::Event(transcript("two")), Step::Eof(Some(1000))],
+                steps: vec![Step::event(transcript("two")), Step::Eof(Some(1000))],
             },
         ]);
         let supervisor = supervise(&model, Reconnect::default(), policy()).await;
@@ -635,17 +642,17 @@ mod recovery {
             Connect::Session {
                 id: "s1",
                 steps: vec![
-                    Step::Event(response_created()),
-                    Step::Event(call("c1", "lookup")),
-                    Step::Event(response_done()),
-                    Step::Event(go_away()),
+                    Step::event(response_created()),
+                    Step::event(call("c1", "lookup")),
+                    Step::event(response_done()),
+                    Step::event(go_away()),
                     Step::WaitToolOutput,
                     Step::Hang,
                 ],
             },
             Connect::Session {
                 id: "s2",
-                steps: vec![Step::Event(transcript("after")), Step::Eof(Some(1000))],
+                steps: vec![Step::event(transcript("after")), Step::Eof(Some(1000))],
             },
         ]);
         let runs = Arc::new(AtomicUsize::new(0));
@@ -687,7 +694,7 @@ mod recovery {
             vec![
                 Connect::Session {
                     id: "s1",
-                    steps: vec![Step::Event(transcript("hi")), Step::Hang],
+                    steps: vec![Step::event(transcript("hi")), Step::Hang],
                 },
                 Connect::Session { id: "s2", steps: vec![Step::Hang] },
             ],
@@ -811,17 +818,17 @@ mod recovery {
             Connect::Session {
                 id: "s1",
                 steps: vec![
-                    Step::Event(response_created()),
-                    Step::Event(call("c1", "lookup")),
+                    Step::event(response_created()),
+                    Step::event(call("c1", "lookup")),
                     Step::Eof(None),
                 ],
             },
             Connect::Session {
                 id: "s2",
                 steps: vec![
-                    Step::Event(call("c1", "lookup")),
+                    Step::event(call("c1", "lookup")),
                     Step::WaitToolOutput,
-                    Step::Event(transcript("done")),
+                    Step::event(transcript("done")),
                     Step::Eof(Some(1000)),
                 ],
             },
@@ -863,9 +870,9 @@ mod recovery {
             Connect::Session {
                 id: "s1",
                 steps: vec![
-                    Step::Event(response_created()),
-                    Step::Event(call("c1", "pay")),
-                    Step::Event(response_done()),
+                    Step::event(response_created()),
+                    Step::event(call("c1", "pay")),
+                    Step::event(response_done()),
                     Step::WaitToolOutput,
                     Step::Eof(None),
                 ],
@@ -873,7 +880,7 @@ mod recovery {
             Connect::Session {
                 id: "s2",
                 steps: vec![
-                    Step::Event(call("c1", "pay")),
+                    Step::event(call("c1", "pay")),
                     Step::WaitToolOutput,
                     Step::Eof(Some(1000)),
                 ],
@@ -924,18 +931,18 @@ mod recovery {
             Connect::Session {
                 id: "s1",
                 steps: vec![
-                    Step::Event(response_created()),
-                    Step::Event(response_done()),
+                    Step::event(response_created()),
+                    Step::event(response_done()),
                     Step::Eof(None),
                 ],
             },
             Connect::Session {
                 id: "s2",
                 steps: vec![
-                    Step::Event(response_created()),
-                    Step::Event(response_done()),
-                    Step::Event(response_created()),
-                    Step::Event(response_done()),
+                    Step::event(response_created()),
+                    Step::event(response_done()),
+                    Step::event(response_created()),
+                    Step::event(response_done()),
                     Step::Eof(Some(1000)),
                 ],
             },
@@ -992,7 +999,7 @@ mod recovery {
         let model = ScriptModel::new(vec![
             Connect::Session {
                 id: "s1",
-                steps: vec![Step::Event(transcript("hi")), Step::Eof(None)],
+                steps: vec![Step::event(transcript("hi")), Step::Eof(None)],
             },
             Connect::Session { id: "s2", steps: vec![Step::Hang] },
         ]);
