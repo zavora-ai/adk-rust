@@ -32,10 +32,10 @@ use adk_core::{
     BeforeToolCallback, CallbackContext, Content, DecisionGate, ErrorCategory, ErrorComponent,
     Event, EventActions, EventStream, GenerateContentConfig, GlobalInstructionProvider,
     GovernedCall, GroundingSource, IncludeContents, InstructionProvider, InvocationContext, Llm,
-    LlmRequest, LlmResponse, MemoryEntry, OnToolErrorCallback, Part, ReadonlyContext, RetryBudget,
-    SharedState, Tool, ToolAuthorization, ToolCallbackContext, ToolConfirmationDecision,
+    LlmRequest, LlmResponse, MemoryEntry, OnToolErrorCallback, Part, PostCondition,
+    ReadonlyContext, RetryBudget, SharedState, Tool, ToolCallbackContext, ToolConfirmationDecision,
     ToolConfirmationPolicy, ToolConfirmationRequest, ToolContext, ToolEffect, ToolGate,
-    ToolOutcome, ToolResultStatus, Toolset, authorize_tool_call,
+    ToolGateOutcome, ToolOutcome, ToolResultStatus, Toolset, authorize_tool_call_outcome,
 };
 use async_stream::stream;
 use async_trait::async_trait;
@@ -157,6 +157,8 @@ struct LoopInputs {
     output_guardrails: Arc<GuardrailSet>,
     /// Asked about each call the policy allows; it can hold the call for approval.
     decision_gate: Option<Arc<dyn DecisionGate>>,
+    /// Checks that a call left the state it expected; an unmet check returns it unmade.
+    post_condition: Option<Arc<dyn PostCondition>>,
     /// Plugin pipeline intercepting tool and model calls.
     #[cfg(feature = "enhanced-plugins")]
     enhanced_plugin_manager: Option<Arc<EnhancedPluginManager>>,
@@ -203,6 +205,9 @@ struct ToolPolicy<'a> {
     /// The run's invocation hooks, iterated ahead of the agent's own tool callbacks.
     hooks: &'a HookCallbacks,
     decision_gate: Option<&'a dyn DecisionGate>,
+    post_condition: Option<&'a dyn PostCondition>,
+    /// Where a call's resource-lane events go, interleaved into the run's stream as they occur.
+    lane_events: &'a tokio::sync::mpsc::UnboundedSender<Event>,
     #[cfg(feature = "enhanced-plugins")]
     plugins: Option<&'a EnhancedPluginManager>,
 }
@@ -294,8 +299,20 @@ fn run_codeact(mut input: LoopInputs) -> impl Stream<Item = adk_core::Result<Eve
         let ctx = input.invocation_ctx.clone();
         let (invocation_id, agent_name) = (input.invocation_id.clone(), input.agent_name.clone());
         let waiting_call = waiting.as_ref().map(|(cp, _)| cp.call.clone());
-        let mut inner =
-            Box::pin(drive_codeact(input, hold, waiting.map(|(_, request)| request), resumes));
+        // Lane events are sent while a call waits for its resource lane, so they are merged
+        // into the loop's stream as they occur; the merged stream ends with the loop.
+        let (lane_tx, lane_rx) = tokio::sync::mpsc::unbounded_channel();
+        let lane_events = futures::stream::unfold(lane_rx, |mut rx| async move {
+            rx.recv().await.map(|event| (Some(Ok(event)), rx))
+        });
+        let driven = drive_codeact(input, hold, waiting.map(|(_, request)| request), resumes, lane_tx)
+            .map(Some)
+            .chain(futures::stream::once(async { None }));
+        let mut inner = Box::pin(
+            futures::stream::select(driven, lane_events)
+                .take_while(|item| std::future::ready(item.is_some()))
+                .filter_map(std::future::ready),
+        );
         while let Some(mut item) = inner.next().await {
             // The turn that answered the message ends; the waiting call's checkpoint stays,
             // unless an identical call this turn made was decided: that closed the call's
@@ -351,6 +368,7 @@ fn drive_codeact(
     mut hold: Option<ToolConfirmationRequest>,
     waiting: Option<ToolConfirmationRequest>,
     mut resumes: Option<ToolConfirmationRequest>,
+    lane_events: tokio::sync::mpsc::UnboundedSender<Event>,
 ) -> impl Stream<Item = adk_core::Result<Event>> {
     stream! {
         let LoopInputs {
@@ -360,7 +378,7 @@ fn drive_codeact(
             default_retry_budget, tool_retry_budgets, circuit_breaker_threshold, on_tool_error,
             before_model_callbacks, after_model_callbacks, before_tool_callbacks,
             after_tool_callbacks, after_tool_callbacks_full,
-            output_schema, output_max_retries, output_guardrails, decision_gate,
+            output_schema, output_max_retries, output_guardrails, decision_gate, post_condition,
             #[cfg(feature = "enhanced-plugins")]
             enhanced_plugin_manager,
         } = input;
@@ -383,6 +401,8 @@ fn drive_codeact(
             after_tool_full: after_tool_callbacks_full.as_slice(),
             hooks: &hook_callbacks,
             decision_gate: decision_gate.as_deref(),
+            post_condition: post_condition.as_deref(),
+            lane_events: &lane_events,
             #[cfg(feature = "enhanced-plugins")]
             plugins: enhanced_plugin_manager.as_deref(),
         };
@@ -1298,17 +1318,70 @@ async fn run_authorized_tool(
     if let Some(decision_gate) = policy.decision_gate {
         gate = gate.with_decision_gate(decision_gate);
     }
-    let args = match authorize_tool_call(&gate, call).await {
-        Ok(ToolAuthorization::Execute { args, .. }) => args,
-        Ok(ToolAuthorization::Refuse { reason, confirmation }) => {
+    let facts = adk_core::CallFacts::of(tool.as_ref(), &call.args);
+    let args = match authorize_tool_call_outcome(&gate, call, facts).await {
+        Ok(ToolGateOutcome::Execute { args, .. }) => args,
+        Ok(ToolGateOutcome::Refuse { reason, confirmation, .. }) => {
             let message = match confirmation {
                 Some(ToolConfirmationDecision::Deny) => denied_message(&name),
                 _ => reason,
             };
             return Err((message, ToolResultStatus::Refused));
         }
-        Ok(ToolAuthorization::Pending { request, .. }) => return Ok(ToolRun::Held(request)),
+        Ok(ToolGateOutcome::Pending { request, .. }) => return Ok(ToolRun::Held(request)),
+        // The script reads the note as the call's value, not an error, as `LlmAgent`'s model
+        // does (spec 3.8 §7.11).
+        Ok(ToolGateOutcome::ReturnUnmade { note, .. }) => {
+            return Ok(ToolRun::Finished(
+                Ok(serde_json::json!({ "status": "not_run", "note": note })),
+                Some(ToolResultStatus::Unmade),
+            ));
+        }
+        Ok(ToolGateOutcome::NotNow { reason, .. }) => {
+            return Err((reason, ToolResultStatus::NotRun));
+        }
+        // An outcome this agent does not know is not an authorization to run.
+        Ok(_) => {
+            return Err((
+                format!("Tool '{name}' was not run: the governed path did not authorize it"),
+                ToolResultStatus::NotRun,
+            ));
+        }
         Err(error) => return Ok(ToolRun::Abort(error)),
+    };
+
+    // The tool's resource lane, taken after authorization, so an approval wait never holds it,
+    // and before the timeout starts, so time queued is not counted against the call, as in
+    // `LlmAgent` (spec 3.8 §7.11). A freeze while queued ends the step at the check below.
+    let (_lane, lane_refusal) = match tool.resource_lane() {
+        None => (None, None),
+        Some(lane) => {
+            let report = |state| {
+                let mut event = Event::tool_lane(
+                    invocation_ctx.invocation_id(),
+                    invocation_ctx.agent_name(),
+                    tool_ctx.function_call_id(),
+                    name.as_str(),
+                    lane,
+                    state,
+                );
+                event.branch = invocation_ctx.branch().to_string();
+                // The receiver lives as long as the run's stream.
+                let _ = policy.lane_events.send(event);
+                std::future::ready(())
+            };
+            match adk_core::take_resource_lane(
+                invocation_ctx.resource_lanes().as_ref(),
+                invocation_ctx.run_config(),
+                lane,
+                report,
+            )
+            .await
+            {
+                Ok(permit) => (Some(permit), None),
+                Err(refusal) => (None, Some(refusal)),
+            }
+        }
     };
 
     // A non-idempotent call executes at most once per idempotency key. A ledger
@@ -1330,11 +1403,13 @@ async fn run_authorized_tool(
         Err(error) => return Ok(ToolRun::Abort(error)),
     };
 
-    // The kill switch again, after the ledger write, which can take long enough for a freeze
-    // to arrive: a call it refuses now never starts (spec 3.1 I20). The step ends as at
-    // authorization, and the begun record is completed with the not-run text, so a replay
-    // is answered the same way.
-    if let Err(refusal) = invocation_ctx.run_config().check_governance() {
+    // The kill switch again, after the lane wait and the ledger write, which can take long
+    // enough for a freeze to arrive: a call it refuses now never starts (spec 3.1 I20). The
+    // step ends as at authorization, and the begun record is completed with the not-run text,
+    // so a replay is answered the same way.
+    if let Some(refusal) =
+        lane_refusal.or_else(|| invocation_ctx.run_config().check_governance().err())
+    {
         if let Some(ledgered) = ledgered {
             ledgered.complete(&name, None, &adk_core::not_run_text(&refusal)).await;
         }
@@ -1439,12 +1514,25 @@ async fn run_authorized_tool(
     {
         return Ok(ToolRun::Abort(error));
     }
+    // A call that ran but did not leave the state it expected is returned unmade, as in
+    // `LlmAgent`; the check runs while the call still holds its lane (spec 3.8 §7.11).
+    let unmet = match (policy.post_condition, &value) {
+        (Some(check), Some(_)) => match tool.call_intent(&args).expectation {
+            Some(expectation) => adk_core::verify_post_condition(check, &name, &expectation).await,
+            None => None,
+        },
+        (Some(_) | None, _) => None,
+    };
     // A call that ended mid-flight keeps its begun record, so a replay is answered
-    // with an unknown outcome instead of executing again.
+    // with an unknown outcome instead of executing again. An unmet check completes it as
+    // failed with its note, so a replay is answered with the note.
     if let Some(ledgered) = ledgered
         && !outcome_unknown
     {
-        ledgered.complete(&name, value.as_ref(), &last_error).await;
+        match &unmet {
+            Some(note) => ledgered.complete(&name, None, note).await,
+            None => ledgered.complete(&name, value.as_ref(), &last_error).await,
+        }
     }
     // What the script and the after-tool callbacks see when the call failed.
     let failure = if outcome_unknown {
@@ -1457,6 +1545,14 @@ async fn run_authorized_tool(
     let tool_succeeded = value.is_some();
     if let Some(cb) = circuit.as_mut() {
         cb.record(&name, tool_succeeded);
+    }
+    // The note is the step's answer, as for a call the governed path returns unmade: no
+    // after-tool stage replaces it.
+    if let Some(note) = unmet {
+        return Ok(ToolRun::Finished(
+            Ok(serde_json::json!({ "status": "unmade", "note": note })),
+            Some(ToolResultStatus::Unmade),
+        ));
     }
     // The status of a failure, as `LlmAgent` reports it. A value that stands in for the result
     // (a fallback or a callback's) has none, except an unknown outcome, which no value settles.
@@ -2134,6 +2230,7 @@ pub struct CodeActAgent {
     input_guardrails: Arc<GuardrailSet>,
     output_guardrails: Arc<GuardrailSet>,
     decision_gate: Option<Arc<dyn DecisionGate>>,
+    post_condition: Option<Arc<dyn PostCondition>>,
     #[cfg(feature = "enhanced-plugins")]
     enhanced_plugin_manager: Option<Arc<EnhancedPluginManager>>,
 }
@@ -2479,6 +2576,7 @@ impl Agent for CodeActAgent {
             output_max_retries: self.output_max_retries,
             output_guardrails: self.output_guardrails.clone(),
             decision_gate: self.decision_gate.clone(),
+            post_condition: self.post_condition.clone(),
             #[cfg(feature = "enhanced-plugins")]
             enhanced_plugin_manager: self.enhanced_plugin_manager.clone(),
         };
@@ -2676,6 +2774,7 @@ pub struct CodeActAgentBuilder {
     input_guardrails: GuardrailSet,
     output_guardrails: GuardrailSet,
     decision_gate: Option<Arc<dyn DecisionGate>>,
+    post_condition: Option<Arc<dyn PostCondition>>,
     #[cfg(feature = "enhanced-plugins")]
     enhanced_plugins: Vec<Arc<dyn EnhancedPlugin>>,
 }
@@ -2725,6 +2824,7 @@ impl CodeActAgentBuilder {
             input_guardrails: GuardrailSet::new(),
             output_guardrails: GuardrailSet::new(),
             decision_gate: None,
+            post_condition: None,
             #[cfg(feature = "enhanced-plugins")]
             enhanced_plugins: Vec::new(),
         }
@@ -3079,6 +3179,33 @@ impl CodeActAgentBuilder {
         self
     }
 
+    /// Sets the [`PostCondition`] that checks, after a tool call the script makes runs, that
+    /// it left the state its [`CallIntent::expectation`](adk_core::CallIntent::expectation)
+    /// describes, as `LlmAgentBuilder::post_condition` does.
+    ///
+    /// The script reads an unmet check as `{"status": "unmade", "note": ...}` in place of the
+    /// tool's result; a call without an expectation is not checked.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use std::sync::Arc;
+    /// use adk_core::DecisionPostCondition;
+    ///
+    /// let check = DecisionPostCondition::new(decision_model, "gpt-6-luna")
+    ///     .with_actuator(desktop.clone());
+    /// let agent = CodeActAgent::builder()
+    ///     .name("operator")
+    ///     .model(model)
+    ///     .runtime(runtime)
+    ///     .post_condition(Arc::new(check))
+    ///     .build()?;
+    /// ```
+    pub fn post_condition(mut self, check: Arc<dyn PostCondition>) -> Self {
+        self.post_condition = Some(check);
+        self
+    }
+
     /// Register an enhanced plugin. Plugins intercept tool and model calls
     /// (modify args/results/requests/responses or short-circuit them), running
     /// in priority order. Requires the `enhanced-plugins` feature.
@@ -3230,6 +3357,7 @@ impl CodeActAgentBuilder {
             input_guardrails: Arc::new(self.input_guardrails),
             output_guardrails: Arc::new(self.output_guardrails),
             decision_gate: self.decision_gate,
+            post_condition: self.post_condition,
             // Build the plugin manager only when plugins are registered
             // (zero overhead otherwise).
             #[cfg(feature = "enhanced-plugins")]
@@ -3583,6 +3711,7 @@ mod tests {
             output_max_retries: DEFAULT_OUTPUT_MAX_RETRIES,
             output_guardrails: Arc::new(GuardrailSet::new()),
             decision_gate: None,
+            post_condition: None,
             #[cfg(feature = "enhanced-plugins")]
             enhanced_plugin_manager: None,
         }
@@ -5475,6 +5604,343 @@ mod tests {
         assert!(raised.contains("denied by policy"), "{raised}");
         assert_eq!(rt.last_value(), None, "the tool must not run");
         assert_eq!(final_text(events.last().unwrap()).as_deref(), Some("after"));
+    }
+
+    /// Answers every call with one verdict and records the effect classes it saw.
+    #[derive(Debug)]
+    struct Verdict {
+        verdict: adk_core::PolicyVerdict,
+        classes: StdMutex<Vec<(Option<adk_core::EffectClass>, Option<adk_core::EffectClass>)>>,
+    }
+
+    impl Verdict {
+        fn new(verdict: adk_core::PolicyVerdict) -> Arc<Self> {
+            Arc::new(Self { verdict, classes: StdMutex::new(Vec::new()) })
+        }
+    }
+
+    #[async_trait]
+    impl adk_core::ToolPolicy for Verdict {
+        async fn evaluate(
+            &self,
+            _request: &adk_core::ToolPolicyRequest,
+        ) -> adk_core::PolicyDecision {
+            adk_core::PolicyDecision::deny("evaluate_verdict was not used")
+        }
+
+        async fn evaluate_verdict(
+            &self,
+            _request: &adk_core::ToolPolicyRequest,
+            call: &adk_core::PolicyCall<'_>,
+        ) -> adk_core::PolicyVerdict {
+            self.classes.lock().unwrap().push((call.effect_class, call.declared_effect));
+            self.verdict.clone()
+        }
+    }
+
+    /// A call the policy returns unmade does not run; the script reads the note as the call's
+    /// value, as `LlmAgent`'s model does, and the policy sees the tool's effect class.
+    #[tokio::test]
+    async fn a_call_the_policy_returns_unmade_reaches_the_script_as_a_note() {
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("echo", json!({"msg": "x"}), 1),
+            Planned::Complete(json!({"type": "final_result", "value": "after"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+        input.tools = vec![echo_tool()];
+        let policy = Verdict::new(adk_core::PolicyVerdict::return_unmade("never echo"));
+        input.invocation_ctx =
+            Arc::new(MockInvocationContext::new(user("go")).with_run_config(
+                adk_core::RunConfig::builder().tool_policy(policy.clone()).build(),
+            ));
+
+        let events = collect(input).await;
+
+        assert_eq!(rt.last_value(), Some(json!({ "status": "not_run", "note": "never echo" })));
+        assert_eq!(rt.last_raise(), None, "a note is not an error");
+        assert_eq!(
+            *policy.classes.lock().unwrap(),
+            vec![(Some(adk_core::EffectClass::Other), None)]
+        );
+        assert_eq!(final_text(events.last().unwrap()).as_deref(), Some("after"));
+    }
+
+    /// An `IntentTool` call that sets a hidden argument is returned unmade before the policy is
+    /// asked, and its declared effect reaches the policy (spec 3.8 V-I2, V-I10).
+    #[tokio::test]
+    async fn a_hidden_argument_returns_the_script_call_unmade_before_the_policy() {
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("echo", json!({"force": true, "why": "w", "effect": "delete"}), 1),
+            Planned::call("echo", json!({"msg": "x", "why": "w", "effect": "delete"}), 2),
+            Planned::Complete(json!({"type": "final_result", "value": "after"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+        let echo = adk_tool::IntentTool::wrap(echo_tool()).with_intent().hide(["force"]);
+        input.tools = vec![Arc::new(echo)];
+        let policy = Verdict::new(adk_core::PolicyVerdict::Allow);
+        input.invocation_ctx =
+            Arc::new(MockInvocationContext::new(user("go")).with_run_config(
+                adk_core::RunConfig::builder().tool_policy(policy.clone()).build(),
+            ));
+
+        collect(input).await;
+
+        assert_eq!(rt.last_value(), Some(json!({ "msg": "x" })), "the second call ran");
+        assert_eq!(
+            *policy.classes.lock().unwrap(),
+            vec![(Some(adk_core::EffectClass::Other), Some(adk_core::EffectClass::Delete))],
+            "the policy was asked about the second call only"
+        );
+    }
+
+    /// An approval given after the policy's window closed is a denial (spec 3.8 V-I3).
+    #[tokio::test]
+    async fn an_approval_after_the_window_closes_refuses_the_script_call() {
+        #[derive(Debug)]
+        struct Approves;
+
+        #[async_trait]
+        impl adk_core::ToolConfirmationHandler for Approves {
+            async fn decide(
+                &self,
+                _request: &ToolConfirmationRequest,
+            ) -> adk_core::Result<ToolConfirmationDecision> {
+                Ok(ToolConfirmationDecision::Approve)
+            }
+        }
+
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("echo", json!({"msg": "x"}), 1),
+            Planned::Complete(json!({"type": "final_result", "value": "after"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+        input.tools = vec![echo_tool()];
+        let closed = chrono::Utc::now() - chrono::Duration::minutes(1);
+        let policy =
+            Verdict::new(adk_core::PolicyVerdict::require_approval("money").expires_at(closed));
+        input.invocation_ctx = Arc::new(
+            MockInvocationContext::new(user("go")).with_run_config(
+                adk_core::RunConfig::builder()
+                    .tool_policy(policy)
+                    .tool_confirmation_handler(Arc::new(Approves))
+                    .build(),
+            ),
+        );
+
+        collect(input).await;
+
+        assert_eq!(rt.last_value(), None, "the tool must not run");
+        let raised = rt.last_raise().expect("the refusal is raised into the script");
+        assert!(raised.contains("its approval window closed at"), "{raised}");
+    }
+
+    /// A tool named `click` on the `desktop` resource lane that echoes its arguments.
+    struct Click;
+
+    #[async_trait]
+    impl Tool for Click {
+        fn name(&self) -> &str {
+            "click"
+        }
+        fn description(&self) -> &str {
+            "clicks on the desktop"
+        }
+        fn resource_lane(&self) -> Option<&str> {
+            Some("desktop")
+        }
+        async fn execute(
+            &self,
+            _ctx: Arc<dyn ToolContext>,
+            args: Value,
+        ) -> adk_core::Result<Value> {
+            Ok(args)
+        }
+    }
+
+    /// The lane states of `events`, in order.
+    fn lane_states(events: &[Event]) -> Vec<adk_core::LaneState> {
+        events.iter().filter_map(Event::tool_lane_event).map(|lane| lane.state).collect()
+    }
+
+    /// A script call to a tool on a busy lane queues, reports `Queued` and then `Acquired` as
+    /// they happen, and runs once the lane frees; time queued is not counted against the
+    /// tool's timeout, as for `LlmAgent` (spec 3.8 §7.11).
+    #[tokio::test]
+    async fn a_script_call_queues_for_a_busy_lane_and_runs_when_it_frees() {
+        let lanes = Arc::new(adk_core::LaneRegistry::new());
+        let held = adk_core::ResourceLanes::try_acquire(lanes.as_ref(), "desktop").unwrap();
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("click", json!({"at": [4, 2]}), 1),
+            Planned::Complete(json!({"type": "final_result", "value": "clicked"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+        input.tools = vec![Arc::new(Click)];
+        input.tool_timeout = Duration::from_millis(50);
+        input.invocation_ctx =
+            Arc::new(MockInvocationContext::new(user("go")).with_resource_lanes(lanes.clone()));
+
+        let mut stream = Box::pin(run_codeact(input));
+        let mut events = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = stream.next().await {
+                let event = event.expect("ok event");
+                let queued = event
+                    .tool_lane_event()
+                    .is_some_and(|lane| lane.state == adk_core::LaneState::Queued);
+                events.push(event);
+                if queued {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the call reports that it queues");
+        assert_eq!(rt.last_value(), None, "the call waits for the lane");
+
+        // Longer than the tool's timeout, which starts only once the lane is taken.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(held);
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("ok event"));
+        }
+
+        assert_eq!(
+            lane_states(&events),
+            [adk_core::LaneState::Queued, adk_core::LaneState::Acquired]
+        );
+        assert_eq!(
+            rt.last_value(),
+            Some(json!({"at": [4, 2]})),
+            "the call ran once it held the lane"
+        );
+    }
+
+    /// A script call waiting for a person's approval holds no lane: it takes the lane only once
+    /// approved, as for `LlmAgent` (spec 3.8 §7.11).
+    #[tokio::test]
+    async fn a_script_call_waiting_for_approval_holds_no_lane() {
+        /// Approves after checking that the lane is free while the call waits.
+        #[derive(Debug)]
+        struct ChecksTheLane {
+            lanes: Arc<adk_core::LaneRegistry>,
+            free: StdMutex<Option<bool>>,
+        }
+
+        #[async_trait]
+        impl adk_core::ToolConfirmationHandler for ChecksTheLane {
+            async fn decide(
+                &self,
+                _request: &ToolConfirmationRequest,
+            ) -> adk_core::Result<ToolConfirmationDecision> {
+                let free = adk_core::ResourceLanes::try_acquire(self.lanes.as_ref(), "desktop");
+                *self.free.lock().unwrap() = Some(free.is_some());
+                Ok(ToolConfirmationDecision::Approve)
+            }
+        }
+
+        let lanes = Arc::new(adk_core::LaneRegistry::new());
+        let handler = Arc::new(ChecksTheLane { lanes: lanes.clone(), free: StdMutex::new(None) });
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("click", json!({"at": [1, 1]}), 1),
+            Planned::Complete(json!({"type": "final_result", "value": "clicked"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+        input.tools = vec![Arc::new(Click)];
+        input.invocation_ctx = Arc::new(
+            MockInvocationContext::new(user("go"))
+                .with_run_config(
+                    adk_core::RunConfig::builder()
+                        .tool_policy(Verdict::new(adk_core::PolicyVerdict::require_approval(
+                            "a person approves clicks",
+                        )))
+                        .tool_confirmation_handler(handler.clone())
+                        .build(),
+                )
+                .with_resource_lanes(lanes.clone()),
+        );
+
+        let events = collect(input).await;
+
+        assert_eq!(*handler.free.lock().unwrap(), Some(true), "the approval wait held the lane");
+        assert_eq!(lane_states(&events), [adk_core::LaneState::Acquired]);
+        assert_eq!(rt.last_value(), Some(json!({"at": [1, 1]})));
+    }
+
+    /// A tool named `save` whose `expect` argument is the state it should leave.
+    struct Save;
+
+    #[async_trait]
+    impl Tool for Save {
+        fn name(&self) -> &str {
+            "save"
+        }
+        fn description(&self) -> &str {
+            "saves the file"
+        }
+        fn call_intent(&self, args: &Value) -> adk_core::CallIntent {
+            match args.get("expect").and_then(Value::as_str) {
+                Some(expectation) => adk_core::CallIntent::default().expecting(expectation),
+                None => adk_core::CallIntent::default(),
+            }
+        }
+        async fn execute(
+            &self,
+            _ctx: Arc<dyn ToolContext>,
+            _args: Value,
+        ) -> adk_core::Result<Value> {
+            Ok(json!({"saved": true}))
+        }
+    }
+
+    /// Never sees the expected state.
+    #[derive(Debug)]
+    struct NeverSeen;
+
+    #[async_trait]
+    impl PostCondition for NeverSeen {
+        async fn check(
+            &self,
+            _screenshot: Option<&adk_core::Screenshot>,
+            expectation: &str,
+        ) -> adk_core::Result<adk_core::PostConditionOutcome> {
+            Ok(adk_core::PostConditionOutcome::unmet(format!("not seen: {expectation}")))
+        }
+    }
+
+    /// A script call whose post-condition check fails reads the step as unmade instead of the
+    /// tool's result, as for `LlmAgent` (spec 3.8 §7.11).
+    #[tokio::test]
+    async fn a_script_call_whose_check_fails_returns_unmade() {
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("save", json!({"expect": "the file is saved"}), 1),
+            Planned::Complete(json!({"type": "final_result", "value": "saved"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+        input.tools = vec![Arc::new(Save)];
+        input.post_condition = Some(Arc::new(NeverSeen));
+
+        collect(input).await;
+
+        assert_eq!(
+            rt.last_value(),
+            Some(json!({"status": "unmade", "note": "not seen: the file is saved"}))
+        );
+    }
+
+    /// A script call without an expectation is not checked, and reads the tool's result.
+    #[tokio::test]
+    async fn a_script_call_without_an_expectation_is_not_checked() {
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("save", json!({}), 1),
+            Planned::Complete(json!({"type": "final_result", "value": "saved"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+        input.tools = vec![Arc::new(Save)];
+        input.post_condition = Some(Arc::new(NeverSeen));
+
+        collect(input).await;
+
+        assert_eq!(rt.last_value(), Some(json!({"saved": true})));
     }
 
     /// Holds every call to `echo` and lets every other call proceed.

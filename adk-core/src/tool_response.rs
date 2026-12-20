@@ -42,6 +42,7 @@ pub const TOOL_RESULT_ERROR_CATEGORY_KEY: &str = "adk.tool_result.error_category
 /// | `OutcomeUnknown` | began and may have taken effect | only after checking its effect |
 /// | `Withheld` | ran; its result is withheld | should not be |
 /// | `Succeeded` | ran in an earlier attempt; this answer reports that, not the result | should not be |
+/// | `Unmade` | was returned unmade: the policy, or the tool's argument check, chose not to make it, or it ran and a post-condition check found it did not take effect; the answer is a note, not an error | as the note says |
 ///
 /// # Example
 ///
@@ -81,6 +82,13 @@ pub enum ToolResultStatus {
     /// An earlier attempt of the call succeeded, as its action-ledger record shows; the answer
     /// reports that instead of the result, and the call did not run again.
     Succeeded,
+    /// The call was returned unmade: the run's policy
+    /// ([`PolicyVerdict::ReturnUnmade`](crate::PolicyVerdict::ReturnUnmade) or a `NotNow` that
+    /// did not clear), or the tool's own argument check
+    /// ([`CallIntent::unmade`](crate::CallIntent::unmade)), chose not to make it; or it ran
+    /// and the agent's [`PostCondition`](crate::PostCondition) found it did not leave the
+    /// state it expected. The model reads a note, not an error (spec 3.8 §7.11).
+    Unmade,
 }
 
 impl ToolResultStatus {
@@ -171,7 +179,9 @@ impl ToolResultStatus {
     /// ```
     pub fn when_withheld(previous: Option<Self>, executed: bool) -> Self {
         match previous {
-            Some(kept @ (Self::NotRun | Self::Refused | Self::OutcomeUnknown)) => kept,
+            Some(kept @ (Self::NotRun | Self::Refused | Self::OutcomeUnknown | Self::Unmade)) => {
+                kept
+            }
             Some(Self::Failed | Self::Withheld | Self::Succeeded) => Self::Withheld,
             Some(Self::Held) | None if executed => Self::Withheld,
             Some(Self::Held) | None => Self::NotRun,
@@ -710,6 +720,7 @@ mod tests {
             ("outcome_unknown", ToolResultStatus::OutcomeUnknown),
             ("withheld", ToolResultStatus::Withheld),
             ("succeeded", ToolResultStatus::Succeeded),
+            ("unmade", ToolResultStatus::Unmade),
         ] {
             let mut part = response(None);
             part.set_tool_result_status(status, None);
@@ -796,6 +807,7 @@ mod tests {
             (Some(Succeeded), false, Withheld),
             (Some(Withheld), false, Withheld),
             (Some(Held), false, NotRun),
+            (Some(Unmade), false, Unmade),
             (None, true, Withheld),
             (None, false, NotRun),
         ];
@@ -806,10 +818,11 @@ mod tests {
                 "{previous:?}, executed {executed}"
             );
         }
-        let errors: Vec<_> = [Refused, NotRun, Held, Failed, OutcomeUnknown, Withheld, Succeeded]
-            .into_iter()
-            .filter(|status| status.is_error())
-            .collect();
+        let errors: Vec<_> =
+            [Refused, NotRun, Held, Failed, OutcomeUnknown, Withheld, Succeeded, Unmade]
+                .into_iter()
+                .filter(|status| status.is_error())
+                .collect();
         assert_eq!(errors, [Refused, NotRun, Failed]);
     }
 }

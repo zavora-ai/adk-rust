@@ -96,7 +96,7 @@ use crate::governance_state::{GovernanceScope, GovernanceState, GovernanceStateS
 use crate::principal::SubjectRef;
 use crate::{
     AdkError, BUILTIN_TOOL_ORIGIN, Content, ErrorCategory, ErrorComponent, Event,
-    InvocationContext, Part, PolicyCall, PolicyDecision, Result, RunConfig, Tool,
+    InvocationContext, Part, PolicyCall, PolicyVerdict, Result, RunConfig, Tool,
     ToolConfirmationDecision, ToolConfirmationRequest, ToolEffect, ToolOrigin, ToolPolicyRequest,
     tool_call_fingerprint,
 };
@@ -163,8 +163,13 @@ struct ControlState {
     replicated: std::sync::RwLock<Option<String>>,
     mirror: Option<Mirror>,
     audit: std::sync::RwLock<Option<AuditTrail>>,
-    /// Woken on every freeze, unfreeze and mirror read, for [`GovernanceControl::refused`].
+    /// Woken on every freeze, unfreeze, task pause or resume, and mirror read, for
+    /// [`GovernanceControl::refused`] and [`GovernanceControl::task_resumed`].
     changed: tokio::sync::Notify,
+    /// The tasks paused here, with their reasons.
+    paused_tasks: std::sync::RwLock<HashMap<String, String>>,
+    /// The tasks a mirrored store pauses ([`GovernanceScope::Task`]), with their reasons.
+    replicated_tasks: std::sync::RwLock<HashMap<String, String>>,
 }
 
 /// Error code returned while a mirrored control has not read its store within `max_staleness`.
@@ -520,6 +525,81 @@ impl GovernanceControl {
         }
     }
 
+    /// Pauses `task`: each run of the task holds at its next tool call, as the governed path
+    /// reaches it, until [`resume_task`](Self::resume_task), instead of ending as a freeze
+    /// makes it. Runs of other tasks go on (spec 3.8 §7.11).
+    ///
+    /// A run names its task with [`RunConfig::task`]. With an
+    /// [attached audit trail](Self::attach_audit), the pause is recorded in the background.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::GovernanceControl;
+    ///
+    /// let control = GovernanceControl::new();
+    /// control.pause_task("invoice-42", "the user stepped in");
+    /// assert!(control.is_task_paused("invoice-42"));
+    /// assert!(!control.is_task_paused("invoice-43"));
+    /// assert!(!control.is_frozen());
+    /// control.resume_task("invoice-42");
+    /// assert!(!control.is_task_paused("invoice-42"));
+    /// ```
+    pub fn pause_task(&self, task: impl Into<String>, reason: impl Into<String>) {
+        let (task, reason) = (task.into(), reason.into());
+        tracing::info!(governance.task = %task, governance.reason = %reason, "task paused");
+        self.inner
+            .paused_tasks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task.clone(), reason.clone());
+        self.inner.changed.notify_waiters();
+        self.record_in_background(
+            governance_draft("governance.task_pause", Some(reason))
+                .ext("task", Value::String(task)),
+        );
+    }
+
+    /// Lifts a local pause of `task`; its held runs go on. A pause read from a mirrored store
+    /// stays in force.
+    pub fn resume_task(&self, task: &str) {
+        let removed =
+            self.inner.paused_tasks.write().unwrap_or_else(|e| e.into_inner()).remove(task);
+        self.inner.changed.notify_waiters();
+        if removed.is_some() {
+            tracing::info!(governance.task = %task, "task resumed");
+            self.record_in_background(
+                governance_draft("governance.task_resume", None)
+                    .ext("task", Value::String(task.to_string())),
+            );
+        }
+    }
+
+    /// Whether `task` is paused, locally or by a mirrored store.
+    pub fn is_task_paused(&self, task: &str) -> bool {
+        self.inner.paused_tasks.read().unwrap_or_else(|e| e.into_inner()).contains_key(task)
+            || self
+                .inner
+                .replicated_tasks
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(task)
+    }
+
+    /// Waits until `task` is not paused; resolves at once when it is not.
+    pub async fn task_resumed(&self, task: &str) {
+        loop {
+            let changed = self.inner.changed.notified();
+            tokio::pin!(changed);
+            // Registered before the state is read, so a change in between still wakes it.
+            changed.as_mut().enable();
+            if !self.is_task_paused(task) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     /// Whether execution is frozen, locally or by a mirrored store.
     pub fn is_frozen(&self) -> bool {
         self.inner.frozen.load(Ordering::SeqCst) || self.replicated_reason().is_some()
@@ -604,14 +684,21 @@ impl GovernanceControl {
     pub async fn refresh(&self) -> Result<()> {
         let Some(mirror) = &self.inner.mirror else { return Ok(()) };
         let mut frozen_by = None;
+        let mut paused = HashMap::new();
         for scope in &mirror.config.scopes {
-            if let Some(state) = mirror.store.get(scope).await?
-                && state.frozen
-                && frozen_by.is_none()
-            {
+            let Some(state) = mirror.store.get(scope).await?.filter(|state| state.frozen) else {
+                continue;
+            };
+            // A task's state pauses the task; it does not freeze execution.
+            if let GovernanceScope::Task(task) = scope {
+                let reason =
+                    state.reason.clone().unwrap_or_else(|| format!("{} paused", scope.key()));
+                paused.insert(task.clone(), reason);
+            } else if frozen_by.is_none() {
                 frozen_by = Some(state);
             }
         }
+        *self.inner.replicated_tasks.write().unwrap_or_else(|e| e.into_inner()) = paused;
         *mirror.last_refresh.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(tokio::time::Instant::now());
         let reason = frozen_by.as_ref().map(|state| {
@@ -994,6 +1081,90 @@ pub struct PendingApproval {
     pub requested_at: DateTime<Utc>,
 }
 
+/// A person's standing approval of one effect class within one task (spec 3.8 §7.11).
+///
+/// While it is live, a call of its [scope](Self::scope) and [task](Self::task) whose effect
+/// class is exactly [`effect`](Self::effect) and that the policy or the agent's confirmation
+/// policy holds runs without asking again. It never answers a call a person asked for, a call
+/// the decision gate holds, a call whose tool or declared class is never auto-allowed
+/// ([`EffectClass::is_never_auto_allowed`](crate::EffectClass::is_never_auto_allowed)), or a
+/// call whose effect class the governed path does not know. A grant without a task answers
+/// only calls of runs without one.
+///
+/// Store one with [`record_standing_grant`], which audits it, or
+/// [`ApprovalStore::grant_standing`].
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::{ApprovalScope, EffectClass, StandingGrant};
+///
+/// let at = chrono::Utc::now() + chrono::Duration::hours(1);
+/// let grant = StandingGrant::new(ApprovalScope::new("desk", "ana", "s1"), EffectClass::WriteLocal)
+///     .for_task("tidy-downloads")
+///     .expires_at(at);
+/// assert!(grant.covers(Some("tidy-downloads"), EffectClass::WriteLocal));
+/// assert!(!grant.covers(Some("tidy-downloads"), EffectClass::Delete));
+/// assert!(!grant.covers(Some("another-task"), EffectClass::WriteLocal));
+/// assert!(grant.is_live(chrono::Utc::now()));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct StandingGrant {
+    /// The session scope the grant applies in.
+    pub scope: ApprovalScope,
+    /// The task the grant applies to ([`RunConfig::task`]); `None` for runs without a task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// The effect class it approves.
+    pub effect: crate::EffectClass,
+    /// When it lapses; `None` keeps it until it is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    /// Who granted it, for audit records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_by: Option<SubjectRef>,
+}
+
+impl StandingGrant {
+    /// A grant of `effect` in `scope`, for runs without a task, that does not lapse.
+    pub fn new(scope: ApprovalScope, effect: crate::EffectClass) -> Self {
+        Self { scope, task: None, effect, expires_at: None, granted_by: None }
+    }
+
+    /// Limits the grant to the runs of `task`.
+    #[must_use]
+    pub fn for_task(mut self, task: impl Into<String>) -> Self {
+        self.task = Some(task.into());
+        self
+    }
+
+    /// Lapses the grant at `at`.
+    #[must_use]
+    pub fn expires_at(mut self, at: DateTime<Utc>) -> Self {
+        self.expires_at = Some(at);
+        self
+    }
+
+    /// Names who granted it.
+    #[must_use]
+    pub fn granted_by(mut self, subject: SubjectRef) -> Self {
+        self.granted_by = Some(subject);
+        self
+    }
+
+    /// Whether the grant has not lapsed at `now`.
+    pub fn is_live(&self, now: DateTime<Utc>) -> bool {
+        self.expires_at.is_none_or(|at| now < at)
+    }
+
+    /// Whether the grant keys on `task` and `effect`.
+    pub fn covers(&self, task: Option<&str>, effect: crate::EffectClass) -> bool {
+        self.task.as_deref() == task && self.effect == effect
+    }
+}
+
 /// Holds pending confirmation requests and decisions between runs.
 ///
 /// When a run holds a call for approval, the governed path records it here. An
@@ -1185,6 +1356,30 @@ pub trait ApprovalStore: std::fmt::Debug + Send + Sync {
         let _ = id;
         Err(crate::approval::store_unsupported("delete_delegation"))
     }
+
+    /// Stores `grant`, replacing one with the same scope, task and effect class
+    /// (spec 3.8 §7.11). [`record_standing_grant`] stores one and audits it.
+    ///
+    /// The default reports `approval.store_unsupported`.
+    async fn grant_standing(&self, grant: StandingGrant) -> Result<()> {
+        let _ = grant;
+        Err(crate::approval::store_unsupported("grant_standing"))
+    }
+
+    /// Returns the grant stored for `scope`, `task` and `effect`, live or not; the governed
+    /// path checks its expiry.
+    ///
+    /// The default stores no grants and returns `None`, so a store that does not implement
+    /// them answers no call by a grant.
+    async fn standing_grant_for(
+        &self,
+        scope: &ApprovalScope,
+        task: Option<&str>,
+        effect: crate::EffectClass,
+    ) -> Result<Option<StandingGrant>> {
+        let _ = (scope, task, effect);
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1202,6 +1397,7 @@ pub struct InMemoryApprovalStore {
     scopes: tokio::sync::RwLock<HashMap<ApprovalScope, ScopeApprovals>>,
     requests: tokio::sync::RwLock<std::collections::BTreeMap<String, ApprovalRequest>>,
     delegations: tokio::sync::RwLock<std::collections::BTreeMap<String, ApprovalDelegation>>,
+    grants: tokio::sync::RwLock<Vec<StandingGrant>>,
 }
 
 impl InMemoryApprovalStore {
@@ -1337,6 +1533,30 @@ impl ApprovalStore for InMemoryApprovalStore {
 
     async fn delete_delegation(&self, id: &str) -> Result<bool> {
         Ok(self.delegations.write().await.remove(id).is_some())
+    }
+
+    async fn grant_standing(&self, grant: StandingGrant) -> Result<()> {
+        let mut grants = self.grants.write().await;
+        grants.retain(|held| {
+            !(held.scope == grant.scope && held.covers(grant.task.as_deref(), grant.effect))
+        });
+        grants.push(grant);
+        Ok(())
+    }
+
+    async fn standing_grant_for(
+        &self,
+        scope: &ApprovalScope,
+        task: Option<&str>,
+        effect: crate::EffectClass,
+    ) -> Result<Option<StandingGrant>> {
+        Ok(self
+            .grants
+            .read()
+            .await
+            .iter()
+            .find(|grant| grant.scope == *scope && grant.covers(task, effect))
+            .cloned())
     }
 }
 
@@ -1574,6 +1794,102 @@ impl GovernedCall {
     #[must_use]
     pub fn requiring_confirmation(mut self, required: bool) -> Self {
         self.requires_confirmation = required;
+        self
+    }
+}
+
+/// Facts about one call that [`authorize_tool_call_outcome`] reads beside its
+/// [`GovernedCall`]: the called tool's effect class and what the call's arguments declare
+/// ([`Tool::call_intent`]).
+///
+/// The policy reads the classes through [`PolicyCall`] and the decision gate through
+/// [`GateCall`](crate::GateCall); a declared class only raises the tool's (spec 3.8 V-I2).
+/// A call with an [`unmade`](Self::unmade) note is returned unmade before the policy is asked
+/// (V-I10). [`CallFacts::default`] knows nothing, which the policy reads as
+/// [`EffectClass::Other`](crate::EffectClass::Other), as [`authorize_tool_call`] does.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::{CallFacts, EffectClass};
+///
+/// let facts = CallFacts::default()
+///     .with_effect_class(EffectClass::WriteLocal)
+///     .with_declared_effect(Some(EffectClass::Delete));
+/// assert_eq!(facts.effect_class, Some(EffectClass::WriteLocal));
+/// assert_eq!(facts.declared_effect, Some(EffectClass::Delete));
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CallFacts {
+    /// The class of the called tool ([`Tool::effect_class`]).
+    pub effect_class: Option<crate::EffectClass>,
+    /// The class the model declared for the call ([`CallIntent::declared_effect`](crate::CallIntent::declared_effect)).
+    pub declared_effect: Option<crate::EffectClass>,
+    /// Why the call is returned unmade before it is authorized
+    /// ([`CallIntent::unmade`](crate::CallIntent::unmade)).
+    pub unmade: Option<String>,
+}
+
+impl CallFacts {
+    /// The facts of a call to `tool` with `args`: its effect class and its arguments' intent.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{CallFacts, EffectClass, Result, Tool, ToolContext, ToolEffect};
+    /// use serde_json::{Value, json};
+    /// use std::sync::Arc;
+    ///
+    /// struct Lookup;
+    ///
+    /// #[async_trait::async_trait]
+    /// impl Tool for Lookup {
+    ///     fn name(&self) -> &str {
+    ///         "lookup"
+    ///     }
+    ///     fn description(&self) -> &str {
+    ///         "Looks up an order"
+    ///     }
+    ///     fn effect(&self) -> ToolEffect {
+    ///         ToolEffect::ReadOnly
+    ///     }
+    ///     async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> Result<Value> {
+    ///         Ok(Value::Null)
+    ///     }
+    /// }
+    ///
+    /// let facts = CallFacts::of(&Lookup, &json!({ "id": "A1" }));
+    /// assert_eq!(facts.effect_class, Some(EffectClass::Read));
+    /// assert_eq!(facts.declared_effect, None);
+    /// ```
+    pub fn of(tool: &dyn Tool, args: &Value) -> Self {
+        let intent = tool.call_intent(args);
+        Self {
+            effect_class: Some(tool.effect_class()),
+            declared_effect: intent.declared_effect,
+            unmade: intent.unmade,
+        }
+    }
+
+    /// Sets the class of the called tool.
+    #[must_use]
+    pub fn with_effect_class(mut self, effect_class: crate::EffectClass) -> Self {
+        self.effect_class = Some(effect_class);
+        self
+    }
+
+    /// Sets the class the model declared for the call.
+    #[must_use]
+    pub fn with_declared_effect(mut self, declared_effect: Option<crate::EffectClass>) -> Self {
+        self.declared_effect = declared_effect;
+        self
+    }
+
+    /// Returns the call unmade with `note` before it is authorized.
+    #[must_use]
+    pub fn unmade(mut self, note: impl Into<String>) -> Self {
+        self.unmade = Some(note.into());
         self
     }
 }
@@ -2118,6 +2434,8 @@ pub struct ToolGate<'a> {
     /// messages from its session.
     context: Option<&'a dyn InvocationContext>,
     decision_gate: Option<&'a dyn crate::DecisionGate>,
+    clock: Option<&'a dyn crate::Clock>,
+    task: Option<&'a str>,
 }
 
 impl<'a> ToolGate<'a> {
@@ -2144,6 +2462,8 @@ impl<'a> ToolGate<'a> {
             actor: None,
             context: None,
             decision_gate: None,
+            clock: None,
+            task: None,
         }
     }
 
@@ -2264,6 +2584,47 @@ impl<'a> ToolGate<'a> {
     pub fn scope(&self) -> &ApprovalScope {
         &self.scope
     }
+
+    /// Reads the time from `clock` instead of the system clock: when a standing approval
+    /// ([`RunConfig::tool_approvals`]) lapses and when a policy's approval window
+    /// ([`PolicyVerdict::RequireApproval`](crate::PolicyVerdict::RequireApproval)'s
+    /// `expires_at`) closes. Tests pass a [`ManualClock`](crate::ManualClock).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{ApprovalScope, ManualClock, RunConfig, ToolGate};
+    ///
+    /// let config = RunConfig::default();
+    /// let clock = ManualClock::new(chrono::Utc::now());
+    /// let gate = ToolGate::new(&config, "agent", "inv-1", ApprovalScope::new("app", "u", "s"))
+    ///     .with_clock(&clock);
+    /// # let _ = gate;
+    /// ```
+    #[must_use]
+    pub fn with_clock(mut self, clock: &'a dyn crate::Clock) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// The current time on the gate's clock.
+    fn now(&self) -> DateTime<Utc> {
+        self.clock.map_or_else(Utc::now, |clock| clock.now())
+    }
+
+    /// Governs this gate's calls as calls of `task`, in place of the run's
+    /// [`RunConfig::task`]: the task a [pause](crate::GovernanceControl::pause_task) holds
+    /// and a [standing grant](StandingGrant) keys on.
+    #[must_use]
+    pub fn with_task(mut self, task: &'a str) -> Self {
+        self.task = Some(task);
+        self
+    }
+
+    /// The task this gate's calls belong to: [`with_task`](Self::with_task)'s, or the run's.
+    pub fn task(&self) -> Option<&str> {
+        self.task.or_else(|| self.run_config.task())
+    }
 }
 
 /// What [`authorize_tool_call`] concluded for one call.
@@ -2295,6 +2656,109 @@ pub enum ToolAuthorization {
     },
 }
 
+/// What [`authorize_tool_call_outcome`] concluded for one call: a [`ToolAuthorization`] and
+/// the outcomes a [`PolicyVerdict`](crate::PolicyVerdict) adds (spec 3.8 §7.11).
+///
+/// | Outcome | The agent |
+/// |---------|-----------|
+/// | `Execute` | Runs the tool with `args` |
+/// | `Refuse` | Answers `reason` as the call's error, [`ToolResultStatus::Refused`](crate::ToolResultStatus::Refused) |
+/// | `Pending` | Holds the call, as for [`ToolAuthorization::Pending`] |
+/// | `ReturnUnmade` | Answers `note` as the call's result, [`ToolResultStatus::Unmade`](crate::ToolResultStatus::Unmade) |
+/// | `NotNow` | Answers `reason` as the call's error, [`ToolResultStatus::NotRun`](crate::ToolResultStatus::NotRun) |
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::{ToolAuthorization, ToolGateOutcome};
+/// use serde_json::json;
+///
+/// let outcome = ToolGateOutcome::from(ToolAuthorization::Execute { args: json!({}), confirmation: None });
+/// assert!(matches!(outcome.into_authorization(), ToolAuthorization::Execute { .. }));
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum ToolGateOutcome {
+    /// Execute the tool with `args`.
+    #[non_exhaustive]
+    Execute {
+        /// The arguments to execute with, after any guardrail rewrite.
+        args: Value,
+        /// The confirmation decision that authorized the call, if one was needed.
+        confirmation: Option<ToolConfirmationDecision>,
+    },
+    /// Do not execute. `reason` is reported to the model as the call's error.
+    #[non_exhaustive]
+    Refuse {
+        /// Why the call was refused.
+        reason: String,
+        /// The confirmation decision that refused it, if a person or handler did.
+        confirmation: Option<ToolConfirmationDecision>,
+    },
+    /// The call needs a decision that does not exist yet, as [`ToolAuthorization::Pending`].
+    #[non_exhaustive]
+    Pending {
+        /// The request to show the approver; its arguments are the final ones.
+        request: ToolConfirmationRequest,
+        /// The message reported to the model as the call's error.
+        reason: String,
+        /// When the approval window closes: an approval at or after it is a denial.
+        expires_at: Option<DateTime<Utc>>,
+        /// Where an approval surface should present the request.
+        anchor: Option<String>,
+    },
+    /// The call is not made; the model reads `note` as the call's result, not an error.
+    #[non_exhaustive]
+    ReturnUnmade {
+        /// What the model reads in place of the call's result.
+        note: String,
+    },
+    /// The policy did not let the call run now, after [`NOT_NOW_RETRIES`] waits. `reason` is
+    /// reported to the model as the call's error.
+    #[non_exhaustive]
+    NotNow {
+        /// Why the call was not made, as the model reads it.
+        reason: String,
+        /// The policy's last wait.
+        retry_after: Duration,
+    },
+}
+
+impl ToolGateOutcome {
+    /// The outcome as a [`ToolAuthorization`]: a call returned unmade or not made now is a
+    /// refusal with its note or reason, and a pending call drops its window and anchor.
+    pub fn into_authorization(self) -> ToolAuthorization {
+        match self {
+            Self::Execute { args, confirmation } => {
+                ToolAuthorization::Execute { args, confirmation }
+            }
+            Self::Refuse { reason, confirmation } => {
+                ToolAuthorization::Refuse { reason, confirmation }
+            }
+            Self::Pending { request, reason, .. } => ToolAuthorization::Pending { request, reason },
+            Self::ReturnUnmade { note: reason } | Self::NotNow { reason, .. } => {
+                ToolAuthorization::Refuse { reason, confirmation: None }
+            }
+        }
+    }
+}
+
+impl From<ToolAuthorization> for ToolGateOutcome {
+    fn from(authorization: ToolAuthorization) -> Self {
+        match authorization {
+            ToolAuthorization::Execute { args, confirmation } => {
+                Self::Execute { args, confirmation }
+            }
+            ToolAuthorization::Refuse { reason, confirmation } => {
+                Self::Refuse { reason, confirmation }
+            }
+            ToolAuthorization::Pending { request, reason } => {
+                Self::Pending { request, reason, expires_at: None, anchor: None }
+            }
+        }
+    }
+}
+
 /// Runs one tool call through the governed path.
 ///
 /// Call it with the call's final arguments, after plugin and callback rewrites, and
@@ -2305,9 +2769,10 @@ pub enum ToolAuthorization {
 ///
 /// Returns an error, which ends the run, when the run is frozen — before the call, while
 /// the call waits for the confirmation handler, or when an approval arrives — when the
-/// confirmation handler or the approval store fails, or when the wait for the handler
-/// is abandoned through [`ToolGate::with_abandon_signal`]. A freeze returns the control's
-/// error ([`GOVERNANCE_FROZEN_CODE`], or [`GOVERNANCE_STALE_CODE`] for a stale mirror).
+/// confirmation handler or the approval store fails, or when the wait for the handler or for
+/// a paused task is abandoned through [`ToolGate::with_abandon_signal`]. A freeze returns the
+/// control's error ([`GOVERNANCE_FROZEN_CODE`], or [`GOVERNANCE_STALE_CODE`] for a stale
+/// mirror).
 ///
 /// # Example
 ///
@@ -2342,6 +2807,167 @@ pub async fn authorize_tool_call(
     gate: &ToolGate<'_>,
     call: GovernedCall,
 ) -> Result<ToolAuthorization> {
+    authorize_tool_call_outcome(gate, call, CallFacts::default())
+        .await
+        .map(ToolGateOutcome::into_authorization)
+}
+
+/// How many times [`authorize_tool_call_outcome`] asks again about a call its policy answered
+/// [`PolicyVerdict::NotNow`](crate::PolicyVerdict::NotNow), before it answers the call not made.
+pub const NOT_NOW_RETRIES: u32 = 3;
+
+/// The longest [`authorize_tool_call_outcome`] waits before asking again about a call its
+/// policy answered [`PolicyVerdict::NotNow`](crate::PolicyVerdict::NotNow), whatever
+/// `retry_after` the policy gave.
+pub const NOT_NOW_WAIT_LIMIT: Duration = Duration::from_secs(60);
+
+/// Runs one tool call through the governed path, with the call's [`CallFacts`], and returns
+/// every outcome a [`PolicyVerdict`](crate::PolicyVerdict) can lead to (spec 3.8 §7.11).
+///
+/// The checks and their order are [`authorize_tool_call`]'s, which calls this with no facts;
+/// `facts` adds:
+///
+/// | Fact or verdict | Effect |
+/// |-----------------|--------|
+/// | [`CallFacts::unmade`] | The call is returned unmade before the policy is asked |
+/// | [`CallFacts::effect_class`], [`CallFacts::declared_effect`] | Read by the policy ([`PolicyCall`]) and the decision gate ([`GateCall`](crate::GateCall)) |
+/// | `RequireApproval` with `expires_at` | The window bounds the wait for the confirmation handler; an approval at or after it, or a held call resumed after it, is refused, and the decision recorded for it is spent |
+/// | `NotNow` | The governed path waits `retry_after` (at most [`NOT_NOW_WAIT_LIMIT`]) and asks again, up to [`NOT_NOW_RETRIES`] times, without a model call; the wait ends early on a freeze or an abandoned batch |
+/// | `ReturnUnmade` | The call is not made; a resumed call's decision is spent |
+/// | [`CallFacts::effect_class`] with a held call | A live [`StandingGrant`] for the class in the gate's [task](ToolGate::task) approves it, unless a person asked for the call, the decision gate holds it, or its tool or declared class is never auto-allowed |
+///
+/// A call whose task is [paused](GovernanceControl::pause_task), with or without facts,
+/// waits before the kill-switch check until the task is resumed; a freeze ends the wait.
+///
+/// Silence never approves: a handler that does not answer before the window closes is a
+/// denial, never a wait in the approval store.
+///
+/// # Errors
+///
+/// As [`authorize_tool_call`].
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::{
+///     ApprovalScope, CallFacts, GovernedCall, PolicyCall, PolicyDecision, PolicyVerdict,
+///     RunConfig, ToolGate, ToolGateOutcome, ToolPolicy, ToolPolicyRequest, async_trait,
+/// };
+/// use serde_json::json;
+/// use std::sync::Arc;
+///
+/// #[derive(Debug)]
+/// struct NeverForce;
+///
+/// #[async_trait]
+/// impl ToolPolicy for NeverForce {
+///     async fn evaluate(&self, _request: &ToolPolicyRequest) -> PolicyDecision {
+///         PolicyDecision::Allow
+///     }
+///     async fn evaluate_verdict(&self, request: &ToolPolicyRequest, _call: &PolicyCall<'_>) -> PolicyVerdict {
+///         if request.args["force"] == true {
+///             PolicyVerdict::return_unmade("a forced push is never made; push without it")
+///         } else {
+///             PolicyVerdict::Allow
+///         }
+///     }
+/// }
+///
+/// # tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+/// let config = RunConfig::builder().tool_policy(Arc::new(NeverForce)).build();
+/// let gate = ToolGate::new(&config, "agent", "inv-1", ApprovalScope::new("app", "u", "s"));
+/// let push = GovernedCall::new("push", "call-1", json!({ "force": true }));
+/// let outcome = adk_core::authorize_tool_call_outcome(&gate, push, CallFacts::default()).await?;
+/// assert!(matches!(outcome, ToolGateOutcome::ReturnUnmade { .. }));
+/// # Ok::<(), adk_core::AdkError>(())
+/// # }).unwrap();
+/// ```
+pub async fn authorize_tool_call_outcome(
+    gate: &ToolGate<'_>,
+    call: GovernedCall,
+    facts: CallFacts,
+) -> Result<ToolGateOutcome> {
+    let mut retries = 0;
+    loop {
+        hold_while_paused(gate, &call.tool_name).await?;
+        let outcome = authorize_once(gate, call.clone(), &facts).await?;
+        let ToolGateOutcome::NotNow { retry_after, .. } = &outcome else {
+            if let (ToolGateOutcome::ReturnUnmade { .. }, Some(held)) = (&outcome, &call.resumes) {
+                // The decision was for a call that is not made, so it is spent with it.
+                close_waiting_call(gate, held, SOURCE_NOT_MADE).await?;
+            }
+            return Ok(outcome);
+        };
+        let abandoned = async {
+            if let Some(mut abandon) = gate.abandon.clone()
+                && abandon.wait_for(|failed| *failed).await.is_ok()
+            {
+                return;
+            }
+            std::future::pending::<()>().await;
+        };
+        let ask_again = retries < NOT_NOW_RETRIES
+            && tokio::select! {
+                biased;
+                // The next pass meets the kill switch and records the refusal.
+                _ = gate.run_config.governance_refused() => true,
+                () = abandoned => false,
+                () = tokio::time::sleep((*retry_after).min(NOT_NOW_WAIT_LIMIT)) => true,
+            };
+        if !ask_again {
+            if let Some(held) = &call.resumes {
+                close_waiting_call(gate, held, SOURCE_NOT_MADE).await?;
+            }
+            return Ok(outcome);
+        }
+        retries += 1;
+    }
+}
+
+/// Holds a call of a paused task until the task is resumed (spec 3.8 §7.11): a freeze ends the
+/// hold, and the pass that follows meets the kill switch.
+///
+/// # Errors
+///
+/// Returns an error when the hold is abandoned through [`ToolGate::with_abandon_signal`].
+async fn hold_while_paused(gate: &ToolGate<'_>, tool_name: &str) -> Result<()> {
+    let config = gate.run_config;
+    let Some(task) = gate.task().filter(|task| config.is_task_paused(task)) else {
+        return Ok(());
+    };
+    tracing::info!(
+        tool.name = %tool_name,
+        governance.task = %task,
+        "task paused; the call waits until it is resumed"
+    );
+    let abandoned = async {
+        if let Some(mut abandon) = gate.abandon.clone()
+            && abandon.wait_for(|failed| *failed).await.is_ok()
+        {
+            return;
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        biased;
+        _ = config.governance_refused() => Ok(()),
+        () = abandoned => Err(AdkError::tool(format!(
+            "tool '{tool_name}' waited for its paused task and was abandoned because another \
+             call in the same batch failed"
+        ))),
+        () = config.task_resumed(task) => {
+            tracing::info!(tool.name = %tool_name, governance.task = %task, "task resumed; the call goes on");
+            Ok(())
+        }
+    }
+}
+
+/// One pass of [`authorize_tool_call_outcome`]: a `NotNow` verdict is returned, not waited on.
+async fn authorize_once(
+    gate: &ToolGate<'_>,
+    call: GovernedCall,
+    facts: &CallFacts,
+) -> Result<ToolGateOutcome> {
     let config = gate.run_config;
     let GovernedCall {
         tool_name,
@@ -2362,6 +2988,7 @@ pub async fn authorize_tool_call(
         effect,
         origin: origin.as_ref(),
         evidence: &evidence,
+        facts,
     };
     if let Err(frozen) = config.check_governance() {
         audited.decision(&args, AuditDecision::Denied, Some(POLICY_REF_GOVERNANCE), None).await?;
@@ -2389,7 +3016,7 @@ pub async fn authorize_tool_call(
                 Some(&refused.message),
             )
             .await?;
-        return Ok(ToolAuthorization::Refuse {
+        return Ok(ToolGateOutcome::Refuse {
             reason: format!("Tool '{tool_name}' was not run: {}", refused.message),
             confirmation: None,
         });
@@ -2412,7 +3039,7 @@ pub async fn authorize_tool_call(
         audited
             .decision(&args, AuditDecision::Denied, Some(POLICY_REF_CONFIRMATION), Some(&mismatch))
             .await?;
-        return Ok(ToolAuthorization::Refuse {
+        return Ok(ToolGateOutcome::Refuse {
             reason: format!(
                 "Tool '{tool_name}' was not run: {mismatch}. Call it again if it is still \
                  needed; the new call needs its own approval."
@@ -2435,10 +3062,22 @@ pub async fn authorize_tool_call(
         audited
             .decision(&args, AuditDecision::Denied, Some(POLICY_REF_EGRESS), Some(&reason))
             .await?;
-        return Ok(ToolAuthorization::Refuse {
+        return Ok(ToolGateOutcome::Refuse {
             reason: format!("Tool '{tool_name}' was not run: {reason}."),
             confirmation: None,
         });
+    }
+
+    // Arguments only a person may set return the call unmade before any policy sees it
+    // (spec 3.8 V-I10).
+    if let Some(note) = &facts.unmade {
+        tracing::info!(
+            tool.name = %tool_name,
+            agent.id = %gate.acting.agent.id,
+            "tool call returned unmade: its arguments ask for what the model may not set"
+        );
+        audited.not_made(&args, Some(POLICY_REF_INTENT), NotMade::Unmade(note)).await?;
+        return Ok(ToolGateOutcome::ReturnUnmade { note: note.clone() });
     }
 
     let policy_ref = config.tool_policy.as_ref().map(|policy| match policy.policy_ref() {
@@ -2446,8 +3085,12 @@ pub async fn authorize_tool_call(
         None => POLICY_REF_TOOL_POLICY.to_string(),
     });
     let mut decision = audited.evaluate_policy(&args).await;
-    if !matches!(decision, PolicyDecision::Deny { .. })
-        && let Some(screen) = gate.screen
+    if !matches!(
+        decision,
+        PolicyVerdict::Deny { .. }
+            | PolicyVerdict::ReturnUnmade { .. }
+            | PolicyVerdict::NotNow { .. }
+    ) && let Some(screen) = gate.screen
     {
         match screen.screen(&tool_name, &args).await {
             Ok(screened) => {
@@ -2463,7 +3106,7 @@ pub async fn authorize_tool_call(
                 audited
                     .decision(&args, AuditDecision::Denied, Some(POLICY_REF_GUARDRAIL), None)
                     .await?;
-                return Ok(ToolAuthorization::Refuse { reason, confirmation: None });
+                return Ok(ToolGateOutcome::Refuse { reason, confirmation: None });
             }
         }
     }
@@ -2471,7 +3114,7 @@ pub async fn authorize_tool_call(
     // The gate is advisory: asked only where its advice can change the outcome, and applied
     // so that it can only raise the decision (spec 3.8 §9.2 V-I1).
     let mut held_by_gate = false;
-    if matches!(decision, PolicyDecision::Allow)
+    if matches!(decision, PolicyVerdict::Allow)
         && !requires_confirmation
         && !requested
         && let Some(decision_gate) = gate.decision_gate
@@ -2480,7 +3123,9 @@ pub async fn authorize_tool_call(
             // A fresh answer must not run a call a person declined while it was held.
             crate::GateAdvice::require_approval("the call resumes on the decision recorded for it")
         } else {
-            let call = crate::GateCall::new(&tool_name, &args).with_effect(effect);
+            let call = crate::GateCall::new(&tool_name, &args)
+                .with_effect(effect)
+                .with_effect_classes(facts.effect_class, facts.declared_effect);
             let timeout = decision_gate.timeout();
             // A stalled decision backend must not hold the call past its bound, nor past a
             // freeze, as for a reviewer.
@@ -2546,13 +3191,42 @@ pub async fn authorize_tool_call(
                 gate.record(draft).await?;
             }
         }
-        decision = advice.apply(decision);
+        decision = advice.apply_verdict(decision);
     }
 
-    let approval_reason = match decision {
-        PolicyDecision::Allow => None,
-        PolicyDecision::RequireApproval { reason } => Some(reason),
-        PolicyDecision::Deny { reason } => {
+    let (approval_reason, window, anchor) = match decision {
+        PolicyVerdict::Allow => (None, None, None),
+        PolicyVerdict::RequireApproval { reason, expires_at, anchor } => {
+            (Some(reason), expires_at, anchor)
+        }
+        PolicyVerdict::ReturnUnmade { note } => {
+            tracing::info!(
+                tool.name = %tool_name,
+                agent.id = %gate.acting.agent.id,
+                "tool call returned unmade by policy"
+            );
+            audited.not_made(&args, policy_ref.as_deref(), NotMade::Unmade(&note)).await?;
+            return Ok(ToolGateOutcome::ReturnUnmade { note });
+        }
+        PolicyVerdict::NotNow { retry_after, reason } => {
+            tracing::info!(
+                tool.name = %tool_name,
+                agent.id = %gate.acting.agent.id,
+                policy.retry_after = ?retry_after,
+                "tool call not made now by policy"
+            );
+            audited
+                .not_made(&args, policy_ref.as_deref(), NotMade::NotNow(&reason, retry_after))
+                .await?;
+            return Ok(ToolGateOutcome::NotNow {
+                reason: format!(
+                    "Tool '{tool_name}' was not run now: {reason}. Call it again later if it is \
+                     still needed."
+                ),
+                retry_after,
+            });
+        }
+        PolicyVerdict::Deny { reason } => {
             tracing::info!(
                 tool.name = %tool_name,
                 agent.id = %gate.acting.agent.id,
@@ -2562,7 +3236,7 @@ pub async fn authorize_tool_call(
             audited
                 .decision(&args, AuditDecision::Denied, policy_ref.as_deref(), Some(&reason))
                 .await?;
-            return Ok(ToolAuthorization::Refuse {
+            return Ok(ToolGateOutcome::Refuse {
                 reason: format!("Tool '{tool_name}' denied by policy: {reason}"),
                 confirmation: None,
             });
@@ -2603,8 +3277,9 @@ pub async fn authorize_tool_call(
             "Tool '{tool_name}' requires confirmation: {}",
             approval_reason.as_deref().unwrap_or("a person asked for it")
         );
+        let reason = with_window(reason, window);
         record_held_call(gate, &request, &reason).await?;
-        return Ok(ToolAuthorization::Pending { request, reason });
+        return Ok(ToolGateOutcome::Pending { request, reason, expires_at: window, anchor });
     }
     // A requested call that resumes runs only on its decision.
     let requires_confirmation = requires_confirmation || requested;
@@ -2616,7 +3291,7 @@ pub async fn authorize_tool_call(
             "tool call allowed by policy"
         );
         audited.decision(&args, AuditDecision::Allowed, policy_ref.as_deref(), None).await?;
-        return Ok(ToolAuthorization::Execute { args, confirmation: None });
+        return Ok(ToolGateOutcome::Execute { args, confirmation: None });
     }
 
     let request = ToolConfirmationRequest {
@@ -2634,46 +3309,88 @@ pub async fn authorize_tool_call(
         .as_deref()
         .filter(|_| !requires_confirmation && !held_by_gate && resumes.is_none())
         .map(|reason| ReviewInput { reason, effect });
-    let (approval, source) = match resolve_confirmation(gate, &request, requested, review).await? {
-        Resolution::Decided(approval, source) => (approval, source),
-        Resolution::Undecided(escalated) => {
-            let held_by = if held_by_gate {
-                Some(POLICY_REF_DECISION_GATE)
-            } else if approval_reason.is_some() {
-                policy_ref.as_deref()
-            } else {
-                Some(POLICY_REF_CONFIRMATION)
-            };
-            audited
-                .decision(
-                    &args,
-                    AuditDecision::ApprovalRequired,
-                    held_by,
-                    approval_reason.as_deref(),
-                )
-                .await?;
-            let mut reason = match approval_reason {
-                Some(reason) => format!("Tool '{tool_name}' requires confirmation: {reason}"),
-                None => format!("Tool '{tool_name}' requires confirmation"),
-            };
-            if let Some(escalated) = escalated {
-                reason.push_str(&format!(" ({escalated})"));
+    // A window that has closed is a denial: no decision recorded for the call is applied, and
+    // it is spent so it cannot authorize an identical call (spec 3.8 V-I3).
+    if let Some(at) = window
+        && gate.now() >= at
+    {
+        let closed = close_waiting_call(gate, &request, SOURCE_EXPIRED).await;
+        let refusal = audited.expired(&args, at, SOURCE_EXPIRED).await;
+        closed?;
+        return refusal;
+    }
+    // A standing grant answers only a hold of a known, auto-allowable class that no person
+    // asked for and the decision gate did not raise.
+    let grant = facts
+        .effect_class
+        .filter(|_| !requested && !held_by_gate)
+        .filter(|class| {
+            !class.is_never_auto_allowed()
+                && !facts.declared_effect.is_some_and(crate::EffectClass::is_never_auto_allowed)
+        })
+        .map(|class| GrantKey {
+            task: gate.task(),
+            effect: class.raised_by(facts.declared_effect),
+        });
+    let (approval, source) =
+        match resolve_confirmation(gate, &request, requested, review, window, grant).await? {
+            Resolution::Decided(approval, source) => (approval, source),
+            Resolution::Granted(standing) => {
+                audited.grant_used(&args, &standing).await?;
+                (ToolApproval::approve(), SOURCE_STANDING_GRANT)
             }
-            record_held_call(gate, &request, &reason).await?;
-            return Ok(ToolAuthorization::Pending { request, reason });
-        }
-        // The freeze ended the wait: the call is refused, and what the wait left open is
-        // closed first, so no decision reaching it later runs it after an unfreeze.
-        Resolution::Refused(refusal) => {
-            let closed = close_waiting_call(gate, &request, SOURCE_GOVERNANCE).await;
-            audited
-                .decision(&args, AuditDecision::Denied, Some(POLICY_REF_GOVERNANCE), None)
-                .await?;
-            closed?;
-            return Err(refusal);
-        }
-    };
+            Resolution::Undecided(escalated) => {
+                let held_by = if held_by_gate {
+                    Some(POLICY_REF_DECISION_GATE)
+                } else if approval_reason.is_some() {
+                    policy_ref.as_deref()
+                } else {
+                    Some(POLICY_REF_CONFIRMATION)
+                };
+                audited
+                    .decision(
+                        &args,
+                        AuditDecision::ApprovalRequired,
+                        held_by,
+                        approval_reason.as_deref(),
+                    )
+                    .await?;
+                let mut reason = match approval_reason {
+                    Some(reason) => format!("Tool '{tool_name}' requires confirmation: {reason}"),
+                    None => format!("Tool '{tool_name}' requires confirmation"),
+                };
+                if let Some(escalated) = escalated {
+                    reason.push_str(&format!(" ({escalated})"));
+                }
+                let reason = with_window(reason, window);
+                record_held_call(gate, &request, &reason).await?;
+                return Ok(ToolGateOutcome::Pending {
+                    request,
+                    reason,
+                    expires_at: window,
+                    anchor,
+                });
+            }
+            // The freeze ended the wait: the call is refused, and what the wait left open is
+            // closed first, so no decision reaching it later runs it after an unfreeze.
+            Resolution::Refused(refusal) => {
+                let closed = close_waiting_call(gate, &request, SOURCE_GOVERNANCE).await;
+                audited
+                    .decision(&args, AuditDecision::Denied, Some(POLICY_REF_GOVERNANCE), None)
+                    .await?;
+                closed?;
+                return Err(refusal);
+            }
+        };
     close_waiting_call(gate, &request, source).await?;
+    // An approval at or after the window's close is a denial, as is a handler that did not
+    // answer before it.
+    if let Some(at) = window
+        && (source == SOURCE_EXPIRED
+            || (approval.decision == ToolConfirmationDecision::Approve && gate.now() >= at))
+    {
+        return audited.expired(&args, at, source).await;
+    }
     match approval.decision {
         ToolConfirmationDecision::Approve => {
             let edited = approval.edited_args.filter(|edited| *edited != args);
@@ -2696,7 +3413,7 @@ pub async fn authorize_tool_call(
                             None,
                         )
                         .await?;
-                    ToolAuthorization::Execute {
+                    ToolGateOutcome::Execute {
                         args,
                         confirmation: Some(ToolConfirmationDecision::Approve),
                     }
@@ -2707,7 +3424,7 @@ pub async fn authorize_tool_call(
             if requested
                 && resumes.is_some()
                 && let Some(seal) = &config.requested_call_seal
-                && let ToolAuthorization::Execute { args: final_args, .. } = &authorization
+                && let ToolGateOutcome::Execute { args: final_args, .. } = &authorization
                 && let Err(why) = seal.verify(&SealedCall {
                     function_call_id: &function_call_id,
                     tool_name: &tool_name,
@@ -2717,7 +3434,7 @@ pub async fn authorize_tool_call(
                 audited
                     .decision(final_args, AuditDecision::Denied, Some(POLICY_REF_GOVERNANCE), None)
                     .await?;
-                return Ok(ToolAuthorization::Refuse {
+                return Ok(ToolGateOutcome::Refuse {
                     reason: format!("Tool '{tool_name}' was not run: {why}"),
                     confirmation: Some(ToolConfirmationDecision::Approve),
                 });
@@ -2730,7 +3447,7 @@ pub async fn authorize_tool_call(
             audited
                 .decision(&args, AuditDecision::Denied, Some(POLICY_REF_CONFIRMATION), None)
                 .await?;
-            Ok(ToolAuthorization::Refuse {
+            Ok(ToolGateOutcome::Refuse {
                 reason: match approval.message {
                     Some(message) => format!(
                         "Tool '{tool_name}' was not run; the approver declined it: {message}"
@@ -2773,6 +3490,22 @@ async fn record_held_call(
 /// it waited for a decision.
 const SOURCE_GOVERNANCE: &str = "governance";
 
+/// The source [`close_waiting_call`] closes a call for when its approval window closed.
+const SOURCE_EXPIRED: &str = "approval_expired";
+
+/// The source [`close_waiting_call`] closes a resumed call for when it is not made.
+const SOURCE_NOT_MADE: &str = "not_made";
+
+/// The source of an approval a [`StandingGrant`] gave.
+const SOURCE_STANDING_GRANT: &str = "standing_grant";
+
+/// What a [`StandingGrant`] for a call keys on: its task and effective class.
+#[derive(Clone, Copy)]
+struct GrantKey<'k> {
+    task: Option<&'k str>,
+    effect: crate::EffectClass,
+}
+
 /// How long [`close_waiting_call`] waits for the outcome of a request another decision
 /// resolved to reach the store before it fails the call rather than race that write.
 const SETTLE_WITHIN: Duration = Duration::from_secs(10);
@@ -2797,13 +3530,23 @@ async fn close_waiting_call(
     let fingerprint = request.fingerprint();
     let note = match source {
         SOURCE_GOVERNANCE => "the governance kill switch refused the call".to_string(),
+        SOURCE_EXPIRED => "the approval window closed before an approval".to_string(),
+        SOURCE_NOT_MADE => "the call was not made".to_string(),
+        SOURCE_STANDING_GRANT => "a standing grant approved the call".to_string(),
         _ => format!("the call was decided another way ({source})"),
     };
     // Whether a decision for the call may have reached the store: the store was read
     // without one before this decision, or through a request for the call.
     let mut absorb = matches!(
         source,
-        "handler" | "handler_timeout" | "withdrawn" | SOURCE_GOVERNANCE | crate::REVIEW_SOURCE
+        "handler"
+            | "handler_timeout"
+            | "withdrawn"
+            | SOURCE_GOVERNANCE
+            | SOURCE_EXPIRED
+            | SOURCE_NOT_MADE
+            | SOURCE_STANDING_GRANT
+            | crate::REVIEW_SOURCE
     );
     if let Some(service) = &config.approval_service {
         // Every request not yet applied: pending, or resolved with its outcome on the way. A
@@ -3008,22 +3751,25 @@ pub async fn confirm_tool_call(
     let config = gate.run_config;
     config.check_governance()?;
     // A tool's own escalation is a person's to answer, so no reviewer is asked.
-    let (approval, source) = match resolve_confirmation(gate, request, false, None).await? {
-        Resolution::Decided(approval, source) => (approval, source),
-        Resolution::Undecided(_) => {
-            tracing::info!(
-                tool.name = %request.tool_name,
-                agent.id = %gate.acting.agent.id,
-                "tool call held for confirmation during execution"
-            );
-            record_held_call(gate, request, reason).await?;
-            return Ok(None);
-        }
-        Resolution::Refused(refusal) => {
-            close_waiting_call(gate, request, SOURCE_GOVERNANCE).await?;
-            return Err(refusal);
-        }
-    };
+    let (approval, source) =
+        match resolve_confirmation(gate, request, false, None, None, None).await? {
+            Resolution::Decided(approval, source) => (approval, source),
+            // No grant is asked for, so none answers.
+            Resolution::Granted(_) => (ToolApproval::approve(), SOURCE_STANDING_GRANT),
+            Resolution::Undecided(_) => {
+                tracing::info!(
+                    tool.name = %request.tool_name,
+                    agent.id = %gate.acting.agent.id,
+                    "tool call held for confirmation during execution"
+                );
+                record_held_call(gate, request, reason).await?;
+                return Ok(None);
+            }
+            Resolution::Refused(refusal) => {
+                close_waiting_call(gate, request, SOURCE_GOVERNANCE).await?;
+                return Err(refusal);
+            }
+        };
     close_waiting_call(gate, request, source).await?;
     tracing::info!(
         tool.name = %request.tool_name,
@@ -3080,7 +3826,7 @@ fn resume_mismatch(
 async fn authorize_edited_args(
     audited: &AuditedCall<'_, '_>,
     edited: Value,
-) -> Result<ToolAuthorization> {
+) -> Result<ToolGateOutcome> {
     let (gate, tool_name) = (audited.gate, audited.tool_name);
     let policy_ref = gate.run_config.tool_policy.as_ref().map(|policy| match policy.policy_ref() {
         Some(name) => format!("{POLICY_REF_TOOL_POLICY}:{name}"),
@@ -3088,8 +3834,12 @@ async fn authorize_edited_args(
     });
     let mut decision = audited.evaluate_policy(&edited).await;
     let mut args = edited;
-    if !matches!(decision, PolicyDecision::Deny { .. })
-        && let Some(screen) = gate.screen
+    if !matches!(
+        decision,
+        PolicyVerdict::Deny { .. }
+            | PolicyVerdict::ReturnUnmade { .. }
+            | PolicyVerdict::NotNow { .. }
+    ) && let Some(screen) = gate.screen
     {
         match screen.screen(tool_name, &args).await {
             Ok(screened) => {
@@ -3103,19 +3853,27 @@ async fn authorize_edited_args(
                 audited
                     .decision(&args, AuditDecision::Denied, Some(POLICY_REF_GUARDRAIL), None)
                     .await?;
-                return Ok(ToolAuthorization::Refuse {
+                return Ok(ToolGateOutcome::Refuse {
                     reason,
                     confirmation: Some(ToolConfirmationDecision::Approve),
                 });
             }
         }
     }
-    if let PolicyDecision::Deny { reason } = decision {
+    // The approver approved the call, not a later answer of the policy's: anything but a
+    // policy's allow or approval for the edited arguments refuses them.
+    let refused = match decision {
+        PolicyVerdict::Deny { reason }
+        | PolicyVerdict::ReturnUnmade { note: reason }
+        | PolicyVerdict::NotNow { reason, .. } => Some(reason),
+        PolicyVerdict::Allow | PolicyVerdict::RequireApproval { .. } => None,
+    };
+    if let Some(reason) = refused {
         tracing::info!(tool.name = %tool_name, policy.reason = %reason, "edited tool call denied by policy");
         audited
             .decision(&args, AuditDecision::Denied, policy_ref.as_deref(), Some(&reason))
             .await?;
-        return Ok(ToolAuthorization::Refuse {
+        return Ok(ToolGateOutcome::Refuse {
             reason: format!(
                 "Tool '{tool_name}' with the approver's edited arguments denied by policy: {reason}"
             ),
@@ -3124,7 +3882,7 @@ async fn authorize_edited_args(
     }
     tracing::info!(tool.name = %tool_name, "executing tool call with the approver's edited arguments");
     audited.decision(&args, AuditDecision::Allowed, Some(POLICY_REF_CONFIRMATION), None).await?;
-    Ok(ToolAuthorization::Execute { args, confirmation: Some(ToolConfirmationDecision::Approve) })
+    Ok(ToolGateOutcome::Execute { args, confirmation: Some(ToolConfirmationDecision::Approve) })
 }
 
 /// `policy_ref` of a decision made by the kill switch.
@@ -3144,6 +3902,97 @@ const POLICY_REF_CONFIRMATION: &str = "confirmation";
 const POLICY_REF_REQUESTED: &str = "requested_call";
 /// `policy_ref` of a call held by the agent's [`DecisionGate`](crate::DecisionGate).
 const POLICY_REF_DECISION_GATE: &str = "decision_gate";
+/// `policy_ref` of a call its tool returned unmade on its arguments ([`CallFacts::unmade`]).
+const POLICY_REF_INTENT: &str = "tool_intent";
+
+/// Why a call was not made, for its audit record (spec 3.8 §9.3).
+enum NotMade<'n> {
+    /// Returned unmade, with the note the model reads.
+    Unmade(&'n str),
+    /// Not made now, with the policy's reason and wait.
+    NotNow(&'n str, Duration),
+}
+
+/// Adds a standing grant's task, effect class, expiry and grantor to an audit record.
+fn standing_grant_ext(draft: AuditRecordDraft, standing: &StandingGrant) -> AuditRecordDraft {
+    let mut draft = draft
+        .ext("task", serde_json::json!(standing.task))
+        .ext("effectClass", serde_json::json!(standing.effect))
+        .ext("expiresAt", serde_json::json!(standing.expires_at.map(|at| at.to_rfc3339())));
+    if let Some(granted_by) = &standing.granted_by {
+        draft = draft.ext("approver", serde_json::json!(granted_by));
+    }
+    draft
+}
+
+/// Stores `grant` in the run's [`ApprovalStore`] and records it in the run's audit trail
+/// first (spec 3.8 §9.3).
+///
+/// # Errors
+///
+/// Returns `approval.no_store` when the run has no approval store, a refusal when `grant`'s
+/// class is never auto-allowed, and the trail's or the store's error otherwise.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::{
+///     ApprovalScope, ApprovalStore, EffectClass, InMemoryApprovalStore, RunConfig, StandingGrant,
+///     ToolGate,
+/// };
+/// use std::sync::Arc;
+///
+/// # futures::executor::block_on(async {
+/// let store = Arc::new(InMemoryApprovalStore::new());
+/// let config = RunConfig::builder().approval_store(store.clone()).build();
+/// let scope = ApprovalScope::new("desk", "ana", "s1");
+/// let gate = ToolGate::new(&config, "agent", "inv-1", scope.clone());
+/// let grant = StandingGrant::new(scope.clone(), EffectClass::WriteLocal).for_task("tidy");
+/// adk_core::record_standing_grant(&gate, grant.clone()).await?;
+/// assert_eq!(
+///     store.standing_grant_for(&scope, Some("tidy"), EffectClass::WriteLocal).await?,
+///     Some(grant)
+/// );
+/// # Ok::<(), adk_core::AdkError>(())
+/// # }).unwrap();
+/// ```
+pub async fn record_standing_grant(gate: &ToolGate<'_>, grant: StandingGrant) -> Result<()> {
+    let Some(store) = &gate.run_config.approval_store else {
+        return Err(AdkError::new(
+            ErrorComponent::Tool,
+            ErrorCategory::InvalidInput,
+            "approval.no_store",
+            "a standing grant needs an approval store; set RunConfig::approval_store first",
+        ));
+    };
+    if grant.effect.is_never_auto_allowed() {
+        return Err(AdkError::new(
+            ErrorComponent::Tool,
+            ErrorCategory::Forbidden,
+            "approval.grant_refused",
+            format!(
+                "a standing grant cannot cover {:?}: that class is never auto-allowed, so each \
+                 call needs its own approval",
+                grant.effect
+            ),
+        ));
+    }
+    let draft = AuditRecordDraft::new(AuditRecordKind::Approval, "approval.standing_grant")
+        .decision(AuditDecision::Approved);
+    gate.record(standing_grant_ext(draft, &grant)).await?;
+    store.grant_standing(grant).await
+}
+
+/// Appends when the approval window of a held call closes to the reason it is held.
+fn with_window(reason: String, window: Option<DateTime<Utc>>) -> String {
+    match window {
+        Some(at) => format!(
+            "{reason} (approve it before {}; after that the call is declined)",
+            at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        ),
+        None => reason,
+    }
+}
 
 /// One call on its way through [`authorize_tool_call`], for its policy evaluations and
 /// audit records.
@@ -3154,6 +4003,7 @@ struct AuditedCall<'g, 'a> {
     effect: ToolEffect,
     origin: Option<&'g ToolOrigin>,
     evidence: &'g [crate::Evidence],
+    facts: &'g CallFacts,
 }
 
 impl AuditedCall<'_, '_> {
@@ -3177,15 +4027,113 @@ impl AuditedCall<'_, '_> {
         Some(draft)
     }
 
-    /// Asks the run's policy about the call with `args`, passing its origin and ID.
-    async fn evaluate_policy(&self, args: &Value) -> PolicyDecision {
+    /// Asks the run's policy about the call with `args`, passing its origin, ID and classes.
+    async fn evaluate_policy(&self, args: &Value) -> PolicyVerdict {
         let call = PolicyCall {
             origin: self.origin,
             function_call_id: Some(self.function_call_id),
             durable_run_id: self.gate.run_config.durable_run_id.as_deref(),
+            effect_class: self.facts.effect_class,
+            declared_effect: self.facts.declared_effect,
             ..PolicyCall::default()
         };
         evaluate_policy(self.gate, self.tool_name, args, self.effect, call).await
+    }
+
+    /// Records a call that was not made: returned unmade, or not made now.
+    async fn not_made(
+        &self,
+        args: &Value,
+        policy_ref: Option<&str>,
+        why: NotMade<'_>,
+    ) -> Result<()> {
+        let Some(mut draft) = self.draft(AuditRecordKind::ToolCall, args) else {
+            return Ok(());
+        };
+        draft = draft.decision(AuditDecision::Denied).outcome(AuditRecordOutcome::NotRun);
+        if let Some(policy_ref) = policy_ref {
+            draft = draft.policy_ref(policy_ref);
+        }
+        if let Some(class) = self.facts.effect_class {
+            draft = draft.ext("effectClass", serde_json::json!(class));
+        }
+        draft = match why {
+            NotMade::Unmade(note) => draft
+                .ext("verdict", Value::String("return_unmade".to_string()))
+                .ext("note", Value::String(note.to_string())),
+            NotMade::NotNow(reason, retry_after) => draft
+                .ext("verdict", Value::String("not_now".to_string()))
+                .ext("reason", Value::String(reason.to_string()))
+                .ext("retryAfterMs", serde_json::json!(retry_after.as_millis() as u64)),
+        };
+        self.gate.record(draft).await
+    }
+
+    /// Records that `standing` approved the call (spec 3.8 §9.3).
+    async fn grant_used(&self, args: &Value, standing: &StandingGrant) -> Result<()> {
+        tracing::info!(
+            tool.name = %self.tool_name,
+            agent.id = %self.gate.acting.agent.id,
+            grant.effect = ?standing.effect,
+            grant.task = standing.task.as_deref().unwrap_or_default(),
+            "a standing grant approved the call"
+        );
+        let Some(draft) = self.draft(AuditRecordKind::Approval, args) else {
+            return Ok(());
+        };
+        self.gate
+            .record(standing_grant_ext(
+                draft
+                    .decision(AuditDecision::Approved)
+                    .ext("source", Value::String(SOURCE_STANDING_GRANT.to_string())),
+                standing,
+            ))
+            .await
+    }
+
+    /// Records that the call's approval window closed at `at` before an approval applied, and
+    /// refuses it (spec 3.8 V-I3).
+    async fn expired(
+        &self,
+        args: &Value,
+        at: DateTime<Utc>,
+        source: &str,
+    ) -> Result<ToolGateOutcome> {
+        let tool_name = self.tool_name;
+        tracing::info!(
+            tool.name = %tool_name,
+            agent.id = %self.gate.acting.agent.id,
+            approval.expires_at = %at,
+            confirmation.source = source,
+            "the approval window closed before an approval; the call is declined"
+        );
+        if let Some(draft) = self.draft(AuditRecordKind::Approval, args) {
+            let mut draft = draft
+                .decision(AuditDecision::Denied)
+                .ext("source", Value::String(source.to_string()))
+                .ext("reason", Value::String("approval_expired".to_string()))
+                .ext("expiresAt", Value::String(at.to_rfc3339()))
+                .ext("approver", Value::String(source.to_string()));
+            if let Some(class) = self.facts.effect_class {
+                draft = draft.ext("effectClass", serde_json::json!(class));
+            }
+            self.gate.record(draft).await?;
+        }
+        self.decision(
+            args,
+            AuditDecision::Denied,
+            Some(POLICY_REF_CONFIRMATION),
+            Some("approval_expired"),
+        )
+        .await?;
+        Ok(ToolGateOutcome::Refuse {
+            reason: format!(
+                "Tool '{tool_name}' was not run: its approval window closed at {}; an approval \
+                 after it is a denial. Call it again if it is still needed.",
+                at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ),
+            confirmation: None,
+        })
     }
 
     /// Records the governed path's decision for the call.
@@ -3239,9 +4187,9 @@ async fn evaluate_policy(
     args: &Value,
     effect: ToolEffect,
     call: PolicyCall<'_>,
-) -> PolicyDecision {
+) -> PolicyVerdict {
     let Some(policy) = gate.run_config.tool_policy.as_ref() else {
-        return PolicyDecision::Allow;
+        return PolicyVerdict::Allow;
     };
     let request = ToolPolicyRequest {
         tool_name: tool_name.to_string(),
@@ -3254,13 +4202,15 @@ async fn evaluate_policy(
         invocation_id: gate.invocation_id.to_string(),
         acting: Some(gate.acting.clone()),
     };
-    policy.evaluate_call(&request, &call).await
+    policy.evaluate_verdict(&request, &call).await
 }
 
 /// What [`resolve_confirmation`] found for a call.
 enum Resolution {
     /// A decision, and the source it came from.
     Decided(ToolApproval, &'static str),
+    /// A live standing grant approves the call.
+    Granted(StandingGrant),
     /// No decision: the call is held for one. Carries the reviewer's escalation, shown with
     /// the held call, when a reviewer escalated it.
     Undecided(Option<String>),
@@ -3279,6 +4229,8 @@ async fn resolve_confirmation(
     request: &ToolConfirmationRequest,
     people_only: bool,
     review: Option<ReviewInput<'_>>,
+    window: Option<DateTime<Utc>>,
+    grant: Option<GrantKey<'_>>,
 ) -> Result<Resolution> {
     let config = gate.run_config;
     let fingerprint = request.fingerprint();
@@ -3303,7 +4255,7 @@ async fn resolve_confirmation(
     // A call a person asked for is answered only by a person's decision (spec 3.3 §7.4
     // rule 5): never by a standing approval of the call or by the handler.
     if !people_only && let Some(approval) = config.tool_approvals.get(&fingerprint) {
-        if approval.is_live(Utc::now()) {
+        if approval.is_live(gate.now()) {
             return Ok(Resolution::Decided(approval.clone(), "fingerprint"));
         }
         tracing::debug!(tool.name = %request.tool_name, "approval for this call has expired");
@@ -3313,6 +4265,14 @@ async fn resolve_confirmation(
         && let Some(approval) = store.take_approval(&gate.scope, &fingerprint).await?
     {
         return Ok(Resolution::Decided(approval, "approval_store"));
+    }
+
+    // A decision for this exact call, above, outranks a grant for its class.
+    if let (Some(store), Some(key)) = (&config.approval_store, grant)
+        && let Some(standing) = store.standing_grant_for(&gate.scope, key.task, key.effect).await?
+        && standing.is_live(gate.now())
+    {
+        return Ok(Resolution::Granted(standing));
     }
 
     let mut escalated = None;
@@ -3329,7 +4289,14 @@ async fn resolve_confirmation(
     let Some(handler) = config.tool_confirmation_handler.as_ref().filter(|_| !people_only) else {
         return Ok(Resolution::Undecided(escalated));
     };
-    let timeout = config.tool_confirmation_timeout;
+    // The approval window bounds the wait: a handler that has not answered when it closes
+    // has let it close, which is a denial (spec 3.8 V-I3).
+    let window_left = window.map(|at| (at - gate.now()).to_std().unwrap_or(Duration::ZERO));
+    let window_bound = window_left.is_some_and(|left| left < config.tool_confirmation_timeout);
+    let timeout = match window_left {
+        Some(left) if window_bound => left,
+        _ => config.tool_confirmation_timeout,
+    };
     let decide = tokio::time::timeout(timeout, handler.decide_approval(request));
     let abandoned = async {
         if let Some(mut abandon) = gate.abandon.clone()
@@ -3365,6 +4332,13 @@ async fn resolve_confirmation(
         && let Err(refusal) = config.check_governance()
     {
         return Ok(Resolution::Refused(refusal));
+    }
+    if decided.is_err() && window_bound {
+        tracing::info!(
+            tool.name = %request.tool_name,
+            "the approval window closed while the confirmation handler decided; declining the call"
+        );
+        return Ok(Resolution::Decided(ToolApproval::deny(), SOURCE_EXPIRED));
     }
     // Nothing is decided by silence where a later decision can be read back (spec 3.3 §7.3).
     if decided.is_err()
@@ -3505,6 +4479,7 @@ async fn review_held_call(
         review.verdict = verdict.label(),
         "a reviewer decided a held call"
     );
+    let facts = CallFacts::default();
     let audited = AuditedCall {
         gate,
         tool_name: &request.tool_name,
@@ -3512,6 +4487,7 @@ async fn review_held_call(
         effect: input.effect,
         origin: request.origin.as_ref(),
         evidence: &request.evidence,
+        facts: &facts,
     };
     if let (Some(trail), Some(draft)) =
         (&config.audit, audited.draft(AuditRecordKind::Approval, &request.args))
@@ -3800,15 +4776,56 @@ fn scan_all_held_calls(events: &[Event]) -> Vec<ScannedHold> {
     held
 }
 
+/// The calls in `events` whose latest answer is a [`PendingToolResult`](crate::PendingToolResult),
+/// as the timestamp of the earliest event that issued or answered each one.
+///
+/// Events a compaction already covers are skipped: their call is gone from the history.
+fn pending_async_call_times(events: &[Event]) -> Vec<DateTime<Utc>> {
+    let boundary = events
+        .iter()
+        .rev()
+        .find_map(|event| event.actions.compaction.as_ref().map(|c| c.end_timestamp));
+    let mut issued = HashMap::<&str, DateTime<Utc>>::new();
+    // The latest answer to each call: whether it is pending, and when it was answered.
+    let mut latest = HashMap::<&str, (bool, DateTime<Utc>)>::new();
+    for event in events {
+        if event.llm_response.partial
+            || event.actions.compaction.is_some()
+            || boundary.is_some_and(|end| event.timestamp <= end)
+        {
+            continue;
+        }
+        for part in event.llm_response.content.iter().flat_map(|content| content.parts.iter()) {
+            match part {
+                Part::FunctionCall { id: Some(id), .. } => {
+                    issued.entry(id.as_str()).or_insert(event.timestamp);
+                }
+                Part::FunctionResponse { id: Some(id), .. } => {
+                    let pending = crate::PendingToolResult::from_part(part).is_some();
+                    latest.insert(id.as_str(), (pending, event.timestamp));
+                }
+                _ => {}
+            }
+        }
+    }
+    latest
+        .into_iter()
+        .filter(|(_, (pending, _))| *pending)
+        .map(|(id, (_, answered))| issued.get(id).map_or(answered, |at| answered.min(*at)))
+        .collect()
+}
+
 /// Returns how many leading events of `events`, at most `end`, a compaction may cover
-/// without hiding a call still held for confirmation.
+/// without hiding a call still held for confirmation or still running.
 ///
 /// A compaction hides every event up to its end timestamp, and an agent finds held
 /// calls only among the events a compaction left visible, so compacting a held call
-/// would leave its approval with nothing to resume. The limit therefore stops before
-/// the first event that is not older than the earliest event that issued a held call,
-/// by any agent on any branch. The runner applies it to session compaction,
-/// intra-invocation compaction and context compaction alike.
+/// would leave its approval with nothing to resume. A long-running call whose latest
+/// answer is a [`PendingToolResult`](crate::PendingToolResult) counts as held too: its
+/// late result arrives under the call's ID and needs the call in the history. The limit
+/// therefore stops before the first event that is not older than the earliest event that
+/// issued a held or pending call, by any agent on any branch. The runner applies it to
+/// session compaction, intra-invocation compaction and context compaction alike.
 ///
 /// # Example
 ///
@@ -3851,6 +4868,7 @@ pub fn held_call_compaction_limit(events: &[Event], end: usize) -> usize {
     let earliest = scan_all_held_calls(events)
         .iter()
         .map(|hold| events[hold.issued_at].timestamp.min(events[hold.held_at].timestamp))
+        .chain(pending_async_call_times(events))
         .min();
     match earliest {
         Some(from) => events[..end].iter().position(|event| event.timestamp >= from).unwrap_or(end),
@@ -4320,11 +5338,15 @@ impl BuiltinToolGovernor {
             ..PolicyCall::default()
         };
         let approval_reason = match evaluate_policy(gate, name, &args, effect, call).await {
-            PolicyDecision::Allow => return Ok(None),
-            PolicyDecision::Deny { reason } => {
+            PolicyVerdict::Allow => return Ok(None),
+            // A provider-executed tool cannot be asked about again or returned unmade per
+            // call, so it is withheld.
+            PolicyVerdict::Deny { reason }
+            | PolicyVerdict::NotNow { reason, .. }
+            | PolicyVerdict::ReturnUnmade { note: reason } => {
                 return Ok(Some((BuiltinToolWithholding::PolicyDenied, reason)));
             }
-            PolicyDecision::RequireApproval { reason } => reason,
+            PolicyVerdict::RequireApproval { reason, .. } => reason,
         };
         let config = gate.run_config;
         let request = ToolConfirmationRequest::new(name, args)
@@ -4368,8 +5390,8 @@ impl BuiltinToolGovernor {
 mod tests {
     use super::*;
     use crate::{
-        ActingContext, AgentPrincipal, ApprovalService, DeclarativePolicy, PolicyRule,
-        ToolConfirmationHandler,
+        ActingContext, AgentPrincipal, ApprovalService, DeclarativePolicy, PolicyDecision,
+        PolicyRule, ToolConfirmationHandler,
     };
     use serde_json::json;
 
@@ -6054,6 +7076,45 @@ mod tests {
     }
 
     #[test]
+    fn compaction_stops_before_a_pending_async_call_until_its_late_result() {
+        let pending = crate::PendingToolResult::new("c9", "render", "task-1");
+        let mut events = timed(vec![
+            event("user", "inv-0", vec![Part::Text { text: "render it".into() }]),
+            event("ops", "inv-0", vec![function_call("render", json!({}), "c9")]),
+            event("ops", "inv-0", vec![pending.to_part()]),
+            event("ops", "inv-0", vec![Part::Text { text: "rendering".into() }]),
+            event("user", "inv-1", vec![Part::Text { text: "thanks".into() }]),
+        ]);
+        assert_eq!(held_call_compaction_limit(&events, events.len()), 1);
+        assert_eq!(held_call_compaction_limit(&events, 0), 0, "never past the requested end");
+
+        // The late result answers the call, so nothing holds compaction back.
+        events.push(event("user", "inv-2", vec![pending.complete(json!({ "url": "u" }))]));
+        let events = timed(events);
+        assert_eq!(held_call_compaction_limit(&events, events.len()), events.len());
+    }
+
+    #[test]
+    fn a_pending_call_a_compaction_already_covers_holds_nothing_back() {
+        let pending = crate::PendingToolResult::new("c9", "render", "task-1");
+        let mut events = timed(vec![
+            event("ops", "inv-0", vec![function_call("render", json!({}), "c9")]),
+            event("ops", "inv-0", vec![pending.to_part()]),
+            event("user", "inv-1", vec![Part::Text { text: "next".into() }]),
+            event("ops", "inv-1", vec![Part::Text { text: "ok".into() }]),
+        ]);
+        let mut compaction = Event::new("inv-1");
+        compaction.timestamp = events[3].timestamp + chrono::Duration::milliseconds(1);
+        compaction.actions.compaction = Some(crate::EventCompaction {
+            start_timestamp: events[0].timestamp,
+            end_timestamp: events[1].timestamp,
+            compacted_content: Content::new("model").with_text("summary"),
+        });
+        events.push(compaction);
+        assert_eq!(held_call_compaction_limit(&events, events.len()), events.len());
+    }
+
+    #[test]
     fn compaction_limit_counts_holds_of_every_agent_and_branch() {
         let mut left = held_run();
         for event in &mut left {
@@ -7063,5 +8124,563 @@ mod tests {
         assert_eq!(records.len(), 1, "{records:?}");
         assert_eq!(records[0].decision, Some(AuditDecision::ApprovalRequired));
         assert_eq!(records[0].policy_ref.as_deref(), Some(POLICY_REF_REQUESTED));
+    }
+
+    /// A policy that answers every call with one verdict, counting how often it is asked
+    /// and keeping the classes it saw.
+    #[derive(Debug)]
+    struct Verdicts {
+        answers: std::sync::Mutex<Vec<PolicyVerdict>>,
+        asked: std::sync::atomic::AtomicUsize,
+        classes: std::sync::Mutex<Vec<(Option<crate::EffectClass>, Option<crate::EffectClass>)>>,
+    }
+
+    impl Verdicts {
+        /// Answers with `answers` in order, then with the last one.
+        fn new(answers: impl IntoIterator<Item = PolicyVerdict>) -> Self {
+            let mut answers: Vec<_> = answers.into_iter().collect();
+            answers.reverse();
+            Self {
+                answers: std::sync::Mutex::new(answers),
+                asked: std::sync::atomic::AtomicUsize::new(0),
+                classes: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn asked(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl crate::ToolPolicy for Verdicts {
+        async fn evaluate(&self, _request: &ToolPolicyRequest) -> PolicyDecision {
+            PolicyDecision::deny("evaluate_verdict was not used")
+        }
+
+        async fn evaluate_verdict(
+            &self,
+            _request: &ToolPolicyRequest,
+            call: &PolicyCall<'_>,
+        ) -> PolicyVerdict {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            self.classes.lock().unwrap().push((call.effect_class, call.declared_effect));
+            let mut answers = self.answers.lock().unwrap();
+            if answers.len() > 1 { answers.pop().unwrap() } else { answers[0].clone() }
+        }
+    }
+
+    fn window_start() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-12-20T09:00:00Z").unwrap().with_timezone(&Utc)
+    }
+
+    /// Spec 3.8 V-I3: an approval past the policy's `expires_at` is a denial, on a fake clock;
+    /// the same approval before it runs the call.
+    #[tokio::test]
+    async fn an_approval_after_the_window_closes_is_a_denial() {
+        let closes = window_start() + chrono::Duration::minutes(5);
+        let policy = Arc::new(Verdicts::new([PolicyVerdict::require_approval("money moves")
+            .expires_at(closes)
+            .with_anchor("card-1")]));
+        let store = Arc::new(InMemoryApprovalStore::new());
+        let config =
+            RunConfig::builder().tool_policy(policy.clone()).approval_store(store.clone()).build();
+        let clock = crate::ManualClock::new(window_start());
+        let gate = gate(&config).with_clock(&clock);
+        let scope = ApprovalScope::new("app", "user", "session");
+        let origin = ToolOrigin::new("static", &json!({ "name": "pay" }), None);
+        let pay = |id: &str, cents: u64| {
+            let mut call = GovernedCall::new("pay", id, json!({ "cents": cents }));
+            call.origin = Some(origin.clone());
+            call
+        };
+
+        // Held with its window and anchor; the reason names when it closes.
+        let ToolGateOutcome::Pending { request, reason, expires_at, anchor } =
+            authorize_tool_call_outcome(&gate, pay("c1", 500), CallFacts::default()).await.unwrap()
+        else {
+            panic!("the call waits for a person");
+        };
+        assert_eq!((expires_at, anchor.as_deref()), (Some(closes), Some("card-1")));
+        assert!(
+            reason.ends_with(
+                "(approve it before 2026-12-20T09:05:00Z; after that the call is declined)"
+            ),
+            "{reason}"
+        );
+
+        // Approved in time: the resumed call runs.
+        store.decide(&scope, &request.fingerprint(), ToolApproval::approve()).await.unwrap();
+        clock.advance(Duration::from_secs(4 * 60));
+        let resumed = pay("c1", 500).resuming(request);
+        assert_eq!(
+            authorize_tool_call_outcome(&gate, resumed, CallFacts::default()).await.unwrap(),
+            ToolGateOutcome::Execute {
+                args: json!({ "cents": 500 }),
+                confirmation: Some(ToolConfirmationDecision::Approve),
+            }
+        );
+
+        // Approved, but resumed after the window: refused, and the approval is spent.
+        clock.set(window_start());
+        let ToolGateOutcome::Pending { request, .. } =
+            authorize_tool_call_outcome(&gate, pay("c2", 900), CallFacts::default()).await.unwrap()
+        else {
+            panic!("the call waits for a person");
+        };
+        store.decide(&scope, &request.fingerprint(), ToolApproval::approve()).await.unwrap();
+        clock.advance(Duration::from_secs(5 * 60));
+        let resumed = pay("c2", 900).resuming(request.clone());
+        let ToolGateOutcome::Refuse { reason, confirmation: None } =
+            authorize_tool_call_outcome(&gate, resumed, CallFacts::default()).await.unwrap()
+        else {
+            panic!("an approval at the window's close is a denial");
+        };
+        assert!(reason.contains("approval window closed at 2026-12-20T09:05:00Z"), "{reason}");
+        assert!(!store.has_decision(&scope, &request.fingerprint()).await.unwrap());
+        assert!(store.pending(&scope).await.unwrap().is_empty());
+
+        // Through `authorize_tool_call` the window holds as well.
+        let ToolAuthorization::Refuse { .. } =
+            authorize_tool_call(&gate, pay("c3", 100).requiring_confirmation(true)).await.unwrap()
+        else {
+            panic!("a call held after its window closed is refused");
+        };
+    }
+
+    /// A handler bounded by the window: one that approves after the window closed, and one
+    /// that has not answered when it closes, decline the call, even where an approval store
+    /// could have held it (spec 3.8 V-I3: silence never approves).
+    #[tokio::test(start_paused = true)]
+    async fn a_handler_that_misses_the_window_declines_the_call() {
+        #[derive(Debug)]
+        struct ApprovesLate(Arc<crate::ManualClock>);
+
+        #[async_trait]
+        impl ToolConfirmationHandler for ApprovesLate {
+            async fn decide(
+                &self,
+                _request: &ToolConfirmationRequest,
+            ) -> Result<ToolConfirmationDecision> {
+                self.0.advance(Duration::from_secs(120));
+                Ok(ToolConfirmationDecision::Approve)
+            }
+        }
+
+        let closes = window_start() + chrono::Duration::minutes(1);
+        let policy =
+            Arc::new(Verdicts::new(
+                [PolicyVerdict::require_approval("deletes").expires_at(closes)],
+            ));
+        let clock = Arc::new(crate::ManualClock::new(window_start()));
+        let late = RunConfig::builder()
+            .tool_policy(policy.clone())
+            .tool_confirmation_handler(Arc::new(ApprovesLate(clock.clone())))
+            .build();
+        let call = || GovernedCall::new("rm", "c1", json!({ "path": "a" }));
+        let outcome = authorize_tool_call_outcome(
+            &gate(&late).with_clock(clock.as_ref()),
+            call(),
+            CallFacts::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(&outcome, ToolGateOutcome::Refuse { reason, .. } if reason.contains("approval window closed")),
+            "{outcome:?}"
+        );
+
+        clock.set(window_start());
+        let store = Arc::new(InMemoryApprovalStore::new());
+        let silent = RunConfig::builder()
+            .tool_policy(policy)
+            .tool_confirmation_handler(Arc::new(NeverDecides))
+            .approval_store(store.clone())
+            .build();
+        let started = tokio::time::Instant::now();
+        let outcome = authorize_tool_call_outcome(
+            &gate(&silent).with_clock(clock.as_ref()),
+            call(),
+            CallFacts::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(&outcome, ToolGateOutcome::Refuse { reason, .. } if reason.contains("approval window closed")),
+            "{outcome:?}"
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(60), "the window bounded the wait");
+        let scope = ApprovalScope::new("app", "user", "session");
+        assert!(store.pending(&scope).await.unwrap().is_empty(), "nothing waits on silence");
+    }
+
+    /// A call returned unmade by the policy is never run and its note is the outcome;
+    /// through `authorize_tool_call` it is a refusal with the note (spec 3.8 §7.11).
+    #[tokio::test]
+    async fn a_call_returned_unmade_is_not_made() {
+        let policy = Arc::new(Verdicts::new([PolicyVerdict::return_unmade("no force pushes")]));
+        let config = RunConfig::builder().tool_policy(policy).build();
+        let call = || GovernedCall::new("push", "c1", json!({ "force": true }));
+        assert_eq!(
+            authorize_tool_call_outcome(&gate(&config), call(), CallFacts::default())
+                .await
+                .unwrap(),
+            ToolGateOutcome::ReturnUnmade { note: "no force pushes".into() }
+        );
+        assert_eq!(
+            authorize_tool_call(&gate(&config), call()).await.unwrap(),
+            ToolAuthorization::Refuse { reason: "no force pushes".into(), confirmation: None }
+        );
+    }
+
+    /// A resumed call the policy now returns unmade spends the decision recorded for it.
+    #[tokio::test]
+    async fn a_resumed_call_returned_unmade_spends_its_decision() {
+        let policy = Arc::new(Verdicts::new([
+            PolicyVerdict::require_approval("pushes"),
+            PolicyVerdict::return_unmade("the branch is frozen"),
+        ]));
+        let store = Arc::new(InMemoryApprovalStore::new());
+        let config = RunConfig::builder().tool_policy(policy).approval_store(store.clone()).build();
+        let scope = ApprovalScope::new("app", "user", "session");
+        let origin = ToolOrigin::new("static", &json!({ "name": "push" }), None);
+        let call = || {
+            let mut call = GovernedCall::new("push", "c1", json!({}));
+            call.origin = Some(origin.clone());
+            call
+        };
+        let ToolGateOutcome::Pending { request, .. } =
+            authorize_tool_call_outcome(&gate(&config), call(), CallFacts::default())
+                .await
+                .unwrap()
+        else {
+            panic!("the call waits for a person");
+        };
+        store.decide(&scope, &request.fingerprint(), ToolApproval::approve()).await.unwrap();
+        let outcome = authorize_tool_call_outcome(
+            &gate(&config),
+            call().resuming(request.clone()),
+            CallFacts::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, ToolGateOutcome::ReturnUnmade { note: "the branch is frozen".into() });
+        assert!(!store.has_decision(&scope, &request.fingerprint()).await.unwrap());
+    }
+
+    /// `NotNow` is asked again without a model call until the policy lets the call run, and
+    /// gives up after `NOT_NOW_RETRIES` waits.
+    #[tokio::test(start_paused = true)]
+    async fn not_now_asks_again_and_then_gives_up() {
+        let later = PolicyVerdict::not_now(Duration::from_secs(2), "the user is typing");
+        let policy = Arc::new(Verdicts::new([later.clone(), later.clone(), PolicyVerdict::Allow]));
+        let config = RunConfig::builder().tool_policy(policy.clone()).build();
+        let call = || GovernedCall::new("speak", "c1", json!({}));
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            authorize_tool_call_outcome(&gate(&config), call(), CallFacts::default())
+                .await
+                .unwrap(),
+            ToolGateOutcome::Execute { args: json!({}), confirmation: None }
+        );
+        assert_eq!((policy.asked(), started.elapsed()), (3, Duration::from_secs(4)));
+
+        let policy = Arc::new(Verdicts::new([later]));
+        let config = RunConfig::builder().tool_policy(policy.clone()).build();
+        let outcome = authorize_tool_call_outcome(&gate(&config), call(), CallFacts::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            ToolGateOutcome::NotNow {
+                reason: "Tool 'speak' was not run now: the user is typing. Call it again later \
+                         if it is still needed."
+                    .into(),
+                retry_after: Duration::from_secs(2),
+            }
+        );
+        assert_eq!(policy.asked() as u32, NOT_NOW_RETRIES + 1);
+    }
+
+    /// A freeze ends a `NotNow` wait: the next pass meets the kill switch.
+    #[tokio::test(start_paused = true)]
+    async fn a_freeze_ends_a_not_now_wait() {
+        let policy =
+            Arc::new(Verdicts::new([PolicyVerdict::not_now(Duration::from_secs(30), "busy")]));
+        let control = GovernanceControl::new();
+        let config =
+            RunConfig::builder().tool_policy(policy.clone()).governance(control.clone()).build();
+        let freeze = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            control.freeze("incident");
+        };
+        let gate = gate(&config);
+        let (outcome, ()) = tokio::join!(
+            authorize_tool_call_outcome(
+                &gate,
+                GovernedCall::new("speak", "c1", json!({})),
+                CallFacts::default()
+            ),
+            freeze
+        );
+        assert_eq!(outcome.unwrap_err().code, GOVERNANCE_FROZEN_CODE);
+        assert_eq!(policy.asked(), 1);
+    }
+
+    /// The call's classes reach the policy, and a call its tool returns unmade is answered
+    /// before the policy is asked (spec 3.8 V-I2, V-I10).
+    #[tokio::test]
+    async fn call_facts_reach_the_policy_and_an_unmade_call_skips_it() {
+        let policy = Arc::new(Verdicts::new([PolicyVerdict::Allow]));
+        let config = RunConfig::builder().tool_policy(policy.clone()).build();
+        let facts = CallFacts::default()
+            .with_effect_class(crate::EffectClass::WriteLocal)
+            .with_declared_effect(Some(crate::EffectClass::Financial));
+        let call = || GovernedCall::new("pay", "c1", json!({}));
+        authorize_tool_call_outcome(&gate(&config), call(), facts.clone()).await.unwrap();
+        assert_eq!(
+            policy.classes.lock().unwrap().clone(),
+            [(Some(crate::EffectClass::WriteLocal), Some(crate::EffectClass::Financial))]
+        );
+
+        let outcome =
+            authorize_tool_call_outcome(&gate(&config), call(), facts.unmade("set by a person"))
+                .await
+                .unwrap();
+        assert_eq!(outcome, ToolGateOutcome::ReturnUnmade { note: "set by a person".into() });
+        assert_eq!(policy.asked(), 1, "the policy was not asked about the unmade call");
+
+        // With no facts, as `authorize_tool_call` passes, the policy sees no class.
+        authorize_tool_call(&gate(&config), call()).await.unwrap();
+        assert_eq!(policy.classes.lock().unwrap().last().copied(), Some((None, None)));
+    }
+
+    /// A policy that holds every call, with a session store holding a standing grant of
+    /// `write_local` for task `tidy` that closes an hour after `window_start`.
+    async fn granted(store: &Arc<InMemoryApprovalStore>) -> StandingGrant {
+        let grant = StandingGrant::new(
+            ApprovalScope::new("app", "user", "session"),
+            crate::EffectClass::WriteLocal,
+        )
+        .for_task("tidy")
+        .expires_at(window_start() + chrono::Duration::hours(1))
+        .granted_by(crate::principal::SubjectRef::human("ana"));
+        store.grant_standing(grant.clone()).await.unwrap();
+        grant
+    }
+
+    fn facts(class: crate::EffectClass) -> CallFacts {
+        CallFacts::default().with_effect_class(class)
+    }
+
+    /// Spec 3.8 §7.11: a standing grant answers a held call of exactly its class, in its task,
+    /// while it is live; never another class or task, a never-auto-allowed declaration, a call
+    /// a person asked for, a call with no known class, or a lapsed grant.
+    #[tokio::test]
+    async fn a_standing_grant_approves_its_class_in_its_task_only() {
+        let store = Arc::new(InMemoryApprovalStore::new());
+        granted(&store).await;
+        let recorder = crate::audit_log::InMemoryAuditRecorder::new();
+        let config = RunConfig::builder()
+            .tool_policy(Arc::new(Verdicts::new([PolicyVerdict::require_approval("asks")])))
+            .approval_store(store.clone())
+            .audit(AuditTrail::new(Arc::new(recorder.clone())))
+            .task("tidy")
+            .build();
+        let clock = crate::ManualClock::new(window_start());
+        let tidy = gate(&config).with_clock(&clock);
+        let call = || GovernedCall::new("move_file", "c1", json!({ "to": "archive" }));
+        async fn outcome(
+            gate: &ToolGate<'_>,
+            call: GovernedCall,
+            facts: CallFacts,
+        ) -> ToolGateOutcome {
+            authorize_tool_call_outcome(gate, call, facts).await.unwrap()
+        }
+
+        assert_eq!(
+            outcome(&tidy, call(), facts(crate::EffectClass::WriteLocal)).await,
+            ToolGateOutcome::Execute {
+                args: json!({ "to": "archive" }),
+                confirmation: Some(ToolConfirmationDecision::Approve),
+            }
+        );
+        let records = recorder.records();
+        let used = records
+            .iter()
+            .find(|record| record.ext.get("source") == Some(&json!("standing_grant")))
+            .expect("the grant's use is recorded");
+        assert_eq!(
+            (&used.ext["task"], &used.ext["effectClass"], &used.ext["approver"]["id"]),
+            (&json!("tidy"), &json!("write_local"), &json!("ana"))
+        );
+
+        let held = |outcome: ToolGateOutcome| matches!(outcome, ToolGateOutcome::Pending { .. });
+        assert!(held(outcome(&tidy, call(), facts(crate::EffectClass::Delete)).await));
+        let declared = facts(crate::EffectClass::WriteLocal)
+            .with_declared_effect(Some(crate::EffectClass::Financial));
+        assert!(held(outcome(&tidy, call(), declared).await));
+        let other = gate(&config).with_clock(&clock).with_task("other");
+        assert!(held(outcome(&other, call(), facts(crate::EffectClass::WriteLocal)).await));
+        assert!(held(
+            outcome(&tidy, call().requested(true), facts(crate::EffectClass::WriteLocal)).await
+        ));
+        assert!(held(outcome(&tidy, call(), CallFacts::default()).await));
+        clock.advance(Duration::from_secs(60 * 60));
+        assert!(held(outcome(&tidy, call(), facts(crate::EffectClass::WriteLocal)).await));
+    }
+
+    /// A grant is recorded before it is stored, and a never-auto-allowed class is refused.
+    #[tokio::test]
+    async fn recording_a_standing_grant_audits_it_and_refuses_a_payment() {
+        let store = Arc::new(InMemoryApprovalStore::new());
+        let recorder = crate::audit_log::InMemoryAuditRecorder::new();
+        let config = RunConfig::builder()
+            .approval_store(store.clone())
+            .audit(AuditTrail::new(Arc::new(recorder.clone())))
+            .build();
+        let scope = ApprovalScope::new("app", "user", "session");
+        let grant = StandingGrant::new(scope.clone(), crate::EffectClass::WriteLocal);
+        record_standing_grant(&gate(&config), grant.clone()).await.unwrap();
+        assert_eq!(
+            store.standing_grant_for(&scope, None, crate::EffectClass::WriteLocal).await.unwrap(),
+            Some(grant)
+        );
+        let records = recorder.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].action, "approval.standing_grant");
+
+        let pay = StandingGrant::new(scope.clone(), crate::EffectClass::Financial);
+        let refused = record_standing_grant(&gate(&config), pay).await.unwrap_err();
+        assert_eq!(refused.code, "approval.grant_refused");
+        assert_eq!(
+            store.standing_grant_for(&scope, None, crate::EffectClass::Financial).await.unwrap(),
+            None
+        );
+    }
+
+    /// A store that implements only the required methods holds no grants.
+    #[tokio::test]
+    async fn a_store_without_grants_answers_no_call_by_one() {
+        #[derive(Debug, Default)]
+        struct Plain(InMemoryApprovalStore);
+
+        #[async_trait]
+        impl ApprovalStore for Plain {
+            async fn record_pending(
+                &self,
+                scope: &ApprovalScope,
+                request: &ToolConfirmationRequest,
+            ) -> Result<()> {
+                self.0.record_pending(scope, request).await
+            }
+            async fn pending(&self, scope: &ApprovalScope) -> Result<Vec<PendingApproval>> {
+                self.0.pending(scope).await
+            }
+            async fn decide(
+                &self,
+                scope: &ApprovalScope,
+                fingerprint: &str,
+                approval: ToolApproval,
+            ) -> Result<()> {
+                self.0.decide(scope, fingerprint, approval).await
+            }
+            async fn take_decision(
+                &self,
+                scope: &ApprovalScope,
+                fingerprint: &str,
+            ) -> Result<Option<ToolConfirmationDecision>> {
+                self.0.take_decision(scope, fingerprint).await
+            }
+        }
+
+        let store = Arc::new(Plain::default());
+        let scope = ApprovalScope::new("app", "user", "session");
+        let grant = StandingGrant::new(scope.clone(), crate::EffectClass::WriteLocal);
+        assert_eq!(
+            store.grant_standing(grant).await.unwrap_err().code,
+            "approval.store_unsupported"
+        );
+        assert_eq!(
+            store.standing_grant_for(&scope, None, crate::EffectClass::WriteLocal).await.unwrap(),
+            None
+        );
+    }
+
+    /// Spec 3.8 §7.11, two tasks: pausing one holds its next call while the other's proceed;
+    /// resuming it lets the held call go on.
+    #[tokio::test(start_paused = true)]
+    async fn pausing_a_task_holds_its_next_call_while_another_task_proceeds() {
+        let control = GovernanceControl::new();
+        let config =
+            |task: &str| RunConfig::builder().governance(control.clone()).task(task).build();
+        let (first, second) = (config("first"), config("second"));
+        control.pause_task("first", "the user stepped in");
+        let call = || GovernedCall::new("speak", "c1", json!({}));
+
+        let first_gate = gate(&first);
+        let held = authorize_tool_call_outcome(&first_gate, call(), CallFacts::default());
+        tokio::pin!(held);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(60), &mut held).await.is_err(),
+            "the paused task's call waits"
+        );
+        assert_eq!(
+            authorize_tool_call_outcome(&gate(&second), call(), CallFacts::default())
+                .await
+                .unwrap(),
+            ToolGateOutcome::Execute { args: json!({}), confirmation: None },
+            "the other task's call proceeds"
+        );
+
+        control.resume_task("first");
+        assert_eq!(
+            held.await.unwrap(),
+            ToolGateOutcome::Execute { args: json!({}), confirmation: None }
+        );
+        assert!(!control.is_frozen(), "a pause is not a freeze");
+    }
+
+    /// A freeze ends a paused task's hold with the kill switch's error.
+    #[tokio::test(start_paused = true)]
+    async fn a_freeze_ends_the_hold_of_a_paused_task() {
+        let control = GovernanceControl::new();
+        let config = RunConfig::builder().governance(control.clone()).task("first").build();
+        control.pause_task("first", "stepped in");
+        let gate = gate(&config);
+        let freeze = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            control.freeze("incident");
+        };
+        let (outcome, ()) = tokio::join!(
+            authorize_tool_call_outcome(
+                &gate,
+                GovernedCall::new("speak", "c1", json!({})),
+                CallFacts::default()
+            ),
+            freeze
+        );
+        assert_eq!(outcome.unwrap_err().code, GOVERNANCE_FROZEN_CODE);
+    }
+
+    /// A task's state in a mirrored store pauses the task and freezes nothing.
+    #[tokio::test]
+    async fn a_mirrored_task_state_pauses_the_task() {
+        let store = Arc::new(crate::InMemoryGovernanceStateStore::new());
+        let task = GovernanceScope::Task("first".into());
+        let control = GovernanceControl::mirrored(
+            store.clone(),
+            GovernanceMirrorConfig::default().with_scopes([GovernanceScope::Org, task.clone()]),
+        );
+        store.set(task, 0, true, Some("review".into()), None).await.unwrap();
+        control.refresh().await.unwrap();
+        assert!(control.is_task_paused("first"));
+        assert!(!control.is_task_paused("second"));
+        assert!(!control.is_frozen());
+        control.resume_task("first");
+        assert!(
+            control.is_task_paused("first"),
+            "a replicated pause stays until the store lifts it"
+        );
     }
 }

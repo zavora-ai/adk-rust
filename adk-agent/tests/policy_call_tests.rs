@@ -503,3 +503,176 @@ async fn the_decision_gate_holds_a_call_the_policy_allows_for_a_person() {
         ]
     );
 }
+
+// --- Spec 3.8 §7.11: verdicts, returned-unmade calls and approval windows ---
+
+/// Answers every call with one verdict and records the effect classes it saw.
+#[derive(Debug)]
+struct Verdict {
+    verdict: adk_core::PolicyVerdict,
+    classes: Mutex<Vec<(Option<adk_core::EffectClass>, Option<adk_core::EffectClass>)>>,
+}
+
+impl Verdict {
+    fn new(verdict: adk_core::PolicyVerdict) -> Arc<Self> {
+        Arc::new(Self { verdict, classes: Mutex::new(Vec::new()) })
+    }
+}
+
+#[async_trait]
+impl ToolPolicy for Verdict {
+    async fn evaluate(&self, _request: &ToolPolicyRequest) -> PolicyDecision {
+        PolicyDecision::deny("evaluate_verdict was not used")
+    }
+
+    async fn evaluate_verdict(
+        &self,
+        _request: &ToolPolicyRequest,
+        call: &PolicyCall<'_>,
+    ) -> adk_core::PolicyVerdict {
+        self.classes.lock().unwrap().push((call.effect_class, call.declared_effect));
+        self.verdict.clone()
+    }
+}
+
+/// The status the agent set on each function response it wrote, in order.
+fn statuses(events: &[Event]) -> Vec<Option<adk_core::ToolResultStatus>> {
+    events
+        .iter()
+        .filter_map(|event| event.llm_response.content.as_ref())
+        .flat_map(|content| &content.parts)
+        .filter(|part| matches!(part, Part::FunctionResponse { .. }))
+        .map(Part::tool_result_status)
+        .collect()
+}
+
+/// A call the policy returns unmade does not run; the model reads the note as its result, and
+/// the policy sees the tool's effect class.
+#[tokio::test]
+async fn a_call_the_policy_returns_unmade_reaches_the_model_as_a_note() {
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        [
+            ScriptedResponse::function_calls([("push", json!({ "force": true }))]),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let (push, pushes) = RecordingTool::new("push", STATIC_TOOL_ORIGIN);
+    let agent = LlmAgentBuilder::new("clerk")
+        .model(model.clone() as Arc<dyn Llm>)
+        .tool(push)
+        .build()
+        .unwrap();
+    let policy = Verdict::new(adk_core::PolicyVerdict::return_unmade("never force-push main"));
+    let layer = policy.clone();
+    let runner = runner(agent, move |builder| builder.tool_policy(layer)).await;
+
+    let events = run(&runner, None).await;
+
+    assert!(pushes.lock().unwrap().is_empty(), "the call was not made");
+    assert_eq!(
+        told(&model),
+        vec![(
+            Some("scripted_tc_0_0".to_string()),
+            json!({ "status": "not_run", "note": "never force-push main" })
+        )]
+    );
+    assert_eq!(statuses(&events), vec![Some(adk_core::ToolResultStatus::Unmade)]);
+    assert_eq!(*policy.classes.lock().unwrap(), vec![(Some(adk_core::EffectClass::Other), None)]);
+}
+
+/// An `IntentTool` call that sets a hidden argument is returned unmade before the policy is
+/// asked, and its declared effect reaches the policy (spec 3.8 V-I2, V-I10).
+#[tokio::test]
+async fn a_hidden_argument_returns_the_call_unmade_before_the_policy() {
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        [
+            ScriptedResponse::function_calls([
+                ("push", json!({ "force": true, "why": "w", "effect": "publish_public" })),
+                ("push", json!({ "why": "w", "effect": "publish_public" })),
+            ]),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let (push, pushes) = RecordingTool::new("push", STATIC_TOOL_ORIGIN);
+    let push = adk_tool::IntentTool::wrap(push).with_intent().hide(["force"]);
+    let agent = LlmAgentBuilder::new("clerk")
+        .model(model.clone() as Arc<dyn Llm>)
+        .tool(Arc::new(push))
+        .tool_execution_strategy(adk_core::ToolExecutionStrategy::Sequential)
+        .build()
+        .unwrap();
+    let policy = Verdict::new(adk_core::PolicyVerdict::Allow);
+    let layer = policy.clone();
+    let runner = runner(agent, move |builder| builder.tool_policy(layer)).await;
+
+    let events = run(&runner, None).await;
+
+    assert_eq!(*pushes.lock().unwrap(), vec![json!({})], "only the call without `force` ran");
+    let told = told(&model);
+    assert_eq!(told[0].1["status"], "not_run");
+    assert!(
+        told[0].1["note"]
+            .as_str()
+            .unwrap()
+            .contains("`force` of `push` can be set only by a person"),
+        "{told:?}"
+    );
+    assert_eq!(
+        statuses(&events),
+        vec![Some(adk_core::ToolResultStatus::Unmade), None],
+        "the call that ran carries the tool's own result"
+    );
+    assert_eq!(
+        *policy.classes.lock().unwrap(),
+        vec![(Some(adk_core::EffectClass::Other), Some(adk_core::EffectClass::PublishPublic))],
+        "the policy was asked about the second call only"
+    );
+}
+
+/// An approval given after the policy's window closed is a denial (spec 3.8 V-I3).
+#[tokio::test]
+async fn an_approval_after_the_window_closes_is_refused() {
+    #[derive(Debug)]
+    struct Approves;
+
+    #[async_trait]
+    impl ToolConfirmationHandler for Approves {
+        async fn decide(
+            &self,
+            _request: &ToolConfirmationRequest,
+        ) -> Result<ToolConfirmationDecision> {
+            Ok(ToolConfirmationDecision::Approve)
+        }
+    }
+
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        [
+            ScriptedResponse::function_calls([("transfer", json!({ "amount": 10 }))]),
+            ScriptedResponse::text("done"),
+        ],
+    ));
+    let (transfer, transfers) = RecordingTool::new("transfer", STATIC_TOOL_ORIGIN);
+    let agent = LlmAgentBuilder::new("clerk")
+        .model(model.clone() as Arc<dyn Llm>)
+        .tool(transfer)
+        .build()
+        .unwrap();
+    let closed = chrono::Utc::now() - chrono::Duration::minutes(1);
+    let policy =
+        Verdict::new(adk_core::PolicyVerdict::require_approval("money").expires_at(closed));
+    let runner = runner(agent, move |builder| builder.tool_policy(policy)).await;
+    let config = RunConfig::builder().tool_confirmation_handler(Arc::new(Approves)).build();
+
+    let events = run(&runner, Some(config)).await;
+
+    assert!(transfers.lock().unwrap().is_empty(), "an approval after the window is a denial");
+    let told = told(&model);
+    assert!(
+        told[0].1["error"].as_str().unwrap().contains("its approval window closed at"),
+        "{told:?}"
+    );
+    assert_eq!(statuses(&events), vec![Some(adk_core::ToolResultStatus::Refused)]);
+}

@@ -116,6 +116,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `tool_policy` | The `ToolPolicy` for every run |
 | `egress_policy` | The operator's network egress ceiling (`adk_core::egress::EgressPolicy`); a tool whose `Tool::egress` declaration it does not admit is refused before it runs, and a run's own policy only narrows it |
 | `governance` | Share a `GovernanceControl` (kill switch) across runners |
+| `resource_lanes` | The `ResourceLanes` that serialise calls of tools naming a `Tool::resource_lane` across sessions; `LaneRegistry::shared`, the process's, by default |
 | `action_ledger`, `approval_store`, `spend_ledger` | Durable stores installed on every run whose `RunConfig` leaves them unset |
 | `durable_run_store` | `interrupt` also requests cancellation of the session's durable runs on every replica |
 | `audit_log`, `audit_failure_mode` | Record governed actions; `AuditFailureMode::Block` (the default) refuses an action whose record cannot be written |

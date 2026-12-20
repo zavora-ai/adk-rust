@@ -4,10 +4,10 @@ use adk_core::{
     BeforeAgentCallback, BeforeModelCallback, BeforeModelResult, BeforeToolCallback,
     CallbackContext, Content, DecisionGate, Event, EventActions, FunctionResponseData,
     GlobalInstructionProvider, GovernedCall, InstructionProvider, InvocationContext, Llm,
-    LlmRequest, LlmResponse, MemoryEntry, OnToolErrorCallback, Part, ReadonlyContext, Result,
-    RetryBudget, Tool, ToolAuthorization, ToolCallbackContext, ToolConfirmationPolicy,
-    ToolConfirmationRequest, ToolContext, ToolEffect, ToolExecutionStrategy, ToolGate, ToolOutcome,
-    ToolResultStatus, Toolset, authorize_tool_call,
+    LlmRequest, LlmResponse, MemoryEntry, OnToolErrorCallback, Part, PostCondition,
+    ReadonlyContext, Result, RetryBudget, Tool, ToolCallbackContext, ToolConfirmationPolicy,
+    ToolConfirmationRequest, ToolContext, ToolEffect, ToolExecutionStrategy, ToolGate,
+    ToolGateOutcome, ToolOutcome, ToolResultStatus, Toolset, authorize_tool_call_outcome,
 };
 use async_stream::stream;
 use async_trait::async_trait;
@@ -365,6 +365,8 @@ pub struct LlmAgent {
     tool_guardrails: Arc<ToolGuardrailSet>,
     /// Asked about each call the policy allows; it can hold the call for approval.
     decision_gate: Option<Arc<dyn DecisionGate>>,
+    /// Checks that a call left the state it expected; an unmet check returns it unmade.
+    post_condition: Option<Arc<dyn PostCondition>>,
     /// Enhanced plugin manager for fine-grained tool/model call interception.
     /// Only created when enhanced plugins are registered (zero overhead otherwise).
     #[cfg(feature = "enhanced-plugins")]
@@ -1130,6 +1132,7 @@ pub struct LlmAgentBuilder {
     output_guardrails: GuardrailSet,
     tool_guardrails: ToolGuardrailSet,
     decision_gate: Option<Arc<dyn DecisionGate>>,
+    post_condition: Option<Arc<dyn PostCondition>>,
     /// Enhanced plugins to register on the built agent.
     #[cfg(feature = "enhanced-plugins")]
     enhanced_plugins: Vec<Arc<dyn EnhancedPlugin>>,
@@ -1187,6 +1190,7 @@ impl LlmAgentBuilder {
             output_guardrails: GuardrailSet::new(),
             tool_guardrails: ToolGuardrailSet::new(),
             decision_gate: None,
+            post_condition: None,
             #[cfg(feature = "enhanced-plugins")]
             enhanced_plugins: Vec::new(),
             #[cfg(feature = "sandbox")]
@@ -1883,6 +1887,35 @@ impl LlmAgentBuilder {
         self
     }
 
+    /// Sets the [`PostCondition`] that checks, after a tool call runs, that it left the state
+    /// its [`CallIntent::expectation`](adk_core::CallIntent::expectation) describes (spec 3.8
+    /// §7.11).
+    ///
+    /// An unmet check, or one that fails to run, returns the step unmade: the model reads
+    /// `{"status": "unmade", "note": ...}` with [`ToolResultStatus::Unmade`] in place of the
+    /// tool's result, an ordered batch ([`Tool::batch_group`]) stops, and the action-ledger
+    /// record is completed as failed with the note. A call without an expectation, or that
+    /// failed, is not checked. `CodeActAgentBuilder::post_condition` takes the same check.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use std::sync::Arc;
+    /// use adk_core::DecisionPostCondition;
+    ///
+    /// let check = DecisionPostCondition::new(decision_model, "gpt-6-luna")
+    ///     .with_actuator(desktop.clone());
+    /// let agent = LlmAgentBuilder::new("desk")
+    ///     .model(model)
+    ///     .tools(tools)
+    ///     .post_condition(Arc::new(check))
+    ///     .build()?;
+    /// ```
+    pub fn post_condition(mut self, check: Arc<dyn PostCondition>) -> Self {
+        self.post_condition = Some(check);
+        self
+    }
+
     /// Register a single enhanced plugin for fine-grained tool/model call interception.
     ///
     /// Enhanced plugins can inspect and modify tool arguments, tool results,
@@ -2071,6 +2104,7 @@ impl LlmAgentBuilder {
             output_guardrails: Arc::new(self.output_guardrails),
             tool_guardrails: Arc::new(self.tool_guardrails),
             decision_gate: self.decision_gate,
+            post_condition: self.post_condition,
             #[cfg(feature = "enhanced-plugins")]
             enhanced_plugin_manager,
             #[cfg(feature = "sandbox")]
@@ -2773,6 +2807,7 @@ struct ToolExecutor<'a> {
     tool_confirmation_policy: &'a ToolConfirmationPolicy,
     tool_guardrails: &'a ToolGuardrailSet,
     decision_gate: Option<&'a dyn DecisionGate>,
+    post_condition: Option<&'a dyn PostCondition>,
     /// Screens a result that ends the turn, since that result is the final response.
     output_guardrails: &'a GuardrailSet,
     cb_mutex: &'a std::sync::Mutex<Option<CircuitBreakerState>>,
@@ -3323,12 +3358,13 @@ impl ToolExecutor<'_> {
             // A call a person asked for is held for them however the agent is configured,
             // and runs only on their decision when it resumes (spec 3.3 §7.4 rule 5).
             call = call.requested(adk_core::RequestedCall::is_requested_id(&function_call_id));
-            match authorize_tool_call(&gate, call).await {
-                Ok(ToolAuthorization::Execute { args, confirmation }) => {
+            let facts = adk_core::CallFacts::of(tool.as_ref(), &final_args);
+            match authorize_tool_call_outcome(&gate, call, facts).await {
+                Ok(ToolGateOutcome::Execute { args, confirmation, .. }) => {
                     final_args = args;
                     tool_actions.tool_confirmation_decision = confirmation;
                 }
-                Ok(ToolAuthorization::Refuse { reason, confirmation }) => {
+                Ok(ToolGateOutcome::Refuse { reason, confirmation, .. }) => {
                     // A guardrail's reason can quote the arguments it refused.
                     tracing::debug!(
                         tool.name = %name,
@@ -3343,13 +3379,39 @@ impl ToolExecutor<'_> {
                     ));
                     run_after_tool_callbacks = false;
                 }
-                Ok(ToolAuthorization::Pending { request, reason }) => {
+                Ok(ToolGateOutcome::Pending { request, reason, .. }) => {
                     response_content = Some(answer(
                         adk_core::confirmation_pending_response(reason),
                         Some(ToolResultStatus::Held),
                         None,
                     ));
                     pending_confirmation = Some(request);
+                    run_after_tool_callbacks = false;
+                }
+                // The call is not made, and the model reads a note, not an error (spec 3.8
+                // §7.11).
+                Ok(ToolGateOutcome::ReturnUnmade { note, .. }) => {
+                    tracing::debug!(tool.name = %name, "tool call returned unmade");
+                    response_content = Some(answer(
+                        serde_json::json!({ "status": "not_run", "note": note }),
+                        Some(ToolResultStatus::Unmade),
+                        None,
+                    ));
+                    run_after_tool_callbacks = false;
+                }
+                Ok(ToolGateOutcome::NotNow { reason, .. }) => {
+                    tracing::debug!(tool.name = %name, "tool call not made now");
+                    response_content = Some(not_run(reason, None));
+                    run_after_tool_callbacks = false;
+                }
+                // An outcome this agent does not know is not an authorization to run.
+                Ok(_) => {
+                    response_content = Some(not_run(
+                        format!(
+                            "Tool '{name}' was not run: the governed path did not authorize it"
+                        ),
+                        None,
+                    ));
                     run_after_tool_callbacks = false;
                 }
                 // The kill switch refused the call mid-turn: it is answered `not run`, the
@@ -3423,6 +3485,42 @@ impl ToolExecutor<'_> {
                 let mut tool_ctx = attempt_context();
                 let effect = tool.effect();
 
+                // The tool's resource lane, taken after authorization, so an approval wait
+                // never holds it, and before the timeout starts, so time queued is not counted
+                // against the call (spec 3.8 §7.11). A freeze while queued refuses the call at
+                // the kill-switch check below.
+                let (_lane, lane_refusal) = match tool.resource_lane() {
+                    None => (None, None),
+                    Some(lane) => {
+                        let report = |state| {
+                            let mut event = Event::tool_lane(
+                                self.invocation_id,
+                                self.agent_name,
+                                function_call_id.as_str(),
+                                name.as_str(),
+                                lane,
+                                state,
+                            );
+                            event.branch = self.ctx.branch().to_owned();
+                            let progress = self.progress_tx.clone();
+                            async move {
+                                let _ = progress.send(event).await;
+                            }
+                        };
+                        match adk_core::take_resource_lane(
+                            self.ctx.resource_lanes().as_ref(),
+                            self.ctx.run_config(),
+                            lane,
+                            report,
+                        )
+                        .await
+                        {
+                            Ok(permit) => (Some(permit), None),
+                            Err(refusal) => (None, Some(refusal)),
+                        }
+                    }
+                };
+
                 // A non-idempotent call executes at most once per idempotency key. A record
                 // that exists answers the call; a ledger that cannot be read or written
                 // fails the call closed.
@@ -3453,11 +3551,13 @@ impl ToolExecutor<'_> {
                     }
                 };
 
-                // The kill switch again, after the ledger write, which can take long enough
-                // for a freeze to arrive: a call it refuses now never starts (spec 3.1 I20).
-                // It is answered as at authorization, and its begun record is completed
-                // with that answer, so a replay is answered the same way.
-                if let Err(refusal) = self.ctx.run_config().check_governance() {
+                // The kill switch again, after the lane wait and the ledger write, which can take
+                // long enough for a freeze to arrive: a call it refuses now never starts (spec
+                // 3.1 I20). It is answered as at authorization, and its begun record is
+                // completed with that answer, so a replay is answered the same way.
+                if let Some(refusal) =
+                    lane_refusal.or_else(|| self.ctx.run_config().check_governance().err())
+                {
                     let text = adk_core::not_run_text(&refusal);
                     tracing::info!(
                         tool.name = %name,
@@ -3679,9 +3779,21 @@ impl ToolExecutor<'_> {
                     )
                     .await?;
                 }
+                // A call that ran but did not leave the state it expected is returned unmade;
+                // the check runs while the call still holds its lane (spec 3.8 §7.11).
+                let unmet = match (self.post_condition, &retry_result) {
+                    (Some(check), Some(_)) => match tool.call_intent(&final_args).expectation {
+                        Some(expectation) => {
+                            adk_core::verify_post_condition(check, &name, &expectation).await
+                        }
+                        None => None,
+                    },
+                    (Some(_) | None, _) => None,
+                };
                 // A call that ended mid-flight keeps its begun record, so a replay is answered
                 // with an unknown outcome instead of executing again. The ledger records what
-                // the model was told, since a replay answers with it.
+                // the model was told, since a replay answers with it: an unmet check completes
+                // the record as failed with its note.
                 if let Some(ledgered) = ledgered
                     && !outcome_unknown
                 {
@@ -3690,7 +3802,12 @@ impl ToolExecutor<'_> {
                         .and_then(|response| response.get("error"))
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or_default();
-                    ledgered.complete(&name, retry_result.as_ref(), failure_text).await;
+                    match &unmet {
+                        Some(note) => ledgered.complete(&name, None, note).await,
+                        None => {
+                            ledgered.complete(&name, retry_result.as_ref(), failure_text).await;
+                        }
+                    }
                 }
 
                 let tool_duration = tool_start.elapsed();
@@ -3710,9 +3827,16 @@ impl ToolExecutor<'_> {
                 if outcome_unknown {
                     unknown_outcome = last_error.clone();
                 }
-                let function_response = match retry_result {
-                    Some(value) => value,
-                    None => failure_response.unwrap_or_else(
+                // The note is the step's answer, as for a call the governed path returns
+                // unmade: no after-tool stage replaces it.
+                if unmet.is_some() {
+                    status = Some(ToolResultStatus::Unmade);
+                    run_after_tool_callbacks = false;
+                }
+                let function_response = match (unmet, retry_result) {
+                    (Some(note), _) => serde_json::json!({ "status": "unmade", "note": note }),
+                    (None, Some(value)) => value,
+                    (None, None) => failure_response.unwrap_or_else(
                         || serde_json::json!({ "error": format!("tool '{name}' failed") }),
                     ),
                 };
@@ -4128,6 +4252,7 @@ impl Agent for LlmAgent {
         let tool_confirmation_policy = self.tool_confirmation_policy.clone();
         let tool_guardrails = Arc::clone(&self.tool_guardrails);
         let decision_gate = self.decision_gate.clone();
+        let post_condition = self.post_condition.clone();
         let output_guardrails = self.output_guardrails.clone();
         let agent_tool_execution_strategy = self.tool_execution_strategy;
         let parallelize_agent_delegations = self.parallelize_agent_delegations;
@@ -4286,6 +4411,7 @@ impl Agent for LlmAgent {
                     tool_confirmation_policy: &tool_confirmation_policy,
                     tool_guardrails: tool_guardrails.as_ref(),
                     decision_gate: decision_gate.as_deref(),
+                    post_condition: post_condition.as_deref(),
                     cb_mutex: &cb_mutex,
                     invocation_id: &invocation_id,
                     concurrency_manager: &concurrency_manager,
@@ -4433,6 +4559,7 @@ impl Agent for LlmAgent {
                     tool_confirmation_policy: &tool_confirmation_policy,
                     tool_guardrails: tool_guardrails.as_ref(),
                     decision_gate: decision_gate.as_deref(),
+                    post_condition: post_condition.as_deref(),
                     cb_mutex: &cb_mutex,
                     invocation_id: &invocation_id,
                     concurrency_manager: &concurrency_manager,
@@ -5683,6 +5810,7 @@ impl Agent for LlmAgent {
                         tool_confirmation_policy: &tool_confirmation_policy,
                         tool_guardrails: tool_guardrails.as_ref(),
                     decision_gate: decision_gate.as_deref(),
+                    post_condition: post_condition.as_deref(),
                         cb_mutex: &cb_mutex,
                         invocation_id: &invocation_id,
                         concurrency_manager: &concurrency_manager,

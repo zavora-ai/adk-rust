@@ -72,6 +72,214 @@ impl PolicyDecision {
     }
 }
 
+/// The outcome of a [`ToolPolicy`] for one call, beside [`PolicyDecision`], which stays as it
+/// is (spec 3.8 §7.11).
+///
+/// [`ToolPolicy::evaluate_verdict`] returns one; its default converts
+/// [`evaluate_call`](ToolPolicy::evaluate_call)'s decision, so a policy that does not override
+/// it decides exactly as before. The governed path
+/// ([`authorize_tool_call_outcome`](crate::authorize_tool_call_outcome)) acts on every
+/// variant:
+///
+/// | Verdict | The call |
+/// |---------|----------|
+/// | `Allow` | Runs |
+/// | `RequireApproval` | Runs only after a person approves it; with `expires_at`, an approval at or after that instant is a denial |
+/// | `NotNow` | Does not run now; the governed path asks again after `retry_after`, without a model call |
+/// | `ReturnUnmade` | Does not run; the model reads `note` as the call's result, not as an error |
+/// | `Deny` | Does not run; the model reads `reason` as the call's error |
+///
+/// [`stricter`](Self::stricter) orders them in that order, `Deny` the strictest.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::{PolicyDecision, PolicyVerdict};
+/// use std::time::Duration;
+///
+/// let later = PolicyVerdict::not_now(Duration::from_secs(5), "the user is typing");
+/// assert_eq!(PolicyVerdict::Allow.stricter(later.clone()), later);
+/// assert_eq!(
+///     PolicyVerdict::from(PolicyDecision::require_approval("large")),
+///     PolicyVerdict::require_approval("large"),
+/// );
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PolicyVerdict {
+    /// The call may execute.
+    Allow,
+    /// The call must not execute. `reason` is reported to the model as the call's error.
+    #[non_exhaustive]
+    Deny {
+        /// Why the call was refused.
+        reason: String,
+    },
+    /// The call may execute only after a person approves it.
+    #[non_exhaustive]
+    RequireApproval {
+        /// Why approval is needed, shown with the confirmation request.
+        reason: String,
+        /// The instant the approval window closes: an approval at or after it is a denial,
+        /// and silence never approves. `None` keeps the window open.
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        /// Where an approval surface should present the request, such as a screen element
+        /// or a message thread; carried to the held call, never part of its fingerprint.
+        anchor: Option<String>,
+    },
+    /// The call is not made; the model receives `note` as a readable result, not an error.
+    #[non_exhaustive]
+    ReturnUnmade {
+        /// What the model reads in place of the call's result.
+        note: String,
+    },
+    /// The call is not made now; the governed path asks again after `retry_after` without a
+    /// model call.
+    #[non_exhaustive]
+    NotNow {
+        /// How long to wait before asking again.
+        retry_after: std::time::Duration,
+        /// Why not now, reported to the model if the call is still not made.
+        reason: String,
+    },
+}
+
+impl PolicyVerdict {
+    /// A [`PolicyVerdict::Deny`] with `reason`.
+    pub fn deny(reason: impl Into<String>) -> Self {
+        Self::Deny { reason: reason.into() }
+    }
+
+    /// A [`PolicyVerdict::RequireApproval`] with `reason`, no expiry and no anchor.
+    pub fn require_approval(reason: impl Into<String>) -> Self {
+        Self::RequireApproval { reason: reason.into(), expires_at: None, anchor: None }
+    }
+
+    /// A [`PolicyVerdict::ReturnUnmade`] with `note`.
+    pub fn return_unmade(note: impl Into<String>) -> Self {
+        Self::ReturnUnmade { note: note.into() }
+    }
+
+    /// A [`PolicyVerdict::NotNow`]: ask again after `retry_after`, for `reason`.
+    pub fn not_now(retry_after: std::time::Duration, reason: impl Into<String>) -> Self {
+        Self::NotNow { retry_after, reason: reason.into() }
+    }
+
+    /// Closes the approval window of a [`PolicyVerdict::RequireApproval`] at `at`; other
+    /// verdicts are unchanged.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::PolicyVerdict;
+    ///
+    /// let at = chrono::Utc::now();
+    /// let verdict = PolicyVerdict::require_approval("payment").expires_at(at);
+    /// assert_eq!(verdict.approval_expires_at(), Some(at));
+    /// assert_eq!(PolicyVerdict::Allow.expires_at(at), PolicyVerdict::Allow);
+    /// ```
+    #[must_use]
+    pub fn expires_at(mut self, at: chrono::DateTime<chrono::Utc>) -> Self {
+        if let Self::RequireApproval { expires_at, .. } = &mut self {
+            *expires_at = Some(at);
+        }
+        self
+    }
+
+    /// Sets where an approval surface presents a [`PolicyVerdict::RequireApproval`]; other
+    /// verdicts are unchanged.
+    #[must_use]
+    pub fn with_anchor(mut self, at: impl Into<String>) -> Self {
+        if let Self::RequireApproval { anchor, .. } = &mut self {
+            *anchor = Some(at.into());
+        }
+        self
+    }
+
+    /// The instant the approval window of a [`PolicyVerdict::RequireApproval`] closes.
+    pub fn approval_expires_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        match self {
+            Self::RequireApproval { expires_at, .. } => *expires_at,
+            _ => None,
+        }
+    }
+
+    /// Returns the stricter of `self` and `other`.
+    ///
+    /// `Deny` is stricter than `ReturnUnmade`, which is stricter than `NotNow`, then
+    /// `RequireApproval`, then `Allow`. On a tie `self` is kept, except that of two approvals
+    /// the earlier expiry closes the window and a missing anchor is taken from `other`; of two
+    /// `NotNow`, the longer wait is kept.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::PolicyVerdict;
+    /// use std::time::Duration;
+    ///
+    /// let unmade = PolicyVerdict::return_unmade("the window is closed");
+    /// assert_eq!(unmade.clone().stricter(PolicyVerdict::require_approval("x")), unmade);
+    /// let soon = chrono::Utc::now();
+    /// let later = soon + chrono::Duration::minutes(5);
+    /// let merged = PolicyVerdict::require_approval("a")
+    ///     .expires_at(later)
+    ///     .stricter(PolicyVerdict::require_approval("b").expires_at(soon));
+    /// assert_eq!(merged.approval_expires_at(), Some(soon));
+    /// ```
+    #[must_use]
+    pub fn stricter(self, other: Self) -> Self {
+        match (self, other) {
+            (
+                Self::RequireApproval { reason, expires_at, anchor },
+                Self::RequireApproval { expires_at: other_expires, anchor: other_anchor, .. },
+            ) => Self::RequireApproval {
+                reason,
+                expires_at: match (expires_at, other_expires) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                },
+                anchor: anchor.or(other_anchor),
+            },
+            (
+                Self::NotNow { retry_after, reason },
+                Self::NotNow { retry_after: other_after, .. },
+            ) => Self::NotNow { retry_after: retry_after.max(other_after), reason },
+            (this, other) => {
+                if other.severity() > this.severity() {
+                    other
+                } else {
+                    this
+                }
+            }
+        }
+    }
+
+    /// Whether the verdict lets the call run without anything more.
+    pub fn is_allow(&self) -> bool {
+        matches!(self, Self::Allow)
+    }
+
+    fn severity(&self) -> u8 {
+        match self {
+            Self::Allow => 0,
+            Self::RequireApproval { .. } => 1,
+            Self::NotNow { .. } => 2,
+            Self::ReturnUnmade { .. } => 3,
+            Self::Deny { .. } => 4,
+        }
+    }
+}
+
+impl From<PolicyDecision> for PolicyVerdict {
+    fn from(decision: PolicyDecision) -> Self {
+        match decision {
+            PolicyDecision::Allow => Self::Allow,
+            PolicyDecision::Deny { reason } => Self::deny(reason),
+            PolicyDecision::RequireApproval { reason } => Self::require_approval(reason),
+        }
+    }
+}
+
 /// The facts a [`ToolPolicy`] decides on for one tool call.
 ///
 /// Every field is set by the framework at the call site from the call it is about to
@@ -424,6 +632,61 @@ pub trait ToolPolicy: std::fmt::Debug + Send + Sync {
     ) -> PolicyDecision {
         let _ = call;
         self.evaluate(request).await
+    }
+
+    /// Decides one call with a [`PolicyVerdict`], which can also return the call unmade, ask
+    /// again later, or close an approval window.
+    ///
+    /// The governed path ([`authorize_tool_call_outcome`](crate::authorize_tool_call_outcome)
+    /// and [`authorize_tool_call`](crate::authorize_tool_call)) calls this method. The default
+    /// converts [`evaluate_call`](Self::evaluate_call)'s decision, so a policy that does not
+    /// override it decides exactly as before. A policy that wraps others overrides it to ask
+    /// theirs, as [`StrictestPolicy`] does.
+    ///
+    /// Spec 3.8 §7.11.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{
+    ///     PolicyCall, PolicyDecision, PolicyVerdict, ToolPolicy, ToolPolicyRequest, async_trait,
+    /// };
+    /// use serde_json::json;
+    ///
+    /// /// Returns a forced deletion to the model unmade; asks a person about any other.
+    /// #[derive(Debug)]
+    /// struct Deletions;
+    ///
+    /// #[async_trait]
+    /// impl ToolPolicy for Deletions {
+    ///     async fn evaluate(&self, _request: &ToolPolicyRequest) -> PolicyDecision {
+    ///         PolicyDecision::require_approval("deletes a file")
+    ///     }
+    ///
+    ///     async fn evaluate_verdict(
+    ///         &self,
+    ///         request: &ToolPolicyRequest,
+    ///         call: &PolicyCall<'_>,
+    ///     ) -> PolicyVerdict {
+    ///         if request.args["force"] == true {
+    ///             return PolicyVerdict::return_unmade("a forced deletion is never made; ask without it");
+    ///         }
+    ///         self.evaluate_call(request, call).await.into()
+    ///     }
+    /// }
+    ///
+    /// # futures::executor::block_on(async {
+    /// let forced = ToolPolicyRequest::new("delete", json!({ "force": true }));
+    /// let verdict = Deletions.evaluate_verdict(&forced, &PolicyCall::new()).await;
+    /// assert!(matches!(verdict, PolicyVerdict::ReturnUnmade { .. }));
+    /// # });
+    /// ```
+    async fn evaluate_verdict(
+        &self,
+        request: &ToolPolicyRequest,
+        call: &PolicyCall<'_>,
+    ) -> PolicyVerdict {
+        self.evaluate_call(request, call).await.into()
     }
 
     /// A name or version for audit records, which cite the policy as
@@ -1037,6 +1300,18 @@ impl ToolPolicy for StrictestPolicy {
         decision
     }
 
+    async fn evaluate_verdict(
+        &self,
+        request: &ToolPolicyRequest,
+        call: &PolicyCall<'_>,
+    ) -> PolicyVerdict {
+        let mut verdict = PolicyVerdict::Allow;
+        for layer in &self.layers {
+            verdict = verdict.stricter(layer.evaluate_verdict(request, call).await);
+        }
+        verdict
+    }
+
     /// The named layers' references joined with `+`, such as `ops-v3+adk-harness`;
     /// unnamed layers are left out, and `None` when no layer is named.
     fn policy_ref(&self) -> Option<String> {
@@ -1380,5 +1655,95 @@ mod tests {
 
         let alone = add_layer(None);
         assert!(Arc::ptr_eq(&alone, &add_layer(Some(alone.clone()))));
+    }
+
+    fn every_verdict() -> Vec<PolicyVerdict> {
+        let at = chrono::Utc::now();
+        vec![
+            PolicyVerdict::Allow,
+            PolicyVerdict::require_approval("a"),
+            PolicyVerdict::require_approval("b").expires_at(at).with_anchor("x"),
+            PolicyVerdict::not_now(std::time::Duration::from_secs(1), "c"),
+            PolicyVerdict::not_now(std::time::Duration::from_secs(9), "d"),
+            PolicyVerdict::return_unmade("e"),
+            PolicyVerdict::deny("f"),
+        ]
+    }
+
+    /// Combining verdicts never weakens either one, in either order (spec 3.8 V-I1).
+    #[test]
+    fn a_stricter_verdict_never_weakens_either_side() {
+        for a in every_verdict() {
+            for b in every_verdict() {
+                let both = a.clone().stricter(b.clone());
+                assert!(both.severity() >= a.severity().max(b.severity()), "{a:?} + {b:?}");
+                assert_eq!(both.severity(), b.clone().stricter(a.clone()).severity());
+                if let (Some(x), Some(y)) = (a.approval_expires_at(), b.approval_expires_at()) {
+                    assert_eq!(both.approval_expires_at(), Some(x.min(y)));
+                }
+            }
+        }
+        let at = chrono::Utc::now();
+        let merged = PolicyVerdict::require_approval("a")
+            .stricter(PolicyVerdict::require_approval("b").expires_at(at).with_anchor("x"));
+        assert_eq!(
+            merged,
+            PolicyVerdict::RequireApproval {
+                reason: "a".into(),
+                expires_at: Some(at),
+                anchor: Some("x".into()),
+            }
+        );
+        assert_eq!(
+            PolicyVerdict::not_now(std::time::Duration::from_secs(1), "c")
+                .stricter(PolicyVerdict::not_now(std::time::Duration::from_secs(9), "d")),
+            PolicyVerdict::not_now(std::time::Duration::from_secs(9), "c")
+        );
+    }
+
+    /// A policy that does not override `evaluate_verdict` decides as `evaluate_call` does,
+    /// and the strictest of several layers' verdicts wins.
+    #[tokio::test]
+    async fn the_default_verdict_is_the_decision_and_layers_combine_verdicts() {
+        let request = ToolPolicyRequest::new("pay", json!({}));
+        for decision in [
+            PolicyDecision::Allow,
+            PolicyDecision::require_approval("money"),
+            PolicyDecision::deny("no"),
+        ] {
+            let policy = fixed(None, decision.clone());
+            assert_eq!(
+                policy.evaluate_verdict(&request, &PolicyCall::new()).await,
+                PolicyVerdict::from(decision)
+            );
+        }
+
+        #[derive(Debug)]
+        struct Unmade;
+        #[async_trait]
+        impl ToolPolicy for Unmade {
+            async fn evaluate(&self, _request: &ToolPolicyRequest) -> PolicyDecision {
+                PolicyDecision::Allow
+            }
+            async fn evaluate_verdict(
+                &self,
+                _request: &ToolPolicyRequest,
+                _call: &PolicyCall<'_>,
+            ) -> PolicyVerdict {
+                PolicyVerdict::return_unmade("not today")
+            }
+        }
+        let approval = fixed(None, PolicyDecision::require_approval("money"));
+        let layers: StrictestPolicy =
+            StrictestPolicy::new(vec![approval as Arc<dyn ToolPolicy>, Arc::new(Unmade)]);
+        assert_eq!(
+            layers.evaluate_verdict(&request, &PolicyCall::new()).await,
+            PolicyVerdict::return_unmade("not today")
+        );
+        // `evaluate_call` is unchanged: a layer's verdict reaches only `evaluate_verdict`.
+        assert_eq!(
+            layers.evaluate_call(&request, &PolicyCall::new()).await,
+            PolicyDecision::require_approval("money")
+        );
     }
 }

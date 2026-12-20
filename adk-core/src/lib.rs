@@ -215,6 +215,8 @@ pub mod identity;
 pub mod instruction_template;
 /// Auto-compaction during a run: its threshold, the token estimate, and the agents' hook.
 pub mod intra_compaction;
+/// Exclusive resource lanes: one tool call at a time on a resource every session shares.
+pub mod lane;
 /// Leases with fencing epochs: one owner of a named resource at a time.
 pub mod lease;
 /// Metering for every model call made on behalf of a run.
@@ -226,6 +228,8 @@ pub mod model;
 pub mod onnx;
 /// Tool execution policy: allow, deny, or require approval per call.
 pub mod policy;
+/// Post-condition checks: whether a governed action left the state its call expected.
+pub mod post_condition;
 /// Agent identity: agent identifiers, principals, and acting contexts.
 pub mod principal;
 pub mod queue_source;
@@ -327,9 +331,10 @@ pub use context::{
     Artifacts, BUILTIN_TOOL_ORIGIN, BackpressurePolicy, BatchCall, CallbackContext,
     IncludeContents, InvocationContext, MAX_STATE_KEY_LEN, Memory, MemoryEntry, ReadonlyContext,
     ReadonlyState, RunConfig, RunConfigBuilder, RuntimeToolset, STATIC_TOOL_ORIGIN, SecretRequest,
-    SecretService, Session, State, StreamingMode, ToolCallbackContext, ToolConcurrencyConfig,
-    ToolConfirmationDecision, ToolConfirmationHandler, ToolConfirmationPolicy,
-    ToolConfirmationRequest, ToolOrigin, ToolOutcome, tool_call_fingerprint, validate_state_key,
+    SecretService, Session, State, StreamingMode, TASK_METADATA_KEY, ToolCallbackContext,
+    ToolConcurrencyConfig, ToolConfirmationDecision, ToolConfirmationHandler,
+    ToolConfirmationPolicy, ToolConfirmationRequest, ToolOrigin, ToolOutcome,
+    tool_call_fingerprint, validate_state_key,
 };
 pub use credential::{
     AgentCredential, CredentialBroker, CredentialKind, CredentialSecret, IdentitySource,
@@ -372,14 +377,16 @@ pub use event_summarizer::LlmEventSummarizer;
 pub use evidence::{ArtifactLocator, Evidence, ImageEvidence};
 pub use governance::{
     ApprovalScope, ApprovalStore, BUILTIN_TOOLS_WITHHELD_KEY, BuiltinToolGovernor,
-    BuiltinToolWithholding, CONFIRMATION_PENDING_STATUS, DEFAULT_TOOL_CONFIRMATION_TIMEOUT,
-    DRAW_TOOL_NAMES, GOVERNANCE_FROZEN_CODE, GOVERNANCE_STALE_CODE, GovernanceControl,
-    GovernanceMirrorConfig, GovernanceWatch, GovernedCall, HeldToolCall, InMemoryApprovalStore,
+    BuiltinToolWithholding, CONFIRMATION_PENDING_STATUS, CallFacts,
+    DEFAULT_TOOL_CONFIRMATION_TIMEOUT, DRAW_TOOL_NAMES, GOVERNANCE_FROZEN_CODE,
+    GOVERNANCE_STALE_CODE, GovernanceControl, GovernanceMirrorConfig, GovernanceWatch,
+    GovernedCall, HeldToolCall, InMemoryApprovalStore, NOT_NOW_RETRIES, NOT_NOW_WAIT_LIMIT,
     PendingApproval, REQUESTED_CALL_ID_PREFIX, REQUESTED_CALL_METADATA_KEY, RequestedCall,
-    RequestedCallSeal, RequestedVia, RequestedViaKind, SealedCall, ToolApproval, ToolAuthorization,
-    ToolCallScreen, ToolGate, WithheldBuiltinTool, authorize_tool_call, builtin_tool_configuration,
+    RequestedCallSeal, RequestedVia, RequestedViaKind, SealedCall, StandingGrant, ToolApproval,
+    ToolAuthorization, ToolCallScreen, ToolGate, ToolGateOutcome, WithheldBuiltinTool,
+    authorize_tool_call, authorize_tool_call_outcome, builtin_tool_configuration,
     confirm_tool_call, confirmation_decision_available, confirmation_pending_response,
-    held_call_compaction_limit, held_tool_calls, is_confirmation_pending,
+    held_call_compaction_limit, held_tool_calls, is_confirmation_pending, record_standing_grant,
     supersede_pending_responses, untrusted_block, withdraw_held_call, workflow_resume_positions,
 };
 pub use governance_state::{
@@ -394,6 +401,10 @@ pub use instruction_template::inject_session_state;
 pub use intra_compaction::{
     CompactedHistory, CompactionTrigger, HistoryCompactionRequest, HistoryCompactor,
     IntraCompactionConfig, NativeCompactionRequest,
+};
+pub use lane::{
+    LaneEvent, LanePermit, LaneRegistry, LaneState, ResourceLanes, TOOL_LANE_KEY,
+    take_resource_lane,
 };
 pub use lease::{InMemoryLeaseStore, Lease, LeaseStore};
 pub use metering::{
@@ -412,7 +423,11 @@ pub use model::{
 };
 pub use policy::{
     ArgPredicate, DeclarativePolicy, DeclarativePolicyBuilder, PolicyCall, PolicyDecision,
-    PolicyRule, StrictestPolicy, ToolPolicy, ToolPolicyRequest,
+    PolicyRule, PolicyVerdict, StrictestPolicy, ToolPolicy, ToolPolicyRequest,
+};
+pub use post_condition::{
+    DecisionPostCondition, POST_CONDITION_UNMET_CODE, PostCondition, PostConditionOutcome,
+    perform_checked, verify_post_condition,
 };
 pub use principal::{
     ActingContext, AgentId, AgentPrincipal, PrincipalError, SubjectKind, SubjectRef,
@@ -455,7 +470,7 @@ pub use subagent::{
     ToolCeiling,
 };
 pub use tool::{
-    BatchGroup, DUPLICATE_TOOL_NAME_CODE, RetryBudget, Tool, ToolContext, ToolEffect,
+    BatchGroup, CallIntent, DUPLICATE_TOOL_NAME_CODE, RetryBudget, Tool, ToolContext, ToolEffect,
     ToolExecutionStrategy, ToolPredicate, ToolRegistry, Toolset, ValidationMode,
     ensure_unique_tool_names,
 };

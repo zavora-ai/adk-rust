@@ -185,6 +185,30 @@ impl GateAdvice {
             }
         }
     }
+
+    /// The verdict `verdict` becomes under this advice: the stricter of the two
+    /// ([`PolicyVerdict::stricter`](crate::PolicyVerdict::stricter)), so advice can raise a
+    /// verdict and never lower it.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{GateAdvice, PolicyVerdict};
+    ///
+    /// let held = GateAdvice::require_approval("unfamiliar").apply_verdict(PolicyVerdict::Allow);
+    /// assert!(matches!(held, PolicyVerdict::RequireApproval { .. }));
+    /// let unmade = PolicyVerdict::return_unmade("closed");
+    /// assert_eq!(GateAdvice::require_approval("x").apply_verdict(unmade.clone()), unmade);
+    /// ```
+    #[must_use]
+    pub fn apply_verdict(self, verdict: crate::PolicyVerdict) -> crate::PolicyVerdict {
+        match self {
+            Self::Proceed => verdict,
+            Self::RequireApproval { reason, .. } => {
+                verdict.stricter(crate::PolicyVerdict::require_approval(reason))
+            }
+        }
+    }
 }
 
 /// The tool call a [`DecisionGate`] assesses: its name, its final arguments and the effect the
@@ -209,12 +233,23 @@ pub struct GateCall<'a> {
     pub args: &'a Value,
     /// What the tool declares about repeating a call ([`Tool::effect`](crate::Tool::effect)).
     pub effect: ToolEffect,
+    /// The class of the called tool ([`Tool::effect_class`](crate::Tool::effect_class)), when
+    /// the caller knows it.
+    pub effect_class: Option<crate::EffectClass>,
+    /// The class the model declared for the call; it only raises the tool's class.
+    pub declared_effect: Option<crate::EffectClass>,
 }
 
 impl<'a> GateCall<'a> {
     /// A call to `tool_name` with `args`, declared [`ToolEffect::NonIdempotent`].
     pub fn new(tool_name: &'a str, args: &'a Value) -> Self {
-        Self { tool_name, args, effect: ToolEffect::NonIdempotent }
+        Self {
+            tool_name,
+            args,
+            effect: ToolEffect::NonIdempotent,
+            effect_class: None,
+            declared_effect: None,
+        }
     }
 
     /// Sets the effect the tool declares.
@@ -222,6 +257,36 @@ impl<'a> GateCall<'a> {
     pub fn with_effect(mut self, effect: ToolEffect) -> Self {
         self.effect = effect;
         self
+    }
+
+    /// Sets the class of the called tool and the class the model declared for the call.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{EffectClass, GateCall};
+    /// use serde_json::json;
+    ///
+    /// let args = json!({});
+    /// let call = GateCall::new("pay", &args)
+    ///     .with_effect_classes(Some(EffectClass::WriteLocal), Some(EffectClass::Financial));
+    /// assert_eq!(call.effective_effect(), EffectClass::Financial);
+    /// ```
+    #[must_use]
+    pub fn with_effect_classes(
+        mut self,
+        effect_class: Option<crate::EffectClass>,
+        declared_effect: Option<crate::EffectClass>,
+    ) -> Self {
+        self.effect_class = effect_class;
+        self.declared_effect = declared_effect;
+        self
+    }
+
+    /// The class the gate assesses: the graver of the tool's class and the declared one; a
+    /// call whose tool class is unknown is [`EffectClass::Other`](crate::EffectClass::Other).
+    pub fn effective_effect(&self) -> crate::EffectClass {
+        self.effect_class.unwrap_or(crate::EffectClass::Other).raised_by(self.declared_effect)
     }
 }
 

@@ -607,6 +607,8 @@ pub struct Runner {
     active_runs: ActiveRuns,
     /// The sessions this runner's runs are on, shared with other runners a host builds.
     session_activity: crate::history::SessionActivity,
+    /// Serialises calls of tools naming a resource lane across this runner's sessions.
+    resource_lanes: Arc<dyn adk_core::ResourceLanes>,
     next_run_id: Arc<std::sync::atomic::AtomicU64>,
     /// Policy installed on runs that carry none.
     tool_policy: Option<Arc<dyn adk_core::ToolPolicy>>,
@@ -709,6 +711,7 @@ impl Runner {
             llm_spend_estimate: crate::spend::LlmSpendEstimate::default(),
             active_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             session_activity: crate::history::SessionActivity::new(),
+            resource_lanes: adk_core::LaneRegistry::shared(),
             next_run_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             tool_policy: config.tool_policy,
             egress_policy: config.egress_policy,
@@ -1165,6 +1168,7 @@ impl Runner {
         };
         let run_id = self.next_run_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let steering_inbox = adk_core::SteeringInbox::new();
+        let resource_lanes = self.resource_lanes.clone();
         let run_scope = RunScope::default();
         {
             let mut runs = self.active_runs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1381,7 +1385,8 @@ impl Runner {
             // Apply run config (streaming mode, etc.)
             invocation_ctx = invocation_ctx
                 .with_run_config(run_config.clone())
-                .with_steering_inbox(steering_inbox.clone());
+                .with_steering_inbox(steering_inbox.clone())
+                .with_resource_lanes(resource_lanes.clone());
 
             // Apply request context from auth middleware bridge if present
             if let Some(rc) = request_context.clone() {
@@ -1490,7 +1495,8 @@ impl Runner {
                         }
                         refreshed_ctx = refreshed_ctx
                             .with_run_config(run_config.clone())
-                            .with_steering_inbox(steering_inbox.clone());
+                            .with_steering_inbox(steering_inbox.clone())
+                .with_resource_lanes(resource_lanes.clone());
                         if let Some(rc) = request_context.clone() {
                             refreshed_ctx = refreshed_ctx.with_request_context(rc);
                         }
@@ -1648,7 +1654,8 @@ impl Runner {
                     }
                     refreshed_ctx = refreshed_ctx
                         .with_run_config(run_config.clone())
-                        .with_steering_inbox(steering_inbox.clone());
+                        .with_steering_inbox(steering_inbox.clone())
+                .with_resource_lanes(resource_lanes.clone());
                     if let Some(rc) = request_context.clone() {
                         refreshed_ctx = refreshed_ctx.with_request_context(rc);
                     }
@@ -1971,7 +1978,8 @@ impl Runner {
                 }
                 transfer_ctx = transfer_ctx
                     .with_run_config(transfer_run_config)
-                    .with_steering_inbox(steering_inbox.clone());
+                    .with_steering_inbox(steering_inbox.clone())
+                .with_resource_lanes(resource_lanes.clone());
                 if let Some(rc) = request_context.clone() {
                     transfer_ctx = transfer_ctx.with_request_context(rc);
                 }
@@ -2725,6 +2733,24 @@ impl Runner {
     /// The registry this runner records its runs in.
     pub fn session_activity(&self) -> &crate::history::SessionActivity {
         &self.session_activity
+    }
+
+    /// Serialises this runner's calls of tools naming a
+    /// [`resource_lane`](adk_core::Tool::resource_lane) with `lanes` instead of
+    /// [`LaneRegistry::shared`](adk_core::LaneRegistry::shared), the registry of the whole
+    /// process (spec 3.8 §7.11).
+    ///
+    /// Give every runner that drives the same resource the same lanes. Set it before the
+    /// first run.
+    #[must_use]
+    pub fn with_resource_lanes(mut self, lanes: Arc<dyn adk_core::ResourceLanes>) -> Self {
+        self.resource_lanes = lanes;
+        self
+    }
+
+    /// The lanes that serialise this runner's calls of tools naming a resource lane.
+    pub fn resource_lanes(&self) -> &Arc<dyn adk_core::ResourceLanes> {
+        &self.resource_lanes
     }
 
     /// Fork, rewind, and edit of this runner's sessions under the runtime's rules: refused

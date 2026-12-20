@@ -286,6 +286,93 @@ pub trait Tool: Send + Sync {
         EffectClass::from_tool_effect(self.effect())
     }
 
+    /// What one call's arguments declare to the governed path beside the arguments: the
+    /// effect class the model declared, and why the call is returned unmade before it is
+    /// authorized.
+    ///
+    /// Agents read it into the call's [`CallFacts`](crate::CallFacts)
+    /// ([`CallFacts::of`](crate::CallFacts::of)). A declared class only raises the tool's
+    /// [`effect_class`](Self::effect_class) (spec 3.8 V-I2); a call with an `unmade` note does
+    /// not run and the model reads the note as its result (V-I10). The default declares
+    /// nothing. `adk-tool`'s `IntentTool` reads its intent and hidden arguments here; a
+    /// wrapper tool forwards its inner tool's intent.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{CallIntent, EffectClass, Result, Tool, ToolContext};
+    /// use serde_json::{Value, json};
+    /// use std::sync::Arc;
+    ///
+    /// /// Reads the class the model declares in an `effect` argument.
+    /// struct Declared;
+    ///
+    /// #[async_trait::async_trait]
+    /// impl Tool for Declared {
+    ///     fn name(&self) -> &str {
+    ///         "act"
+    ///     }
+    ///     fn description(&self) -> &str {
+    ///         "Acts"
+    ///     }
+    ///     fn call_intent(&self, args: &Value) -> CallIntent {
+    ///         let effect = args["effect"].as_str().and_then(|name| name.parse().ok());
+    ///         CallIntent::default().with_declared_effect(effect)
+    ///     }
+    ///     async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> Result<Value> {
+    ///         Ok(Value::Null)
+    ///     }
+    /// }
+    ///
+    /// let intent = Declared.call_intent(&json!({ "effect": "delete" }));
+    /// assert_eq!(intent.declared_effect, Some(EffectClass::Delete));
+    /// assert_eq!(intent.unmade, None);
+    /// ```
+    fn call_intent(&self, args: &Value) -> CallIntent {
+        let _ = args;
+        CallIntent::default()
+    }
+
+    /// The exclusive resource this tool drives, such as `desktop`: calls of tools that name
+    /// the same lane run one at a time across every session of the process (spec 3.8 §7.11).
+    ///
+    /// The agent takes the lane after the governed path authorizes the call, so a wait for a
+    /// person's approval never holds it, and before the tool's timeout starts, so time queued
+    /// is not counted against the call. See [`ResourceLanes`](crate::ResourceLanes). The
+    /// default, `None`, takes no lane. A wrapper forwards its inner tool's lane.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{Result, Tool, ToolContext};
+    /// use async_trait::async_trait;
+    /// use serde_json::Value;
+    /// use std::sync::Arc;
+    ///
+    /// struct Click;
+    ///
+    /// #[async_trait]
+    /// impl Tool for Click {
+    ///     fn name(&self) -> &str {
+    ///         "click"
+    ///     }
+    ///     fn description(&self) -> &str {
+    ///         "Clicks a point on the desktop"
+    ///     }
+    ///     fn resource_lane(&self) -> Option<&str> {
+    ///         Some("desktop")
+    ///     }
+    ///     async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> Result<Value> {
+    ///         Ok(Value::Null)
+    ///     }
+    /// }
+    ///
+    /// assert_eq!(Click.resource_lane(), Some("desktop"));
+    /// ```
+    fn resource_lane(&self) -> Option<&str> {
+        None
+    }
+
     /// Overrides the per-call timeout the agent applies to this tool.
     ///
     /// | Value | Timeout applied to each call |
@@ -480,6 +567,56 @@ pub trait Tool: Send + Sync {
 
     /// Executes the tool with the given context and arguments.
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value>;
+}
+
+/// What one call's arguments declare to the governed path; see [`Tool::call_intent`].
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::{CallIntent, EffectClass};
+///
+/// let intent = CallIntent::default()
+///     .with_declared_effect(Some(EffectClass::Financial))
+///     .unmade("`force` can be set only by a person");
+/// assert_eq!(intent.declared_effect, Some(EffectClass::Financial));
+/// assert!(intent.unmade.is_some());
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CallIntent {
+    /// The effect class the model declared for the call; it only raises the tool's class.
+    pub declared_effect: Option<EffectClass>,
+    /// Why the call is returned unmade before it is authorized: the model reads it as the
+    /// call's result, and the tool does not run.
+    pub unmade: Option<String>,
+    /// The state the call should leave, such as `the Save dialog is closed`: after the call
+    /// runs, the agent's [`PostCondition`](crate::PostCondition) checks it, and a failed check
+    /// returns the call unmade (spec 3.8 §7.3, §7.11).
+    pub expectation: Option<String>,
+}
+
+impl CallIntent {
+    /// Sets the effect class the model declared.
+    #[must_use]
+    pub fn with_declared_effect(mut self, declared_effect: Option<EffectClass>) -> Self {
+        self.declared_effect = declared_effect;
+        self
+    }
+
+    /// Returns the call unmade with `note`.
+    #[must_use]
+    pub fn unmade(mut self, note: impl Into<String>) -> Self {
+        self.unmade = Some(note.into());
+        self
+    }
+
+    /// Checks, after the call runs, that it left the state `expectation` describes.
+    #[must_use]
+    pub fn expecting(mut self, expectation: impl Into<String>) -> Self {
+        self.expectation = Some(expectation.into());
+        self
+    }
 }
 
 /// An ordered batch of tool calls that stops at its first failure; see

@@ -517,6 +517,7 @@ before the status existed.
 | `outcome_unknown` | Began and may have taken effect | A `NonIdempotent` call that timed out or panicked, a call in flight when the run was cancelled or its process stopped, a ledger record begun without an outcome |
 | `withheld` | Ran; its result is withheld | An after-tool callback or plugin failed, or the result screen withheld the result |
 | `succeeded` | Ran in an earlier attempt | An action-ledger replay or durable recovery of a call that succeeded |
+| `unmade` | Was returned unmade; the model reads a note, not an error | A policy's `PolicyVerdict::ReturnUnmade`, or a tool's `call_intent` that returns the call unmade, such as an `IntentTool` hidden argument |
 
 When an error is behind the status, its code and category are annotated beside it:
 

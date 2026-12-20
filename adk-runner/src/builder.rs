@@ -79,6 +79,7 @@ pub struct RunnerConfigBuilder<A, G, S> {
     budget: Option<RunBudget>,
     tool_policy: Option<Arc<dyn ToolPolicy>>,
     session_activity: Option<crate::history::SessionActivity>,
+    resource_lanes: Option<Arc<dyn adk_core::ResourceLanes>>,
     egress_policy: Option<adk_core::egress::EgressPolicy>,
     governance: Option<GovernanceControl>,
     action_ledger: Option<Arc<dyn ActionLedger>>,
@@ -118,6 +119,7 @@ impl RunnerConfigBuilder<NoAppName, NoAgent, NoSessionService> {
             budget: None,
             tool_policy: None,
             session_activity: None,
+            resource_lanes: None,
             egress_policy: None,
             governance: None,
             action_ledger: None,
@@ -169,6 +171,7 @@ impl<A, G, S> RunnerConfigBuilder<A, G, S> {
             budget: self.budget,
             tool_policy: self.tool_policy,
             session_activity: self.session_activity,
+            resource_lanes: self.resource_lanes,
             egress_policy: self.egress_policy,
             governance: self.governance,
             action_ledger: self.action_ledger,
@@ -208,6 +211,7 @@ impl<A, G, S> RunnerConfigBuilder<A, G, S> {
             budget: self.budget,
             tool_policy: self.tool_policy,
             session_activity: self.session_activity,
+            resource_lanes: self.resource_lanes,
             egress_policy: self.egress_policy,
             governance: self.governance,
             action_ledger: self.action_ledger,
@@ -250,6 +254,7 @@ impl<A, G, S> RunnerConfigBuilder<A, G, S> {
             budget: self.budget,
             tool_policy: self.tool_policy,
             session_activity: self.session_activity,
+            resource_lanes: self.resource_lanes,
             egress_policy: self.egress_policy,
             governance: self.governance,
             action_ledger: self.action_ledger,
@@ -432,6 +437,28 @@ impl<A, G, S> RunnerConfigBuilder<A, G, S> {
     /// ```
     pub fn session_activity(mut self, activity: crate::history::SessionActivity) -> Self {
         self.session_activity = Some(activity);
+        self
+    }
+
+    /// Serialise calls of tools naming a [`resource_lane`](adk_core::Tool::resource_lane)
+    /// with `lanes` (optional; spec 3.8 §7.11).
+    ///
+    /// Without them, the runner uses [`LaneRegistry::shared`](adk_core::LaneRegistry::shared),
+    /// the registry of the whole process, so every runner in it serialises the same lane. See
+    /// [`Runner::with_resource_lanes`](crate::Runner::with_resource_lanes).
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let runner = Runner::builder()
+    ///     .app_name("desk")
+    ///     .agent(agent)
+    ///     .session_service(sessions)
+    ///     .resource_lanes(Arc::new(adk_core::LaneRegistry::new()))
+    ///     .build()?;
+    /// ```
+    pub fn resource_lanes(mut self, lanes: Arc<dyn adk_core::ResourceLanes>) -> Self {
+        self.resource_lanes = Some(lanes);
         self
     }
 
@@ -772,7 +799,10 @@ impl RunnerConfigBuilder<HasAppName, HasAgent, HasSessionService> {
             identity_source: self.identity_source,
             subject_delegation: self.subject_delegation,
         };
-        let runner = Runner::new(config)?;
+        let mut runner = Runner::new(config)?;
+        if let Some(lanes) = self.resource_lanes {
+            runner = runner.with_resource_lanes(lanes);
+        }
         Ok(match self.session_activity {
             Some(activity) => runner.with_session_activity(activity),
             None => runner,

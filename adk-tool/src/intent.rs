@@ -231,6 +231,21 @@ impl IntentTool {
         self.schema = Some(schema);
     }
 
+    /// The hidden arguments `args` sets to a value; `null` counts as not set.
+    fn hidden_set<'a>(&'a self, args: &Value) -> Vec<&'a str> {
+        self.hidden().filter(|name| args.get(*name).is_some_and(|value| !value.is_null())).collect()
+    }
+
+    /// What the model reads for a call that sets the hidden arguments `set`.
+    fn hidden_note(&self, set: &[&str]) -> String {
+        let names = set.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
+        format!(
+            "not run: {names} of `{}` can be set only by a person, not by the model. The call \
+             was not made; call the tool again without it.",
+            self.inner.name()
+        )
+    }
+
     /// `args` as the wrapped tool receives them: without the intent and hidden arguments.
     fn strip(&self, mut args: Value) -> Value {
         if let Some(object) = args.as_object_mut() {
@@ -380,6 +395,10 @@ impl Tool for IntentTool {
         self.inner.timeout_override()
     }
 
+    fn resource_lane(&self) -> Option<&str> {
+        self.inner.resource_lane()
+    }
+
     fn is_concurrency_safe(&self) -> bool {
         self.inner.is_concurrency_safe()
     }
@@ -400,12 +419,26 @@ impl Tool for IntentTool {
         self.inner.approval_evidence(&self.strip(args.clone()))
     }
 
+    /// The declared `effect`, when intent is on, raised by any the wrapped tool declares; and
+    /// a note returning the call unmade when it sets a hidden argument, so the governed path
+    /// answers it before the policy is asked.
+    fn call_intent(&self, args: &Value) -> adk_core::CallIntent {
+        let inner = self.inner.call_intent(&self.strip(args.clone()));
+        let declared = if self.intent { DeclaredIntent::from_args(args).effect } else { None };
+        let declared_effect = match (inner.declared_effect, declared) {
+            (Some(inner), declared) => Some(inner.raised_by(declared)),
+            (None, declared) => declared,
+        };
+        let mut intent = inner.clone().with_declared_effect(declared_effect);
+        let set = self.hidden_set(args);
+        if !set.is_empty() {
+            intent = intent.unmade(self.hidden_note(&set));
+        }
+        intent
+    }
+
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value> {
-        // Hidden arguments the model set to a value; `null` counts as not set.
-        let set: Vec<&str> = self
-            .hidden()
-            .filter(|name| args.get(*name).is_some_and(|value| !value.is_null()))
-            .collect();
+        let set = self.hidden_set(&args);
         if !set.is_empty() {
             tracing::warn!(
                 tool.name = %self.inner.name(),
@@ -418,13 +451,7 @@ impl Tool for IntentTool {
                     draft.outcome(AuditRecordOutcome::NotRun).ext("hiddenArguments", json!(set))
                 })
                 .await;
-            let names = set.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
-            let note = format!(
-                "not run: {names} of `{}` can be set only by a person, not by the model. The \
-                 call was not made; call the tool again without it.",
-                self.inner.name()
-            );
-            return Ok(json!({ "status": "not_run", "note": note }));
+            return Ok(json!({ "status": "not_run", "note": self.hidden_note(&set) }));
         }
 
         let intent = if self.intent { Some(DeclaredIntent::from_args(&args)) } else { None };

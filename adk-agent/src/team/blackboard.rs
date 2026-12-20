@@ -605,6 +605,10 @@ impl InvocationContext for BlackboardContext {
     fn steering_inbox(&self) -> Option<adk_core::SteeringInbox> {
         self.inner.steering_inbox()
     }
+
+    fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
+        self.inner.resource_lanes()
+    }
     async fn get_secret(&self, name: &str) -> Result<Option<String>> {
         self.inner.get_secret(name).await
     }

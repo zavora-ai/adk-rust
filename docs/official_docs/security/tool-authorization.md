@@ -192,22 +192,33 @@ arguments reserved for a person out of its reach:
 | `with_intent()` | Two required arguments: `why`, a sentence, and `effect`, an `EffectClass` | The policy and any approval request see `why` and `effect` in the call's arguments; the wrapped tool runs without them |
 | `hide(["force"])` | The tool's parameters without `force` | A call that sets `force` is returned unmade: the tool does not run, and the model reads a `not_run` result with a note, not an error. A `null` value counts as not set |
 
-With an audit trail on the run, each call with intent and each call returned unmade adds a
+`LlmAgent`, `CodeActAgent` and the realtime runners read each call's facts with
+`adk_core::CallFacts::of(tool, &args)` and pass them to the governed path
+(`authorize_tool_call_outcome`):
+
+| Fact | Read from | Reaches |
+|------|-----------|---------|
+| Effect class | `Tool::effect_class()` | `PolicyCall::effect_class`, `GateCall::effect_class` |
+| Declared effect | `Tool::call_intent(&args).declared_effect` — `IntentTool` reads `effect` | `PolicyCall::declared_effect`, `GateCall::declared_effect` |
+| Returned unmade | `Tool::call_intent(&args).unmade` — `IntentTool` sets it for a hidden argument | The call is answered before the policy is asked, with status `unmade` |
+
+`Tool::call_intent` defaults to declaring nothing; every wrapper tool forwards its inner tool's.
+`authorize_tool_call`, which the other governed callers use, passes no facts, so their policies
+see neither class, as before. With an audit trail on the run, each call with intent adds a
 record of kind `tool_intent` (`adk_tool::INTENT_AUDIT_KIND`) with the tool's class, the declared
-class, the effective class and a digest of `why`; like every record, it carries digests, not
-arguments. The governed path does not set `PolicyCall::declared_effect` yet, so a policy reads
-the declaration from the arguments with `DeclaredIntent::from_args`:
+class, the effective class and a digest of `why`; a call returned unmade for a hidden argument is
+recorded by the governed path with `policy_ref` `tool_intent`. Like every record, these carry
+digests, not arguments.
 
 ```rust
 use adk_core::{EffectClass, PolicyCall, PolicyDecision, ToolPolicy, ToolPolicyRequest, async_trait};
-use adk_tool::DeclaredIntent;
 
-/// Holds every call the model declares as sending, publishing or paying.
+/// Holds every call the tool or the model classes as sending, publishing or paying.
 #[derive(Debug)]
-struct HoldDeclaredOutbound;
+struct HoldOutbound;
 
 #[async_trait]
-impl ToolPolicy for HoldDeclaredOutbound {
+impl ToolPolicy for HoldOutbound {
     async fn evaluate(&self, _request: &ToolPolicyRequest) -> PolicyDecision {
         PolicyDecision::Allow
     }
@@ -215,12 +226,12 @@ impl ToolPolicy for HoldDeclaredOutbound {
     async fn evaluate_call(
         &self,
         request: &ToolPolicyRequest,
-        _call: &PolicyCall<'_>,
+        call: &PolicyCall<'_>,
     ) -> PolicyDecision {
-        match DeclaredIntent::from_args(&request.args).effect {
-            Some(
-                EffectClass::SendExternal | EffectClass::PublishPublic | EffectClass::Financial,
-            ) => PolicyDecision::require_approval("the model declared an outbound effect"),
+        match call.effective_effect() {
+            EffectClass::SendExternal | EffectClass::PublishPublic | EffectClass::Financial => {
+                PolicyDecision::require_approval("the call has an outbound effect")
+            }
             _ => self.evaluate(request).await,
         }
     }
@@ -260,6 +271,76 @@ fn add_origin_guard(config: &mut RunConfig, layer: Arc<dyn ToolPolicy>) {
     } else {
         Arc::new(composed.layer(layer))
     });
+}
+```
+
+### Verdicts
+
+`ToolPolicy::evaluate_verdict` returns a `PolicyVerdict`, which adds three answers to
+`PolicyDecision`'s. Its default converts `evaluate_call`'s decision, so a policy that does not
+override it decides exactly as before; `StrictestPolicy` combines its layers' verdicts.
+
+| Verdict | The call | The model reads | Status |
+|---------|----------|-----------------|--------|
+| `Allow` | Runs | The tool's result | — |
+| `RequireApproval { reason, expires_at, anchor }` | Runs only after a person approves it | A held call; the reason names when the window closes | `held` |
+| `NotNow { retry_after, reason }` | Is asked about again after `retry_after`, without a model call, up to `NOT_NOW_RETRIES` (3) times and at most `NOT_NOW_WAIT_LIMIT` (60 s) each; then it is not made | `{"error": "Tool '…' was not run now: …"}` | `not_run` |
+| `ReturnUnmade { note }` | Is not made | `{"status": "not_run", "note": …}`, a result, not an error | `unmade` |
+| `Deny { reason }` | Is not made | `{"error": "Tool '…' denied by policy: …"}` | `refused` |
+
+`PolicyVerdict::stricter` orders them `Deny` over `ReturnUnmade` over `NotNow` over
+`RequireApproval` over `Allow`; of two approvals the earlier window wins, and the decision gate's
+advice is applied with `GateAdvice::apply_verdict`, which can only raise a verdict.
+
+**Approval windows.** `PolicyVerdict::require_approval(reason).expires_at(at)` closes the
+approval window at `at`. Silence never approves:
+
+| When | Outcome |
+|------|---------|
+| The `ToolConfirmationHandler` has not answered when the window closes | The wait ends at the close and the call is declined; it does not wait in the approval store |
+| An approval, from any source, is applied at or after `at` | The call is declined |
+| A held call resumes after `at` | The call is declined, and the decision recorded for it is spent |
+
+The window is the instant the policy returns each time the call is evaluated, so a policy keeps
+it stable across resumes, for example by deriving it from the call's `function_call_id`.
+`ToolGate::with_clock` reads the time from a `ManualClock` in tests.
+
+`adk_core::authorize_tool_call_outcome(gate, call, facts)` returns a `ToolGateOutcome`, which
+carries every verdict: `Execute`, `Refuse`, `Pending` (with `expires_at` and `anchor`),
+`ReturnUnmade` and `NotNow`. `authorize_tool_call` keeps its signature and returns
+`outcome.into_authorization()`: a call returned unmade or not made now is a `Refuse` with its note
+or reason.
+
+```rust
+use adk_core::{
+    PolicyCall, PolicyDecision, PolicyVerdict, ToolPolicy, ToolPolicyRequest, async_trait,
+};
+use std::time::Duration;
+
+/// Holds payments for ten minutes from the call, and waits out a busy speaker.
+#[derive(Debug)]
+struct Payments;
+
+#[async_trait]
+impl ToolPolicy for Payments {
+    async fn evaluate(&self, _request: &ToolPolicyRequest) -> PolicyDecision {
+        PolicyDecision::Allow
+    }
+
+    async fn evaluate_verdict(
+        &self,
+        request: &ToolPolicyRequest,
+        _call: &PolicyCall<'_>,
+    ) -> PolicyVerdict {
+        if request.args["speaking"] == true {
+            return PolicyVerdict::not_now(Duration::from_secs(2), "the user is speaking");
+        }
+        match request.args["placed_at"].as_str().and_then(|at| at.parse::<chrono::DateTime<chrono::Utc>>().ok()) {
+            Some(placed_at) => PolicyVerdict::require_approval("a payment")
+                .expires_at(placed_at + chrono::Duration::minutes(10)),
+            None => PolicyVerdict::return_unmade("say when the payment was placed, as placed_at"),
+        }
+    }
 }
 ```
 
@@ -781,6 +862,44 @@ keep requests across restarts and share them between processes — `SqliteApprov
 `PostgresApprovalStore`, `RedisApprovalStore`, `MongoApprovalStore`, `Neo4jApprovalStore`,
 and `FirestoreApprovalStore` — each passing the same conformance suite. Install one with
 `Runner::builder().approval_store(...)`. See [Durable Stores](durable-stores.md).
+
+### Standing Grants
+
+A `StandingGrant` is a person's approval, given once, of one effect class within one task: while
+it is live, a held call of that class in that task runs without asking again (spec 3.8 §7.11).
+A run names its task with `RunConfig::builder().task(id)` (`RunConfig::task`, stored under
+`TASK_METADATA_KEY` in the run's request metadata); `ToolGate::with_task` overrides it for one
+gate. `adk_core::record_standing_grant(gate, grant)` records the grant in the run's audit trail
+and stores it with `ApprovalStore::grant_standing`; the governed path reads it with
+`ApprovalStore::standing_grant_for`.
+
+| A held call | Answered by a live grant |
+|-------------|--------------------------|
+| Its effect class, the tool's raised by any declared one, equals the grant's, in the grant's scope and task | Yes, after a decision recorded for that exact call |
+| Another class — `delete` under a `write_local` grant — or another task | No |
+| A tool or declared class that is never auto-allowed (`financial`, `publish_public`) | No; `record_standing_grant` refuses such a grant |
+| A call a person asked for, or one the decision gate holds | No |
+| A call whose effect class the governed path does not know (`authorize_tool_call` without `CallFacts`) | No |
+
+A grant with `expires_at` lapses at that instant. Each use is audited as an `approval` record
+with source `standing_grant`, the task, the effect class, the expiry and the grantor.
+`InMemoryApprovalStore` keeps grants; another store answers no call by a grant until it
+implements both methods, whose defaults report `approval.store_unsupported` and find none.
+
+```rust
+use adk_core::{ApprovalScope, EffectClass, RunConfig, StandingGrant, ToolGate};
+use adk_core::principal::SubjectRef;
+
+async fn grant_tidying(config: &RunConfig) -> adk_core::Result<()> {
+    let scope = ApprovalScope::new("desk", "ana", "session-1");
+    let gate = ToolGate::new(config, "desk-agent", "inv-1", scope.clone());
+    let grant = StandingGrant::new(scope, EffectClass::WriteLocal)
+        .for_task("tidy-downloads")
+        .expires_at(chrono::Utc::now() + chrono::Duration::hours(1))
+        .granted_by(SubjectRef::human("ana"));
+    adk_core::record_standing_grant(&gate, grant).await
+}
+```
 
 ### Approval Service
 
@@ -1650,7 +1769,7 @@ Order of evaluation in `LlmAgent` and `CodeActAgent`:
 5. The governed path (`adk_core::authorize_tool_call`) on the final arguments:
    1. Kill switch — a frozen run's call is answered `not run` and the run ends with a
       `governance.frozen` error at its next model call (`CodeActAgent`: at once). The switch
-      is also watched during step 8's wait for the handler, and a freeze there refuses the
+      is also watched during step 9's wait for the handler, and a freeze there refuses the
       call the same way
    2. Consent gate (`RunConfig::consent_gate`) — a tool the gate names with
       `ConsentGate::with_tool` runs only when the subject the agent acts for has live consent
@@ -1663,22 +1782,29 @@ Order of evaluation in `LlmAgent` and `CodeActAgent`:
       `Tool::egress` declaration the policy does not admit, or that declares nothing, is
       answered as not run; no policy decision, confirmation, or approval admits it (see
       [Network Egress Policy](egress.md#tool-declarations))
-   5. `ToolPolicy` — a denial becomes the call's result
-   6. Tool guardrails (`ToolGuardrailSet`) — a denial becomes the call's result; a revision is
+   5. Returned unmade, when the tool's `call_intent` says so (an `IntentTool` hidden argument)
+      — the note becomes the call's result, and the policy is not asked
+   6. `ToolPolicy` (`evaluate_verdict`) — a denial, an unmade call's note, or, after the
+      retries, a not-now reason becomes the call's result
+   7. Tool guardrails (`ToolGuardrailSet`) — a denial becomes the call's result; a revision is
       checked against the policy again
-   7. Decision gate, for a call the policy allows and nothing else holds — its advice can turn
+   8. Decision gate, for a call the policy allows and nothing else holds — its advice can turn
       the call's `Allow` into `RequireApproval`, never the reverse (see
       [Decision Gate](#decision-gate))
-   8. Confirmation, when the agent, the policy or the decision gate requires it — a call-ID
+   9. Confirmation, when the agent, the policy or the decision gate requires it, within the
+      policy's approval window (see [Verdicts](#verdicts)) — a call-ID
       decision, a fingerprint approval, the `ApprovalStore`, the run's `ToolReviewer` for a call
       the policy holds (see [Model Reviewer](#model-reviewer)), the `ToolConfirmationHandler`,
       or a hold. The harness's handler answers the calls of a change set, and the steps of a
       screen plan, from one decision of the person (see [Decisions for a Group of Calls](#decisions-for-a-group-of-calls))
-6. Action ledger (`ToolEffect::NonIdempotent` tools, `RunConfig::action_ledger`) — a recorded
-   call is answered from its record without executing (`CodeActAgent` raises the answer into
-   the script); otherwise the call is begun under its `ToolContext::idempotency_key()`. The kill
-   switch is then checked again, since the ledger write can outlast a freeze: a call frozen
-   here never starts. It is answered `not run` as in 5.1 (`adk_core::not_run_text`), and its
+6. Resource lane, then action ledger — a tool whose `Tool::resource_lane` names a lane first
+   takes it from `InvocationContext::resource_lanes`, queueing behind the call that holds it
+   (see [Resource Lanes](#resource-lanes)). Then, for `ToolEffect::NonIdempotent` tools and
+   `RunConfig::action_ledger`, a recorded call is answered from its record without executing
+   (`CodeActAgent` raises the answer into the script); otherwise the call is begun under its
+   `ToolContext::idempotency_key()`. The kill switch is then checked again, since the lane wait
+   and the ledger write can outlast a freeze: a call frozen here, or while queued, never
+   starts. It is answered `not run` as in 5.1 (`adk_core::not_run_text`), and its
    begun record is completed as `ActionOutcome::Failed` with that text, so a replay is
    answered `already_failed` with it rather than with an unknown outcome
 7. Tool executes under its timeout — the RBAC (`ProtectedTool`) and scope (`ScopeGuard`) wrappers
@@ -1689,8 +1815,13 @@ Order of evaluation in `LlmAgent` and `CodeActAgent`:
    since `tool_error_response` always shows that code's message. Only `ReadOnly` and `Idempotent`
    tools are retried, after a retryable error or a timeout, with backoff; no retry starts once
    a freeze is observed, and the last attempt's failure stands
-8. Action ledger completion — the outcome is recorded; a non-idempotent call that timed out or
-   panicked keeps its begun record and is answered with an `outcome_unknown` response
+8. Post-condition check, then action ledger completion — when the agent has a
+   `PostCondition` and the call ran and names the state it should leave
+   (`CallIntent::expectation`), an unmet check, or one that fails to run, returns the step
+   unmade and steps 9 and 10 do not run (see [Post-Condition Checks](#post-condition-checks)).
+   The outcome is then recorded: a call returned unmade by its check as failed with the
+   check's note; a non-idempotent call that timed out or panicked keeps its begun record and
+   is answered with an `outcome_unknown` response
 9. `on_tool_error` callbacks (plugins first) — when the tool failed, including an RBAC denial
 10. The runner's plugin `after_tool` callbacks, then `AfterToolCallback`,
     `AfterToolCallbackFull`, and enhanced plugins (`after_tool_call`). The first one that fails
@@ -1705,10 +1836,120 @@ Order of evaluation in `LlmAgent` and `CodeActAgent`:
 > **Note:** An `on_tool_error` callback that returns a fallback value replaces the error,
 > including an access denial. Keep fallbacks to tools whose failures are safe to paper over.
 
+### Resource Lanes
+
+A tool that drives something only one caller can use at once — a desktop, a browser profile, a
+serial device — names it with `Tool::resource_lane`. Calls of tools that name the same lane run
+one at a time across every session that shares the lanes (spec 3.8 §7.11):
+
+| Step | The lane |
+|------|----------|
+| The governed path, approval waits included | Not held, so a call waiting for a person never blocks another session |
+| The lane is busy | The call queues, first come first served, and the agent emits a `LaneState::Queued` event |
+| The lane is taken | The agent emits `LaneState::Acquired`; the tool's timeout starts after it, so time queued is not counted |
+| The call's attempts and retries | Held |
+| The call ends | Released |
+
+`Event::tool_lane_event` reads a lane event: the lane, its state, the tool, and the call ID.
+Lane events are partial, like tool progress, and are never persisted. `LlmAgent` and
+`CodeActAgent` take lanes the same way, through `adk_core::take_resource_lane`.
+
+| Lanes | Shared by |
+|-------|-----------|
+| `LaneRegistry::shared` (the default) | Every runner and context in the process |
+| `RunnerConfigBuilder::resource_lanes(lanes)` or `Runner::with_resource_lanes` | The runners given the same `Arc` |
+| An implementation of `ResourceLanes` | Whatever it spans, such as several processes |
+
+A context wrapper forwards `InvocationContext::resource_lanes`; one that does not falls back to
+the process's registry. Realtime runners do not take lanes.
+
+```rust
+use adk_core::{LaneRegistry, Result, Tool, ToolContext};
+use adk_runner::Runner;
+use async_trait::async_trait;
+use serde_json::Value;
+use std::sync::Arc;
+
+struct Click;
+
+#[async_trait]
+impl Tool for Click {
+    fn name(&self) -> &str {
+        "click"
+    }
+    fn description(&self) -> &str {
+        "Clicks a point on the desktop"
+    }
+    fn resource_lane(&self) -> Option<&str> {
+        Some("desktop")
+    }
+    async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> Result<Value> {
+        Ok(Value::Null)
+    }
+}
+
+let runner = Runner::builder()
+    .app_name("desk")
+    .agent(agent)
+    .session_service(sessions)
+    .resource_lanes(Arc::new(LaneRegistry::new()))
+    .build()?;
+```
+
+### Post-Condition Checks
+
+A tool whose action can succeed without taking effect — a click that missed, a dialog that
+stayed open — states what each call should leave with `CallIntent::expecting` in
+`Tool::call_intent`. An agent given a `PostCondition` (`LlmAgentBuilder::post_condition`,
+`CodeActAgentBuilder::post_condition`) checks it after the call runs (spec 3.8 §7.11):
+
+| The check | The model, or the script, reads |
+|-----------|---------------------------------|
+| `PostConditionOutcome::Met` | The tool's result |
+| `PostConditionOutcome::Unmet`, or the check fails to run | `{"status": "unmade", "note": ...}`, with `ToolResultStatus::Unmade` |
+| No expectation, or the call failed | The answer as without a check; nothing is checked |
+
+An unmet check is the step's answer, as for a call the governed path returns unmade: the
+`on_tool_error` and after-tool stages do not replace it, an ordered batch
+(`Tool::batch_group`) answers its later calls with the halt text, and the action-ledger record
+is completed as failed with the note. The check runs while the call still holds its
+[resource lane](#resource-lanes), so another session's action cannot change the screen first.
+
+| Check | Does |
+|-------|------|
+| `DecisionPostCondition` | Takes a screenshot from a `ComputerActuator` and asks a `DecisionModel` a binary question about it; met when the probability of yes reaches `with_min_probability` (0.5 by default). A refused, unsure or unavailable answer, or no screenshot, is unmet |
+| An implementation of `PostCondition` | `capture` takes the screenshot, none by default; `check` reads it |
+| `adk_core::perform_checked` | Performs a batch of computer actions, each with an optional expectation, and stops at the first action that fails or check that is unmet; its `BatchActuation::failure` is `post_condition.unmet` |
+
+```rust
+use adk_core::{CallIntent, Result, Tool, ToolContext};
+use async_trait::async_trait;
+use serde_json::Value;
+use std::sync::Arc;
+
+struct Save;
+
+#[async_trait]
+impl Tool for Save {
+    fn name(&self) -> &str {
+        "save"
+    }
+    fn description(&self) -> &str {
+        "Saves the open document"
+    }
+    fn call_intent(&self, _args: &Value) -> CallIntent {
+        CallIntent::default().expecting("the title bar no longer shows unsaved changes")
+    }
+    async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> Result<Value> {
+        Ok(Value::Null)
+    }
+}
+```
+
 ### Decisions for a Group of Calls
 
 Two harness mechanisms let a person decide several held calls at once. Both live in the
-`ToolConfirmationHandler` at step 5.8, so `LlmAgent`, `CodeActAgent` and the realtime runners
+`ToolConfirmationHandler` at step 5.9, so `LlmAgent`, `CodeActAgent` and the realtime runners
 reach them through the same governed path, and both answer each call with its own arguments
 plus a binding to what the person saw, which the governed path checks against the policy again.
 
@@ -1744,13 +1985,16 @@ provider flags.
 | 3. A before-tool callback answers with text | `not_run` | — |
 | 3. A before-tool callback answers with a function response, or an enhanced plugin with a result | The callback's own | — |
 | 4. Circuit breaker open | `not_run` | — |
-| 5.1 Kill switch, including a freeze that ends step 5.8's wait for the handler or refuses a resumed held call | `not_run` | `governance.frozen` or `governance.stale` |
+| 5.1 Kill switch, including a freeze that ends step 5.9's wait for the handler or refuses a resumed held call | `not_run` | `governance.frozen` or `governance.stale` |
 | 5.3 Resume binding mismatch | `refused` | — |
 | 5.4 Egress policy refusal | `refused` | — |
-| 5.5 `ToolPolicy` denial | `refused` | — |
-| 5.6 Tool guardrail denial | `refused` | — |
-| 5.8 A declined or timed-out confirmation | `refused` | — |
-| 5.8 Held for confirmation, including a call the decision gate holds | `held` | — |
+| 5.5 Returned unmade by the tool's `call_intent` | `unmade` | — |
+| 5.6 `ToolPolicy` denial | `refused` | — |
+| 5.6 `ToolPolicy` returns the call unmade | `unmade` | — |
+| 5.6 `ToolPolicy` answers not now, after the retries | `not_run` | — |
+| 5.7 Tool guardrail denial | `refused` | — |
+| 5.9 A declined or timed-out confirmation, or an approval past its window | `refused` | — |
+| 5.9 Held for confirmation, including a call the decision gate holds | `held` | — |
 | 6. Action ledger record: succeeded / failed / failed with a `not run` text / begun without an outcome | `succeeded` / `failed` / `not_run` / `outcome_unknown` | — |
 | 6. Action ledger cannot be read or written | `not_run` | The ledger's error |
 | 6. Kill switch after the ledger write | `not_run` | `governance.frozen` or `governance.stale` |
@@ -1801,6 +2045,41 @@ control.unfreeze();
 
 The error is `ErrorCategory::Forbidden` and not retryable, so a caller's retry loop does not
 spin against a frozen runner.
+
+### Pausing a Task
+
+`GovernanceControl::pause_task(task, reason)` pauses one task instead of freezing everything:
+each run whose `RunConfig::task` is `task` holds at its next tool call, where the governed path
+reaches it, and goes on when `resume_task(task)` lifts the pause. Runs of other tasks proceed,
+and the paused run is not ended (spec 3.8 §7.11).
+
+| While a task is paused | Effect |
+|------------------------|--------|
+| A tool call of the task | Waits before the kill-switch check; nothing is recorded until it goes on |
+| A freeze | Ends the wait, and the call meets the kill switch |
+| The batch's approval fails | Ends the wait with an error, as for a confirmation wait |
+| Another task's call | Proceeds |
+
+A mirrored control pauses a task whose `GovernanceScope::Task(id)` state is frozen in its
+`GovernanceStateStore`, when the scope is among `GovernanceMirrorConfig::with_scopes`; a task's
+state never freezes execution. Pauses and resumes are recorded as `governance.task_pause` and
+`governance.task_resume` with an attached audit trail.
+
+```rust
+use adk_core::{Content, RunConfig, SessionId, UserId};
+
+runner.governance().pause_task("tidy-downloads", "the user stepped in");
+let held = runner
+    .run_with_config(
+        UserId::new("ana")?,
+        SessionId::new("session-1")?,
+        Content::new("user").with_text("carry on"),
+        Some(RunConfig::builder().task("tidy-downloads").build()),
+    )
+    .await?;
+// ... the run holds at its next tool call ...
+runner.governance().resume_task("tidy-downloads");
+```
 
 `adk-server` shares one control across every runner it builds (`ServerConfig::governance`) and
 exposes `POST /api/admin/freeze` and `POST /api/admin/unfreeze` to administrators — callers with

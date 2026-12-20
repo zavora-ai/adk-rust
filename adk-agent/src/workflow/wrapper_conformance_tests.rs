@@ -16,7 +16,7 @@ use super::branch_context::BranchContext;
 use super::shared_state_context::SharedStateContext;
 use adk_core::{
     Agent, CallbackContext, Content, Event, InvocationContext, Memory, Part, ReadonlyContext,
-    Result, RunConfig, Session, SharedState, ToolOutcome,
+    ResourceLanes, Result, RunConfig, Session, SharedState, ToolOutcome,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -33,6 +33,7 @@ const SENTINEL_STATE_KEY: &str = "sentinel-shared-key";
 
 const SENTINEL_ARTIFACT: &str = "sentinel-artifact";
 const SENTINEL_MEMORY_AUTHOR: &str = "sentinel-memory-author";
+const SENTINEL_LANE: &str = "sentinel-lane";
 
 struct SentinelArtifacts;
 
@@ -104,11 +105,16 @@ struct SentinelContext {
     session: SentinelSession,
     shared: Arc<SharedState>,
     inbox: adk_core::SteeringInbox,
+    lanes: Arc<adk_core::LaneRegistry>,
+    /// Holds [`SENTINEL_LANE`] in `lanes`, so a forwarded registry is told from the shared one.
+    _held_lane: adk_core::LanePermit,
 }
 
 impl SentinelContext {
     /// `SharedState` mutation is async, so callers seed it via [`seeded_shared_state`].
     fn with_shared(shared: Arc<SharedState>) -> Self {
+        let lanes = Arc::new(adk_core::LaneRegistry::new());
+        let held_lane = lanes.try_acquire(SENTINEL_LANE).expect("a new registry has the lane free");
         Self {
             content: Content {
                 role: "user".to_string(),
@@ -118,6 +124,8 @@ impl SentinelContext {
             session: SentinelSession { state: SentinelState },
             shared,
             inbox: sentinel_inbox(),
+            lanes,
+            _held_lane: held_lane,
         }
     }
 }
@@ -140,6 +148,14 @@ fn assert_steering_forwarded(label: &str, wrapped: &Arc<dyn InvocationContext>) 
         inbox.drain().len(),
         1,
         "{label}: steering inbox was replaced rather than forwarded"
+    );
+}
+
+/// Assert that `wrapped` forwards the sentinel's resource lanes, whose lane is held.
+fn assert_lanes_forwarded(label: &str, wrapped: &Arc<dyn InvocationContext>) {
+    assert!(
+        wrapped.resource_lanes().try_acquire(SENTINEL_LANE).is_none(),
+        "{label}: resource lanes were replaced rather than forwarded"
     );
 }
 
@@ -243,6 +259,9 @@ impl InvocationContext for SentinelContext {
     fn steering_inbox(&self) -> Option<adk_core::SteeringInbox> {
         Some(self.inbox.clone())
     }
+    fn resource_lanes(&self) -> Arc<dyn ResourceLanes> {
+        self.lanes.clone()
+    }
     async fn get_secret(&self, name: &str) -> Result<Option<String>> {
         Ok(if name == SENTINEL_SECRET_NAME {
             Some(SENTINEL_SECRET_VALUE.to_string())
@@ -301,6 +320,8 @@ async fn assert_capabilities_preserved(label: &str, wrapped: Arc<dyn InvocationC
         "{label}: memory service was replaced rather than forwarded"
     );
 
+    assert_lanes_forwarded(label, &wrapped);
+
     // Identity must survive untouched too.
     assert_eq!(wrapped.app_name(), "sentinel-app", "{label}: app name was lost");
     assert_eq!(wrapped.user_id(), "sentinel-user", "{label}: user id was lost");
@@ -343,6 +364,7 @@ async fn shared_state_context_preserves_capabilities() {
     assert!(wrapped.artifacts().is_some(), "SharedStateContext: artifacts were dropped");
     assert!(wrapped.memory().is_some(), "SharedStateContext: memory was dropped");
     assert_steering_forwarded("SharedStateContext", &wrapped);
+    assert_lanes_forwarded("SharedStateContext", &wrapped);
 }
 
 #[tokio::test]
@@ -407,6 +429,7 @@ async fn sentinel_reports_non_default_capabilities() {
     assert!(ctx.artifacts().is_some());
     assert!(ctx.memory().is_some());
     assert!(ctx.steering_inbox().is_some());
+    assert!(ctx.resource_lanes().try_acquire(SENTINEL_LANE).is_none());
     let _ = Event::new("sentinel-invocation");
 }
 

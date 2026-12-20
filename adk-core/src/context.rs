@@ -717,6 +717,16 @@ pub trait InvocationContext: CallbackContext {
         None
     }
 
+    /// Returns the [`ResourceLanes`](crate::ResourceLanes) that serialise this run's calls of
+    /// tools naming a [`resource_lane`](crate::Tool::resource_lane).
+    ///
+    /// A runner returns the lanes it was built with; a wrapper context forwards it. The
+    /// default returns [`LaneRegistry::shared`](crate::LaneRegistry::shared), the registry of
+    /// the whole process.
+    fn resource_lanes(&self) -> Arc<dyn crate::ResourceLanes> {
+        crate::LaneRegistry::shared()
+    }
+
     /// Retrieve a secret by name from the configured secret provider.
     ///
     /// Returns `Ok(Some(value))` when a provider is configured and the secret
@@ -1105,6 +1115,9 @@ pub const STATIC_TOOL_ORIGIN: &str = "static";
 /// [`ToolOrigin::source`] of a provider-executed built-in tool the agent declares without a
 /// [`Tool`](crate::Tool) of its own.
 pub const BUILTIN_TOOL_ORIGIN: &str = "builtin";
+
+/// The [`RunConfig::request_metadata`] key that names the run's task ([`RunConfig::task`]).
+pub const TASK_METADATA_KEY: &str = "adk.task";
 
 /// Who published a tool and what it declared, as recorded on a call held for approval.
 ///
@@ -2051,6 +2064,41 @@ impl RunConfig {
         futures::future::select_all(waits).await.0
     }
 
+    /// The task the run works on, set with [`RunConfigBuilder::task`]: the
+    /// [`TASK_METADATA_KEY`] entry of [`request_metadata`](Self::request_metadata).
+    ///
+    /// A task groups runs for [standing grants](crate::StandingGrant) and for
+    /// [pauses](crate::GovernanceControl::pause_task).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::RunConfig;
+    ///
+    /// assert_eq!(RunConfig::builder().task("invoice-42").build().task(), Some("invoice-42"));
+    /// assert_eq!(RunConfig::default().task(), None);
+    /// ```
+    pub fn task(&self) -> Option<&str> {
+        self.request_metadata.get(TASK_METADATA_KEY).map(String::as_str)
+    }
+
+    /// Whether any of the run's [`governance`](Self::governance) controls pauses `task`.
+    pub fn is_task_paused(&self, task: &str) -> bool {
+        self.governance.iter().any(|control| control.is_task_paused(task))
+    }
+
+    /// Waits until none of the run's [`governance`](Self::governance) controls pauses `task`.
+    pub async fn task_resumed(&self, task: &str) {
+        while self.is_task_paused(task) {
+            let waits = self
+                .governance
+                .iter()
+                .filter(|control| control.is_task_paused(task))
+                .map(|control| Box::pin(control.task_resumed(task)));
+            futures::future::select_all(waits).await;
+        }
+    }
+
     /// The acting context of the agent named `agent_name` running for `user_id`.
     ///
     /// See [`ActingConfig::acting_context_for`](crate::ActingConfig::acting_context_for).
@@ -2511,6 +2559,23 @@ impl RunConfigBuilder {
     /// ```
     pub fn request_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.config.request_metadata.insert(key.into(), value.into());
+        self
+    }
+
+    /// Names the task the run works on ([`RunConfig::task`]), under [`TASK_METADATA_KEY`] in
+    /// the run's request metadata.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{RunConfig, TASK_METADATA_KEY};
+    ///
+    /// let config = RunConfig::builder().task("invoice-42").build();
+    /// assert_eq!(config.request_metadata[TASK_METADATA_KEY], "invoice-42");
+    /// ```
+    #[must_use]
+    pub fn task(mut self, task: impl Into<String>) -> Self {
+        self.config.request_metadata.insert(TASK_METADATA_KEY.to_string(), task.into());
         self
     }
 

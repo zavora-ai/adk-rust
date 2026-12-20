@@ -175,6 +175,7 @@ pub(crate) struct MockInvocationContext {
     session: MockSession,
     run_config: RunConfig,
     steering_inbox: Option<adk_core::SteeringInbox>,
+    resource_lanes: Option<Arc<dyn adk_core::ResourceLanes>>,
 }
 
 impl MockInvocationContext {
@@ -186,6 +187,7 @@ impl MockInvocationContext {
             session: MockSession::new(HashMap::new()),
             run_config: RunConfig::default(),
             steering_inbox: None,
+            resource_lanes: None,
         }
     }
 
@@ -237,6 +239,12 @@ impl MockInvocationContext {
     /// Attach a steering inbox, as a runner does for every run.
     pub(crate) fn with_steering_inbox(mut self, inbox: adk_core::SteeringInbox) -> Self {
         self.steering_inbox = Some(inbox);
+        self
+    }
+
+    /// Serialise calls of tools naming a resource lane with `lanes`, as a runner does.
+    pub(crate) fn with_resource_lanes(mut self, lanes: Arc<dyn adk_core::ResourceLanes>) -> Self {
+        self.resource_lanes = Some(lanes);
         self
     }
 
@@ -306,6 +314,12 @@ impl InvocationContext for MockInvocationContext {
     }
     fn steering_inbox(&self) -> Option<adk_core::SteeringInbox> {
         self.steering_inbox.clone()
+    }
+    fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
+        match &self.resource_lanes {
+            Some(lanes) => lanes.clone(),
+            None => adk_core::LaneRegistry::shared(),
+        }
     }
 }
 

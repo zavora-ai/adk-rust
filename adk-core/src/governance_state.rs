@@ -1,7 +1,7 @@
 //! Durable freeze state for the kill switch, shared by every replica.
 //!
-//! A [`GovernanceStateStore`] records whether an organisation, a tenant, or one agent is
-//! frozen, who froze it, and why. Every change is a compare-and-swap on the scope's
+//! A [`GovernanceStateStore`] records whether an organisation, a tenant, one agent, or one
+//! task is frozen, who froze it, and why. Every change is a compare-and-swap on the scope's
 //! `epoch`, so two operators who act at once cannot silently overwrite each other: the
 //! second sees `governance.conflict`, re-reads, and decides again. Replicas read the
 //! store to learn of a freeze issued anywhere; the store is the durable truth and any
@@ -12,6 +12,7 @@
 //! | [`Org`](GovernanceScope::Org) | `org` |
 //! | [`Tenant`](GovernanceScope::Tenant) | `tenant:{tenant}` |
 //! | [`Agent`](GovernanceScope::Agent) | `agent:{agent id}` |
+//! | [`Task`](GovernanceScope::Task) | `task:{task}` |
 //!
 //! # Backend primitives
 //!
@@ -56,15 +57,21 @@ pub enum GovernanceScope {
     Tenant(String),
     /// One agent.
     Agent(AgentId),
+    /// One task: its runs share the task's id ([`RunConfig::task`](crate::RunConfig::task)).
+    /// A frozen state for a task scope pauses the task instead of freezing execution: its
+    /// runs hold at their next tool call and go on when it is lifted (spec 3.8 §7.11).
+    Task(String),
 }
 
 impl GovernanceScope {
-    /// Returns the canonical storage key: `org`, `tenant:{tenant}`, or `agent:{id}`.
+    /// Returns the canonical storage key: `org`, `tenant:{tenant}`, `agent:{id}`, or
+    /// `task:{task}`.
     pub fn key(&self) -> String {
         match self {
             Self::Org => "org".to_string(),
             Self::Tenant(tenant) => format!("tenant:{tenant}"),
             Self::Agent(agent) => format!("agent:{agent}"),
+            Self::Task(task) => format!("task:{task}"),
         }
     }
 }

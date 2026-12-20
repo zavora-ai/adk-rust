@@ -393,12 +393,18 @@ let _log_line = err.diagnostics().to_string(); // everything but the message
 
 ## Governed Tool Execution
 
-`LlmAgent` and `CodeActAgent` run each tool call through `authorize_tool_call` after plugin and callback rewrites and immediately before `Tool::execute`:
+`LlmAgent` and `CodeActAgent` run each tool call through `authorize_tool_call_outcome`, with the call's `CallFacts`, after plugin and callback rewrites and immediately before `Tool::execute`; `authorize_tool_call` is the same path without facts, returning a `ToolAuthorization`:
 
 | Step | Type | Effect |
 |------|------|--------|
 | Kill switch | `GovernanceControl` | A frozen run ends with a `governance.frozen` error |
+| Pause per task | `GovernanceControl::pause_task`, `RunConfigBuilder::task`, `GovernanceScope::Task` | Holds a task's runs at their next tool call until `resume_task`, while other tasks proceed; a freeze still ends them |
+| Standing grant | `StandingGrant`, `record_standing_grant`, `ApprovalStore::grant_standing` | Approves one effect class within one task until it lapses, audited at creation and on each use; never a `financial` or `publish_public` call, one a person asked for, or one the decision gate holds |
+| Resource lane | `Tool::resource_lane`, `ResourceLanes`, `LaneRegistry`, `take_resource_lane` | Calls of tools naming the same lane run one at a time across sessions; the lane is taken after the governed path, so an approval wait never holds it, and before the tool's timeout starts; `Event::tool_lane` reports `Queued` and `Acquired` |
+| Post-condition check | `PostCondition`, `CallIntent::expecting`, `DecisionPostCondition`, `perform_checked` | After a governed call runs, checks the state its call expected, such as on a screenshot; an unmet check returns the step unmade and stops its ordered batch |
 | Resume binding | `GovernedCall::resuming` | A resumed held call runs only for the agent that held it, on a tool with the `ToolOrigin` it was held for |
+| Call intent | `Tool::call_intent`, `CallIntent`, `CallFacts` | The tool's effect class and the class the call declares reach the policy (`PolicyCall`) and the decision gate (`GateCall`); a call its tool returns unmade, such as an `IntentTool` hidden argument, is answered before the policy |
+| Verdict | `ToolPolicy::evaluate_verdict`, `PolicyVerdict`, `ToolGateOutcome` | Beyond allow, deny and require approval: `ReturnUnmade` answers the call with a note (`ToolResultStatus::Unmade`), `NotNow` asks again after `retry_after` without a model call, and `RequireApproval`'s `expires_at` closes the approval window — an approval at or after it is a denial (`ToolGate::with_clock` for tests); the default converts `evaluate_call`'s decision |
 | Policy | `ToolPolicy`, `DeclarativePolicy`, `StrictestPolicy` | Allow, deny, or require approval; `DeclarativePolicy` denies unlisted tools; `evaluate_call` also receives the tool's `ToolOrigin` and the call ID (`PolicyCall`); `StrictestPolicy` applies several policies and keeps the strictest decision |
 | Screen | `ToolCallScreen` | The agent's guardrails; a rewrite is checked against the policy again |
 | Decision gate | `DecisionGate`, `DecisionModelGate`, `GateRule` | Advisory: a decision model's answers about a call the policy allows can hold it for a person (`ToolGate::with_decision_gate`); it never turns `RequireApproval` into `Allow`, a doubtful answer, a gate error or no answer within `DecisionGate::timeout` (60 s by default) holds the call, a freeze ends the wait, each raise is audited with the rule details of spec 3.8 §9.3, the run's reviewer never decides a call it holds, and a resumed call is answered by its recorded decision |
