@@ -842,6 +842,23 @@ fn build() -> Result<AnthropicClient, adk_core::AdkError> {
 `claude-opus-4-5` is deprecated and retires on 2027-01-22; Claude Sonnet 4.5, Opus 4.1, Opus 4,
 Sonnet 4 and the Claude 3 models are retired.
 
+### Request options
+
+`AnthropicClient` reads `RequestOptions` from `extensions["adk"]` on every Messages request and
+token count. A request option wins over the client's `AnthropicConfig`; a request adapter runs
+after both and can still change the body.
+
+| `RequestOptions` | Messages field | Checks |
+|------------------|----------------|--------|
+| `effort` | `output_config.effort`, `low` to `max`, in place of `GenerateContentConfig::effort` and `AnthropicConfig::effort`; `xhigh` and `max` raise the default output cap and the automatic task budget as a configured effort does | Checked against the model's [capability row](#model-capabilities): the nearest level under `EffortPolicy::Clamp`, `model.anthropic.effort_unsupported` under `EffortPolicy::Refuse`. A model with no effort control (Claude Sonnet 4.5, Haiku 4.5 and earlier) ignores it with a debug log, or refuses it under `Refuse` |
+| `tool_choice` | `Auto` sends nothing (the API's default); `None` and an empty `Only` send `{"type": "none"}`; `Required` sends `{"type": "any"}` | `Required` fails with `model.anthropic.tool_choice_unsupported` on `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-fable-5-2` and `claude-fable-5-1`, which return 400 for a forced choice, and on a request with no tool; `Only(names)` always fails, since the Messages API has no allowed-tools list |
+| `service_tier` | `Priority` sends `speed: "fast"`; `Standard` sends no `speed`, whatever `AnthropicConfig::fast_mode` says; `Auto` keeps the client's setting | `Priority` fails with `model.anthropic.service_tier_unsupported` on a model without fast mode; `Batch` (use Message Batches), `Flex`, `Ultrafast` and `Scale` always fail |
+| `cache.ttl` | `cache_control: {"type": "ephemeral", "ttl": "5m"}` for `Short` or `"1h"` for `Long`, at the top level and on every breakpoint, in place of `AnthropicConfig::prompt_cache_ttl` | Turns on automatic caching when `AnthropicConfig::prompt_caching` is off |
+| `cache.breakpoints` | `cache_control` on the last block of the message a content became, or on the system prompt for a `system` content | An index past the contents fails with `model.anthropic.invalid_cache_breakpoint`; a content left out of the request takes none. Anthropic accepts at most four breakpoints per request |
+| `cache.key`, `cache.diagnostics` | Not sent | Debug log |
+| `end_user` | `metadata.user_id` | — |
+| `compaction`, `model` | Not sent | Debug log; on-demand compaction is [native compaction](anthropic.md#on-demand-compaction) |
+
 ---
 
 ## DeepSeek

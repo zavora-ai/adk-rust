@@ -59,7 +59,7 @@ pub struct AnthropicClient {
 
 /// The identifier from `claude-` on, so a platform ID such as `anthropic.claude-sonnet-5-5`
 /// or `us.anthropic.claude-opus-4-7-v1` follows the first-party model's contract.
-fn claude_id(model: &str) -> &str {
+pub(super) fn claude_id(model: &str) -> &str {
     model.find("claude-").map_or(model, |start| &model[start..])
 }
 
@@ -146,7 +146,7 @@ impl AnthropicClient {
 
     /// Whether `model` takes `speed: "fast"`: Opus 5.5, Fable 5.2 and Mythos 5.2, and Opus 5
     /// in research preview. Opus 4.8 lost fast mode on 2026-11-30.
-    fn supports_fast_mode(model: &str) -> bool {
+    pub(super) fn supports_fast_mode(model: &str) -> bool {
         let model = claude_id(model);
         ["claude-opus-5", "claude-fable-5-2", "claude-mythos-5-2"]
             .iter()
@@ -188,33 +188,91 @@ impl AnthropicClient {
     }
 
     /// The thinking mode and effort of one request (spec 3.1 §7.23, §10 C4): the request's
-    /// `effort` wins over the client's for this call; a model with no effort control keeps
-    /// the client's configuration and the request's effort is logged and ignored.
+    /// effort — `RequestOptions::effort`, else `GenerateContentConfig::effort` — wins over the
+    /// client's for this call, checked against the model's capability row; a model with no
+    /// effort control keeps the client's configuration and the request's effort is logged and
+    /// ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns `request_options.invalid` when the request's options do not parse, and
+    /// `model.anthropic.effort_unsupported` under `EffortPolicy::Refuse` for a level the
+    /// model does not take.
     fn request_posture(
         model: &str,
         request: &LlmRequest,
         config: &AnthropicConfig,
-    ) -> (Option<super::config::ThinkingMode>, Option<super::config::Effort>) {
+    ) -> Result<(Option<super::config::ThinkingMode>, Option<super::config::Effort>), AdkError>
+    {
         let configured = (config.thinking.clone(), config.effort);
-        let Some(level) = request.config.as_ref().and_then(|config| config.effort) else {
-            return configured;
+        let options = adk_core::RequestOptions::from_request(request)?;
+        let Some(level) =
+            options.effective_effort(request.config.as_ref().and_then(|config| config.effort))
+        else {
+            return Ok(configured);
         };
-        match Self::effort_control(model) {
-            EffortControl::Adaptive => {
-                (configured.0.or(Some(super::config::ThinkingMode::Adaptive)), Some(level.into()))
-            }
-            EffortControl::EffortOnly => (configured.0, Some(level.into())),
+        let refuse = options.effort_policy == adk_core::EffortPolicy::Refuse;
+        let control = Self::effort_control(model);
+        let takes_effort = match control {
+            EffortControl::Adaptive | EffortControl::EffortOnly => true,
             // The operator configured an effort, so the endpoint takes one.
-            EffortControl::Unknown if configured.1.is_some() => (configured.0, Some(level.into())),
-            EffortControl::Unknown | EffortControl::Unsupported => {
+            EffortControl::Unknown => configured.1.is_some(),
+            EffortControl::Unsupported => false,
+        };
+        if !takes_effort {
+            if refuse {
+                return Err(super::options::refuse(
+                    super::options::EFFORT_UNSUPPORTED,
+                    format!(
+                        "{model} has no reasoning effort control; leave the effort unset, or use \
+                         EffortPolicy::Clamp to send the request without it"
+                    ),
+                ));
+            }
+            tracing::debug!(
+                model.name = model,
+                effort = %level,
+                "model has no effort control; the request's effort is ignored"
+            );
+            return Ok(configured);
+        }
+        let policy = options.effort_policy;
+        let level = crate::catalog::validate_effort("anthropic", claude_id(model), level, policy)?;
+        use super::config::Effort;
+        use adk_core::EffortLevel;
+        let effort = match level {
+            EffortLevel::Low => Effort::Low,
+            EffortLevel::Medium => Effort::Medium,
+            EffortLevel::High => Effort::High,
+            EffortLevel::XHigh => Effort::XHigh,
+            EffortLevel::Max => Effort::Max,
+            // `low` to `max` is the whole Messages scale: a model without a row clamps the rest.
+            other => {
+                if refuse {
+                    return Err(super::options::refuse(
+                        super::options::EFFORT_UNSUPPORTED,
+                        format!(
+                            "{model} takes reasoning effort low, medium, high, xhigh or max, not \
+                             {other}; choose one of those, or use EffortPolicy::Clamp to send low"
+                        ),
+                    ));
+                }
                 tracing::debug!(
                     model.name = model,
-                    effort = %level,
-                    "model has no effort control; the request's effort is ignored"
+                    effort.requested = %other,
+                    effort.sent = "low",
+                    "anthropic has no such effort level; sending the nearest"
                 );
-                configured
+                Effort::Low
             }
-        }
+        };
+        let thinking = match control {
+            EffortControl::Adaptive => configured.0.or(Some(super::config::ThinkingMode::Adaptive)),
+            EffortControl::EffortOnly | EffortControl::Unknown | EffortControl::Unsupported => {
+                configured.0
+            }
+        };
+        Ok((thinking, Some(effort)))
     }
 
     /// The `max_tokens` one request sends when it names no cap of its own: the configured
@@ -226,8 +284,9 @@ impl AnthropicClient {
         request: &LlmRequest,
         config: &AnthropicConfig,
     ) -> u32 {
+        // A refused effort fails the request when it is built; here it raises nothing.
         let deep = matches!(
-            Self::request_posture(model, request, config).1,
+            Self::request_posture(model, request, config).ok().and_then(|posture| posture.1),
             Some(super::config::Effort::XHigh | super::config::Effort::Max)
         );
         if deep && config.max_tokens.is_none() {
@@ -692,7 +751,11 @@ impl AnthropicClient {
             )
             .with_provider("anthropic"));
         }
-        if anthropic_config.fast_mode && !Self::supports_fast_mode(model) {
+        let options = adk_core::RequestOptions::from_request(request)?;
+        super::options::log_unsent(&options);
+        let fast_mode =
+            super::options::fast_mode(model, options.service_tier, anthropic_config.fast_mode)?;
+        if fast_mode && !Self::supports_fast_mode(model) {
             return Err(AdkError::new(
                 ErrorComponent::Model,
                 ErrorCategory::InvalidInput,
@@ -744,7 +807,13 @@ impl AnthropicClient {
         // The built-in tools `ToolUnionParam` holds join the typed tools; the others are
         // appended to the body when it is sent (`send_unary`, `open_stream`).
         let config = request.config.as_ref();
-        tools.extend(Self::built_in_tools(request)?.0);
+        let (built_in_tools, unmodelled_tools) = Self::built_in_tools(request)?;
+        tools.extend(built_in_tools);
+        let tool_choice = super::options::tool_choice(
+            model,
+            options.tool_choice.as_ref(),
+            !tools.is_empty() || !unmodelled_tools.is_empty(),
+        )?;
         // Computer and browser use take the form this model accepts, and the history's
         // member calls and results follow that form.
         super::toolsets::resolve_for_model(model, &mut tools)?;
@@ -752,8 +821,10 @@ impl AnthropicClient {
 
         let mut system_parts: Vec<String> = Vec::new();
         let mut messages = Vec::new();
+        // The message each content became, for cache breakpoints placed after a content.
+        let mut content_messages = vec![None; request.contents.len()];
 
-        for content in &request.contents {
+        for (position, content) in request.contents.iter().enumerate() {
             if content.role == "system" {
                 // Requirement 1.1: Extract system-role content text parts
                 let text: String = content
@@ -778,7 +849,45 @@ impl AnthropicClient {
                     adk_anthropic::MessageParamContent::Array(blocks) => blocks.is_empty(),
                 };
                 if !empty {
+                    content_messages[position] = Some(messages.len());
                     messages.push(message);
+                }
+            }
+        }
+
+        // The request's cache TTL wins over the client's and turns on automatic caching.
+        let cache = options.cache.as_ref();
+        let request_ttl = cache.and_then(|cache| cache.ttl).and_then(super::options::cache_ttl);
+        let prompt_caching = anthropic_config.prompt_caching || request_ttl.is_some();
+        let prompt_cache_ttl = request_ttl.or_else(|| anthropic_config.prompt_cache_ttl.clone());
+        let breakpoint = match &prompt_cache_ttl {
+            Some(ttl) => adk_anthropic::CacheControlEphemeral::new().with_ttl(ttl.clone()),
+            None => adk_anthropic::CacheControlEphemeral::new(),
+        };
+        let mut system_breakpoint = false;
+        for &position in cache.map_or(&[][..], |cache| cache.breakpoints.as_slice()) {
+            match request.contents.get(position) {
+                None => {
+                    return Err(super::options::refuse(
+                        super::options::INVALID_CACHE_BREAKPOINT,
+                        format!(
+                            "cache breakpoint {position} is past the request's {} contents; \
+                             give the index of a content in LlmRequest::contents",
+                            request.contents.len()
+                        ),
+                    ));
+                }
+                Some(content) if content.role == "system" => system_breakpoint = true,
+                Some(_) => {
+                    let placed = content_messages[position].is_some_and(|index| {
+                        super::options::mark_message(&mut messages[index], &breakpoint)
+                    });
+                    if !placed {
+                        tracing::debug!(
+                            content.index = position,
+                            "no block of the content takes a cache breakpoint; none placed"
+                        );
+                    }
                 }
             }
         }
@@ -788,7 +897,7 @@ impl AnthropicClient {
         let system_prompt =
             if system_parts.is_empty() { None } else { Some(system_parts.join("\n")) };
 
-        let (thinking, effort) = Self::request_posture(model, request, anthropic_config);
+        let (thinking, effort) = Self::request_posture(model, request, anthropic_config)?;
 
         // Requirement 7.3: Force temperature to 1.0 when thinking is enabled
         let temperature = if Self::rejects_sampling(model) || version_rejects_sampling {
@@ -824,15 +933,23 @@ impl AnthropicClient {
             temperature,
             top_p,
             top_k,
-            anthropic_config.prompt_caching,
-            anthropic_config.prompt_cache_ttl.as_ref(),
+            prompt_caching,
+            prompt_cache_ttl.as_ref(),
             thinking.as_ref(),
             effort,
-            anthropic_config.fast_mode,
+            fast_mode,
             anthropic_config.inference_geo.as_deref(),
             anthropic_config.service_tier.as_deref(),
             anthropic_config.context_management.as_ref(),
         );
+        if system_breakpoint {
+            super::options::mark_system(&mut params.system, &breakpoint);
+        }
+        params.tool_choice = tool_choice;
+        if let Some(user) = &options.end_user {
+            params.metadata.get_or_insert_with(adk_anthropic::Metadata::new).user_id =
+                Some(user.id.clone());
+        }
         if let Some(display) = anthropic_config.thinking_display {
             match &mut params.thinking {
                 Some(adk_anthropic::ThinkingConfig::Enabled { display: slot, .. })
