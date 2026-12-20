@@ -1,0 +1,5 @@
+{"dir":"out","t":0.0,"frame":{"model":"muse-realtime-voice-1.0","authorization":{"access_token":"<redacted>"},"session":{"instructions":"You are a brief order-support voice agent. Keep replies to one short sentence.","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"turn_detection":{"create_response":true,"vad_settings":{"type":"native_vad","endpointing_delay_ms":600}}},"output":{"format":{"type":"audio/pcm","rate":24000},"voice":"jade"}},"max_output_tokens":200,"delegation":{"type":"RESPONSES","responses":{"model":"muse-spark-1.3","tools":[{"type":"code_interpreter"}]}}}}}
+{"dir":"in","t":0.965,"frame":{"message":{"error":{"param":"session.delegation.responses.tools[0].type","message":"Invalid 'session.delegation.responses.tools[0].type': not a supported tool type","type":"invalid_request_error"},"type":"error"},"type":"error","event_id":""}}
+{"dir":"note","t":0.966,"event":"reader ended","close_code":1008,"close_reason":"Bad handshake"}
+{"dir":"note","t":1.467,"event":"client closed","close_code":1008,"close_reason":"Bad handshake"}
+{"dir":"note","t":1.467,"event":"done"}
