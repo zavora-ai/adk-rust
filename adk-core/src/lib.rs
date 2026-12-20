@@ -404,8 +404,8 @@ pub use intra_compaction::{
     IntraCompactionConfig, NativeCompactionRequest,
 };
 pub use lane::{
-    LaneEvent, LanePermit, LaneRegistry, LaneState, ResourceLanes, TOOL_LANE_KEY,
-    take_resource_lane,
+    LaneEvent, LanePermit, LaneRegistry, LaneState, ResourceLanes, TOOL_LANE_KEY, carry_held_lanes,
+    take_resource_lane, wait_while_task_paused,
 };
 pub use lease::{InMemoryLeaseStore, Lease, LeaseStore};
 pub use metering::{
@@ -427,8 +427,9 @@ pub use policy::{
     PolicyRule, PolicyVerdict, StrictestPolicy, ToolPolicy, ToolPolicyRequest,
 };
 pub use post_condition::{
-    DecisionPostCondition, POST_CONDITION_UNMET_CODE, PostCondition, PostConditionOutcome,
-    perform_checked, verify_post_condition,
+    DEFAULT_POST_CONDITION_TIMEOUT, DecisionPostCondition, POST_CONDITION_UNMET_CODE,
+    PostCondition, PostConditionCheck, PostConditionOutcome, UnconfirmedCall, perform_checked,
+    verify_post_condition,
 };
 pub use principal::{
     ActingContext, AgentId, AgentPrincipal, PrincipalError, SubjectKind, SubjectRef,

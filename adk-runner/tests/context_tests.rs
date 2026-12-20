@@ -1271,6 +1271,33 @@ fn a_second_response_to_an_answered_call_is_left_out() {
     assert!(history.iter().all(|content| !content.parts.contains(&duplicate)));
 }
 
+/// C-AGT-2: a delivered late result takes the pending answer's place in every later turn, so
+/// the call keeps exactly one response, paired with it.
+#[test]
+fn a_delivered_result_stays_paired_with_its_call_in_later_turns() {
+    let mutable = MutableSession::new(Arc::new(MockSessionWithState::new()));
+    let pending = adk_core::PendingToolResult::new("call-1", "pay", "task-1");
+    let delivered = pending.complete(serde_json::json!({"status": "paid"}));
+    mutable.append_event(event_with("user", "inv-1", "user", vec![text_part("pay 5")]));
+    mutable.append_event(event_with("ops", "inv-1", "model", vec![call_part("call-1")]));
+    mutable.append_event(event_with("ops", "inv-1", "function", vec![pending.to_part()]));
+    mutable.append_event(event_with("ops", "inv-1", "model", vec![text_part("started")]));
+    mutable.append_event(event_with("user", "inv-2", "user", vec![delivered.clone()]));
+    mutable.append_event(event_with("ops", "inv-2", "model", vec![text_part("paid")]));
+    mutable.append_event(event_with("user", "inv-3", "user", vec![text_part("thanks")]));
+
+    let history = mutable.conversation_history_for_agent("ops");
+
+    let responses: Vec<&Part> = history
+        .iter()
+        .flat_map(|content| &content.parts)
+        .filter(|part| matches!(part, Part::FunctionResponse { .. }))
+        .collect();
+    assert_eq!(responses, [&delivered], "one response, the delivered result");
+    assert_eq!(history[1].parts, vec![call_part("call-1")]);
+    assert_eq!(history[2].parts, vec![delivered], "directly after its call");
+}
+
 fn call_part(id: &str) -> Part {
     Part::FunctionCall {
         name: "pay".to_string(),

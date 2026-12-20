@@ -1847,11 +1847,11 @@ Order of evaluation in `LlmAgent` and `CodeActAgent`:
    a freeze is observed, and the last attempt's failure stands
 8. Post-condition check, then action ledger completion — when the agent has a
    `PostCondition` and the call ran and names the state it should leave
-   (`CallIntent::expectation`), an unmet check, or one that fails to run, returns the step
-   unmade and steps 9 and 10 do not run (see [Post-Condition Checks](#post-condition-checks)).
-   The outcome is then recorded: a call returned unmade by its check as failed with the
-   check's note; a non-idempotent call that timed out or panicked keeps its begun record and
-   is answered with an `outcome_unknown` response
+   (`CallIntent::expectation`), a check that does not confirm it answers the call by whether a
+   repeat is safe, and steps 9 and 10 do not run (see [Post-Condition Checks](#post-condition-checks)).
+   The outcome is then recorded: a call that ran as succeeded, also when its check was unmet; a
+   non-idempotent call that timed out or panicked, or whose check could not be made, keeps its
+   begun record and is answered with an `outcome_unknown` response
 9. `on_tool_error` callbacks (plugins first) — when the tool failed, including an RBAC denial
 10. The runner's plugin `after_tool` callbacks, then `AfterToolCallback`,
     `AfterToolCallbackFull`, and enhanced plugins (`after_tool_call`). The first one that fails
@@ -1876,8 +1876,10 @@ one at a time across every session that shares the lanes (spec 3.8 §7.11):
 |------|----------|
 | The governed path, approval waits included | Not held, so a call waiting for a person never blocks another session |
 | The lane is busy | The call queues, first come first served, and the agent emits a `LaneState::Queued` event |
+| The run's task is paused when the call takes the lane | Released until the task is resumed ([Pausing a Task](#pausing-a-task)) |
 | The lane is taken | The agent emits `LaneState::Acquired`; the tool's timeout starts after it, so time queued is not counted |
 | The call's attempts and retries | Held |
+| A call made inside the call — a delegated agent's tool that names the same lane | Takes the lane from the call that holds it, one nested call at a time, instead of waiting for it |
 | The call ends | Released |
 
 `Event::tool_lane_event` reads a lane event: the lane, its state, the tool, and the call ID.
@@ -1886,12 +1888,20 @@ Lane events are partial, like tool progress, and are never persisted. `LlmAgent`
 
 | Lanes | Shared by |
 |-------|-----------|
-| `LaneRegistry::shared` (the default) | Every runner and context in the process |
-| `RunnerConfigBuilder::resource_lanes(lanes)` or `Runner::with_resource_lanes` | The runners given the same `Arc` |
+| `LaneRegistry::shared` (the default) | Every runner and context of the same app in the process |
+| `RunnerConfigBuilder::resource_lanes(lanes)` or `Runner::with_resource_lanes` | The runners of the same app given the same `Arc` |
 | An implementation of `ResourceLanes` | Whatever it spans, such as several processes |
 
+Lane names are scoped by app: `take_resource_lane` asks the registry for `"{app}/{lane}"`, so two
+apps one process hosts never queue behind each other's `desktop`. Two apps that drive one
+physical resource name the same lane under one app name, or share a `ResourceLanes` that maps
+both names to one permit.
+
 A context wrapper forwards `InvocationContext::resource_lanes`; one that does not falls back to
-the process's registry. Realtime runners do not take lanes.
+the process's registry. A tool wrapper forwards `Tool::resource_lane`, or the wrapped tool's
+calls take no lane. A tool that runs a delegated agent on a task of its own wraps the task's
+future with `adk_core::carry_held_lanes`, so the delegate's calls take the lane from it;
+`LlmAgent` does this for agent-delegation tools. Realtime runners do not take lanes.
 
 ```rust
 use adk_core::{LaneRegistry, Result, Tool, ToolContext};
@@ -1933,23 +1943,35 @@ stayed open — states what each call should leave with `CallIntent::expecting` 
 `Tool::call_intent`. An agent given a `PostCondition` (`LlmAgentBuilder::post_condition`,
 `CodeActAgentBuilder::post_condition`) checks it after the call runs (spec 3.8 §7.11):
 
-| The check | The model, or the script, reads |
-|-----------|---------------------------------|
-| `PostConditionOutcome::Met` | The tool's result |
-| `PostConditionOutcome::Unmet`, or the check fails to run | `{"status": "unmade", "note": ...}`, with `ToolResultStatus::Unmade` |
-| No expectation, or the call failed | The answer as without a check; nothing is checked |
+The call ran, so a check that does not confirm it never tells the model the step was not done
+when repeating it could repeat its effect. `adk_core::verify_post_condition` reports a
+`PostConditionCheck`, and `PostConditionCheck::unconfirmed` gives the answer both agents send:
 
-An unmet check is the step's answer, as for a call the governed path returns unmade: the
-`on_tool_error` and after-tool stages do not replace it, an ordered batch
-(`Tool::batch_group`) answers its later calls with the halt text, and the action-ledger record
-is completed as failed with the note. The check runs while the call still holds its
-[resource lane](#resource-lanes), so another session's action cannot change the screen first.
+| The check | `ReadOnly` or `Idempotent` tool | `NonIdempotent` tool |
+|-----------|---------------------------------|----------------------|
+| `Met` | The tool's result | The tool's result |
+| `Unmet`: the check ran and did not see the state | `{"status": "unmade", "note": ...}`, `unmade` | An `outcome_unknown` response: the call ran, the state was not seen, check before calling it again. The action-ledger record is completed as succeeded |
+| `Unchecked`: the check failed, ran past `PostCondition::timeout`, or the kill switch stopped it | As unmet | The interrupted-call response ("may have taken effect; check its result before calling it again"), `outcome_unknown`. The action-ledger record stays begun, so a replay is answered with an unknown outcome |
+| No expectation, or the call failed | The answer as without a check; nothing is checked | The same |
+
+An unconfirmed answer is the step's answer: the `on_tool_error` and after-tool stages do not
+replace it, and an ordered batch (`Tool::batch_group`) stops — `LlmAgent` answers its later
+calls with the halt text, and `CodeActAgent` raises the answer into the script. A
+`NonIdempotent` call that was not confirmed is audited as `outcome_unknown` (cause
+`post_condition_unmet` or `post_condition_unchecked`), and a later call with the same tool and
+arguments in the same run requires confirmation, so a person decides whether to repeat it.
+
+The check runs while the call still holds its [resource lane](#resource-lanes), so another
+session's action cannot change the screen first. It is bounded by `PostCondition::timeout`
+(`DEFAULT_POST_CONDITION_TIMEOUT`, 30 s; `DecisionPostCondition::with_timeout` sets it) and
+stops as soon as the kill switch refuses work, so a stalled checker never holds the lane past
+either.
 
 | Check | Does |
 |-------|------|
-| `DecisionPostCondition` | Takes a screenshot from a `ComputerActuator` and asks a `DecisionModel` a binary question about it; met when the probability of yes reaches `with_min_probability` (0.5 by default). A refused, unsure or unavailable answer, or no screenshot, is unmet |
-| An implementation of `PostCondition` | `capture` takes the screenshot, none by default; `check` reads it |
-| `adk_core::perform_checked` | Performs a batch of computer actions, each with an optional expectation, and stops at the first action that fails or check that is unmet; its `BatchActuation::failure` is `post_condition.unmet` |
+| `DecisionPostCondition` | Takes a screenshot from a `ComputerActuator` and asks a `DecisionModel` a binary question about it; met when the probability of yes reaches `with_min_probability` (0.5 by default), unmet below it. A refused, unsure or unavailable answer, or no screenshot, is a check that could not be made |
+| An implementation of `PostCondition` | `capture` takes the screenshot, none by default; `check` reads it and returns an error when it cannot tell; `timeout` bounds both |
+| `adk_core::perform_checked` | Performs a batch of computer actions, each with an optional expectation, and stops at the first action that fails or check that is not met; its `BatchActuation::failure` is `post_condition.unmet` |
 
 ```rust
 use adk_core::{CallIntent, Result, Tool, ToolContext};
@@ -2031,6 +2053,8 @@ provider flags.
 | 7. RBAC or scope denial inside `execute()` (`tool.permission_denied`) | `refused` | `tool.permission_denied` |
 | 7. Tool error; timeout or panic of a `ReadOnly` or `Idempotent` tool | `failed` | The tool's error, `tool.timeout`, or `tool.panicked` |
 | 7–8. Timeout or panic of a `NonIdempotent` tool | `outcome_unknown` | `tool.timeout` or `tool.panicked` |
+| 8. Post-condition not confirmed: `ReadOnly` or `Idempotent` tool | `unmade` | — |
+| 8. Post-condition unmet or not made: `NonIdempotent` tool | `outcome_unknown` | — |
 | 7. An agent tool whose delegate holds a call | `held` | — |
 | 9. `on_tool_error` fallback | None; `outcome_unknown` is kept | — |
 | 10. After-tool replacement | None; `outcome_unknown` is kept | — |
@@ -2086,9 +2110,13 @@ and the paused run is not ended (spec 3.8 §7.11).
 | While a task is paused | Effect |
 |------------------------|--------|
 | A tool call of the task | Waits before the kill-switch check; nothing is recorded until it goes on |
+| A call already authorized — past its approval wait, or queued for its resource lane | Waits again before it starts (`adk_core::wait_while_task_paused`); a call that names a lane releases it while it waits and takes it again once the task is resumed (`take_resource_lane`) |
 | A freeze | Ends the wait, and the call meets the kill switch |
 | The batch's approval fails | Ends the wait with an error, as for a confirmation wait |
 | Another task's call | Proceeds |
+
+`LlmAgent` and `CodeActAgent` hold a call at both points; a call that has started runs to its
+end.
 
 A mirrored control pauses a task whose `GovernanceScope::Task(id)` state is frozen in its
 `GovernanceStateStore`, when the scope is among `GovernanceMirrorConfig::with_scopes`; a task's

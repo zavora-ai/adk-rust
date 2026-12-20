@@ -212,6 +212,10 @@ struct ToolPolicy<'a> {
     post_condition: Option<&'a dyn PostCondition>,
     /// Where a call's resource-lane events go, interleaved into the run's stream as they occur.
     lane_events: &'a tokio::sync::mpsc::UnboundedSender<Event>,
+    /// Fingerprints of the run's calls that ran but whose post-condition did not confirm them
+    /// and that could repeat their effect; a repeat in the run waits for a person, as in
+    /// `LlmAgent`.
+    unconfirmed_calls: &'a std::sync::Mutex<std::collections::HashSet<String>>,
     #[cfg(feature = "enhanced-plugins")]
     plugins: Option<&'a EnhancedPluginManager>,
 }
@@ -394,6 +398,7 @@ fn drive_codeact(
         let roster = roster(&tool_map);
 
         // Tool-robustness state for this invocation.
+        let unconfirmed_calls = std::sync::Mutex::new(std::collections::HashSet::new());
         let tool_policy = ToolPolicy {
             confirmation: &policy,
             invocation_ctx: &invocation_ctx,
@@ -408,6 +413,7 @@ fn drive_codeact(
             decision_gate: decision_gate.as_deref(),
             post_condition: post_condition.as_deref(),
             lane_events: &lane_events,
+            unconfirmed_calls: &unconfirmed_calls,
             #[cfg(feature = "enhanced-plugins")]
             plugins: enhanced_plugin_manager.as_deref(),
         };
@@ -1213,6 +1219,16 @@ async fn execute_for_resume(
     }
 }
 
+/// An answer the agent wrote for a call that did not complete: the script's value, or an error
+/// raised into it for a tool in an ordered batch ([`Tool::batch_group`]), so the script stops at
+/// the call as `LlmAgent` stops the batch.
+fn batch_answer(tool: &dyn Tool, answer: Value) -> Result<Value, String> {
+    match tool.batch_group() {
+        Some(_) => Err(render_value(&answer)),
+        None => Ok(answer),
+    }
+}
+
 /// How one tool call ended.
 enum ToolRun {
     /// A value to feed back into the script, or a message to raise in it, with the status of
@@ -1312,10 +1328,17 @@ async fn run_authorized_tool(
 
     // The governed path sees the final arguments, after every rewrite above.
     let invocation_ctx = policy.invocation_ctx;
+    // A repeat of a call that ran unconfirmed could do its effect twice, so a person decides it.
+    let repeats_unconfirmed = policy
+        .unconfirmed_calls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&adk_core::tool_call_fingerprint(&name, &args));
     let mut call = GovernedCall::for_tool(tool.as_ref(), tool_ctx.function_call_id(), args)
         .requiring_confirmation(
             policy.confirmation.requires_confirmation(&name)
-                || invocation_ctx.requires_tool_confirmation(&name),
+                || invocation_ctx.requires_tool_confirmation(&name)
+                || repeats_unconfirmed,
         );
     // A resumed call is answered by the decision recorded for its held request, as in
     // `LlmAgent`: the decision gate is not asked again, so a fresh answer cannot run a call a
@@ -1343,10 +1366,12 @@ async fn run_authorized_tool(
             return Ok(ToolRun::Held(request, expires_at));
         }
         // The script reads the note as the call's value, not an error, as `LlmAgent`'s model
-        // does (spec 3.8 §7.11).
+        // does (spec 3.8 §7.11). A call of an ordered batch raises it, so the script stops as
+        // `LlmAgent` stops the batch.
         Ok(ToolGateOutcome::ReturnUnmade { note, .. }) => {
+            let answer = serde_json::json!({ "status": "not_run", "note": note });
             return Ok(ToolRun::Finished(
-                Ok(serde_json::json!({ "status": "not_run", "note": note })),
+                batch_answer(tool.as_ref(), answer),
                 Some(ToolResultStatus::Unmade),
             ));
         }
@@ -1365,9 +1390,12 @@ async fn run_authorized_tool(
 
     // The tool's resource lane, taken after authorization, so an approval wait never holds it,
     // and before the timeout starts, so time queued is not counted against the call, as in
-    // `LlmAgent` (spec 3.8 §7.11). A freeze while queued ends the step at the check below.
-    let (_lane, lane_refusal) = match tool.resource_lane() {
-        None => (None, None),
+    // `LlmAgent` (spec 3.8 §7.11). A freeze while queued ends the step at the check below, and
+    // a task paused after authorization holds the call here.
+    let (lane, lane_refusal) = match tool.resource_lane() {
+        None => {
+            (None, adk_core::wait_while_task_paused(invocation_ctx.run_config(), &name).await.err())
+        }
         Some(lane) => {
             let report = |state| {
                 let mut event = Event::tool_lane(
@@ -1386,6 +1414,7 @@ async fn run_authorized_tool(
             match adk_core::take_resource_lane(
                 invocation_ctx.resource_lanes().as_ref(),
                 invocation_ctx.run_config(),
+                invocation_ctx.app_name(),
                 lane,
                 report,
             )
@@ -1461,10 +1490,17 @@ async fn run_authorized_tool(
             tool_ctx.set_actions(initial_actions.clone());
         }
         final_attempt = attempt;
-        let execution = adk_core::ModelCallScope::within_tool(
+        let call = adk_core::ModelCallScope::within_tool(
             tool_ctx.as_ref(),
             tool.execute(tool_ctx.clone(), args.clone()),
         );
+        // A delegated agent's call that names the lane takes it from this call.
+        let execution = async {
+            match &lane {
+                Some(permit) => permit.hold_while(call).await,
+                None => call.await,
+            }
+        };
         let bounded = async {
             match timeout {
                 Some(limit) => tokio::time::timeout(limit, execution).await.map_err(|_| limit),
@@ -1527,25 +1563,54 @@ async fn run_authorized_tool(
     {
         return Ok(ToolRun::Abort(error));
     }
-    // A call that ran but did not leave the state it expected is returned unmade, as in
-    // `LlmAgent`; the check runs while the call still holds its lane (spec 3.8 §7.11).
-    let unmet = match (policy.post_condition, &value) {
+    // A call that ran is checked against the state it expected while it still holds its lane,
+    // and one the check does not confirm is answered as `LlmAgent` answers it (spec 3.8 §7.11).
+    let checked = match (policy.post_condition, &value) {
         (Some(check), Some(_)) => match tool.call_intent(&args).expectation {
-            Some(expectation) => adk_core::verify_post_condition(check, &name, &expectation).await,
+            Some(expectation) => {
+                let checked = adk_core::verify_post_condition(
+                    invocation_ctx.run_config(),
+                    check,
+                    &name,
+                    &expectation,
+                )
+                .await;
+                Some((checked, expectation))
+            }
             None => None,
         },
         (Some(_) | None, _) => None,
     };
-    // A call that ended mid-flight keeps its begun record, so a replay is answered
-    // with an unknown outcome instead of executing again. An unmet check completes it as
-    // failed with its note, so a replay is answered with the note.
+    let unconfirmed = checked
+        .as_ref()
+        .and_then(|(checked, expectation)| checked.unconfirmed(&name, expectation, effect));
+    let unchecked = matches!(checked, Some((adk_core::PostConditionCheck::Unchecked { .. }, _)));
+    if let Some(unconfirmed) = &unconfirmed
+        && unconfirmed.repeat_needs_approval
+    {
+        let cause = if unchecked { "post_condition_unchecked" } else { "post_condition_unmet" };
+        if let Err(error) =
+            crate::tool_ledger::record_outcome_unknown(invocation_ctx.as_ref(), &name, &args, cause)
+                .await
+        {
+            return Ok(ToolRun::Abort(error));
+        }
+        // A repeat of the call in this run waits for a person.
+        policy
+            .unconfirmed_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(adk_core::tool_call_fingerprint(&name, &args));
+    }
+    // A call that ended mid-flight, or ran without its check being made, keeps its begun
+    // record, so a replay is answered with an unknown outcome instead of executing again. Any
+    // other record says what happened: a call that ran is recorded as succeeded, also when its
+    // check was unmet.
     if let Some(ledgered) = ledgered
         && !outcome_unknown
+        && !(unchecked && unconfirmed.is_some())
     {
-        match &unmet {
-            Some(note) => ledgered.complete(&name, None, note).await,
-            None => ledgered.complete(&name, value.as_ref(), &last_error).await,
-        }
+        ledgered.complete(&name, value.as_ref(), &last_error).await;
     }
     // What the script and the after-tool callbacks see when the call failed.
     let failure = if outcome_unknown {
@@ -1559,12 +1624,11 @@ async fn run_authorized_tool(
     if let Some(cb) = circuit.as_mut() {
         cb.record(&name, tool_succeeded);
     }
-    // The note is the step's answer, as for a call the governed path returns unmade: no
-    // after-tool stage replaces it.
-    if let Some(note) = unmet {
+    // The unconfirmed answer is the step's answer: no after-tool stage replaces it.
+    if let Some(unconfirmed) = unconfirmed {
         return Ok(ToolRun::Finished(
-            Ok(serde_json::json!({ "status": "unmade", "note": note })),
-            Some(ToolResultStatus::Unmade),
+            batch_answer(tool.as_ref(), unconfirmed.response),
+            Some(unconfirmed.status),
         ));
     }
     // The status of a failure, as `LlmAgent` reports it. A value that stands in for the result
@@ -3212,8 +3276,12 @@ impl CodeActAgentBuilder {
     /// it left the state its [`CallIntent::expectation`](adk_core::CallIntent::expectation)
     /// describes, as `LlmAgentBuilder::post_condition` does.
     ///
-    /// The script reads an unmet check as `{"status": "unmade", "note": ...}` in place of the
-    /// tool's result; a call without an expectation is not checked.
+    /// A call the check does not confirm is answered as `LlmAgent` answers it: a read-only or
+    /// idempotent call reads `{"status": "unmade", "note": ...}`, any other an outcome-unknown
+    /// answer, and a repeat of the latter in the run waits for a person. For a tool in an
+    /// ordered batch ([`Tool::batch_group`](adk_core::Tool::batch_group)) the answer is raised
+    /// into the script, so the script stops as `LlmAgent` stops the batch. A call without an
+    /// expectation is not checked.
     ///
     /// # Example
     ///
@@ -5884,7 +5952,7 @@ mod tests {
     #[tokio::test]
     async fn a_script_call_queues_for_a_busy_lane_and_runs_when_it_frees() {
         let lanes = Arc::new(adk_core::LaneRegistry::new());
-        let held = adk_core::ResourceLanes::try_acquire(lanes.as_ref(), "desktop").unwrap();
+        let held = adk_core::ResourceLanes::try_acquire(lanes.as_ref(), "app/desktop").unwrap();
         let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
             Planned::call("click", json!({"at": [4, 2]}), 1),
             Planned::Complete(json!({"type": "final_result", "value": "clicked"})),
@@ -5948,7 +6016,7 @@ mod tests {
                 &self,
                 _request: &ToolConfirmationRequest,
             ) -> adk_core::Result<ToolConfirmationDecision> {
-                let free = adk_core::ResourceLanes::try_acquire(self.lanes.as_ref(), "desktop");
+                let free = adk_core::ResourceLanes::try_acquire(self.lanes.as_ref(), "app/desktop");
                 *self.free.lock().unwrap() = Some(free.is_some());
                 Ok(ToolConfirmationDecision::Approve)
             }
@@ -5982,8 +6050,18 @@ mod tests {
         assert_eq!(rt.last_value(), Some(json!({"at": [1, 1]})));
     }
 
-    /// A tool named `save` whose `expect` argument is the state it should leave.
-    struct Save;
+    /// A tool named `save` of `effect` whose `expect` argument is the state it should leave; with
+    /// `batch` it belongs to the ordered `desktop` batch.
+    struct Save {
+        effect: ToolEffect,
+        batch: bool,
+    }
+
+    impl Save {
+        fn idempotent() -> Arc<Self> {
+            Arc::new(Self { effect: ToolEffect::Idempotent, batch: false })
+        }
+    }
 
     #[async_trait]
     impl Tool for Save {
@@ -5992,6 +6070,12 @@ mod tests {
         }
         fn description(&self) -> &str {
             "saves the file"
+        }
+        fn effect(&self) -> ToolEffect {
+            self.effect
+        }
+        fn batch_group(&self) -> Option<adk_core::BatchGroup> {
+            self.batch.then(|| adk_core::BatchGroup::new("desktop", "an earlier action failed"))
         }
         fn call_intent(&self, args: &Value) -> adk_core::CallIntent {
             match args.get("expect").and_then(Value::as_str) {
@@ -6032,7 +6116,7 @@ mod tests {
             Planned::Complete(json!({"type": "final_result", "value": "saved"})),
         ]]));
         let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
-        input.tools = vec![Arc::new(Save)];
+        input.tools = vec![Save::idempotent()];
         input.post_condition = Some(Arc::new(NeverSeen));
 
         collect(input).await;
@@ -6043,6 +6127,53 @@ mod tests {
         );
     }
 
+    /// E-AGENT-1: a non-idempotent script call that ran is never read as not done when its
+    /// check is unmet, and the script's repeat of it in the run waits for a person.
+    #[tokio::test]
+    async fn an_unconfirmed_script_call_is_an_unknown_outcome_and_its_repeat_waits() {
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("save", json!({"expect": "the file is saved"}), 1),
+            Planned::call("save", json!({"expect": "the file is saved"}), 2),
+            Planned::Complete(json!({"type": "final_result", "value": "saved"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+        input.tools = vec![Arc::new(Save { effect: ToolEffect::NonIdempotent, batch: false })];
+        input.post_condition = Some(Arc::new(NeverSeen));
+
+        let events = collect(input).await;
+
+        let first = rt.last_value().expect("the first call is answered");
+        assert!(adk_core::is_outcome_unknown(&first), "{first}");
+        let detail = first["detail"].as_str().unwrap();
+        assert!(detail.contains("may have taken effect"), "{detail}");
+        assert!(!detail.contains("not done"), "{detail}");
+        let held = events.last().unwrap();
+        assert_eq!(
+            held.actions.tool_confirmation.as_ref().map(|request| request.tool_name.as_str()),
+            Some("save"),
+            "the repeat waits for a person"
+        );
+    }
+
+    /// E-AGENT-3: an unconfirmed call of an ordered batch is raised into the script, so the
+    /// script stops at it as `LlmAgent` stops the batch.
+    #[tokio::test]
+    async fn an_unmade_batch_call_is_raised_into_the_script() {
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("save", json!({"expect": "the file is saved"}), 1),
+            Planned::Complete(json!({"type": "final_result", "value": "saved"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+        input.tools = vec![Arc::new(Save { effect: ToolEffect::Idempotent, batch: true })];
+        input.post_condition = Some(Arc::new(NeverSeen));
+
+        collect(input).await;
+
+        assert_eq!(rt.last_value(), None, "the script reads no value");
+        let raised = rt.last_raise().expect("the unmade answer is raised");
+        assert!(raised.contains("not seen: the file is saved"), "{raised}");
+    }
+
     /// A script call without an expectation is not checked, and reads the tool's result.
     #[tokio::test]
     async fn a_script_call_without_an_expectation_is_not_checked() {
@@ -6051,7 +6182,7 @@ mod tests {
             Planned::Complete(json!({"type": "final_result", "value": "saved"})),
         ]]));
         let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
-        input.tools = vec![Arc::new(Save)];
+        input.tools = vec![Save::idempotent()];
         input.post_condition = Some(Arc::new(NeverSeen));
 
         collect(input).await;

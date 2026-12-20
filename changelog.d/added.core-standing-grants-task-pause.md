@@ -7,6 +7,7 @@
   than its tool, a `financial`, `publish_public` or `other` call (no grant of those classes is
   accepted), one a person asked for, one the agent's confirmation policy sends to a person, one
   the decision gate holds, or one whose class is unknown. `GovernanceControl::pause_task` and
-  `resume_task` hold a task's runs at their next tool call while other tasks proceed; a freeze
-  still ends them. `GovernanceScope::Task` keys a task's state, and a mirrored control reads a
+  `resume_task` hold a task's runs at their next tool call — at the governed path, and again
+  after an approval or lane wait (`wait_while_task_paused`; a call naming a lane releases it while
+  paused) — while other tasks proceed; a freeze still ends them. `GovernanceScope::Task` keys a task's state, and a mirrored control reads a
   frozen task state as a pause. Spec 3.8 §7.11.

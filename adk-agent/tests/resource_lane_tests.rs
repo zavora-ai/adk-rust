@@ -242,7 +242,7 @@ async fn a_call_waiting_for_approval_holds_no_lane() {
     let waiting = start(&first, "s1", Some(config)).await;
     let other = async {
         asked.notified().await;
-        assert!(lanes.try_acquire("desktop").is_some(), "the approval wait holds the lane");
+        assert!(lanes.try_acquire("desk/desktop").is_some(), "the approval wait holds the lane");
         let events = finish(start(&second, "s2", None).await, Vec::new()).await;
         approve.notify_one();
         events

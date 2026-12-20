@@ -73,8 +73,9 @@ pub enum ToolResultStatus {
     /// The call ran and failed with a known outcome.
     Failed,
     /// The call began and may or may not have taken effect: a non-idempotent call that timed
-    /// out or panicked, a call in flight when the run was cancelled or its process stopped, or
-    /// one whose action-ledger record was begun without an outcome.
+    /// out or panicked, a call in flight when the run was cancelled or its process stopped, one
+    /// whose action-ledger record was begun without an outcome, or a non-idempotent call that
+    /// ran and whose [`PostCondition`](crate::PostCondition) was not met or could not be checked.
     OutcomeUnknown,
     /// The call ran, but its result is withheld: an after-tool stage failed, or the result
     /// screen withheld it.
@@ -85,9 +86,10 @@ pub enum ToolResultStatus {
     /// The call was returned unmade: the run's policy
     /// ([`PolicyVerdict::ReturnUnmade`](crate::PolicyVerdict::ReturnUnmade) or a `NotNow` that
     /// did not clear), or the tool's own argument check
-    /// ([`CallIntent::unmade`](crate::CallIntent::unmade)), chose not to make it; or it ran
-    /// and the agent's [`PostCondition`](crate::PostCondition) found it did not leave the
-    /// state it expected. The model reads a note, not an error (spec 3.8 §7.11).
+    /// ([`CallIntent::unmade`](crate::CallIntent::unmade)), chose not to make it; or a call of
+    /// a read-only or idempotent tool ran and the agent's
+    /// [`PostCondition`](crate::PostCondition) did not confirm the state it expected. The model
+    /// reads a note, not an error (spec 3.8 §7.11).
     Unmade,
 }
 

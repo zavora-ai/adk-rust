@@ -476,6 +476,62 @@ pub trait Agent: Send + Sync {
         screen_user_input_with(self.sub_agents(), content).await
     }
 
+    /// Screens the late result of a long-running tool call this agent made before the runner
+    /// saves it ([`Runner::deliver_tool_result`](https://docs.rs/adk-runner)), as the agent
+    /// screens a tool result it receives in a run.
+    ///
+    /// Returns the result to deliver: `result`, a revision of it, or
+    /// [`result_blocked_response`](crate::result_blocked_response) when a guardrail withholds
+    /// it. The default returns `result` unchanged; `LlmAgent` applies its tool guardrails. A
+    /// wrapper whose inner agent makes tool calls delegates to it.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{Agent, EventStream, InvocationContext, Result, async_trait};
+    /// use serde_json::{Value, json};
+    /// use std::sync::Arc;
+    ///
+    /// struct Redacting;
+    ///
+    /// #[async_trait]
+    /// impl Agent for Redacting {
+    ///     fn name(&self) -> &str {
+    ///         "redacting"
+    ///     }
+    ///     fn description(&self) -> &str {
+    ///         "drops account numbers from late results"
+    ///     }
+    ///     fn sub_agents(&self) -> &[Arc<dyn Agent>] {
+    ///         &[]
+    ///     }
+    ///     async fn screen_late_tool_result(&self, _tool: &str, _args: &Value, mut result: Value) -> Value {
+    ///         if let Some(fields) = result.as_object_mut() {
+    ///             fields.remove("account");
+    ///         }
+    ///         result
+    ///     }
+    ///     async fn run(&self, _ctx: Arc<dyn InvocationContext>) -> Result<EventStream> {
+    ///         unimplemented!()
+    ///     }
+    /// }
+    ///
+    /// # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+    /// let late = json!({ "status": "paid", "account": "12345678" });
+    /// let screened = Redacting.screen_late_tool_result("pay", &json!({}), late).await;
+    /// assert_eq!(screened, json!({ "status": "paid" }));
+    /// # });
+    /// ```
+    async fn screen_late_tool_result(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        result: serde_json::Value,
+    ) -> serde_json::Value {
+        let _ = (tool_name, args);
+        result
+    }
+
     /// Executes the agent and returns a stream of events.
     async fn run(&self, ctx: Arc<dyn InvocationContext>) -> Result<EventStream>;
 }

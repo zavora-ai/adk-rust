@@ -706,12 +706,19 @@ let status_tool = FunctionTool::new(
   it has already returned some intermediate or pending status."
 - The tool spawns work with `tokio::spawn()` and returns immediately
 - Provide a status check tool so users can poll progress
-- `LlmAgent` records the immediate answer as an `adk_core::PendingToolResult`, keeping the
-  tool's own answer; its handle is the answer's `handle` or `task_id`, or else the call ID
-- When the work finishes, `Runner::deliver_tool_result` delivers the result under the call's ID
-  and runs the agent on it, so the model reads the result without a status check. A model with
-  async tools, such as GPT-6.3 Astra, runs the tool asynchronously
-  ([Async Tools](../models/openai-responses.md#async-tools))
+- The example's answer, `{"task_id": ..., "status": "processing"}`, is the call's final result:
+  the model polls with the status tool, as in 3.0
+- To deliver the result to the model instead of polling, answer
+  `adk_core::PendingToolResult::running_answer(task_id)` (`{"status": "pending", "handle":
+  task_id}`). `LlmAgent` records that answer as an `adk_core::PendingToolResult`, keeping it for
+  a model without async tools; a model with async tools, such as GPT-6.3 Astra, runs the tool
+  asynchronously ([Async Tools](../models/openai-responses.md#async-tools)). A run leaves at
+  most `LlmAgentBuilder::max_pending_tool_calls` calls pending (4 by default)
+- When the work finishes, `Runner::deliver_tool_result` delivers the result under the call's ID,
+  screened by the agent's tool guardrails, and runs the agent that made the call on it. The
+  result takes the pending answer's place in every later turn. A delivery while a turn runs on
+  the session fails with `agent.deliver_tool_result.session_busy`; send it again once the turn
+  ends
 
 ```rust
 use adk_core::{SessionId, UserId};
