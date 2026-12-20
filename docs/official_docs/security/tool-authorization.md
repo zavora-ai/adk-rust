@@ -323,12 +323,15 @@ The window is fixed when the call is first held, and a later evaluation never ex
 |------|--------------|
 | `LlmAgent` | Records the window in the held call's response (`adk_core::confirmation_pending_response_until`, field `expiresAt`) and reads it back on resume with `adk_core::held_call_window(history, call_id)` |
 | `CodeActAgent` | Records it beside the held call's checkpoint in session state (`approvalExpiresAt`) |
+| `RealtimeAgent`, `IntegratedRealtimeRunner` | Record it in the held call's pending response in the session, as `LlmAgent` does, and read it back with `held_call_window` when a later run or `resume_held_calls` resumes the call |
+| Governed graph nodes | Record it beside the held request in the paused checkpoint's metadata (`adk.graph.held_windows`) |
+| AWP edge (`adk-server`, feature `awp`) | Sets the held call's `expiresAt` to the earlier of the site's `hold_expiry` and the policy's window; a refusal after it ends the call `expired` |
 | `CallFacts::with_held_window(at)` | Passes the recorded window to `authorize_tool_call_outcome` for a call that resumes a held one; the window that applies is the earlier of it and the one the policy returns now |
 
-A caller that resumes a held call without passing its recorded window — the graph, AWP and
-realtime governed paths today — applies the window the policy returns on resume, so a policy
-used there keeps it stable itself, for example by deriving it from the call's
-`function_call_id`. `ToolGate::with_clock` reads the time from a `ManualClock` in tests.
+A `RealtimeRunner` native handler's call is not held in the session, so no later run resumes it:
+its pending answer carries the window, and an approval-store decision answers the next identical
+call under the window the policy returns then. `ToolGate::with_clock` reads the time from a
+`ManualClock` in tests.
 
 > **Important:** never derive the window from the call's arguments: the model writes them, so
 > it could choose its own deadline.
@@ -2241,6 +2244,13 @@ config's `ToolConfirmationHandler`, `tool_approvals`, or approval store — or, 
 With none of them the runner refuses the call, answering the model with a reason it can speak
 and logging a `warn` event that names the tool. See
 [Confirmation in a live session](../realtime/tools.md#confirmation-in-a-live-session).
+
+A held call is answered with a confirmation-pending response that records its approval window
+(see [Verdicts](#verdicts)), so the hold stays in the session until a decision resumes it. A
+verdict of `ReturnUnmade` or `NotNow` is answered as a refusal with its note or reason: a live
+session has no later turn of its own to retry the call in. `Tool::requires_confirmation` holds a
+call in `RealtimeAgent` and `IntegratedRealtimeRunner` as it does in `LlmAgent`; the realtime tool
+contexts report no `ToolContext::confirmation_source`.
 
 ## Audit Records
 

@@ -149,6 +149,8 @@ struct Options {
     agent: Option<AgentFactory>,
     governance: Option<GovernanceControl>,
     hold_expiry: Option<chrono::Duration>,
+    /// Decisions are taken in this store, with no approval service.
+    approval_store: Option<Arc<dyn adk_core::ApprovalStore>>,
     sessions: Option<Arc<dyn adk_session::SessionService>>,
     consent: Option<adk_server::awp::ConsentConfig>,
 }
@@ -240,10 +242,14 @@ async fn site(options: Options) -> Site {
     let signals = RecordingSignals::new();
     let stores = MemoryEdgeStores::default();
     let (keys, card_key, receipt_key) = edge_keys();
-    let mut builder = AwpEdge::builder(registry, keys, Url::parse(EDGE).unwrap())
+    let builder = AwpEdge::builder(registry, keys, Url::parse(EDGE).unwrap())
         .tiers(tiers)
-        .stores(EdgeStores::in_memory(&stores))
-        .approval_service(Arc::clone(&approvals))
+        .stores(EdgeStores::in_memory(&stores));
+    let builder = match options.approval_store {
+        Some(store) => builder.approval_store(store),
+        None => builder.approval_service(Arc::clone(&approvals)),
+    };
+    let mut builder = builder
         .audit(AuditTrail::new(Arc::new(recorder.clone())))
         .signals(Arc::new(signals.clone()))
         .site_search(Arc::new(StaticSiteIndex::new().page(
@@ -1630,4 +1636,121 @@ async fn the_status_handle_switches_read_only_and_back() {
     control.resume().await.unwrap();
     assert_eq!(control.status().await.unwrap().state, SiteState::Operational);
     assert_eq!(control.mode(), EdgeMode::Serving);
+}
+
+/// An approval store that answers `has_decision` only after `delay`, as a remote store can.
+#[derive(Debug)]
+struct SlowStore {
+    inner: InMemoryApprovalStore,
+    delay: std::time::Duration,
+}
+
+#[async_trait]
+impl adk_core::ApprovalStore for SlowStore {
+    async fn record_pending(
+        &self,
+        scope: &adk_core::ApprovalScope,
+        request: &adk_core::ToolConfirmationRequest,
+    ) -> Result<()> {
+        self.inner.record_pending(scope, request).await
+    }
+
+    async fn pending(
+        &self,
+        scope: &adk_core::ApprovalScope,
+    ) -> Result<Vec<adk_core::PendingApproval>> {
+        self.inner.pending(scope).await
+    }
+
+    async fn decide(
+        &self,
+        scope: &adk_core::ApprovalScope,
+        fingerprint: &str,
+        approval: adk_core::ToolApproval,
+    ) -> Result<()> {
+        self.inner.decide(scope, fingerprint, approval).await
+    }
+
+    async fn take_decision(
+        &self,
+        scope: &adk_core::ApprovalScope,
+        fingerprint: &str,
+    ) -> Result<Option<adk_core::ToolConfirmationDecision>> {
+        self.inner.take_decision(scope, fingerprint).await
+    }
+
+    async fn record_pending_keyed(
+        &self,
+        scope: &adk_core::ApprovalScope,
+        fingerprint: &str,
+        request: &adk_core::ToolConfirmationRequest,
+    ) -> Result<()> {
+        self.inner.record_pending_keyed(scope, fingerprint, request).await
+    }
+
+    async fn take_approval(
+        &self,
+        scope: &adk_core::ApprovalScope,
+        fingerprint: &str,
+    ) -> Result<Option<adk_core::ToolApproval>> {
+        self.inner.take_approval(scope, fingerprint).await
+    }
+
+    async fn has_decision(
+        &self,
+        scope: &adk_core::ApprovalScope,
+        fingerprint: &str,
+    ) -> Result<bool> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.has_decision(scope, fingerprint).await
+    }
+}
+
+/// E-CORE-2: a held call is resumed under the window fixed when it was held, so an approval
+/// that reaches it only after its `expiresAt` does not run it, and the call ends `expired`.
+#[tokio::test]
+async fn a_held_call_resumed_after_its_window_closed_expires_without_running() {
+    let store = Arc::new(SlowStore {
+        inner: InMemoryApprovalStore::new(),
+        delay: std::time::Duration::from_millis(600),
+    });
+    let site = site(Options {
+        hold_expiry: Some(chrono::Duration::milliseconds(300)),
+        approval_store: Some(store.clone()),
+        ..Options::default()
+    })
+    .await;
+    let (status, headers, held) = site
+        .send(site.signed(with_header(
+            post(
+                "/awp/v2/capabilities/book_visit",
+                &json!({ "date": "2026-11-03", "amount": 70_000 }),
+            ),
+            "idempotency-key",
+            "late-approval",
+        )))
+        .await;
+    assert_eq!((status, &held["state"]), (StatusCode::ACCEPTED, &json!("pending")));
+    let location = headers[header::LOCATION].to_str().unwrap().to_owned();
+    let call_id = held["id"].as_str().unwrap();
+    let scope = adk_core::ApprovalScope::new(
+        adk_awp::v2::capability::CapabilityTool::origin_for("example.com"),
+        site.buyer_id.as_str(),
+        call_id,
+    );
+    let pending = adk_core::ApprovalStore::pending(store.as_ref(), &scope).await.unwrap();
+    assert_eq!(pending.len(), 1, "the call waits in the store");
+    adk_core::ApprovalStore::decide(
+        store.as_ref(),
+        &scope,
+        &pending[0].fingerprint,
+        adk_core::ToolApproval::approve(),
+    )
+    .await
+    .unwrap();
+
+    // The approval exists before the window closes, but the store reports it only after.
+    let (_, _, resolved) = site.send(site.signed(get(&location))).await;
+    assert_eq!(resolved["state"], "expired", "{resolved}");
+    assert_eq!(site.bookings.load(Ordering::SeqCst), 0, "the call does not run after its window");
 }
