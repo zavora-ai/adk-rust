@@ -362,6 +362,8 @@ async fn writer_loop<S>(
     if !peer_is_gone {
         let frame = CloseFrame { code: CloseCode::Normal, reason: "".into() };
         let _ = sink.send(Message::Close(Some(frame))).await;
+        // Flushes the reply to a close frame the peer sent first.
+        let _ = sink.close().await;
     }
     connected.store(false, Ordering::SeqCst);
 }
@@ -854,6 +856,8 @@ impl MuseVoiceSession {
             }
             if matches!(event, MuseVoiceEvent::Closed { .. }) {
                 self.tap.close();
+                // Answers Muse's close frame and stops the writer.
+                self.link.request_close().await;
             }
             return Ok(event);
         }

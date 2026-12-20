@@ -572,6 +572,25 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_refused_next_minute_closes_the_session_without_committing_past_the_cap() {
+        let (scope, ledger, _) = scope(Some(30_000));
+        let meter = Arc::new(MuseVoiceMeter::new(scope, "muse-realtime-voice-1.0"));
+        meter.reserve_first(false).await.unwrap();
+        let opened = Instant::now();
+        meter.start("voice_3", opened).await;
+        let mut refusals = meter.refusals();
+        // At 51 s the next minute is reserved ten seconds ahead, and the cap refuses it.
+        assert!(!meter.tick_at(opened + Duration::from_secs(51)).await);
+        assert!(refusals.borrow_and_update().is_some());
+        assert!(matches!(meter.refused_error(), Some(RealtimeError::SpendRefused(_))));
+        tokio::time::advance(Duration::from_secs(70)).await;
+        meter.finish().await;
+        // The session ran 70 s; only the minute the cap allowed is committed.
+        assert_eq!(meter.committed().await, DurationUsage::new(60_000, 0));
+        assert_eq!(spent(&ledger).await, 20_000);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn refused_backend_tokens_ride_the_session_hold_and_close_it() {
         // Room for the first minute (20,000) and little else.
         let (scope, ledger, sink) = scope(Some(25_000));
