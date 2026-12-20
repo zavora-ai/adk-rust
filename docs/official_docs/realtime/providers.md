@@ -1,7 +1,7 @@
 # Realtime Providers
 
-ADK-Rust speaks OpenAI Realtime, OpenAI GPT-Live and Gemini Live behind the same
-`RealtimeModel` interface, so an application can offer several and switch per session. This page covers the models, voices,
+ADK-Rust speaks OpenAI Realtime, OpenAI GPT-Live, Meta Muse Realtime Voice and Gemini Live
+behind the same `RealtimeModel` interface, so an application can offer several and switch per session. This page covers the models, voices,
 endpoints, and auth.
 
 ## OpenAI Realtime
@@ -233,6 +233,143 @@ adk-rust = { version = "3.0.0", features = ["openai-live"] }
   speech (`LiveEvent::Resumed`). Only microphone speech wakes a session; keep the microphone
   track live, and close the session for longer gaps.
 - **Auth**: `OPENAI_API_KEY`, sent as a bearer header; the first frame is `session.start`.
+
+## Meta Muse Realtime Voice
+
+> **Note:** Muse Realtime Voice is Experimental behind the `muse-voice` feature
+> (`STABILITY.md`, Feature Carve-Outs): Meta labels no status for `muse-realtime-voice-1.0`
+> and publishes no event schema, so the wire shapes are read from recorded sessions
+> (`adk-realtime/tests/fixtures/muse_voice/`).
+
+One WebSocket carries a whole voice conversation: the application streams the caller's audio,
+Muse speaks back, and work the voice model cannot do in conversation is delegated to the
+application. Muse runs no tools in the session; both delegation types reach tools through
+`adk_core::authorize_tool_call`.
+
+```rust
+use std::sync::Arc;
+
+use adk_core::{SessionId, UserId};
+use adk_realtime::muse::{MuseDelegation, MuseDelegationBridge, MuseVoiceConfig, MuseVoiceSessions};
+use adk_runner::Runner;
+
+async fn answer_calls(runner: Arc<Runner>) -> anyhow::Result<()> {
+    let config = MuseVoiceConfig::new("You track orders. Delegate every order lookup.")
+        .with_voice("jade")
+        .with_delegation(MuseDelegation::Client)
+        .with_delegation_instructions("The backend looks up orders and delivery windows.");
+    let session = Arc::new(MuseVoiceSessions::new(std::env::var("META_API_KEY")?).connect(config).await?);
+    let bridge = Arc::new(MuseDelegationBridge::new(
+        runner,
+        UserId::try_from("caller-42")?,
+        SessionId::try_from("call-7")?,
+    )?);
+    let delegations = bridge.attach(session.clone());
+    while let Ok(event) = session.next_event().await {
+        // Play MuseVoiceEvent::OutputAudio; the bridge follows the same events.
+        let _ = event;
+    }
+    delegations.await?;
+    Ok(())
+}
+```
+
+| Model | Use |
+|-------|-----|
+| `muse-realtime-voice-1.0` | The only model (`adk_model::catalog::MUSE_REALTIME_DEFAULT`) |
+
+| Price | Per minute, metered per second |
+|-------|--------------------------------|
+| Session time, speech and silence alike | $0.02 |
+| Responses backend | the backend model's own token rates, billed separately |
+
+Source: <https://dev.meta.ai/docs/pricing-rate-limits>, retrieved 2026-12-19
+(`DurationPricing::muse_realtime_voice`; `adk-model`'s rate card holds the same price).
+
+With the umbrella crate, enable `muse-voice` (Experimental, in no tier):
+
+```toml
+[dependencies]
+adk-rust = { version = "3.0.0", features = ["muse-voice"] }
+```
+
+| Piece | What it does |
+|-------|--------------|
+| `MuseVoiceSessions` | Opens sessions on `wss://api.meta.ai/v1/voice/realtime` (`MUSE_VOICE_URL`); the key goes only in the handshake frame, and `Debug` shows the URL alone |
+| `MuseVoiceConfig` | The handshake: instructions (at most 16,384 estimated tokens), voice (`jade` by default), turn detection (`TurnDetection::NativeVad` with an endpointing delay of 200–1,000 ms in steps of 200, or `Manual`), `create_response`, `max_output_tokens`, client or Responses delegation, delegation instructions (at most 4,096) and preseeded history (`HistoryItem`, at most 8,192 tokens, 1,024 per item) |
+| `MuseVoiceSession` | Input audio (`append_audio`, PCM16 at 24 kHz), `commit_audio` under `Manual`, `create_response`, `cancel_response`, `instruct` (a developer instruction), `send_result`, `send_tool_output`, `close_on_freeze`, `continuation`, and `MuseVoiceEvent`s; `subscribe` returns a `MuseVoiceSubscription` to every event but output audio |
+| `MuseVoiceModel` | Muse as a `RealtimeModel`, so `MuseVoiceSession` serves as a `RealtimeSession` |
+| `MuseDelegationBridge` | Runs each client delegation as a governed `Runner` run and has its answer spoken |
+| `MuseToolDriver`, `MuseToolModel` | Under Responses delegation, runs each backend function call as a governed tool call and returns its output |
+| `MuseVoiceMeter` | Meters session time and the backend's tokens in the run's spend ledger and budget |
+| `MuseTranscript` | The conversation the delegations and continuations read, at most 512 messages |
+
+- **Behind the realtime traits**: `send_text` becomes a developer instruction, spoken once no
+  reply is playing, as Muse takes no typed user turn; `interrupt` sends `response.cancel`,
+  and a cancelled reply ends with `response.done` status `cancelled`. `clear_audio`,
+  `send_tool_response` and `send_video_frame` return `RealtimeError::ProviderError`,
+  `mutate_context` needs a new session, and a `RealtimeConfig` that declares tools or audio
+  other than PCM16 is refused. A safety stop arrives as `ServerEvent::Error` with code
+  `model.policy_stop`; delegation events arrive as `ServerEvent::Unknown` and on
+  `subscribe`.
+- **Client delegation** (`MuseDelegation::Client`): `conversation.delegation.created` carries
+  no task text, so the bridge sends the run the conversation: the first delegation's run gets
+  the conversation so far, and each later one the conversation since the previous
+  delegation. The run's root agent acts as the runner's configured principal, or as the
+  voice session's acting agent with `MuseDelegationBridge::with_acting_context`. The answer
+  goes back as the delegation's `delegation_output` commentary, at most 1,024 estimated
+  tokens. Muse does not speak a commentary on its own, so the bridge then sends
+  `response.create`, after the reply playing ends. The caller's next utterance is steered
+  into the newest run (`Runner::steer`); `stop` discards the results of the runs in flight.
+- **Responses delegation** (`MuseDelegation::Responses`): Muse runs the backend model
+  (`MuseResponsesBackend`, with `function` and `web_search` tools and a reasoning effort of
+  at least low) and sends each function call as `delegation.tool_call`. `MuseToolDriver`
+  collects a step's calls and runs them as one `Runner` run of an `LlmAgent` on
+  `MuseToolModel`, optionally as the voice session's acting agent; `authorize_tool_call`
+  decides each one as in any run. Each result or refusal goes back as a
+  `function_call_output` with `delegation.item.create`, and `delegation.response.create`
+  follows the step's last answer; the voice model speaks the backend's answer without being
+  asked. Each driver needs its own ADK session: a second driver on the same session is
+  refused.
+
+  | Case | What happens |
+  |------|--------------|
+  | A call is held for approval | The delegation stays open, the voice model is told through a developer instruction that the task waits for approval, and `held()` lists the call. `resume` runs the runner's held-call path with the decision — the call is never authorized as a new one — and returns the result; a call still held after `with_hold_timeout` (ten minutes by default) is answered as not approved in time |
+  | A call is refused by policy | It never runs; the refusal goes back as its output, so the backend is never left waiting |
+  | A run fails before answering | The open calls are answered as not run |
+
+- **Metering**: $0.02 per minute of session time, per second, silence included. Muse reports
+  no session time, so `MuseVoiceMeter` counts wall-clock time from the moment the socket
+  opens. The meter belongs to the session, not to the reader:
+
+  | Behaviour | Detail |
+  |-----------|--------|
+  | Reservation | The first minute before the socket opens, so a cap that refuses it costs nothing; then each next minute ten seconds before it starts, on the meter's own five-second clock |
+  | Commit | Once a minute has passed and when the session ends or is dropped, each commit with a `muse` receipt naming the session |
+  | Backend tokens | From each `delegation.response.done`, at the prices of `with_delegation_pricing`, with a receipt naming the backend model; Muse spends them before the client hears of it, so spend the ledger refuses is still recorded and the session closes |
+  | Refusal | The session is closed, and every later read returns `RealtimeError::SpendRefused` |
+  | Unpriced backend | A scope with a spend ledger or a budget cannot cap tokens it cannot price, so a Responses session without `with_delegation_pricing` is refused before it connects |
+  | Hosts | `RealtimeAgent` and `RealtimeRunner` connect inside their run's `ModelCallScope`, so `MuseVoiceModel` attaches a meter and a refused first minute fails the connect; a session connected outside any scope is not metered and logs a warning |
+
+- **Handshake and close**: the first frame carries the model, the key and the session; every
+  later event, both ways, is `{event_id, type, message}`. A refused handshake closes with
+  1008 and becomes `RealtimeError::ServerError` with code `model.muse.realtime_rejected`,
+  naming the rejected field; it is not retried. A handshake closed with a server error
+  (1011) is retried twice, then fails with `model.muse.realtime_unavailable`, and one closed
+  for rate limiting (1013) fails with `model.muse.rate_limited`. Muse sends no close event:
+  the socket's close frame ends the session (`MuseVoiceEvent::Closed`).
+- **Limits**: audio goes in real time — Muse closes a session that is sent audio faster with
+  1008 — in appends of at most ten seconds (480,000 bytes). A session lasts at most 60 minutes;
+  `MuseVoiceSession::continuation` seeds a new session with the conversation, at most 8,192
+  tokens of it, and refuses after a safety stop.
+- **Subscriptions**: a `MuseVoiceSubscription` never drops a control event. A subscriber
+  more than 1,024 transcript deltas behind loses the oldest and reads `RecvError::Lagged`;
+  one more than 4,096 control events behind is cut off, and the session is closed.
+- **Freeze**: `MuseVoiceSession::close_on_freeze` takes the run's `GovernanceControl`s and
+  closes the session on a freeze.
+- **Browsers and phones**: Muse offers no WebRTC, SIP or ephemeral tokens. A browser or a
+  call reaches a session through a server that holds the key.
+- **Auth**: `META_API_KEY`, sent in the handshake frame.
 
 ## Gemini Live
 
