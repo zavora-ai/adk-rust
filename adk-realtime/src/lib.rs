@@ -42,6 +42,7 @@
 //! | `video-avatar` | Avatar configuration and the `AvatarProvider` trait (`avatar`); `heygen-avatar` and `did-avatar` imply it |
 //! | `guardrails` | `output_guardrails(GuardrailSet)` on `RealtimeAgentBuilder` and `IntegratedRealtimeRunnerBuilder`: the model's text and transcripts screened by `adk-guardrail` |
 //! | `scripted` | `ScriptedRealtimeModel`, a provider-free test double that answers each client action from a script |
+//! | `recovery` | `RecoverySupervisor` (the `recovery` module): opt-in, bounded reconnection of a long-lived session through a provider's `RealtimeRecovery` hook; Experimental |
 //! | `record-payloads` | Bounded raw provider frames in diagnostics; without it they are redacted |
 //! | `full` | `openai`, `gemini`, `vertex-live` and `livekit` |
 //! | `full-webrtc` | `full` and `openai-webrtc`; needs cmake |
@@ -147,6 +148,9 @@ pub use metering::{DurationPricing, DurationUsage, RealtimePricing, RealtimeUsag
 
 #[cfg(feature = "scripted")]
 pub mod scripted;
+
+#[cfg(feature = "recovery")]
+pub mod recovery;
 #[cfg(feature = "scripted")]
 pub use scripted::{ScriptedRealtimeModel, ScriptedReply, ScriptedStep};
 

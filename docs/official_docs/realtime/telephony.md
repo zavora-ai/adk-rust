@@ -314,6 +314,56 @@ async fn on_webhook(event_type: &str, data: &Value) -> Result<(), Box<dyn std::e
 - **Limits**: a call rings for at most 3 minutes and lasts at most 2 hours; neither is
   configurable.
 
+### Keeping the sideband attached
+
+The call's audio never passes through your server, so a dropped sideband loses neither the
+call nor the caller: only your server's view of it. With the `recovery` feature
+(Experimental), `LiveSidebandRecovery` reattaches the sideband whenever its socket drops,
+within a bounded `RecoveryPolicy`:
+
+```toml
+[dependencies]
+adk-realtime = { version = "3.0.0", features = ["openai-live", "recovery"] }
+tracing = "0.1"
+```
+
+```rust
+use std::sync::Arc;
+
+use adk_realtime::openai::live::{LiveConfig, LiveSessions, LiveSideband};
+use adk_realtime::recovery::{LiveSidebandRecovery, RecoveryPolicy};
+use adk_realtime::{RealtimeSession, ServerEvent};
+
+/// Follows an accepted call until it ends, reattaching the sideband when its socket drops.
+async fn follow_call(
+    sessions: LiveSessions,
+    call_id: &str,
+    config: &LiveConfig,
+) -> adk_realtime::Result<()> {
+    let sideband = LiveSideband::new(sessions, call_id).with_config(config);
+    let hook = Arc::new(LiveSidebandRecovery::new(sideband));
+    let call = Arc::clone(&hook).supervise(RecoveryPolicy::new()).await?;
+    while let Some(event) = call.next_event().await {
+        if let ServerEvent::InputTranscriptDelta { delta, .. } = event? {
+            tracing::debug!(transcript.len = delta.len(), "caller speaking");
+        }
+    }
+    tracing::info!(recoveries = call.status().recoveries, "call ended");
+    Ok(())
+}
+```
+
+| On reattach | Behaviour |
+|-------------|-----------|
+| Replay | Events an earlier attach delivered are skipped, so nothing is delivered twice |
+| Metering | A `with_meter` meter belongs to the session: the call bills as one uninterrupted call |
+| Old socket | Dropped without `session.close`, so the call goes on |
+| GPT-Live controls | `hook.current()` is the socket attached last, for DTMF, context appends and delegation results |
+| The call ends | Requested, expired, content and remote hang-up closes end the stream; only a dropped socket is recovered |
+
+OpenAI Realtime SIP and LiveKit SIP have no resumable sideband, so their sessions stay
+manual. See [Session recovery](recovery.md).
+
 ## LiveKit SIP
 
 ```toml
