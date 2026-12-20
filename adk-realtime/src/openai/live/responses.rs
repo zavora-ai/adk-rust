@@ -3,11 +3,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use adk_core::{
     AdkError, AdkIdentity, AppName, Content, ErrorCategory, ErrorComponent, Llm, LlmRequest,
-    LlmResponse, LlmResponseStream, MeteredUsage, ModelCallScope, Part, Receipt, SessionId,
-    ToolResultStatus, UsageCall, UsageUnit, UsageVector, UserId, vendor_for_model,
+    LlmResponse, LlmResponseStream, MeteredUsage, ModelCallScope, Part, Receipt, RunConfig,
+    SessionId, ToolApproval, ToolConfirmationRequest, ToolResultStatus, UsageCall, UsageUnit,
+    UsageVector, UserId, vendor_for_model,
 };
 use adk_runner::Runner;
 use async_trait::async_trait;
@@ -327,6 +329,9 @@ const TURN_MARKER: &str = "[gpt-live backend turn ";
 
 /// The most items kept for one backend response still in progress.
 const COLLECT_LIMIT: usize = 256;
+
+/// How long a call stays held for approval before it is answered as not approved in time.
+const DEFAULT_HOLD_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// One backend response's calls, waiting for or handed to a governed run.
 struct Turn {
@@ -720,7 +725,7 @@ impl Llm for LiveResponsesModel {
 /// | During a run | The driver |
 /// |--------------|------------|
 /// | A call is authorized and runs, or is refused | Its result or refusal goes back as the matching output item; when the response's last call is answered, `response.create` lets the backend continue |
-/// | A call is held for approval | Tells Live through `session.thinking.append` that the task waits for approval; the result goes to the backend when the held call is resumed |
+/// | A call is held for approval | Answers the response's other calls, tells Live through `session.thinking.append` that the task waits for approval, and lists the call in [`held`](Self::held); [`resume`](Self::resume) sends its result to the backend, and a call still held after [`with_hold_timeout`](Self::with_hold_timeout) is answered as not approved in time |
 /// | The run fails before answering | Answers the open calls as not run, so the backend is never left waiting |
 ///
 /// The ADK session the runs use must exist before the first backend call.
@@ -774,6 +779,17 @@ pub struct LiveResponsesDriver {
     collecting: Mutex<HashMap<String, Collected>>,
     serial: tokio::sync::Mutex<()>,
     meter: Option<Arc<BackendMeter>>,
+    /// Calls the driver's runs hold for approval, by call ID.
+    held: Mutex<HashMap<String, HeldCall>>,
+    hold_timeout: Duration,
+}
+
+/// A call held for approval and the session its backend waits in.
+struct HeldCall {
+    request: ToolConfirmationRequest,
+    session: Arc<LiveSession>,
+    /// When the hold lapses; a newer hold of the same call moves it.
+    expires_at: tokio::time::Instant,
 }
 
 /// Prices a backend response's receipt in micro-USD; `None` when the model is unpriced.
@@ -907,7 +923,116 @@ impl LiveResponsesDriver {
             collecting: Mutex::new(HashMap::new()),
             serial: tokio::sync::Mutex::new(()),
             meter: None,
+            held: Mutex::new(HashMap::new()),
+            hold_timeout: DEFAULT_HOLD_TIMEOUT,
         })
+    }
+
+    /// Sets how long a call stays held for approval before it is answered as not approved
+    /// in time, so the backend is never left waiting; ten minutes by default.
+    #[must_use]
+    pub fn with_hold_timeout(mut self, timeout: Duration) -> Self {
+        self.hold_timeout = timeout;
+        self
+    }
+
+    /// The calls the driver's runs hold for approval. Decide each and resume it with
+    /// [`resume`](Self::resume).
+    pub fn held(&self) -> Vec<ToolConfirmationRequest> {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .map(|held| held.request.clone())
+            .collect()
+    }
+
+    /// Resumes the held call `function_call_id` with `approval`, through the runner's
+    /// held-call path: a run with an empty message, whose agent dispatches the original call
+    /// on approval — or answers it denied — without authorizing it as a new call. The result
+    /// goes to the backend, and `response.create` follows once the backend response's last
+    /// call is answered.
+    ///
+    /// # Errors
+    ///
+    /// `realtime.openai_live.no_held_call` when the driver holds no such call, as when it was
+    /// already resumed or its hold lapsed.
+    pub async fn resume(
+        self: &Arc<Self>,
+        function_call_id: &str,
+        approval: ToolApproval,
+    ) -> adk_core::Result<()> {
+        let held = self
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(function_call_id)
+            .ok_or_else(|| {
+                AdkError::new(
+                    ErrorComponent::Realtime,
+                    ErrorCategory::NotFound,
+                    "realtime.openai_live.no_held_call",
+                    format!(
+                        "the GPT-Live driver holds no call '{function_call_id}'; it was resumed \
+                         already, its hold lapsed, or it was never held"
+                    ),
+                )
+            })?;
+        let _serial = self.serial.lock().await;
+        let mut config = self.run_config();
+        config.tool_approvals.insert(held.request.fingerprint(), approval);
+        let outcome = self.drive(Content::new("user").with_text(""), config).await;
+        let answers = self.relay.take_answers(self.id, outcome.results.iter().rev());
+        let delivered = self.relay.deliver(answers).await;
+        self.remember_held(&outcome, &held.session);
+        delivered
+    }
+
+    /// Forgets held calls a run answered without [`resume`](Self::resume), as a run does when
+    /// it finds a decision already recorded for a call it holds.
+    fn forget_answered(&self) {
+        let state = self.relay.state();
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|id, _| state.open.contains_key(&(self.id, id.clone())));
+    }
+
+    /// The configuration of every run the driver starts.
+    fn run_config(&self) -> RunConfig {
+        self.runner.run_config().clone()
+    }
+
+    /// Keeps the calls `outcome` held, each until resumed or until its hold lapses.
+    fn remember_held(self: &Arc<Self>, outcome: &RunOutcome, session: &Arc<LiveSession>) {
+        for request in &outcome.requests {
+            let Some(id) = request.function_call_id.clone() else {
+                tracing::warn!(tool.name = %request.tool_name, "held gpt-live backend call has no call ID; it cannot be resumed");
+                continue;
+            };
+            let expires_at = tokio::time::Instant::now() + self.hold_timeout;
+            let held =
+                HeldCall { request: request.clone(), session: Arc::clone(session), expires_at };
+            self.held.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone(), held);
+            let driver = Arc::downgrade(self);
+            tokio::spawn(async move {
+                tokio::time::sleep_until(expires_at).await;
+                let Some(driver) = driver.upgrade() else { return };
+                let lapsed = driver
+                    .held
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&id)
+                    .is_some_and(|held| held.expires_at == expires_at);
+                if lapsed {
+                    tracing::warn!(call.id = %id, "gpt-live backend call not approved in time; answered as denied");
+                    let denied = ToolApproval::deny().with_message("not approved in time");
+                    if let Err(error) = driver.resume(&id, denied).await {
+                        tracing::warn!(error.code = %error.code, "lapsed gpt-live backend call not answered");
+                    }
+                }
+            });
+        }
     }
 
     /// Meters the backend's token usage under `scope`, each backend response priced by
@@ -1018,11 +1143,11 @@ impl LiveResponsesDriver {
         }
     }
 
-    async fn run_turn(&self, turn: Arc<Turn>) {
+    async fn run_turn(self: &Arc<Self>, turn: Arc<Turn>) {
         let _serial = self.serial.lock().await;
         self.relay.state().waiting.insert(turn.token.clone(), Arc::clone(&turn));
         let message = Content::new("user").with_text(format!("{TURN_PROMPT}\n\n{}", turn.marker()));
-        let outcome = self.drive(message).await;
+        let outcome = self.drive(message, self.run_config()).await;
         // A run that never read its turn leaves it for nobody.
         let unread = self.relay.state().waiting.remove(&turn.token);
         // Results the run produced outside a model call, such as a call that skips
@@ -1052,7 +1177,9 @@ impl LiveResponsesDriver {
         }
         // A call neither held nor settled when the run ends never will be.
         self.relay.fail_open(&turn, &outcome.held, "the tool call returned no result").await;
+        self.forget_answered();
         if !outcome.held.is_empty() {
+            self.remember_held(&outcome, &turn.session);
             let pending = "A tool step of this task is waiting for approval. Tell the caller it \
                            needs approval before it can finish.";
             let _ = turn.session.append_context(LiveContext::Thinking, pending, None).await;
@@ -1060,11 +1187,16 @@ impl LiveResponsesDriver {
     }
 
     /// Runs the agent on `message` and reads the run to its end.
-    async fn drive(&self, message: Content) -> RunOutcome {
+    async fn drive(&self, message: Content, config: RunConfig) -> RunOutcome {
         let mut outcome = RunOutcome::default();
         let run = self
             .runner
-            .run(self.identity.user_id.clone(), self.identity.session_id.clone(), message)
+            .run_with_config(
+                self.identity.user_id.clone(),
+                self.identity.session_id.clone(),
+                message,
+                Some(config),
+            )
             .await;
         let mut events = match run {
             Ok(events) => events,
@@ -1081,13 +1213,9 @@ impl LiveResponsesDriver {
                     break;
                 }
             };
-            if let Some(id) = event
-                .actions
-                .tool_confirmation
-                .as_ref()
-                .and_then(|request| request.function_call_id.clone())
-            {
-                outcome.held.insert(id);
+            if let Some(request) = &event.actions.tool_confirmation {
+                outcome.held.extend(request.function_call_id.clone());
+                outcome.requests.push(request.clone());
             }
             let Some(content) = event.content() else { continue };
             for part in &content.parts {
@@ -1110,6 +1238,7 @@ impl LiveResponsesDriver {
 struct RunOutcome {
     results: Vec<Part>,
     held: HashSet<String>,
+    requests: Vec<ToolConfirmationRequest>,
 }
 
 /// The finished items of one backend response the client runs: those the response did not
@@ -1360,6 +1489,163 @@ mod tests {
                 ("call-b".to_string(), json!({"id": "b"}))
             ]
         );
+    }
+
+    /// A tool that ends the turn without a model call (`skip_summarization`).
+    struct Final;
+
+    #[async_trait]
+    impl adk_core::Tool for Final {
+        fn name(&self) -> &str {
+            "move_meeting"
+        }
+
+        fn description(&self) -> &str {
+            "Moves a meeting and ends the turn."
+        }
+
+        async fn execute(
+            &self,
+            ctx: Arc<dyn adk_core::ToolContext>,
+            _args: Value,
+        ) -> adk_core::Result<Value> {
+            let mut actions = ctx.actions();
+            actions.skip_summarization = true;
+            ctx.set_actions(actions);
+            Ok(json!({"moved": true}))
+        }
+    }
+
+    /// The held-call script: one call held for approval, then its answer and the
+    /// continuation once the application resumes it.
+    async fn held_then_answered(
+        check_output: impl Fn(&Value) + Send + 'static,
+    ) -> (String, JoinHandle<()>) {
+        mock(move |mut peer, _| async move {
+            started(&mut peer).await;
+            reply(&mut peer, function_call("call_m", "move_meeting", json!({"id": "3pm"}))).await;
+            reply(&mut peer, response_done("resp_1")).await;
+            assert_eq!(receive(&mut peer).await["type"], "session.thinking.append");
+            let output = receive(&mut peer).await;
+            assert_eq!(
+                (output["type"].as_str(), output["item"]["call_id"].as_str()),
+                (Some("response.item.create"), Some("call_m"))
+            );
+            check_output(&output["item"]);
+            assert_eq!(receive(&mut peer).await["type"], "response.create");
+            reply(&mut peer, closed()).await;
+        })
+        .await
+    }
+
+    /// Runs `agent` on one Responses session behind `driver`'s settings, waits for the hold,
+    /// and lets `decide` resume it.
+    async fn hold_and_decide<F, Fut>(
+        agent: impl adk_core::Agent + 'static,
+        model: &LiveResponsesModel,
+        url: &str,
+        timeout: Option<std::time::Duration>,
+        decide: F,
+    ) where
+        F: FnOnce(Arc<LiveResponsesDriver>) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let policy = adk_core::DeclarativePolicy::builder()
+            .require_approval("move_meeting", "calendar changes need a person")
+            .build();
+        let runner = runner_with(agent, &["call-1"], Some(policy)).await;
+        let mut driver = driver_in(&runner, model, "call-1").unwrap();
+        if let Some(timeout) = timeout {
+            driver = driver.with_hold_timeout(timeout);
+        }
+        let driver = Arc::new(driver);
+        let live = responses_session(url).await;
+        let served = tokio::spawn(serve(driver.clone(), live));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while driver.held().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the call is held");
+        assert_eq!(driver.held()[0].tool_name, "move_meeting");
+        decide(driver).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), served)
+            .await
+            .expect("the session finishes")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_approved_held_call_runs_once_and_its_result_reaches_the_backend() {
+        use adk_agent::LlmAgentBuilder;
+
+        let (url, server) = held_then_answered(|item| {
+            let result: Value = serde_json::from_str(item["output"].as_str().unwrap()).unwrap();
+            assert_eq!(result, json!({"order": "3pm", "session": "call-1"}));
+        })
+        .await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let model = LiveResponsesModel::new("gpt-6-luna");
+        let agent = LlmAgentBuilder::new("backend")
+            .model(Arc::new(model.clone()))
+            .tool(Arc::new(Echo::new("move_meeting", &calls)))
+            .build()
+            .unwrap();
+        hold_and_decide(agent, &model, &url, None, |driver| async move {
+            driver.resume("call_m", ToolApproval::approve()).await.unwrap();
+            assert!(driver.held().is_empty());
+            let again = driver.resume("call_m", ToolApproval::approve()).await;
+            assert!(
+                matches!(again, Err(error) if error.code == "realtime.openai_live.no_held_call")
+            );
+        })
+        .await;
+        server.await.unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_held_call_not_approved_in_time_is_answered_denied() {
+        use adk_agent::LlmAgentBuilder;
+
+        let (url, server) = held_then_answered(|item| {
+            let output = item["output"].as_str().unwrap();
+            assert!(output.contains("not approved in time"), "{output}");
+        })
+        .await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let model = LiveResponsesModel::new("gpt-6-luna");
+        let agent = LlmAgentBuilder::new("backend")
+            .model(Arc::new(model.clone()))
+            .tool(Arc::new(Echo::new("move_meeting", &calls)))
+            .build()
+            .unwrap();
+        let timeout = Some(std::time::Duration::from_millis(50));
+        hold_and_decide(agent, &model, &url, timeout, |_driver| async {}).await;
+        server.await.unwrap();
+        assert!(calls.lock().unwrap().is_empty(), "a lapsed call never runs");
+    }
+
+    #[tokio::test]
+    async fn a_resumed_call_that_skips_summarization_still_reaches_the_backend() {
+        use adk_agent::LlmAgentBuilder;
+
+        let (url, server) = held_then_answered(|item| {
+            assert_eq!(item["output"], "{\"moved\":true}");
+        })
+        .await;
+        let model = LiveResponsesModel::new("gpt-6-luna");
+        let agent = LlmAgentBuilder::new("backend")
+            .model(Arc::new(model.clone()))
+            .tool(Arc::new(Final))
+            .build()
+            .unwrap();
+        hold_and_decide(agent, &model, &url, None, |driver| async move {
+            driver.resume("call_m", ToolApproval::approve()).await.unwrap();
+        })
+        .await;
+        server.await.unwrap();
     }
 
     /// A turn with a held call still answers its other open calls, here a built-in the agent
