@@ -58,6 +58,14 @@ pub(crate) fn reject_unsupported(
 /// Logs at `debug` the [`RequestOptions`](adk_core::RequestOptions) `config` sets, for a client
 /// that reads none of them, so a caller can see why an option had no effect (spec 3.8 §7.2):
 /// each control set, and the per-request model override, which a provider client ignores.
+#[cfg(any(
+    feature = "openai",
+    feature = "openrouter",
+    feature = "groq",
+    feature = "azure-ai",
+    feature = "bedrock",
+    feature = "ollama"
+))]
 pub(crate) fn log_unread_request_options(
     provider: &str,
     model: &str,
