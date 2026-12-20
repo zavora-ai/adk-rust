@@ -863,8 +863,10 @@ struct BackendMeter {
 
 impl BackendMeter {
     /// Commits the usage of the backend response `response`, which Live has already run.
-    /// When the scope refuses it, the receipt is still stored and the session asked to close,
-    /// so no further backend call is made.
+    ///
+    /// When the scope refuses it, the spend is recorded anyway, as `SpendLedger::commit`
+    /// records spend past a limit, and the session is asked to close, so no further backend
+    /// call is made. An unpriced response is recorded as units and a receipt without a cost.
     async fn commit(&self, live: &LiveSession, model: &str, response: &Value) {
         let Some(usage) = response.get("usage").filter(|usage| usage.is_object()) else { return };
         let modality = super::decisions::modality_usage(usage);
@@ -886,28 +888,48 @@ impl BackendMeter {
         let units = UsageVector::new()
             .with(UsageUnit::InputTokens, input)
             .with(UsageUnit::OutputTokens, output);
-        let mut call = UsageCall::new(vendor_for_model(model), model).with_units(units.clone());
+        if cost.is_none() {
+            tracing::warn!(
+                model,
+                "gpt-live backend model is unpriced; its usage is recorded without a cost"
+            );
+        }
+        let mut metered = MeteredUsage::new(units.clone()).with_receipt(receipt.clone());
+        if let Some(cost) = cost {
+            metered = metered.with_cost_micro_usd(cost);
+        }
+        let vendor = vendor_for_model(model);
+        let mut call = UsageCall::new(vendor, model).with_units(units);
         if let Some(cost) = cost {
             call = call.with_max_cost_micro_usd(cost);
         }
-        match self.scope.begin_usage(&call).await {
+        let error = match self.scope.begin_usage(&call).await {
             Ok(hold) => {
-                let mut metered = MeteredUsage::new(units).with_receipt(receipt);
-                if let Some(cost) = cost {
-                    metered = metered.with_cost_micro_usd(cost);
-                }
                 hold.commit(metered).await;
+                return;
             }
+            Err(error) => error,
+        };
+        tracing::warn!(
+            session.id = %live.id(),
+            error.code = %error.code,
+            "gpt-live backend spend refused; recording it and closing the session"
+        );
+        // The spend already happened: a hold of nothing, committed at the actual cost, records
+        // it past the cap so later reservations see it.
+        let spent = UsageCall::new(vendor, model).with_max_cost_micro_usd(0);
+        match self.scope.begin_usage(&spent).await {
+            Ok(hold) => hold.commit(metered).await,
             Err(error) => {
                 tracing::warn!(
                     session.id = %live.id(),
                     error.code = %error.code,
-                    "gpt-live backend spend refused; closing the session"
+                    "gpt-live backend spend could not be recorded; only its receipt is kept"
                 );
                 self.scope.record_receipt(receipt).await;
-                let _ = live.request_close().await;
             }
         }
+        let _ = live.request_close().await;
     }
 }
 
@@ -2066,9 +2088,11 @@ mod tests {
         follower.await.unwrap();
         server.await.unwrap();
 
-        // 1,600 input tokens at $2 and 40 output tokens at $8 per million: 3,520 micro-USD.
+        // 1,600 input tokens at $2 and 40 output tokens at $8 per million: 3,520 micro-USD per
+        // response. Live ran the second response before the cap refused it, so its spend is
+        // recorded past the cap.
         let spent = ledger.spent(&SpendKey::org("acme"), SpendPeriod::Day).await.unwrap();
-        assert_eq!(spent, 3_520);
+        assert_eq!(spent, 7_040);
         let receipts = sink.receipts().await;
         assert_eq!(receipts.len(), 2, "a refused response still leaves its receipt");
         for receipt in &receipts {
@@ -2079,6 +2103,51 @@ mod tests {
             assert_eq!((receipt.usage.input_text, receipt.usage.output_text), (1_600, 40));
             assert_eq!(receipt.cost_micro_usd, Some(3_520));
         }
+    }
+
+    #[tokio::test]
+    async fn an_unpriced_backend_response_is_recorded_as_unpriced_usage() {
+        use adk_agent::LlmAgentBuilder;
+        use adk_core::{
+            InMemoryReceiptSink, InMemorySpendLedger, SpendKey, SpendLedger, SpendLimits,
+            SpendPeriod,
+        };
+
+        let (url, server) = mock(|mut peer, _| async move {
+            started(&mut peer).await;
+            reply(
+                &mut peer,
+                json!({"type": "response.event", "delegation_id": null, "event": {
+                "type": "response.done", "response": {"id": "resp_1", "status": "completed",
+                    "usage": {"input_tokens": 900, "output_tokens": 30}}}}),
+            )
+            .await;
+            // A cost cap cannot bound an unpriced backend, so the session closes.
+            assert_eq!(receive(&mut peer).await["type"], "session.close");
+            reply(&mut peer, closed()).await;
+        })
+        .await;
+        let model = LiveResponsesModel::new("gpt-6-luna");
+        let agent = LlmAgentBuilder::new("backend").model(Arc::new(model.clone())).build().unwrap();
+        let runner = runner_with(agent, &["call-1"], None).await;
+        let limits = SpendLimits::new().limit(SpendKey::org("acme").per(SpendPeriod::Day), 5_000);
+        let ledger = Arc::new(InMemorySpendLedger::new(limits));
+        let sink = Arc::new(InMemoryReceiptSink::new());
+        let scope = ModelCallScope::new()
+            .with_spend_ledger(ledger.clone(), "acme")
+            .with_receipt_sink(sink.clone());
+        let driver =
+            Arc::new(driver_in(&runner, &model, "call-1").unwrap().with_meter(scope, |_| None));
+        let live = responses_session(&url).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), serve(driver, live))
+            .await
+            .expect("the session finishes");
+        server.await.unwrap();
+        let receipts = sink.receipts().await;
+        assert_eq!(receipts.len(), 1, "the unpriced response is recorded");
+        assert_eq!((receipts[0].usage.input_text, receipts[0].usage.output_text), (900, 30));
+        assert_eq!(receipts[0].cost_micro_usd, None);
+        assert_eq!(ledger.spent(&SpendKey::org("acme"), SpendPeriod::Day).await.unwrap(), 0);
     }
 
     #[test]
