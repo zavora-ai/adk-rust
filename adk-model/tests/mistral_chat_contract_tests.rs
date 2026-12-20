@@ -473,7 +473,9 @@ async fn mistral_priority_tier_is_sent_echoed_and_priced() {
 }
 
 #[tokio::test]
-async fn mistral_large_4_refuses_effort_levels_it_does_not_take_before_sending() {
+async fn mistral_large_4_refuses_effort_outside_its_row_under_refuse_before_sending() {
+    use adk_core::{EffortPolicy, RequestOptions};
+
     let server = MockServer::start().await;
     for effort in [
         OpenAIReasoningEffort::None,
@@ -487,11 +489,13 @@ async fn mistral_large_4_refuses_effort_levels_it_does_not_take_before_sending()
         )
         .expect("client should build");
 
-        let Err(error) = client.generate_content(question(None), false).await else {
+        let mut config = GenerateContentConfig::default();
+        RequestOptions::default().with_effort_policy(EffortPolicy::Refuse).apply(&mut config);
+        let Err(error) = client.generate_content(question(Some(config)), false).await else {
             panic!("{effort:?} should be refused");
         };
 
-        assert_eq!(error.code, "model.mistral.reasoning_effort_unsupported", "{effort:?}");
+        assert_eq!(error.code, "model.mistral.effort_unsupported", "{effort:?}");
     }
     assert!(server.received_requests().await.unwrap_or_default().is_empty());
 }
@@ -571,4 +575,46 @@ async fn live_mistral_large_takes_its_thinking_back() {
 
     let text = answer_text(&second);
     assert!(text.contains("1173"), "{text:?}");
+}
+
+#[tokio::test]
+#[ignore = "calls the Mistral API; needs MISTRAL_API_KEY"]
+async fn live_mistral_5_nano_answers() {
+    let api_key = std::env::var("MISTRAL_API_KEY")
+        .expect("MISTRAL_API_KEY must be set for live Mistral tests");
+    let client = OpenAICompatible::new(OpenAICompatibleConfig::mistral(api_key, "mistral-5-nano"))
+        .expect("client should build");
+    let request = LlmRequest::new(
+        "mistral-5-nano",
+        vec![Content::new("user").with_text("What is 17 * 23? Answer with the number only.")],
+    );
+    let text = answer_text(&live_run(&client, request, false).await);
+    assert!(text.contains("391"), "{text:?}");
+}
+
+#[tokio::test]
+#[ignore = "calls the Mistral API; needs MISTRAL_API_KEY"]
+async fn live_mistral_large_calls_a_tool() {
+    let client = live_client();
+    let mut request = LlmRequest::new(
+        MODEL,
+        vec![Content::new("user").with_text("What is the weather in Paris? Use the tool.")],
+    );
+    request.tools.insert(
+        "get_weather".to_string(),
+        json!({
+            "name": "get_weather",
+            "description": "Current weather for a city.",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
+                           "required": ["city"]}
+        }),
+    );
+    let responses = live_run(&client, request, false).await;
+    let called = responses.iter().flat_map(|response| response.content.iter()).any(|content| {
+        content
+            .parts
+            .iter()
+            .any(|part| matches!(part, Part::FunctionCall { name, .. } if name == "get_weather"))
+    });
+    assert!(called, "{responses:?}");
 }

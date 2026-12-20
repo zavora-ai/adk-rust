@@ -10,6 +10,7 @@
   sends each `Part::Thinking` back as a `thinking` chunk of the assistant `content`, as Mistral
   asks. It is the default for provider `mistral`; `with_reasoning_replay(false)` turns it off.
 - **Mistral Large 4 reasoning effort** (`adk-model`): a request's `effort` reaches
-  `mistral-large-4`, `mistral-large-4-0`, `mistral-large-latest` and `mistral-large`, and the
-  levels Large 4 refuses (`none`, `minimal`, `xhigh`, `max`) fail before sending with
-  `model.mistral.reasoning_effort_unsupported`.
+  `mistral-large-4`, `mistral-large-4-0`, `mistral-large-latest` and `mistral-large`, and a
+  level Large 4 answers with HTTP 400 (`none`, `minimal`, `xhigh`, `max`) is sent as the
+  nearest it takes, or under `EffortPolicy::Refuse` fails before sending with
+  `model.mistral.effort_unsupported`.

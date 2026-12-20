@@ -95,25 +95,45 @@ async fn tool_choice_becomes_the_function_calling_mode() {
     let server = server().await;
     let hydrogen = model(&server, "gemini-4-hydrogen");
     let mut sent = Vec::new();
-    for choice in
-        [ToolChoice::Required, ToolChoice::None, ToolChoice::Only(vec!["lookup".to_string()])]
-    {
+    for choice in [ToolChoice::Required, ToolChoice::None, ToolChoice::Only(Vec::new())] {
         let options = RequestOptions::default().with_tool_choice(choice);
         let body = send(&hydrogen, request("gemini-4-hydrogen", options), &server).await.unwrap();
         sent.push(body["toolConfig"]["function_calling_config"].clone());
     }
-    assert_eq!(
-        sent,
-        [
-            json!({"mode": "ANY"}),
-            json!({"mode": "NONE"}),
-            json!({"mode": "ANY", "allowed_function_names": ["lookup"]}),
-        ]
-    );
+    assert_eq!(sent, [json!({"mode": "ANY"}), json!({"mode": "NONE"}), json!({"mode": "NONE"})]);
+}
 
-    let options =
-        RequestOptions::default().with_tool_choice(ToolChoice::Only(vec!["search".to_string()]));
-    let refused = send(&hydrogen, request("gemini-4-hydrogen", options), &server).await;
-    assert_eq!(refused, Err("model.gemini.unknown_tool_choice"));
-    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+/// `ANY` with `allowed_function_names` forces a call on every turn, so a named list is
+/// refused before sending rather than trapping the agent in tool calls.
+#[tokio::test]
+async fn only_with_names_is_refused_instead_of_forcing_a_call_every_turn() {
+    let server = server().await;
+    let hydrogen = model(&server, "gemini-4-hydrogen");
+    for names in [vec!["lookup".to_string()], vec!["google_search".to_string()]] {
+        let options = RequestOptions::default().with_tool_choice(ToolChoice::Only(names));
+        let refused = send(&hydrogen, request("gemini-4-hydrogen", options), &server).await;
+        assert_eq!(refused, Err("model.gemini.tool_choice_unsupported"));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// generateContent sends no tier, so a flex or priority request is refused before it is held
+/// and priced at a tier it would not be served at.
+#[tokio::test]
+async fn generate_content_refuses_a_tier_it_cannot_send() {
+    use adk_core::ServiceTier;
+
+    let server = server().await;
+    let hydrogen = model(&server, "gemini-4-hydrogen");
+    for tier in [ServiceTier::Flex, ServiceTier::Priority] {
+        let options = RequestOptions::default().with_service_tier(tier);
+        let refused = send(&hydrogen, request("gemini-4-hydrogen", options), &server).await;
+        assert_eq!(refused, Err("model.gemini.service_tier_unsupported"), "{tier:?}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    for tier in [ServiceTier::Auto, ServiceTier::Standard] {
+        let options = RequestOptions::default().with_service_tier(tier);
+        let body = send(&hydrogen, request("gemini-4-hydrogen", options), &server).await.unwrap();
+        assert!(body.get("serviceTier").is_none() && body.get("service_tier").is_none());
+    }
 }

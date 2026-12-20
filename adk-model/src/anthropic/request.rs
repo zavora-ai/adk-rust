@@ -60,8 +60,8 @@ pub(super) enum Outgoing {
 }
 
 /// Decides how `params` is sent: unchanged when there is no adapter and no unmodelled tool,
-/// otherwise as a body with `unmodelled_tools` appended to `tools`, adapted, and sent typed
-/// when the typed parameters hold all of it.
+/// otherwise as a body with `unmodelled_tools` appended to `tools` (unless the request
+/// continues a thread), adapted, and sent typed when the typed parameters hold all of it.
 ///
 /// # Errors
 ///
@@ -84,7 +84,11 @@ pub(super) fn prepare(
     let mut body = serde_json::to_value(params).map_err(|error| {
         invalid_request(&format!("Could not serialize Anthropic message parameters: {error}"))
     })?;
-    if let (false, Some(object)) = (unmodelled_tools.is_empty(), body.as_object_mut()) {
+    // A thread continue omits every tool: the thread keeps those it was created with.
+    let continues = matches!(params.thread, Some(adk_anthropic::ThreadParam::Continue { .. }));
+    if let (false, false, Some(object)) =
+        (unmodelled_tools.is_empty(), continues, body.as_object_mut())
+    {
         let tools = object.entry("tools").or_insert_with(|| serde_json::Value::Array(Vec::new()));
         if let Some(tools) = tools.as_array_mut() {
             tools.extend_from_slice(unmodelled_tools);

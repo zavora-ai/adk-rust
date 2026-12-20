@@ -34,6 +34,30 @@ const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 /// Default SSE stream timeout in seconds.
 const DEFAULT_SSE_TIMEOUT_SECS: u64 = 300;
 
+/// Total time one non-streaming request may take unless
+/// [`ManagedAgentsClient::with_request_timeout`] sets another; `Anthropic`'s default.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Time to establish a connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The request client, bounded by `request_timeout`, and the event stream client, bounded
+/// per read by the SSE timeout instead; both bound the connect.
+fn http_clients(request_timeout: Duration) -> Result<(reqwest::Client, reqwest::Client)> {
+    let build = |total: Option<Duration>| {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .tcp_keepalive(Duration::from_secs(60));
+        if let Some(total) = total {
+            builder = builder.timeout(total);
+        }
+        builder.build().map_err(|e| {
+            Error::http_client(format!("failed to build HTTP client: {e}"), Some(Box::new(e)))
+        })
+    };
+    Ok((build(Some(request_timeout))?, build(None)?))
+}
+
 /// Beta header of the memory store endpoints, sent in place of `managed-agents-2026-04-01`.
 const AGENT_MEMORY_BETA: &str = "agent-memory-2026-07-22";
 
@@ -58,6 +82,7 @@ const AGENT_MEMORY_BETA: &str = "agent-memory-2026-07-22";
 #[derive(Clone)]
 pub struct ManagedAgentsClient {
     pub(crate) client: reqwest::Client,
+    pub(crate) stream_client: reqwest::Client,
     #[allow(dead_code)] // Retained for potential reconnection/refresh scenarios
     pub(crate) api_key: String,
     pub(crate) base_url: String,
@@ -102,8 +127,10 @@ impl ManagedAgentsClient {
         let api_key = api_key.into();
         let cached_headers = Arc::new(build_headers(&api_key)?);
 
+        let (client, stream_client) = http_clients(REQUEST_TIMEOUT)?;
         Ok(Self {
-            client: reqwest::Client::new(),
+            client,
+            stream_client,
             api_key,
             base_url: DEFAULT_BASE_URL.to_string(),
             sse_timeout: Duration::from_secs(DEFAULT_SSE_TIMEOUT_SECS),
@@ -162,8 +189,10 @@ impl ManagedAgentsClient {
         })?;
         authorization.set_sensitive(true);
         headers.insert(reqwest::header::AUTHORIZATION, authorization);
+        let (client, stream_client) = http_clients(REQUEST_TIMEOUT)?;
         Ok(Self {
-            client: reqwest::Client::new(),
+            client,
+            stream_client,
             api_key: token,
             base_url: DEFAULT_BASE_URL.to_string(),
             sse_timeout: Duration::from_secs(DEFAULT_SSE_TIMEOUT_SECS),
@@ -228,6 +257,30 @@ impl ManagedAgentsClient {
     pub fn with_sse_timeout(mut self, timeout: Duration) -> Self {
         self.sse_timeout = timeout;
         self
+    }
+
+    /// Sets the total time one non-streaming request may take; 600 seconds by default.
+    ///
+    /// Every request also gives up after 60 seconds without a connection. Event streams are
+    /// bounded per read by [`with_sse_timeout`](Self::with_sse_timeout) instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::HttpClient`] when the HTTP client cannot be built.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use adk_anthropic::managed_agents::ManagedAgentsClient;
+    ///
+    /// let worker = ManagedAgentsClient::new("sk-ant-api03-...")?
+    ///     .with_request_timeout(Duration::from_secs(30))?;
+    /// # Ok::<(), adk_anthropic::Error>(())
+    /// ```
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Result<Self> {
+        (self.client, self.stream_client) = http_clients(timeout)?;
+        Ok(self)
     }
 
     /// Build the full URL for an API endpoint.
@@ -832,7 +885,7 @@ impl ManagedAgentsClient {
         let mut headers = (*self.cached_headers).clone();
         headers.insert(reqwest::header::ACCEPT, HeaderValue::from_static("text/event-stream"));
         let response = self
-            .client
+            .stream_client
             .get(&url)
             .headers(headers)
             .send()
@@ -1373,7 +1426,7 @@ impl ManagedAgentsClient {
         let mut headers = (*self.cached_headers).clone();
         headers.insert(reqwest::header::ACCEPT, HeaderValue::from_static("text/event-stream"));
         let response =
-            self.client.get(&url).headers(headers).send().await.map_err(|e| {
+            self.stream_client.get(&url).headers(headers).send().await.map_err(|e| {
                 Error::connection(format!("failed to open thread stream: {e}"), None)
             })?;
 
@@ -1902,6 +1955,32 @@ mod tests {
         assert!(
             validate_base_url(&client.base_url, InsecureHttp::Rejected { opt_in: None }).is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_request_fails_at_the_request_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let client = ManagedAgentsClient::new("test-api-key")
+            .unwrap()
+            .with_base_url(format!("http://{address}"))
+            .unwrap()
+            .with_request_timeout(Duration::from_secs(1))
+            .unwrap();
+        let request = client.client.get(client.build_url("work"));
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.send_json::<serde_json::Value>(request, "heartbeat"),
+        )
+        .await
+        .expect("the request timeout ends the call");
+        assert!(outcome.is_err());
     }
 
     #[test]

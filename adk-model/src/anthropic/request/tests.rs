@@ -528,3 +528,64 @@ async fn unpolled_stream_skips_adapter() {
     assert_eq!(attempts.load(Ordering::SeqCst), 0);
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+#[test]
+fn a_thread_continue_sends_no_unmodelled_tool() {
+    let client = adk_anthropic::Anthropic::new(Some("fixture-key".to_string())).unwrap();
+    let wait = json!({"type": "wait_20261101", "name": "wait"});
+    let mut params = adk_anthropic::MessageCreateParams::new(
+        1_024,
+        vec![adk_anthropic::MessageParam::new_with_string(
+            "And the food?".to_string(),
+            adk_anthropic::MessageRole::User,
+        )],
+        adk_anthropic::Model::Custom("claude-opus-5-5".to_string()),
+    );
+    params.thread = Some(adk_anthropic::ThreadParam::continue_from("msg_1"));
+    let Outgoing::Typed(sent, _) =
+        prepare(&client, &params, std::slice::from_ref(&wait), None).expect("request prepares")
+    else {
+        panic!("a continue request holds only modelled fields");
+    };
+    assert_eq!(sent.tools, None);
+
+    params.thread = Some(adk_anthropic::ThreadParam::Create);
+    let Outgoing::Raw(body, _) =
+        prepare(&client, &params, std::slice::from_ref(&wait), None).expect("request prepares")
+    else {
+        panic!("a create request carries the unmodelled tool");
+    };
+    assert_eq!(body["tools"], json!([wait]));
+}
+
+#[test]
+fn the_raw_fallback_sends_the_typed_body_and_applies_the_typed_guards() {
+    let client = adk_anthropic::Anthropic::new(Some("fixture-key".to_string())).unwrap();
+    let future_tool = json!({"type": "future_tool_20270101", "name": "future"});
+    let mut params = adk_anthropic::MessageCreateParams::new(
+        1_024,
+        vec![adk_anthropic::MessageParam::new_with_string(
+            "Hello".to_string(),
+            adk_anthropic::MessageRole::User,
+        )],
+        adk_anthropic::Model::Custom("claude-opus-5-5".to_string()),
+    );
+    let Outgoing::Raw(raw, raw_headers) =
+        prepare(&client, &params, std::slice::from_ref(&future_tool), None).unwrap()
+    else {
+        panic!("an unmodelled tool sends a raw body");
+    };
+    let mut typed = serde_json::to_value(&params).unwrap();
+    typed.as_object_mut().unwrap().retain(|_, value| !value.is_null());
+    typed["tools"] = json!([future_tool]);
+    assert_eq!(raw, typed);
+    assert_eq!(raw_headers, client.message_headers_for_request(&params, false).unwrap());
+
+    params.max_tokens = 0;
+    assert!(params.validate().is_err());
+    let error = match prepare(&client, &params, std::slice::from_ref(&future_tool), None) {
+        Ok(_) => panic!("the typed guard refuses the raw body too"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code, "model.anthropic.request_adapter");
+}

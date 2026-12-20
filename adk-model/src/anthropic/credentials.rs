@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use adk_anthropic::Anthropic;
-use adk_core::AdkError;
+use adk_core::{AdkError, ErrorCategory, ErrorComponent};
 use async_trait::async_trait;
 
 /// Supplies the bearer token of each Anthropic request, for credentials that expire.
@@ -44,14 +44,33 @@ pub trait AnthropicTokenProvider: Send + Sync {
 }
 
 /// `client`, authorized with `provider`'s current token when one is set.
+///
+/// # Errors
+///
+/// Returns the provider's error unchanged, and a `Timeout` error with code
+/// `model.anthropic.token_timeout` when the provider gives no token within `timeout`, the
+/// client's request timeout.
 pub(super) async fn authorize<'a>(
     client: &'a Anthropic,
     provider: Option<&dyn AnthropicTokenProvider>,
+    timeout: std::time::Duration,
 ) -> Result<Cow<'a, Anthropic>, AdkError> {
     let Some(provider) = provider else {
         return Ok(Cow::Borrowed(client));
     };
-    let token = provider.token().await?;
+    let token = tokio::time::timeout(timeout, provider.token()).await.map_err(|_| {
+        AdkError::new(
+            ErrorComponent::Model,
+            ErrorCategory::Timeout,
+            "model.anthropic.token_timeout",
+            format!(
+                "the Anthropic token provider gave no token within {} seconds; check the token \
+                 source, or raise AnthropicConfig::request_timeout_secs",
+                timeout.as_secs()
+            ),
+        )
+        .with_provider("anthropic")
+    })??;
     client
         .clone()
         .with_auth_token(token)

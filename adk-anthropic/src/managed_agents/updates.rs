@@ -2,6 +2,11 @@
 //!
 //! Update requests send only the fields set: the API keeps every field a request leaves
 //! out, and clears a nullable field sent as `null`, which `with_field` sends.
+//!
+//! **Unverified:** the research notes name these resources but not their paths, verbs or
+//! fields, so this module follows ADK's reading of the API reference and has not run against
+//! the live API. Budget amounts in particular are sent as US cents in a string; check a
+//! deployment's or session's budget in the Console before relying on it as a spend ceiling.
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -139,7 +144,8 @@ impl UpdateSessionParams {
         self.with_agent_field("mcp_servers", mcp_servers)
     }
 
-    /// Replaces the spend ceiling of a session created with one, in US cents of list price.
+    /// Replaces the spend ceiling of a session created with one, in US cents of list price;
+    /// the shape and unit are unverified against the live API.
     pub fn with_budget_usd_cents(self, cents: u64) -> Self {
         self.with_field("budget", usd_budget(cents))
     }

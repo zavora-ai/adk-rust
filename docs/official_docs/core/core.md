@@ -740,7 +740,7 @@ fn main() {
 ### Request Options
 
 `RequestOptions` (module `request_options`) names the controls current models share once, for
-every provider. It travels in `GenerateContentConfig::extensions["adk"]`: `apply` writes it,
+every provider; each client sends the ones its provider has a field for. It travels in `GenerateContentConfig::extensions["adk"]`: `apply` writes it,
 replacing any options there, and `from_config` or `from_request` reads it back.
 
 | Option | Type | Holds |
