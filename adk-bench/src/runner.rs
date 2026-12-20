@@ -760,7 +760,7 @@ async fn execute_workload_real(
 
     // 1. Create model and wrap in InstrumentedLlm
     let inner_llm = create_llm(model_name)?;
-    let instrumented = Arc::new(InstrumentedLlm::new(inner_llm));
+    let instrumented = Arc::new(InstrumentedLlm::new(inner_llm).with_provider("gemini"));
 
     // 2. Build LlmAgent with workload tools and instructions
     let tools = create_tools_from_workload(workload);
