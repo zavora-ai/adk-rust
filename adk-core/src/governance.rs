@@ -5102,13 +5102,14 @@ pub async fn confirmation_decision_available(
 pub const BUILTIN_TOOLS_WITHHELD_KEY: &str = "adk.builtin_tools.withheld";
 
 /// Declaration keys that carry a provider-native tool definition.
-const BUILTIN_TOOL_MARKERS: [&str; 3] =
-    ["x-adk-gemini-tool", "x-adk-openai-tool", "x-adk-anthropic-tool"];
+const BUILTIN_TOOL_MARKERS: [&str; 4] =
+    ["x-adk-gemini-tool", "x-adk-openai-tool", "x-adk-anthropic-tool", "x-adk-deepseek-tool"];
 
 /// Returns the provider-native definition a tool declaration carries, if any.
 ///
 /// Built-in tools declare themselves to the provider adapters under
-/// `x-adk-gemini-tool`, `x-adk-openai-tool` or `x-adk-anthropic-tool`. The value is
+/// `x-adk-gemini-tool`, `x-adk-openai-tool`, `x-adk-anthropic-tool` or
+/// `x-adk-deepseek-tool`. The value is
 /// the tool's static configuration — allowed domains, maximum uses, store names — and
 /// is what a [`ToolPolicy`](crate::ToolPolicy) sees as the arguments of a built-in tool.
 ///
@@ -5499,6 +5500,76 @@ mod tests {
                 ("web_search", BuiltinToolWithholding::PolicyDenied),
             ]
         );
+    }
+
+    /// DeepSeek's hosted web tools, declared as `DeepSeekHostedWebTool` declares them.
+    fn deepseek_hosted_tools() -> (crate::ToolDeclarations, HashMap<String, Arc<dyn Tool>>) {
+        let declarations = crate::ToolDeclarations::from_iter(
+            ["deepseek_web_search", "deepseek_read_url"].map(|name| {
+                (name.to_string(), json!({ "name": name, "x-adk-deepseek-tool": { "type": name } }))
+            }),
+        );
+        let tools: HashMap<String, Arc<dyn Tool>> = ["deepseek_web_search", "deepseek_read_url"]
+            .into_iter()
+            .map(|name| {
+                let tool: Arc<dyn Tool> =
+                    Arc::new(Native { name, builtin: true, effect: ToolEffect::ReadOnly });
+                (name.to_string(), tool)
+            })
+            .collect();
+        (declarations, tools)
+    }
+
+    #[tokio::test]
+    async fn deepseek_hosted_tools_are_governed_built_ins() {
+        let declaration = json!({ "x-adk-deepseek-tool": { "type": "deepseek_web_search" } });
+        assert_eq!(
+            builtin_tool_configuration(&declaration),
+            Some(&json!({ "type": "deepseek_web_search" }))
+        );
+
+        // A deny-by-default policy withholds both hosted tools.
+        let policy = DeclarativePolicy::builder().allow("lookup").build();
+        let config = RunConfig::builder().tool_policy(Arc::new(policy)).build();
+        let (mut declarations, tools) = deepseek_hosted_tools();
+        let withheld = BuiltinToolGovernor::new()
+            .govern(&gate(&config), &mut declarations, &tools)
+            .await
+            .unwrap();
+        assert!(declarations.is_empty());
+        assert_eq!(
+            withheld.iter().map(|w| (w.tool_name.as_str(), w.cause)).collect::<Vec<_>>(),
+            [
+                ("deepseek_read_url", BuiltinToolWithholding::PolicyDenied),
+                ("deepseek_web_search", BuiltinToolWithholding::PolicyDenied),
+            ]
+        );
+
+        // A spent tool-call budget withholds them.
+        let tracker =
+            Arc::new(crate::BudgetTracker::new(crate::RunBudget::new().max_tool_calls(1)));
+        tracker.begin_tool_calls(1).unwrap();
+        let mut config = RunConfig::default();
+        config.budget_tracker = Some(tracker);
+        let (mut declarations, tools) = deepseek_hosted_tools();
+        let withheld = BuiltinToolGovernor::new()
+            .govern(&gate(&config), &mut declarations, &tools)
+            .await
+            .unwrap();
+        assert!(declarations.is_empty());
+        assert_eq!(withheld.len(), 2);
+        assert!(withheld.iter().all(|w| w.cause == BuiltinToolWithholding::BudgetExhausted));
+
+        // A frozen run sends no request with them: governing them refuses.
+        let control = GovernanceControl::new();
+        let config = RunConfig::builder().governance(control.clone()).build();
+        control.freeze("incident");
+        let (mut declarations, tools) = deepseek_hosted_tools();
+        let error = BuiltinToolGovernor::new()
+            .govern(&gate(&config), &mut declarations, &tools)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, GOVERNANCE_FROZEN_CODE);
     }
 
     #[tokio::test]
