@@ -40,7 +40,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 serde-saphyr.workspace = true
-walkdir = "2.5"
+walkdir = "3.1"
 sha2 = "0.10"
 tempfile = "3"
 base64 = { version = "0.22", optional = true }
