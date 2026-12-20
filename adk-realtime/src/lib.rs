@@ -30,6 +30,7 @@
 //! | `telephony` | Provider-neutral phone-call control and governed call tools (the `telephony` module) |
 //! | `openai-sip` | OpenAI Realtime SIP: incoming-call webhooks, accept, reject, transfer, hang up |
 //! | `gemini` | Gemini Live API |
+//! | `gemini-interactions` | Gemini Live Interactions API for `gemini-live-1` (the `gemini::interactions` module); Experimental |
 //! | `vertex-live` | Vertex AI Live API with Application Default Credentials |
 //! | `livekit` | LiveKit WebRTC bridge |
 //! | `heygen-avatar`, `did-avatar` | Video avatar providers |
@@ -116,7 +117,7 @@ pub mod session;
 #[cfg(feature = "openai")]
 pub mod openai;
 
-#[cfg(feature = "gemini")]
+#[cfg(any(feature = "gemini", feature = "gemini-interactions"))]
 pub mod gemini;
 
 #[cfg(feature = "livekit")]

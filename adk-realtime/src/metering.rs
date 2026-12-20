@@ -440,6 +440,12 @@ impl ResponseMeter {
     /// refused it: the response already happened, so the caller ends the session.
     pub(crate) async fn end_response(&self, response: &Value) -> Result<Option<UsageMetadata>> {
         let usage = RealtimeUsage::from_response(response);
+        // A session that meters itself (Gemini Live Interactions) already committed this
+        // usage in the same ledger.
+        if response.pointer("/adk/sessionMetered").and_then(Value::as_bool) == Some(true) {
+            self.abandon().await;
+            return Ok(usage.map(|usage| usage.to_usage_metadata(None)));
+        }
         let mut hold = match self.hold.lock().await.take() {
             Some(hold) => hold,
             None => self.reserve().await?,
@@ -582,5 +588,28 @@ mod tests {
         assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 50_000);
         let refused = meter.begin_response().await.unwrap_err();
         assert!(matches!(refused, RealtimeError::SpendRefused(_)), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_session_metered_response_is_reported_and_not_committed_again() {
+        let limits = SpendLimits::new().limit(SpendKey::org("voice"), 60_000);
+        let ledger = Arc::new(InMemorySpendLedger::new(limits));
+        let config = RunConfig::builder().spend_ledger(ledger.clone()).build();
+        let meter =
+            ResponseMeter::for_run(&config, "voice", "agent", "gemini-live-1", None).unwrap();
+        meter.begin_response().await.unwrap();
+        let usage = meter
+            .end_response(&json!({
+                "usageMetadata": { "promptTokenCount": 3, "responseTokenCount": 2, "totalTokenCount": 5 },
+                "adk": { "sessionMetered": true }
+            }))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(usage.total_token_count, 5);
+        let key = SpendKey::org("voice").with_vendor("gemini");
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 0);
+        // The hold the start opened was released: the whole cap is still free.
+        meter.begin_response().await.unwrap();
     }
 }
