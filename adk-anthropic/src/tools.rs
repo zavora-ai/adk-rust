@@ -60,7 +60,8 @@ pub fn web_fetch_20260318() -> Value {
 /// The `wait_20261101` tool, named `wait`, which async tools need.
 ///
 /// A request that carries a running or late tool result must declare it. Set
-/// `max_wait_seconds` (1 to 86,400) on the returned value to bound one wait.
+/// `max_wait_seconds` on the returned value to bound one wait; the field's range is
+/// unverified against the live API, so the client sends any value.
 ///
 /// # Example
 ///

@@ -11,7 +11,7 @@ use adk_core::{AdkError, ErrorCategory, ErrorComponent};
 use reqwest::Client;
 use serde::Deserialize;
 
-use super::config::DeepSeekConfig;
+use super::config::{DEEPSEEK_API_BASE, DeepSeekConfig};
 
 /// Total time an upload may take, parsing included.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
@@ -237,8 +237,11 @@ impl DeepSeekFiles {
         Ok(())
     }
 
+    /// The account endpoint `path`: the Files API is served at `/files` only, never under
+    /// the `/beta` base that `beta` and `strict_tools` select for chat.
     fn url(&self, path: &str) -> String {
-        format!("{}/{path}", self.config.effective_base_url().trim_end_matches('/'))
+        let base = self.config.base_url.as_deref().unwrap_or(DEEPSEEK_API_BASE);
+        format!("{}/{path}", base.trim_end_matches('/'))
     }
 }
 
@@ -260,11 +263,14 @@ fn invalid(code: &'static str, message: String) -> AdkError {
         .with_provider("deepseek")
 }
 
-/// Sends `request` and reads its JSON answer.
+/// The largest JSON answer [`read_json`] reads; a file list of 10,000 files fits well within.
+const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+
+/// Sends `request` and reads its JSON answer, at most [`MAX_JSON_BYTES`] of it.
 pub(super) async fn read_json<T: serde::de::DeserializeOwned>(
     request: reqwest::RequestBuilder,
 ) -> Result<T, AdkError> {
-    let response = request.send().await.map_err(|error| {
+    let mut response = request.send().await.map_err(|error| {
         AdkError::new(
             ErrorComponent::Model,
             crate::http_timeouts::transport_category(&error),
@@ -274,7 +280,8 @@ pub(super) async fn read_json<T: serde::de::DeserializeOwned>(
         .with_provider("deepseek")
     })?;
     let status = response.status();
-    let text = response.text().await.map_err(|error| {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
         AdkError::new(
             ErrorComponent::Model,
             crate::http_timeouts::transport_category(&error),
@@ -282,7 +289,22 @@ pub(super) async fn read_json<T: serde::de::DeserializeOwned>(
             format!("failed to read the DeepSeek response: {error}"),
         )
         .with_provider("deepseek")
-    })?;
+    })? {
+        if bytes.len() + chunk.len() > MAX_JSON_BYTES {
+            return Err(AdkError::new(
+                ErrorComponent::Model,
+                ErrorCategory::Internal,
+                "model.deepseek.response_too_large",
+                format!(
+                    "the DeepSeek answer exceeds {MAX_JSON_BYTES} bytes; check the base URL \
+                     points at the DeepSeek API"
+                ),
+            )
+            .with_provider("deepseek"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&bytes);
     if !status.is_success() {
         let status_code = status.as_u16();
         let error = AdkError::new(
@@ -296,7 +318,7 @@ pub(super) async fn read_json<T: serde::de::DeserializeOwned>(
         return Err(crate::error_metadata::from_body(error, &text));
     }
     // An empty answer, such as a delete's, reads as `null`.
-    let body = if text.trim().is_empty() { "null" } else { text.as_str() };
+    let body = if text.trim().is_empty() { "null" } else { &*text };
     serde_json::from_str(body).map_err(|error| {
         AdkError::new(
             ErrorComponent::Model,
@@ -309,4 +331,19 @@ pub(super) async fn read_json<T: serde::de::DeserializeOwned>(
         )
         .with_provider("deepseek")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_files_api_stays_off_the_beta_base() {
+        let files = DeepSeekFiles::new(DeepSeekConfig::v4_flash("sk-key").with_strict_tools())
+            .expect("client builds");
+        assert_eq!(files.url("files"), "https://api.deepseek.com/files");
+        let beta = DeepSeekFiles::new(DeepSeekConfig::v4_flash("sk-key").with_beta())
+            .expect("client builds");
+        assert_eq!(beta.url("files/file-1"), "https://api.deepseek.com/files/file-1");
+    }
 }

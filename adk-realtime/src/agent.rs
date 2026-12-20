@@ -861,6 +861,9 @@ impl Agent for RealtimeAgent {
             model.model_id(),
             pricing,
         );
+        // A model metered by duration, such as GPT-Live, meters its session inside this scope.
+        let connect_scope =
+            adk_core::ModelCallScope::for_run(ctx.run_config(), ctx.app_name(), &agent_name);
 
         let s = stream! {
             // ===== BEFORE AGENT CALLBACKS =====
@@ -899,7 +902,7 @@ impl Agent for RealtimeAgent {
             }
 
             // ===== CONNECT TO REALTIME SESSION =====
-            let session = match model.connect(config).await {
+            let session = match connect_scope.within(model.connect(config)).await {
                 Ok(s) => s,
                 Err(e) => {
                     yield Err(AdkError::model(format!("Failed to connect: {}", e)));

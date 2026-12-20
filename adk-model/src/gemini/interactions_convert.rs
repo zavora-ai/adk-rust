@@ -435,13 +435,16 @@ pub fn build_request(
             adk_core::ToolChoice::Auto => adk_gemini::interactions::ToolChoice::Auto,
             adk_core::ToolChoice::None => adk_gemini::interactions::ToolChoice::None,
             adk_core::ToolChoice::Required => adk_gemini::interactions::ToolChoice::Any,
+            // An empty list allows no tool.
+            adk_core::ToolChoice::Only(names) if names.is_empty() => {
+                adk_gemini::interactions::ToolChoice::None
+            }
             other => {
                 return Err(unsupported(
                     "model.gemini.tool_choice_unsupported",
                     format!(
-                        "the Interactions API has no tool choice for {other:?}; use \
-                         ToolChoice::Required, or the generateContent transport, which \
-                         takes allowed function names"
+                        "the Interactions API has no tool choice for {other:?}; declare only \
+                         the tools the model may call, or use ToolChoice::Required"
                     ),
                 ));
             }
@@ -1170,6 +1173,15 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(only.code, "model.gemini.tool_choice_unsupported");
+        let none = with_options(
+            adk_core::RequestOptions::default()
+                .with_tool_choice(adk_core::ToolChoice::Only(Vec::new())),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&none).unwrap()["generation_config"]["tool_choice"],
+            serde_json::json!("none")
+        );
         let batch = with_options(
             adk_core::RequestOptions::default().with_service_tier(adk_core::ServiceTier::Batch),
         )

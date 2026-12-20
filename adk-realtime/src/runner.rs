@@ -761,10 +761,19 @@ impl RealtimeRunner {
     /// Connect to the realtime provider.
     pub async fn connect(&self) -> Result<()> {
         let config = self.config.read().await.clone();
-        let session = self.model.connect(config).await?;
+        let session = self.connect_scope().within(self.model.connect(config)).await?;
         let mut guard = self.session.write().await;
         *guard = Some(session.into());
         Ok(())
+    }
+
+    /// The scope a model metered by duration, such as GPT-Live, meters its session in.
+    fn connect_scope(&self) -> adk_core::ModelCallScope {
+        adk_core::ModelCallScope::for_run(
+            &self.governance.config,
+            &self.governance.scope.app_name,
+            &self.agent_name,
+        )
     }
 
     /// Check if currently connected.
@@ -976,7 +985,7 @@ impl RealtimeRunner {
         // 3. Establish a brand new connection using the provider-agnostic factory interface.
         // If the provider supports resumption natively (like Gemini), the `new_config`
         // payload already contains the cached `resumeToken`.
-        let new_session = self.model.connect(new_config).await?;
+        let new_session = self.connect_scope().within(self.model.connect(new_config)).await?;
 
         // 4. Overwrite the active session pointer with the newly connected transport.
         {

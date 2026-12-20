@@ -83,9 +83,13 @@ const CLOSE_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 /// the [`RealtimeConfig`]'s model, instruction, voice and audio format. Live runs no tools in
 /// the session, so a configuration that declares tools is refused: delegated work reaches the
 /// application through [`LiveSession::subscribe`] instead. VAD, temperature, modalities and
-/// transcription settings have no Live equivalent and are ignored. A session connected
-/// inside a metered [`ModelCallScope`] (`ModelCallScope::within`) gets a [`LiveMeter`] at the
-/// model's prices ([`with_pricing`](Self::with_pricing)).
+/// transcription settings have no Live equivalent and are ignored.
+///
+/// A session connected inside a metered [`ModelCallScope`] (`ModelCallScope::within`) gets a
+/// [`LiveMeter`] at the model's prices ([`with_pricing`](Self::with_pricing)), so a cap in
+/// the scope's spend ledger or budget stops it. `RealtimeAgent` and `RealtimeRunner` connect
+/// inside their run's scope. A session connected outside any scope is not metered, which is
+/// logged as a warning.
 ///
 /// # Example
 ///
@@ -106,19 +110,22 @@ const CLOSE_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 pub struct OpenAILiveModel {
     sessions: LiveSessions,
     config: LiveConfig,
-    pricing: DurationPricing,
+    /// The prices sessions are metered at; the model's published prices when unset.
+    pricing: Option<DurationPricing>,
 }
 
 impl OpenAILiveModel {
     /// A model that opens sessions with `sessions`, starting from `config`.
     pub fn new(sessions: LiveSessions, config: LiveConfig) -> Self {
-        Self { sessions, config, pricing: DurationPricing::gpt_live() }
+        Self { sessions, config, pricing: None }
     }
 
-    /// Replaces the prices sessions are metered at, such as a negotiated rate.
+    /// Replaces the prices sessions are metered at, such as a negotiated rate. Without it
+    /// each session is metered at its model's published prices
+    /// ([`DurationPricing::gpt_live_for`]).
     #[must_use]
     pub fn with_pricing(mut self, pricing: DurationPricing) -> Self {
-        self.pricing = pricing;
+        self.pricing = Some(pricing);
         self
     }
 
@@ -207,8 +214,27 @@ impl RealtimeModel for OpenAILiveModel {
         let live = self.live_config(&config)?;
         let model = live.model().to_string();
         let session = self.sessions.connect(live).await?;
-        if let Some(scope) = ModelCallScope::current().filter(|scope| !scope.is_unmetered()) {
-            session.attach_meter(LiveMeter::new(scope, model).with_pricing(self.pricing)).await?;
+        match ModelCallScope::current() {
+            Some(scope) if !scope.is_unmetered() => {
+                let pricing = self.pricing.unwrap_or_else(|| DurationPricing::gpt_live_for(&model));
+                let meter = LiveMeter::new(scope, model).with_pricing(pricing);
+                if let Err(refused) = session.attach_meter(meter).await {
+                    // Closed through Live before the session is dropped, which would cut the
+                    // socket before `session.close` is sent.
+                    let _ = RealtimeSession::close(&session).await;
+                    return Err(refused);
+                }
+            }
+            Some(_) => {
+                tracing::debug!(session.id = %session.id(), "gpt-live session's run has no budget, ledger or receipt sink; not metered");
+            }
+            None => {
+                tracing::warn!(
+                    session.id = %session.id(),
+                    model = %model,
+                    "gpt-live session connected outside a ModelCallScope; its time is not metered or capped. Connect inside ModelCallScope::within, or attach a LiveMeter"
+                );
+            }
         }
         Ok(Box::new(session))
     }
@@ -279,7 +305,8 @@ fn server_event(event: LiveEvent) -> Option<ServerEvent> {
         | LiveEvent::VideoChunk { .. }
         | LiveEvent::Decision(_)
         | LiveEvent::CallProgress(_)
-        | LiveEvent::ResponseEvent { .. } => ServerEvent::Unknown,
+        | LiveEvent::ResponseEvent { .. }
+        | LiveEvent::Unread { .. } => ServerEvent::Unknown,
     })
 }
 
@@ -401,9 +428,17 @@ impl RealtimeSession for LiveSession {
     }
 
     async fn close(&self) -> Result<()> {
-        if self.is_open() && self.request_close().await.is_ok() {
+        if !self.has_ended() {
+            let _ = self.request_close().await;
+            // Read until the final usage, past the refusals a refused meter returns.
             let _ = tokio::time::timeout(CLOSE_DRAIN, async {
-                while LiveSession::next_event(self).await.is_ok() {}
+                loop {
+                    match LiveSession::next_event(self).await {
+                        Ok(LiveEvent::Closed { .. }) => break,
+                        Err(RealtimeError::SpendRefused(_)) | Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
             })
             .await;
         }
@@ -426,6 +461,7 @@ impl RealtimeSession for LiveSession {
 mod tests {
     use super::*;
     use crate::openai::live::session::tests::{client, mock, receive, reply, started};
+    use std::sync::Arc;
     use std::time::Duration;
 
     #[test]
@@ -552,5 +588,120 @@ mod tests {
         let session = model.connect(RealtimeConfig::default().with_voice("cedar")).await.unwrap();
         assert_eq!(session.session_id(), "live_test1");
         server.await.unwrap();
+    }
+
+    fn capped(
+        limit: u64,
+    ) -> (Arc<adk_core::InMemorySpendLedger>, Arc<adk_core::InMemoryReceiptSink>) {
+        use adk_core::{InMemorySpendLedger, SpendKey, SpendLimits, SpendPeriod};
+        let limits =
+            SpendLimits::new().limit(SpendKey::org("voice-app").per(SpendPeriod::Day), limit);
+        (Arc::new(InMemorySpendLedger::new(limits)), Arc::new(adk_core::InMemoryReceiptSink::new()))
+    }
+
+    async fn spent(ledger: &adk_core::InMemorySpendLedger) -> u64 {
+        use adk_core::{SpendKey, SpendLedger, SpendPeriod};
+        ledger.spent(&SpendKey::org("voice-app"), SpendPeriod::Day).await.unwrap()
+    }
+
+    /// A `RealtimeAgent` hosting GPT-Live under a capped runner meters the session in the
+    /// run's ledger: the minute past the cap is refused, the run ends with the refusal, and the
+    /// time used is committed with its receipt.
+    #[tokio::test]
+    async fn a_capped_realtime_agent_stops_its_live_session_at_the_cap() {
+        use adk_session::{CreateRequest, InMemorySessionService, SessionService};
+        use futures::StreamExt;
+
+        let (url, server) = mock(|mut peer, _| async move {
+            started(&mut peer).await;
+            let usage = json!({"seconds": 61, "active_seconds": 61, "paused_seconds": 0});
+            reply(&mut peer, json!({"type": "session.usage.updated", "usage": usage})).await;
+            // The run ends on the refusal and drops the session, which ends with its socket.
+            while let Some(Ok(_)) = peer.next().await {}
+        })
+        .await;
+        // The first minute holds 50,000 of 90,000; the second does not fit.
+        let (ledger, sink) = capped(90_000);
+        let sessions = Arc::new(InMemorySessionService::new());
+        sessions
+            .create(CreateRequest {
+                app_name: "voice-app".to_string(),
+                user_id: "ana".to_string(),
+                session_id: Some("s1".to_string()),
+                state: Default::default(),
+            })
+            .await
+            .unwrap();
+        let model = OpenAILiveModel::new(client(&url), LiveConfig::new("Be brief."));
+        let agent = crate::RealtimeAgent::builder("voice").model(Arc::new(model)).build().unwrap();
+        let runner = adk_runner::Runner::builder()
+            .app_name("voice-app")
+            .agent(Arc::new(agent))
+            .session_service(sessions as Arc<dyn SessionService>)
+            .spend_ledger(ledger.clone())
+            .receipt_sink(sink.clone())
+            .build()
+            .unwrap();
+        let results: Vec<_> = tokio::time::timeout(Duration::from_secs(10), async {
+            runner
+                .run_str("ana", "s1", adk_core::Content::new("user"))
+                .await
+                .unwrap()
+                .collect()
+                .await
+        })
+        .await
+        .expect("the capped session ends");
+        assert!(
+            results.iter().any(|result| result
+                .as_ref()
+                .is_err_and(|error| error.message.contains("GPT-Live spend was refused"))),
+            "{results:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while spent(&ledger).await != 50_834 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the 61 seconds used are committed");
+        let receipts = sink.receipts().await;
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(
+            (
+                receipts[0].provider.as_deref(),
+                receipts[0].request_id.as_deref(),
+                receipts[0].usage.duration_active_ms
+            ),
+            (Some("openai-live"), Some("live_test1"), 61_000)
+        );
+        tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+    }
+
+    /// A `RealtimeRunner` connects GPT-Live inside its governance's scope, so a cap below one
+    /// minute refuses the session before any time is used.
+    #[tokio::test]
+    async fn a_capped_realtime_runner_meters_its_live_session() {
+        let (url, server) = mock(|mut peer, _| async move {
+            started(&mut peer).await;
+            assert_eq!(receive(&mut peer).await["type"], "session.close");
+            reply(&mut peer, json!({"type": "session.closed", "reason": "close_requested"})).await;
+            assert_eq!(receive(&mut peer).await["type"], "<close>");
+        })
+        .await;
+        let (ledger, _) = capped(10_000);
+        let model = OpenAILiveModel::new(client(&url), LiveConfig::new("Be brief."));
+        let runner = crate::RealtimeRunner::builder()
+            .model(Arc::new(model))
+            .tool_governance(
+                adk_core::RunConfig::builder().spend_ledger(ledger.clone()).build(),
+                adk_core::ApprovalScope::new("voice-app", "ana", "s1"),
+            )
+            .build()
+            .unwrap();
+        let refused = runner.connect().await;
+        assert!(matches!(refused, Err(RealtimeError::SpendRefused(_))), "{refused:?}");
+        assert_eq!(spent(&ledger).await, 0);
+        tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
     }
 }

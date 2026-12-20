@@ -3,6 +3,10 @@
 //! A worker polls for a work item, acknowledges it (`queued` to `starting`), and holds its
 //! lease with heartbeats while it runs the session. Workers usually authenticate with the
 //! environment key through [`ManagedAgentsClient::from_bearer_token`].
+//!
+//! **Unverified:** the paths, the `Anthropic-Worker-ID` header, [`NO_HEARTBEAT`] and the
+//! [`WorkItem`] fields follow ADK's reading of the API reference and have not run against
+//! the live API.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -15,7 +19,8 @@ pub const NO_HEARTBEAT: &str = "NO_HEARTBEAT";
 
 /// A unit of work in a self-hosted environment's queue.
 ///
-/// The `Debug` output redacts `secret`.
+/// `secret` is never serialized, and the `Debug` output redacts it along with every `extra`
+/// field whose name suggests a credential, so a logged or queued item carries no credential.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct WorkItem {
@@ -32,8 +37,9 @@ pub struct WorkItem {
     /// Metadata, such as the session's.
     #[serde(default)]
     pub metadata: Map<String, Value>,
-    /// The credential the worker runs the item with; set only on a polled item.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The credential the worker runs the item with; set only on a polled item, and never
+    /// serialized.
+    #[serde(default, skip_serializing)]
     pub secret: Option<String>,
     /// When the item was queued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,8 +89,27 @@ impl std::fmt::Debug for WorkItem {
             .field("latest_heartbeat_at", &self.latest_heartbeat_at)
             .field("stop_requested_at", &self.stop_requested_at)
             .field("stopped_at", &self.stopped_at)
-            .field("extra", &self.extra)
+            .field("extra", &RedactedExtra(&self.extra))
             .finish()
+    }
+}
+
+/// `extra`, with the value of each credential-like field redacted.
+struct RedactedExtra<'a>(&'a Map<String, Value>);
+
+impl std::fmt::Debug for RedactedExtra<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const CREDENTIAL: [&str; 6] = ["secret", "token", "key", "password", "credential", "auth"];
+        let mut map = f.debug_map();
+        for (name, value) in self.0 {
+            let lower = name.to_ascii_lowercase();
+            if CREDENTIAL.iter().any(|word| lower.contains(word)) {
+                map.entry(name, &"[REDACTED]");
+            } else {
+                map.entry(name, value);
+            }
+        }
+        map.finish()
     }
 }
 
@@ -92,7 +117,8 @@ impl std::fmt::Debug for WorkItem {
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct PollWorkParams {
-    /// How long to wait for work, 1 to 999 milliseconds; `None` returns at once.
+    /// How long to wait for work, in milliseconds; `None` returns at once. The API's range
+    /// is unverified, so the client sends any value.
     pub block_ms: Option<u32>,
     /// Hand out unacknowledged items older than this again; the API's default is 5,000.
     pub reclaim_older_than_ms: Option<u64>,
@@ -106,7 +132,7 @@ impl PollWorkParams {
         Self::default()
     }
 
-    /// Waits up to `block_ms` milliseconds (1 to 999) for work to arrive.
+    /// Waits up to `block_ms` milliseconds for work to arrive.
     pub fn with_block_ms(mut self, block_ms: u32) -> Self {
         self.block_ms = Some(block_ms);
         self
@@ -169,8 +195,7 @@ impl ManagedAgentsClient {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Validation`] when `block_ms` is outside 1 to 999, and an error when
-    /// the request fails.
+    /// Returns an error when the request fails.
     ///
     /// # Example
     ///
@@ -193,12 +218,6 @@ impl ManagedAgentsClient {
         environment_id: &str,
         params: &PollWorkParams,
     ) -> Result<Option<WorkItem>> {
-        if let Some(block_ms) = params.block_ms.filter(|ms| !(1..=999).contains(ms)) {
-            return Err(Error::validation(
-                format!("block_ms is {block_ms}; the work poll waits 1 to 999 milliseconds"),
-                Some("block_ms".to_string()),
-            ));
-        }
         let url = self.build_url(&format!("environments/{environment_id}/work/poll"));
         let query = PollQuery {
             block_ms: params.block_ms,
