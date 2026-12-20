@@ -73,9 +73,12 @@ pub const GEMINI_LIVE_URL: &str = "wss://generativelanguage.googleapis.com/ws/go
 #[cfg(feature = "vertex-live")]
 pub const VERTEX_LIVE_URL_TEMPLATE: &str = "wss://{region}-aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent?project_id={project_id}";
 
-/// Default model for Gemini Live.
+/// Default model for Gemini Live: `gemini-live-1` as the AI Studio resource name its setup takes.
+///
+/// [`GeminiRealtimeModel::with_default_model`] connects to it. A Vertex AI session names its
+/// model instead; `adk_model::catalog::GEMINI_LIVE_DEFAULT` is the same model as a bare id.
 #[cfg(feature = "gemini")]
-pub const DEFAULT_MODEL: &str = "models/gemini-3.1-flash-live-preview";
+pub const DEFAULT_MODEL: &str = "models/gemini-live-1";
 
 /// Available voices for Gemini Live (varies by model).
 pub const GEMINI_VOICES: &[&str] = &["Puck", "Charon", "Kore", "Fenrir", "Aoede"];

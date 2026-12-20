@@ -65,20 +65,23 @@ runner.
 |----------|-------|-----------|---------|
 | OpenAI | `gpt-realtime-2.1` | WebSocket | `openai` |
 | OpenAI | `gpt-realtime-2.1` | WebRTC with Opus | `openai-webrtc` |
-| Google Gemini Live | `gemini-3.1-flash-live-preview` (default); `gemini-3.8-live` and `gemini-3.8-live-extended-thinking`, both deprecated | WebSocket | `gemini` |
+| Google Gemini Live | `gemini-live-1` (default); `gemini-3.1-flash-live-preview`; `gemini-3.8-live` and `gemini-3.8-live-extended-thinking`, both deprecated | WebSocket | `gemini` |
+| Google Gemini Live Interactions | `gemini-live-1` (default) | REST create, then WebSocket | `gemini-interactions` |
 | Vertex AI Live | `gemini-3.8-live` (deprecated) | WebSocket with OAuth2 (ADC) | `vertex-live` |
 | LiveKit | any of the above | WebRTC bridge | `livekit` |
 
 | Gemini Live model | Choose it for | Setup |
 |-------------------|---------------|-------|
-| `gemini-3.1-flash-live-preview` | The default (`gemini::DEFAULT_MODEL`) | Optional `RealtimeConfig::with_thinking_level` |
+| `gemini-live-1` | The default (`gemini::DEFAULT_MODEL`), GA | Optional `RealtimeConfig::with_thinking_level`; tools declared `BLOCKING` without a level, `NON_BLOCKING` with one |
+| `gemini-3.1-flash-live-preview` | Preview, superseded by `gemini-live-1` | Optional `RealtimeConfig::with_thinking_level` |
 | `gemini-3.8-live` | Deprecated: built-in reasoning, and the Live model Vertex AI lists | No thinking level (not sent); tools declared `BLOCKING` |
 | `gemini-3.8-live-extended-thinking` | Deprecated: configurable background reasoning (low, medium, high) | `RealtimeConfig::with_thinking_level(Effort::…)`; the model requires a level, and ADK sends `medium` unless you set one. Tools run non-blocking; tool calls are unverified, none reached the client in live tests |
 
 Google lists `gemini-live-1` (GA 2026-12-16) as the replacement for 3.1 Flash Live Preview and
-both 3.8 Live models. `GEMINI_LIVE_DEFAULT` stays on the preview until `gemini-live-1` has a
-published price, and ADK keys no per-model rule on `gemini-live-1`, so a session on it gets the
-generic setup: no tool behavior declared and a thinking level only when you set one.
+both 3.8 Live models, and it is the default of both transports. On Gemini Live its tools are
+declared `BLOCKING` unless you set a thinking level, and `NON_BLOCKING` when you do: without a
+level the model says nothing after the result of a call it ran non-blocking, and with one it
+closes the socket with 1007 on a blocking declaration.
 
 ## Quick Start
 
@@ -164,7 +167,7 @@ use adk_realtime::{RealtimeConfig, RealtimeModel};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = GeminiLiveBackend::studio(std::env::var("GOOGLE_API_KEY")?);
-    let model = GeminiRealtimeModel::new(backend, "models/gemini-3.1-flash-live-preview");
+    let model = GeminiRealtimeModel::new(backend, "models/gemini-live-1");
 
     let session = model.connect(RealtimeConfig::default().with_instruction("You are concise.")).await?;
     session.close().await?;

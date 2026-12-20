@@ -248,23 +248,31 @@ use std::sync::Arc;
 fn gemini_model() -> anyhow::Result<BoxedModel> {
     Ok(Arc::new(GeminiRealtimeModel::new(
         GeminiLiveBackend::studio(std::env::var("GEMINI_API_KEY")?),
-        "models/gemini-3.1-flash-live-preview",
+        "models/gemini-live-1",
     )))
 }
 ```
 
 | Model (AI Studio) | Use |
 |-------------------|-----|
-| `models/gemini-3.1-flash-live-preview` | Conversations with tools and video frames; the catalog default (`GEMINI_LIVE_DEFAULT`) and the examples' default |
+| `models/gemini-live-1` | The default (`GEMINI_LIVE_DEFAULT`, `gemini::DEFAULT_MODEL`), GA. Tools are declared `BLOCKING` without a thinking level and `NON_BLOCKING` with one; also served over [Gemini Live Interactions](#gemini-live-interactions) |
+| `models/gemini-3.1-flash-live-preview` | Preview, superseded by `gemini-live-1`; conversations with tools and video frames, and the examples' model |
 | `models/gemini-3.8-live` | Deprecated (Google names `gemini-live-1`). Built-in reasoning: it refuses a thinking level, so none is sent, and its tools are declared `BLOCKING`. Camera frames reach it through `realtimeInput.video` |
 | `models/gemini-3.8-live-extended-thinking` | Deprecated (Google names `gemini-live-1`). Configurable background reasoning: `RealtimeConfig::with_thinking_level(Effort::Low)`, `Medium` or `High`; the model requires a level, and ADK sends `medium` unless you set one. It accepts only non-blocking tools and speaks while they run; its `turnComplete` can come while it still works (`interactionStatus: IN_PROGRESS`), and each `turnComplete` ends a response. See the note below on tool use |
 | `models/gemini-2.5-flash-native-audio-preview-12-2025` | Native audio, required for [affective dialogue](affective-dialogue.md); the catalog lists it as deprecated |
 | `models/gemini-3.5-live-translate-preview` | Translation; see the [`live_translation` example](examples.md#live_translation) |
 
 Google lists `gemini-live-1` (GA 2026-12-16) as the replacement for 3.1 Flash Live Preview and
-both 3.8 Live models. `GEMINI_LIVE_DEFAULT` stays on the preview until `gemini-live-1` has a
-published price, and ADK keys no per-model rule on `gemini-live-1`, so a session on it gets the
-generic setup: no tool behavior declared and a thinking level only when you set one.
+both 3.8 Live models, and it is the default of both transports. On Gemini Live its tools are
+declared `BLOCKING` unless you set a thinking level, and `NON_BLOCKING` when you do: without a
+level the model says nothing after the result of a call it ran non-blocking, and with one it
+closes the socket with 1007 on a blocking declaration.
+
+| Constant | Value | Names the model for |
+|----------|-------|---------------------|
+| `adk_model::catalog::GEMINI_LIVE_DEFAULT` | `gemini-live-1` | The model catalog, `adk-rust --voice` and `adk-rust serve` |
+| `adk_realtime::gemini::DEFAULT_MODEL` (`gemini`) | `models/gemini-live-1` | `GeminiRealtimeModel::with_default_model`: the AI Studio resource name Gemini Live's setup takes |
+| `adk_realtime::gemini::interactions::DEFAULT_MODEL` (`gemini-interactions`) | `gemini-live-1` | The `model` field of the Live Interactions create request |
 
 - **Transport**: WebSocket (`gemini` feature) to AI Studio, or Vertex AI Live
   (`vertex-live`, OAuth2 / ADC — see [Realtime Agents](../agents/realtime-agents.md#vertex-ai-live-google-cloud)).
@@ -272,7 +280,9 @@ generic setup: no tool behavior declared and a thinking level only when you set 
 - **Model names differ by endpoint**: `gemini-live-2.5-flash-native-audio` is the Vertex AI
   name, which Vertex AI retires on 2026-12-13 in favour of `gemini-3.8-live`; AI Studio
   answers it with an error. Vertex AI lists `gemini-3.8-live`, itself deprecated, and not
-  `gemini-3.1-flash-live-preview`.
+  `gemini-3.1-flash-live-preview`. `gemini::DEFAULT_MODEL` (`models/gemini-live-1`) is the
+  AI Studio resource name, so a Vertex AI session names its model rather than calling
+  `GeminiRealtimeModel::with_default_model`.
 - **Bare ids**: AI Studio's setup takes the resource name `models/{id}` and closes the socket
   with 1007 on a bare id, so `GeminiRealtimeModel::new` adds the prefix: `gemini-3.1-flash-live-preview`
   and `models/gemini-3.1-flash-live-preview` name the same model, and `model_id()` reports the
@@ -285,7 +295,8 @@ generic setup: no tool behavior declared and a thinking level only when you set 
   Without one, `gemini-3.8-live` tools are declared `BLOCKING`, so the model answers with the
   result in the turn that called the tool (the model's own default is non-blocking, which ends
   the turn at the call); `gemini-3.8-live-extended-thinking` tools are declared
-  `NON_BLOCKING`, the only behavior it accepts; other models keep their own default. See
+  `NON_BLOCKING`, the only behavior it accepts; `gemini-live-1` tools are declared `BLOCKING`
+  without a thinking level and `NON_BLOCKING` with one; other models keep their own default. See
   [Waiting for a result](tools.md#waiting-for-a-result-toolbehavior).
 - **Thinking level**: `RealtimeConfig::with_thinking_level` is sent as
   `generationConfig.thinkingConfig.thinkingLevel`, except to `gemini-3.8-live`, which closes
@@ -294,7 +305,8 @@ generic setup: no tool behavior declared and a thinking level only when you set 
   configuration ("Configure background reasoning using `thinking_config` … with
   `thinking_level` values `low`, `medium`, or `high`"), and on 2026-11-17 the server closed a
   setup without one with 1007 ("Thinking level must be specified for this model."), so ADK
-  sends `medium` unless you set one. Other models get a level only when you set one.
+  sends `medium` unless you set one. Other models, `gemini-live-1` included, get a level only
+  when you set one.
 
 > **Note:** tool use on `gemini-3.8-live-extended-thinking` is unverified. In seven live
 > attempts on AI Studio on 2026-11-17 (ADK and raw WebSocket, `v1alpha` and `v1beta`) no

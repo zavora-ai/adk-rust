@@ -118,14 +118,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 |----------|-------|-----------|--------------|--------------|
 | OpenAI | `gpt-realtime-2.1` | WebSocket | `openai` | PCM16 24kHz |
 | OpenAI | `gpt-realtime-2.1` | WebRTC | `openai-webrtc` | Opus |
-| Google | `gemini-3.1-flash-live-preview` (default); `gemini-3.8-live` and `gemini-3.8-live-extended-thinking`, both deprecated | WebSocket | `gemini` | PCM16 16kHz/24kHz |
+| Google | `gemini-live-1` (default); `gemini-3.1-flash-live-preview`; `gemini-3.8-live` and `gemini-3.8-live-extended-thinking`, both deprecated | WebSocket | `gemini` | PCM16 16kHz/24kHz |
+| Google | `gemini-live-1` over the Live Interactions API | REST + WebSocket | `gemini-interactions` | PCM16 16kHz/24kHz |
 | Google | Gemini via Vertex AI | WebSocket + OAuth2 | `vertex-live` | PCM16 16kHz/24kHz |
 | LiveKit | Any (bridge to Gemini/OpenAI) | WebRTC | `livekit` | PCM16 |
 
 Google lists `gemini-live-1` (GA 2026-12-16) as the replacement for 3.1 Flash Live Preview and
-both 3.8 Live models. `GEMINI_LIVE_DEFAULT` stays on the preview until `gemini-live-1` has a
-published price, and ADK keys no per-model rule on `gemini-live-1`, so a session on it gets the
-generic setup: no tool behavior declared and a thinking level only when you set one.
+both 3.8 Live models, and it is the default of both transports. On Gemini Live its tools are
+declared `BLOCKING` unless you set a thinking level, and `NON_BLOCKING` when you do: without a
+level the model says nothing after the result of a call it ran non-blocking, and with one it
+closes the socket with 1007 on a blocking declaration.
 
 > **Note**: `gpt-realtime-2.1` is ADK-Rust's current OpenAI realtime default.
 

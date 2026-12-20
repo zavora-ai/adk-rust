@@ -91,10 +91,12 @@ result. `ToolDefinition::behavior` sets it, and `None` leaves the choice to the 
 |-------|------------------|--------------------------------|-----------------------------------|
 | `gemini-3.8-live` (deprecated) | Declared `BLOCKING`: the turn waits for the result and answers with it | `BLOCKING` | `NON_BLOCKING`: the turn ends at the call, and the model takes the result when it arrives, usually in a later turn |
 | `gemini-3.8-live-extended-thinking` (deprecated) | Declared `NON_BLOCKING`, the only behavior it accepts | Refused by the model (1007) | `NON_BLOCKING` |
-| `gemini-3.1-flash-live-preview`, `gemini-live-1` and others | No behavior declared; the model's default applies (3.1 Flash Live waits for every result) | `BLOCKING` | `NON_BLOCKING`, where the model supports it |
+| `gemini-live-1` without a thinking level | Declared `BLOCKING`: run non-blocking, the model says nothing after the result | `BLOCKING` | `NON_BLOCKING` |
+| `gemini-live-1` with a thinking level | Declared `NON_BLOCKING` | Refused by the model (1007) | `NON_BLOCKING` |
+| `gemini-3.1-flash-live-preview` and others | No behavior declared; the model's default applies (3.1 Flash Live waits for every result) | `BLOCKING` | `NON_BLOCKING`, where the model supports it |
 
-Gemini 3.8 Live runs a declaration without a `behavior` as non-blocking, so the session states
-`BLOCKING` itself. The OpenAI Realtime API has no such setting and ignores the field.
+Gemini 3.8 Live and `gemini-live-1` without a thinking level run a declaration without a
+`behavior` as non-blocking, so the session states `BLOCKING` itself. The OpenAI Realtime API has no such setting and ignores the field.
 
 ```rust
 use adk_realtime::config::{ToolBehavior, ToolDefinition};

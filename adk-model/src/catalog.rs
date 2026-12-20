@@ -134,8 +134,9 @@ pub const OPENAI_LIVE_DEFAULT: &str = "gpt-live-1.2";
 pub const OPENAI_DECISION_DEFAULT: &str = "gpt-6-luna";
 /// Recommended Gemini Decisions model.
 pub const GEMINI_DECISION_DEFAULT: &str = "gemini-decision-2";
-/// Recommended Gemini Live model.
-pub const GEMINI_LIVE_DEFAULT: &str = "gemini-3.1-flash-live-preview";
+/// Recommended Gemini Live model: GA since 2026-12-16, served over both Gemini Live
+/// (`BidiGenerateContent`) and the Live Interactions API.
+pub const GEMINI_LIVE_DEFAULT: &str = "gemini-live-1";
 /// Recommended OpenAI live transcription model.
 pub const OPENAI_LIVE_TRANSCRIPTION_DEFAULT: &str = "gpt-live-transcribe";
 /// Recommended Gemini speech-to-text model.
@@ -237,10 +238,6 @@ impl ModelCatalogEntry {
             shutdown_date: None,
             recommended_default: false,
         }
-    }
-
-    const fn default_preview(provider: &'static str, model: &'static str, role: ModelRole) -> Self {
-        Self { recommended_default: true, ..Self::preview(provider, model, role) }
     }
 
     /// A served entry whose provider names `replacement` as its successor.
@@ -427,8 +424,8 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ModelCatalogEntry::default("openai-live", OPENAI_LIVE_DEFAULT, ModelRole::Realtime),
     ModelCatalogEntry::active("openai-live", "gpt-live-1.1", ModelRole::Realtime),
     // Gemini Live: `gemini-live-1` is GA since 2026-12-16 and `gemini-4-live` since 2026-12-02.
-    ModelCatalogEntry::default_preview("gemini-live", GEMINI_LIVE_DEFAULT, ModelRole::Realtime),
-    ModelCatalogEntry::active("gemini-live", "gemini-live-1", ModelRole::Realtime),
+    ModelCatalogEntry::default("gemini-live", GEMINI_LIVE_DEFAULT, ModelRole::Realtime),
+    ModelCatalogEntry::preview("gemini-live", "gemini-3.1-flash-live-preview", ModelRole::Realtime),
     ModelCatalogEntry::active("gemini-live", "gemini-4-live", ModelRole::Realtime),
     // Full-duplex audio with continuous 1 FPS video, v1beta since 2026-12-16, served only on
     // the Live Interactions API.
@@ -1536,22 +1533,22 @@ mod tests {
         }
     }
 
-    /// The default stays the 3.1 preview until a Gemini Live price is published; Google lists
-    /// `gemini-live-1` as the replacement of both 3.8 Live models.
+    /// `gemini-live-1` is the default; Google lists it as the replacement of 3.1 Flash Live
+    /// Preview and both 3.8 Live models.
     #[test]
     fn live_catalog_lists_the_default_the_ga_models_and_the_deprecated_3_8_models() {
         for (model, entry) in [
             (
-                GEMINI_LIVE_DEFAULT,
-                ModelCatalogEntry::default_preview(
+                "models/gemini-live-1",
+                ModelCatalogEntry::default("gemini-live", GEMINI_LIVE_DEFAULT, ModelRole::Realtime),
+            ),
+            (
+                "gemini-3.1-flash-live-preview",
+                ModelCatalogEntry::preview(
                     "gemini-live",
                     "gemini-3.1-flash-live-preview",
                     ModelRole::Realtime,
                 ),
-            ),
-            (
-                "models/gemini-live-1",
-                ModelCatalogEntry::active("gemini-live", "gemini-live-1", ModelRole::Realtime),
             ),
             (
                 "gemini-4-live",
@@ -1662,7 +1659,8 @@ mod tests {
     }
 
     /// Every default of a provider whose list prices the pricing catalog carries resolves to a
-    /// price, so a cost cap admits it. `GEMINI_LIVE_DEFAULT` has no published price yet.
+    /// price, so a cost cap admits it. `GEMINI_LIVE_DEFAULT` is priced by modality, which the
+    /// token catalog cannot carry (see `UNPRICED_DEFAULTS`).
     #[test]
     fn priced_provider_defaults_resolve_in_the_pricing_catalog() {
         let pricing = crate::pricing::PricingCatalog::standard();
@@ -1770,7 +1768,11 @@ mod tests {
 
     /// Defaults the standard catalog does not price, each with the reason.
     const UNPRICED_DEFAULTS: &[(&str, &str)] = &[
-        ("GEMINI_LIVE_DEFAULT", "a preview model kept until gemini-live-1 is priced (D-3)"),
+        (
+            "GEMINI_LIVE_DEFAULT",
+            "rates differ by modality (audio output $12.00, text $4.50 per million tokens) and \
+             the token catalog carries one; adk-realtime's InteractionsPricing prices it",
+        ),
         ("OPENAI_REALTIME_DEFAULT", "audio token rates are not in the research notes"),
         ("OPENAI_LIVE_TRANSCRIPTION_DEFAULT", "no rate in the research notes"),
         ("GEMINI_TTS_DEFAULT", "speech output rates are not in the research notes"),

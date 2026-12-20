@@ -196,7 +196,7 @@ resolved model's provider is listed first and is the default:
 
 | Model | Key | Audio |
 |---|---|---|
-| Gemini Live (`gemini-3.1-flash-live-preview`), with context window compression | The Gemini model's own key, else `GOOGLE_API_KEY` or `GEMINI_API_KEY` | 16 kHz up, 24 kHz down |
+| Gemini Live (`gemini-live-1`, `GEMINI_LIVE_DEFAULT`), with context window compression | The Gemini model's own key, else `GOOGLE_API_KEY` or `GEMINI_API_KEY` | 16 kHz up, 24 kHz down |
 | OpenAI Realtime | The OpenAI model's own key, else `OPENAI_API_KEY` | 24 kHz up and down |
 
 ```sh

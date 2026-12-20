@@ -370,7 +370,7 @@ Use current-generation models. Gemini 2.0 models were shut down on June 1, 2026.
 | Advanced reasoning | `gemini-4-carbon` | Strongest reasoning model (`GEMINI_FLAGSHIP`) |
 | Image generation | `gemini-nano-banana-2.1` | Native image output |
 | Typed decisions | `gemini-decision-2` | Decisions endpoint (`GEMINI_DECISION_DEFAULT`, provider `gemini-decisions`); bills input tokens only |
-| Live voice | `gemini-3.1-flash-live-preview` | Realtime audio and video; default in `adk-realtime` and `adk-model` until `gemini-live-1` has a published price |
+| Live voice | `gemini-live-1` | Realtime audio and video, GA; default in `adk-realtime` (Gemini Live and Live Interactions) and `adk-model`; tools `BLOCKING` unless a thinking level is set |
 | Live voice, GA | `gemini-live-1` | Google's replacement for 3.1 Flash Live Preview and the deprecated `gemini-3.8-live` and `gemini-3.8-live-extended-thinking` |
 
 **Avoid retired models:** `gemini-2.0-flash`, `gemini-2.0-flash-lite`,

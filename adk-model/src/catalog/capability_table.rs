@@ -1024,7 +1024,7 @@ mod tests {
             "claude-haiku-4-5",
             // Speech to speech, with no reasoning or tool parameters of its own.
             "muse-realtime-voice-1.0",
-            // The Live default until gemini-live-1 is priced (D-3).
+            // Superseded by gemini-live-1; its capability page is not in the research.
             "gemini-3.1-flash-live-preview",
         ];
         let tabled =

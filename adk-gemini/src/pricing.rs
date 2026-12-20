@@ -285,6 +285,22 @@ impl GeminiPricing {
         cache_storage_per_hour: 0.0,
     };
 
+    /// Gemini Live 1 (realtime model), GA since 2026-12-16.
+    ///
+    /// Text input $0.75/MTok, audio input $3.00/MTok, image/video input $1.00/MTok.
+    /// Text output $4.50/MTok, audio output $12.00/MTok. Implicit caching: text $0.0375/MTok,
+    /// audio $0.15/MTok, image/video $0.05/MTok.
+    /// Rates here use text input/output; for audio use the audio-specific rates directly.
+    pub const GEMINI_LIVE_1: Self = Self {
+        input: 0.75,
+        input_long: 0.75,
+        output: 4.50,
+        output_long: 4.50,
+        cache_input: 0.0375,
+        cache_input_long: 0.0375,
+        cache_storage_per_hour: 0.0,
+    };
+
     /// Gemini 2.5 Flash Native Audio (Live API).
     ///
     /// Text input $0.50/MTok, audio/video input $3.00/MTok.
@@ -519,6 +535,7 @@ impl GeminiPricing {
             "gemini-3.1-flash-image" => Self::GEMINI_31_FLASH_IMAGE,
             "gemini-3.8-live" | "gemini-3.8-live-extended-thinking" => Self::GEMINI_38_LIVE,
             "gemini-3.1-flash-live-preview" => Self::GEMINI_31_FLASH_LIVE,
+            "gemini-live-1" => Self::GEMINI_LIVE_1,
             "gemini-3-flash-preview" => Self::GEMINI_3_FLASH_PREVIEW,
             "gemini-3-pro-image" => Self::GEMINI_3_PRO_IMAGE,
             "gemini-2.5-pro" => Self::GEMINI_25_PRO,
@@ -752,6 +769,17 @@ mod tests {
         ] {
             let p = GeminiPricing::for_model_id(id).unwrap_or_else(|| panic!("{id} missing"));
             assert_eq!((p.input, p.output, p.cache_input), (0.75, 4.50, 0.0), "{id}");
+            assert_eq!((p.input_long, p.output_long), (p.input, p.output), "{id}");
+        }
+    }
+
+    /// Anchor values from <https://aistudio.google.com/docs/pricing#gemini-live-1> (paid tier,
+    /// text rates) read 2026-12-20.
+    #[test]
+    fn gemini_live_1_rates_match_vendor_page() {
+        for id in ["gemini-live-1", "models/gemini-live-1"] {
+            let p = GeminiPricing::for_model_id(id).unwrap_or_else(|| panic!("{id} missing"));
+            assert_eq!((p.input, p.output, p.cache_input), (0.75, 4.50, 0.0375), "{id}");
             assert_eq!((p.input_long, p.output_long), (p.input, p.output), "{id}");
         }
     }
