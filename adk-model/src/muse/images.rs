@@ -12,8 +12,11 @@
 //! Every call is metered against the current run ([`adk_core::meter_usage`]): the spend
 //! hold covers the requested image count at the catalog's per-image price, and the images
 //! returned are committed. A call refused by the run's budget or spend ledger is not sent.
-//! When an [`ImageRequest`] call's successful answer cannot be read, the requested count is
-//! committed and the error carries the call's receipt under `details.metadata["receipts"]`.
+//! When a sent request's answer is lost (a timeout or dropped connection) or cannot be read,
+//! the requested count is committed and the error carries the call's receipt under
+//! `details.metadata["receipts"]`. A request is retried only when the connection never opened
+//! or Meta answered 429: after a 5xx or a lost answer Meta may have generated the images, and a
+//! second attempt would bill a second generation.
 //! Every request is bounded at ten minutes in total.
 
 use std::time::Duration;
@@ -265,10 +268,13 @@ pub struct MuseImagesClient {
 }
 
 impl MuseImagesClient {
-    /// Create an Images client. The config model is forced to `muse-image-1.0`
-    /// unless a custom base URL already implies another deployment.
+    /// Create an Images client. An empty, Spark or Ember model is replaced with
+    /// `muse-image-1.0`.
     pub fn new(mut config: MuseConfig) -> Result<Self, AdkError> {
-        if config.model.is_empty() || config.model.starts_with("muse-spark") {
+        if config.model.is_empty()
+            || config.model.starts_with("muse-spark")
+            || config.model.starts_with("muse-ember")
+        {
             config.model = MUSE_IMAGE_MODEL.to_string();
         }
         let client = crate::HttpTimeouts::default()
@@ -300,11 +306,15 @@ impl MuseImagesClient {
             "response_format": options.response_format,
         });
         adk_core::meter_usage(call, async {
-            let response = parse_images(&self.post_json(&url, body).await?)?;
-            let usage = self.usage(response.data.len());
-            Ok((response, usage))
+            let posted = self.post_json(&url, body).await?;
+            Ok(self.settle(posted, options.n, |text| {
+                parse_images(text).map(|response| {
+                    let returned = response.data.len();
+                    (response, returned)
+                })
+            }))
         })
-        .await
+        .await?
     }
 
     /// Edit or compose from an existing image (multipart upload).
@@ -331,7 +341,7 @@ impl MuseImagesClient {
         let api_key = self.config.api_key.clone();
         let model = self.config.model.clone();
         let retry_config = self.retry_config.clone();
-        let edited = execute_with_retry(&retry_config, is_retryable_model_error, || {
+        let edited = execute_with_retry(&retry_config, never_generated, || {
             let client = client.clone();
             let url = url.clone();
             let api_key = api_key.clone();
@@ -358,22 +368,25 @@ impl MuseImagesClient {
                 if let Some(format) = &opt_format {
                     form = form.text("response_format", format.clone());
                 }
-                let response = client
+                let sent = client
                     .post(&url)
                     .header("Authorization", format!("Bearer {api_key}"))
                     .multipart(form)
                     .send()
-                    .await
-                    .map_err(|e| media::transport_error("images", &e))?;
-                media::read_text(response, "images").await
+                    .await;
+                media::read_posted(sent, "images").await
             }
         });
         adk_core::meter_usage(call, async {
-            let response = parse_images(&edited.await?)?;
-            let usage = self.usage(response.data.len());
-            Ok((response, usage))
+            let posted = edited.await?;
+            Ok(self.settle(posted, opt_n, |text| {
+                parse_images(text).map(|response| {
+                    let returned = response.data.len();
+                    (response, returned)
+                })
+            }))
         })
-        .await
+        .await?
     }
 
     /// Generates images from an [`ImageRequest`] without input images.
@@ -522,18 +535,10 @@ impl MuseImagesClient {
         let url = format!("{}/images/{endpoint}", self.base());
         let call = self.usage_call(n);
         adk_core::meter_usage(call, async {
-            let text = self.post_json(&url, body).await?;
-            Ok(match serde_json::from_str::<ImageResult>(&text) {
-                Ok(result) => {
-                    let usage = self.usage(result.data.len());
-                    (Ok(result), usage)
-                }
-                Err(error) => {
-                    // The answer was billed for images nobody can count, so the requested
-                    // count is committed.
-                    let usage = self.usage(n.unwrap_or(1) as usize);
-                    let receipt = media::receipt(&self.config.model, &usage);
-                    let error = AdkError::new(
+            let posted = self.post_json(&url, body).await?;
+            Ok(self.settle(posted, n, |text| {
+                let result = serde_json::from_str::<ImageResult>(text).map_err(|error| {
+                    AdkError::new(
                         ErrorComponent::Model,
                         ErrorCategory::Internal,
                         "model.muse.unreadable_response",
@@ -542,12 +547,35 @@ impl MuseImagesClient {
                             adk_core::json_error_summary(&error)
                         ),
                     )
-                    .with_provider("muse");
-                    (Err(media::with_receipt(error, &receipt)), usage.with_receipt(receipt))
-                }
-            })
+                    .with_provider("muse")
+                })?;
+                let returned = result.data.len();
+                Ok((result, returned))
+            }))
         })
         .await?
+    }
+
+    /// The outcome of a sent request for `n` images (one when unset): the images returned
+    /// are committed. When the answer is lost or cannot be read, Meta may have billed images
+    /// nobody can count, so the requested count is committed and the error carries the call's
+    /// receipt.
+    fn settle<T>(
+        &self,
+        posted: media::Posted,
+        n: Option<u32>,
+        parse: impl FnOnce(&str) -> Result<(T, usize), AdkError>,
+    ) -> (Result<T, AdkError>, MeteredUsage) {
+        let error = match posted {
+            media::Posted::Answer(text) => match parse(&text) {
+                Ok((value, returned)) => return (Ok(value), self.usage(returned)),
+                Err(error) => error,
+            },
+            media::Posted::Lost(error) => error,
+        };
+        let usage = self.usage(n.unwrap_or(1) as usize);
+        let receipt = media::receipt(&self.config.model, &usage);
+        (Err(media::with_receipt(error, &receipt)), usage.with_receipt(receipt))
     }
 
     /// The metered call for `n` images (one when unset), bounded at the catalog price.
@@ -583,30 +611,39 @@ impl MuseImagesClient {
         self.config.effective_base_url().trim_end_matches('/').to_string()
     }
 
-    async fn post_json(&self, url: &str, body: Value) -> Result<String, AdkError> {
+    /// Sends `body`, retried only as [`never_generated`] allows: a sent request whose answer is
+    /// lost may have been billed, so it is [`media::Posted::Lost`], not retried.
+    async fn post_json(&self, url: &str, body: Value) -> Result<media::Posted, AdkError> {
         let client = self.client.clone();
         let api_key = self.config.api_key.clone();
         let retry_config = self.retry_config.clone();
         let url = url.to_string();
-        execute_with_retry(&retry_config, is_retryable_model_error, || {
+        execute_with_retry(&retry_config, never_generated, || {
             let client = client.clone();
             let url = url.clone();
             let api_key = api_key.clone();
             let body = body.clone();
             async move {
-                let response = client
+                let sent = client
                     .post(&url)
                     .header("Authorization", format!("Bearer {api_key}"))
                     .header("Content-Type", "application/json")
                     .json(&body)
                     .send()
-                    .await
-                    .map_err(|e| media::transport_error("images", &e))?;
-                media::read_text(response, "images").await
+                    .await;
+                media::read_posted(sent, "images").await
             }
         })
         .await
     }
+}
+
+/// Whether a failed image request can be sent again without billing twice: only when the
+/// connection never opened or Meta answered 429, since a 5xx or a lost answer can follow a
+/// generation Meta completed.
+fn never_generated(error: &AdkError) -> bool {
+    is_retryable_model_error(error)
+        && (error.code == "model.muse.request" || error.category == ErrorCategory::RateLimited)
 }
 
 /// An [`ImagesResponse`] from the text of a successful answer.

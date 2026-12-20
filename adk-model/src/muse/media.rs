@@ -3,7 +3,7 @@
 
 use adk_core::{
     AdkError, DECISION_TURN_RECEIPTS_KEY, EndUser, ErrorCategory, ErrorComponent, MeteredUsage,
-    Receipt,
+    Receipt, RetryHint,
 };
 use serde_json::{Map, Value};
 
@@ -124,30 +124,79 @@ pub(super) fn transport_error(api: &str, error: &reqwest::Error) -> AdkError {
     .with_provider("muse")
 }
 
-/// The body of a successful answer from the Muse `api`, or the API error
-/// (`model.muse.api_error`, with the HTTP status and any `Retry-After`).
+/// `error`, for a generation that was sent and whose answer was lost: Meta may have accepted
+/// and billed it, so it is not retryable, since a second attempt can bill a second one.
+fn sent_but_lost(mut error: AdkError) -> AdkError {
+    error.message.push_str(
+        "; the request was sent, so Meta may have accepted and billed it, and the spend hold was \
+         committed — check before sending it again",
+    );
+    error.retry = RetryHint { should_retry: false, ..RetryHint::default() };
+    error
+}
+
+/// The answer to a generation POST that reached Meta.
+pub(super) enum Posted {
+    /// The body of a successful answer.
+    Answer(String),
+    /// The request was sent and its answer lost (a timeout, a dropped connection, a body that
+    /// could not be read): Meta may have billed it. Not retryable.
+    Lost(AdkError),
+}
+
+/// Reads the outcome of sending a generation POST to the Muse `api`.
+///
+/// # Errors
+///
+/// A connection that never opened ([`transport_error`]) and an unsuccessful answer
+/// ([`api_error`]), neither of which Meta bills; a caller may send the request again.
+pub(super) async fn read_posted(
+    sent: Result<reqwest::Response, reqwest::Error>,
+    api: &str,
+) -> Result<Posted, AdkError> {
+    let response = match sent {
+        Ok(response) => response,
+        Err(error) if error.is_connect() => return Err(transport_error(api, &error)),
+        Err(error) => return Ok(Posted::Lost(sent_but_lost(transport_error(api, &error)))),
+    };
+    if !response.status().is_success() {
+        return Err(api_error(response, api).await);
+    }
+    Ok(match response.text().await {
+        Ok(text) => Posted::Answer(text),
+        Err(error) => Posted::Lost(sent_but_lost(transport_error(api, &error))),
+    })
+}
+
+/// The API error of an unsuccessful answer from the Muse `api` (`model.muse.api_error`, with
+/// the HTTP status and any `Retry-After`).
+pub(super) async fn api_error(response: reqwest::Response, api: &str) -> AdkError {
+    let status = response.status();
+    let status_code = status.as_u16();
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(crate::retry::parse_retry_after);
+    let error_text = response.text().await.unwrap_or_default();
+    let error = AdkError::new(
+        ErrorComponent::Model,
+        crate::retry::category_for_status_code(status_code),
+        "model.muse.api_error",
+        format!(
+            "Muse {api} API error (HTTP {status}): {}",
+            adk_core::upstream_excerpt(&error_text)
+        ),
+    )
+    .with_upstream_status(status_code)
+    .with_provider("muse");
+    crate::retry::with_retry_after(error, retry_after)
+}
+
+/// The body of a successful answer from the Muse `api`, or the API error ([`api_error`]).
 pub(super) async fn read_text(response: reqwest::Response, api: &str) -> Result<String, AdkError> {
     if !response.status().is_success() {
-        let status = response.status();
-        let status_code = status.as_u16();
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(crate::retry::parse_retry_after);
-        let error_text = response.text().await.unwrap_or_default();
-        let error = AdkError::new(
-            ErrorComponent::Model,
-            crate::retry::category_for_status_code(status_code),
-            "model.muse.api_error",
-            format!(
-                "Muse {api} API error (HTTP {status}): {}",
-                adk_core::upstream_excerpt(&error_text)
-            ),
-        )
-        .with_upstream_status(status_code)
-        .with_provider("muse");
-        return Err(crate::retry::with_retry_after(error, retry_after));
+        return Err(api_error(response, api).await);
     }
     response.text().await.map_err(|error| transport_error(api, &error))
 }
