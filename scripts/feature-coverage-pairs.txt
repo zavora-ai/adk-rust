@@ -130,6 +130,9 @@
 1 adk-rust realtime-recovery
 # Muse Realtime Voice (spec 3.8 §7.13): `adk_rust::realtime::muse`, Experimental and in no tier.
 1 adk-rust muse-voice
+# Gemini Live Interactions (issue #1622): `adk_rust::realtime::gemini::interactions`,
+# Experimental and in no tier.
+1 adk-rust gemini-live-interactions
 
 # adk-server (shard 3), adk-kernel (2), adk-cli (5, 8 and 10) and adk-surface (9).
 # The background run store and its persistence are behind `background`; nothing compiled
@@ -394,6 +397,9 @@
 # Session recovery (#1623): the supervisor's core and shell, linted alone; the combined test
 # build adds `gemini` and `openai-live`, whose recovery hooks it then tests.
 1 adk-realtime recovery doc
+# Gemini Live Interactions: create, attach, tools through the governed path, barge-in, both
+# cancel spellings and session metering against wiremock and a local socket.
+1 adk-realtime gemini-interactions
 # Phone calls: the call-control tools alone, and OpenAI Realtime SIP's signed webhooks, call
 # control (wiremock) and call-attached session, with a simulated call through the governed path.
 1 adk-realtime telephony

@@ -825,17 +825,24 @@ impl GeminiRealtimeSession {
         // thinking level and runs a call without a `behavior` non-blocking. Its
         // extended-thinking sibling refuses blocking calls, and although Google's guide lists
         // its level as configuration, the server closes a setup without one with 1007
-        // ("Thinking level must be specified for this model."). Other models keep their
-        // defaults. A Vertex AI resource name ends in the same model id as `models/{id}`.
+        // ("Thinking level must be specified for this model."). `gemini-live-1` without a
+        // level answers a result only to a `BLOCKING` call, and with a level closes the socket
+        // with 1007 on one ("BLOCKING function calls are not supported for this model."),
+        // as recorded on 2026-12-20. Other models keep their defaults. A Vertex AI resource
+        // name ends in the same model id as `models/{id}`.
+        let set_level = config.extra.as_ref().and_then(|ext| ext.get("thinking_level")).cloned();
         let (accepts_thinking_level, default_thinking_level, default_tool_behavior) =
             match model.rsplit('/').next().unwrap_or(model) {
                 GEMINI_38_LIVE => (false, None, Some(ToolBehavior::Blocking)),
                 GEMINI_38_LIVE_EXTENDED_THINKING => {
                     (true, Some(adk_core::Effort::Medium.as_str()), Some(ToolBehavior::NonBlocking))
                 }
+                GEMINI_LIVE_1 if set_level.is_some() => {
+                    (true, None, Some(ToolBehavior::NonBlocking))
+                }
+                GEMINI_LIVE_1 => (true, None, Some(ToolBehavior::Blocking)),
                 _ => (true, None, None),
             };
-        let set_level = config.extra.as_ref().and_then(|ext| ext.get("thinking_level")).cloned();
         let thinking_level = match (set_level, default_thinking_level) {
             (Some(level), _) => Some(level),
             (None, Some(level)) => {
@@ -1500,6 +1507,9 @@ const GEMINI_38_LIVE: &str = "gemini-3.8-live";
 /// The Live model with configurable reasoning, which requires a thinking level and accepts
 /// only non-blocking tools.
 const GEMINI_38_LIVE_EXTENDED_THINKING: &str = "gemini-3.8-live-extended-thinking";
+
+/// The GA Live model: blocking tools without a thinking level, only non-blocking ones with one.
+const GEMINI_LIVE_1: &str = "gemini-live-1";
 
 /// The `setup.model` resource name for `model` on `backend`.
 ///
@@ -2414,6 +2424,43 @@ mod tests {
                 { "name": "lookup_account", "behavior": "NON_BLOCKING" },
                 { "name": "confirm", "behavior": "BLOCKING" },
             ] }])
+        );
+    }
+
+    /// `gemini-live-1` without a thinking level runs a call without a `behavior` and says
+    /// nothing after its result, so its tools are `BLOCKING`; with a level it closes the
+    /// socket with 1007 on a blocking declaration, so they are `NON_BLOCKING`.
+    #[test]
+    fn gemini_live_1_declares_tools_by_its_thinking_level() {
+        for model in [
+            "models/gemini-live-1",
+            "projects/p/locations/us-central1/publishers/google/models/gemini-live-1",
+        ] {
+            assert_eq!(
+                setup_for(model, lookup_and_notify())["setup"]["tools"],
+                json!([{ "functionDeclarations": [
+                    { "name": "lookup_account", "behavior": "BLOCKING" },
+                    { "name": "notify_team", "behavior": "NON_BLOCKING" },
+                ] }]),
+                "{model}"
+            );
+        }
+        let thinking = lookup_and_notify().with_thinking_level(adk_core::Effort::Low);
+        let setup = setup_for("models/gemini-live-1", thinking);
+        assert_eq!(
+            setup["setup"]["tools"],
+            json!([{ "functionDeclarations": [
+                { "name": "lookup_account", "behavior": "NON_BLOCKING" },
+                { "name": "notify_team", "behavior": "NON_BLOCKING" },
+            ] }])
+        );
+        assert_eq!(
+            setup["setup"]["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingLevel": "low" })
+        );
+        assert_eq!(
+            setup_for("models/gemini-live-1", RealtimeConfig::default())["setup"]["generationConfig"],
+            json!({ "responseModalities": ["AUDIO"] })
         );
     }
 

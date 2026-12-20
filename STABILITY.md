@@ -42,7 +42,7 @@ The table below assigns one stability tier to every public `adk-*` crate in the 
 | `adk-deploy` | **Stable** | Deployment utilities |
 | `adk-rust-macros` | **Stable** | Procedural macros for ADK-Rust |
 | `cargo-adk` | **Stable** | Cargo subcommand for ADK project management; each scaffolded crate keeps its own tier ([Re-exports and Scaffolds](#re-exports-and-scaffolds)) |
-| `adk-realtime` | **Stable** | Real-time bidirectional audio/video streaming; `openai-live`, `muse-voice` and `recovery` are Experimental ([Feature Carve-Outs](#feature-carve-outs)) |
+| `adk-realtime` | **Stable** | Real-time bidirectional audio/video streaming; `openai-live`, `muse-voice`, `recovery` and `gemini-interactions` are Experimental ([Feature Carve-Outs](#feature-carve-outs)) |
 | `adk-retry-reflect` | **Stable** | Retry & Reflect plugin — failure interception, reflection prompts, circuit breaker |
 | `adk-browser` | **Stable** | Browser automation tools via WebDriver |
 | `adk-eval` | **Stable** | Evaluation framework: trajectory, semantic, rubric, LLM-judge |
@@ -123,6 +123,7 @@ carve-outs.
 | `adk-realtime` | Stable | `openai-live` | **Experimental** | GPT-Live's API is weeks old and its event names have already changed once | The GPT-Live API holds stable for two releases |
 | `adk-realtime` | Stable | `muse-voice` | **Experimental** | Meta labels no status for `muse-realtime-voice-1.0` and publishes no event schema; the wire shapes are read from recorded sessions | Meta labels the model's status and publishes the Realtime Voice event schema |
 | `adk-realtime` | Stable | `recovery` | **Experimental** | `RecoverySupervisor` and the `RealtimeRecovery` hook are new in 3.1, and the Gemini Interactions transport's hook is still to come | The hook holds its shape across the Interactions transport and one release |
+| `adk-realtime` | Stable | `gemini-interactions` | **Experimental** | The Gemini Live Interactions API is in Preview at `v1beta`, and its documentation and wire already disagree (`speech_config`, `usage_update`) | The API reaches `v1` and holds stable for a release |
 | `adk-payments` | Beta | `wallet`, `sqlite`, `postgres`, `redis` | **Experimental** | The owner-funded wallet and its durable stores track spec 3.5 | Spec 3.5's wallet design is final |
 | `adk-surface` | Beta | `verb-ui` | **Experimental** | The screen-action catalogue holds only Snooze | Reviewed once the catalogue grows past Snooze |
 | `adk-surface` | Beta | `whatsapp`, `slack`, `discord`, `matrix`, `teams` | **Experimental** | Chat adapters added in 3.0.0 (spec 3.5 §10 X12) | Reviewed when the crate is reviewed for Stable |

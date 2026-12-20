@@ -1,7 +1,7 @@
 # Realtime Providers
 
-ADK-Rust speaks OpenAI Realtime, OpenAI GPT-Live, Meta Muse Realtime Voice and Gemini Live
-behind the same `RealtimeModel` interface, so an application can offer several and switch per session. This page covers the models, voices,
+ADK-Rust speaks OpenAI Realtime, OpenAI GPT-Live, Meta Muse Realtime Voice, Gemini Live and Gemini
+Live Interactions behind the same `RealtimeModel` interface, so an application can offer several and switch per session. This page covers the models, voices,
 endpoints, and auth.
 
 ## OpenAI Realtime
@@ -386,23 +386,31 @@ use std::sync::Arc;
 fn gemini_model() -> anyhow::Result<BoxedModel> {
     Ok(Arc::new(GeminiRealtimeModel::new(
         GeminiLiveBackend::studio(std::env::var("GEMINI_API_KEY")?),
-        "models/gemini-3.1-flash-live-preview",
+        "models/gemini-live-1",
     )))
 }
 ```
 
 | Model (AI Studio) | Use |
 |-------------------|-----|
-| `models/gemini-3.1-flash-live-preview` | Conversations with tools and video frames; the catalog default (`GEMINI_LIVE_DEFAULT`) and the examples' default |
+| `models/gemini-live-1` | The default (`GEMINI_LIVE_DEFAULT`, `gemini::DEFAULT_MODEL`), GA. Tools are declared `BLOCKING` without a thinking level and `NON_BLOCKING` with one; also served over [Gemini Live Interactions](#gemini-live-interactions) |
+| `models/gemini-3.1-flash-live-preview` | Preview, superseded by `gemini-live-1`; conversations with tools and video frames, and the examples' model |
 | `models/gemini-3.8-live` | Deprecated (Google names `gemini-live-1`). Built-in reasoning: it refuses a thinking level, so none is sent, and its tools are declared `BLOCKING`. Camera frames reach it through `realtimeInput.video` |
 | `models/gemini-3.8-live-extended-thinking` | Deprecated (Google names `gemini-live-1`). Configurable background reasoning: `RealtimeConfig::with_thinking_level(Effort::Low)`, `Medium` or `High`; the model requires a level, and ADK sends `medium` unless you set one. It accepts only non-blocking tools and speaks while they run; its `turnComplete` can come while it still works (`interactionStatus: IN_PROGRESS`), and each `turnComplete` ends a response. See the note below on tool use |
 | `models/gemini-2.5-flash-native-audio-preview-12-2025` | Native audio, required for [affective dialogue](affective-dialogue.md); the catalog lists it as deprecated |
 | `models/gemini-3.5-live-translate-preview` | Translation; see the [`live_translation` example](examples.md#live_translation) |
 
 Google lists `gemini-live-1` (GA 2026-12-16) as the replacement for 3.1 Flash Live Preview and
-both 3.8 Live models. `GEMINI_LIVE_DEFAULT` stays on the preview until `gemini-live-1` has a
-published price, and ADK keys no per-model rule on `gemini-live-1`, so a session on it gets the
-generic setup: no tool behavior declared and a thinking level only when you set one.
+both 3.8 Live models, and it is the default of both transports. On Gemini Live its tools are
+declared `BLOCKING` unless you set a thinking level, and `NON_BLOCKING` when you do: without a
+level the model says nothing after the result of a call it ran non-blocking, and with one it
+closes the socket with 1007 on a blocking declaration.
+
+| Constant | Value | Names the model for |
+|----------|-------|---------------------|
+| `adk_model::catalog::GEMINI_LIVE_DEFAULT` | `gemini-live-1` | The model catalog, `adk-rust --voice` and `adk-rust serve` |
+| `adk_realtime::gemini::DEFAULT_MODEL` (`gemini`) | `models/gemini-live-1` | `GeminiRealtimeModel::with_default_model`: the AI Studio resource name Gemini Live's setup takes |
+| `adk_realtime::gemini::interactions::DEFAULT_MODEL` (`gemini-interactions`) | `gemini-live-1` | The `model` field of the Live Interactions create request |
 
 - **Transport**: WebSocket (`gemini` feature) to AI Studio, or Vertex AI Live
   (`vertex-live`, OAuth2 / ADC — see [Realtime Agents](../agents/realtime-agents.md#vertex-ai-live-google-cloud)).
@@ -410,7 +418,9 @@ generic setup: no tool behavior declared and a thinking level only when you set 
 - **Model names differ by endpoint**: `gemini-live-2.5-flash-native-audio` is the Vertex AI
   name, which Vertex AI retires on 2026-12-13 in favour of `gemini-3.8-live`; AI Studio
   answers it with an error. Vertex AI lists `gemini-3.8-live`, itself deprecated, and not
-  `gemini-3.1-flash-live-preview`.
+  `gemini-3.1-flash-live-preview`. `gemini::DEFAULT_MODEL` (`models/gemini-live-1`) is the
+  AI Studio resource name, so a Vertex AI session names its model rather than calling
+  `GeminiRealtimeModel::with_default_model`.
 - **Bare ids**: AI Studio's setup takes the resource name `models/{id}` and closes the socket
   with 1007 on a bare id, so `GeminiRealtimeModel::new` adds the prefix: `gemini-3.1-flash-live-preview`
   and `models/gemini-3.1-flash-live-preview` name the same model, and `model_id()` reports the
@@ -423,7 +433,8 @@ generic setup: no tool behavior declared and a thinking level only when you set 
   Without one, `gemini-3.8-live` tools are declared `BLOCKING`, so the model answers with the
   result in the turn that called the tool (the model's own default is non-blocking, which ends
   the turn at the call); `gemini-3.8-live-extended-thinking` tools are declared
-  `NON_BLOCKING`, the only behavior it accepts; other models keep their own default. See
+  `NON_BLOCKING`, the only behavior it accepts; `gemini-live-1` tools are declared `BLOCKING`
+  without a thinking level and `NON_BLOCKING` with one; other models keep their own default. See
   [Waiting for a result](tools.md#waiting-for-a-result-toolbehavior).
 - **Thinking level**: `RealtimeConfig::with_thinking_level` is sent as
   `generationConfig.thinkingConfig.thinkingLevel`, except to `gemini-3.8-live`, which closes
@@ -432,7 +443,8 @@ generic setup: no tool behavior declared and a thinking level only when you set 
   configuration ("Configure background reasoning using `thinking_config` … with
   `thinking_level` values `low`, `medium`, or `high`"), and on 2026-11-17 the server closed a
   setup without one with 1007 ("Thinking level must be specified for this model."), so ADK
-  sends `medium` unless you set one. Other models get a level only when you set one.
+  sends `medium` unless you set one. Other models, `gemini-live-1` included, get a level only
+  when you set one.
 
 > **Note:** tool use on `gemini-3.8-live-extended-thinking` is unverified. In seven live
 > attempts on AI Studio on 2026-11-17 (ADK and raw WebSocket, `v1alpha` and `v1beta`) no
@@ -462,6 +474,110 @@ generic setup: no tool behavior declared and a thinking level only when you set 
   and after about 15 minutes with audio only; with it only the connection limit of about 10
   minutes remains.
 - **Auth**: `GEMINI_API_KEY` (or `GOOGLE_API_KEY`).
+
+## Gemini Live Interactions
+
+> **Note:** Gemini Live Interactions is Experimental behind the `gemini-interactions` feature
+> (`STABILITY.md`, Feature Carve-Outs): the API is in Preview at `v1beta`, and its
+> documentation and wire already disagree.
+
+The Live Interactions API runs `gemini-live-1` as a stateful interaction: the session is
+created with `POST /v1beta/interactions` and a WebSocket attaches to it with
+`interaction.connect`. `GeminiInteractionsModel` implements `RealtimeModel`, so
+`RealtimeAgent` and `RealtimeRunner` host it as they host Gemini Live, and its tool calls run
+through the same governed path.
+
+```toml
+[dependencies]
+adk-realtime = { version = "3.0.0", features = ["gemini-interactions"] }
+```
+
+With the umbrella crate, enable `gemini-live-interactions` (Experimental, in no tier).
+
+```rust
+use std::sync::Arc;
+
+use adk_realtime::gemini::interactions::GeminiInteractionsModel;
+use adk_realtime::model::BoxedModel;
+
+fn gemini_interactions_model() -> anyhow::Result<BoxedModel> {
+    Ok(Arc::new(GeminiInteractionsModel::new(
+        std::env::var("GEMINI_API_KEY")?,
+        "gemini-live-1",
+    )))
+}
+```
+
+How it differs from Gemini Live, as recorded against the service on 2026-12-20:
+
+| Area | Gemini Live (`gemini`) | Live Interactions (`gemini-interactions`) |
+|------|------------------------|-------------------------------------------|
+| Setup | `setup` frame on the socket | REST create with `store: false`, which the service requires for live models, then `interaction.connect {id}` |
+| Key | `?key=` in the socket URL | `x-goog-api-key` header on both requests |
+| Voice | `speechConfig.voiceConfig` | `speech_config: [{voice, language}]`; the service refuses a flat object |
+| Tools | `behavior` per declaration | No `behavior` and no result `scheduling`: the service refuses both |
+| Output | `serverContent` parts | `output.audio.*`, and `output.transcript.*` with `source` `model` or `user` |
+| Barge-in | `interrupted` | `output.interrupted`, which arrives as `ServerEvent::SpeechStarted` |
+| Usage | `usageMetadata` per turn | Running totals on `interaction.status_update` and on the terminal frames; no `usage_update` frame was observed |
+| Ending | the socket closes | `interaction.complete` or `interaction.cancel`, answered by `interaction.completed` or `interaction.cancelled` (the American spelling is read too) |
+| Models | `gemini-live-1`, 3.1 Flash Live Preview, 3.8 Live | `gemini-live-1`; the service answers `gemini-3.8-live` with "not found" |
+
+- **Events**: model audio arrives as `AudioDelta` (24 kHz PCM16), model transcripts as
+  `TranscriptDelta` and `TranscriptDone`, the user's as `InputTranscriptDelta` and
+  `InputTranscriptCompleted`, calls as `FunctionCallDone`. Each response ends with
+  `ResponseDone` when the interaction goes idle, carrying the usage that response added as
+  `usageMetadata`. `step.*` frames and frames this version does not know are ignored.
+- **Tool results**: `RealtimeAgent`'s `{"error": ...}` outputs are sent with `is_error: true`.
+  A result for a call already answered, or for a call the interaction stopped waiting for, is
+  dropped and never sent: the service accepts a repeated result and starts a new, billed turn
+  on it.
+- **Input**: 16 kHz mono PCM16, sent in 20 ms frames; `send_audio` refuses another rate.
+  `send_text` sends an `input` frame, which does not interrupt a reply in progress.
+- **Turn detection**: the service's own by default (`vad_mode: auto`), with
+  `silence_duration_ms` and `prefix_padding_ms` from the `VadConfig`.
+  `RealtimeConfig::without_vad()` selects `manual`, which takes no tuning, and `commit_audio`
+  and `interrupt` then send `input.audio.activity_end` and `input.audio.activity_start`.
+- **Mid-session updates**: `GeminiInteractionsSession::update_instruction` and an
+  instruction-only `mutate_context` send `interaction.update`, which the service applied
+  while idle and while awaiting a tool result. Tools are fixed when the interaction is
+  created.
+- **Thinking**: `RealtimeConfig::with_thinking_level` is sent as
+  `generation_config.thinking_level`; the service refuses `xhigh`.
+- **Reconnection**: `interaction.requires_reconnection` arrives as `ServerEvent::SessionUpdated`
+  with `requiresReconnection: true`, the interaction ID and any `timeLeft`, and
+  `GeminiInteractionsSession::reconnection_requested` reports it. The session does not
+  reconnect on its own.
+- **Closing**: `close` sends `interaction.complete`, which ends the interaction and reports
+  its final usage, and waits up to five seconds for the service to close the socket.
+
+### Metering
+
+A session connected in a metered `ModelCallScope` — the scope `RealtimeAgent` and
+`RealtimeRunner` connect in, or one set with `GeminiInteractionsModel::with_scope` — meters
+its own tokens at `InteractionsPricing::gemini_live_1()`:
+
+| Event | What the session does |
+|-------|-----------------------|
+| connect | Reserves 4,096 tokens at the card's highest rate (about $0.05) before the interaction is created; a refusal fails the connect, and a model with no prices, such as `gemini-live-duplex-1`, is refused by any cost cap |
+| a running total | Reserves the next hold, then commits what the total adds, with a receipt whose `request_id` is the interaction ID |
+| a refused hold | Returns `RealtimeError::SpendRefused` once, sends `interaction.cancel`, and commits the rest through the hold it kept |
+| an end mid-turn without a final total | Commits the open hold's bound for the output not yet reported |
+| an end with nothing unreported | Releases the open hold |
+
+The `ResponseDone` payload marks the usage `adk.sessionMetered`, so the runner's response
+meter reports it without committing it again.
+
+`gemini-live-1`'s paid-tier prices, per million tokens
+([Gemini API pricing](https://aistudio.google.com/docs/pricing#gemini-live-1)):
+
+| | Text | Audio | Images and video |
+|---|---:|---:|---:|
+| Input | $0.75 | $3.00 | $1.00 |
+| Cached input | $0.0375 | $0.15 | $0.05 |
+| Output | $4.50 | $12.00 | — |
+
+The page names no rate for thought tokens; ADK prices them at the text output rate. The free
+tier is not billed.
 
 ## Selecting a provider per session
 

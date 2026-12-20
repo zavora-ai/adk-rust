@@ -1,0 +1,34 @@
+{"t_ms": 0, "dir": "rest.request", "frame": {"path": "interactions", "body": {"model": "gemini-live-1", "store": false, "system_instruction": "You are terse. Answer in at most five words.", "generation_config": {"speech_config": [{"voice": "Puck", "language": "en-US"}], "audio_config": {"input_stream": "audio/pcm;rate=16000", "vad_mode": "auto"}}, "tools": [{"type": "function", "name": "get_time", "description": "Returns the current time in a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}]}}}
+{"t_ms": 1042, "dir": "rest.response", "frame": {"status": 200, "body": {"id": "v1_INTERACTION_12", "status": "idle", "tools": [{"name": "get_time", "description": "Returns the current time in a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}, "type": "function"}], "object": "interaction", "model": "gemini-live-1", "generation_config": {"audio_config": {"vad_mode": "auto", "input_stream": [{"mime_type": "audio/pcm;rate=16000"}]}, "speech_config": {"speakers": [{"voice": "Puck", "language": "en-US"}]}}}}}
+{"t_ms": 1620, "dir": "ws.send", "frame": {"event_type": "interaction.connect", "id": "v1_INTERACTION_12"}}
+{"t_ms": 2149, "dir": "ws.recv", "frame": {"event_type": "interaction.connected"}}
+{"t_ms": 2149, "dir": "ws.send", "frame": {"event_type": "input", "content": [{"type": "text", "text": "What time is it in Rome? Use the tool."}]}}
+{"t_ms": 2390, "dir": "ws.recv", "frame": {"interaction_id": "v1_INTERACTION_12", "status": "in_progress", "event_type": "interaction.status_update"}}
+{"t_ms": 2612, "dir": "ws.recv", "frame": {"call_id": "call_13743669932511224284", "name": "get_time", "arguments": {"city": "Rome"}, "event_type": "function_call"}}
+{"t_ms": 2612, "dir": "ws.send", "frame": {"event_type": "function_result", "call_id": "call_13743669932511224284", "name": "get_time", "is_error": false, "result": {"time": "14:05"}, "scheduling": "WHEN_IDLE"}}
+{"t_ms": 2613, "dir": "ws.recv", "frame": {"interaction_id": "v1_INTERACTION_12", "status": "in_progress", "usage": {"total_tokens": 172, "total_input_tokens": 128, "input_tokens_by_modality": [{"modality": "text", "tokens": 128}], "total_output_tokens": 12, "output_tokens_by_modality": [{"modality": "text", "tokens": 12}], "total_thought_tokens": 32}, "event_type": "interaction.status_update"}}
+{"t_ms": 2613, "dir": "ws.recv", "frame": {"interaction_id": "v1_INTERACTION_12", "status": "requires_action", "event_type": "interaction.status_update"}}
+{"t_ms": 2851, "dir": "ws.recv", "frame": {"error": {"message": "Unknown parameter 'scheduling'.", "code": "parameter_unknown"}, "event_type": "error"}}
+{"t_ms": 3083, "dir": "rest.request", "frame": {"path": "interactions", "body": {"model": "gemini-live-1", "store": false, "system_instruction": "You are terse. Answer in at most five words.", "generation_config": {"speech_config": [{"voice": "Puck", "language": "en-US"}], "audio_config": {"input_stream": "audio/pcm;rate=16000", "vad_mode": "auto"}, "thinking_level": "low"}, "tools": [{"type": "function", "name": "get_time", "description": "Returns the current time in a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}]}}}
+{"t_ms": 4093, "dir": "rest.response", "frame": {"status": 200, "body": {"id": "v1_INTERACTION_13", "status": "idle", "tools": [{"name": "get_time", "description": "Returns the current time in a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}, "type": "function"}], "object": "interaction", "model": "gemini-live-1", "generation_config": {"thinking_level": "low", "audio_config": {"vad_mode": "auto", "input_stream": [{"mime_type": "audio/pcm;rate=16000"}]}, "speech_config": {"speakers": [{"voice": "Puck", "language": "en-US"}]}}}}}
+{"t_ms": 4877, "dir": "ws.send", "frame": {"event_type": "interaction.connect", "id": "v1_INTERACTION_13"}}
+{"t_ms": 5392, "dir": "ws.recv", "frame": {"event_type": "interaction.connected"}}
+{"t_ms": 5392, "dir": "ws.send", "frame": {"event_type": "input", "content": [{"type": "text", "text": "Say one word."}]}}
+{"t_ms": 5632, "dir": "ws.recv", "frame": {"interaction_id": "v1_INTERACTION_13", "status": "in_progress", "event_type": "interaction.status_update"}}
+{"t_ms": 5986, "dir": "ws.recv", "frame": {"event_type": "output.audio.start", "stream_id": "out_0", "mime_type": "audio/pcm;rate=24000"}}
+{"t_ms": 5987, "dir": "ws.recv", "frame": {"transcript_id": "tr_0", "stream_id": "out_0", "source": "model", "event_type": "output.transcript.start"}}
+{"t_ms": 5988, "dir": "ws.recv", "frame": {"transcript_id": "tr_0", "text": "Understood.", "transcription_type": "final", "event_type": "output.transcript.delta"}}
+{"t_ms": 6074, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_0"}}
+{"t_ms": 6084, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_0"}}
+{"t_ms": 6345, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_0"}}
+{"t_ms": 6500, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_0"}}
+{"t_ms": 6514, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_0"}}
+{"t_ms": 6517, "dir": "ws.recv", "frame": {"event_type": "output.audio.append", "data": "AAAAAAAA", "stream_id": "out_0"}}
+{"t_ms": 6935, "dir": "ws.recv", "frame": {"transcript_id": "tr_0", "event_type": "output.transcript.stop"}}
+{"t_ms": 6935, "dir": "ws.recv", "frame": {"event_type": "output.audio.stop", "stream_id": "out_0"}}
+{"t_ms": 6937, "dir": "ws.recv", "frame": {"interaction_id": "v1_INTERACTION_13", "status": "in_progress", "usage": {"total_tokens": 175, "total_input_tokens": 118, "input_tokens_by_modality": [{"modality": "text", "tokens": 118}], "total_output_tokens": 25, "output_tokens_by_modality": [{"modality": "audio", "tokens": 25}], "total_thought_tokens": 32}, "event_type": "interaction.status_update"}}
+{"t_ms": 6937, "dir": "ws.recv", "frame": {"interaction_id": "v1_INTERACTION_13", "status": "idle", "event_type": "interaction.status_update"}}
+{"t_ms": 6937, "dir": "ws.send", "frame": {"event_type": "interaction.cancel"}}
+{"t_ms": 7821, "dir": "ws.recv", "frame": {"usage": {"total_tokens": 175, "total_input_tokens": 118, "input_tokens_by_modality": [{"modality": "text", "tokens": 118}], "total_output_tokens": 25, "output_tokens_by_modality": [{"modality": "audio", "tokens": 25}], "total_thought_tokens": 32}, "event_type": "interaction.cancelled"}}
+{"t_ms": 8327, "dir": "ws.close", "frame": {"code": 1000, "reason": "The operation was cancelled."}}
+{"t_ms": 8327, "dir": "note", "frame": {"note": "closed code=1000 reason=The operation was cancelled."}}

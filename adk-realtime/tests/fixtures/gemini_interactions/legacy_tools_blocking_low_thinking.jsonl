@@ -1,0 +1,3 @@
+{"t_ms": 1367, "dir": "ws.send", "frame": {"setup": {"model": "models/gemini-live-1", "generationConfig": {"responseModalities": ["AUDIO"], "thinkingConfig": {"thinkingLevel": "low"}}, "systemInstruction": {"parts": [{"text": "Answer in at most five words."}]}, "tools": [{"functionDeclarations": [{"name": "get_time", "description": "Returns the current time in a city.", "parameters": {"type": "OBJECT", "properties": {"city": {"type": "STRING"}}, "required": ["city"]}, "behavior": "BLOCKING"}]}]}}}
+{"t_ms": 1885, "dir": "ws.close", "frame": {"code": 1007, "reason": "BLOCKING function calls are not supported for this model."}}
+{"t_ms": 1885, "dir": "note", "frame": {"note": "closed code=1007 reason=BLOCKING function calls are not supported for this model."}}

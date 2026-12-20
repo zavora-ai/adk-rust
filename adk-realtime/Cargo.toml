@@ -16,7 +16,7 @@ homepage.workspace = true
 
 [package.metadata.docs.rs]
 # openai-webrtc builds the Opus C library with cmake and is left out.
-features = ["full", "openai-live", "muse-voice", "heygen-avatar", "did-avatar", "integration", "openai-sip", "livekit-sip", "guardrails", "scripted", "recovery"]
+features = ["full", "openai-live", "muse-voice", "gemini-interactions", "heygen-avatar", "did-avatar", "integration", "openai-sip", "livekit-sip", "guardrails", "scripted", "recovery"]
 
 [dependencies]
 # Core ADK dependencies
@@ -207,6 +207,11 @@ openai-live = ["openai", "telephony", "dep:reqwest", "dep:adk-runner"]
 muse-voice = ["telephony", "dep:tokio-tungstenite", "dep:adk-runner"]
 # Enable Gemini Live API support
 gemini = ["dep:tokio-tungstenite", "dep:adk-gemini"]
+# Gemini Live Interactions (`gemini::interactions`): `gemini-live-1` over the stateful
+# Interactions API, `POST /v1beta/interactions` (reqwest) and the `interactions/live`
+# WebSocket, with tool schemas normalised by adk-gemini's JSON Schema adapter. Independent of
+# `gemini`. Experimental (STABILITY.md, Feature Carve-Outs).
+gemini-interactions = ["dep:tokio-tungstenite", "dep:reqwest", "dep:adk-gemini"]
 # Enable Vertex AI Live API support (requires gemini + OAuth2/ADC auth)
 vertex-live = ["gemini", "dep:google-cloud-auth"]
 # Enable LiveKit WebRTC bridge

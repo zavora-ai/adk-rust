@@ -1,0 +1,12 @@
+{"t_ms": 567, "dir": "ws.send", "frame": {"setup": {"model": "models/gemini-live-1", "generationConfig": {"responseModalities": ["AUDIO"], "thinkingConfig": {"thinkingLevel": "low"}}, "systemInstruction": {"parts": [{"text": "Answer in at most five words."}]}, "tools": [{"functionDeclarations": [{"name": "get_time", "description": "Returns the current time in a city.", "parameters": {"type": "OBJECT", "properties": {"city": {"type": "STRING"}}, "required": ["city"]}, "behavior": "NON_BLOCKING"}]}]}}}
+{"t_ms": 1004, "dir": "ws.recv", "frame": {"setupComplete": {}}}
+{"t_ms": 1004, "dir": "ws.send", "frame": {"realtimeInput": {"text": "What time is it in Lima? Use the tool."}}}
+{"t_ms": 1550, "dir": "ws.recv", "frame": {"serverContent": {"outputTranscription": {"text": "Let me check "}}}}
+{"t_ms": 1550, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAA="}}], "role": "model"}}}}
+{"t_ms": 1630, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 1649, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 1890, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 2066, "dir": "ws.recv", "frame": {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAAAAAA"}}], "role": "model"}}}}
+{"t_ms": 2066, "dir": "ws.recv", "frame": {"serverContent": {"outputTranscription": {"text": "the time"}}}}
+{"t_ms": 2393, "dir": "ws.recv", "frame": {"serverContent": {"generationComplete": true}}}
+{"t_ms": 2394, "dir": "ws.recv", "frame": {"serverContent": {"turnComplete": true, "interactionStatus": "IN_PROGRESS"}, "usageMetadata": {"promptTokenCount": 121, "responseTokenCount": 25, "totalTokenCount": 178, "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 121}], "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": 25}], "thoughtsTokenCount": 32}}}

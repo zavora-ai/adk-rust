@@ -70,6 +70,7 @@ tokio = { version = "1", features = ["full"] }
 |---------|------|
 | `openai` | OpenAI Realtime (WebSocket) |
 | `gemini` | Gemini Live (WebSocket) |
+| `gemini-interactions` | Gemini Live Interactions, `gemini::interactions`: `gemini-live-1` as a stateful interaction, with token metering per session (Experimental) |
 | `integration` | `IntegratedRealtimeRunner` — sessions, memory, plugins, tool bridge |
 | `openai-webrtc` | OpenAI over WebRTC (implies `openai`; needs `cmake`) |
 | `openai-live` | OpenAI GPT-Live, `openai::live`: sessions, delegation into governed runs, browser WebRTC with video, SIP and duration metering (implies `openai`, `telephony`; Experimental) |

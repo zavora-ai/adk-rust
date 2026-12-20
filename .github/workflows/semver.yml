@@ -45,7 +45,8 @@ env:
   # entries: the features of the crate's pairs in scripts/feature-coverage-pairs.txt and of its
   # docs.rs build, less the features STABILITY.md gives a lower tier (`adk-tool` `mcp-server`
   # and `code-embedded-python`, `adk-code` `embedded-python` and `vertex-sandbox`,
-  # `adk-sandbox` `sandbox-windows` and the remote backends, `adk-realtime` `openai-live`), the
+  # `adk-sandbox` `sandbox-windows` and the remote backends, `adk-realtime` `openai-live` and
+  # `gemini-interactions`), the
   # features that reach a Beta or Experimental crate or an Alpha backend (`adk-server` `awp*`,
   # `cargo-adk` `bench`, the `adk-memory` Redis, MongoDB and Neo4j backends, and the `adk-cli`
   # features that only change the binary), and three native builds the feature-coverage shards
