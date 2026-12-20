@@ -508,9 +508,15 @@ impl<'a> PolicyCall<'a> {
         self
     }
 
-    /// The class a policy decides on: the graver of the tool's class and the declared one
-    /// ([`EffectClass::raised_by`]), so a model's declaration never lowers it. A call whose
-    /// tool class is unknown is [`EffectClass::Other`], the gravest.
+    /// The graver of the tool's class and the declared one ([`EffectClass::raised_by`]), so a
+    /// model's declaration never lowers it. A call whose tool class is unknown is
+    /// [`EffectClass::Other`], the gravest.
+    ///
+    /// Compare it against a threshold (`>=`). A policy that matches categories — "hold every
+    /// `SendExternal` call" — matches with [`has_effect`](Self::has_effect) instead: a graver
+    /// declaration hides the tool's own class from `effective_effect()`. The governed path
+    /// guards a categorical policy written on `effective_effect()` too, by asking it again
+    /// without the declaration (see [`authorize_tool_call_outcome`](crate::authorize_tool_call_outcome)).
     ///
     /// # Example
     ///
@@ -524,6 +530,29 @@ impl<'a> PolicyCall<'a> {
     /// ```
     pub fn effective_effect(&self) -> EffectClass {
         self.effect_class.unwrap_or(EffectClass::Other).raised_by(self.declared_effect)
+    }
+
+    /// Whether the tool's class or the declared class is `class`: the test a policy that holds
+    /// or denies a category uses, so a declaration can only add the categories it names and
+    /// never removes the tool's own (spec 3.8 V-I2). A call whose tool class is unknown has
+    /// [`EffectClass::Other`].
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{EffectClass, PolicyCall};
+    ///
+    /// let send = PolicyCall::new().with_effect_class(EffectClass::SendExternal);
+    /// // A graver declaration keeps the tool's own class and adds its own.
+    /// let declared = send.with_declared_effect(EffectClass::Delete);
+    /// assert!(declared.has_effect(EffectClass::SendExternal));
+    /// assert!(declared.has_effect(EffectClass::Delete));
+    /// assert!(!declared.has_effect(EffectClass::Financial));
+    /// assert!(PolicyCall::new().has_effect(EffectClass::Other));
+    /// ```
+    pub fn has_effect(&self, class: EffectClass) -> bool {
+        self.effect_class.unwrap_or(EffectClass::Other) == class
+            || self.declared_effect == Some(class)
     }
 
     /// Whether the tool's class or the declared class is never auto-allowed

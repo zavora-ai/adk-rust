@@ -92,7 +92,9 @@ pub mod tool_concurrency;
 pub use builder::RunnerConfigBuilder;
 pub use context::{InvocationContext, MutableSession};
 pub use history::{ActivityGuard, HistoryControl, RewindTarget, SessionActivity};
-pub use late_results::DELIVER_NOT_PENDING_CODE;
+pub use late_results::{
+    DELIVER_NO_AGENT_CODE, DELIVER_NOT_PENDING_CODE, DELIVER_SESSION_BUSY_CODE,
+};
 pub use launcher::Launcher;
 pub use prewarm::{Prewarm, PrewarmReport};
 pub use runner::{Runner, RunnerConfig, RunnerInvocation};

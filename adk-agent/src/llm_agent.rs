@@ -42,6 +42,10 @@ pub const DEFAULT_MAX_ITERATIONS: u32 = 100;
 /// Default tool execution timeout (5 minutes).
 pub const DEFAULT_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Default most calls a run leaves running in the background
+/// ([`LlmAgentBuilder::max_pending_tool_calls`]).
+pub const DEFAULT_MAX_PENDING_TOOL_CALLS: usize = 4;
+
 /// Recorded in place of a request, response, or tool payload when
 /// [`RunConfig::record_payloads`](adk_core::RunConfig::record_payloads) is off.
 const PAYLOAD_OMITTED: &str = "[omitted: set RunConfig::record_payloads to record payloads]";
@@ -106,6 +110,9 @@ struct PendingToolCall {
     function_call_id: String,
     /// The held request this call resumes, when it is the call that request describes.
     resumes: Option<ToolConfirmationRequest>,
+    /// When the approval window of the held call this call resumes closes, as recorded when
+    /// it was held, so a later evaluation never extends it (spec 3.8 V-I3).
+    held_window: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 fn build_generation_config(
@@ -171,6 +178,7 @@ fn collect_function_calls(content: &Content, invocation_id: &str) -> Vec<Pending
                 .clone()
                 .unwrap_or_else(|| format!("{invocation_id}_{name}_{index}")),
             resumes: None,
+            held_window: None,
         })
         .collect()
 }
@@ -367,6 +375,8 @@ pub struct LlmAgent {
     decision_gate: Option<Arc<dyn DecisionGate>>,
     /// Checks that a call left the state it expected; an unmet check returns it unmade.
     post_condition: Option<Arc<dyn PostCondition>>,
+    /// The most calls a run leaves running in the background as pending answers.
+    max_pending_tool_calls: usize,
     /// Enhanced plugin manager for fine-grained tool/model call interception.
     /// Only created when enhanced plugins are registered (zero overhead otherwise).
     #[cfg(feature = "enhanced-plugins")]
@@ -1133,6 +1143,7 @@ pub struct LlmAgentBuilder {
     tool_guardrails: ToolGuardrailSet,
     decision_gate: Option<Arc<dyn DecisionGate>>,
     post_condition: Option<Arc<dyn PostCondition>>,
+    max_pending_tool_calls: usize,
     /// Enhanced plugins to register on the built agent.
     #[cfg(feature = "enhanced-plugins")]
     enhanced_plugins: Vec<Arc<dyn EnhancedPlugin>>,
@@ -1191,6 +1202,7 @@ impl LlmAgentBuilder {
             tool_guardrails: ToolGuardrailSet::new(),
             decision_gate: None,
             post_condition: None,
+            max_pending_tool_calls: DEFAULT_MAX_PENDING_TOOL_CALLS,
             #[cfg(feature = "enhanced-plugins")]
             enhanced_plugins: Vec::new(),
             #[cfg(feature = "sandbox")]
@@ -1891,10 +1903,17 @@ impl LlmAgentBuilder {
     /// its [`CallIntent::expectation`](adk_core::CallIntent::expectation) describes (spec 3.8
     /// §7.11).
     ///
-    /// An unmet check, or one that fails to run, returns the step unmade: the model reads
-    /// `{"status": "unmade", "note": ...}` with [`ToolResultStatus::Unmade`] in place of the
-    /// tool's result, an ordered batch ([`Tool::batch_group`]) stops, and the action-ledger
-    /// record is completed as failed with the note. A call without an expectation, or that
+    /// A call the check does not confirm is answered by
+    /// [`PostConditionCheck::unconfirmed`](adk_core::PostConditionCheck::unconfirmed), and an
+    /// ordered batch ([`Tool::batch_group`]) stops:
+    ///
+    /// | Tool | Unmet check | Check that fails, times out or is stopped by the kill switch |
+    /// |------|-------------|------------------------------------------------------------|
+    /// | Read-only or idempotent | `{"status": "unmade", "note": ...}`, [`ToolResultStatus::Unmade`] | As unmet |
+    /// | Any other | An outcome-unknown answer saying it ran but the state was not seen; ledger record completed as succeeded | The interrupted-call answer; ledger record left begun |
+    ///
+    /// A call of the second kind is never reported as not done, and a repeat of it with the
+    /// same arguments in the run waits for a person. A call without an expectation, or that
     /// failed, is not checked. `CodeActAgentBuilder::post_condition` takes the same check.
     ///
     /// # Example
@@ -1913,6 +1932,33 @@ impl LlmAgentBuilder {
     /// ```
     pub fn post_condition(mut self, check: Arc<dyn PostCondition>) -> Self {
         self.post_condition = Some(check);
+        self
+    }
+
+    /// Sets the most calls a run leaves running in the background:
+    /// [`DEFAULT_MAX_PENDING_TOOL_CALLS`] (4) by default.
+    ///
+    /// A long-running tool whose answer says its call is still running
+    /// ([`PendingToolResult::running_answer`](adk_core::PendingToolResult::running_answer)) leaves
+    /// a pending call, whose result [`Runner::deliver_tool_result`](https://docs.rs/adk-runner)
+    /// delivers later. Once a run holds `limit` pending calls, a further call of a long-running
+    /// tool is not started and is answered `not_run`, telling the model to use the results it
+    /// waits for first. Calls dispatched in parallel are counted as their answers arrive, so a
+    /// parallel batch can pass the limit by the calls already in flight when it is reached. A
+    /// long-running tool whose answer is final never counts, so a tool that never answers pending
+    /// is never refused.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let agent = LlmAgentBuilder::new("studio")
+    ///     .model(model)
+    ///     .tool(render)
+    ///     .max_pending_tool_calls(2)
+    ///     .build()?;
+    /// ```
+    pub fn max_pending_tool_calls(mut self, limit: usize) -> Self {
+        self.max_pending_tool_calls = limit;
         self
     }
 
@@ -2105,6 +2151,7 @@ impl LlmAgentBuilder {
             tool_guardrails: Arc::new(self.tool_guardrails),
             decision_gate: self.decision_gate,
             post_condition: self.post_condition,
+            max_pending_tool_calls: self.max_pending_tool_calls,
             #[cfg(feature = "enhanced-plugins")]
             enhanced_plugin_manager,
             #[cfg(feature = "sandbox")]
@@ -2426,6 +2473,10 @@ impl CallbackContext for AgentToolContext {
 impl ToolContext for AgentToolContext {
     fn function_call_id(&self) -> &str {
         &self.function_call_id
+    }
+
+    fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
+        self.parent_ctx.resource_lanes()
     }
 
     fn agent_tool_names(&self) -> Option<Vec<String>> {
@@ -2822,6 +2873,13 @@ struct ToolExecutor<'a> {
     /// The ordered batches ([`Tool::batch_group`]) a call in this dispatch did not complete;
     /// their later calls are answered with the halt text instead of running.
     halted_batches: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Fingerprints of the run's calls that ran but whose post-condition did not confirm them
+    /// and that could repeat their effect; a repeat in the run waits for a person.
+    unconfirmed_calls: &'a std::sync::Mutex<std::collections::HashSet<String>>,
+    /// How many of the run's calls answered pending; at `max_pending_tool_calls` a further
+    /// long-running call is not started.
+    pending_calls: &'a std::sync::atomic::AtomicUsize,
+    max_pending_tool_calls: usize,
     #[cfg(feature = "enhanced-plugins")]
     enhanced_plugin_manager: &'a Option<Arc<EnhancedPluginManager>>,
 }
@@ -3112,7 +3170,8 @@ impl ToolExecutor<'_> {
     }
 
     async fn execute_inner(&self, call: PendingToolCall) -> Result<ToolExecutionResult> {
-        let PendingToolCall { index, name, args, id, function_call_id, resumes } = call;
+        let PendingToolCall { index, name, args, id, function_call_id, resumes, held_window } =
+            call;
         // A resumed held call runs under a later invocation, so it is ledgered under its
         // original identity, which every resumption of it shares (spec 3.1 §7.12, I37).
         let resumed_ledger_key = resumes.as_ref().map(|held| {
@@ -3342,11 +3401,25 @@ impl ToolExecutor<'_> {
             if let Some(decision_gate) = self.decision_gate {
                 gate = gate.with_decision_gate(decision_gate);
             }
+            // A provider's approval request is approved only by a policy that allows it or by a
+            // confirmation decision: with no policy it waits for a person (spec 3.8 §7.6 step 5).
+            let unvouched_provider_approval = tool.is_builtin()
+                && crate::provider_approval::is_request(&final_args)
+                && self.ctx.run_config().tool_policy.is_none();
+            // A repeat of a call that ran unconfirmed could do its effect twice, so a person
+            // decides it.
+            let repeats_unconfirmed = self
+                .unconfirmed_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&adk_core::tool_call_fingerprint(&name, &final_args));
             let mut call =
                 GovernedCall::for_tool(tool.as_ref(), function_call_id.clone(), final_args.clone())
                     .requiring_confirmation(
                         self.tool_confirmation_policy.requires_confirmation(&name)
-                            || self.ctx.requires_tool_confirmation(&name),
+                            || self.ctx.requires_tool_confirmation(&name)
+                            || unvouched_provider_approval
+                            || repeats_unconfirmed,
                     );
             // The governed path resumes a held call only for the agent and tool it was held
             // for. A request naming another tool belongs to a delegate the tool runs, whose
@@ -3358,7 +3431,8 @@ impl ToolExecutor<'_> {
             // A call a person asked for is held for them however the agent is configured,
             // and runs only on their decision when it resumes (spec 3.3 §7.4 rule 5).
             call = call.requested(adk_core::RequestedCall::is_requested_id(&function_call_id));
-            let facts = adk_core::CallFacts::of(tool.as_ref(), &final_args);
+            let facts = adk_core::CallFacts::of(tool.as_ref(), &final_args)
+                .with_held_window(held_window.filter(|_| resumed.is_some()));
             match authorize_tool_call_outcome(&gate, call, facts).await {
                 Ok(ToolGateOutcome::Execute { args, confirmation, .. }) => {
                     final_args = args;
@@ -3379,9 +3453,11 @@ impl ToolExecutor<'_> {
                     ));
                     run_after_tool_callbacks = false;
                 }
-                Ok(ToolGateOutcome::Pending { request, reason, .. }) => {
+                // The window is recorded with the held call, so a resume reads it rather than
+                // a fresh one (spec 3.8 V-I3).
+                Ok(ToolGateOutcome::Pending { request, reason, expires_at, .. }) => {
                     response_content = Some(answer(
-                        adk_core::confirmation_pending_response(reason),
+                        adk_core::confirmation_pending_response_until(reason, expires_at),
                         Some(ToolResultStatus::Held),
                         None,
                     ));
@@ -3485,12 +3561,46 @@ impl ToolExecutor<'_> {
                 let mut tool_ctx = attempt_context();
                 let effect = tool.effect();
 
+                // A run leaves at most `max_pending_tool_calls` calls running in the background
+                // (spec 3.8 Q18); at the limit, a long-running call is not started.
+                if tool.is_long_running()
+                    && self.pending_calls.load(std::sync::atomic::Ordering::SeqCst)
+                        >= self.max_pending_tool_calls
+                {
+                    let limit = self.max_pending_tool_calls;
+                    tracing::info!(
+                        tool.name = %name,
+                        tool.pending_limit = limit,
+                        "long-running tool call not started: the run's pending calls are at the limit"
+                    );
+                    return Ok(ToolExecutionResult {
+                        index,
+                        content: not_run(
+                            format!(
+                                "Tool '{name}' was not started: {limit} calls already run in the \
+                                 background in this turn, the most a turn starts. Use their \
+                                 results before starting another."
+                            ),
+                            None,
+                        ),
+                        actions: tool_actions,
+                        escalate_or_skip: false,
+                        pending: None,
+                        executed: false,
+                    });
+                }
+
                 // The tool's resource lane, taken after authorization, so an approval wait
                 // never holds it, and before the timeout starts, so time queued is not counted
                 // against the call (spec 3.8 §7.11). A freeze while queued refuses the call at
                 // the kill-switch check below.
-                let (_lane, lane_refusal) = match tool.resource_lane() {
-                    None => (None, None),
+                // A task paused after the call was authorized, during its approval wait or its
+                // lane wait, holds the call here (spec 3.8 §7.11).
+                let (lane, lane_refusal) = match tool.resource_lane() {
+                    None => (
+                        None,
+                        adk_core::wait_while_task_paused(self.ctx.run_config(), &name).await.err(),
+                    ),
                     Some(lane) => {
                         let report = |state| {
                             let mut event = Event::tool_lane(
@@ -3510,6 +3620,7 @@ impl ToolExecutor<'_> {
                         match adk_core::take_resource_lane(
                             self.ctx.resource_lanes().as_ref(),
                             self.ctx.run_config(),
+                            self.ctx.app_name(),
                             lane,
                             report,
                         )
@@ -3672,11 +3783,15 @@ impl ToolExecutor<'_> {
                             self.ctx.run_config().trace_payload_max_bytes,
                         );
                         tracing::debug!(tool.name = %name, tool.args = %args_payload, attempt = attempt, "tool_call");
-                        let exec_future = execute_tool(
-                            Arc::clone(&tool_clone),
-                            tool_ctx.clone(),
-                            final_args.clone(),
-                        );
+                        let call =
+                            execute_tool(Arc::clone(&tool_clone), tool_ctx.clone(), final_args.clone());
+                        // A delegated agent's call that names the lane takes it from this call.
+                        let exec_future = async {
+                            match &lane {
+                                Some(permit) => permit.hold_while(call).await,
+                                None => call.await,
+                            }
+                        };
                         let bounded = async {
                             match timeout {
                                 Some(limit) => tokio::time::timeout(limit, exec_future)
@@ -3779,35 +3894,61 @@ impl ToolExecutor<'_> {
                     )
                     .await?;
                 }
-                // A call that ran but did not leave the state it expected is returned unmade;
-                // the check runs while the call still holds its lane (spec 3.8 §7.11).
-                let unmet = match (self.post_condition, &retry_result) {
+                // A call that ran is checked against the state it expected while it still holds
+                // its lane. One the check does not confirm is answered by whether repeating it is
+                // safe: a call that could repeat its effect is never reported as not done
+                // (spec 3.8 §7.11).
+                let checked = match (self.post_condition, &retry_result) {
                     (Some(check), Some(_)) => match tool.call_intent(&final_args).expectation {
                         Some(expectation) => {
-                            adk_core::verify_post_condition(check, &name, &expectation).await
+                            let checked = adk_core::verify_post_condition(
+                                self.ctx.run_config(),
+                                check,
+                                &name,
+                                &expectation,
+                            )
+                            .await;
+                            Some((checked, expectation))
                         }
                         None => None,
                     },
                     (Some(_) | None, _) => None,
                 };
-                // A call that ended mid-flight keeps its begun record, so a replay is answered
-                // with an unknown outcome instead of executing again. The ledger records what
-                // the model was told, since a replay answers with it: an unmet check completes
-                // the record as failed with its note.
+                let unconfirmed = checked.as_ref().and_then(|(checked, expectation)| {
+                    checked.unconfirmed(&name, expectation, effect)
+                });
+                let unchecked =
+                    matches!(checked, Some((adk_core::PostConditionCheck::Unchecked { .. }, _)));
+                if let Some(unconfirmed) = &unconfirmed
+                    && unconfirmed.repeat_needs_approval
+                {
+                    crate::tool_ledger::record_outcome_unknown(
+                        self.ctx.as_ref(),
+                        &name,
+                        &final_args,
+                        if unchecked { "post_condition_unchecked" } else { "post_condition_unmet" },
+                    )
+                    .await?;
+                    // A repeat of the call in this run waits for a person.
+                    self.unconfirmed_calls
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(adk_core::tool_call_fingerprint(&name, &final_args));
+                }
+                // A call that ended mid-flight, or ran without its check being made, keeps its
+                // begun record, so a replay is answered with an unknown outcome instead of
+                // executing again. Any other record says what happened: a call that ran is
+                // recorded as succeeded, also when its check was unmet.
                 if let Some(ledgered) = ledgered
                     && !outcome_unknown
+                    && !(unchecked && unconfirmed.is_some())
                 {
                     let failure_text = failure_response
                         .as_ref()
                         .and_then(|response| response.get("error"))
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or_default();
-                    match &unmet {
-                        Some(note) => ledgered.complete(&name, None, note).await,
-                        None => {
-                            ledgered.complete(&name, retry_result.as_ref(), failure_text).await;
-                        }
-                    }
+                    ledgered.complete(&name, retry_result.as_ref(), failure_text).await;
                 }
 
                 let tool_duration = tool_start.elapsed();
@@ -3827,14 +3968,13 @@ impl ToolExecutor<'_> {
                 if outcome_unknown {
                     unknown_outcome = last_error.clone();
                 }
-                // The note is the step's answer, as for a call the governed path returns
-                // unmade: no after-tool stage replaces it.
-                if unmet.is_some() {
-                    status = Some(ToolResultStatus::Unmade);
+                // The unconfirmed answer is the step's answer: no after-tool stage replaces it.
+                if let Some(unconfirmed) = &unconfirmed {
+                    status = Some(unconfirmed.status);
                     run_after_tool_callbacks = false;
                 }
-                let function_response = match (unmet, retry_result) {
-                    (Some(note), _) => serde_json::json!({ "status": "unmade", "note": note }),
+                let function_response = match (unconfirmed, retry_result) {
+                    (Some(unconfirmed), _) => unconfirmed.response,
                     (None, Some(value)) => value,
                     (None, None) => failure_response.unwrap_or_else(
                         || serde_json::json!({ "error": format!("tool '{name}' failed") }),
@@ -3954,9 +4094,13 @@ impl ToolExecutor<'_> {
                 let cause =
                     last_error.as_deref().filter(|_| status != Some(ToolResultStatus::Held));
                 let mut content = answer(final_function_response, status, cause);
-                // A long-running tool's answer says its call is running; the result follows.
-                if status.is_none() && tool.is_long_running() {
-                    crate::async_tools::mark_pending(&mut content, &function_call_id);
+                // A long-running tool's answer that says its call is still running is recorded
+                // as pending; the result follows. Any other answer is final.
+                if status.is_none()
+                    && tool.is_long_running()
+                    && crate::async_tools::mark_pending(&mut content)
+                {
+                    self.pending_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 response_content = Some(content);
             } else {
@@ -4190,6 +4334,31 @@ impl Agent for LlmAgent {
         }
     }
 
+    async fn screen_late_tool_result(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        result: serde_json::Value,
+    ) -> serde_json::Value {
+        let content = Content {
+            role: "function".to_string(),
+            parts: vec![Part::FunctionResponse {
+                function_response: FunctionResponseData::new(tool_name, result),
+                id: None,
+                annotations: None,
+            }],
+        };
+        let (content, withheld) =
+            screen_tool_result(&self.tool_guardrails, tool_name, args, true, content).await;
+        if !withheld.is_empty() {
+            tracing::info!(tool.name = %tool_name, "late tool result withheld by a tool guardrail");
+        }
+        match content.parts.into_iter().next() {
+            Some(Part::FunctionResponse { function_response, .. }) => function_response.response,
+            _ => adk_core::result_blocked_response(tool_name, "the result could not be screened"),
+        }
+    }
+
     async fn screen_user_input(&self, content: &Content) -> Result<Option<Content>> {
         let own = if self.input_guardrails.is_empty() {
             None
@@ -4253,6 +4422,7 @@ impl Agent for LlmAgent {
         let tool_guardrails = Arc::clone(&self.tool_guardrails);
         let decision_gate = self.decision_gate.clone();
         let post_condition = self.post_condition.clone();
+        let max_pending_tool_calls = self.max_pending_tool_calls;
         let output_guardrails = self.output_guardrails.clone();
         let agent_tool_execution_strategy = self.tool_execution_strategy;
         let parallelize_agent_delegations = self.parallelize_agent_delegations;
@@ -4323,6 +4493,10 @@ impl Agent for LlmAgent {
             // Provider-executed built-in tools never reach the governed call path, so the
             // policy and budget decide before each request whether they are attached.
             let mut builtin_governor = adk_core::BuiltinToolGovernor::new();
+            // Calls the run made that a post-condition did not confirm and that could repeat
+            // their effect; a repeat of one waits for a person.
+            let unconfirmed_calls = std::sync::Mutex::new(std::collections::HashSet::new());
+            let pending_calls = std::sync::atomic::AtomicUsize::new(0);
 
             // ===== RESUME HELD CALLS =====
             // A call held for confirmation in an earlier run, with a decision now, is
@@ -4337,6 +4511,8 @@ impl Agent for LlmAgent {
             let mut steering_due = false;
             {
                 let gate = ToolGate::for_context(ctx.as_ref());
+                // Read once, for the approval windows recorded with the held calls.
+                let mut held_history = None;
                 for held in ctx.session().held_tool_calls(&agent_name, ctx.branch()) {
                     let Some(function_call_id) = held.request.function_call_id.clone() else {
                         continue;
@@ -4350,14 +4526,23 @@ impl Agent for LlmAgent {
                             .find(|resumed| resumed.function_call_id == function_call_id)
                         {
                             Some(resumed) => resumed.resumes = Some(held.request),
-                            None => resumed_calls.push(PendingToolCall {
-                                index: resumed_calls.len(),
-                                name: held.name,
-                                args: held.args,
-                                id: held.id,
-                                function_call_id,
-                                resumes: Some(held.request),
-                            }),
+                            None => {
+                                let history = held_history.get_or_insert_with(|| {
+                                    ctx.session()
+                                        .conversation_history_scoped(Some(&agent_name), ctx.branch())
+                                });
+                                let held_window =
+                                    adk_core::held_call_window(history, &function_call_id);
+                                resumed_calls.push(PendingToolCall {
+                                    index: resumed_calls.len(),
+                                    name: held.name,
+                                    args: held.args,
+                                    id: held.id,
+                                    function_call_id,
+                                    resumes: Some(held.request),
+                                    held_window,
+                                });
+                            }
                         },
                         Ok(false) => {}
                         Err(error) => {
@@ -4421,6 +4606,9 @@ impl Agent for LlmAgent {
                     expose_tool_error_messages,
                     approval_failed: tokio::sync::watch::channel(false).0,
                     halted_batches: Default::default(),
+                    unconfirmed_calls: &unconfirmed_calls,
+                    pending_calls: &pending_calls,
+                    max_pending_tool_calls,
                     #[cfg(feature = "enhanced-plugins")]
                     enhanced_plugin_manager: &enhanced_plugin_manager,
                 };
@@ -4569,6 +4757,9 @@ impl Agent for LlmAgent {
                     expose_tool_error_messages,
                     approval_failed: tokio::sync::watch::channel(false).0,
                     halted_batches: Default::default(),
+                    unconfirmed_calls: &unconfirmed_calls,
+                    pending_calls: &pending_calls,
+                    max_pending_tool_calls,
                     #[cfg(feature = "enhanced-plugins")]
                     enhanced_plugin_manager: &enhanced_plugin_manager,
                 };
@@ -4579,6 +4770,7 @@ impl Agent for LlmAgent {
                     id: Some(requested.function_call_id.clone()),
                     function_call_id: requested.function_call_id.clone(),
                     resumes: None,
+                    held_window: None,
                 };
                 let results = {
                     let dispatch = executor.dispatch(ToolDispatchMode::Sequential, vec![call]);
@@ -5820,6 +6012,9 @@ impl Agent for LlmAgent {
                         expose_tool_error_messages,
                         approval_failed: tokio::sync::watch::channel(false).0,
                         halted_batches: Default::default(),
+                        unconfirmed_calls: &unconfirmed_calls,
+                        pending_calls: &pending_calls,
+                        max_pending_tool_calls,
                         #[cfg(feature = "enhanced-plugins")]
                         enhanced_plugin_manager: &enhanced_plugin_manager,
                     };
@@ -6120,7 +6315,8 @@ async fn execute_tool(
     let call = async move {
         adk_core::ModelCallScope::within_tool(ctx.as_ref(), tool.execute(ctx.clone(), args)).await
     };
-    let mut task = AbortOnDrop(runtime.spawn(call.in_current_span()));
+    // The task keeps the lanes this call holds, so the delegate's calls take them from it.
+    let mut task = AbortOnDrop(runtime.spawn(adk_core::carry_held_lanes(call).in_current_span()));
     match (&mut task.0).await {
         Ok(result) => result,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),

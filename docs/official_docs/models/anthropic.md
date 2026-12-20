@@ -603,8 +603,11 @@ fn async_client(api_key: &str) -> Result<AnthropicClient, adk_core::AdkError> {
   declared for the conversation, since a changed tool list breaks the prompt cache and the
   preserved-thinking prefix check.
 - **Message Batches**: async tools are not available there.
-- **Delivering the late result**: the runtime records the pending result and delivers the final
-  one; the adapter never holds a request open for a `wait` call.
+- **Delivering the late result**: `LlmAgent` records a pending result only when the tool answers
+  `PendingToolResult::running_answer(handle)`; any other answer of a long-running tool is final
+  and is sent as written. `Runner::deliver_tool_result` delivers the final one, which takes the
+  pending result's place in every later request, so the call keeps one `tool_result`. The
+  adapter never holds a request open for a `wait` call.
 
 ### Structured Output
 

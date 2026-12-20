@@ -290,6 +290,10 @@ impl ConfigChange {
 /// `{"status": "pending"}` and the annotations `{"adk": {"pending": true, "handle": handle}}`. A
 /// provider without async tools reads it as a tool result saying the call is still running.
 ///
+/// A long-running tool says its call is still running by answering
+/// [`running_answer`](Self::running_answer): `{"status": "pending", "handle": handle}`. Any
+/// other answer, of a long-running tool too, is the call's final result.
+///
 /// # Example
 ///
 /// ```rust
@@ -330,6 +334,36 @@ impl PendingToolResult {
         handle: impl Into<String>,
     ) -> Self {
         Self { call_id: call_id.into(), name: name.into(), handle: handle.into() }
+    }
+
+    /// The answer a long-running tool returns when its call is still running as `handle`, and
+    /// its result is delivered later under the call's ID.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::PendingToolResult;
+    /// use serde_json::json;
+    ///
+    /// let answer = PendingToolResult::running_answer("task-42");
+    /// assert_eq!(answer, json!({ "status": "pending", "handle": "task-42" }));
+    /// assert_eq!(PendingToolResult::handle_in(&answer), Some("task-42"));
+    /// // An answer without both is final.
+    /// assert_eq!(PendingToolResult::handle_in(&json!({ "status": "pending" })), None);
+    /// assert_eq!(PendingToolResult::handle_in(&json!({ "task_id": "task-42" })), None);
+    /// ```
+    pub fn running_answer(handle: impl Into<String>) -> Value {
+        serde_json::json!({ "status": Self::STATUS, "handle": handle.into() })
+    }
+
+    /// The handle a tool's `answer` says its call is still running as, or `None` when the
+    /// answer is final: an answer is pending only when it carries both `"status": "pending"`
+    /// and a string `handle`, as [`running_answer`](Self::running_answer) builds.
+    pub fn handle_in(answer: &Value) -> Option<&str> {
+        if answer.get("status").and_then(Value::as_str) != Some(Self::STATUS) {
+            return None;
+        }
+        answer.get("handle")?.as_str()
     }
 
     /// The history part that records the call as pending.

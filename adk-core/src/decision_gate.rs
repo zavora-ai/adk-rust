@@ -283,10 +283,32 @@ impl<'a> GateCall<'a> {
         self
     }
 
-    /// The class the gate assesses: the graver of the tool's class and the declared one; a
-    /// call whose tool class is unknown is [`EffectClass::Other`](crate::EffectClass::Other).
+    /// The graver of the tool's class and the declared one; a call whose tool class is unknown
+    /// is [`EffectClass::Other`](crate::EffectClass::Other). Compare it against a threshold
+    /// (`>=`); match a category with [`has_effect`](Self::has_effect), as for
+    /// [`PolicyCall::effective_effect`](crate::PolicyCall::effective_effect).
     pub fn effective_effect(&self) -> crate::EffectClass {
         self.effect_class.unwrap_or(crate::EffectClass::Other).raised_by(self.declared_effect)
+    }
+
+    /// Whether the tool's class or the declared class is `class`, as
+    /// [`PolicyCall::has_effect`](crate::PolicyCall::has_effect).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{EffectClass, GateCall};
+    /// use serde_json::json;
+    ///
+    /// let args = json!({});
+    /// let call = GateCall::new("send_email", &args)
+    ///     .with_effect_classes(Some(EffectClass::SendExternal), Some(EffectClass::Delete));
+    /// assert!(call.has_effect(EffectClass::SendExternal));
+    /// assert!(call.has_effect(EffectClass::Delete));
+    /// ```
+    pub fn has_effect(&self, class: crate::EffectClass) -> bool {
+        self.effect_class.unwrap_or(crate::EffectClass::Other) == class
+            || self.declared_effect == Some(class)
     }
 }
 

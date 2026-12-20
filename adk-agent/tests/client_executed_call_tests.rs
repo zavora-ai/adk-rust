@@ -219,7 +219,10 @@ async fn each_client_call_runs_on_its_tool_and_is_answered_with_its_item() {
         .build()
         .unwrap();
 
-    let results = run(Arc::new(agent), RunConfig::default()).await;
+    // The policy allows every call, the approval request included.
+    let allow_all = adk_core::DeclarativePolicy::builder().allow("*").build();
+    let config = RunConfig::builder().tool_policy(Arc::new(allow_all)).build();
+    let results = run(Arc::new(agent), config).await;
     assert!(results.iter().all(std::result::Result::is_ok), "{results:?}");
 
     assert_eq!(
@@ -270,6 +273,36 @@ async fn each_client_call_runs_on_its_tool_and_is_answered_with_its_item() {
     assert!(sent(&bodies, "function_call_output").is_empty(), "{}", bodies[1]);
     assert_eq!(sent(&bodies, "shell_call").len(), 1);
     assert_eq!(sent(&bodies, "mcp_approval_request").len(), 1);
+}
+
+/// E-AGENT-2, C-OAI-15: with no policy and no decision, nobody approves a provider's MCP call.
+#[tokio::test]
+async fn an_approval_request_with_no_policy_waits_for_a_person() {
+    let server = server(response("resp_1", vec![approval_request()])).await;
+    let agent = LlmAgentBuilder::new("writer")
+        .model(model(&server))
+        .tool(Arc::new(adk_tool::OpenAIMcpTool::new_with_url("docs", "https://example.com/mcp")))
+        .build()
+        .unwrap();
+
+    let results = run(Arc::new(agent), RunConfig::default()).await;
+    assert!(results.iter().all(std::result::Result::is_ok), "{results:?}");
+
+    let held = results
+        .iter()
+        .filter_map(|event| event.as_ref().ok()?.actions.tool_confirmation.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(held.len(), 1, "{results:?}");
+    assert_eq!(held[0].tool_name, "docs");
+    let bodies = bodies(&server).await;
+    let approved = bodies.iter().skip(1).any(|body| {
+        body["input"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|item| item["type"] == "mcp_approval_response" && item["approve"] == true)
+    });
+    assert!(!approved, "{bodies:?}");
 }
 
 #[tokio::test]
