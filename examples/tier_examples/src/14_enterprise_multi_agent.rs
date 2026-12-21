@@ -6,7 +6,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! adk-rust = { version = "3.0.0", features = ["enterprise"] }
+//! adk-rust = { version = "3.1.0", features = ["enterprise"] }
 //! ```
 
 use adk_rust::artifact::{ArtifactService, InMemoryArtifactService, SaveRequest};

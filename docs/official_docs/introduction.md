@@ -2,8 +2,8 @@
 
 Agent Development Kit (ADK) is a flexible and modular framework for developing and deploying AI agents. ADK-Rust is model-agnostic and deployment-agnostic: Gemini is the default provider, and OpenAI, Anthropic, DeepSeek, Groq, Ollama and others are a feature flag away. ADK was designed to make agent development feel more like software development, making it easier for developers to create, deploy, and orchestrate agentic architectures that range from simple tasks to complex workflows.
 
-> **Note:** ADK-Rust requires Rust 1.95.0 or higher. [What's new in 3.0](whats-new-3.0.md) lists
-> what the release adds; upgrading from 2.x, see [Migrating 2.x → 3.0](migration/2.x-to-3.0.md).
+> **Note:** ADK-Rust requires Rust 1.95.0 or higher. [What's new in 3.1](whats-new-3.1.md) and
+> [What's new in 3.0](whats-new-3.0.md) list what each release adds; upgrading from 2.x, see [Migrating 2.x → 3.0](migration/2.x-to-3.0.md).
 
 ## What 3.0 adds: autonomous agents
 
@@ -33,7 +33,7 @@ Or add it to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-adk-rust = "3.0.0"
+adk-rust = "3.1.0"
 tokio = { version = "1.40", features = ["full"] }
 ```
 
@@ -275,25 +275,25 @@ ADK-Rust uses Cargo features for modularity. Four presets control which crates a
 
 ```toml
 # Minimal (default) — Gemini, agents, runner, sessions
-adk-rust = "3.0.0"
+adk-rust = "3.1.0"
 
 # Standard — adds OpenAI, Anthropic, tools, memory, telemetry, server, auth, graph, eval,
 # guardrail, plugins, artifacts, skills, computer-use
-adk-rust = { version = "3.0.0", features = ["standard"] }
+adk-rust = { version = "3.1.0", features = ["standard"] }
 
 # Enterprise — standard + realtime, browser, RAG, payments, AWP, and autonomy: the harness,
 # its kernel, background runs, approvals and the signed audit log
-adk-rust = { version = "3.0.0", features = ["enterprise"] }
+adk-rust = { version = "3.1.0", features = ["enterprise"] }
 
 # Full — enterprise + audio, code execution, sandbox, code tools, the functional, node-cache,
 # delta, time-travel and YAML graph capabilities, the AWP website, vision, and decision models
-adk-rust = { version = "3.0.0", features = ["full"] }
+adk-rust = { version = "3.1.0", features = ["full"] }
 
 # Equivalent explicit minimal selection
-adk-rust = { version = "3.0.0", default-features = false, features = ["minimal"] }
+adk-rust = { version = "3.1.0", default-features = false, features = ["minimal"] }
 
 # Custom: Pick what you need
-adk-rust = { version = "3.0.0", default-features = false, features = ["agents", "gemini", "tools"] }
+adk-rust = { version = "3.1.0", default-features = false, features = ["agents", "gemini", "tools"] }
 ```
 
 Available features:

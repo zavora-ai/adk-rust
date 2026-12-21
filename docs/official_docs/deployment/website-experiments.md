@@ -10,7 +10,7 @@ beacon, the daily look, the stop, and the weekly review.
 
 ```toml
 [dependencies]
-adk-website = "3.0.0"
+adk-website = "3.1.0"
 ```
 
 ## How an experiment runs

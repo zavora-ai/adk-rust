@@ -21,13 +21,13 @@ run budget, spend ledger, action ledger and kill switch apply to every call it m
 
 ```toml
 [dependencies]
-adk-agent = "3.0.0"
-adk-core = "3.0.0"
-adk-model = { version = "3.0.0", features = ["anthropic"] }
-adk-runner = "3.0.0"
-adk-server = { version = "3.0.0", features = ["mcp"] }
-adk-session = { version = "3.0.0", features = ["sqlite"] }
-adk-tool = { version = "3.0.0", features = ["mcp-server"] }
+adk-agent = "3.1.0"
+adk-core = "3.1.0"
+adk-model = { version = "3.1.0", features = ["anthropic"] }
+adk-runner = "3.1.0"
+adk-server = { version = "3.1.0", features = ["mcp"] }
+adk-session = { version = "3.1.0", features = ["sqlite"] }
+adk-tool = { version = "3.1.0", features = ["mcp-server"] }
 async-trait = "0.1"
 axum = "0.8"
 schemars = "1"

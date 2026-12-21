@@ -14,7 +14,7 @@ page is requested: a site is static files plus a log that proves which files are
 
 ```toml
 [dependencies]
-adk-site = "3.0.0"
+adk-site = "3.1.0"
 ```
 
 ## What it does
@@ -153,7 +153,7 @@ tier and reports `GateCheck::AwpVerify`, each failure under its AWP 2.0 §15.2 n
 
 ```toml
 [dependencies]
-adk-site = { version = "3.0.0", features = ["verify"] }
+adk-site = { version = "3.1.0", features = ["verify"] }
 ```
 
 ```rust
@@ -176,7 +176,7 @@ fn gate(record: &str, value: &str) -> LaunchGate {
 
 ```toml
 [dependencies]
-adk-site = { version = "3.0.0", features = ["migrate"] }
+adk-site = { version = "3.1.0", features = ["migrate"] }
 ```
 
 | Stage | Type | Behaviour |
@@ -217,7 +217,7 @@ private archive store for exact rollback. A `CachePurge` hook purges the CDN aft
 
 ```toml
 [dependencies]
-adk-site = { version = "3.0.0", features = ["host-s3"] }
+adk-site = { version = "3.1.0", features = ["host-s3"] }
 ```
 
 See [Site hosts](../docs/official_docs/deployment/site-hosts.md).
@@ -244,7 +244,7 @@ byte. Nothing is installed during a build.
 
 ```toml
 [dependencies]
-adk-site = { version = "3.0.0", features = ["gen-zola"] }
+adk-site = { version = "3.1.0", features = ["gen-zola"] }
 ```
 
 See [Site generators](../docs/official_docs/deployment/site-generators.md).

@@ -53,7 +53,7 @@ with `default-features = false` to leave it out.
 
 ```toml
 [dependencies]
-adk-surface = { version = "3.0.0", features = ["web"] }
+adk-surface = { version = "3.1.0", features = ["web"] }
 ```
 
 ```rust,no_run

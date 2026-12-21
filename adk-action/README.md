@@ -54,7 +54,7 @@ The last column is the node's status in `adk-graph` 3.0.
 
 ```toml
 [dependencies]
-adk-action = "3.0.0"
+adk-action = "3.1.0"
 ```
 
 ## Usage

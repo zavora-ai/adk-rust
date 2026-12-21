@@ -13,14 +13,14 @@ Browser automation tools for ADK-Rust agents using WebDriver (via [thirtyfour](h
 
 ```toml
 [dependencies]
-adk-browser = "3.0.0"
+adk-browser = "3.1.0"
 ```
 
 Or via the umbrella crate:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["browser"] }
+adk-rust = { version = "3.1.0", features = ["browser"] }
 ```
 
 ## Overview

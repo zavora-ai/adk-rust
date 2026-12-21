@@ -34,7 +34,7 @@ in `details.metadata`. A `Low` failure passes and is recorded on the output even
 
 ```toml
 [dependencies]
-adk-guardrail = "3.0.0"
+adk-guardrail = "3.1.0"
 ```
 
 | Feature | Default | Enables |
@@ -88,7 +88,7 @@ fn filters() -> adk_guardrail::Result<Vec<ContentFilter>> {
 Requires `guardrails` feature on `adk-agent`:
 
 ```toml
-adk-agent = { version = "3.0.0", features = ["guardrails"] }
+adk-agent = { version = "3.1.0", features = ["guardrails"] }
 ```
 
 ```rust

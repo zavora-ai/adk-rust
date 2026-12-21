@@ -19,7 +19,7 @@ ledger.
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["harness"] }
+adk-rust = { version = "3.1.0", features = ["harness"] }
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 ```

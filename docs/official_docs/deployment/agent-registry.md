@@ -84,7 +84,7 @@ See the `agent_orchestrator` example in [adk-playground](https://github.com/zavo
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["minimal", "gemini-agent-platform"] }
+adk-rust = { version = "3.1.0", features = ["minimal", "gemini-agent-platform"] }
 ```
 
 The `gemini-agent-platform` meta-feature includes `vertex-agent-registry` and `vertex-remote-engine` along with every other platform integration.

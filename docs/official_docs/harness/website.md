@@ -7,7 +7,7 @@ onboarding questions and the themes belong to a product such as `adk-website`.
 
 ```toml
 [dependencies]
-adk-harness = { version = "3.0.0", features = ["website"] }
+adk-harness = { version = "3.1.0", features = ["website"] }
 ```
 
 | Part | Types | Spec |

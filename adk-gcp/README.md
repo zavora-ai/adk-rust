@@ -15,8 +15,8 @@ The workspace's Vertex AI REST integrations — sessions, memory, artifact stora
 
 ```toml
 [dependencies]
-adk-gcp = "3.0.0"
-adk-core = "3.0.0"
+adk-gcp = "3.1.0"
+adk-core = "3.1.0"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 serde_json = "1"
 ```

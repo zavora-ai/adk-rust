@@ -43,7 +43,7 @@ and `network_blocked` to decide how to govern commands.
 
 ```toml
 [dependencies]
-adk-sandbox = { version = "3.0.0", features = ["remote-e2b"] }
+adk-sandbox = { version = "3.1.0", features = ["remote-e2b"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

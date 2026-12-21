@@ -161,8 +161,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```toml
 [dependencies]
-adk-eval = "3.0.0"
-adk-vision = { version = "3.0.0", features = ["eval", "ocr"] }
+adk-eval = "3.1.0"
+adk-vision = { version = "3.1.0", features = ["eval", "ocr"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

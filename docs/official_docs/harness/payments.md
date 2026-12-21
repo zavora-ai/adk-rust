@@ -12,11 +12,11 @@ and wiring.
 
 ```toml
 [dependencies]
-adk-harness = { version = "3.0.0", features = ["payments"] }
-adk-payments = "3.0.0"
-adk-auth = "3.0.0"
-adk-devtools = "3.0.0"
-adk-core = "3.0.0"
+adk-harness = { version = "3.1.0", features = ["payments"] }
+adk-payments = "3.1.0"
+adk-auth = "3.1.0"
+adk-devtools = "3.1.0"
+adk-core = "3.1.0"
 anyhow = "1"
 ```
 

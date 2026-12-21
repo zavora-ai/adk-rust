@@ -10,7 +10,7 @@ ACP.
 
 ```toml
 [dependencies]
-adk-acp = { version = "3.0.0", features = ["server"] }
+adk-acp = { version = "3.1.0", features = ["server"] }
 ```
 
 ## Build and serve an agent
@@ -334,7 +334,7 @@ tests drive the real server this way.
 
 ```toml
 [dependencies]
-adk-acp = { version = "3.0.0", features = ["server", "unstable-protocol-v2"] }
+adk-acp = { version = "3.1.0", features = ["server", "unstable-protocol-v2"] }
 ```
 
 With the feature, the server answers both versions through the SDK's agent protocol router
@@ -446,8 +446,8 @@ asked about.
 
 ```toml
 [dependencies]
-adk-acp = { version = "3.0.0", features = ["server"] }
-adk-harness = { version = "3.0.0", features = ["acp-server"] }
+adk-acp = { version = "3.1.0", features = ["server"] }
+adk-harness = { version = "3.1.0", features = ["acp-server"] }
 ```
 
 ```rust,ignore

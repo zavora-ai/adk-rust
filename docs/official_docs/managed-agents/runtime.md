@@ -26,15 +26,15 @@ Add the feature to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["managed-runtime"] }
+adk-rust = { version = "3.1.0", features = ["managed-runtime"] }
 ```
 
 Or use the `adk-managed` crate directly:
 
 ```toml
 [dependencies]
-adk-managed = "3.0.0"
-adk-session = "3.0.0"
+adk-managed = "3.1.0"
+adk-session = "3.1.0"
 ```
 
 ### Minimal Example (ScriptedLlm — no API key)
@@ -310,7 +310,7 @@ the key from `with_api_key(Provider::OpenaiCompatible, ..)`.
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["managed-runtime", "openai", "anthropic"] }
+adk-rust = { version = "3.1.0", features = ["managed-runtime", "openai", "anthropic"] }
 ```
 
 ### Agents beyond `build_agent`

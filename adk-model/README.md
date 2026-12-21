@@ -102,21 +102,21 @@ fn main() -> Result<(), String> {
 
 ```toml
 [dependencies]
-adk-model = "3.0.0"
+adk-model = "3.1.0"
 ```
 
 The default build includes only Gemini. Enable other providers with features:
 
 ```toml
 [dependencies]
-adk-model = { version = "3.0.0", features = ["openai", "anthropic"] }
+adk-model = { version = "3.1.0", features = ["openai", "anthropic"] }
 ```
 
 Or use the umbrella crate:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["models"] }
+adk-rust = { version = "3.1.0", features = ["models"] }
 ```
 
 ## Quick Start

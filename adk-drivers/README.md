@@ -49,7 +49,7 @@ email or social thread through its outbox.
 
 ```toml
 [dependencies]
-adk-drivers = "3.0.0"
+adk-drivers = "3.1.0"
 ```
 
 ```rust

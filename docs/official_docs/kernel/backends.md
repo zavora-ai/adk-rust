@@ -151,9 +151,9 @@ client serves them all.
 
 ```toml
 [dependencies]
-adk-kernel = { version = "3.0.0", features = ["mongodb"] }
-adk-runner = "3.0.0"
-adk-session = { version = "3.0.0", features = ["mongodb"] }
+adk-kernel = { version = "3.1.0", features = ["mongodb"] }
+adk-runner = "3.1.0"
+adk-session = { version = "3.1.0", features = ["mongodb"] }
 ```
 
 ```rust

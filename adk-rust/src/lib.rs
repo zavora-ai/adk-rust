@@ -40,7 +40,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! adk-rust = "3.0.0"
+//! adk-rust = "3.1.0"
 //! tokio = { version = "1.40", features = ["full"] }
 //! dotenvy = "0.15"  # For loading .env files
 //! ```
@@ -49,22 +49,22 @@
 //!
 //! ```toml
 //! # Minimal (default) — agents, Gemini, runner, sessions (fastest build)
-//! adk-rust = "3.0.0"
+//! adk-rust = "3.1.0"
 //!
 //! # Standard — minimal + OpenAI, Anthropic (and the adk-anthropic client), skills, graph,
 //! # auth, server, eval, guardrail, plugin, artifacts, tools, memory, telemetry, computer-use
-//! adk-rust = { version = "3.0.0", features = ["standard"] }
+//! adk-rust = { version = "3.1.0", features = ["standard"] }
 //!
 //! # Enterprise — standard + realtime, browser, rag, payments, awp, and autonomy: the
 //! # harness, its kernel, durable and background runs, approvals and signed audit
-//! adk-rust = { version = "3.0.0", features = ["enterprise"] }
+//! adk-rust = { version = "3.1.0", features = ["enterprise"] }
 //!
 //! # Full — enterprise + audio, code, sandbox, code-tools, the AWP website, vision, and the
 //! # graph-functional, graph-node-cache, graph-delta, graph-time-travel, and graph-yaml capabilities
-//! adk-rust = { version = "3.0.0", features = ["full"] }
+//! adk-rust = { version = "3.1.0", features = ["full"] }
 //!
 //! # Custom — pick exactly what you need
-//! adk-rust = { version = "3.0.0", default-features = false, features = [
+//! adk-rust = { version = "3.1.0", default-features = false, features = [
 //!     "agents", "gemini", "tools", "sessions", "openai", "openrouter"
 //! ] }
 //! ```

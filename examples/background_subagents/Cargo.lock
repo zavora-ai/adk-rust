@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "adk-agent"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-skill",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "adk-anthropic"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "adk-artifact"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "adk-core"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "adk-kernel"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-core",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "adk-model"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-anthropic",
  "adk-core",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "adk-plugin"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "serde_json",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "adk-runner"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-artifact",
  "adk-core",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "adk-rust-macros"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "adk-sandbox"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -204,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "adk-server"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-artifact",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "adk-session"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "adk-skill"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-plugin",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "adk-telemetry"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "thiserror",
  "tracing",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "adk-tool"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-rust-macros",

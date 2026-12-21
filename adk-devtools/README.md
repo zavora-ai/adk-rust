@@ -53,7 +53,7 @@ bytes left out, as `bash` marks a cut stream, and no cut falls inside a UTF-8 ch
 
 ```toml
 [dependencies]
-adk-devtools = "3.0.0"
+adk-devtools = "3.1.0"
 ```
 
 The crate has no feature flags.

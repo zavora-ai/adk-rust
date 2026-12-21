@@ -12,8 +12,8 @@ Two paths publish an MCP server:
 
 ```toml
 [dependencies]
-adk-core = "3.0.0"
-adk-tool = { version = "3.0.0", features = ["mcp-server"] }
+adk-core = "3.1.0"
+adk-tool = { version = "3.1.0", features = ["mcp-server"] }
 axum = "0.8"
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

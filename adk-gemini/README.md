@@ -36,7 +36,7 @@ files, the Interactions API (Beta), and Vertex AI.
 
 ```toml
 [dependencies]
-adk-gemini = "3.0.0"
+adk-gemini = "3.1.0"
 ```
 
 | Feature | Enables |
@@ -52,7 +52,7 @@ The AI Studio backend has no feature flag and is always compiled; no feature is 
 
 ```toml
 [dependencies]
-adk-model = { version = "3.0.0", features = ["gemini"] }
+adk-model = { version = "3.1.0", features = ["gemini"] }
 ```
 
 ## Quick Start

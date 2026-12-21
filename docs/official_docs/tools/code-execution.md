@@ -39,11 +39,11 @@ let tool = Arc::new(SandboxTool::new(backend));
 
 | Need | Dependency |
 |------|------------|
-| `CodeTool`, `RustExecutor`, `ContainerCommandExecutor` | `adk-code = "3.0.0"` |
+| `CodeTool`, `RustExecutor`, `ContainerCommandExecutor` | `adk-code = "3.1.0"` |
 | `DockerExecutor` (persistent container through the Docker API) | `adk-code` with `docker` |
 | `EmbeddedJsExecutor` / `JavaScriptCodeTool` live path | `adk-code` with `embedded-js` |
 | Monty Python executors / `MontyPythonCodeTool` live path | `adk-code` with `embedded-python` |
-| `ProcessBackend`, `SandboxTool` | `adk-sandbox = "3.0.0"` (`process` is a default feature) |
+| `ProcessBackend`, `SandboxTool` | `adk-sandbox = "3.1.0"` (`process` is a default feature) |
 | `WasmBackend` | `adk-sandbox` with `wasm` |
 | OS sandbox profiles | `adk-sandbox` with `sandbox-native` (see [Sandboxed Code Execution](../sandbox/index.md)) |
 | `PythonCodeTool`, `JavaScriptCodeTool`, `MontyPythonCodeTool`, `FrontendCodeTool` | `adk-tool` with `code` (`code-embedded-js`, `code-embedded-python`, `code-docker` add the live paths) |

@@ -9,7 +9,7 @@ and the image on one card. This page implements spec 3.7 §7.12 and the generic 
 
 ```toml
 [dependencies]
-adk-vision = { version = "3.0.0", features = ["team"] }
+adk-vision = { version = "3.1.0", features = ["team"] }
 ```
 
 > **Note:** images reach a remote role only through the egress gate, under the rules of

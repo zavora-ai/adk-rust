@@ -10,7 +10,7 @@ guardrails. It holds no framework code: the harness's `website` feature, the ker
 
 ```toml
 [dependencies]
-adk-website = "3.0.0"
+adk-website = "3.1.0"
 ```
 
 ## Site kinds

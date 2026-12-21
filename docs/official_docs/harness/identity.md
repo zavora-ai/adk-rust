@@ -7,7 +7,7 @@ trail. Feature `auth` of `adk-harness`, on by default (spec 3.1 §7.14, §9.2 I6
 
 ```toml
 [dependencies]
-adk-harness = { version = "3.0.0", features = ["auth"] }
+adk-harness = { version = "3.1.0", features = ["auth"] }
 ```
 
 ## Who a run acts for

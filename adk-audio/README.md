@@ -19,14 +19,14 @@ transcription, and audio processing.
 
 ```toml
 [dependencies]
-adk-audio = "3.0.0"
+adk-audio = "3.1.0"
 ```
 
 Or through the umbrella crate:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["audio"] }
+adk-rust = { version = "3.1.0", features = ["audio"] }
 ```
 
 `audio` enables the default `tts` and `stt` features. The umbrella's `audio-tts`, `audio-stt`,

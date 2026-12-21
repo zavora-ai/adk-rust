@@ -32,14 +32,14 @@ The crate contains no model provider client.
 
 ```toml
 [dependencies]
-adk-core = "3.0.0"
+adk-core = "3.1.0"
 ```
 
 Or use the umbrella crate:
 
 ```toml
 [dependencies]
-adk-rust = "3.0.0"
+adk-rust = "3.1.0"
 ```
 
 ## Feature Flags
@@ -650,7 +650,7 @@ The `conformance` feature provides one suite per durable store trait. A backend 
 
 ```toml
 [dev-dependencies]
-adk-core = { version = "3.0.0", features = ["conformance"] }
+adk-core = { version = "3.1.0", features = ["conformance"] }
 ```
 
 ## Wake-ups and Webhooks

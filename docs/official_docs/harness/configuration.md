@@ -231,7 +231,7 @@ On the umbrella crate:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["harness", "cli"] }
+adk-rust = { version = "3.1.0", features = ["harness", "cli"] }
 ```
 
 On `adk-harness`:

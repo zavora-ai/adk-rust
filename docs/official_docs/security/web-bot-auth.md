@@ -25,7 +25,7 @@ which the working-group draft absorbed, for Ed25519 keys.
 
 ```toml
 [dependencies]
-adk-auth = { version = "3.0.0", features = ["web-bot-auth"] }
+adk-auth = { version = "3.1.0", features = ["web-bot-auth"] }
 http = "1"
 reqwest = "0.13"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

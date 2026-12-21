@@ -16,12 +16,12 @@ is your own code runs on an edge you build with `CapabilityRegistry`
 
 ```toml
 [dependencies]
-adk-awp = { version = "3.0.0", features = ["signing"] }
-adk-core = "3.0.0"
-adk-payments = { version = "3.0.0", features = ["ap2"] }
-adk-server = { version = "3.0.0", features = ["awp"] }
-adk-website = "3.0.0"
-awp-types = "3.0.0"
+adk-awp = { version = "3.1.0", features = ["signing"] }
+adk-core = "3.1.0"
+adk-payments = { version = "3.1.0", features = ["ap2"] }
+adk-server = { version = "3.1.0", features = ["awp"] }
+adk-website = "3.1.0"
+awp-types = "3.1.0"
 async-trait = "0.1"
 serde_json = "1"
 tracing = "0.1"

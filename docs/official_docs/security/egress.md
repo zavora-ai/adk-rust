@@ -15,7 +15,7 @@ workspace.
 
 ```toml
 [dependencies]
-adk-core = { version = "3.0.0", features = ["egress-client"] }
+adk-core = { version = "3.1.0", features = ["egress-client"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

@@ -17,8 +17,8 @@ A Retry & Reflect plugin for ADK-Rust that intercepts tool call failures and inj
 
 ```toml
 [dependencies]
-adk-retry-reflect = "3.0.0"
-adk-agent = { version = "3.0.0", features = ["enhanced-plugins"] }
+adk-retry-reflect = "3.1.0"
+adk-agent = { version = "3.1.0", features = ["enhanced-plugins"] }
 ```
 
 ## Features

@@ -18,8 +18,8 @@ SDK types directly follows the SDK's own 3.0 migration notes.
 
 ```toml
 [dependencies]
-adk-acp = "3.0.0"                                       # client
-# adk-acp = { version = "3.0.0", features = ["server"] } # also expose an agent
+adk-acp = "3.1.0"                                       # client
+# adk-acp = { version = "3.1.0", features = ["server"] } # also expose an agent
 ```
 
 `adk-rust` re-exports `adk_acp` as `adk_rust::acp` with its `acp` feature, which does not

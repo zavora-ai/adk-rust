@@ -16,7 +16,7 @@ Guardrails validate and transform agent inputs and outputs to ensure safety, com
 
 ```toml
 [dependencies]
-adk-guardrail = "3.0.0"
+adk-guardrail = "3.1.0"
 ```
 
 | Feature | Default | Enables |

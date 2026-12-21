@@ -18,8 +18,8 @@ sending it, answers every question in request order, and meters the call under t
 
 ```toml
 [dependencies]
-adk-core = "3.0.0"
-adk-model = { version = "3.0.0", features = ["systemone"] }
+adk-core = "3.1.0"
+adk-model = { version = "3.1.0", features = ["systemone"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -28,7 +28,7 @@ backends are under `adk_rust::model`:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["decisions"] }
+adk-rust = { version = "3.1.0", features = ["decisions"] }
 ```
 
 ## System One

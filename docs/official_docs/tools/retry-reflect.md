@@ -18,9 +18,9 @@ The plugin never re-runs the tool itself. The model reads the reflection and dec
 
 ```toml
 [dependencies]
-adk-retry-reflect = "3.0.0"
-adk-agent = { version = "3.0.0", features = ["enhanced-plugins"] }
-adk-plugin = "3.0.0"
+adk-retry-reflect = "3.1.0"
+adk-agent = { version = "3.1.0", features = ["enhanced-plugins"] }
+adk-plugin = "3.1.0"
 ```
 
 The umbrella crate does not re-export `adk-retry-reflect`; its `plugin` feature enables `adk-agent`'s `enhanced-plugins`, which `LlmAgentBuilder::enhanced_plugin` needs.

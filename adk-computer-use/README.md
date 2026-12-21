@@ -67,8 +67,8 @@ by wrapping every action in the same fixed, predictable control flow:
 
 ```toml
 [dependencies]
-adk-computer-use = "3.0.0"
-adk-graph = "3.0.0"
+adk-computer-use = "3.1.0"
+adk-graph = "3.1.0"
 ```
 
 Or use the meta-crate, where the `computer-use` feature (included in `standard`) exposes it as
@@ -76,7 +76,7 @@ Or use the meta-crate, where the `computer-use` feature (included in `standard`)
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["computer-use"] }
+adk-rust = { version = "3.1.0", features = ["computer-use"] }
 ```
 
 | Feature | Adds |

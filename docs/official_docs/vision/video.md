@@ -20,7 +20,7 @@ session holds ([Governed vision tools](governed-tools.md#vision_video)).
 
 ```toml
 [dependencies]
-adk-vision = { version = "3.0.0", features = ["track", "cloud", "gemini-video", "sam", "analyst"] }
+adk-vision = { version = "3.1.0", features = ["track", "cloud", "gemini-video", "sam", "analyst"] }
 ```
 
 ## Tracking Across Frames

@@ -93,9 +93,9 @@ which sends `session.close` and stops a session still open ten seconds later.
 
 ```toml
 [dependencies]
-adk-realtime = { version = "3.0.0", features = ["openai-sip"] }
-adk-runner = "3.0.0"
-adk-core = "3.0.0"
+adk-realtime = { version = "3.1.0", features = ["openai-sip"] }
+adk-runner = "3.1.0"
+adk-core = "3.1.0"
 ```
 
 ### Setup
@@ -229,7 +229,7 @@ has both; see [OpenAI GPT-Live SIP](#openai-gpt-live-sip).
 
 ```toml
 [dependencies]
-adk-realtime = { version = "3.0.0", features = ["openai-live"] }
+adk-realtime = { version = "3.1.0", features = ["openai-live"] }
 serde_json = "1"
 tracing = "0.1"
 ```
@@ -323,7 +323,7 @@ within a bounded `RecoveryPolicy`:
 
 ```toml
 [dependencies]
-adk-realtime = { version = "3.0.0", features = ["openai-live", "recovery"] }
+adk-realtime = { version = "3.1.0", features = ["openai-live", "recovery"] }
 tracing = "0.1"
 ```
 
@@ -368,8 +368,8 @@ manual. See [Session recovery](recovery.md).
 
 ```toml
 [dependencies]
-adk-realtime = { version = "3.0.0", features = ["livekit-sip", "integration"] }
-adk-core = "3.0.0"
+adk-realtime = { version = "3.1.0", features = ["livekit-sip", "integration"] }
+adk-core = "3.1.0"
 ```
 
 `livekit-sip` uses LiveKit's server API only (`livekit-api`), not the WebRTC stack; add

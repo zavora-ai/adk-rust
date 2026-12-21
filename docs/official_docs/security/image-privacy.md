@@ -10,7 +10,7 @@ refuses or cannot redact never leaves (spec 3.7 §7.8, §9, §13 Q1 revised 2026
 
 ```toml
 [dependencies]
-adk-vision = { version = "3.0.0", features = ["guardrail"] }
+adk-vision = { version = "3.1.0", features = ["guardrail"] }
 ```
 
 ## The Opt-Ins

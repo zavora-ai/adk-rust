@@ -199,7 +199,7 @@ work or when a turn copies the history more often than it did.
 
 ```toml
 [dependencies]
-adk-bench = "3.0.0"
+adk-bench = "3.1.0"
 ```
 
 ```rust

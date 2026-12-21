@@ -8,7 +8,7 @@ their privacy step, for 30 days by default. It implements spec 3.7 §7.9 and §7
 
 ```toml
 [dependencies]
-adk-vision = { version = "3.0.0", features = ["stream", "rtsp", "ffmpeg", "device"] }
+adk-vision = { version = "3.1.0", features = ["stream", "rtsp", "ffmpeg", "device"] }
 ```
 
 ## Sources

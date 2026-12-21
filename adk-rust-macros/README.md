@@ -24,7 +24,7 @@ The generated code refers to `adk_tool`, so `#[tool]` needs `adk-tool` beside it
 
 ```toml
 [dependencies]
-adk-tool = "3.0.0"
+adk-tool = "3.1.0"
 schemars = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -217,8 +217,8 @@ Validation uses the schema before this reduction, so a model may still send `nul
 
 ```toml
 [dependencies]
-adk-graph = { version = "3.0.0", features = ["functional"] }
-adk-rust-macros = "3.0.0"
+adk-graph = { version = "3.1.0", features = ["functional"] }
+adk-rust-macros = "3.1.0"
 serde_json = "1.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```

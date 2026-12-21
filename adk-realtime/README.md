@@ -88,7 +88,7 @@ closes the socket with 1007 on a blocking declaration.
 
 ```toml
 [dependencies]
-adk-realtime = { version = "3.0.0", features = ["openai"] }
+adk-realtime = { version = "3.1.0", features = ["openai"] }
 ```
 
 ### Low-level session
@@ -158,7 +158,7 @@ share a name.
 ### Gemini Live
 
 ```toml
-adk-realtime = { version = "3.0.0", features = ["gemini"] }
+adk-realtime = { version = "3.1.0", features = ["gemini"] }
 ```
 
 ```rust
@@ -185,7 +185,7 @@ Gemini Live takes 16 kHz mono PCM16 input and returns 24 kHz mono PCM16 output.
 ### Vertex AI Live
 
 ```toml
-adk-realtime = { version = "3.0.0", features = ["vertex-live"] }
+adk-realtime = { version = "3.1.0", features = ["vertex-live"] }
 ```
 
 ```rust
@@ -210,7 +210,7 @@ yourself, and `gemini::build_vertex_live_url(region, project_id)` returns the en
 ### OpenAI WebRTC
 
 ```toml
-adk-realtime = { version = "3.0.0", features = ["openai-webrtc"] }
+adk-realtime = { version = "3.1.0", features = ["openai-webrtc"] }
 ```
 
 ```rust
@@ -234,7 +234,7 @@ installed. With cmake 4.0 or later, set `CMAKE_POLICY_VERSION_MINIMUM=3.5`.
 ### LiveKit bridge
 
 ```toml
-adk-realtime = { version = "3.0.0", features = ["livekit", "openai"] }
+adk-realtime = { version = "3.1.0", features = ["livekit", "openai"] }
 ```
 
 `LiveKitRoomBuilder` is a typestate builder: `connect()` is available once `identity` is set.
@@ -272,7 +272,7 @@ track into a `RealtimeRunner`; `bridge_gemini_input` does the same at Gemini's 1
 ### Muse Realtime Voice
 
 ```toml
-adk-realtime = { version = "3.0.0", features = ["muse-voice"] }
+adk-realtime = { version = "3.1.0", features = ["muse-voice"] }
 ```
 
 Muse Realtime Voice (`muse`) carries a whole voice conversation over one WebSocket: PCM16 at

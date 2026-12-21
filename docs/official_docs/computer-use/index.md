@@ -21,7 +21,7 @@ governed tool call over a `ComputerActuator` you supply; see
 
 ```toml
 [dependencies]
-adk-computer-use = "3.0.0"
+adk-computer-use = "3.1.0"
 ```
 
 The umbrella crate's `computer-use` feature, included in `standard`, re-exports it as

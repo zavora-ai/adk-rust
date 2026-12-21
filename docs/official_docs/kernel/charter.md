@@ -8,7 +8,7 @@ and holds the site to it.
 
 ```toml
 [dependencies]
-adk-kernel = { version = "3.0.0", features = ["charter"] }
+adk-kernel = { version = "3.1.0", features = ["charter"] }
 ```
 
 | Part | Type | Invariant |
@@ -71,7 +71,7 @@ async fn main() -> adk_kernel::Result<()> {
 ```
 
 The fixtures come from the `conformance` feature:
-`adk-kernel = { version = "3.0.0", features = ["charter", "conformance"] }`.
+`adk-kernel = { version = "3.1.0", features = ["charter", "conformance"] }`.
 
 ## The KPI tracker
 

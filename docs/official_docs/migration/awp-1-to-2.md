@@ -55,8 +55,8 @@ policies need a URL and a version before the public terms can name them.
 
 ```toml
 [dependencies]
-adk-awp = "3.0.0"
-awp-types = "3.0.0"
+adk-awp = "3.1.0"
+awp-types = "3.1.0"
 uuid = "1"
 ```
 
@@ -101,7 +101,7 @@ Build `adk-awp` without default features once no client needs the 1.x routes:
 
 ```toml
 [dependencies]
-adk-awp = { version = "3.0.0", default-features = false, features = ["signing"] }
+adk-awp = { version = "3.1.0", default-features = false, features = ["signing"] }
 ```
 
 ## AWP 1.x reference

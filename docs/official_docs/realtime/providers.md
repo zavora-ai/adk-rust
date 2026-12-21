@@ -84,7 +84,7 @@ With the umbrella crate, enable `openai-live` (Experimental, in no tier):
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["openai-live"] }
+adk-rust = { version = "3.1.0", features = ["openai-live"] }
 ```
 
 | Piece | What it does |
@@ -294,7 +294,7 @@ With the umbrella crate, enable `muse-voice` (Experimental, in no tier):
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["muse-voice"] }
+adk-rust = { version = "3.1.0", features = ["muse-voice"] }
 ```
 
 | Piece | What it does |
@@ -489,7 +489,7 @@ through the same governed path.
 
 ```toml
 [dependencies]
-adk-realtime = { version = "3.0.0", features = ["gemini-interactions"] }
+adk-realtime = { version = "3.1.0", features = ["gemini-interactions"] }
 ```
 
 With the umbrella crate, enable `gemini-live-interactions` (Experimental, in no tier).
@@ -660,7 +660,7 @@ feature, which records the first 300 bytes:
 
 ```toml
 [dependencies]
-adk-realtime = { version = "3.0.0", features = ["openai", "record-payloads"] }
+adk-realtime = { version = "3.1.0", features = ["openai", "record-payloads"] }
 ```
 
 The feature is off by default; enabling it is a deliberate choice per build, since schema

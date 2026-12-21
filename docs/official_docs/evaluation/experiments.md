@@ -16,7 +16,7 @@ sequential test.
 
 ```toml
 [dependencies]
-adk-eval = { version = "3.0.0", features = ["experiments"] }
+adk-eval = { version = "3.1.0", features = ["experiments"] }
 ```
 
 The feature adds one dependency, `libm`, for the normal distribution in the Bayesian

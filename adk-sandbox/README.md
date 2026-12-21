@@ -15,17 +15,17 @@ Isolated code execution runtime for [ADK-Rust](https://github.com/zavora-ai/adk-
 
 ```toml
 [dependencies]
-adk-sandbox = "3.0.0"
+adk-sandbox = "3.1.0"
 
 # Or, with OS-level enforcement and the WASM backend:
-# adk-sandbox = { version = "3.0.0", features = ["sandbox-native", "wasm"] }
+# adk-sandbox = { version = "3.1.0", features = ["sandbox-native", "wasm"] }
 ```
 
 Or use the meta-crate, where the `sandbox` feature (included in `full`) re-exports it:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["sandbox"] }
+adk-rust = { version = "3.1.0", features = ["sandbox"] }
 ```
 
 ## Feature Flags

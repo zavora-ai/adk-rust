@@ -142,10 +142,10 @@ sso.check_token(token, &Permission::tool("search")).await?;
 
 ```toml
 [dependencies]
-adk-auth = "3.0.0"
+adk-auth = "3.1.0"
 
 # For SSO/OAuth support
-adk-auth = { version = "3.0.0", features = ["sso"] }
+adk-auth = { version = "3.1.0", features = ["sso"] }
 ```
 
 ## Core Components

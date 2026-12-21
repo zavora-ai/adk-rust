@@ -23,14 +23,14 @@ construction.
 
 ```toml
 [dependencies]
-adk-tool = { version = "3.0.0", features = ["code-embedded-python"] }
+adk-tool = { version = "3.1.0", features = ["code-embedded-python"] }
 ```
 
 Or through the umbrella crate:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["minimal", "code-embedded-python"] }
+adk-rust = { version = "3.1.0", features = ["minimal", "code-embedded-python"] }
 ```
 
 ## One-shot vs. REPL

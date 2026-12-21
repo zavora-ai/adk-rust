@@ -21,7 +21,7 @@ The project depends on `adk-rust` alone:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", default-features = false, features = ["minimal", "harness", "vision-local", "artifacts", "cli", "anthropic"] }
+adk-rust = { version = "3.1.0", default-features = false, features = ["minimal", "harness", "vision-local", "artifacts", "cli", "anthropic"] }
 ```
 
 | Feature | What it brings |

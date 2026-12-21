@@ -65,17 +65,17 @@ Choose only the features you need:
 
 ```toml
 [dependencies]
-adk-payments = { version = "3.0.0", features = ["acp"] }
+adk-payments = { version = "3.1.0", features = ["acp"] }
 ```
 
 ```toml
 [dependencies]
-adk-payments = { version = "3.0.0", features = ["ap2", "ap2-a2a", "ap2-mcp"] }
+adk-payments = { version = "3.1.0", features = ["ap2", "ap2-a2a", "ap2-mcp"] }
 ```
 
 ```toml
 [dependencies]
-adk-payments = { version = "3.0.0", features = ["acp", "acp-experimental", "ap2"] }
+adk-payments = { version = "3.1.0", features = ["acp", "acp-experimental", "ap2"] }
 ```
 
 Or use the meta-crate, where the `payments` feature (in `enterprise` and `full`) re-exports the
@@ -84,7 +84,7 @@ crate as `adk_rust::payment` with its default features; enable the protocol feat
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["payments"] }
+adk-rust = { version = "3.1.0", features = ["payments"] }
 ```
 
 ## Core Concepts

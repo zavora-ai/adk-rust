@@ -1,6 +1,6 @@
 # ADK-Rust Roadmap
 
-> **Last updated:** November 2026
+> **Last updated:** December 2026
 >
 > ADK-Rust aims to become the best Rust-native platform for building, orchestrating, and deploying production AI agents across cloud, edge, enterprise, and emerging spatial environments.
 
@@ -29,7 +29,21 @@ By the end of 2026, an AI Agent built with ADK-Rust will have:
 
 ---
 
-## 3.0.0 — Current
+## 3.1.0 — Current
+
+What 3.1.0 adds to 3.0.0; [What's new in 3.1](docs/official_docs/whats-new-3.1.md) has the
+guide for each row.
+
+| Capability | Crates | Feature | Status |
+|-----------|--------|---------|--------|
+| Decision models: typed decision turns, the decision gate, decision nodes and agents, calibration | `adk-core`, `adk-model`, `adk-gemini`, `adk-agent`, `adk-graph`, `adk-eval` | every tier; `decisions` in `full` | ✅ |
+| Receipts, rate cards, hierarchical budget ledgers, exactly-once model turns | `adk-core`, `adk-runner`, `adk-model`, `adk-session` | every tier | ✅ |
+| Provider-neutral request options and capability rows | `adk-core`, `adk-model` | every tier | ✅ |
+| Effect classes, standing grants, resource lanes, tool-declared confirmation, post-condition checks | `adk-core`, `adk-agent`, `adk-runner`, `adk-tool` | every tier | ✅ |
+| GPT-Live 1.2, Muse Realtime Voice, Gemini Live Interactions, session recovery | `adk-realtime` | `openai-live`, `muse-voice`, `gemini-live-interactions`, `realtime-recovery` | 🚧 Experimental |
+| Steering a running turn, programmatic tool calling (spec 3.8) | `adk-runner`, `adk-agent` | — | 🔮 Designed; not in 3.1.0 |
+
+## 3.0.0
 
 What 3.0.0 ships; [What's new in 3.0](docs/official_docs/whats-new-3.0.md) has
 the guide for each row.

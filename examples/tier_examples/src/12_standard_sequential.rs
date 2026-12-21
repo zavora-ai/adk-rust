@@ -5,7 +5,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! adk-rust = { version = "3.0.0", features = ["standard"] }
+//! adk-rust = { version = "3.1.0", features = ["standard"] }
 //! ```
 
 use adk_rust::prelude::*;

@@ -16,8 +16,8 @@ providers in the chain:
 
 ```toml
 [dependencies]
-adk-agent = "3.0.0"
-adk-model = { version = "3.0.0", features = ["anthropic", "gemini"] }
+adk-agent = "3.1.0"
+adk-model = { version = "3.1.0", features = ["anthropic", "gemini"] }
 ```
 
 ## Usage

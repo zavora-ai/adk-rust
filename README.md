@@ -13,20 +13,17 @@ A Rust framework for building AI agents, including agents that work on their own
 you set. Model-agnostic, type-safe and async, across 51 publishable crates for agent
 orchestration.
 
-> **v3.0.0 Released!** This major release carries breaking API changes: tool calls run
-> through one governed path, the server binds `127.0.0.1` and refuses unlisted hosts and
-> origins by default, and run budgets, durable runs, approvals, and audit records join the
-> runtime, with the harness, the agent kernel and agent surfaces on top; see the
-> [migration guide](docs/official_docs/migration/2.x-to-3.0.md) and the
-> [CHANGELOG](CHANGELOG.md). All 51 crates are available on
-> [crates.io](https://crates.io/crates/adk-rust/3.0.0); `adk-harness`, `adk-kernel`,
-> `adk-surface`, `adk-site`, `adk-drivers`, `adk-website`, `adk-vision`, and
-> `adk-vision-sam-codec` are new in 3.0.0.
+> **v3.1.0 Released!** This minor release adds decision models, a receipt for every metered
+> model call, provider-neutral request options, and GPT-Live, Muse Realtime Voice and Gemini
+> Live Interactions in `adk-realtime`, and moves every default to a current-generation model;
+> a 3.0 project compiles unchanged. See [What's new in
+> 3.1](docs/official_docs/whats-new-3.1.md) and the [CHANGELOG](CHANGELOG.md). All 51 crates
+> are available on [crates.io](https://crates.io/crates/adk-rust/3.1.0).
 >
 > **Milestone:** ADK-Rust crossed **1M total crates.io downloads** across the workspace
 > crates on November 26, 2026.
 >
-> [What's new in 3.0](docs/official_docs/whats-new-3.0.md) lists every area the release adds.
+> [What's new in 3.0](docs/official_docs/whats-new-3.0.md) lists every area the 3.0 line adds.
 > Coming from 2.x: see the [2.x to 3.0 migration guide](docs/official_docs/migration/2.x-to-3.0.md)
 > and the [CHANGELOG](CHANGELOG.md). Coming from 1.x: start with the
 > [1.0 to 2.0 guide](docs/official_docs/migration/1.0-to-2.0.md).
@@ -86,8 +83,8 @@ generated files and the console-only alternative.
 
 ```toml
 [dependencies]
-adk-rust = "3.0.0"                                        # Gemini, agents, runner, sessions
-# adk-rust = { version = "3.0.0", features = ["standard"] }  # + server, auth, graph, eval
+adk-rust = "3.1.0"                                        # Gemini, agents, runner, sessions
+# adk-rust = { version = "3.1.0", features = ["standard"] }  # + server, auth, graph, eval
 tokio = { version = "1", features = ["full"] }            # #[tokio::main] in the example below
 dotenvy = "0.15"                                          # loads .env
 ```
@@ -197,7 +194,9 @@ lives in [adk-playground](https://github.com/zavora-ai/adk-playground).
 | Graph workflows — checkpoints, durable resume, human-in-the-loop, subgraphs | [graph-agents](docs/official_docs/agents/graph-agents.md) | `graph_subgraph_claims` |
 | The harness — a governed coding agent: modes, approvals remembered per user, a sandboxed shell, team members, plan graphs and durable goals | [harness](docs/official_docs/harness/index.md) | [`examples/harness_openai`](examples/harness_openai), [`examples/harness_anthropic`](examples/harness_anthropic) |
 | Coding agents — read, edit and run code in a confined workspace | [coding-agent](docs/official_docs/coding-agent/index.md) | `coding_goal` |
-| Realtime voice and video — OpenAI Realtime, Gemini Live, Vertex, LiveKit, WebRTC | [realtime](docs/official_docs/agents/realtime-agents.md) | `realtime_voice` |
+| Realtime voice and video — OpenAI Realtime and GPT-Live, Gemini Live, Muse Realtime Voice, Vertex, LiveKit, WebRTC, session recovery | [realtime](docs/official_docs/agents/realtime-agents.md) | `realtime_voice` |
+| Decision models — typed answers to bounded questions, a decision gate on tool calls, decision nodes and agents, calibration | [decision models](docs/official_docs/core/core.md#decision-models) | — |
+| Receipts and budgets — a receipt per metered model call, rate cards, budget ledgers across processes | [spend ledger](docs/official_docs/security/spend-ledger.md#receipts) | — |
 | Governed computer use — approval interrupts bound to a digest | [computer-use](docs/official_docs/computer-use/index.md) | — |
 | RAG — chunking, embeddings, vector search on five vector stores, Vertex AI RAG Engine retrieval | [rag](docs/official_docs/tools/rag.md) | — |
 | Memory — semantic search, project isolation, a bi-temporal knowledge graph | [memory](docs/official_docs/tools/memory-tools.md) | [`examples/skill_memory_improvements`](examples/skill_memory_improvements) |
@@ -337,7 +336,7 @@ crate's tier and lists the features that carry a lower one.
 | `adk-kernel` | Agent kernel (Beta) | Resident supervisor with a process table, wake sources (cron, file, webhook, queue, approval), an event bus, freeze across replicas, and a control plane; stores in memory and on SQLite, PostgreSQL, Redis, MongoDB, Firestore, and Neo4j |
 | `adk-surface` | Agent surfaces (Beta) | `SurfaceEngine` turns sessions, decisions, and activity into plain words for every surface; the web home and its HTTP API (`web`), agent-drawn forms and tables (`genui`), and the workflow observer |
 | `adk-cli` | Run and inspect agents from a terminal | `adk-rust` binary: interactive REPL, web server, coding agent (`code`/`goal`/`ultracode`), skills, graph checkpoint inspection, signed audit log verification; embeddable `Launcher` |
-| `adk-realtime` | Real-time voice & multimodal agents | OpenAI Realtime + Gemini Live, bidirectional audio, video frames, VAD, affective dialogue, server-side tools via `IntegratedRealtimeRunner` |
+| `adk-realtime` | Real-time voice & multimodal agents | OpenAI Realtime and GPT-Live, Gemini Live, Muse Realtime Voice, bidirectional audio, video frames, VAD, affective dialogue, server-side tools via `IntegratedRealtimeRunner` |
 | `adk-graph` | Graph-based workflows | LangGraph-style orchestration, state reducers, checkpointing (memory, SQLite, delta), durable resume, human-in-the-loop interrupts, subgraphs, `with_goto` routing, per-node retry and timeouts, time travel |
 | `adk-browser` | Browser automation | WebDriver tools for navigation, forms, screenshots, and PDF generation, with private-network and upload confinement |
 | `adk-computer-use` | Governed desktop automation (Beta) | Deterministic graph over `computer-use-mcp`: parallel observation, digest-bound approval interrupts, single-executor mutation, verification; wire contracts + tamper-evident evaluation receipts |
@@ -433,7 +432,7 @@ act. One million downloads across the crates.
 
 - **From v1 to v3** — an agent that runs a test, an agent given the goal of fixing
   it, and an agent a failed build wakes
-- **Install from crates.io** — `cargo add adk-rust@3.0.0`, then `cargo adk` and the
+- **Install from crates.io** — `cargo add adk-rust@3.1.0`, then `cargo adk` and the
   `adk-rust` CLI
 - **The Harness And The Kernel** — goals with a check you control, wake-ups, budgets,
   and a job that waits for approval without calling the model
@@ -549,7 +548,7 @@ per-platform tool matrix and the CI cost tiers.
 
 ## Project
 
-- [ROADMAP.md](ROADMAP.md) — **v3.0.0** (current). Longer-term direction and
+- [ROADMAP.md](ROADMAP.md) — **v3.1.0** (current). Longer-term direction and
   why both orchestration APIs are supported
 - [CHANGELOG.md](CHANGELOG.md) — every release
 - [CONTRIBUTORS.md](CONTRIBUTORS.md) — the people who built this

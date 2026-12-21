@@ -9,7 +9,7 @@ the runtime.
 
 ```toml
 [dependencies]
-adk-vision = { version = "3.0.0", features = ["cloud", "nim", "sam"] }
+adk-vision = { version = "3.1.0", features = ["cloud", "nim", "sam"] }
 ```
 
 | Feature | Backend | Trait | Answers in |

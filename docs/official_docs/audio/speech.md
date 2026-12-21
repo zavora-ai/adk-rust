@@ -18,7 +18,7 @@ returns the same `AudioFrame`: 16-bit little-endian PCM with its sample rate and
 
 ```toml
 [dependencies]
-adk-audio = "3.0.0"
+adk-audio = "3.1.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -27,7 +27,7 @@ opt-in:
 
 ```toml
 [dependencies]
-adk-audio = { version = "3.0.0", features = ["whisper-onnx", "chatterbox"] }
+adk-audio = { version = "3.1.0", features = ["whisper-onnx", "chatterbox"] }
 ```
 
 | Feature | Adds |
@@ -55,7 +55,7 @@ Through the umbrella crate, `audio` enables `adk-audio` with its defaults; `audi
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["audio", "audio-onnx"] }
+adk-rust = { version = "3.1.0", features = ["audio", "audio-onnx"] }
 ```
 
 ## The traits

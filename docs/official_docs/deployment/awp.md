@@ -64,7 +64,7 @@ schemas are committed in `awp-types/schemas/2.0/`.
 
 ```toml
 [dependencies]
-awp-types = { version = "3.0.0", features = ["json-schema"] }
+awp-types = { version = "3.1.0", features = ["json-schema"] }
 ```
 
 ## Crates and features
@@ -121,8 +121,8 @@ here uploads nothing.
 
 ```toml
 [dependencies]
-adk-awp = { version = "3.0.0", features = ["signing"] }
-awp-types = "3.0.0"
+adk-awp = { version = "3.1.0", features = ["signing"] }
+awp-types = "3.1.0"
 uuid = "1"
 ```
 
@@ -215,7 +215,7 @@ Policy.
 
 ```toml
 [dependencies]
-adk-awp = { version = "3.0.0", features = ["verify"] }
+adk-awp = { version = "3.1.0", features = ["verify"] }
 ```
 
 ```rust

@@ -11,7 +11,7 @@ let a `RecoverySupervisor` resume the same provider session and carry on.
 
 ```toml
 [dependencies]
-adk-realtime = { version = "3.0.0", features = ["gemini", "recovery"] }
+adk-realtime = { version = "3.1.0", features = ["gemini", "recovery"] }
 ```
 
 ```rust

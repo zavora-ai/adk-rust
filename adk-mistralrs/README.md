@@ -17,7 +17,7 @@ Llama 4, GPT-OSS, and the other architectures listed under [Supported models](#s
 
 ```toml
 [dependencies]
-adk-mistralrs = "3.0.0"
+adk-mistralrs = "3.1.0"
 ```
 
 The `adk-rust` umbrella re-exports the crate as `adk_rust::mistralrs` under its `mistralrs`
@@ -25,7 +25,7 @@ feature, which no tier enables because of the build weight:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["mistralrs"] }
+adk-rust = { version = "3.1.0", features = ["mistralrs"] }
 ```
 
 ### Feature flags
@@ -48,10 +48,10 @@ No feature is enabled by default, so the default build runs on the CPU.
 
 ```toml
 # macOS with Metal
-adk-mistralrs = { version = "3.0.0", features = ["metal"] }
+adk-mistralrs = { version = "3.1.0", features = ["metal"] }
 
 # NVIDIA GPU with CUDA
-adk-mistralrs = { version = "3.0.0", features = ["cuda"] }
+adk-mistralrs = { version = "3.1.0", features = ["cuda"] }
 ```
 
 ## Features

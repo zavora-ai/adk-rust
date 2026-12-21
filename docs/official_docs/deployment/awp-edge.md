@@ -22,12 +22,12 @@ agent. It has no owner route: the owner's control plane is the kernel's.
 
 ```toml
 [dependencies]
-adk-server = { version = "3.0.0", features = ["awp"] }
-adk-awp = { version = "3.0.0", features = ["signing"] }
-adk-auth = { version = "3.0.0", features = ["web-bot-auth"] }
-adk-core = "3.0.0"
-adk-session = "3.0.0"
-awp-types = "3.0.0"
+adk-server = { version = "3.1.0", features = ["awp"] }
+adk-awp = { version = "3.1.0", features = ["signing"] }
+adk-auth = { version = "3.1.0", features = ["web-bot-auth"] }
+adk-core = "3.1.0"
+adk-session = "3.1.0"
+awp-types = "3.1.0"
 async-trait = "0.1"
 axum = "0.8"
 serde_json = "1"

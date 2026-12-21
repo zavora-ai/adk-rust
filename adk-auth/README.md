@@ -26,22 +26,22 @@ Access control and authentication for Rust Agent Development Kit (ADK-Rust).
 
 ```toml
 [dependencies]
-adk-auth = "3.0.0"
+adk-auth = "3.1.0"
 
 # With SSO/JWT validation
-adk-auth = { version = "3.0.0", features = ["sso"] }
+adk-auth = { version = "3.1.0", features = ["sso"] }
 
 # With auth bridge for adk-server identity flow (implies sso)
-adk-auth = { version = "3.0.0", features = ["auth-bridge"] }
+adk-auth = { version = "3.1.0", features = ["auth-bridge"] }
 
 # With the signed, Merkle-hashed audit log
-adk-auth = { version = "3.0.0", features = ["signed-audit"] }
+adk-auth = { version = "3.1.0", features = ["signed-audit"] }
 
 # With Web Bot Auth request signatures
-adk-auth = { version = "3.0.0", features = ["web-bot-auth"] }
+adk-auth = { version = "3.1.0", features = ["web-bot-auth"] }
 
 # With agent identity federation: AWS, Google Cloud and Microsoft Entra (implies sso)
-adk-auth = { version = "3.0.0", features = ["agent-federation"] }
+adk-auth = { version = "3.1.0", features = ["agent-federation"] }
 ```
 
 ## Features

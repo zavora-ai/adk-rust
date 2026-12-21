@@ -18,7 +18,7 @@ refused only when you opt in to that restriction. It implements
 
 ```toml
 [dependencies]
-adk-vision = { version = "3.0.0", features = ["fetch"] }
+adk-vision = { version = "3.1.0", features = ["fetch"] }
 ```
 
 ## Concepts

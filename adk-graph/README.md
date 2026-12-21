@@ -67,10 +67,10 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-adk-graph = "3.0.0"
-adk-agent = "3.0.0"
-adk-model = "3.0.0"
-adk-core = "3.0.0"
+adk-graph = "3.1.0"
+adk-agent = "3.1.0"
+adk-model = "3.1.0"
+adk-core = "3.1.0"
 anyhow = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -824,8 +824,8 @@ The Functional API (feature: `functional`) provides a higher-level programming m
 
 ```toml
 [dependencies]
-adk-graph = { version = "3.0.0", features = ["functional"] }
-adk-rust-macros = "3.0.0"
+adk-graph = { version = "3.1.0", features = ["functional"] }
+adk-rust-macros = "3.1.0"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
