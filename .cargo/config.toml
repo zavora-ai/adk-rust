@@ -80,6 +80,9 @@ protocol = "sparse"
 WILD_INCREMENTAL = "1"
 # We do NOT set CARGO_INCREMENTAL = "0" here because sccache pre-commit 
 # checks often require it to be UNSET completely rather than set to 0.
+# Debug builds of the harness's plan, team and approval path nest past the 2 MiB a test
+# thread gets by default; tests run with the 8 MiB `adk-rust` gives its own threads.
+RUST_MIN_STACK = "8388608"
 
 [alias]
 # Repo task runner: `cargo xtask publish [--resume] [--dry-run]`.

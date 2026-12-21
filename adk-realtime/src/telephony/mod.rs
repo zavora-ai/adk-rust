@@ -461,6 +461,7 @@ pub struct CallFreezeGuard {
 
 impl CallFreezeGuard {
     /// A guard over `task`, aborted when the guard is dropped.
+    #[cfg(any(feature = "muse-voice", feature = "openai-live"))]
     pub(crate) fn new(task: tokio::task::JoinHandle<()>) -> Self {
         Self { task }
     }
