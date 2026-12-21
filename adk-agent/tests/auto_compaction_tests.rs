@@ -721,9 +721,10 @@ async fn a_summary_started_at_the_end_of_a_turn_opens_the_next_turn() {
     let first = run(&runner, "read the record", None).await;
     assert_eq!(errors(&first), Vec::<String>::new());
     assert_eq!(compactions(&first), 0, "the first turn did not wait for a summary");
-    assert_eq!(model.native_requests().len(), 1, "a summary started during the first turn");
-    // The person takes a moment to reply; the summary is ready by then.
+    // The person takes a moment to reply; the summary is ready by then. The first turn can end
+    // before the summary's task first runs, so its request is counted after the pause.
     tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(model.native_requests().len(), 1, "a summary started during the first turn");
     let before = model.requests().len();
     let second = run(&runner, "and the summary?", None).await;
 
