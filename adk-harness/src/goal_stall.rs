@@ -70,6 +70,22 @@ pub(crate) fn unchanged<'a>(window: impl IntoIterator<Item = &'a CheckResult>) -
     trending == 0 || 2 * trending < first.durations.len()
 }
 
+/// Whether results with equal text come from something that goes on, such as a pod that starts:
+/// of the durations that changed, at least half rise from each result to the next. `runs` holds
+/// the durations of each result, oldest first, as many in each.
+///
+/// Any rise counts, not only [`TREND_STEP`]: after ten polls the time waited grows by less than
+/// a tenth. The durations of a failing test suite go up and down.
+pub(crate) fn elapsing(runs: &[&[f64]]) -> bool {
+    let (mut changed, mut rising) = (0, 0);
+    for index in 0..runs.first().map_or(0, |run| run.len()) {
+        let mut steps = runs.windows(2).map(|pair| (pair[0][index], pair[1][index]));
+        changed += usize::from(steps.clone().any(|(before, after)| before != after));
+        rising += usize::from(steps.all(|(before, after)| before < after));
+    }
+    rising > 0 && 2 * rising >= changed
+}
+
 /// `output` with what differs between two runs of an unchanged check replaced, and the
 /// durations it named in seconds.
 pub(crate) fn normalize(output: &str) -> (String, Vec<f64>) {
@@ -78,8 +94,10 @@ pub(crate) fn normalize(output: &str) -> (String, Vec<f64>) {
     static BARE: OnceLock<Regex> = OnceLock::new();
     let volatile = VOLATILE.get_or_init(|| {
         Regex::new(concat!(
-            // 2026-12-22, 2026-12-22T10:11:12.345Z, 10:11:12; not `main.rs:12:34`.
-            r"(?x)\b\d{4}-\d{2}-\d{2}(?:[T\x20]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|\x20?[+-]\d{2}:?\d{2})?)?\b",
+            // 2026-12-22, 2026-12-22T10:11:12.345Z, 10:11:12; not `main.rs:12:34`. A file name has
+            // `_` in the time: npm's log is `2026-12-22T10_11_12_345Z-debug-0.log`.
+            r"(?x)\b\d{4}-\d{2}-\d{2}",
+            r"(?:[T\x20]\d{2}[:_]\d{2}(?:[:_]\d{2}(?:[.,_]\d+)?)?(?:Z|\x20?[+-]\d{2}:?\d{2})?)?\b",
             r"|\b(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:[.,]\d+)?\b",
             // UUIDs and addresses.
             r"|\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b",
@@ -179,6 +197,11 @@ mod tests {
                 "thread 'tests::adds' (1180551) panicked at src/lib.rs:5:9:",
                 "thread 'tests::adds' (1181732) panicked at src/lib.rs:5:9:",
                 "thread 'tests::adds' (1190004) panicked at src/lib.rs:5:9:",
+            ],
+            [
+                "complete log: /root/.npm/_logs/2026-12-23T10_11_12_345Z-debug-0.log",
+                "complete log: /root/.npm/_logs/2026-12-23T10_12_40_001Z-debug-0.log",
+                "complete log: /root/.npm/_logs/2026-12-23T10_14_02_900Z-debug-0.log",
             ],
             ["no file /tmp/.tmpAb12Cd/a", "no file /tmp/.tmpZz98Yy/a", "no file /tmp/.tmpQq55Rr/a"],
             ["real 0m1.204s", "real 0m1.310s", "real 0m1.190s"],

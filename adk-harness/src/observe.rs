@@ -1001,24 +1001,47 @@ pub(crate) struct ObservedCall<'a> {
 impl LoopGuard {
     /// Analyzes the last `window` of `calls` with `adk-eval`'s `TraceAnalyzer`, each call
     /// named by its tool, canonical arguments and result, so a repeated pattern means calls
-    /// that found out nothing new, not merely the same tools: a poll that returns new output
-    /// is progress.
+    /// that found out nothing new, not merely the same tools: a poll that returns new output,
+    /// or only a longer time waited, is progress.
     pub(crate) fn analyze(&self, calls: &[ObservedCall<'_>]) -> LoopFinding {
         let window = &calls[calls.len().saturating_sub(self.window.max(1))..];
         let names: Vec<String> = window
             .iter()
             .map(|call| adk_core::tool_call_fingerprint(call.name, call.args))
             .collect();
-        let records: Vec<ToolCallRecord> = window
+        let mut durations = vec![Vec::new(); window.len()];
+        // The positions of the calls that are equal but for the durations in their results.
+        let mut equal: HashMap<String, Vec<usize>> = HashMap::new();
+        for (at, (call, name)) in window.iter().zip(&names).enumerate() {
+            // A result tells apart only calls that are otherwise equal, and may be long.
+            let repeated = names.iter().filter(|other| *other == name).count() > 1;
+            let result = call
+                .result
+                .filter(|_| repeated)
+                .map(|result| result_key(result, &mut durations[at]))
+                .unwrap_or_default();
+            equal.entry(format!("{name}\u{1f}{result:x}")).or_default().push(at);
+        }
+        let mut records: Vec<ToolCallRecord> = window
             .iter()
-            .zip(&names)
-            .map(|(call, name)| {
-                // A result tells apart only calls that are otherwise equal, and may be long.
-                let repeated = names.iter().filter(|other| *other == name).count() > 1;
-                let result = call.result.filter(|_| repeated).map(result_key).unwrap_or_default();
-                ToolCallRecord { name: format!("{name}\u{1f}{result:x}"), args: call.args.clone() }
-            })
+            .map(|call| ToolCallRecord { name: String::new(), args: call.args.clone() })
             .collect();
+        for (name, group) in equal {
+            for &at in &group {
+                records[at].name.clone_from(&name);
+            }
+            // As many calls at a time as make a loop, so a wait that starts over is still one.
+            // Two calls cannot show a wait.
+            let span = group.len().min(self.max_identical_calls.max(3));
+            for calls in group.windows(span).filter(|calls| calls.len() > 2) {
+                let runs: Vec<&[f64]> = calls.iter().map(|&at| durations[at].as_slice()).collect();
+                if crate::goal_stall::elapsing(&runs) {
+                    for &at in calls {
+                        records[at].name = format!("{name}\u{1f}{at}");
+                    }
+                }
+            }
+        }
         let analysis = analyzer().analyze_tool_calls(&records);
         let identical = analysis
             .diagnostics
@@ -1045,12 +1068,14 @@ impl LoopGuard {
 }
 
 /// What equal calls are compared by: the result without what differs between two runs of an
-/// unchanged command.
-fn result_key(result: &FunctionResponseData) -> u64 {
+/// unchanged command. Its durations are added to `durations`; equal keys have as many.
+fn result_key(result: &FunctionResponseData, durations: &mut Vec<f64>) -> u64 {
     use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
     let mut hasher = DefaultHasher::new();
-    adk_core::tool_call_fingerprint(&result.name, &settled(&result.response)).hash(&mut hasher);
+    let response = settled(&result.response, false, durations);
+    adk_core::tool_call_fingerprint(&result.name, &response).hash(&mut hasher);
+    durations.len().hash(&mut hasher);
     for part in &result.inline_data {
         part.data.hash(&mut hasher);
     }
@@ -1061,17 +1086,44 @@ fn result_key(result: &FunctionResponseData) -> u64 {
 }
 
 /// `value` with the times, durations and ids in its text replaced, as a goal's checks are
-/// compared, and without the id a long output is kept under. Its numbers stay: a running
-/// command's `duration_ms` tells two polls of it apart.
-fn settled(value: &Value) -> Value {
+/// compared, and without the id a long output is kept under. What it leaves out as a duration
+/// is added to `durations`.
+///
+/// Numbers stay, except in a field named for a duration, such as `duration_ms`. That one stays
+/// too while the `status` beside or around it says `running`: it tells two polls apart.
+fn settled(value: &Value, running: bool, durations: &mut Vec<f64>) -> Value {
     match value {
-        Value::String(text) => Value::String(crate::goal_stall::normalize(text).0),
-        Value::Array(items) => items.iter().map(settled).collect(),
-        Value::Object(fields) => fields
-            .iter()
-            .filter(|(key, _)| *key != "output_id")
-            .map(|(key, value)| (key.clone(), settled(value)))
-            .collect(),
+        Value::String(text) => {
+            let (text, found) = crate::goal_stall::normalize(text);
+            durations.extend(found);
+            Value::String(text)
+        }
+        Value::Array(items) => items.iter().map(|item| settled(item, running, durations)).collect(),
+        Value::Object(fields) => {
+            let running = fields.get("status").and_then(Value::as_str).map_or(running, |status| {
+                ["running", "in_progress", "pending", "queued", "starting", "working"]
+                    .iter()
+                    .any(|unfinished| status.eq_ignore_ascii_case(unfinished))
+            });
+            fields
+                .iter()
+                .filter(|(key, _)| *key != "output_id")
+                .map(|(key, value)| {
+                    let name = key.to_ascii_lowercase();
+                    let timed = name.contains("duration")
+                        || name.contains("elapsed")
+                        || name.starts_with("took");
+                    let value = match value.as_f64() {
+                        Some(duration) if timed && !running => {
+                            durations.push(duration);
+                            json!("<duration>")
+                        }
+                        _ => settled(value, running, durations),
+                    };
+                    (key.clone(), value)
+                })
+                .collect()
+        }
         Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
     }
 }
@@ -1179,7 +1231,8 @@ impl RequestObserver for LoopGuardObserver {
         let reason = format!(
             "the loop guard stopped the turn: the same tool calls with the same results {} times \
              in a row, and {} redundant calls in the last {examined}; the session is now read-only \
-             until a person changes the mode",
+             until a person changes the mode. For a wait whose answer never changes, raise the \
+             limit: --loop-limit of `adk-rust goal` and `adk-rust up`",
             finding.identical, finding.redundant,
         );
         tracing::warn!(
@@ -1325,6 +1378,104 @@ mod tests {
             ("bash", json!({ "command": "cargo test" }), result)
         };
         assert_eq!(found(LoopGuard::default(), &[run(7), run(8), run(12)]).identical, 3);
+    }
+
+    /// The limit of `adk-rust goal` and `adk-rust up`.
+    const UNATTENDED: LoopGuard =
+        LoopGuard { window: 20, max_identical_calls: 5, max_redundant: usize::MAX };
+
+    /// A call of `bash` that returned `stdout`.
+    fn bash(command: &str, stdout: String) -> (&'static str, Value, Value) {
+        ("bash", json!({ "command": command }), json!({ "exit_code": 0, "stdout": stdout }))
+    }
+
+    /// A poll whose output shows only the time waited is not a loop, however long it takes.
+    #[test]
+    fn a_wait_that_shows_only_its_elapsed_time_is_not_a_loop() {
+        let clock = |seconds: usize| match (seconds / 60, seconds % 60) {
+            (0, seconds) => format!("{seconds}s"),
+            (minutes, seconds) => format!("{minutes}m{seconds}s"),
+        };
+        let kubectl = |n: usize| {
+            let (new, old) = (clock(12 + 33 * n), clock(140 + 33 * n));
+            let pods = format!("web-0 0/1 ContainerCreating 0 {new}\nweb-1 0/1 Pending 0 {old}\n");
+            bash("sleep 30 && kubectl get pods", pods)
+        };
+        let terraform = |n: usize| {
+            let line = format!("aws_db.main: Still creating... [{} elapsed]", clock(80 + 10 * n));
+            bash("sleep 10 && tail -n 1 apply.log", line)
+        };
+        // A job that gives its time as a number, under a state the guard does not know.
+        let job = |n: usize| {
+            let result = json!({ "state": "RUNNING", "elapsedSeconds": 30 * n });
+            ("job_status", json!({ "id": 7 }), result)
+        };
+        for limit in [3, 5] {
+            let guard = LoopGuard { max_identical_calls: limit, ..UNATTENDED };
+            for polls in 3..=12 {
+                let waits: [Vec<_>; 3] = [
+                    (0..polls).map(kubectl).collect(),
+                    (0..polls).map(terraform).collect(),
+                    (0..polls).map(job).collect(),
+                ];
+                for wait in waits {
+                    assert_eq!(found(guard, &wait).identical, 1, "{polls} polls: {wait:?}");
+                }
+            }
+        }
+
+        // The wait starts over once the agent replaced the pod.
+        let mut again: Vec<_> = (0..6).map(kubectl).collect();
+        again.push(bash("kubectl delete pod web-0 web-1", "deleted".into()));
+        again.extend((0..6).map(kubectl));
+        assert!(!UNATTENDED.is_loop(found(UNATTENDED, &again)));
+    }
+
+    /// An answer that never changes says nothing of a wait.
+    #[test]
+    fn a_job_that_answers_only_running_is_a_loop() {
+        let poll = ("job_status", json!({ "id": 7 }), json!({ "status": "running" }));
+        assert!(!UNATTENDED.is_loop(found(UNATTENDED, &[(); 4].map(|()| poll.clone()))));
+        assert!(UNATTENDED.is_loop(found(UNATTENDED, &[(); 5].map(|()| poll.clone()))));
+    }
+
+    /// Failures that differ only in the times they print are one failure.
+    #[test]
+    fn a_failure_that_prints_other_times_is_a_loop() {
+        let npm = |n: usize| {
+            let log = format!("_logs/2026-12-23T10_1{n}_12_34{n}Z-debug-0.log");
+            bash("npm ci", format!("npm error code E404\nnpm error A complete log is in {log}"))
+        };
+        // Forty tests whose times go up and down, one of them up at every run.
+        let suite = |n: usize| {
+            let tests = (0..40).map(|test| {
+                let millis = if test == 0 { 10 + n } else { 10 + (7 * test + 5 * n * n) % 23 };
+                format!("test case_{test} ... FAILED ({millis}ms)\n")
+            });
+            bash("npm test", tests.collect())
+        };
+        let single = |n: usize| {
+            let took = [53, 61, 48, 55, 50][n];
+            bash("cargo test", format!("test result: FAILED. 1 failed; finished in 0.{took}s"))
+        };
+        let numbers = |n: usize| {
+            let millis = [412, 398, 405, 401, 420][n];
+            let result = json!({
+                "status": "failed",
+                "steps": [{ "name": "build", "durationMs": millis }],
+                "duration_ms": millis + 3,
+                "took": millis,
+            });
+            ("run_pipeline", json!({ "id": 7 }), result)
+        };
+        for failures in [
+            (0..5).map(npm).collect::<Vec<_>>(),
+            (0..5).map(suite).collect(),
+            (0..5).map(single).collect(),
+            (0..5).map(numbers).collect(),
+        ] {
+            assert_eq!(found(UNATTENDED, &failures).identical, 5, "{failures:?}");
+        }
     }
 
     /// A sequence of any length counts by how often it was made, as one call does.

@@ -64,7 +64,8 @@ pub enum Pack {
 ///
 /// Two calls are the same when their tool, arguments and result are: a call that returns
 /// something new is progress. Times, durations and process ids in a result's text are not
-/// compared. A single call repeats from its second time on, a sequence from its third.
+/// compared, but three or more calls whose durations keep rising are a wait, which is progress
+/// too. A single call repeats from its second time on, a sequence from its third.
 ///
 /// # Example
 ///

@@ -161,11 +161,11 @@ fn a_goal_that_repeats_a_sequence_is_stopped_at_the_same_count() {
     let shown = text(&output);
     assert_eq!(output.status.code(), Some(1), "{shown}");
     assert_eq!(place.lines("count.txt"), 5, "{shown}");
-    assert!(shown.contains("loop"), "{shown}");
+    assert!(shown.contains("loop") && shown.contains("--loop-limit"), "{shown}");
 }
 
 /// The same call with a new result is progress: an agent that polls a command in the
-/// background, silent or not, is not stopped.
+/// background, silent or not, or waits for something that prints only its age, is not stopped.
 #[test]
 fn a_goal_that_polls_a_background_command_is_not_stopped() {
     let place = Place::new();
@@ -173,12 +173,13 @@ fn a_goal_that_polls_a_background_command_is_not_stopped() {
         r#"{"call": {"name": "bash", "args": {"command": "sleep 60", "run_in_background": true}}}"#;
     let poll = r#"{"call": {"name": "shell_output", "args": {"shell_id": "1"}}}"#;
     let count = r#"{"call": {"name": "bash", "args": {"command": "echo x >> count.txt; wc -l < count.txt"}}}"#;
-    let calls = [vec![start], vec![poll; 7], vec![count; 7]].concat().join(",");
+    let age = r#"{"call": {"name": "bash", "args": {"command": "echo x >> age.txt; echo web-0 Pending $((33 * $(wc -l < age.txt)))s"}}}"#;
+    let calls = [vec![start], vec![poll; 7], vec![count; 7], vec![age; 12]].concat().join(",");
     let script = format!("[{calls}, {{\"text\": \"Watched the build.\"}}]");
     let output = place.goal(UNTIL, Some(&script), &["--max-iters", "1"]);
     let shown = text(&output);
     assert_eq!(output.status.code(), Some(1), "{shown}");
-    assert_eq!(place.lines("count.txt"), 7, "{shown}");
+    assert_eq!((place.lines("count.txt"), place.lines("age.txt")), (7, 12), "{shown}");
     assert!(shown.contains("Watched the build.") && !shown.contains("loop"), "{shown}");
 }
 

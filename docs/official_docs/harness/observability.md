@@ -85,7 +85,11 @@ their results are:
 | Makes a sequence of calls again, with the same results; up to four calls for `--loop-limit` | From the third time |
 | Edits and tests again, with new edits | No |
 | Polls a command that still runs in the background | No |
+| Waits for something whose output shows an elapsed time, such as `45s` or `1m20s`, that is longer at every poll | No |
+| Waits for a job that answers only `running`, or whose elapsed time reads the same for several polls, such as `Up 3 minutes` | Yes; raise the limit for such work |
 | Runs a command that fails the same way, printing other times, durations or process ids | Yes |
+| Calls a tool that fails the same way, with another number in a field such as `duration_ms`, `elapsed_ms` or `took` | Yes |
+| Gets another request id, counter or timestamp in a number with an otherwise equal result | No; `--max-calls` limits such work |
 | Repeats a tool whose result never says what changed, such as a key press answered `ok` | Yes; raise the limit for such work |
 
 On a loop the guard:
