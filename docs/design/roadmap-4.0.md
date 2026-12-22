@@ -55,7 +55,7 @@ more reliable than absolute times.
 | Measure | Baseline | Target for 4.0 | Latest |
 |---------|----------|----------------|--------|
 | Framework CPU per tool step at step 1,000, no budget | 317–336 µs | Flat: at most twice the first step | Baseline |
-| The same with a run budget | 4.7–4.9 ms (3.0.0: 322–324 µs) | Within 1.2x of a run without a budget | Baseline |
+| The same with a run budget | 4.7–4.9 ms (3.0.0: 322–324 µs) | Within 1.2x of a run without a budget | Whole run against 3.0.0: 1.13x over 100 model calls, 0.99x over 400 (median of 193 pairs) |
 | Memory for a 1,000-turn in-memory session | 292–295 MB | Under 40 MB | Baseline |
 | Added audio delay while a one-second tool runs | 1,001 ms on two of three runners | Under 5 ms on every runner | Baseline |
 | Lines of code to ask your own tool-using agent one question | 49 | 10 | Baseline |
