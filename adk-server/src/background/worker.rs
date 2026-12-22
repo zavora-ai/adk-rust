@@ -227,7 +227,7 @@
 //! Only agent runs are suspendable: a workflow run has no model-call boundary the worker
 //! can stop at, so `suspend` returns `false` for it and it runs on.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -1560,10 +1560,22 @@ impl DurableWorker {
                 }
             }
         }
+        let approvals = config.approval_store.clone();
+        let scope = ApprovalScope::new(runner.app_name(), user_id, session_id.as_str());
+        let mut decided_before = HashSet::new();
         let prepared = async {
             let session = ensure_session(runner, user_id, &session_id).await?;
             let events = session.events().all();
             spent = spent_so_far(record, &events, subagent);
+            // This attempt applies these decisions, and a tool that holds its approved call
+            // again may leave the approval in the store, so none of them wakes the run.
+            if let Some(approvals) = &approvals {
+                for fingerprint in held_calls(&events, None) {
+                    if approvals.has_decision(&scope, &fingerprint).await? {
+                        decided_before.insert(fingerprint);
+                    }
+                }
+            }
             // A recovered attempt finds the wake it already told the session and repeats nothing.
             if let Some(header) = wake_input.as_deref().and_then(|text| text.lines().next())
                 && events.iter().any(|event| {
@@ -1679,7 +1691,6 @@ impl DurableWorker {
                     return Ok(Err(Failure::fatal(error.to_string())));
                 }
             };
-        let approvals = config.approval_store.clone();
         let invocation = match runner.start_with_config(user, session, content, Some(config)).await
         {
             Ok(invocation) => invocation,
@@ -1864,11 +1875,11 @@ impl DurableWorker {
         )
         .await?;
         // A decision wakes the runs whose checkpoint names the call, and the run its request
-        // names, which is an earlier one when this run held the call again. One made before
-        // the checkpoint above was written has woken no one else, so the run parks as woken.
+        // names, which is an earlier one when this run held the call again. One made during
+        // this attempt, before the checkpoint above was written, may have woken no one else,
+        // so the run parks as woken.
         if let Some(approvals) = approvals {
-            let scope = ApprovalScope::new(runner.app_name(), user_id, session_id);
-            for fingerprint in &held {
+            for fingerprint in held.iter().filter(|call| !decided_before.contains(*call)) {
                 match approvals.has_decision(&scope, fingerprint).await {
                     Ok(true) => return Ok(Ok(Attempt::Parked(Some(now)))),
                     Ok(false) => {}
@@ -1882,8 +1893,7 @@ impl DurableWorker {
     }
 }
 
-/// The fingerprints of the tool calls `invocation_id` holds for approval: calls it
-/// surfaced as confirmation requests that no later response answers.
+/// The fingerprints of the tool calls `invocation_id` holds for approval.
 async fn held_by_invocation(
     runner: &Runner,
     user_id: &str,
@@ -1896,29 +1906,38 @@ async fn held_by_invocation(
         SessionId::try_from(session_id)?,
     );
     let events = runner.session_service().get_for_identity(&identity).await?.events().all();
-    let mut surfaced: Vec<(&str, &str, Option<&str>)> = events
-        .iter()
-        .filter(|event| event.invocation_id == invocation_id)
-        .filter_map(|event| {
-            event.actions.tool_confirmation.as_ref().map(|request| {
-                (event.author.as_str(), event.branch.as_str(), request.function_call_id.as_deref())
-            })
-        })
-        .collect();
-    surfaced.dedup();
+    Ok(held_calls(&events, Some(invocation_id)))
+}
+
+/// The fingerprints of the tool calls held for approval in `events`: calls surfaced as
+/// confirmation requests, by `invocation_id` alone when it is given, that no later response
+/// answers.
+fn held_calls(events: &[Event], invocation_id: Option<&str>) -> Vec<String> {
+    let mut holders = Vec::<(&str, &str)>::new();
+    let mut surfaced = HashSet::<(&str, &str, Option<&str>)>::new();
+    for event in events {
+        if invocation_id.is_none_or(|id| event.invocation_id == id)
+            && let Some(request) = &event.actions.tool_confirmation
+        {
+            let holder = (event.author.as_str(), event.branch.as_str());
+            if !holders.contains(&holder) {
+                holders.push(holder);
+            }
+            surfaced.insert((holder.0, holder.1, request.function_call_id.as_deref()));
+        }
+    }
     let mut held = Vec::new();
-    for (author, branch, _) in &surfaced {
-        for call in adk_core::held_tool_calls(&events, author, branch) {
-            let from_this_invocation = surfaced.iter().any(|(a, b, id)| {
-                a == author && b == branch && *id == call.request.function_call_id.as_deref()
-            });
+    for (author, branch) in holders {
+        for call in adk_core::held_tool_calls(events, author, branch) {
             let fingerprint = call.request.fingerprint();
-            if from_this_invocation && !held.contains(&fingerprint) {
+            if surfaced.contains(&(author, branch, call.request.function_call_id.as_deref()))
+                && !held.contains(&fingerprint)
+            {
                 held.push(fingerprint);
             }
         }
     }
-    Ok(held)
+    held
 }
 
 enum Prepared {
