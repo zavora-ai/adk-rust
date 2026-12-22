@@ -2771,7 +2771,9 @@ async fn screen_terminal_tool_output(
             warnings.extend(screened.warnings);
         }
     }
-    Ok(Screened { content, warnings })
+    let mut screened = Screened::unscreened(content);
+    screened.warnings = warnings;
+    Ok(screened)
 }
 
 /// Turns a tool callback's substitute content into the response to the call it replaces.
@@ -5099,6 +5101,9 @@ impl Agent for LlmAgent {
                             Grounding { retrieved: &retrieved, citations: shown_citations.as_ref() };
                         let screened =
                             screen_model_output(output_guardrails.as_ref(), content, preamble, grounding).await?;
+                        if !output_guardrails.is_empty() {
+                            screened.clean_metadata(final_provider_metadata.as_mut());
+                        }
                         if !preamble {
                             citations =
                                 answer_citations(&screened.content, &retrieved, citations.as_ref());
@@ -5113,7 +5118,7 @@ impl Agent for LlmAgent {
                     cached_event.llm_response.content = accumulated_content.clone();
                     cached_event.llm_response.turn_complete = cached_response.turn_complete;
                     cached_event.llm_response.citation_metadata = citations;
-                    cached_event.llm_response.provider_metadata = cached_response.provider_metadata.clone();
+                    cached_event.llm_response.provider_metadata = final_provider_metadata.clone();
                     // Surface and track the response id for provider-neutral continuity.
                     cached_event.llm_response.interaction_id = cached_response.interaction_id.clone();
                     if cached_response.interaction_id.is_some() {
@@ -5514,6 +5519,14 @@ impl Agent for LlmAgent {
                             )
                             .instrument(llm_span.clone())
                             .await?;
+                            if !output_guardrails.is_empty() {
+                                screened.clean_metadata(final_provider_metadata.as_mut());
+                                screened.clean_metadata(
+                                    last_chunk
+                                        .as_mut()
+                                        .and_then(|last| last.provider_metadata.as_mut()),
+                                );
+                            }
                             if !preamble {
                                 citations = answer_citations(
                                     &screened.content,

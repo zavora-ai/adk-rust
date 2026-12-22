@@ -227,7 +227,7 @@ fn grounded_agent(model: Arc<dyn Llm>, search: Arc<dyn Tool>) -> adk_core::Resul
 |------|-----|
 | A citation counts only if its URI is a source recorded in the same run | A link the model invents, or copies from its training data, names nothing the agent retrieved |
 | URIs match exactly | `https://example.com/a/` is not `https://example.com/a` |
-| Only the final answer is checked | Text beside a tool call passes `validate_preamble` |
+| Only the final answer is checked | Text beside a tool call passes `validate_preamble`, and thinking `validate_thinking` |
 | `validate` without evidence fails | The guardrail cannot check citations outside an agent's output screening |
 
 `LlmAgent` and `CodeActAgent` bind citations and supply the evidence. `LlmAgent` binds them
@@ -344,6 +344,8 @@ impl Guardrail for ProfanityFilter {
 `validate_preamble` screens text a model writes beside a tool call, or in a turn the provider
 paused, and defaults to `validate`. Override it when a check describes the complete answer
 rather than any text the user sees — see [Text beside a tool call](#text-beside-a-tool-call).
+`validate_thinking` screens the model's thinking and defaults to `validate_preamble` — see
+[The model's thinking](#the-models-thinking).
 
 ## Integration with Agents
 
@@ -410,6 +412,30 @@ guardrails screen it before either does, with the same outcomes as the final res
   `SSE` or `Bidi` run delivers each model turn as one event instead of streaming partial text.
   The event's debug copy of the provider response (`gcp.vertex.agent.llm_response`) carries the
   screened content.
+
+### The model's thinking
+
+A model that thinks returns its reasoning beside the answer, and it often restates what the
+user said. The client receives it and the session saves it, so output guardrails screen it in
+every turn, through `Guardrail::validate_thinking`, before the rest of the turn:
+
+| Outcome | Effect |
+|---------|--------|
+| Pass | The thinking is delivered and saved with the signature the provider gave it |
+| Transform | The rewritten thinking is delivered and saved, and every thought of the turn loses its signature |
+| Block | The turn's thinking is withheld and recorded under `adk.guardrail.warnings` as `thinking withheld: …`; the rest of the turn goes on to its own screening |
+
+- **Signatures.** Anthropic, and Anthropic models on Bedrock, sign each thinking block and take
+  back only the blocks they signed: a run of them may not be edited, reordered or thinned out.
+  A turn whose thinking was rewritten or withheld is therefore replayed without signed thinking,
+  and the next model call continues from the turn's text and tool calls.
+- **Provider-native reasoning.** An OpenAI Responses `reasoning` item, and the copies a provider
+  keeps in `provider_metadata`, keep their encrypted reasoning, which only the provider reads,
+  and lose the text a guardrail did not let through.
+- **What each guardrail checks.** `PiiRedactor` and `ModelArmor` screen thinking as they screen
+  text. `ContentFilter` applies its blocked keywords; its lengths and required topics describe
+  the answer. `SchemaValidator` and `GroundedCitations` pass it. A guardrail of your own runs its
+  `validate_preamble`, which defaults to `validate`.
 
 ### When a guardrail blocks
 
@@ -710,8 +736,8 @@ User Input
     │
     ▼
 ┌─────────────────────┐
-│  Output Guardrails  │ ← final text, and text beside a tool call (validate_preamble)
-│  (parallel)         │
+│  Output Guardrails  │ ← thinking (validate_thinking), then final text, or text beside a
+│  (parallel)         │   tool call (validate_preamble)
 └─────────────────────┘
     │
     ▼ (rewritten, or blocked: nothing is sent or saved)

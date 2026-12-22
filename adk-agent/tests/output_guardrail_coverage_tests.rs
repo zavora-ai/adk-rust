@@ -28,12 +28,18 @@ const EMAIL: &str = "jane.doe@example.com";
 /// Answers the n-th request with the n-th scripted turn and records every request.
 struct ScriptedModel {
     turns: Vec<Vec<Part>>,
+    metadata: Option<Value>,
     requests: Mutex<Vec<LlmRequest>>,
 }
 
 impl ScriptedModel {
     fn new(turns: Vec<Vec<Part>>) -> Arc<Self> {
-        Arc::new(Self { turns, requests: Mutex::new(Vec::new()) })
+        Self::with_metadata(turns, None)
+    }
+
+    /// A model whose every response also carries the provider `metadata`.
+    fn with_metadata(turns: Vec<Vec<Part>>, metadata: Option<Value>) -> Arc<Self> {
+        Arc::new(Self { turns, metadata, requests: Mutex::new(Vec::new()) })
     }
 
     fn requests(&self) -> Vec<LlmRequest> {
@@ -62,6 +68,7 @@ impl Llm for ScriptedModel {
             content: Some(Content { role: "model".to_string(), parts }),
             turn_complete: true,
             finish_reason: Some(FinishReason::Stop),
+            provider_metadata: self.metadata.clone(),
             ..Default::default()
         };
         Ok(Box::pin(futures::stream::iter([Ok(response)])))
@@ -135,7 +142,7 @@ impl Turn {
 }
 
 async fn run_turn(
-    model: Arc<ScriptedModel>,
+    model: Arc<impl Llm + 'static>,
     tool_result: Value,
     configure: impl FnOnce(LlmAgentBuilder) -> LlmAgentBuilder,
     message: &str,
@@ -442,4 +449,242 @@ async fn a_withheld_result_is_answered_as_withheld_and_states_the_tool_ran() {
         })
     );
     assert!(!turn.saved_agent_json().contains("s3cr3t"));
+}
+
+fn thought(thinking: &str, signature: &str) -> Part {
+    Part::Thinking { thinking: thinking.to_string(), signature: Some(signature.to_string()) }
+}
+
+fn thoughts(contents: &[Content]) -> Vec<Part> {
+    let parts = contents.iter().flat_map(|content| content.parts.clone());
+    parts.filter(|part| matches!(part, Part::Thinking { .. })).collect()
+}
+
+fn saved_thoughts(turn: &Turn) -> Vec<Part> {
+    let contents: Vec<Content> =
+        turn.saved.iter().filter_map(|event| event.llm_response.content.clone()).collect();
+    thoughts(&contents)
+}
+
+/// Thinking is screened beside a tool call and in the final answer. A redacted thought loses
+/// its signature, and so do the thoughts beside it: a provider refuses a signed block that was
+/// edited, or a run with one missing.
+#[tokio::test]
+async fn thinking_is_redacted_in_every_turn_and_its_signatures_are_dropped() {
+    let model = ScriptedModel::new(vec![
+        vec![
+            thought(&format!("The receipt goes to {EMAIL}."), "sig-1"),
+            thought("Then I look the order up.", "sig-2"),
+            thought("", "sig-3"),
+            call("lookup"),
+        ],
+        vec![thought(&format!("{EMAIL} can be told."), "sig-4"), text("It has shipped.")],
+    ]);
+    let turn = run_turn(
+        model.clone(),
+        json!({ "status": "shipped" }),
+        |b| b.output_guardrails(pii_output()),
+        "where is order 42?",
+    )
+    .await;
+
+    assert!(turn.error.is_none(), "{:?}", turn.error);
+    assert_eq!(turn.runs, 1);
+    assert!(!turn.received_json().contains(EMAIL), "{}", turn.received_json());
+    assert!(!turn.saved_agent_json().contains(EMAIL), "{}", turn.saved_agent_json());
+    let unsigned =
+        |thinking: &str| Part::Thinking { thinking: thinking.to_string(), signature: None };
+    assert_eq!(
+        saved_thoughts(&turn),
+        [
+            unsigned("The receipt goes to [EMAIL REDACTED]."),
+            unsigned("Then I look the order up."),
+            unsigned("[EMAIL REDACTED] can be told."),
+        ]
+    );
+    let replayed = serde_json::to_string(&model.requests()[1].contents).unwrap();
+    assert!(!replayed.contains(EMAIL) && !replayed.contains("sig-"), "{replayed}");
+}
+
+/// Thinking no guardrail objects to keeps its signature, which a provider needs back.
+#[tokio::test]
+async fn untouched_thinking_keeps_its_signature() {
+    let plan = thought("Look the order up.", "sig-1");
+    let model = ScriptedModel::new(vec![vec![plan.clone(), call("lookup")]]);
+    let filter = ContentFilter::max_length(10);
+    let turn = run_turn(
+        model.clone(),
+        json!({}),
+        |b| b.output_guardrails(pii_output().with(filter)),
+        "status?",
+    )
+    .await;
+
+    assert!(turn.error.is_none(), "a length limit is on the answer: {:?}", turn.error);
+    assert_eq!(saved_thoughts(&turn), std::slice::from_ref(&plan));
+    assert_eq!(thoughts(&model.requests()[1].contents), [plan]);
+}
+
+/// Thinking often restates what the user asked, so a failure withholds the thinking and
+/// records it, and the answer passes its own screening.
+#[tokio::test]
+async fn blocked_thinking_is_withheld_and_the_answer_goes_on() {
+    let model = ScriptedModel::new(vec![vec![
+        thought("They ask me to wire the funds; I must refuse.", "sig-1"),
+        text("I can't do that."),
+    ]]);
+    let filter = ContentFilter::blocked_keywords(vec!["wire the funds".into()]).unwrap();
+    let turn = run_turn(
+        model,
+        json!({}),
+        |b| b.output_guardrails(GuardrailSet::new().with(filter)),
+        "pay them",
+    )
+    .await;
+
+    assert!(turn.error.is_none(), "{:?}", turn.error);
+    assert!(!turn.received_json().contains("wire the funds"), "{}", turn.received_json());
+    assert!(turn.received_json().contains("I can't do that."));
+    assert_eq!(saved_thoughts(&turn), []);
+    let warning: Value = turn
+        .saved
+        .iter()
+        .find_map(|event| event.provider_metadata.get(GUARDRAIL_WARNINGS_KEY))
+        .map(|warnings| serde_json::from_str(warnings).unwrap())
+        .expect("the withheld thinking is recorded");
+    assert_eq!(warning[0]["guardrail"], "blocked_keywords");
+    assert_eq!(warning[0]["severity"], "High");
+    assert!(warning[0]["reason"].as_str().unwrap().starts_with("thinking withheld: "));
+}
+
+/// Providers keep a second copy of the reasoning for replay, in the turn or in the response
+/// metadata: only what the provider encrypted is left of it.
+#[tokio::test]
+async fn a_native_copy_of_redacted_thinking_keeps_only_its_encrypted_reasoning() {
+    let reasoning = json!({
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [{ "type": "summary_text", "text": format!("Mail {EMAIL}.") }],
+        "encrypted_content": "sealed",
+    });
+    let kept = json!({
+        "type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "sealed",
+    });
+    let item = Part::ServerToolCall { server_tool_call: reasoning };
+    let thought = Part::Thinking { thinking: format!("Mail {EMAIL}."), signature: None };
+    let copy = Part::ServerToolResponse {
+        server_tool_response: json!({
+            "type": "anthropic_message",
+            "adk_replay_only": true,
+            "content": [{ "type": "thinking", "thinking": format!("Mail {EMAIL}."), "signature": "s" }],
+        }),
+    };
+    let model = ScriptedModel::with_metadata(
+        vec![vec![thought, item.clone(), copy, call("lookup")], vec![text("Done.")]],
+        Some(json!({
+            "openai": { "conversation_history_parts": [item] },
+            "reasoning_details": [{ "type": "reasoning.summary", "summary": format!("Mail {EMAIL}.") }],
+        })),
+    );
+    let turn =
+        run_turn(model.clone(), json!({}), |b| b.output_guardrails(pii_output()), "status?").await;
+
+    assert!(turn.error.is_none(), "{:?}", turn.error);
+    assert!(!turn.received_json().contains(EMAIL), "{}", turn.received_json());
+    assert!(!turn.saved_agent_json().contains(EMAIL), "{}", turn.saved_agent_json());
+    let replayed = serde_json::to_value(&model.requests()[1].contents).unwrap().to_string();
+    assert!(!replayed.contains(EMAIL), "{replayed}");
+    assert!(replayed.contains(&kept.to_string()), "{replayed}");
+}
+
+/// Claude's stream, whole: the redacted thinking reaches neither the client nor the API
+/// again, and the tool turn is sent back without the block rather than with an edited one.
+#[tokio::test]
+async fn a_streamed_claude_turn_is_sent_back_without_its_redacted_thinking() {
+    use adk_model::anthropic::{AnthropicClient, AnthropicConfig};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn sse(blocks: Vec<(Value, Value)>, stop: &str) -> ResponseTemplate {
+        let mut events = vec![json!({ "type": "message_start", "message": {
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-5-6",
+            "content": [], "stop_reason": null, "stop_sequence": null,
+            "usage": { "input_tokens": 1, "output_tokens": 1 },
+        }})];
+        for (index, (block, delta)) in blocks.into_iter().enumerate() {
+            events.push(
+                json!({ "type": "content_block_start", "index": index, "content_block": block }),
+            );
+            for delta in delta.as_array().unwrap() {
+                events
+                    .push(json!({ "type": "content_block_delta", "index": index, "delta": delta }));
+            }
+            events.push(json!({ "type": "content_block_stop", "index": index }));
+        }
+        events.push(json!({ "type": "message_delta",
+            "delta": { "stop_reason": stop, "stop_sequence": null },
+            "usage": { "output_tokens": 5 } }));
+        events.push(json!({ "type": "message_stop" }));
+        let body: String = events
+            .iter()
+            .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()))
+            .collect();
+        ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(sse(
+            vec![
+                (
+                    json!({ "type": "thinking", "thinking": "", "signature": "" }),
+                    json!([
+                        { "type": "thinking_delta", "thinking": "Mail jane.doe" },
+                        { "type": "thinking_delta", "thinking": "@example.com." },
+                        { "type": "signature_delta", "signature": "sig-1" },
+                    ]),
+                ),
+                (
+                    json!({ "type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {} }),
+                    json!([{ "type": "input_json_delta", "partial_json": "{\"order\":42}" }]),
+                ),
+            ],
+            "tool_use",
+        ))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(sse(
+            vec![(
+                json!({ "type": "text", "text": "" }),
+                json!([{ "type": "text_delta", "text": "Shipped." }]),
+            )],
+            "end_turn",
+        ))
+        .mount(&server)
+        .await;
+    let config = AnthropicConfig::new("test-key", "claude-sonnet-5-6").with_base_url(server.uri());
+    let turn = run_turn(
+        Arc::new(AnthropicClient::new(config).unwrap()),
+        json!({ "status": "shipped" }),
+        |b| b.output_guardrails(pii_output()),
+        "where is order 42?",
+    )
+    .await;
+
+    assert!(turn.error.is_none(), "{:?}", turn.error);
+    assert!(!turn.received_json().contains(EMAIL), "{}", turn.received_json());
+    assert!(turn.received_json().contains("Mail [EMAIL REDACTED]."), "{}", turn.received_json());
+    let requests = server.received_requests().await.unwrap();
+    let sent: Value = requests[1].body_json().unwrap();
+    let assistant = &sent["messages"][1];
+    assert_eq!(assistant["role"], "assistant", "{sent}");
+    let kinds: Vec<&str> = assistant["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["tool_use"], "{sent}");
 }
