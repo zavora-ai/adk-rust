@@ -326,7 +326,7 @@ Each enabled crate is re-exported as a module: `agent`, `model`, `tool`, `skill`
 
 ## Changes in 3.1
 
-3.1.0 is additive; a 3.0 project compiles unchanged.
+Every change to a Stable crate is additive. One Beta type changes shape: `adk_kernel::drivers::EffectClass`; see [What's new in 3.1](https://github.com/zavora-ai/adk-rust/blob/main/docs/official_docs/whats-new-3.1.md).
 
 - Decision models: `DecisionModel`, typed decision turns, the decision gate, and the `decisions` feature (in `full`) for the Gemini Decisions, System One and logprob backends.
 - A `Receipt` for every metered model call and rate cards for every current-generation model. `BudgetLedger`, a budget tree your code reserves in, and `TurnJournal`, which makes a `DecisionTurn` exactly once; agent runs use neither.
