@@ -1412,6 +1412,14 @@ impl adk_core::ReadonlyContext for GraphInvocationContext {
     fn is_authenticated(&self) -> bool {
         self.parent.as_ref().is_some_and(|parent| parent.is_authenticated())
     }
+
+    fn acting_agent_name(&self) -> &str {
+        self.agent.name()
+    }
+
+    fn state(&self) -> Option<&dyn adk_core::State> {
+        Some(adk_core::Session::state(self.session.as_ref()))
+    }
 }
 
 // Implement CallbackContext (required by InvocationContext)

@@ -866,9 +866,8 @@ fn build_local(
     builder.build()
 }
 
-/// The coordinator as its team member: the harness `LlmAgent` under a context that keeps
-/// the session state visible to its toolsets, which the team's own context does not
-/// forward.
+/// The coordinator as its team member: the harness `LlmAgent` under a context whose state is
+/// always the session's.
 pub(crate) struct Coordinator {
     pub(crate) inner: Arc<dyn Agent>,
 }

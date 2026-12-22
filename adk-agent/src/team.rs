@@ -2301,6 +2301,14 @@ impl adk_core::ReadonlyContext for TeamInvocationContext {
     fn is_authenticated(&self) -> bool {
         self.inner.is_authenticated()
     }
+
+    fn acting_agent_name(&self) -> &str {
+        self.agent.name()
+    }
+
+    fn state(&self) -> Option<&dyn adk_core::State> {
+        self.inner.state()
+    }
 }
 
 #[async_trait]

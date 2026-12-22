@@ -21,11 +21,26 @@ struct Checked {
     wraps: &'static [&'static str],
 }
 
-const CHECKED: &[Checked] = &[Checked { name: "Agent", file: "agent.rs", wraps: &["Agent"] }];
+/// A wrapper of any context can hold any other, as a tool's context holds its agent's.
+const CONTEXTS: &[&str] =
+    &["ReadonlyContext", "CallbackContext", "InvocationContext", "ToolContext"];
+
+const CHECKED: &[Checked] = &[
+    Checked { name: "Agent", file: "agent.rs", wraps: &["Agent"] },
+    Checked { name: "ReadonlyContext", file: "context.rs", wraps: CONTEXTS },
+    Checked { name: "CallbackContext", file: "context.rs", wraps: CONTEXTS },
+];
 
 /// Methods whose default only combines other methods of the same trait, so a wrapper that
 /// forwards those answers right.
-const DERIVED: &[(&str, &str)] = &[];
+const DERIVED: &[(&str, &str)] = &[
+    ("ReadonlyContext", "try_app_name"),
+    ("ReadonlyContext", "try_user_id"),
+    ("ReadonlyContext", "try_session_id"),
+    ("ReadonlyContext", "try_invocation_id"),
+    ("ReadonlyContext", "try_identity"),
+    ("ReadonlyContext", "try_execution_identity"),
+];
 
 /// Methods a wrapper leaves to the default on purpose.
 struct Omission {
@@ -92,13 +107,19 @@ const OMISSIONS: &[Omission] = &[
         methods: &["*"],
         reason: "its sub-agents are the inner loop agent's, which the defaults walk",
     },
+    Omission {
+        trait_name: "CallbackContext",
+        types: &["AgentToolInvocationContext", "GraphInvocationContext"],
+        methods: &["tool_outcome", "tool_name", "tool_input"],
+        reason: "a nested agent's callbacks see its own tool calls, not its caller's",
+    },
 ];
 
 #[derive(Default)]
 struct Sources {
-    /// The type names in the fields of each struct, by crate and struct name. A `dyn Trait`
-    /// is recorded as `dyn Trait`.
-    fields: BTreeMap<(String, String), BTreeSet<String>>,
+    /// The type names in the fields of each struct, by crate, struct name and file. A
+    /// `dyn Trait` is recorded as `dyn Trait`.
+    fields: BTreeMap<(String, String, PathBuf), BTreeSet<String>>,
     impls: Vec<Implementation>,
 }
 
@@ -176,7 +197,8 @@ impl<'ast> Visit<'ast> for Reader<'_> {
                 }
             }
         }
-        self.sources.fields.insert((self.krate.to_string(), item.ident.to_string()), names.0);
+        let key = (self.krate.to_string(), item.ident.to_string(), self.file.to_path_buf());
+        self.sources.fields.insert(key, names.0);
     }
 
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
@@ -288,8 +310,15 @@ fn every_wrapper_answers_every_defaulted_method() {
             if implementation.trait_name != checked.name || implementation.lists_sub_agents {
                 continue;
             }
-            let key = (implementation.krate.clone(), implementation.type_name.clone());
-            let Some(fields) = sources.fields.get(&key) else { continue };
+            // A type defined beside its implementation, else any of its name in the crate.
+            let (krate, name) = (&implementation.krate, &implementation.type_name);
+            let key = (krate.clone(), name.clone(), implementation.file.clone());
+            let fields = sources.fields.get(&key).or_else(|| {
+                let mut named =
+                    sources.fields.iter().filter(|((c, n, _), _)| (c, n) == (krate, name));
+                named.next().map(|(_, fields)| fields)
+            });
+            let Some(fields) = fields else { continue };
             let wraps = fields.iter().any(|field| match field.strip_prefix("dyn ") {
                 Some(name) => checked.wraps.contains(&name),
                 None => implementors.contains(field.as_str()),
