@@ -1176,17 +1176,17 @@ impl Agent for RealtimeAgent {
                         None => break,
                     }
                 } else if running_tools.is_empty() {
-                    Next::Provider(session.next_event().await)
+                    Next::Provider(Box::new(session.next_event().await))
                 } else {
                     tokio::select! {
                         biased;
                         Some(finished) = running_tools.next() => Next::Tool(Box::new(finished)),
-                        event = session.next_event() => Next::Provider(event),
+                        event = session.next_event() => Next::Provider(Box::new(event)),
                     }
                 };
 
                 let event = match next {
-                    Next::Provider(event) => event,
+                    Next::Provider(event) => *event,
                     Next::Tool(finished) => {
                         let FinishedCall { call_id, name, outcome } = *finished;
                         follow_up.tool_finished();
@@ -1909,7 +1909,7 @@ async fn screen_output(text: String) -> Result<String> {
 /// What the run handles next.
 enum Next {
     /// The provider's next event; `None` once the session ended.
-    Provider(Option<crate::error::Result<ServerEvent>>),
+    Provider(Box<Option<crate::error::Result<ServerEvent>>>),
     /// A tool call that finished.
     Tool(Box<FinishedCall>),
 }
