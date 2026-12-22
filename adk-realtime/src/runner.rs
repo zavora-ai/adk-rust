@@ -1625,9 +1625,9 @@ impl RealtimeRunner {
     /// then needs the result delivered exactly as `execute_tool_call` would deliver it: the
     /// output is sent now, and the single follow-up `create_response` is deferred until the
     /// dispatching response closes, so several parallel calls produce one response. A result
-    /// that arrives after the session ended is dropped; one that arrives while
-    /// [recovery](RealtimeRunnerBuilder::recovery) reconnects goes to the session that takes
-    /// over.
+    /// that arrives after the session ended is dropped; one that arrives while recovery
+    /// (`RealtimeRunnerBuilder::recovery`, `recovery` feature) reconnects goes to the session
+    /// that takes over.
     ///
     /// # Example
     ///
