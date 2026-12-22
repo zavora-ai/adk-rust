@@ -57,7 +57,7 @@ const PATTERNS: &[(&str, Rule)] = &[
         Rule::Random,
     ),
     (
-        r#"(?i)(?P<keep>"(?:[a-z0-9]+[_-]?)*(?:api[_-]?key|secret|token|password|passwd|(?:access|private|secret)[_-]?key)"\s*:\s*")[^"\s]{8,}"#,
+        r#"(?i)(?P<keep>"(?:[a-z0-9]+[_-]?)*(?P<name>api[_-]?key|secret|token|password|passwd|(?:access|private|secret)[_-]?key)"\s*:\s*")[^"\s]{8,}"#,
         Rule::Random,
     ),
 ];
@@ -70,7 +70,8 @@ const PATTERNS: &[(&str, Rule)] = &[
 enum Rule {
     /// The shape alone says so, unless it is a template's.
     Shape,
-    /// The value holds a run of letters and digits that no word or identifier does.
+    /// The value holds a run of letters and digits that no word or identifier does, or, where
+    /// the name says that it is a password, a letter and a digit.
     Random,
     /// A password that is not the user's name or a stock one.
     Password,
@@ -157,21 +158,28 @@ impl Rule {
         let placeholder = run < 16 && PLACEHOLDERS.iter().any(|word| lower.contains(word));
         match self {
             Self::Shape => !["your-", "your_", "xxxx"].iter().any(|word| lower.contains(word)),
-            Self::Random => run >= 12 && !placeholder && (quoted || !is_code(value, after, 20)),
+            Self::Random => {
+                (run >= 12 || (is_password_name(name) && is_mixed(value) && !is_column(value)))
+                    && !placeholder
+                    && !is_reference(value, "")
+                    && (quoted || !is_call(value, after))
+            }
             Self::Password => {
                 let value = value.strip_suffix('@').unwrap_or(value);
                 value != name
-                    && !value.starts_with(['<', '$', '{', '*', '%'])
+                    && !is_reference(value, "")
+                    && value.contains(char::is_alphanumeric)
                     && !STOCK_PASSWORDS.contains(&lower.trim_end_matches('@'))
                     && !placeholder
             }
             Self::Setting => {
-                // A reference, a placeholder in brackets, or a path.
-                if value.starts_with(['$', '<', '{', '(', '[', '%', '*'])
-                    || (value.starts_with(['/', '~', '.']) && run < 20)
+                let rest = if quoted { "" } else { after };
+                if is_reference(value, rest)
+                    || (run < 20 && compiled().path.is_match(value))
                     || placeholder
                     || STOCK_PASSWORDS.contains(&lower.as_str())
-                    || (!quoted && is_code(value, after, 8))
+                    || !value.contains(char::is_alphanumeric)
+                    || (!quoted && (is_call(value, after) || is_member(name, value)))
                 {
                     return false;
                 }
@@ -236,19 +244,79 @@ fn longest_mixed_run(value: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Whether an unquoted `value` followed by `after` is an expression: a call, an index or a path
-/// of names, none with a run of letters and digits of `random` or more.
-fn is_code(value: &str, after: &str, random: usize) -> bool {
-    let names = value.trim_end_matches([',', ';', ')', '}']);
-    after.starts_with(['(', '[', '!', '<', ':', '.'])
-        || value.contains(['(', '['])
-        || value.contains("::")
-        || (names.contains('.')
-            && longest_mixed_run(names) < random
-            && names.split('.').all(|part| {
-                part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                    && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            }))
+/// Whether `name`, a key of a JSON object, says that its value is a password.
+fn is_password_name(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("passw")
+}
+
+/// Whether `value` holds a letter and a digit.
+fn is_mixed(value: &str) -> bool {
+    value.contains(char::is_alphabetic) && value.contains(|c: char| c.is_ascii_digit())
+}
+
+/// Whether `value` names a password's column or variable, as `password_hash_sha256` does.
+fn is_column(value: &str) -> bool {
+    value.contains("passw")
+        && value.contains('_')
+        && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Whether `value`, followed by `after`, refers to a value elsewhere: all of it is `$NAME`,
+/// `%NAME%`, `{name}` or `<what goes here>`, or it begins with `${`, `$(` or `{{`.
+///
+/// A password may hold any of these characters, so none of them alone says so.
+fn is_reference(value: &str, after: &str) -> bool {
+    ["${", "$(", "{{"].iter().any(|open| value.starts_with(open))
+        || (longest_mixed_run(value) < 12 && compiled().reference.is_match(value))
+        || (value.starts_with('<') && compiled().blank.is_match(&joined(value, after)))
+}
+
+/// Whether an unquoted `value` followed by `after` is a call or an index up to its end:
+/// `name(…)` or `name[…]`, perhaps with members and more calls after it. The arguments may
+/// follow in the next line.
+fn is_call(value: &str, after: &str) -> bool {
+    let patterns = compiled();
+    let Some(name) = patterns.names.find(value) else { return false };
+    if longest_mixed_run(name.as_str()) >= 20 {
+        return false;
+    }
+    let text = joined(&value[name.end()..], after);
+    let mut rest = text.as_str();
+    let mut called = false;
+    while rest.starts_with(['(', '[']) {
+        let mut depth = 0_usize;
+        let closed = rest.char_indices().find_map(|(at, c)| {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(at + 1)
+        });
+        let Some(end) = closed else { return rest[1..].trim().is_empty() };
+        called = true;
+        rest = &rest[end..];
+        rest = &rest[patterns.member.find(rest).map_or(0, |member| member.end())..];
+    }
+    called && patterns.call_end.is_match(rest)
+}
+
+/// Whether an unquoted `value` is a path of names that ends with the name of the setting it is
+/// for, as in `API_KEY=settings.api_key`.
+fn is_member(name: &str, value: &str) -> bool {
+    let value = value.trim_end_matches([',', ';', ')', '}']).to_ascii_lowercase();
+    let name = name.to_ascii_lowercase();
+    let last = value.rsplit(['.', ':', '>']).next().unwrap_or_default();
+    last.len() < value.len()
+        && (last == name
+            || name.ends_with(&format!("_{last}"))
+            || last.ends_with(&format!("_{name}")))
+        && compiled().names.find(&value).is_some_and(|names| names.end() == value.len())
+}
+
+/// `value` and what follows it on its line, up to a length no expression needs.
+fn joined(value: &str, after: &str) -> String {
+    value.chars().chain(after.chars()).take(1_000).collect()
 }
 
 /// The first line of a private key, up to its last one when that is on the same line, as in a
@@ -274,6 +342,12 @@ struct Compiled {
     key_body: Regex,
     key_last: Regex,
     key_run: Regex,
+    reference: Regex,
+    blank: Regex,
+    path: Regex,
+    names: Regex,
+    member: Regex,
+    call_end: Regex,
 }
 
 fn compiled() -> &'static Compiled {
@@ -291,6 +365,12 @@ fn compiled() -> &'static Compiled {
             key_body: regex(KEY_BODY),
             key_last: regex(KEY_LAST),
             key_run: regex(KEY_RUN),
+            reference: regex(r"^(?:\$[A-Za-z_]\w*|%[A-Za-z_]\w*%|\{[A-Za-z_]\w*\})[,;)\]}]*$"),
+            blank: regex(r"^<[A-Za-z][A-Za-z0-9 _.|-]*>[^A-Za-z0-9]*(?:\s|$)"),
+            path: regex(r"^(?:~|\.\.?)?/[A-Za-z0-9._~/@+:-]*[,;)\]}]*$"),
+            names: regex(r"^[A-Za-z_]\w*(?:(?:\.|::|->)[A-Za-z_]\w*)*"),
+            member: regex(r"^\??(?:(?:\.|::|->)[A-Za-z_]\w*)*"),
+            call_end: regex(r#"^[,;)\]}?]*(?:[\s"'\\]|$)"#),
         }
     })
 }
@@ -516,6 +596,18 @@ mod tests {
             ("API_TOKEN=Eby8vdM02xYourNOcqFlqUwJPL", format!("API_TOKEN={r}")),
             ("password: hunter2hunter2hunter2", format!("password: {r}")),
             ("redis://:hunter2@cache:6379", format!("redis://:{r}@cache:6379")),
+            ("DB_PASSWORD=xK9(dj2#Lm4vQ", format!("DB_PASSWORD={r}")),
+            ("DB_PASSWORD=xK9(dj2)#Lm4vQ", format!("DB_PASSWORD={r}")),
+            ("DB_PASSWORD=$tr0ngP-ss99xy", format!("DB_PASSWORD={r}")),
+            ("DB_PASSWORD=\"$tr0ngP-ss99xy\"", format!("DB_PASSWORD=\"{r}\"")),
+            ("DB_PASSWORD=%9fKe2!mmQz71", format!("DB_PASSWORD={r}")),
+            ("DB_PASSWORD=[9fKe2!mmQz71", format!("DB_PASSWORD={r}")),
+            ("DB_PASSWORD=/9fKe2!mmQz71", format!("DB_PASSWORD={r}")),
+            ("DB_PASSWORD=<9fKe2!mmQz71>", format!("DB_PASSWORD={r}")),
+            ("DB_PASSWORD=correct.horse.battery", format!("DB_PASSWORD={r}")),
+            ("postgres://app:$tr0ngP-ss99@db/x", format!("postgres://app:{r}@db/x")),
+            ("postgres://app:%40dmin-99@db/x", format!("postgres://app:{r}@db/x")),
+            (r#"{"db_password": "S3cure!Pass#2024"}"#, format!(r#"{{"db_password": "{r}"}}"#)),
         ] {
             assert_eq!(redacted(text), expected, "{text}");
         }
@@ -553,6 +645,15 @@ mod tests {
             "client = Client(API_KEY=settings.api_key, SECRET_KEY=os.environ['SECRET'])",
             "const API_KEY = process.env.API_KEY;",
             "SECRET_NAME=projects/one/secrets/db/versions/latest",
+            "API_KEY=get_secret(\"prod/key\", region).value,",
+            "Client(API_KEY=config.load(path)[\"key\"], SECRET_KEY=settings.secret_key)",
+            "    API_KEY=read_key_from_vault(",
+            "API_KEY=%OPENAI_API_KEY% make deploy",
+            "ADMIN_TOKEN=<personal access token> \\",
+            "DB_PASSWORD=/run/secrets/db_password",
+            "DB_PASSWORD=********",
+            "format!(\"DB_PASSWORD={password}\")",
+            "format!(\"postgres://admin:{password}@{host}/prod\")",
             "export OPENAI_API_KEY=\"your-api-key\"",
             "ANTHROPIC_API_KEY=sk-ant-your-key-goes-right-here",
             "DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres",
@@ -566,6 +667,29 @@ mod tests {
         ] {
             assert_eq!(redact_command_output(text), (text.to_string(), 0));
         }
+    }
+
+    /// A password generator uses every symbol, and none of them makes a value source code.
+    #[test]
+    fn random_passwords_are_redacted_whatever_symbols_they_hold() {
+        const CHARACTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789\
+            !#$%&()*+,-./:;<=>?@[\\]^_`{|}~";
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut shown = Vec::new();
+        for _ in 0..5_000 {
+            let password: String = (0..20)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    char::from(CHARACTERS[(state >> 32) as usize % CHARACTERS.len()])
+                })
+                .collect();
+            if redact_command_output(&format!("DB_PASSWORD={password}")).1 == 0 {
+                shown.push(password);
+            }
+        }
+        assert!(shown.len() < 50, "{} of 5000 are shown: {shown:?}", shown.len());
     }
 
     const KEY: &str = "-----BEGIN RSA PRIVATE KEY-----\n\

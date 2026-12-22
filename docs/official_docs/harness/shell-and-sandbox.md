@@ -121,9 +121,19 @@ look at each directory after the first command.
 Redaction replaces a value with `[redacted: secret-pattern]` before the result, the progress
 events, the kept output and the session store receive it. It recognizes key formats of common
 providers, private-key blocks, bearer tokens, passwords in URLs, and assignments to variables
-such as `API_KEY`, `TOKEN` or `PASSWORD`. Paths, placeholders, references to other variables,
-expressions in source code and names that only contain such a word (`SORT_KEY`, `SSH_KEY_PATH`)
-keep their value, so the text a model edits by is the text in the file.
+such as `API_KEY`, `TOKEN` or `PASSWORD`. Names that only contain such a word (`SORT_KEY`,
+`SSH_KEY_PATH`) keep their value, and so do these, so the text a model edits by is the text in
+the file:
+
+| Kept | Only as |
+|---|---|
+| A reference | `$NAME`, `%NAME%`, `{name}` or `<what goes here>` as the whole value, or a value that begins with `${`, `$(` or `{{` |
+| A call or an index | `name(…)` or `name[…]` up to the end of the value |
+| A path | `/…`, `~/…`, `./…` or `../…` without other symbols |
+| A field with the setting's own name | `API_KEY=settings.api_key` |
+| A placeholder | `changeme`, `your-…`, `****` and the like |
+
+A password that merely holds such a symbol is redacted.
 
 > **Important:** redaction covers a command's output, not the command: a secret the model writes
 > into a command is recorded as written. It matches shapes. A secret without one
