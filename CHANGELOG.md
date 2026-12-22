@@ -1494,6 +1494,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shell started — `ls`, `sleep`, `cat` — exited with status 127 at once. The private copy is now
   relocated to the address where the installation's runtime is mapped, with ASLR off.
 
+### Contributors
+
+Thank you to [@mengjunwei](https://github.com/mengjunwei), [@juusirantala](https://github.com/juusirantala),
+[@mikefaille](https://github.com/mikefaille), [@Suresh-cqu](https://github.com/Suresh-cqu), and
+[@jkmaina](https://github.com/jkmaina) for their contributions to v3.1.0.
+
 ## [3.0.0] - 2026-11-30
 
 ### Highlights
