@@ -102,7 +102,7 @@ pub struct ConformanceArgs {
     #[arg(long, value_name = "RECORD")]
     pub anchor: Option<String>,
     /// Also run the `GET` checks of the edge's routes; only against a deployment on this
-    /// machine (A-I9)
+    /// machine
     #[arg(long)]
     pub active: bool,
     /// Pages sampled (default: the verifier's 20)

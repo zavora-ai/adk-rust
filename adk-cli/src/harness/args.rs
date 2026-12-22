@@ -98,12 +98,12 @@ pub struct HarnessArgs {
     #[arg(long = "member", value_parser = parse_member, value_name = "NAME=KIND")]
     pub members: Vec<MemberArg>,
 
-    /// Turn long-term memory off: nothing is recalled or learned (spec 3.1 §7.15.2)
+    /// Turn long-term memory off: nothing is recalled or learned
     #[arg(long)]
     pub no_memory: bool,
 
     /// Turn the kernel's consolidation tick off: `adk-rust up` neither distils missed
-    /// sessions nor tidies assumed facts (spec 3.2 §7.5)
+    /// sessions nor tidies assumed facts
     #[arg(long)]
     pub no_consolidation: bool,
 
@@ -111,11 +111,11 @@ pub struct HarnessArgs {
     ///
     /// The default is the model provider's own embedder for Gemini and OpenAI, else the
     /// local ONNX model, else lexical recall; another provider only when chosen here or in
-    /// `[memory] embedder` (spec 3.1 §7.32).
+    /// `[memory] embedder`.
     #[arg(long, value_parser = parse_embedder, value_name = "EMBEDDER")]
     pub embedder: Option<EmbedderArg>,
 
-    /// Declare web_fetch (on by default in this binary; spec 3.1 §7.20)
+    /// Declare web_fetch (on by default in this binary)
     #[arg(long, conflicts_with = "no_web")]
     pub web: bool,
 
@@ -129,36 +129,36 @@ pub struct HarnessArgs {
 
     /// Where web search runs: provider (the model provider's built-in search, the
     /// default), off, searxng (SEARXNG_URL or `[web] searxng_url`) or deepseek
-    /// (DEEPSEEK_API_KEY); spec 3.1 §7.20
+    /// (DEEPSEEK_API_KEY)
     #[arg(long, value_parser = parse_search, value_name = "SEARCH")]
     pub search: Option<SearchArg>,
     /// Reasoning effort of this session's model clients: low, medium or high
-    /// (default: the `[effort]` policy, medium in ask; spec 3.1 §7.23)
+    /// (default: the `[effort]` policy, medium in ask)
     #[arg(long, value_parser = parse_effort, value_name = "LEVEL")]
     pub effort: Option<Effort>,
 
     /// Where the key sealing harness.db is kept: `keychain:<entry>`, `secret:<provider>/<name>`
-    /// or `env:<VAR>` (default: `[store] key` in the user config; spec 3.1 §7.12)
+    /// or `env:<VAR>` (default: `[store] key` in the user config)
     #[arg(long, value_name = "SOURCE")]
     pub store_key: Option<String>,
 
-    /// Run no hooks, not even the workspace's (spec 3.1 §7.22)
+    /// Run no hooks, not even the workspace's
     #[arg(long = "no-hooks")]
     pub no_hooks: bool,
 
-    /// Take no snapshots before turns, so /rewind cannot restore files (spec 3.1 §7.27)
+    /// Take no snapshots before turns, so /rewind cannot restore files
     #[arg(long = "no-snapshots")]
     pub no_snapshots: bool,
 
     /// Where plans and goal graphs are checkpointed: sqlite://, postgres://, redis://,
     /// mongodb://, neo4j:// or firestore:// (default: `[plan] checkpointer` in the user
-    /// config, else the store the sessions are in; spec 3.1 §7.11)
+    /// config, else the store the sessions are in)
     #[arg(long, value_name = "URL", conflicts_with = "ephemeral")]
     pub checkpointer: Option<String>,
 
     /// Preset: coding, or personal — a workspace of notes and files under the kernel home
     /// instead of a repository, no host shell, and quiet time and a daily spending limit
-    /// asked for at its first run (spec 3.3 §10 H1)
+    /// asked for at its first run
     #[arg(long, value_parser = parse_preset, value_name = "PRESET")]
     pub preset: Option<Preset>,
 

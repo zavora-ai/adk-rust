@@ -760,7 +760,7 @@ impl HarnessLauncher {
                 #[arg(long)]
                 host: Option<IpAddr>,
             },
-            /// Run the harness as the agent kernel, in the foreground (spec 3.2 §8.1)
+            /// Run the harness as the agent kernel, in the foreground
             Up {
                 #[arg(long, default_value_t = 8080)]
                 port: u16,

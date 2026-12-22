@@ -99,7 +99,7 @@ pub struct Target {
 #[derive(clap::Subcommand, Debug, Clone)]
 pub enum JobsCommand {
     /// Raise a job one level and grant the standing rules its new level needs: the owner's
-    /// decision, never the site's (A-I13).
+    /// decision, never the site's.
     Promote {
         /// The job, such as review-replies
         job: String,
@@ -127,7 +127,7 @@ pub struct NewArgs {
     /// directory); with --agency, the agency's directory
     pub dir: Option<PathBuf>,
     /// One harness for many sites: the site goes into {dir}/{domain} and is listed in
-    /// {dir}/agency.toml, and every listed site is served, each isolated (A-I22)
+    /// {dir}/agency.toml, and every listed site is served, each isolated
     #[arg(long)]
     pub agency: bool,
     /// The site's kind
