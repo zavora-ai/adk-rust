@@ -95,7 +95,7 @@
 //! | `vertex-memory` | Vertex AI Memory Bank on the Gemini Enterprise Agent Platform |
 //! | `graph-memory` | `GraphMemoryService`, the SQLite knowledge graph; implies `sqlite-memory` |
 //! | `embedding-trait` | The `EmbeddingProvider` trait without a vector backend |
-//! | `conformance` | The `conformance` module and `memory_conformance_tests!`, the id and expiry suite for a backend's tests |
+//! | `conformance` | The `conformance` module and `memory_conformance_tests!`, the id, expiry and text search suite for a backend's tests |
 
 pub mod adapter;
 #[cfg(feature = "conformance")]

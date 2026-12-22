@@ -1,4 +1,4 @@
-//! Every `MemoryService` backend runs the id and expiry conformance suite
+//! Every `MemoryService` backend runs the id, expiry and text search conformance suite
 //! (`adk_memory::conformance`).
 //!
 //! The in-memory, SQLite and knowledge-graph suites run everywhere. The suites that need a
@@ -34,6 +34,16 @@ impl MemoryServiceHarness for InMemory {
 
 mod in_memory {
     adk_memory::memory_conformance_tests!(harness = super::InMemory);
+
+    #[tokio::test]
+    async fn ordinary_questions_find_their_answers() {
+        adk_memory::conformance::ordinary_questions_find_their_answers(&super::InMemory).await;
+    }
+
+    #[tokio::test]
+    async fn keyword_scores_are_shares_of_the_question() {
+        adk_memory::conformance::keyword_scores_are_shares_of_the_question(&super::InMemory).await;
+    }
 }
 
 #[cfg(feature = "sqlite-memory")]
@@ -56,6 +66,16 @@ mod sqlite {
     }
 
     adk_memory::memory_conformance_tests!(harness = Sqlite);
+
+    #[tokio::test]
+    async fn ordinary_questions_find_their_answers() {
+        adk_memory::conformance::ordinary_questions_find_their_answers(&Sqlite).await;
+    }
+
+    #[tokio::test]
+    async fn keyword_scores_are_shares_of_the_question() {
+        adk_memory::conformance::keyword_scores_are_shares_of_the_question(&Sqlite).await;
+    }
 }
 
 #[cfg(feature = "graph-memory")]
@@ -78,6 +98,11 @@ mod graph {
     }
 
     adk_memory::memory_conformance_tests!(harness = Graph);
+
+    #[tokio::test]
+    async fn ordinary_questions_find_their_answers() {
+        adk_memory::conformance::ordinary_questions_find_their_answers(&Graph).await;
+    }
 }
 
 #[cfg(feature = "redis-memory")]
@@ -100,6 +125,18 @@ mod redis {
         #[ignore = "needs a Redis server at REDIS_URL"]
         harness = Redis
     );
+
+    #[tokio::test]
+    #[ignore = "needs a Redis server at REDIS_URL"]
+    async fn ordinary_questions_find_their_answers() {
+        adk_memory::conformance::ordinary_questions_find_their_answers(&Redis).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a Redis server at REDIS_URL"]
+    async fn keyword_scores_are_shares_of_the_question() {
+        adk_memory::conformance::keyword_scores_are_shares_of_the_question(&Redis).await;
+    }
 }
 
 #[cfg(feature = "database-memory")]
@@ -157,6 +194,18 @@ mod postgres {
         #[ignore = "needs DATABASE_URL with pgvector; CI's postgres job runs it"]
         harness = Postgres
     );
+
+    #[tokio::test]
+    #[ignore = "needs DATABASE_URL with pgvector; CI's postgres job runs it"]
+    async fn ordinary_questions_find_their_answers() {
+        adk_memory::conformance::ordinary_questions_find_their_answers(&Postgres).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs DATABASE_URL with pgvector; CI's postgres job runs it"]
+    async fn keyword_scores_are_shares_of_the_question() {
+        adk_memory::conformance::keyword_scores_are_shares_of_the_question(&Postgres).await;
+    }
 }
 
 #[cfg(feature = "mongodb-memory")]
@@ -187,6 +236,12 @@ mod mongodb {
         #[ignore = "needs a MongoDB server at MONGODB_URL"]
         harness = Mongo
     );
+
+    #[tokio::test]
+    #[ignore = "needs a MongoDB server at MONGODB_URL"]
+    async fn ordinary_questions_find_their_answers() {
+        adk_memory::conformance::ordinary_questions_find_their_answers(&Mongo).await;
+    }
 }
 
 #[cfg(feature = "neo4j-memory")]
@@ -221,4 +276,10 @@ mod neo4j {
         #[ignore = "needs a Neo4j server at NEO4J_URL"]
         harness = Neo4j
     );
+
+    #[tokio::test]
+    #[ignore = "needs a Neo4j server at NEO4J_URL"]
+    async fn ordinary_questions_find_their_answers() {
+        adk_memory::conformance::ordinary_questions_find_their_answers(&Neo4j).await;
+    }
 }
