@@ -22,7 +22,9 @@ use adk_awp::v2::store::{ConsentRecord, LeadStore};
 use adk_core::{AdkError, Result};
 use adk_harness::website::{SIGNAL_FIELD_MAX_CHARS, screen_bounded};
 use adk_kernel::charter::SignalSink;
-use adk_server::awp::{EdgeEvents, SignalEmitter, SiteHit, SiteSearch, SubjectData, ThreadSink};
+use adk_server::awp::{
+    EdgeEvents, LeadsData, SignalEmitter, SiteHit, SiteSearch, SubjectData, ThreadSink,
+};
 use adk_site::live::{LiveStore, LiveValue};
 use adk_site::pipeline::{Announcement, Announcer};
 use async_trait::async_trait;
@@ -181,9 +183,11 @@ impl SubjectData for SiteSubjectData {
         Ok(json!({ "leads": leads, "contacts": contacts }))
     }
 
-    async fn erase(&self, _subject: &str, receipts: &[ConsentRecord]) -> Result<usize> {
-        // A lead keeps only a reference; the contact book holds the person's details.
-        self.contacts.erase(&receipt_ids(receipts)).await
+    async fn erase(&self, subject: &str, receipts: &[ConsentRecord]) -> Result<usize> {
+        // A lead's answers are the visitor's own words, so its leads go as well as the
+        // contact. Leads first: a failure leaves the receipts, and the visitor can ask again.
+        let leads = LeadsData::new(Arc::clone(&self.leads)).erase(subject, receipts).await?;
+        Ok(leads + self.contacts.erase(&receipt_ids(receipts)).await?)
     }
 }
 
