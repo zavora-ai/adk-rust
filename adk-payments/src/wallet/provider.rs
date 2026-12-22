@@ -167,7 +167,10 @@ pub trait WalletProvider: Send + Sync {
     ///
     /// Returns `wallet.insufficient_funds` when the funds do not cover the amount,
     /// `wallet.currency_mismatch` for another currency, `wallet.key_reused` for a repeated
-    /// reference with another amount, or the provider's error.
+    /// reference with another amount, or the provider's error. As for
+    /// [`PaymentRail::execute`](super::PaymentRail::execute), an error that leaves open whether
+    /// the money moved has category `Timeout`, `Cancelled` or `Internal`, or code
+    /// `wallet.outcome_unknown`.
     async fn debit(&self, request: &DebitRequest) -> Result<Debit>;
 
     /// Returns a debit's money because its payment did not happen. Voiding a voided debit

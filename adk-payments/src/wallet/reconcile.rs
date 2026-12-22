@@ -51,6 +51,13 @@ pub enum Discrepancy {
         /// The debited amount.
         amount: u64,
     },
+    /// A payment nothing has settled yet: it may or may not have been made.
+    UncertainPayment {
+        /// The wallet's payment id.
+        payment_id: String,
+        /// The wallet's amount.
+        amount: u64,
+    },
 }
 
 /// The result of reconciling a window (spec 3.5 §7.14).
@@ -108,7 +115,7 @@ pub(crate) struct Statements {
     pub(crate) by_source: BTreeMap<String, Vec<StatementEntry>>,
 }
 
-/// Compares the settled and failed payments of a window with the sources' statements.
+/// Compares the settled, failed and uncertain payments of a window with the sources' statements.
 ///
 /// `source_of` names the statement a payment's money shows in. A statement reference that
 /// names a payment settled outside the window (`known_elsewhere`) is not a discrepancy:
@@ -175,6 +182,13 @@ pub(crate) fn compare(
         }
     }
     for record in payments {
+        if record.state == PaymentState::Uncertain {
+            observed.remove(&(source_of(record), record.id.clone()));
+            discrepancies.push(Discrepancy::UncertainPayment {
+                payment_id: record.id.clone(),
+                amount: record.amount,
+            });
+        }
         if record.state == PaymentState::Failed && record.debit_outstanding {
             let amount = record.debit.as_ref().map_or(record.amount, |debit| debit.amount);
             observed.remove(&(source_of(record), record.id.clone()));

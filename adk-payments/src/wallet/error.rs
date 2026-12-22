@@ -28,6 +28,15 @@ pub const WALLET_PAYMENT_NOT_FOUND_CODE: &str = "wallet.payment_not_found";
 pub const WALLET_PAYMENT_IN_PROGRESS_CODE: &str = "wallet.payment_in_progress";
 /// The owner refused the payment asked for with this key.
 pub const WALLET_PAYMENT_REJECTED_CODE: &str = "wallet.payment_rejected";
+/// A rail or provider cannot tell whether its payment went through. The wallet records the
+/// payment as [`PaymentState::Uncertain`](super::PaymentState::Uncertain) whatever the
+/// error's category.
+pub const WALLET_OUTCOME_UNKNOWN_CODE: &str = "wallet.outcome_unknown";
+/// The payment asked for may already have been made: with this key, or with another key to the
+/// same payee for the same amount. It must be settled before it is paid again.
+pub const WALLET_PAYMENT_UNCERTAIN_CODE: &str = "wallet.payment_uncertain";
+/// The payment is not uncertain, so there is nothing to resolve.
+pub const WALLET_NOT_UNCERTAIN_CODE: &str = "wallet.not_uncertain";
 /// The payment asked for with this key failed; nothing was paid.
 pub const WALLET_PAYMENT_FAILED_CODE: &str = "wallet.payment_failed";
 /// A held payment is decided by approval or rejection only.
@@ -55,6 +64,17 @@ pub(crate) fn refused(code: &'static str, message: impl Into<String>) -> AdkErro
     );
     AdkError::new(ErrorComponent::Guardrail, ErrorCategory::Forbidden, code, message.into())
         .with_details(details)
+}
+
+/// Whether `error`, from a rail or provider asked to move money, leaves open that it did: no
+/// answer came, or none the adapter could read. A refusal and a payee that is down moved
+/// nothing.
+pub(crate) fn outcome_unknown(error: &AdkError) -> bool {
+    error.code == WALLET_OUTCOME_UNKNOWN_CODE
+        || matches!(
+            error.category,
+            ErrorCategory::Timeout | ErrorCategory::Cancelled | ErrorCategory::Internal
+        )
 }
 
 /// A malformed request or policy.

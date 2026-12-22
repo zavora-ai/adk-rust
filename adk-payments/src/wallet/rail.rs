@@ -118,6 +118,14 @@ pub trait PaymentRail: Send + Sync {
     ///
     /// Returns the rail's error when the payment did not settle; for a wallet-funded rail
     /// the wallet then voids the debit.
+    ///
+    /// A rail that cannot tell, because no answer came or it could not be read, says so with
+    /// category `Timeout`, `Cancelled` or `Internal`, or with code
+    /// [`wallet.outcome_unknown`](super::WALLET_OUTCOME_UNKNOWN_CODE) in any category. The
+    /// wallet then keeps the debit and the budget, and the payment is
+    /// [`PaymentState::Uncertain`](super::PaymentState::Uncertain). Every other category means
+    /// that nothing was paid, so a connection lost after the request was sent is not
+    /// `Unavailable`.
     async fn execute(&self, payment: &RailPayment) -> Result<RailSettlement>;
 
     /// The rail's own statement for `[from, to)`, for rails whose money does not pass
