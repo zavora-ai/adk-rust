@@ -382,9 +382,10 @@ async fn the_same_payment_waits_while_one_is_being_made() {
     while bank.calls() == 0 {
         tokio::task::yield_now().await;
     }
+    let caller = finance();
     for wallet in [f.wallet.clone(), beside(&f, &bank)] {
         let again =
-            tokio::time::timeout(Duration::from_millis(50), wallet.pay(coffee("c-2"), &finance()));
+            tokio::time::timeout(Duration::from_millis(50), wallet.pay(coffee("c-2"), &caller));
         let error = again.await.expect("it is answered without asking the bank").unwrap_err();
         assert_eq!(error.code, WALLET_PAYMENT_IN_PROGRESS_CODE);
     }
