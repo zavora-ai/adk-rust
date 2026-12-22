@@ -4,7 +4,7 @@
 //! | Tool | Effect | Scope | What it does |
 //! |------|--------|-------|--------------|
 //! | `wallet_pay` | `NonIdempotent` | `payments:payment:execute` | Pays within the category's mandate; holds a payment over a limit for the owner through the run's confirmation flow |
-//! | `wallet_status` | `ReadOnly` | — | Caps, spend, remaining budget, pauses and held payments |
+//! | `wallet_status` | `ReadOnly` | — | Caps, spend, remaining budget, pauses, held and uncertain payments |
 //!
 //! There is no tool to raise a cap, add a payee, add a payment method or open an account,
 //! and `wallet_pay` refuses arguments beyond its schema, so no model can ask for one.
@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use super::engine::{PaymentRequest, Wallet, WalletCaller};
 use super::policy::{Payee, SpendCategory, category_name};
-use super::store::PaymentRecord;
+use super::store::{HoldReason, PaymentRecord};
 use crate::auth::PAYMENT_EXECUTE_SCOPES;
 
 /// The name of the tool that pays from the wallet.
@@ -71,6 +71,15 @@ fn settled_response(record: &PaymentRecord) -> Value {
         "currency": record.currency,
         "ownerApproved": record.owner_approved(),
         "proof": record.settlement.as_ref().and_then(|settlement| settlement.proof.clone()),
+    })
+}
+
+fn held_response(record: &PaymentRecord) -> Value {
+    json!({
+        "status": "held",
+        "paymentId": record.id,
+        "reason": record.hold.as_ref().map(ToString::to_string).unwrap_or_default(),
+        "message": "the payment waits for the owner's decision",
     })
 }
 
@@ -158,12 +167,7 @@ impl WalletPayTool {
         let mut actions = ctx.actions();
         actions.tool_confirmation = Some(request);
         ctx.set_actions(actions);
-        Ok(json!({
-            "status": "held",
-            "paymentId": record.id,
-            "reason": reason,
-            "message": "the payment waits for the owner's decision",
-        }))
+        Ok(held_response(&record))
     }
 
     /// Pays the arguments an approver substituted: checked against the run's policy, then
@@ -201,6 +205,12 @@ impl WalletPayTool {
         let request = pay_request(format!("{key}/edited"), args);
         match self.wallet.pay(request, caller).await? {
             super::engine::PaymentOutcome::Settled(record) => Ok(settled_response(&record)),
+            // The approver did not know that it may repeat a payment.
+            super::engine::PaymentOutcome::Held(record)
+                if matches!(record.hold, Some(HoldReason::MayRepeat { .. })) =>
+            {
+                Ok(held_response(&record))
+            }
             super::engine::PaymentOutcome::Held(record) => {
                 let record =
                     self.wallet.decide_governed(&record.id, true, subject, message, caller).await?;
@@ -307,7 +317,8 @@ impl Tool for WalletStatusTool {
 
     fn description(&self) -> &str {
         "Read the site wallet: each category's cap, spend this period, remaining budget, \
-         rail, allowed payees and pause, the payments waiting for the owner, and the balance."
+         rail, allowed payees and pause, the payments waiting for the owner, the payments that \
+         may or may not have been made, and the balance."
     }
 
     fn parameters_schema(&self) -> Option<Value> {
@@ -327,27 +338,28 @@ impl Tool for WalletStatusTool {
     }
 
     async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> Result<Value> {
-        let held: Vec<Value> = self
-            .wallet
-            .held()
-            .await?
-            .iter()
-            .map(|record| {
+        let list = |records: Vec<PaymentRecord>, reason: fn(&PaymentRecord) -> Option<String>| {
+            let line = |record: &PaymentRecord| {
                 json!({
                     "paymentId": record.id,
                     "category": category_name(record.category),
                     "payee": record.payee.id,
                     "amount": record.amount,
-                    "reason": record.hold.as_ref().map(ToString::to_string),
+                    "reason": reason(record),
                 })
-            })
-            .collect();
+            };
+            records.iter().map(line).collect::<Vec<Value>>()
+        };
+        let uncertain = list(self.wallet.uncertain().await?, |record| record.error.clone());
+        let held =
+            list(self.wallet.held().await?, |record| record.hold.as_ref().map(ToString::to_string));
         Ok(json!({
             "currency": self.wallet.policy().currency,
             "period": self.wallet.policy().period,
             "balance": self.wallet.balance().await?,
             "categories": self.wallet.status().await?,
             "held": held,
+            "uncertain": uncertain,
         }))
     }
 }
