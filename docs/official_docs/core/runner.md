@@ -623,7 +623,7 @@ fn build(agent: Arc<dyn adk_core::Agent>) -> adk_core::Result<Runner> {
   the cap (`adk.budget.limit` is `units.<unit>`, such as `units.images`). The call
   commits what it used and returns the rest; a failed call returns all of it. A
   call that declares no units is not held back, and its units count once it
-  commits. A tracker resumed from recorded usage counts units from the resume.
+  commits.
 
 A run that reaches a limit yields a final event explaining why — persisted with
 the session, with `llm_response.error_code` set to the `budget.*` code and the
@@ -644,6 +644,30 @@ Agents that call models outside `LlmAgent`, `CodeActAgent` and
 through `ModelCallScope::for_run`. Pass a `BudgetTracker` in
 `RunConfig::budget_tracker` to `run_with_config` to share one budget across
 several runs.
+
+### Budgets of durable runs
+
+A run on a [durable worker](durable-runtime.md) has one budget however often it stops. The
+runner records what the run has spent on every event it persists (`RunSpend`, under
+`adk.run.spend` in `llm_response.provider_metadata`), and the attempt that continues the run —
+after an approval, an unfreeze, a wake, or on another worker after a crash — resumes its
+tracker from the latest record.
+
+| Limit | Across attempts |
+|-------|-----------------|
+| Model calls, tokens, cost, units | Everything the run used, delegates and compaction summaries included |
+| Tool calls | Every call that ran. A call held for approval counts once, when it is resumed |
+| Wall time | The time the run spent executing. Time it is parked — waiting for a person, frozen, asleep — is not counted |
+
+- **Over the limit at resume**: the run makes no further model call and finishes `Failed`
+  with the `budget.*` error, which the worker does not retry. A call that was approved still
+  executes when tool calls are left, as it would have within one attempt.
+- **A changed limit applies at the next attempt**: a worker restarted with a lower limit stops
+  a parked run that has already passed it; one restarted with a higher limit lets it go on.
+- **After a crash**, a model call that was in flight is not counted, because nothing reported
+  what it used. `max_attempts` bounds how often that can happen.
+- **Hosts that run their own worker** read the record with `RunSpend::of_run` and build the
+  tracker with `BudgetTracker::resume_spend`.
 
 ## Agent Transfers
 

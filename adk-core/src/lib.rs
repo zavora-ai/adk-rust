@@ -308,7 +308,8 @@ pub use approval::{
 };
 pub use budget::{
     BUDGET_LIMIT_KEY, BUDGET_RECORDED_KEY, BudgetExceeded, BudgetLimit, BudgetTracker, BudgetUsage,
-    ModelCallMeter, RunBudget, budget_exceeded_event, generate_with_budget, meter_stream,
+    ModelCallMeter, RUN_SPEND_KEY, RunBudget, RunSpend, budget_exceeded_event,
+    generate_with_budget, meter_stream,
 };
 pub use budget_tree::{
     BUDGET_CEILING_EXCEEDED_CODE, BudgetCeiling, BudgetCeilings, BudgetError, BudgetHold,
