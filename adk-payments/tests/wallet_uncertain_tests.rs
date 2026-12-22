@@ -13,14 +13,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use adk_agent::LlmAgentBuilder;
-use adk_core::audit_log::AuditRecordOutcome;
+use adk_core::audit_log::{AuditRecordDraft, AuditRecordOutcome, AuditRecorder, AuditTrail};
 use adk_core::identity::{SessionId, UserId};
 use adk_core::{
     AdkError, Agent, ApprovalDecision, ApprovalScope, ApprovalStore as _, Artifacts,
     CallbackContext, Clock as _, Content, ErrorCategory, ErrorComponent, EventActions,
     InMemoryApprovalStore, ManualClock, MemoryEntry, ReadonlyContext, Result, RunConfig,
     SpendLedger, SubjectRef, Tool as _, ToolApproval, ToolConfirmationDecision,
-    ToolConfirmationHandler, ToolConfirmationRequest, ToolContext,
+    ToolConfirmationRequest, ToolContext,
 };
 use adk_model::{ScriptedLlm, ScriptedResponse};
 use adk_payments::wallet::{
@@ -745,6 +745,8 @@ enum Fault {
     Lost,
     /// It stores the payment and the answer is lost.
     Unanswered,
+    /// It never answers.
+    Stalled,
 }
 
 /// A store that fails to record a settled payment, once or every time.
@@ -768,6 +770,9 @@ impl WalletStore for Failing {
             PaymentState::Settled => *self.fault.lock().unwrap(),
             _ => None,
         };
+        if fault == Some(Fault::Stalled) {
+            std::future::pending::<()>().await;
+        }
         if fault != Some(Fault::Lost) {
             let stored = self.store.update_if(record, expected).await?;
             if fault.is_none() {
@@ -889,7 +894,7 @@ async fn an_approval_that_may_repeat_a_payment_is_asked_for_again() {
     assert_eq!(decided.state, PaymentState::Settled);
 }
 
-/// The context of a `wallet_pay` or `wallet_status` call, whose approver answers as told.
+/// The context of a `wallet_pay` or `wallet_status` call.
 struct Call {
     id: &'static str,
     run_config: RunConfig,
@@ -898,12 +903,8 @@ struct Call {
 }
 
 impl Call {
-    fn new(id: &'static str, approver: Option<Approver>) -> Arc<Self> {
-        let run_config = RunConfig {
-            tool_confirmation_handler: approver.map(|approver| Arc::new(approver) as _),
-            ..RunConfig::default()
-        };
-        Self::with(id, run_config)
+    fn new(id: &'static str) -> Arc<Self> {
+        Self::with(id, RunConfig::default())
     }
 
     /// A call in a run that was given the approval `request` asked for.
@@ -973,20 +974,6 @@ impl ToolContext for Call {
     }
 }
 
-/// Approves every call with these arguments instead.
-#[derive(Debug)]
-struct Approver(Value);
-
-#[async_trait]
-impl ToolConfirmationHandler for Approver {
-    async fn decide(&self, _request: &ToolConfirmationRequest) -> Result<ToolConfirmationDecision> {
-        Ok(ToolConfirmationDecision::Approve)
-    }
-    async fn decide_approval(&self, _request: &ToolConfirmationRequest) -> Result<ToolApproval> {
-        Ok(ToolApproval::approve().with_edited_args(self.0.clone()))
-    }
-}
-
 /// The arguments of a `wallet_pay` call for `cart`.
 fn cart_args(category: &str, amount: u64, cart: &str) -> Value {
     json!({
@@ -1003,11 +990,10 @@ async fn the_wallet_tools_say_what_is_uncertain() {
     let pay = wallet_pay_tool(f.wallet.clone());
     let rent = |amount: u64, cart: &str| cart_args("other", amount, cart);
     bank.answer(Answer::TimeOut);
-    pay.execute(Call::new("call-1", None), rent(600, "cart-1")).await.unwrap_err();
+    pay.execute(Call::new("call-1"), rent(600, "cart-1")).await.unwrap_err();
     let open = f.wallet.uncertain().await.unwrap()[0].id.clone();
 
-    let status =
-        wallet_status_tool(f.wallet.clone()).execute(Call::new("call-2", None), json!({})).await;
+    let status = wallet_status_tool(f.wallet.clone()).execute(Call::new("call-2"), json!({})).await;
     assert_eq!(
         status.unwrap()["uncertain"],
         json!([{
@@ -1017,8 +1003,11 @@ async fn the_wallet_tools_say_what_is_uncertain() {
     );
 
     bank.answer(Answer::Settle);
-    let lowered = Approver(rent(600, "cart-2"));
-    let answer = pay.execute(Call::new("call-3", Some(lowered)), rent(2_000, "cart-2")).await;
+    let over = Call::new("call-3");
+    pay.execute(over.clone(), rent(2_000, "cart-2")).await.unwrap();
+    let lowered = ToolApproval::approve().with_edited_args(rent(600, "cart-2"));
+    let config = RunConfig::builder().tool_approval(over.request().fingerprint(), lowered).build();
+    let answer = pay.execute(Call::with("call-3", config), rent(2_000, "cart-2")).await;
     let answer = answer.unwrap();
     assert_eq!(answer["status"], "held", "{answer}");
     assert!(answer["reason"].as_str().unwrap().contains(&open), "{answer}");
@@ -1055,7 +1044,7 @@ async fn a_payment_refused_as_uncertain_is_not_made_once_the_first_is_confirmed(
 
     // The agent can read that it was paid.
     let tool = wallet_status_tool(f.wallet.clone());
-    let status = tool.execute(Call::new("call-1", None), json!({})).await.unwrap();
+    let status = tool.execute(Call::new("call-1"), json!({})).await.unwrap();
     assert_eq!(
         status["confirmed"],
         json!([{
@@ -1121,7 +1110,7 @@ async fn a_second_payment_goes_through_once_the_owner_approves_it() {
         assert_eq!((outcome.is_settled(), &outcome.record().hold), (true, &None), "{key}");
     }
     let status = wallet_status_tool(f.wallet.clone());
-    let status = status.execute(Call::new("call-1", None), json!({})).await.unwrap();
+    let status = status.execute(Call::new("call-1"), json!({})).await.unwrap();
     assert_eq!(status["confirmed"], json!([]), "{first} is answered");
 }
 
@@ -1188,13 +1177,13 @@ async fn an_approval_given_before_does_not_answer_a_possible_repeat() {
     let args = || cart_args("other", 600, "cart-2");
     assert!(f.wallet.pay(rent("r-1"), &finance()).await.unwrap().is_settled());
     // Over what is left of the cap.
-    let first = Call::new("call-1", None);
+    let first = Call::new("call-1");
     assert_eq!(pay.execute(first.clone(), args()).await.unwrap()["status"], "held");
     let early = first.request();
     assert_eq!(early.args, args());
     bank.answer(Answer::TimeOut);
     let moved = cart_args("advertising", 600, "cart-3");
-    pay.execute(Call::new("call-2", None), moved).await.unwrap_err();
+    pay.execute(Call::new("call-2"), moved).await.unwrap_err();
     let open = f.wallet.uncertain().await.unwrap()[0].id.clone();
     bank.answer(Answer::Settle);
 
@@ -1218,65 +1207,308 @@ async fn an_approval_given_before_does_not_answer_a_possible_repeat() {
     }
 }
 
-/// The same through an agent whose host also asks for every payment: each approval the owner gives
-/// brings the payment nearer, and the third one makes it.
-#[tokio::test]
-async fn an_agents_possible_repeat_is_paid_once_the_owner_has_approved_it() {
-    let (f, bank) = wallet(RailFunding::Wallet, false);
-    let rent_cart = |key: &str, cart: &str| rent(key).with_rail_data(json!({ "cart": cart }));
-    bank.answer(Answer::TimeOut);
-    f.wallet.pay(rent_cart("r-1", "cart-1"), &finance()).await.unwrap_err();
-    let first = f.wallet.uncertain().await.unwrap()[0].id.clone();
-    bank.answer(Answer::Settle);
+/// An agent that pays from a wallet, in one session.
+struct FinanceAgent(Runner);
 
-    let model = ScriptedLlm::new(
-        "scripted",
-        [
-            ScriptedResponse::function_call(WALLET_PAY_TOOL, cart_args("other", 600, "cart-2")),
-            ScriptedResponse::text("The rent is paid."),
-        ],
-    );
-    let agent = LlmAgentBuilder::new("finance")
-        .model(Arc::new(model))
-        .tool(Arc::new(wallet_pay_tool(f.wallet.clone())))
-        .require_tool_confirmation(WALLET_PAY_TOOL)
-        .build()
-        .unwrap();
-    let sessions = Arc::new(InMemorySessionService::new());
-    let session = CreateRequest {
-        app_name: SITE.to_string(),
-        user_id: wallet_support::OWNER.to_string(),
-        session_id: Some("session-1".to_string()),
-        state: HashMap::new(),
-    };
-    sessions.create(session).await.unwrap();
-    let approvals = Arc::new(InMemoryApprovalStore::new());
-    let runner = Runner::builder()
-        .app_name(SITE)
-        .agent(Arc::new(agent) as Arc<dyn Agent>)
-        .session_service(sessions)
-        .run_config(RunConfig::builder().approval_store(approvals.clone()).build())
-        .build()
-        .unwrap();
-    let scope = ApprovalScope::new(SITE, wallet_support::OWNER, "session-1");
+impl FinanceAgent {
+    /// It makes `payments` one after the other. With `confirms`, the owner is asked about each
+    /// before the wallet is.
+    async fn new(
+        wallet: &Wallet,
+        confirms: bool,
+        payments: impl IntoIterator<Item = Value>,
+    ) -> Self {
+        let mut script: Vec<ScriptedResponse> = payments
+            .into_iter()
+            .map(|args| ScriptedResponse::function_call(WALLET_PAY_TOOL, args))
+            .collect();
+        script.push(ScriptedResponse::text("Done."));
+        let mut agent = LlmAgentBuilder::new("finance")
+            .model(Arc::new(ScriptedLlm::new("scripted", script)))
+            .tool(Arc::new(wallet_pay_tool(wallet.clone())))
+            .tool_timeout(Duration::from_millis(100));
+        if confirms {
+            agent = agent.require_tool_confirmation(WALLET_PAY_TOOL);
+        }
+        let sessions = Arc::new(InMemorySessionService::new());
+        let session = CreateRequest {
+            app_name: SITE.to_string(),
+            user_id: wallet_support::OWNER.to_string(),
+            session_id: Some("session-1".to_string()),
+            state: HashMap::new(),
+        };
+        sessions.create(session).await.unwrap();
+        let runner = Runner::builder()
+            .app_name(SITE)
+            .agent(Arc::new(agent.build().unwrap()) as Arc<dyn Agent>)
+            .session_service(sessions)
+            .build()
+            .unwrap();
+        Self(runner)
+    }
 
-    let mut told = false;
-    for given in 0..=3 {
+    /// Runs it with the decisions in `config`, and returns what it asks the owner.
+    async fn run(&self, config: RunConfig) -> Vec<ToolConfirmationRequest> {
         let user = UserId::try_from(wallet_support::OWNER).unwrap();
         let session = SessionId::try_from("session-1").unwrap();
         let message = Content::new("user").with_text("Pay the rent.");
-        let mut events = runner.run(user, session, message).await.unwrap();
-        while let Some(event) = events.next().await {
-            event.unwrap();
-        }
-        let pending = approvals.pending(&scope).await.unwrap();
-        assert_eq!((pending.len(), bank.calls()), if given < 3 { (1, 1) } else { (0, 2) });
-        for asked in pending {
-            told |= asked.request.args["mayRepeat"] == json!([first]);
-            approvals.decide(&scope, &asked.fingerprint, ToolApproval::approve()).await.unwrap();
+        let events = self.0.run_with_config(user, session, message, Some(config)).await.unwrap();
+        events
+            .filter_map(|event| async move { event.unwrap().actions.tool_confirmation })
+            .collect()
+            .await
+    }
+
+    /// Runs it until the owner has nothing to approve, and returns what they approved.
+    async fn run_with_an_inbox(&self) -> Vec<Value> {
+        let approvals = Arc::new(InMemoryApprovalStore::new());
+        let scope = ApprovalScope::new(SITE, wallet_support::OWNER, "session-1");
+        let mut approved = Vec::new();
+        loop {
+            self.run(RunConfig::builder().approval_store(approvals.clone()).build()).await;
+            let pending = approvals.pending(&scope).await.unwrap();
+            if pending.is_empty() {
+                return approved;
+            }
+            for asked in pending {
+                let approval = ToolApproval::approve();
+                approvals.decide(&scope, &asked.fingerprint, approval).await.unwrap();
+                approved.push(asked.request.args);
+            }
+            assert!(approved.len() < 5, "approvals do not bring the payment nearer: {approved:?}");
         }
     }
-    assert!(told, "the owner is told which payment it may repeat");
+}
+
+/// A decision that answers `request` by its call id: `bound` to what was asked, as over ACP, or for
+/// the call as such, as over A2A.
+fn approves(request: &ToolConfirmationRequest, bound: bool) -> RunConfig {
+    let id = request.function_call_id.clone().unwrap();
+    let decisions = HashMap::from([(id.clone(), ToolConfirmationDecision::Approve)]);
+    let mut config = RunConfig::builder().tool_confirmation_decisions(decisions);
+    if bound {
+        let bindings = HashMap::from([(id, request.fingerprint())]);
+        config = config.tool_confirmation_fingerprints(bindings);
+    }
+    config.build()
+}
+
+/// Leaves a payment of 600 to the landlord uncertain and returns its id.
+async fn uncertain_rent(f: &Fixture, bank: &Bank) -> String {
+    bank.answer(Answer::TimeOut);
+    let first = rent("r-1").with_rail_data(json!({ "cart": "cart-1" }));
+    f.wallet.pay(first, &finance()).await.unwrap_err();
+    bank.answer(Answer::Settle);
+    f.wallet.uncertain().await.unwrap()[0].id.clone()
+}
+
+/// The owner is asked about each payment before the call, and once more by the wallet when it may
+/// repeat another one: each approval brings that one nearer, and the third makes it. One that is
+/// over a limit is made on the first.
+#[tokio::test]
+async fn an_agents_held_payment_is_made_once_the_owner_has_approved_it() {
+    for (amount, approvals) in [(600, 3), (2_000, 1)] {
+        let (f, bank) = wallet(RailFunding::Wallet, false);
+        let first = uncertain_rent(&f, &bank).await;
+        let args = cart_args("other", amount, "cart-2");
+        let agent = FinanceAgent::new(&f.wallet, true, [args.clone()]).await;
+        let approved = agent.run_with_an_inbox().await;
+        assert_eq!((approved.len(), bank.calls()), (approvals, 2), "{approved:?}");
+        assert_eq!(approved[0], args);
+        if approvals > 1 {
+            assert_eq!(approved[1]["mayRepeat"], json!([first]), "the owner is told: {approved:?}");
+        }
+    }
+}
+
+/// An approval of the call itself, given by its id before the wallet knew that the payment may
+/// repeat another, does not answer that. The next one does.
+#[tokio::test]
+async fn an_approval_by_call_id_does_not_answer_a_later_repeat() {
+    let (f, bank) = wallet(RailFunding::Wallet, false);
+    let first = uncertain_rent(&f, &bank).await;
+    let args = cart_args("other", 600, "cart-2");
+    let agent = FinanceAgent::new(&f.wallet, true, [args.clone()]).await;
+    let asked = agent.run(RunConfig::default()).await;
+    assert_eq!(asked[0].args, args);
+
+    let asked = agent.run(approves(&asked[0], false)).await;
+    assert_eq!(bank.calls(), 1, "it was paid on an approval that knew nothing of {first}");
+    assert_eq!(asked[0].args["mayRepeat"], json!([first]));
+    assert!(agent.run(approves(&asked[0], false)).await.is_empty());
+    assert_eq!(bank.calls(), 2);
+}
+
+/// The owner approved this amount to this payee, so a limit does not ask for it again.
+#[tokio::test]
+async fn an_approval_by_call_id_answers_a_limit() {
+    for bound in [false, true] {
+        let (f, bank) = wallet(RailFunding::Wallet, false);
+        let args = cart_args("other", 2_000, "cart-1");
+        let agent = FinanceAgent::new(&f.wallet, true, [args]).await;
+        let asked = agent.run(RunConfig::default()).await;
+        assert!(agent.run(approves(&asked[0], bound)).await.is_empty());
+        assert_eq!(bank.calls(), 1, "bound: {bound}");
+    }
+}
+
+/// An approver lowers a payment, and the lowered one may repeat another: the owner is asked about
+/// that one, and it is made once they approve it.
+#[tokio::test]
+async fn an_edited_payment_that_may_repeat_another_reaches_the_owner() {
+    let (f, bank) = wallet(RailFunding::Wallet, false);
+    let first = uncertain_rent(&f, &bank).await;
+    let over = cart_args("other", 2_000, "cart-2");
+    let agent = FinanceAgent::new(&f.wallet, false, [over]).await;
+    let asked = agent.run(RunConfig::default()).await;
+    let lowered = cart_args("other", 600, "cart-2");
+    let approval = ToolApproval::approve().with_edited_args(lowered.clone());
+    let config = RunConfig::builder().tool_approval(asked[0].fingerprint(), approval).build();
+    let asked = agent.run(config).await;
+    assert_eq!(asked.len(), 1, "nobody is asked about the payment that waits");
+    assert_eq!((&asked[0].args["mayRepeat"], bank.calls()), (&json!([first]), 1));
+    assert_eq!(asked[0].args["amount"], lowered["amount"]);
+
+    let informed = ToolApproval::approve();
+    let config = RunConfig::builder().tool_approval(asked[0].fingerprint(), informed).build();
+    assert!(agent.run(config).await.is_empty());
+    let paid = f.wallet.payments(PaymentQuery::new(SITE).state(PaymentState::Settled)).await;
+    let paid: Vec<u64> = paid.unwrap().iter().map(|payment| payment.amount).collect();
+    assert_eq!((paid, bank.calls()), (vec![600], 2));
+    assert_eq!(f.wallet.held().await.unwrap(), []);
+}
+
+/// An audit trail that never answers when the first payment is recorded as made.
+#[derive(Default)]
+struct Stalling(AtomicUsize);
+
+#[async_trait]
+impl AuditRecorder for Stalling {
+    fn digest(&self, value: &Value) -> String {
+        adk_core::json_digest(value)
+    }
+    async fn record(&self, draft: AuditRecordDraft) -> Result<()> {
+        if draft.outcome == Some(AuditRecordOutcome::Succeeded)
+            && self.0.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+}
+
+/// The rail has answered, and the call times out while the wallet stores or audits the outcome.
+#[tokio::test]
+async fn a_payment_whose_caller_gave_up_after_the_rail_answered_is_not_repeated() {
+    for slow in ["store", "audit"] {
+        let (f, bank) = wallet(RailFunding::Wallet, false);
+        let fault = Mutex::new((slow == "store").then_some(Fault::Stalled));
+        let mut builder =
+            Wallet::builder(SITE, f.wallet.policy().clone(), Arc::new(f.provider.clone()))
+                .rail(Arc::new(bank.clone()))
+                .spend_ledger(f.ledger.clone() as Arc<dyn SpendLedger>)
+                .store(Arc::new(Failing { store: f.store.clone(), fault, once: true }))
+                .clock(Arc::new(f.clock.clone()));
+        if slow == "audit" {
+            builder = builder.audit(AuditTrail::new(Arc::new(Stalling::default())));
+        }
+        // The agent hears of a timeout and asks again in other words.
+        let mut again = cart_args("other", 200, "cart-1");
+        again["description"] = json!("the rent, once more");
+        let payments = [cart_args("other", 200, "cart-1"), again];
+        let agent = FinanceAgent::new(&builder.build().unwrap(), false, payments).await;
+        let asked = agent.run(RunConfig::default()).await;
+        assert_eq!(bank.calls(), 1, "the same payment was made twice with a slow {slow}");
+        let stored = f.wallet.payments(PaymentQuery::new(SITE)).await.unwrap();
+        assert_eq!(stored[0].state, PaymentState::Settled, "{slow}");
+        assert_eq!(asked[0].args["mayRepeat"], json!([stored[0].id]), "{slow}");
+        assert_eq!(status(&f).await.spent, 200, "{slow}");
+
+        assert!(agent.run(approves(&asked[0], false)).await.is_empty());
+        assert_eq!((bank.calls(), status(&f).await.spent), (2, 400), "{slow}");
+    }
+}
+
+/// Another process looked at the journal after the payment had settled and before its caller gave
+/// up.
+#[tokio::test]
+async fn every_process_knows_of_a_payment_whose_caller_gave_up() {
+    let (f, bank) = wallet(RailFunding::Wallet, false);
+    let paying = Wallet::builder(SITE, f.wallet.policy().clone(), Arc::new(f.provider.clone()))
+        .rail(Arc::new(bank.clone()))
+        .spend_ledger(f.ledger.clone() as Arc<dyn SpendLedger>)
+        .store(Arc::new(f.store.clone()))
+        .audit(AuditTrail::new(Arc::new(Stalling::default())))
+        .clock(Arc::new(f.clock.clone()))
+        .build()
+        .unwrap();
+    let (watching, caller) = (beside(&f, &bank), finance());
+    let mut pay = Box::pin(paying.pay(bill("k-1"), &caller));
+    while bank.calls() == 0 {
+        assert!(tokio::time::timeout(Duration::from_millis(5), &mut pay).await.is_err());
+    }
+    f.clock.advance(Duration::from_secs(60));
+    let water = PaymentRequest::new("w-1", SpendCategory::Other, Payee::new("water"), 10, "USD");
+    assert!(watching.pay(water, &caller).await.unwrap().is_settled());
+    f.clock.advance(Duration::from_secs(60));
+    drop(pay);
+    // It is marked without another call on the wallet.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    for (key, process) in [("w", &watching), ("p", &paying), ("s", &beside(&f, &bank))] {
+        let again = process.pay(bill(key), &caller).await.unwrap();
+        assert!(again.is_held(), "{key} paid the bill again");
+    }
+    assert_eq!(bank.calls(), 2);
+}
+
+/// A caller that heard that it paid may pay again, though the journal took the outcome later.
+#[tokio::test]
+async fn a_caller_that_got_its_answer_is_not_held() {
+    let (f, bank) = wallet(RailFunding::Wallet, false);
+    let fault = Mutex::new(Some(Fault::Lost));
+    let wallet = Wallet::builder(SITE, f.wallet.policy().clone(), Arc::new(f.provider.clone()))
+        .rail(Arc::new(bank.clone()))
+        .spend_ledger(f.ledger.clone() as Arc<dyn SpendLedger>)
+        .store(Arc::new(Failing { store: f.store.clone(), fault, once: true }))
+        .clock(Arc::new(f.clock.clone()))
+        .build()
+        .unwrap();
+    for key in ["k-1", "k-2", "k-3"] {
+        assert!(wallet.pay(bill(key), &finance()).await.unwrap().is_settled(), "{key}");
+        f.clock.advance(Duration::from_secs(1));
+    }
+    assert_eq!((bank.calls(), status(&f).await.spent), (3, 600));
+}
+
+/// Two instances buy the same metered call at one price. The refused one is told how long to wait.
+/// That is enough once the other has paused for as long, and rail data of its own spares it the
+/// wait.
+#[tokio::test]
+async fn a_refused_instance_is_told_how_long_to_wait() {
+    let (f, bank) = wallet(RailFunding::Wallet, false);
+    let other = beside(&f, &bank);
+    let metered =
+        |key: &str| PaymentRequest::new(key, SpendCategory::Other, Payee::new("model"), 5, "USD");
+    let mut next = 1;
+    for second in 0..=20 {
+        if second % 2 == 0 {
+            let paid = f.wallet.pay(metered(&format!("a-{second}")), &finance()).await;
+            assert!(paid.unwrap().is_settled());
+        }
+        if second == next {
+            let error = other.pay(metered(&format!("b-{second}")), &finance()).await.unwrap_err();
+            assert_eq!(error.code, WALLET_PAYMENT_IN_PROGRESS_CODE);
+            assert!(!error.is_retryable(), "whether a second one is meant is the caller's to say");
+            next += error.retry.retry_after().expect("it says how long to wait").as_secs();
+        }
+        f.clock.advance(Duration::from_secs(1));
+    }
+    assert_eq!((next, bank.calls()), (22, 11), "it waited as told and never had a turn");
+
+    let own = metered("b-own").with_rail_data(json!({ "extra": { "nonce": "b-own" } }));
+    assert!(other.pay(own, &finance()).await.unwrap().is_settled());
+    f.clock.advance(Duration::from_secs(2));
+    assert!(other.pay(metered("b-22"), &finance()).await.unwrap().is_settled());
 }
 
 /// The payee's id is text a model may write another way.

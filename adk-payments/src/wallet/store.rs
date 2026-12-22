@@ -195,9 +195,10 @@ pub struct PaymentRecord {
     /// What the rail reported once it settled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement: Option<RailSettlement>,
-    /// Why it failed, or why its outcome was unknown. A settled payment keeps it when it was
-    /// confirmed as paid only after it had been [uncertain](PaymentState::Uncertain), since its
-    /// caller may ask again for what was paid.
+    /// Why it failed, or why its outcome was unknown. A settled payment has it when its caller may
+    /// ask again for what was paid: it was confirmed only after it had been
+    /// [uncertain](PaymentState::Uncertain), or its caller gave up before it heard that it was
+    /// made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// When it was asked for.

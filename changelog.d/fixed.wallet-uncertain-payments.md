@@ -16,9 +16,20 @@
 - **A payment confirmed as paid after it had been uncertain is not repeated without the owner**
   (`adk-payments`, `wallet`): the caller never got an answer and may ask again, so the next same
   payment is held until the owner approves one. `wallet_status` lists such payments as `confirmed`.
+  The same holds for a payment whose caller gave up after the rail had answered, as when a slow
+  store or audit trail outlasts the tool's timeout.
+- **A refusal because the same payment has just settled says how long to wait** (`adk-payments`,
+  `wallet`): `retry_after` is 3 seconds. Instances that share a wallet and make the same payment
+  over and over give each its own rail data, or one of them can be refused for as long as another
+  keeps paying.
 - **The owner is told what a held payment may repeat** (`adk-payments`, `wallet`): the confirmation
   request of `wallet_pay` lists the payments as `mayRepeat`, so an approval of the same arguments
-  given earlier does not answer it.
+  given earlier does not answer it, and neither does an answer over A2A to the question before the
+  call. A payment an approver edits is asked about in the same way when it may repeat another.
+- **A payment over a limit is made once a person has approved it** (`adk-payments`, `wallet`): where
+  every `wallet_pay` is confirmed before it runs and the approvals are kept in a store, as on a site
+  whose running costs are at "Act with approval", the approval was used up before the wallet asked,
+  and the payment stayed held however often it was approved.
 - **Payments a caller or a stopped process gave up on are recovered** (`adk-payments`, `wallet`):
   they stayed `executing` for good, and every retry was told to wait. They become uncertain at once
   when the caller gives up, and after `WalletBuilder::interrupted_after` (15 minutes) when the

@@ -52,6 +52,10 @@ const CLOCK_MARGIN: i64 = 3;
 /// caller never heard of it.
 const CONFIRMED_DAYS: i64 = 31;
 
+/// How many minutes after a payment settled its caller may give up on it, for a process that
+/// already saw it as settled to look again.
+const GIVES_UP_WITHIN: i64 = 15;
+
 /// A payment the site asks the wallet to make (spec 3.5 §7.14).
 ///
 /// `key` makes it exactly once: a repeated key returns the first payment's outcome, and a
@@ -297,10 +301,12 @@ struct Attempts {
     unrecorded: Vec<Unrecorded>,
     /// Those whose outcome it recorded in the last minute, by its own clock.
     made: HashMap<String, DateTime<Utc>>,
+    /// Those the rail made and whose caller gave up before it heard so, until the journal says it.
+    unheard: HashSet<String>,
 }
 
-/// The payments confirmed as paid after they had been uncertain, which nobody has been asked
-/// about since. Their caller was told that the outcome was unknown and may ask again.
+/// The payments made without their caller hearing of it, because they had been uncertain or it
+/// gave up, which nobody has been asked about since. The caller may ask again.
 #[derive(Default)]
 struct Confirmed {
     /// When the journal was last read and which payments were open then. Only those and later
@@ -353,12 +359,34 @@ impl Drop for Attempt {
             attempts.live.remove(&payment.id);
             attempts.unrecorded.push(payment);
         }
-        if self.recover
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            let wallet = self.wallet.clone();
-            runtime.spawn(async move { wallet.record_unrecorded().await });
+        if self.recover {
+            record_soon(&self.wallet);
         }
+    }
+}
+
+/// A payment the rail has made, until its caller hears of it. When it is dropped before, because
+/// the caller gave up, the payment is left to [`Wallet::record_unrecorded`] as well.
+struct Unheard<'a> {
+    wallet: &'a Wallet,
+    /// `None` once the caller hears of it.
+    payment: Option<String>,
+}
+
+impl Drop for Unheard<'_> {
+    fn drop(&mut self) {
+        let Some(id) = self.payment.take() else { return };
+        self.wallet.inner.attempts().unheard.insert(id);
+        record_soon(self.wallet);
+    }
+}
+
+/// Runs [`Wallet::record_unrecorded`] without waiting for it. Outside a runtime, the wallet's next
+/// call does.
+fn record_soon(wallet: &Wallet) {
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let wallet = wallet.clone();
+        runtime.spawn(async move { wallet.record_unrecorded().await });
     }
 }
 
@@ -389,7 +417,7 @@ impl Open {
 /// | the mandate's rail is held and its data describes the payment | refused |
 /// | the same payment is not being made under another key | refused, `wallet.payment_in_progress` |
 /// | nor [uncertain](PaymentState::Uncertain) | refused, `wallet.payment_uncertain`; [held](PaymentOutcome::Held) when only the rail data differs |
-/// | nor confirmed as paid after it had been uncertain, unless an owner has approved another since | [held](PaymentOutcome::Held) |
+/// | nor made without its caller hearing of it, unless an owner has approved another since | [held](PaymentOutcome::Held) |
 /// | the category is not paused | refused, `wallet.category_paused` |
 /// | the amount is within `max_per_payment` | [held](PaymentOutcome::Held) |
 /// | the category stays within `cap_per_period`, by the spend ledger | [held](PaymentOutcome::Held) |
@@ -1218,6 +1246,11 @@ impl Wallet {
         self.inner.store.get(&self.inner.id, id).await
     }
 
+    /// The payment asked for with `key`.
+    pub(crate) async fn payment_by_key(&self, key: &str) -> Result<Option<PaymentRecord>> {
+        self.inner.store.by_key(&self.inner.id, key).await
+    }
+
     /// The payments `query` matches; its wallet is always this wallet's.
     ///
     /// # Errors
@@ -1520,6 +1553,8 @@ impl Wallet {
         let mut confirmed = inner.confirmed.lock().await;
         let now = inner.clock.now();
         let margin = Duration::seconds(CLOCK_MARGIN);
+        // Taken first: one that leaves the set meanwhile is marked in the journal.
+        let unheard = inner.attempts().unheard.clone();
         let executing = self.in_state(PaymentState::Executing).await?;
         let uncertain = self.in_state(PaymentState::Uncertain).await?;
         let open: HashSet<String> =
@@ -1530,7 +1565,7 @@ impl Wallet {
             (previous_window(inner.policy.reconciliation, now - days).0, HashSet::new())
         });
         let since = PaymentQuery {
-            from: Some(read_at.min(asked_at) - margin),
+            from: Some(read_at.min(asked_at) - Duration::minutes(GIVES_UP_WITHIN)),
             ..PaymentQuery::new(&inner.id).state(PaymentState::Settled)
         };
         let mut settled = inner.store.list(&since).await?;
@@ -1542,6 +1577,9 @@ impl Wallet {
             {
                 settled.push(record);
             }
+        }
+        for paid in settled.iter_mut().filter(|paid| unheard.contains(&paid.id)) {
+            *paid = confirmed_late(paid);
         }
         for paid in settled.iter().filter(|paid| paid.error.is_some()) {
             if !confirmed.payments.iter().any(|known| known.id == paid.id) {
@@ -1571,8 +1609,8 @@ impl Wallet {
         Ok(Unsettled { executing, uncertain, settled, confirmed: confirmed.payments.clone() })
     }
 
-    /// The payments confirmed as paid after they had been uncertain, of which the same payment
-    /// is held for the owner.
+    /// The payments made without their caller hearing of it, of which the same payment is held for
+    /// the owner.
     pub(crate) async fn confirmed(&self) -> Result<Vec<PaymentRecord>> {
         Ok(self.unsettled(self.inner.clock.now()).await?.confirmed)
     }
@@ -1609,15 +1647,19 @@ impl Wallet {
             }
         }
         if let Some(paid) = unsettled.settled.iter().filter(same_money).find(same) {
-            return Some(Clash::Refused(conflict(
+            let mut error = conflict(
                 WALLET_PAYMENT_IN_PROGRESS_CODE,
                 format!(
                     "payment {} of {} to {} was being made when this one was asked for, or a \
-                     moment before, and has settled; if a second one is meant, ask again in a few \
-                     seconds",
+                     moment before, and has settled; if a second one is meant, ask again in \
+                     {CLOCK_MARGIN} seconds",
                     paid.id, paid.amount, paid.payee.id
                 ),
-            )));
+            );
+            // Not retryable: only the caller knows whether it means a second one.
+            error.retry =
+                error.retry.with_retry_after(std::time::Duration::from_secs(CLOCK_MARGIN as u64));
+            return Some(Clash::Refused(error));
         }
         let confirmed = unsettled.confirmed.iter().filter(same_money).filter(same);
         let open: Vec<PaymentRecord> = uncertain().chain(confirmed).cloned().collect();
@@ -1671,8 +1713,9 @@ impl Wallet {
         Ok(())
     }
 
-    /// Records the payments this process stopped making before the journal had their outcome.
-    /// One the store still does not take is tried again on the wallet's next call.
+    /// Records the payments this process stopped making before the journal had their outcome, and
+    /// marks those whose caller never heard that they were made. One the store still does not take
+    /// is tried again on the wallet's next call.
     async fn record_unrecorded(&self) {
         let unrecorded = std::mem::take(&mut self.inner.attempts().unrecorded);
         // Together, so that none is lost when this future is dropped too.
@@ -1690,6 +1733,29 @@ impl Wallet {
                 Ok(()) => attempt.recorded(),
                 Err(error) => {
                     tracing::warn!(error = %error, payment.id = %id, "the outcome of a payment is still not recorded");
+                }
+            }
+        }
+        // Only now, since the outcome is stored as the rail gave it.
+        let inner = &self.inner;
+        let unheard = inner.attempts().unheard.clone();
+        for id in unheard {
+            let marked = match inner.store.get(&inner.id, &id).await {
+                Ok(Some(paid)) if paid.state == PaymentState::Settled && paid.error.is_none() => {
+                    inner.store.update_if(&confirmed_late(&paid), PaymentState::Settled).await
+                }
+                Ok(stored) => {
+                    Ok(!stored.is_some_and(|payment| payment.state == PaymentState::Executing))
+                }
+                Err(error) => Err(error),
+            };
+            match marked {
+                Ok(true) => {
+                    inner.attempts().unheard.remove(&id);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(error = %error, payment.id = %id, "a payment whose caller gave up is still not marked");
                 }
             }
         }
@@ -2116,6 +2182,7 @@ impl Wallet {
         }
         match rail.execute(&rail_payment(&record)).await {
             Ok(settlement) => {
+                let mut unheard = Unheard { wallet: self, payment: Some(record.id.clone()) };
                 let units = inner.policy.to_ledger_units(settlement.amount).unwrap_or(units);
                 if settlement.amount != record.amount {
                     tracing::warn!(payment.id = %record.id, requested = record.amount, settled = settlement.amount, "rail settled another amount");
@@ -2138,6 +2205,7 @@ impl Wallet {
                 {
                     tracing::error!(error = %error, "a settled payment could not be audited");
                 }
+                unheard.payment = None;
                 Ok(record)
             }
             Err(error) => {
@@ -2288,12 +2356,12 @@ fn started_at(record: &PaymentRecord) -> DateTime<Utc> {
         .map_or(record.created_at, |decision| decision.decided_at.max(record.created_at))
 }
 
-/// `record` as the journal keeps it once it leaves [`PaymentState::Uncertain`]: a paid one keeps
-/// why its outcome was unknown, which marks it for [`Confirmed`].
+/// `record` as the journal keeps it once it leaves [`PaymentState::Uncertain`], or once its caller
+/// gave up: a paid one says why its caller may ask again, which marks it for [`Confirmed`].
 fn confirmed_late(record: &PaymentRecord) -> PaymentRecord {
     let mut record = record.clone();
     if record.state == PaymentState::Settled {
-        let late = || "it was uncertain before the rail answered".to_string();
+        let late = || "its caller may not have heard that it was made".to_string();
         record.error.get_or_insert_with(late);
     }
     record

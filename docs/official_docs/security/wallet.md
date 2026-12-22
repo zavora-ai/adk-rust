@@ -95,7 +95,7 @@ agent may word or file it anew.
 | Is being made by another process, or by one that stopped | Refused, `wallet.payment_in_progress` | Refused, `wallet.payment_in_progress` |
 | Is [uncertain](#uncertain-payments) | Refused, `wallet.payment_uncertain` | Held for the owner, since a payee that issues a cart or a challenge anew gives it another id |
 | Settled after this one was asked for, or up to 3 seconds before in another process | Refused, `wallet.payment_in_progress` | Paid |
-| Was uncertain and is confirmed as paid | Held for the owner | Paid |
+| Was uncertain and is confirmed as paid, or was made after its caller gave up | Held for the owner | Paid |
 | Settled before, failed or was rejected | Paid | Paid |
 
 A refused payment does not use up its key, unless two processes were asked at the same moment: then
@@ -103,12 +103,24 @@ it is recorded as failed, and a new attempt needs a new key. A second purchase a
 the first has settled, so calls to a metered resource with a fixed price are paid one after the
 other; give payments that belong together, such as two invoices of one amount, their own rail data.
 
-A payment that was uncertain and turned out to be paid is a special case: its caller never got an
-answer and may ask again for what was paid. The next payment of the same amount to the same payee
-with the same rail data therefore waits for the owner, and `wallet_status` lists the first one under
-`confirmed`. Once the owner approves one, later ones are paid without asking. A wallet that restarts
-still knows of every payment confirmed within the last 31 days by `Wallet::reconcile_due` or an
-owner. A cart or a challenge issued anew is another purchase from then on.
+> **Important:** Instances that share a wallet and pay one payee the same amount over and over, as
+> for metered calls at a fixed price, give each payment its own rail data, such as a nonce in
+> `PaymentChallenge::extra`, or pay through one instance. Otherwise one instance can shut the others
+> out: a refusal because the payment has just settled says how long to wait (`retry_after`, 3
+> seconds), and an instance that waits as told is refused again for as long as another one pays at
+> least every 3 seconds. Nothing gives it a turn. The error is not retryable by itself, since only
+> the caller knows whether it means a second payment.
+
+A payment whose caller never heard that it was made is a special case: it was uncertain and turned
+out to be paid, or the caller gave up after the rail had answered, while the wallet was storing or
+auditing the outcome. The caller may ask again for what was paid. The next payment of the same
+amount to the same payee with the same rail data therefore waits for the owner, and `wallet_status`
+lists the first one under `confirmed`. Once the owner approves one, later ones are paid without
+asking. A wallet that restarts still knows of every such payment of the last 31 days that
+`Wallet::reconcile_due`, an owner or its caller's giving up marked. A process that is killed after
+the outcome is stored and before the caller hears of it leaves no such mark, so the same payment
+under another key is paid again; a resumed call has the same key and gets the first payment. A cart
+or a challenge issued anew is another purchase from then on.
 
 Two processes that share a store are covered too. Each stores its payment as `executing` and then
 reads the open payments again, before any money moves, so of two that are asked at the same moment
@@ -134,7 +146,8 @@ failed, keeps its debit and its budget, and raises a P2 alarm:
 | The rail or the provider returned `Timeout`, `Unavailable`, `Cancelled`, `Internal` or `Conflict`, or code `wallet.outcome_unknown` | `uncertain` |
 | The rail or the provider refused: `InvalidInput`, `Unauthorized`, `Forbidden`, `NotFound`, `RateLimited`, `Unsupported` or `ResourceExhausted` | `failed` |
 | The rail or the provider sent nothing, as when no connection could be opened, and says so with code `wallet.not_sent` in any category | `failed` |
-| The caller gave up while the payment was executing, as when a tool call times out | `uncertain`, at once |
+| The caller gave up before the rail answered, as when a tool call times out | `uncertain`, at once |
+| The caller gave up after the rail answered | `settled`, and the next same payment [waits for the owner](#the-same-payment-asked-for-again) |
 | The process stopped while the payment was executing | `uncertain`, once it has been executing for `WalletBuilder::interrupted_after` (15 minutes) |
 
 `interrupted_after` sets how long the owner's alarm waits, not when a payment can be repeated: the
@@ -201,7 +214,24 @@ sources (the approval store, a fingerprint approval or the confirmation handler)
 it, the owner's card shows it, and the next run resumes the call and pays it. For a payment that
 may repeat others, the confirmation request lists their ids as `mayRepeat` beside the call's
 arguments. That gives the request its own fingerprint, so an approval of the same arguments given
-before does not answer it.
+before does not answer it. Neither does a decision by call id that came with the run in which the
+wallet found the possible repeat, as an answer over A2A does: the owner is asked once more.
+
+A host can also ask about every `wallet_pay` before it runs, with `require_tool_confirmation` or a
+policy, as a site does for a job at "Act with approval". What the owner is then asked:
+
+| The payment | Approvals |
+|-------------|-----------|
+| Is within its limits | One, before the call |
+| Is over a limit | The same one: a person who approved this payment to this payee is not asked again |
+| May repeat another | One before the call, and one for the request with `mayRepeat` |
+
+> **Note:** For a possible repeat, an approval store asks a third time, because the approval
+> before the call was used up by the first run. Two kinds of host do not get such a payment made
+> through the tool when they also ask before the call: one that binds each decision to its
+> request, as ACP does, and is asked the two questions in turn, and one that keeps an action
+> ledger, as every harness does, which then answers the model that the call already completed. The
+> payment stays held and nothing is paid. Decide it with `Wallet::decide`.
 
 ## Rails
 

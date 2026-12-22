@@ -18,14 +18,15 @@ use adk_auth::{ContextScopeResolver, ScopeGuard};
 use adk_core::principal::SubjectRef;
 use adk_core::{
     AdkError, ApprovalScope, ErrorCategory, ErrorComponent, PolicyCall, PolicyDecision, Result,
-    Tool, ToolConfirmationDecision, ToolConfirmationRequest, ToolContext, ToolEffect, ToolGate,
-    ToolOrigin, ToolPolicyRequest,
+    Tool, ToolApproval, ToolConfirmationDecision, ToolConfirmationRequest, ToolContext, ToolEffect,
+    ToolGate, ToolOrigin, ToolPolicyRequest,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::engine::{PaymentRequest, Wallet, WalletCaller};
+use super::error::WALLET_PAYMENT_REJECTED_CODE;
 use super::policy::{Payee, SpendCategory, category_name};
 use super::store::{HoldReason, PaymentRecord, PaymentState};
 use crate::auth::PAYMENT_EXECUTE_SCOPES;
@@ -104,18 +105,41 @@ fn asked_args(mut args: Value) -> Value {
     args
 }
 
+/// The arguments that ask for `record`.
+fn pay_args(record: &PaymentRecord) -> Value {
+    let mut args = json!({
+        "category": record.category,
+        "payee": record.payee,
+        "amount": record.amount,
+        "currency": record.currency,
+        "description": record.description,
+    });
+    if let Some(data) = &record.rail_data {
+        args["railData"] = data.clone();
+    }
+    args
+}
+
+/// The key of the payment an approver put in the place of the one with `key`.
+fn edited_key(key: &str) -> String {
+    format!("{key}/edited")
+}
+
 struct WalletPayTool {
     wallet: Wallet,
 }
 
 impl WalletPayTool {
     /// A held payment: decided now from the run's approval sources, or held as the call.
+    /// `approved` says whether a person approved this very payment before the call ran, and
+    /// `asked` whether an earlier run asked about this hold already.
     async fn on_held(
         &self,
         ctx: &Arc<dyn ToolContext>,
         args: Value,
-        key: &str,
         record: PaymentRecord,
+        approved: bool,
+        asked: bool,
         caller: &WalletCaller,
     ) -> Result<Value> {
         let acting = ctx.acting_context();
@@ -129,8 +153,14 @@ impl WalletPayTool {
         };
         let reason = record.hold.as_ref().map(ToString::to_string).unwrap_or_default();
         if let Some(config) = ctx.run_config() {
+            let repeats = matches!(record.hold, Some(HoldReason::MayRepeat { .. }));
+            let mut config = config.clone();
+            if repeats && !asked {
+                // A decision by call id came with this run, so whoever gave it did not know.
+                config.tool_confirmation_decisions.remove(ctx.function_call_id());
+            }
             let gate = ToolGate::new(
-                config,
+                &config,
                 ctx.agent_name(),
                 ctx.invocation_id(),
                 ApprovalScope::new(ctx.app_name(), ctx.user_id(), ctx.session_id()),
@@ -139,7 +169,14 @@ impl WalletPayTool {
             let why = format!(
                 "Tool '{WALLET_PAY_TOOL}' requires confirmation: payment held for the owner ({reason})"
             );
-            if let Some(approval) = adk_core::confirm_tool_call(&gate, &request, &why).await? {
+            // Whoever approved it saw what is paid to whom, which answers a limit. Their approval
+            // may be spent, and another one for the same request would be spent the same way.
+            let approval = if approved && !repeats {
+                Some(ToolApproval::approve())
+            } else {
+                adk_core::confirm_tool_call(&gate, &request, &why).await?
+            };
+            if let Some(approval) = approval {
                 let subject =
                     acting.on_behalf_of.clone().unwrap_or_else(|| SubjectRef::human(ctx.user_id()));
                 return match approval.decision {
@@ -166,8 +203,8 @@ impl WalletPayTool {
                                     caller,
                                 )
                                 .await?;
-                            self.pay_edited(ctx, edited, key, subject, approval.message, caller)
-                                .await
+                            let (key, message) = (&record.key, approval.message);
+                            self.pay_edited(ctx, edited, key, subject, message, caller).await
                         }
                         _ => {
                             let message = approval.message;
@@ -186,7 +223,8 @@ impl WalletPayTool {
                                     if held.state == PaymentState::Held
                                         && held.hold != record.hold =>
                                 {
-                                    Box::pin(self.on_held(ctx, args, key, held, caller)).await
+                                    Box::pin(self.on_held(ctx, args, held, approved, false, caller))
+                                        .await
                                 }
                                 _ => Err(error),
                             }
@@ -233,14 +271,15 @@ impl WalletPayTool {
             }
         }
         let args = parse_pay_args(edited)?;
-        let request = pay_request(format!("{key}/edited"), args);
+        let request = pay_request(edited_key(key), args);
         match self.wallet.pay(request, caller).await? {
             super::engine::PaymentOutcome::Settled(record) => Ok(settled_response(&record)),
-            // The approver did not know that it may repeat a payment.
+            // The approver did not know that it may repeat a payment, and is asked again.
             super::engine::PaymentOutcome::Held(record)
                 if matches!(record.hold, Some(HoldReason::MayRepeat { .. })) =>
             {
-                Ok(held_response(&record))
+                let args = pay_args(&record);
+                Box::pin(self.on_held(ctx, args, record, false, false, caller)).await
             }
             super::engine::PaymentOutcome::Held(record) => {
                 let record =
@@ -317,11 +356,10 @@ impl Tool for WalletPayTool {
 
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value> {
         // A host may make a held call again with the arguments it showed.
-        let args = asked_args(args);
-        let parsed = parse_pay_args(args.clone())?;
+        let mut args = asked_args(args);
         // The call id without the invocation, so a held call resumed by a later run is the
         // same payment.
-        let key = format!(
+        let mut key = format!(
             "{}/{}/{}/{}",
             ctx.app_name(),
             ctx.user_id(),
@@ -329,10 +367,28 @@ impl Tool for WalletPayTool {
             ctx.function_call_id()
         );
         let caller = WalletCaller::from_context(ctx.as_ref());
-        match self.wallet.pay(pay_request(key.clone(), parsed), &caller).await? {
-            super::engine::PaymentOutcome::Settled(record) => Ok(settled_response(&record)),
-            super::engine::PaymentOutcome::Held(record) => {
-                self.on_held(&ctx, args, &key, record, &caller).await
+        let mut approved = ctx.confirmation_source().is_some_and(|source| source.is_person());
+        loop {
+            let parsed = parse_pay_args(args.clone())?;
+            let before = self.wallet.payment_by_key(&key).await?;
+            match self.wallet.pay(pay_request(key.clone(), parsed), &caller).await {
+                Ok(super::engine::PaymentOutcome::Settled(record)) => {
+                    return Ok(settled_response(&record));
+                }
+                Ok(super::engine::PaymentOutcome::Held(record)) => {
+                    let asked = before.is_some_and(|before| before.hold == record.hold);
+                    return self.on_held(&ctx, args, record, approved, asked, &caller).await;
+                }
+                Err(error) if error.code == WALLET_PAYMENT_REJECTED_CODE => {
+                    // An approver who edits a payment has it rejected and another one made.
+                    let Some(edited) = self.wallet.payment_by_key(&edited_key(&key)).await? else {
+                        return Err(error);
+                    };
+                    args = pay_args(&edited);
+                    key = edited.key;
+                    approved = false;
+                }
+                Err(error) => return Err(error),
             }
         }
     }
