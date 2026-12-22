@@ -55,6 +55,10 @@ pub enum VadMode {
     /// `ActivitySignaller` that a Gemini session offers only in this mode.
     /// Selecting this and never signalling leaves a session that never takes
     /// a turn.
+    ///
+    /// On OpenAI this sends `turn_detection: null`. The application ends a turn
+    /// with `commit_audio` and requests the answer with `create_response`, and
+    /// interrupts the model with `interrupt`.
     None,
 }
 

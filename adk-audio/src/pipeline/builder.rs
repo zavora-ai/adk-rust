@@ -1,16 +1,24 @@
 //! Audio pipeline builder for composing processing topologies.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use adk_core::identity::{SessionId, UserId};
+use adk_runner::Runner;
+use adk_session::{CreateRequest, InMemorySessionService, SessionService};
 use tokio::sync::{RwLock, mpsc, oneshot};
 
 use crate::error::{AudioError, AudioResult};
 use crate::pipeline::handle::PipelineHandle;
 use crate::pipeline::types::{PipelineInput, PipelineMetrics, PipelineOutput};
-use crate::pipeline::voice_agent::{validate_voice_agent_config, voice_agent_loop};
+use crate::pipeline::voice_agent::{Conversation, VoiceAgent};
 use crate::traits::{
     AudioProcessor, FxChain, MusicProvider, SttProvider, TtsProvider, TtsRequest, VadProcessor,
 };
+
+/// The app name and user of the conversation [`AudioPipelineBuilder::agent`] starts.
+const APP_NAME: &str = "adk-audio";
+const USER_ID: &str = "caller";
 
 /// Builder for constructing audio pipelines.
 ///
@@ -32,6 +40,7 @@ pub struct AudioPipelineBuilder {
     pre_fx: Option<FxChain>,
     post_fx: Option<FxChain>,
     agent: Option<Arc<dyn adk_core::Agent>>,
+    conversation: Option<Conversation>,
     buffer_size: usize,
     /// Desktop audio capture source (microphone).
     #[cfg(feature = "desktop-audio")]
@@ -52,6 +61,7 @@ impl AudioPipelineBuilder {
             pre_fx: None,
             post_fx: None,
             agent: None,
+            conversation: None,
             buffer_size: 32,
             #[cfg(feature = "desktop-audio")]
             capture: None,
@@ -97,8 +107,35 @@ impl AudioPipelineBuilder {
     }
 
     /// Set the agent for voice agent pipelines.
+    ///
+    /// The agent runs in a conversation of its own, kept in memory for as long as the
+    /// pipeline runs. Use [`runner`](Self::runner) to keep the conversation in your session
+    /// service or to govern the runs.
     pub fn agent(mut self, agent: Arc<dyn adk_core::Agent>) -> Self {
         self.agent = Some(agent);
+        self
+    }
+
+    /// Runs the voice agent through your own `Runner`, in place of [`agent`](Self::agent).
+    ///
+    /// Each turn is one run in the session `session_id` of `user_id`, which must exist in the
+    /// runner's session service, under the runner's policies, budget and ledgers.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use adk_audio::AudioPipelineBuilder;
+    /// use adk_core::identity::{SessionId, UserId};
+    /// use adk_runner::Runner;
+    ///
+    /// fn for_caller(runner: Arc<Runner>, user: UserId, session: SessionId) -> AudioPipelineBuilder {
+    ///     AudioPipelineBuilder::new().runner(runner, user, session)
+    /// }
+    /// ```
+    pub fn runner(mut self, runner: Arc<Runner>, user_id: UserId, session_id: SessionId) -> Self {
+        self.conversation = Some(Conversation { runner, user_id, session_id });
         self
     }
 
@@ -206,7 +243,15 @@ impl AudioPipelineBuilder {
 
     /// Build a voice agent pipeline (Audio → VAD → STT → Agent → TTS → Audio).
     ///
-    /// Requires `tts`, `stt`, `vad`, and `agent` to be set.
+    /// Requires `tts`, `stt`, `vad`, and either `agent` or `runner` to be set.
+    ///
+    /// Each thing the caller says, and each [`PipelineInput::Text`], is one run of the agent
+    /// in one conversation. Its text is spoken sentence by sentence as it is generated;
+    /// thinking and tool output are not. A turn that fails is logged and says nothing, and
+    /// the next one runs.
+    ///
+    /// Input that arrives during a turn waits for its end, so the caller cannot interrupt the
+    /// agent. `adk-realtime` has voice agents that can be interrupted.
     ///
     /// When the `desktop-audio` feature is enabled and both `capture` and `playback`
     /// are configured, the caller should use the returned [`PipelineHandle`] to wire
@@ -214,37 +259,84 @@ impl AudioPipelineBuilder {
     /// playback. Starting capture requires a device ID and a `CaptureConfig` (with the `desktop-audio` feature),
     /// and playback requires a device ID, so the builder stores the instances and
     /// the caller completes the wiring at runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AudioError::PipelineClosed`] when a required component is missing, when both
+    /// `agent` and `runner` are set, or when the agent's runner cannot be built.
     pub fn build_voice_agent(self) -> AudioResult<PipelineHandle> {
-        validate_voice_agent_config(
-            self.tts.is_some(),
-            self.stt.is_some(),
-            self.vad.is_some(),
-            self.agent.is_some(),
-        )?;
-
-        let tts = self.tts.unwrap();
-        let stt = self.stt.unwrap();
-        let vad = self.vad.unwrap();
-        let agent = self.agent.unwrap();
+        let (conversation, new_session) = match (self.agent, self.conversation) {
+            (Some(_), Some(_)) => {
+                return Err(AudioError::PipelineClosed(
+                    "voice agent pipeline takes either an agent or a runner, not both".into(),
+                ));
+            }
+            (Some(agent), None) => {
+                let sessions = Arc::new(InMemorySessionService::new());
+                let session_id = SessionId::generate();
+                let request = CreateRequest {
+                    app_name: APP_NAME.into(),
+                    user_id: USER_ID.into(),
+                    session_id: Some(session_id.to_string()),
+                    state: HashMap::new(),
+                };
+                let runner = Runner::builder()
+                    .app_name(APP_NAME)
+                    .agent(agent)
+                    .session_service(sessions.clone())
+                    .build()
+                    .map_err(|error| AudioError::PipelineClosed(error.to_string()))?;
+                let conversation = Conversation {
+                    runner: Arc::new(runner),
+                    user_id: UserId::new_unchecked(USER_ID),
+                    session_id,
+                };
+                (Some(conversation), Some((sessions, request)))
+            }
+            (None, conversation) => (conversation, None),
+        };
+        let missing: Vec<&str> = [
+            ("tts", self.tts.is_none()),
+            ("stt", self.stt.is_none()),
+            ("vad", self.vad.is_none()),
+            ("agent", conversation.is_none()),
+        ]
+        .into_iter()
+        .filter_map(|(name, missing)| missing.then_some(name))
+        .collect();
+        let (Some(tts), Some(stt), Some(vad), Some(conversation)) =
+            (self.tts, self.stt, self.vad, conversation)
+        else {
+            return Err(AudioError::PipelineClosed(format!(
+                "voice agent pipeline requires: {}",
+                missing.join(", ")
+            )));
+        };
 
         let (input_tx, input_rx) = mpsc::channel::<PipelineInput>(self.buffer_size);
         let (output_tx, output_rx) = mpsc::channel::<PipelineOutput>(self.buffer_size);
         let metrics = Arc::new(RwLock::new(PipelineMetrics::default()));
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
 
-        let m = metrics.clone();
-        tokio::spawn(voice_agent_loop(
-            input_rx,
-            output_tx,
+        let voice_agent = VoiceAgent {
             stt,
             tts,
             vad,
-            agent,
-            self.pre_fx,
-            self.post_fx,
-            m,
-            shutdown_rx,
-        ));
+            conversation,
+            pre_fx: self.pre_fx,
+            post_fx: self.post_fx,
+            metrics: metrics.clone(),
+            output_tx,
+        };
+        tokio::spawn(async move {
+            if let Some((sessions, request)) = new_session
+                && let Err(error) = sessions.create(request).await
+            {
+                tracing::error!(error = %error, "voice agent session was not created");
+                return;
+            }
+            voice_agent.run(input_rx, shutdown_rx).await;
+        });
 
         // When desktop-audio is enabled and both capture and playback are
         // configured, wire them into the pipeline's input/output channels.

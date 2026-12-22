@@ -1,5 +1,5 @@
 use crate::RealtimeSession;
-use crate::audio::AudioChunk;
+use crate::audio::{AudioChunk, AudioEncoding};
 use crate::error::{RealtimeError, Result};
 use crate::events::{ClientEvent, ServerEvent, ToolResponse};
 use crate::session::ContextMutationOutcome;
@@ -97,9 +97,7 @@ pub(crate) fn convert_config_to_openai(config: &crate::config::RealtimeConfig) -
     }
 
     // ─── Audio configuration (nested GA format) ─────────────────────────────
-    let mut audio_input = json!({
-        "format": { "type": "audio/pcm", "rate": 24000 }
-    });
+    let mut audio_input = json!({ "format": audio_format(config.input_audio_format) });
 
     // Transcription model is config-driven (e.g. "whisper-1", "gpt-4o-transcribe",
     // "gpt-realtime-whisper"). Language is left unset so the API auto-detects;
@@ -110,11 +108,12 @@ pub(crate) fn convert_config_to_openai(config: &crate::config::RealtimeConfig) -
 
     // Turn detection / VAD — nested under audio.input in GA
     if let Some(vad) = &config.turn_detection {
-        let turn_detection = match vad.mode {
+        let interrupt_response = vad.interrupt_response.unwrap_or(true);
+        audio_input["turn_detection"] = match vad.mode {
             VadMode::ServerVad => {
                 let mut cfg = json!({
                     "type": "server_vad",
-                    "interrupt_response": true
+                    "interrupt_response": interrupt_response
                 });
                 if let Some(ms) = vad.silence_duration_ms {
                     cfg["silence_duration_ms"] = json!(ms);
@@ -125,29 +124,25 @@ pub(crate) fn convert_config_to_openai(config: &crate::config::RealtimeConfig) -
                 if let Some(prefix) = vad.prefix_padding_ms {
                     cfg["prefix_padding_ms"] = json!(prefix);
                 }
-                Some(cfg)
+                cfg
             }
             VadMode::SemanticVad => {
                 let mut cfg = json!({
                     "type": "semantic_vad",
-                    "interrupt_response": true
+                    "interrupt_response": interrupt_response
                 });
                 if let Some(eagerness) = &vad.eagerness {
                     cfg["eagerness"] = json!(eagerness);
                 }
-                Some(cfg)
+                cfg
             }
-            VadMode::None => None,
+            // An absent key keeps the server's VAD on; `null` turns it off.
+            VadMode::None => Value::Null,
         };
-        if let Some(td) = turn_detection {
-            audio_input["turn_detection"] = td;
-        }
     }
 
     // Audio output
-    let mut audio_output = json!({
-        "format": { "type": "audio/pcm", "rate": 24000 }
-    });
+    let mut audio_output = json!({ "format": audio_format(config.output_audio_format) });
 
     if let Some(voice) = &config.voice {
         audio_output["voice"] = json!(voice);
@@ -195,6 +190,16 @@ pub(crate) fn convert_config_to_openai(config: &crate::config::RealtimeConfig) -
     }
 
     session_config
+}
+
+/// The `audio.*.format` object of `encoding`. PCM runs at 24 kHz, the only rate the API takes,
+/// and G.711 at 8 kHz.
+fn audio_format(encoding: Option<AudioEncoding>) -> Value {
+    match encoding.unwrap_or_default() {
+        AudioEncoding::Pcm16 => json!({ "type": "audio/pcm", "rate": 24000 }),
+        AudioEncoding::G711Ulaw => json!({ "type": "audio/pcmu" }),
+        AudioEncoding::G711Alaw => json!({ "type": "audio/pcma" }),
+    }
 }
 
 /// The session object for a session attached to a SIP call: [`convert_config_to_openai`]

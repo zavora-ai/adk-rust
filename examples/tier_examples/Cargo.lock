@@ -89,6 +89,8 @@ name = "adk-audio"
 version = "3.1.0"
 dependencies = [
  "adk-core",
+ "adk-runner",
+ "adk-session",
  "async-stream",
  "async-trait",
  "base64 0.22.1",
