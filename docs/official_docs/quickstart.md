@@ -335,6 +335,7 @@ let model = OllamaModel::new(OllamaConfig::new("llama3.2"))?;
 
 ## Next Steps
 
+- [Test your agent](testing-your-agent.md) — script the model and test the agent without an API key
 - [LlmAgent Configuration](agents/llm-agent.md) — all configuration options
 - [Function Tools](tools/function-tools.md) — create custom tools with `#[tool]`
 - [Workflow Agents](agents/workflow-agents.md) — sequential, parallel, loop pipelines
