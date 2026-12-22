@@ -1658,6 +1658,8 @@ impl RealtimeRunner {
         let ended = self.process_events(&mut running_tools).await;
         if ended.is_err() {
             self.dispatches.turn_away_waiting();
+            // Nobody would hear the answer to what the running tools still deliver.
+            self.dispatches.follow_up.lock().interrupted();
         }
 
         // However the loop ended, dispatched tools finish rather than being dropped mid-flight,

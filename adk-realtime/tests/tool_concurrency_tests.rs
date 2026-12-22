@@ -1029,6 +1029,7 @@ async fn the_running_tool_finishes_when_the_run_fails_on_the_runner() {
     assert!(error.to_string().contains("the speaker is gone"), "{error}");
     crowd.assert_ran(&["c1"]);
     assert!(crowd.seen.lock().running.is_empty(), "the call was dropped in the middle");
+    assert_eq!(provider.wire(), ["output:c1"], "the result, and no request for an answer");
 }
 
 /// How a run ends while its tool is running.
