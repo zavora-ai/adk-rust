@@ -870,15 +870,24 @@ async fn attempts_over_a_growing_history(
 #[tokio::test]
 async fn a_summary_that_keeps_failing_is_tried_ever_less_often() {
     let config = IntraCompactionConfig::at_tokens(100).with_overlap_event_count(1);
-    assert_eq!(
-        attempts_over_a_growing_history(config.clone(), None).await,
-        [10, 11, 13, 17, 25, 41, 73, 137]
-    );
+    let every_eight = [10, 11, 13].into_iter().chain((17..200).step_by(8)).collect::<Vec<_>>();
+    assert_eq!(attempts_over_a_growing_history(config.clone(), None).await, every_eight);
 
-    // One that works ends the wait: the next failure starts from the shortest again. Here every
-    // later summary works, so each call compacts.
+    // One that works ends the wait. Here every later summary works, so each call compacts.
     let attempts = attempts_over_a_growing_history(config, Some(20)).await;
     assert_eq!(attempts[..7], [10, 11, 13, 17, 25, 26, 27]);
+}
+
+/// A summarizer that is out for a while must not leave the rest of a long run uncompacted: once
+/// it is back, a summary is tried within eight times the shortest wait.
+#[tokio::test]
+async fn a_summarizer_that_recovers_is_used_soon_after() {
+    let config = IntraCompactionConfig::at_tokens(100).with_overlap_event_count(1);
+    for recovers_at in [30, 80, 150] {
+        let attempts = attempts_over_a_growing_history(config.clone(), Some(recovers_at)).await;
+        let used_at = attempts.into_iter().find(|&length| length >= recovers_at).unwrap();
+        assert!(used_at < recovers_at + 8, "back at {recovers_at}, used at {used_at}");
+    }
 }
 
 /// Past the threshold, a background compaction that had failed ran again at every call, and one
@@ -887,14 +896,13 @@ async fn a_summary_that_keeps_failing_is_tried_ever_less_often() {
 async fn background_summaries_that_keep_failing_back_off_too() {
     // Due from the first call: summaries are written in place.
     let due = IntraCompactionConfig::at_tokens(100).with_overlap_event_count(1).in_background(0.5);
-    assert_eq!(attempts_over_a_growing_history(due, None).await, [10, 11, 13, 17, 25, 41, 73, 137]);
+    let every_eight = [10, 11, 13].into_iter().chain((17..200).step_by(8)).collect::<Vec<_>>();
+    assert_eq!(attempts_over_a_growing_history(due, None).await, every_eight);
 
     // Never due: each is started by one call and found to have failed by the next, which then
     // waits.
     let ahead =
         IntraCompactionConfig::at_tokens(1_000_000).with_overlap_event_count(1).in_background(1e-4);
-    assert_eq!(
-        attempts_over_a_growing_history(ahead, None).await,
-        [10, 12, 15, 20, 29, 46, 79, 144]
-    );
+    let every_nine = [10, 12, 15].into_iter().chain((20..200).step_by(9)).collect::<Vec<_>>();
+    assert_eq!(attempts_over_a_growing_history(ahead, None).await, every_nine);
 }

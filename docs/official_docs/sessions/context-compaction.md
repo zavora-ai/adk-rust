@@ -208,8 +208,9 @@ records that decision, so a later run that reads the session replays the same en
 
 - A summary that fails, or that is not smaller than what it replaces, leaves the history as it
   is; the runner then waits until the history has grown by `overlap_event_count` entries before
-  trying again, and twice as long after each further failure in a row. A compaction that works
-  ends the wait, and a request the model rejects as too long is compacted without waiting.
+  trying again, and twice as long after each further failure in a row, up to eight times as long.
+  A compaction that works ends the wait, and a request the model rejects as too long is
+  compacted without waiting.
   Background compaction waits the same way.
 - The summary request carries the summarized entries, so a history far past the window when the
   model rejects it can be too long to summarize in one call; the default threshold leaves 20%
