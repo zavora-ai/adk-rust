@@ -857,7 +857,7 @@ impl Runner {
     ///
     /// Retrieves the existing session, resolves the target agent, runs plugins and skills, and
     /// streams events as the agent executes. A run does not create its session: create it once
-    /// with [`SessionService::create`](adk_session::SessionService::create), under this runner's
+    /// with [`SessionService::create`], under this runner's
     /// app name and the same user and session IDs.
     ///
     /// # Errors
