@@ -919,12 +919,35 @@ mod bridges {
         }
     }
 
+    /// `name: command args (sets A, B)` on one line. A word that is empty, or holds more than
+    /// plain visible characters, is quoted and escaped, so it can neither pass for several
+    /// words nor hide what follows it.
+    fn describe_command(id: &str, server: &McpServerConfig) -> String {
+        let word = |word: &str| {
+            let plain = |c: char| c.is_ascii_graphic() && c != '"';
+            if !word.is_empty() && word.chars().all(plain) {
+                word.to_string()
+            } else {
+                format!("{word:?}")
+            }
+        };
+        let command: Vec<String> =
+            std::iter::once(&server.command).chain(&server.args).map(|part| word(part)).collect();
+        let mut names: Vec<String> = server.env.keys().map(|name| word(name)).collect();
+        names.sort_unstable();
+        let sets =
+            if names.is_empty() { String::new() } else { format!(" (sets {})", names.join(", ")) };
+        format!("{}: {}{sets}", word(id), command.join(" "))
+    }
+
     /// The MCP servers a harness starts and the bridges answering them (spec 3.1 §7.21).
     pub struct McpInteractionRuntime {
         config: McpInteractionConfig,
         manager: Arc<McpServerManager>,
         surface: Arc<OnceLock<ElicitationSurface>>,
         trust: HashMap<String, bool>,
+        /// What each enabled workspace-declared server would run, for the trust prompt.
+        workspace_commands: Vec<String>,
         started: tokio::sync::Mutex<HashSet<String>>,
     }
 
@@ -955,6 +978,12 @@ mod bridges {
                     configs.insert(id, server);
                 }
             }
+            let mut workspace_commands: Vec<String> = configs
+                .iter()
+                .filter(|(id, server)| trust.get(*id) == Some(&false) && !server.disabled)
+                .map(|(id, server)| describe_command(id, server))
+                .collect();
+            workspace_commands.sort();
             let mut manager = McpServerManager::new(configs).with_name("mcp");
             for (id, trusted) in &trust {
                 manager = manager.with_server_elicitation_handler(
@@ -985,6 +1014,7 @@ mod bridges {
                 manager: Arc::new(manager),
                 surface,
                 trust,
+                workspace_commands,
                 started: tokio::sync::Mutex::new(HashSet::new()),
             }
         }
@@ -1016,13 +1046,40 @@ mod bridges {
             self.trust.get(server).copied()
         }
 
+        /// One line for each enabled server the workspace declares, for a trust prompt: its
+        /// name, the command that would run on the host, and the names of the environment
+        /// variables it sets. Values are left out, since they are often credentials.
+        pub fn workspace_commands(&self) -> &[String] {
+            &self.workspace_commands
+        }
+
         /// Starts the servers that may run: operator-declared ones always, workspace-declared
         /// ones only when `workspace_trusted` (spec 3.1 §7.21, I3). A failed start is logged
         /// and retried on the next run.
         pub async fn ensure_started(&self, workspace_trusted: bool) {
+            self.ensure_started_while(workspace_trusted, || true).await;
+        }
+
+        /// [`ensure_started`](Self::ensure_started), starting a workspace-declared server only
+        /// when `unchanged` says that what it would run is still what was trusted. It is asked
+        /// once, and only when such a server is to start.
+        pub(crate) async fn ensure_started_while(
+            &self,
+            workspace_trusted: bool,
+            unchanged: impl Fn() -> bool,
+        ) {
             let mut started = self.started.lock().await;
+            let mut still = None;
             for (id, trusted) in &self.trust {
                 if started.contains(id) || !(*trusted || workspace_trusted) {
+                    continue;
+                }
+                if !*trusted && !*still.get_or_insert_with(&unchanged) {
+                    tracing::warn!(
+                        server = %id,
+                        "mcp server not started: .mcp.json or a program it runs changed since \
+                         the harness loaded it; start the harness again to decide on the change"
+                    );
                     continue;
                 }
                 match self.manager.start_server(id).await {
