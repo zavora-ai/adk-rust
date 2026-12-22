@@ -664,54 +664,62 @@ impl MemoryService for PostgresMemoryService {
                 }
             }
         } else {
-            // Full-text search fallback
-            match &req.project_id {
-                None => {
-                    sqlx::query(
-                        r#"
-                        SELECT memory_id, content, author, timestamp, expires_at, ts_rank(search_text, plainto_tsquery('simple', $3)) AS rank_score
-                        FROM memory_entries
-                        WHERE app_name = $1 AND user_id = $2
-                          AND search_text @@ plainto_tsquery('simple', $3)
-                          AND project_id IS NULL
-                              AND (expires_at IS NULL OR expires_at > $5)
-                        ORDER BY rank_score DESC
-                        LIMIT $4
-                        "#,
-                    )
-                    .bind(&req.app_name)
-                    .bind(&req.user_id)
-                    .bind(&req.query)
-                    .bind(limit)
-                    .bind(now)
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(|e| adk_core::AdkError::memory(format!("search failed: {e}")))?
-                }
-                Some(pid) => {
-                    sqlx::query(
-                        r#"
-                        SELECT memory_id, content, author, timestamp, expires_at, ts_rank(search_text, plainto_tsquery('simple', $3)) AS rank_score
-                        FROM memory_entries
-                        WHERE app_name = $1 AND user_id = $2
-                          AND search_text @@ plainto_tsquery('simple', $3)
-                          AND (project_id IS NULL OR project_id = $5)
-                              AND (expires_at IS NULL OR expires_at > $6)
-                        ORDER BY rank_score DESC
-                        LIMIT $4
-                        "#,
-                    )
-                    .bind(&req.app_name)
-                    .bind(&req.user_id)
-                    .bind(&req.query)
-                    .bind(limit)
-                    .bind(pid)
-                    .bind(now)
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(|e| adk_core::AdkError::memory(format!("search failed: {e}")))?
-                }
+            // Full-text search: an entry matches on any of the query's significant words and
+            // scores the share of them it holds, as on the other keyword backends.
+            let words = crate::text::search_words(&req.query);
+            if words.is_empty() {
+                return Ok(SearchResponse { memories: Vec::new() });
             }
+            // PostgreSQL indexes an email address, a path or a version number as one word, so
+            // a word also matches as the piece of the query it was part of.
+            let pieces: Vec<&str> = words
+                .iter()
+                .map(|word| {
+                    req.query
+                        .split(|c: char| c.is_whitespace() || c == '\0')
+                        .find(|piece| crate::text::extract_words(piece).contains(word))
+                        .unwrap_or(word)
+                })
+                .collect();
+            sqlx::query(
+                r#"
+                WITH words AS MATERIALIZED (
+                    SELECT plainto_tsquery('simple', word) AS word,
+                           plainto_tsquery('simple', piece) AS piece
+                    FROM unnest($3::text[], $4::text[]) AS w(word, piece)
+                ), any_word AS (
+                    SELECT string_agg(query, ' | ')::tsquery AS query
+                    FROM (SELECT word::text FROM words UNION SELECT piece::text FROM words) q(query)
+                    WHERE query <> ''
+                )
+                SELECT memory_id, content, author, timestamp, expires_at,
+                       (matched::float4 / $5::float4) AS share
+                FROM (
+                    SELECT m.*, (
+                        SELECT count(*) FROM words
+                        WHERE m.search_text @@ words.word OR m.search_text @@ words.piece
+                    ) AS matched
+                    FROM memory_entries m
+                    WHERE m.app_name = $1 AND m.user_id = $2
+                      AND m.search_text @@ (SELECT query FROM any_word)
+                      AND (m.project_id IS NULL OR m.project_id = $6)
+                      AND (m.expires_at IS NULL OR m.expires_at > $7)
+                ) hits
+                ORDER BY matched DESC, timestamp DESC
+                LIMIT $8
+                "#,
+            )
+            .bind(&req.app_name)
+            .bind(&req.user_id)
+            .bind(&words)
+            .bind(&pieces)
+            .bind(words.len() as f32)
+            .bind(&req.project_id)
+            .bind(now)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| adk_core::AdkError::memory(format!("search failed: {e}")))?
         };
 
         let min_score = req.min_score;
@@ -719,12 +727,12 @@ impl MemoryService for PostgresMemoryService {
             rows.iter()
                 .filter(|row| {
                     if let Some(threshold) = min_score {
-                        // pgvector's distance operators return `float8` and `ts_rank`
-                        // returns `float4`; sqlx refuses to read either as the other.
+                        // pgvector's distance operators return `float8` and the keyword share
+                        // is `float4`; sqlx refuses to read either as the other.
                         let score = row
                             .try_get::<f64, _>("distance")
                             .map(|distance| 1.0 - distance)
-                            .or_else(|_| row.try_get::<f32, _>("rank_score").map(f64::from))
+                            .or_else(|_| row.try_get::<f32, _>("share").map(f64::from))
                             .unwrap_or(0.0);
                         score >= f64::from(threshold)
                     } else {
