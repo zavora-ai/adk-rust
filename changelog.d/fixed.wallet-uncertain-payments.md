@@ -9,15 +9,28 @@
   same amount to the same payee with the same rail data, asked for under another key, from another
   process or by an approval, is refused with `wallet.payment_in_progress` while the first is being
   made and with `wallet.payment_uncertain` while it is uncertain. One that differs only in its rail
-  data is held for the owner (`HoldReason::MayRepeat`). A second purchase goes through once the
-  first has settled, so parallel payments of one amount to one payee need their own rail data.
+  data is held for the owner (`HoldReason::MayRepeat`, which names every payment it may repeat). A
+  second purchase goes through once the first has settled, or 3 seconds later in another process,
+  so parallel payments of one amount to one payee need their own rail data. The payee's id is
+  compared without case and surrounding space.
+- **A payment confirmed as paid after it had been uncertain is not repeated without the owner**
+  (`adk-payments`, `wallet`): the caller never got an answer and may ask again, so the next same
+  payment is held until the owner approves one. `wallet_status` lists such payments as `confirmed`.
+- **The owner is told what a held payment may repeat** (`adk-payments`, `wallet`): the confirmation
+  request of `wallet_pay` lists the payments as `mayRepeat`, so an approval of the same arguments
+  given earlier does not answer it.
 - **Payments a caller or a stopped process gave up on are recovered** (`adk-payments`, `wallet`):
   they stayed `executing` for good, and every retry was told to wait. They become uncertain at once
   when the caller gives up, and after `WalletBuilder::interrupted_after` (15 minutes) when the
   process stopped.
 - **The wallet keeps track of money when a store or provider fails** (`adk-payments`, `wallet`): a
   settled payment the store did not record is recorded once the store answers and is spent once,
-  and `Wallet::reconcile` asks again for the debit of a failed payment that was not returned.
+  and `Wallet::reconcile` asks again for the debit of a failed payment that was not returned,
+  whenever it was made, and reports it. `Wallet::resolve_uncertain` does not take `NotPaid` for a
+  payment the same process is still making.
+- **`wallet.ap2.not_settled` is `Forbidden` instead of `Unavailable`** (`adk-payments`, `wallet`):
+  the merchant answered that nothing was paid, so the payment is recorded as failed. The error is no
+  longer retryable and its HTTP status is 403 instead of 503.
 - **`wallet_status` lists uncertain payments** (`adk-payments`, `wallet`), and the website shows
   them with the held ones (`adk-website`).
   **Upgrade note:** upgrade every process that shares a wallet store together. 3.0 cannot read an

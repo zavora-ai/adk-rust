@@ -88,15 +88,25 @@ pub enum HoldReason {
         /// The payment's amount.
         requested: u64,
     },
-    /// The payment may repeat one whose outcome is unknown: the same amount to the same payee,
-    /// with other rail data, such as a cart or a challenge the payee issued anew.
+    /// The payment may repeat one that was, or may have been, made without its caller hearing of
+    /// it: the same amount to the same payee, while that one is
+    /// [uncertain](PaymentState::Uncertain) and the rail data differs, as in a cart or a
+    /// challenge the payee issued anew, or once that one is confirmed as paid.
     MayRepeat {
-        /// The [uncertain](PaymentState::Uncertain) payment.
-        payment_id: String,
-        /// When the wallet saw that. An approval given before did not take it into account, so
-        /// it does not count.
+        /// Every payment it may repeat.
+        payment_ids: Vec<String>,
+        /// When the wallet saw that. An approval given before did not take all of them into
+        /// account, so it does not count.
         since: DateTime<Utc>,
     },
+}
+
+impl HoldReason {
+    /// Whether it tells the owner that the payment may repeat each of `open`.
+    pub(crate) fn names(&self, open: &[PaymentRecord]) -> bool {
+        matches!(self, Self::MayRepeat { payment_ids, .. }
+            if open.iter().all(|payment| payment_ids.contains(&payment.id)))
+    }
 }
 
 impl std::fmt::Display for HoldReason {
@@ -110,10 +120,10 @@ impl std::fmt::Display for HoldReason {
                 f,
                 "{requested} on top of {spent} spent this period is over the category cap of {cap}"
             ),
-            Self::MayRepeat { payment_id, .. } => write!(
+            Self::MayRepeat { payment_ids, .. } => write!(
                 f,
-                "it may repeat payment {payment_id} of the same amount to the same payee, which may \
-                 already have been made"
+                "it may repeat {}: the same amount to the same payee, already paid or possibly paid",
+                payment_ids.join(", ")
             ),
         }
     }
@@ -185,7 +195,9 @@ pub struct PaymentRecord {
     /// What the rail reported once it settled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement: Option<RailSettlement>,
-    /// Why it failed.
+    /// Why it failed, or why its outcome was unknown. A settled payment keeps it when it was
+    /// confirmed as paid only after it had been [uncertain](PaymentState::Uncertain), since its
+    /// caller may ask again for what was paid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// When it was asked for.

@@ -60,6 +60,7 @@ payee rules allows no payee; `PayeeRule::Any`, `PayeeRule::Id` and `PayeeRule::D
 | The mandate's rail is held and its data describes this payment | Refused |
 | The same payment is not [being made](#the-same-payment-asked-for-again) under another key | Refused, `wallet.payment_in_progress` |
 | The same payment is not [uncertain](#uncertain-payments) under another key | Refused, `wallet.payment_uncertain`; held for the owner when only the rail data differs |
+| The same payment was not confirmed as paid after it had been uncertain | Held for the owner, until the owner has approved one |
 | The category is not paused | Refused, `wallet.category_paused` |
 | The amount is within `max_per_payment` | Held for the owner |
 | The category stays within `cap_per_period` | Held for the owner |
@@ -84,15 +85,17 @@ and the same key for another payment is refused with `wallet.key_reused`.
 
 An agent that got no answer asks again under a new key. The wallet therefore compares every
 payment, one the owner approves included, with those that have no outcome yet. Two payments are the same
-when they pay the same amount to the same payee with the same rail data; the description and the
-category are not compared, since an agent may word or file it anew.
+when they pay the same amount to the same payee with the same rail data. The payee's id is compared
+without case and surrounding space; the description and the category are not compared, since an
+agent may word or file it anew.
 
 | The earlier payment | The same payment | The same amount and payee, other rail data |
 |---------------------|------------------|--------------------------------------------|
 | Is being made by this process | Refused, `wallet.payment_in_progress` | Paid: another purchase |
 | Is being made by another process, or by one that stopped | Refused, `wallet.payment_in_progress` | Refused, `wallet.payment_in_progress` |
 | Is [uncertain](#uncertain-payments) | Refused, `wallet.payment_uncertain` | Held for the owner, since a payee that issues a cart or a challenge anew gives it another id |
-| Settled after this one was asked for | Refused, `wallet.payment_in_progress` | Paid |
+| Settled after this one was asked for, or up to 3 seconds before in another process | Refused, `wallet.payment_in_progress` | Paid |
+| Was uncertain and is confirmed as paid | Held for the owner | Paid |
 | Settled before, failed or was rejected | Paid | Paid |
 
 A refused payment does not use up its key, unless two processes were asked at the same moment: then
@@ -100,10 +103,19 @@ it is recorded as failed, and a new attempt needs a new key. A second purchase a
 the first has settled, so calls to a metered resource with a fixed price are paid one after the
 other; give payments that belong together, such as two invoices of one amount, their own rail data.
 
+A payment that was uncertain and turned out to be paid is a special case: its caller never got an
+answer and may ask again for what was paid. The next payment of the same amount to the same payee
+with the same rail data therefore waits for the owner, and `wallet_status` lists the first one under
+`confirmed`. Once the owner approves one, later ones are paid without asking. A wallet that restarts
+still knows of every payment confirmed within the last 31 days by `Wallet::reconcile_due` or an
+owner. A cart or a challenge issued anew is another purchase from then on.
+
 Two processes that share a store are covered too. Each stores its payment as `executing` and then
 reads the open payments again, before any money moves, so of two that are asked at the same moment
-at least one sees the other and pays nothing; both may, and then neither pays. This needs a store in
-which a stored payment is visible to every later read:
+at least one sees the other and pays nothing; both may, and then neither pays. The clocks of the
+processes may differ by up to 3 seconds, which is why a payment another process settled a moment ago
+counts as one still being made; keep them synchronised. This also needs a store in which a stored
+payment is visible to every later read:
 
 | Store | Why it holds |
 |-------|--------------|
@@ -135,9 +147,13 @@ three ways:
   payment that stays uncertain is reported as a discrepancy.
 - **An owner checks with the payee.** `Wallet::uncertain` lists the open payments and
   `Wallet::resolve_uncertain` records what the owner found. A payment that was not made has its
-  debit returned and its budget freed, and can be asked for again with a new key.
+  debit returned and its budget freed, and can be asked for again with a new key. The process that
+  still waits for the rail's answer refuses `NotPaid` with `wallet.payment_in_progress`.
 - **The rail answers after all.** A payment that outlives `interrupted_after` still records its
   own outcome.
+
+A payment settled as paid in any of these ways makes the next same one
+[wait for the owner](#the-same-payment-asked-for-again).
 
 `wallet_status` lists uncertain payments beside held ones. No tool settles one, since that takes a
 person's decision: a host that shows them to the owner calls `resolve_uncertain` with the answer.
@@ -145,7 +161,8 @@ person's decision: a host that shows them to the owner calls `resolve_uncertain`
 A payment whose outcome the store could not take is returned to its caller as it came out. It stays
 in flight, and the wallet records it on its next call; a process that stops before that leaves it
 to be found as interrupted. A debit the provider does not return stays on the failed payment as
-`debit_outstanding`, and `Wallet::reconcile` asks for it again.
+`debit_outstanding`, and every `Wallet::reconcile` asks for it again and reports it, whichever window
+it reconciles.
 
 ```rust
 use adk_core::{ApprovalDecision, Result, SubjectRef};
@@ -168,8 +185,9 @@ A held payment waits in the journal (`Wallet::held`). Only a person decides it:
 `Wallet::decide` takes an `ApprovalDecision` whose approver is a human — not an agent, not
 a service — and, when the wallet names owners (`WalletBuilder::owner`), one of them. An
 approved payment is paid beyond the mandate as the owner's act, unless it
-[may repeat another](#the-same-payment-asked-for-again): then it stays held with that
-reason and needs an approval given after the wallet recorded it. It is recorded in the
+[may repeat others](#the-same-payment-asked-for-again): then it stays held with that
+reason, which names every one of them, and needs an approval given after the wallet recorded it.
+It is recorded in the
 category's owner-approved scope, counts toward the category's spend for the period, and
 leaves the cap unchanged. `Wallet::resume_category` lifts an anomaly pause the same way.
 
@@ -180,7 +198,10 @@ refused with `wallet.not_held`; the ledger and the rail see the payment once.
 
 Through the `wallet_pay` tool, a held payment is held as the tool call: the run's approval
 sources (the approval store, a fingerprint approval or the confirmation handler) decide
-it, the owner's card shows it, and the next run resumes the call and pays it.
+it, the owner's card shows it, and the next run resumes the call and pays it. For a payment that
+may repeat others, the confirmation request lists their ids as `mayRepeat` beside the call's
+arguments. That gives the request its own fingerprint, so an approval of the same arguments given
+before does not answer it.
 
 ## Rails
 
@@ -236,7 +257,8 @@ async fn main() -> adk_core::Result<()> {
 - **Reconciliation.** `Wallet::reconcile_due` reconciles the last full cadence window
   against the provider's statement and every rail that keeps its own, and reports
   payments missing from a statement, statement lines the wallet did not make, amount
-  mismatches, debits a failed payment left behind and payments still uncertain. A mismatch raises a P2 alarm.
+  mismatches, payments still uncertain and debits that failed payments of any window left behind.
+  A mismatch raises a P2 alarm.
 - **KPI source.** `WalletKpiSource` answers the KPI tracker's reads for the `spend` source:
   `spend`, `spend.{category}`, and, with `CommerceOutcomes`, `revenue`, `profit`,
   `cost_per_lead` and `cost_per_sale`, in major units. A wallet answers only for its own
@@ -260,7 +282,7 @@ raises a cap (spec 3.5 A-I16):
 - `WalletProvider`, `CardIssuer`, `BillingAccount` and `PaymentRail` have no method to open
   an account, add a payment method, raise a limit or add funds.
 - The agent's tools are `wallet_pay` and `wallet_status`; `wallet_pay` refuses arguments
-  beyond its schema.
+  beyond its schema, and ignores a `mayRepeat` a host sends back from a confirmation request.
 - Approving beyond a mandate and resuming a paused category take a person's decision.
 
 ## Durable stores

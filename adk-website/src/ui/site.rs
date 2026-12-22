@@ -1140,7 +1140,7 @@ mod tests {
             waiting_payment(&payment.unwrap()).why
         };
         let limit = serde_json::json!({ "reason": "over_payment_limit", "max_per_payment": 1_000, "requested": 1_250 });
-        let repeat = serde_json::json!({ "reason": "may_repeat", "payment_id": "wpay_0", "since": "2026-12-01T09:00:00Z" });
+        let repeat = serde_json::json!({ "reason": "may_repeat", "payment_ids": ["wpay_0"], "since": "2026-12-01T09:00:00Z" });
         assert_eq!(why("held", limit.clone()), "Over the USD 10.00 limit for one payment");
         assert_eq!(why("held", repeat), "It may repeat a payment that may already have been made");
         // One the owner approved over the limit, whose outcome is unknown.

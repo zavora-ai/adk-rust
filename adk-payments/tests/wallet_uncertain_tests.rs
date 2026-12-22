@@ -7,29 +7,37 @@
 #[path = "support/wallet.rs"]
 mod wallet_support;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use adk_agent::LlmAgentBuilder;
 use adk_core::audit_log::AuditRecordOutcome;
+use adk_core::identity::{SessionId, UserId};
 use adk_core::{
-    AdkError, ApprovalDecision, Artifacts, CallbackContext, Clock as _, Content, ErrorCategory,
-    ErrorComponent, EventActions, MemoryEntry, ReadonlyContext, Result, RunConfig, SpendLedger,
-    SubjectRef, Tool as _, ToolApproval, ToolConfirmationDecision, ToolConfirmationHandler,
-    ToolConfirmationRequest, ToolContext,
+    AdkError, Agent, ApprovalDecision, ApprovalScope, ApprovalStore as _, Artifacts,
+    CallbackContext, Clock as _, Content, ErrorCategory, ErrorComponent, EventActions,
+    InMemoryApprovalStore, ManualClock, MemoryEntry, ReadonlyContext, Result, RunConfig,
+    SpendLedger, SubjectRef, Tool as _, ToolApproval, ToolConfirmationDecision,
+    ToolConfirmationHandler, ToolConfirmationRequest, ToolContext,
 };
+use adk_model::{ScriptedLlm, ScriptedResponse};
 use adk_payments::wallet::{
     CategoryPause, CategoryStatus, Debit, DebitRequest, Discrepancy, Funding,
     InMemoryWalletProvider, InMemoryWalletStore, Mandate, Payee, PayeeRule, PaymentOutcome,
     PaymentQuery, PaymentRail, PaymentRecord, PaymentRequest, PaymentState, RailFunding,
     RailPayment, RailRef, RailSettlement, SpendCategory, StatementEntry, StatementKind,
     UncertainOutcome, WALLET_NOT_UNCERTAIN_CODE, WALLET_OUTCOME_UNKNOWN_CODE,
-    WALLET_OWNER_DECISION_REQUIRED_CODE, WALLET_PAYMENT_FAILED_CODE,
+    WALLET_OWNER_DECISION_REQUIRED_CODE, WALLET_PAY_TOOL, WALLET_PAYMENT_FAILED_CODE,
     WALLET_PAYMENT_IN_PROGRESS_CODE, WALLET_PAYMENT_UNCERTAIN_CODE, Wallet, WalletAlarmKind,
     WalletPolicy, WalletProvider, WalletStore, wallet_pay_tool, wallet_status_tool,
 };
+use adk_runner::Runner;
+use adk_session::{CreateRequest, InMemorySessionService, SessionService as _};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures::StreamExt as _;
 use serde_json::{Value, json};
 use wallet_support::{Fixture, SITE, at, finance, owner_approves};
 
@@ -155,12 +163,17 @@ fn rent(key: &str) -> PaymentRequest {
 /// Another wallet over the journal, the ledger and the bank of `f`, as a second or restarted
 /// process builds one.
 fn beside(f: &Fixture, bank: &Bank) -> Wallet {
+    on_clock(f, bank, f.clock.clone())
+}
+
+/// The same, on a machine with its own clock.
+fn on_clock(f: &Fixture, bank: &Bank, clock: ManualClock) -> Wallet {
     Wallet::builder(SITE, f.wallet.policy().clone(), Arc::new(f.provider.clone()))
         .rail(Arc::new(bank.clone()))
         .spend_ledger(f.ledger.clone() as Arc<dyn SpendLedger>)
         .store(Arc::new(f.store.clone()))
         .owner(SubjectRef::human(wallet_support::OWNER))
-        .clock(Arc::new(f.clock.clone()))
+        .clock(Arc::new(clock))
         .build()
         .unwrap()
 }
@@ -419,6 +432,10 @@ async fn an_approved_payment_waits_while_the_same_one_is_being_made() {
     let open = f.wallet.uncertain().await.unwrap();
     let paid = UncertainOutcome::Paid { reference: "receipt-3".to_string() };
     f.wallet.resolve_uncertain(&open[0].id, paid, &owner_approves()).await.unwrap();
+    // The owner approved it before knowing that the other one was paid.
+    let error = f.wallet.decide(&held.id, &owner_approves()).await.unwrap_err();
+    assert_eq!(error.code, WALLET_PAYMENT_UNCERTAIN_CODE);
+    assert!(error.message.contains(&open[0].id), "{}", error.message);
     let decided = f.wallet.decide(&held.id, &owner_approves()).await.unwrap();
     assert_eq!(decided.state, PaymentState::Settled, "the owner still wants a second one");
 }
@@ -462,6 +479,7 @@ async fn two_wallets_asked_at_once_make_one_payment() {
             }
         }
         assert!(bank.calls() <= 1, "paid twice with a head start of {head_start}");
+        f.clock.advance(Duration::from_secs(60));
         assert!(f.wallet.pay(small("c"), &finance()).await.unwrap().is_settled());
     }
 }
@@ -499,7 +517,7 @@ async fn a_restarted_wallet_recovers_what_the_stopped_one_was_paying() {
 /// assumed or decided meanwhile, and the payment is spent once.
 #[tokio::test]
 async fn a_rail_that_answers_late_records_its_own_outcome() {
-    for decided_not_paid in [false, true] {
+    for decided_not_paid in [true, false] {
         let (f, bank) = wallet(RailFunding::Wallet, false);
         bank.answer(Answer::Hang);
         let pay = tokio::spawn({
@@ -513,8 +531,13 @@ async fn a_rail_that_answers_late_records_its_own_outcome() {
         let open = f.wallet.uncertain().await.unwrap();
         assert_eq!((open.len(), remaining(&f).await), (1, 400));
         if decided_not_paid {
-            let not_paid = UncertainOutcome::NotPaid;
-            f.wallet.resolve_uncertain(&open[0].id, not_paid, &owner_approves()).await.unwrap();
+            // The process that waits for the bank knows better; another one does not know.
+            let (id, not_paid) = (&open[0].id, UncertainOutcome::NotPaid);
+            let owner = owner_approves();
+            let error = f.wallet.resolve_uncertain(id, not_paid.clone(), &owner).await.unwrap_err();
+            assert_eq!(error.code, WALLET_PAYMENT_IN_PROGRESS_CODE);
+            assert_eq!(f.provider.available(), 1_000_000 - 600, "the debit is kept");
+            beside(&f, &bank).resolve_uncertain(id, not_paid, &owner).await.unwrap();
         }
 
         bank.answer(Answer::Settle);
@@ -523,6 +546,10 @@ async fn a_rail_that_answers_late_records_its_own_outcome() {
         assert_eq!(stored.state, PaymentState::Settled);
         let status = status(&f).await;
         assert_eq!((status.spent, status.remaining), (600, 400), "{decided_not_paid}");
+        // Others were told meanwhile that nobody knew.
+        let again = f.wallet.pay(rent("r-2"), &finance()).await.unwrap();
+        let reason = again.record().hold.as_ref().unwrap().to_string();
+        assert!(reason.contains(&stored.id), "{reason}");
     }
 }
 
@@ -876,7 +903,22 @@ impl Call {
             tool_confirmation_handler: approver.map(|approver| Arc::new(approver) as _),
             ..RunConfig::default()
         };
+        Self::with(id, run_config)
+    }
+
+    /// A call in a run that was given the approval `request` asked for.
+    fn approved(id: &'static str, request: &ToolConfirmationRequest) -> Arc<Self> {
+        let approval = ToolApproval::approve();
+        Self::with(id, RunConfig::builder().tool_approval(request.fingerprint(), approval).build())
+    }
+
+    fn with(id: &'static str, run_config: RunConfig) -> Arc<Self> {
         Arc::new(Self { id, run_config, actions: Mutex::default(), content: Content::new("user") })
+    }
+
+    /// What the call asked the owner.
+    fn request(&self) -> ToolConfirmationRequest {
+        self.actions.lock().unwrap().tool_confirmation.clone().expect("it waits for the owner")
     }
 }
 
@@ -945,18 +987,21 @@ impl ToolConfirmationHandler for Approver {
     }
 }
 
+/// The arguments of a `wallet_pay` call for `cart`.
+fn cart_args(category: &str, amount: u64, cart: &str) -> Value {
+    json!({
+        "category": category, "payee": { "id": "landlord" }, "amount": amount,
+        "currency": "USD", "description": "rent", "railData": { "cart": cart }
+    })
+}
+
 /// The agent reads which payments are uncertain, and an approver whose own amount turns out to
 /// repeat one is not taken to have agreed to that.
 #[tokio::test]
 async fn the_wallet_tools_say_what_is_uncertain() {
     let (f, bank) = wallet(RailFunding::Wallet, false);
     let pay = wallet_pay_tool(f.wallet.clone());
-    let rent = |amount: u64, cart: &str| {
-        json!({
-            "category": "other", "payee": { "id": "landlord" }, "amount": amount,
-            "currency": "USD", "description": "rent", "railData": { "cart": cart }
-        })
-    };
+    let rent = |amount: u64, cart: &str| cart_args("other", amount, cart);
     bank.answer(Answer::TimeOut);
     pay.execute(Call::new("call-1", None), rent(600, "cart-1")).await.unwrap_err();
     let open = f.wallet.uncertain().await.unwrap()[0].id.clone();
@@ -978,4 +1023,298 @@ async fn the_wallet_tools_say_what_is_uncertain() {
     assert_eq!(answer["status"], "held", "{answer}");
     assert!(answer["reason"].as_str().unwrap().contains(&open), "{answer}");
     assert_eq!(bank.calls(), 1);
+}
+
+fn bill(key: &str) -> PaymentRequest {
+    // Four times 200 fits under the cap of 1,000, so the cap holds none of them.
+    PaymentRequest::new(key, SpendCategory::Other, Payee::new("landlord"), 200, "USD")
+}
+
+/// Pays `bill("k-1")`, whose answer is lost, and settles it by the bank's statement.
+async fn confirmed_by_statement(f: &Fixture, bank: &Bank) -> String {
+    bank.answer(Answer::TimeOut);
+    f.wallet.pay(bill("k-1"), &finance()).await.unwrap_err();
+    bank.answer(Answer::Settle);
+    let error = f.wallet.pay(bill("k-2"), &finance()).await.unwrap_err();
+    assert_eq!(error.code, WALLET_PAYMENT_UNCERTAIN_CODE);
+    f.wallet.reconcile(at(2026, 9, 1, 0), at(2026, 10, 1, 0)).await.unwrap();
+    assert_eq!(f.wallet.uncertain().await.unwrap(), []);
+    f.wallet.payments(PaymentQuery::new(SITE)).await.unwrap()[0].id.clone()
+}
+
+/// The caller that was refused never learnt that the first payment was made, so it may ask again
+/// for the same one.
+#[tokio::test]
+async fn a_payment_refused_as_uncertain_is_not_made_once_the_first_is_confirmed() {
+    let (f, bank) = wallet(RailFunding::ProviderBilling, true);
+    let first = confirmed_by_statement(&f, &bank).await;
+    let again = f.wallet.pay(bill("k-2"), &finance()).await.unwrap();
+    assert!(!again.is_settled(), "the owner is asked before it is paid again");
+    assert!(again.record().hold.as_ref().unwrap().to_string().contains(&first));
+    assert_eq!(bank.calls(), 1);
+
+    // The agent can read that it was paid.
+    let tool = wallet_status_tool(f.wallet.clone());
+    let status = tool.execute(Call::new("call-1", None), json!({})).await.unwrap();
+    assert_eq!(
+        status["confirmed"],
+        json!([{
+            "paymentId": first, "category": "other", "payee": "landlord", "amount": 200,
+            "reason": "the bank did not answer"
+        }])
+    );
+}
+
+/// Every process over the journal knows it: one that saw the payment uncertain, one that did not
+/// look meanwhile and one that starts later.
+#[tokio::test]
+async fn every_process_knows_that_a_payment_was_confirmed() {
+    let (f, bank) = wallet(RailFunding::ProviderBilling, true);
+    let (watching, idle) = (beside(&f, &bank), beside(&f, &bank));
+    let water = PaymentRequest::new("w-1", SpendCategory::Other, Payee::new("water"), 10, "USD");
+    assert!(idle.pay(water, &finance()).await.unwrap().is_settled());
+    bank.answer(Answer::TimeOut);
+    f.wallet.pay(bill("k-1"), &finance()).await.unwrap_err();
+    bank.answer(Answer::Settle);
+    // The statement gives the day of the payment, long before it is read.
+    f.advance_hours(48);
+    let error = watching.pay(bill("k-2"), &finance()).await.unwrap_err();
+    assert_eq!(error.code, WALLET_PAYMENT_UNCERTAIN_CODE);
+    f.advance_hours(24 * 30);
+    f.wallet.reconcile_due().await.unwrap();
+    for (key, process) in [("w", &watching), ("i", &idle), ("s", &beside(&f, &bank))] {
+        let again = process.pay(bill(key), &finance()).await.unwrap();
+        assert!(again.is_held(), "{key} paid the bill again");
+    }
+    assert_eq!(bank.calls(), 2);
+}
+
+/// Whoever means a second payment gets it: after the owner's approval where only the owner can
+/// tell, and without one from then on.
+#[tokio::test]
+async fn a_second_payment_goes_through_once_the_owner_approves_it() {
+    let (f, bank) = wallet(RailFunding::ProviderBilling, true);
+    let first = confirmed_by_statement(&f, &bank).await;
+    // Another amount, payee or cart is another purchase.
+    let mut others = [bill("o-1"), bill("o-2"), bill("o-3")];
+    others[0].amount = 20;
+    (others[1].amount, others[1].payee) = (30, Payee::new("plumber"));
+    (others[2].amount, others[2].rail_data) = (20, Some(json!({ "cart": "cart-1" })));
+    for other in others {
+        assert!(f.wallet.pay(other, &finance()).await.unwrap().is_settled());
+    }
+
+    let held = f.wallet.pay(bill("k-2"), &finance()).await.unwrap().record().clone();
+    let also_held = f.wallet.pay(bill("k-3"), &finance()).await.unwrap().record().clone();
+    assert_eq!((also_held.state, bank.calls()), (PaymentState::Held, 4));
+    // The owner refuses one and approves the other.
+    let refuses = ApprovalDecision::reject(SubjectRef::human(wallet_support::OWNER), "twice");
+    f.wallet.decide(&held.id, &refuses).await.unwrap();
+    let paid = f.wallet.decide(&also_held.id, &owner_approves()).await.unwrap();
+    assert_eq!((paid.state, bank.calls()), (PaymentState::Settled, 5));
+
+    // That settles the question about the first one, for a restarted process too.
+    f.advance_hours(24 * 21);
+    for (key, process) in [("k-4", f.wallet.clone()), ("k-5", beside(&f, &bank))] {
+        f.clock.advance(Duration::from_secs(60));
+        let outcome = process.pay(bill(key), &finance()).await.unwrap();
+        assert_eq!((outcome.is_settled(), &outcome.record().hold), (true, &None), "{key}");
+    }
+    let status = wallet_status_tool(f.wallet.clone());
+    let status = status.execute(Call::new("call-1", None), json!({})).await.unwrap();
+    assert_eq!(status["confirmed"], json!([]), "{first} is answered");
+}
+
+/// The process that is asked second may have a clock that says it was asked after the first one
+/// settled.
+#[tokio::test]
+async fn a_process_whose_clock_is_ahead_does_not_repeat_a_payment() {
+    let (f, bank) = wallet(RailFunding::Wallet, false);
+    let ahead = ManualClock::new(f.clock.now() + chrono::Duration::seconds(2));
+    let other = on_clock(&f, &bank, ahead.clone());
+    assert!(f.wallet.pay(bill("a"), &finance()).await.unwrap().is_settled());
+    let again = other.pay(bill("b"), &finance()).await;
+    assert_eq!(bank.calls(), 1, "the same payment was made twice");
+    assert_eq!(again.unwrap_err().code, WALLET_PAYMENT_IN_PROGRESS_CODE);
+    // The refusal does not use up the key, and this process trusts its own clock.
+    ahead.advance(Duration::from_secs(5));
+    assert!(other.pay(bill("b"), &finance()).await.unwrap().is_settled());
+    assert!(other.pay(bill("c"), &finance()).await.unwrap().is_settled());
+}
+
+/// Two purchases that met one outage do not stand in each other's way when the owner approves the
+/// next one.
+#[tokio::test]
+async fn one_approval_covers_every_payment_it_may_repeat() {
+    let (f, bank) = wallet(RailFunding::Wallet, false);
+    let cart = |key: &str, cart: &str| bill(key).with_rail_data(json!({ "cart": cart }));
+    let caller = finance();
+    bank.answer(Answer::Hang);
+    let both = async {
+        tokio::join!(
+            f.wallet.pay(cart("r-1", "cart-1"), &caller),
+            f.wallet.pay(cart("r-2", "cart-2"), &caller)
+        )
+    };
+    assert!(tokio::time::timeout(Duration::from_millis(50), both).await.is_err());
+    let open = f.wallet.uncertain().await.unwrap();
+    assert_eq!((open.len(), bank.calls()), (2, 2));
+
+    bank.answer(Answer::Settle);
+    let [third, fourth] = [cart("r-3", "cart-3"), cart("r-4", "cart-4")];
+    let third = f.wallet.pay(third, &caller).await.unwrap().record().clone();
+    let fourth = f.wallet.pay(fourth, &caller).await.unwrap().record().clone();
+    let reason = third.hold.unwrap().to_string();
+    assert!(open.iter().all(|payment| reason.contains(&payment.id)), "{reason}");
+    bank.answer(Answer::TimeOut);
+    f.wallet.decide(&third.id, &owner_approves()).await.unwrap_err();
+    assert_eq!(bank.calls(), 3, "one approval is enough");
+
+    // A third one since: the owner is told of it, once.
+    bank.answer(Answer::Settle);
+    let error = f.wallet.decide(&fourth.id, &owner_approves()).await.unwrap_err();
+    assert_eq!(error.code, WALLET_PAYMENT_UNCERTAIN_CODE);
+    assert!(error.message.contains(&third.id), "{}", error.message);
+    let decided = f.wallet.decide(&fourth.id, &owner_approves()).await.unwrap();
+    assert_eq!((decided.state, bank.calls()), (PaymentState::Settled, 4));
+}
+
+/// An approval of the same arguments, given for the whole run before anything was uncertain, does
+/// not say that the owner agrees to a repeat.
+#[tokio::test]
+async fn an_approval_given_before_does_not_answer_a_possible_repeat() {
+    let (f, bank) = wallet(RailFunding::Wallet, false);
+    let pay = wallet_pay_tool(f.wallet.clone());
+    let args = || cart_args("other", 600, "cart-2");
+    assert!(f.wallet.pay(rent("r-1"), &finance()).await.unwrap().is_settled());
+    // Over what is left of the cap.
+    let first = Call::new("call-1", None);
+    assert_eq!(pay.execute(first.clone(), args()).await.unwrap()["status"], "held");
+    let early = first.request();
+    assert_eq!(early.args, args());
+    bank.answer(Answer::TimeOut);
+    let moved = cart_args("advertising", 600, "cart-3");
+    pay.execute(Call::new("call-2", None), moved).await.unwrap_err();
+    let open = f.wallet.uncertain().await.unwrap()[0].id.clone();
+    bank.answer(Answer::Settle);
+
+    // A new call, and the held one.
+    for id in ["call-3", "call-1"] {
+        let (call, before) = (Call::approved(id, &early), bank.calls());
+        let answer = pay.execute(call.clone(), args()).await;
+        assert_eq!(
+            bank.calls(),
+            before,
+            "{id} was paid on an approval that knew nothing of {open}"
+        );
+        assert_eq!(answer.unwrap()["status"], "held");
+        let mut asked = args();
+        asked["mayRepeat"] = json!([open]);
+        assert_eq!(call.request().args, asked, "the owner is told what it may repeat");
+
+        let informed = Call::approved(id, &call.request());
+        let answer = pay.execute(informed, args()).await.unwrap();
+        assert_eq!((&answer["status"], bank.calls()), (&json!("settled"), before + 1));
+    }
+}
+
+/// The same through an agent whose host also asks for every payment: each approval the owner gives
+/// brings the payment nearer, and the third one makes it.
+#[tokio::test]
+async fn an_agents_possible_repeat_is_paid_once_the_owner_has_approved_it() {
+    let (f, bank) = wallet(RailFunding::Wallet, false);
+    let rent_cart = |key: &str, cart: &str| rent(key).with_rail_data(json!({ "cart": cart }));
+    bank.answer(Answer::TimeOut);
+    f.wallet.pay(rent_cart("r-1", "cart-1"), &finance()).await.unwrap_err();
+    let first = f.wallet.uncertain().await.unwrap()[0].id.clone();
+    bank.answer(Answer::Settle);
+
+    let model = ScriptedLlm::new(
+        "scripted",
+        [
+            ScriptedResponse::function_call(WALLET_PAY_TOOL, cart_args("other", 600, "cart-2")),
+            ScriptedResponse::text("The rent is paid."),
+        ],
+    );
+    let agent = LlmAgentBuilder::new("finance")
+        .model(Arc::new(model))
+        .tool(Arc::new(wallet_pay_tool(f.wallet.clone())))
+        .require_tool_confirmation(WALLET_PAY_TOOL)
+        .build()
+        .unwrap();
+    let sessions = Arc::new(InMemorySessionService::new());
+    let session = CreateRequest {
+        app_name: SITE.to_string(),
+        user_id: wallet_support::OWNER.to_string(),
+        session_id: Some("session-1".to_string()),
+        state: HashMap::new(),
+    };
+    sessions.create(session).await.unwrap();
+    let approvals = Arc::new(InMemoryApprovalStore::new());
+    let runner = Runner::builder()
+        .app_name(SITE)
+        .agent(Arc::new(agent) as Arc<dyn Agent>)
+        .session_service(sessions)
+        .run_config(RunConfig::builder().approval_store(approvals.clone()).build())
+        .build()
+        .unwrap();
+    let scope = ApprovalScope::new(SITE, wallet_support::OWNER, "session-1");
+
+    let mut told = false;
+    for given in 0..=3 {
+        let user = UserId::try_from(wallet_support::OWNER).unwrap();
+        let session = SessionId::try_from("session-1").unwrap();
+        let message = Content::new("user").with_text("Pay the rent.");
+        let mut events = runner.run(user, session, message).await.unwrap();
+        while let Some(event) = events.next().await {
+            event.unwrap();
+        }
+        let pending = approvals.pending(&scope).await.unwrap();
+        assert_eq!((pending.len(), bank.calls()), if given < 3 { (1, 1) } else { (0, 2) });
+        for asked in pending {
+            told |= asked.request.args["mayRepeat"] == json!([first]);
+            approvals.decide(&scope, &asked.fingerprint, ToolApproval::approve()).await.unwrap();
+        }
+    }
+    assert!(told, "the owner is told which payment it may repeat");
+}
+
+/// The payee's id is text a model may write another way.
+#[tokio::test]
+async fn a_payees_id_in_other_letters_is_the_same_payee() {
+    let (f, bank) = wallet(RailFunding::Wallet, false);
+    bank.answer(Answer::TimeOut);
+    f.wallet.pay(bill("k-1"), &finance()).await.unwrap_err();
+    bank.answer(Answer::Settle);
+    let mut again = bill("k-2");
+    again.payee = Payee::new(" Landlord");
+    let again = f.wallet.pay(again, &finance()).await;
+    assert_eq!(bank.calls(), 1, "the same payment was made twice");
+    assert_eq!(again.unwrap_err().code, WALLET_PAYMENT_UNCERTAIN_CODE);
+}
+
+/// A payment is settled as not paid long after the month it was asked for in, and the provider
+/// does not return its debit.
+#[tokio::test]
+async fn an_old_debit_is_asked_for_and_reported_in_a_later_window() {
+    let (f, bank) = wallet(RailFunding::Wallet, false);
+    let treasury =
+        Treasury { funds: f.provider.clone(), refund: Arc::new(Mutex::new(Refund::Refuse)) };
+    let wallet = Wallet::builder(SITE, f.wallet.policy().clone(), Arc::new(treasury.clone()))
+        .rail(Arc::new(bank.clone()))
+        .store(Arc::new(f.store.clone()))
+        .clock(Arc::new(f.clock.clone()))
+        .build()
+        .unwrap();
+    bank.answer(Answer::TimeOut);
+    wallet.pay(rent("r-1"), &finance()).await.unwrap_err();
+    let id = wallet.uncertain().await.unwrap()[0].id.clone();
+    f.advance_hours(24 * 60);
+    wallet.resolve_uncertain(&id, UncertainOutcome::NotPaid, &owner_approves()).await.unwrap();
+
+    let outstanding = Discrepancy::OutstandingDebit { payment_id: id, amount: 600 };
+    assert_eq!(wallet.reconcile_due().await.unwrap().discrepancies, [outstanding]);
+    *treasury.refund.lock().unwrap() = Refund::Return;
+    assert_eq!(wallet.reconcile_due().await.unwrap().discrepancies, []);
+    assert_eq!(f.provider.available(), 1_000_000, "the money is back");
 }

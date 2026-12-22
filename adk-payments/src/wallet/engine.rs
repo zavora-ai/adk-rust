@@ -45,6 +45,13 @@ use super::use_based::PaymentChallenge;
 /// of it, unless [`WalletBuilder::interrupted_after`] says otherwise.
 const INTERRUPTED_AFTER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
+/// How far the clocks of processes that share a journal may be apart, in seconds.
+const CLOCK_MARGIN: i64 = 3;
+
+/// How many days after a payment is confirmed as paid a restarted process still knows that its
+/// caller never heard of it.
+const CONFIRMED_DAYS: i64 = 31;
+
 /// A payment the site asks the wallet to make (spec 3.5 §7.14).
 ///
 /// `key` makes it exactly once: a repeated key returns the first payment's outcome, and a
@@ -272,6 +279,8 @@ struct Inner {
     gate: Mutex<Open>,
     /// Apart from the gate, since a dropped future cannot wait for it.
     attempts: SyncMutex<Attempts>,
+    /// Taken after the gate when both are held.
+    confirmed: Mutex<Confirmed>,
 }
 
 impl Inner {
@@ -286,6 +295,18 @@ impl Inner {
 struct Attempts {
     live: HashSet<String>,
     unrecorded: Vec<Unrecorded>,
+    /// Those whose outcome it recorded in the last minute, by its own clock.
+    made: HashMap<String, DateTime<Utc>>,
+}
+
+/// The payments confirmed as paid after they had been uncertain, which nobody has been asked
+/// about since. Their caller was told that the outcome was unknown and may ask again.
+#[derive(Default)]
+struct Confirmed {
+    /// When the journal was last read and which payments were open then. Only those and later
+    /// ones can have been confirmed since, so the settled payments are read once in full.
+    read: Option<(DateTime<Utc>, HashSet<String>)>,
+    payments: Vec<PaymentRecord>,
 }
 
 /// A payment whose outcome the journal does not have.
@@ -315,7 +336,11 @@ impl Attempt {
 
     fn recorded(&mut self) {
         if let Some(payment) = self.payment.take() {
-            self.wallet.inner.attempts().live.remove(&payment.id);
+            let now = self.wallet.inner.clock.now();
+            let mut attempts = self.wallet.inner.attempts();
+            attempts.live.remove(&payment.id);
+            attempts.made.retain(|_, at| now - *at < Duration::minutes(1));
+            attempts.made.insert(payment.id, now);
         }
     }
 }
@@ -364,6 +389,7 @@ impl Open {
 /// | the mandate's rail is held and its data describes the payment | refused |
 /// | the same payment is not being made under another key | refused, `wallet.payment_in_progress` |
 /// | nor [uncertain](PaymentState::Uncertain) | refused, `wallet.payment_uncertain`; [held](PaymentOutcome::Held) when only the rail data differs |
+/// | nor confirmed as paid after it had been uncertain, unless an owner has approved another since | [held](PaymentOutcome::Held) |
 /// | the category is not paused | refused, `wallet.category_paused` |
 /// | the amount is within `max_per_payment` | [held](PaymentOutcome::Held) |
 /// | the category stays within `cap_per_period`, by the spend ledger | [held](PaymentOutcome::Held) |
@@ -585,6 +611,7 @@ impl WalletBuilder {
                     .unwrap_or(Duration::MAX),
                 gate: Mutex::default(),
                 attempts: SyncMutex::default(),
+                confirmed: Mutex::default(),
             }),
         })
     }
@@ -605,16 +632,18 @@ enum Landing {
 struct Unsettled {
     executing: Vec<PaymentRecord>,
     uncertain: Vec<PaymentRecord>,
-    /// Those that settled after the new one was asked for.
+    /// Those that settled after the new one was asked for, as far as the clocks can tell.
     settled: Vec<PaymentRecord>,
+    /// Those of [`Confirmed`].
+    confirmed: Vec<PaymentRecord>,
 }
 
 /// Why a payment may repeat another.
 enum Clash {
     /// It is the same payment, or cannot be told from one another process is making.
     Refused(AdkError),
-    /// It pays the same money as this uncertain payment with other rail data.
-    MayRepeat(Box<PaymentRecord>),
+    /// Only the owner can tell it from these payments.
+    MayRepeat(Vec<PaymentRecord>),
 }
 
 /// A reservation the wallet took for a payment.
@@ -725,9 +754,7 @@ impl Wallet {
                 drop(gate);
                 return Err(self.refuse(&record, caller, error).await);
             }
-            Some(Clash::MayRepeat(open)) => {
-                Some(HoldReason::MayRepeat { payment_id: open.id, since: inner.clock.now() })
-            }
+            Some(Clash::MayRepeat(open)) => Some(may_repeat(&open, inner.clock.now())),
             None => None,
         };
         let mut uncertain = unsettled.uncertain;
@@ -989,24 +1016,19 @@ impl Wallet {
             Some(Clash::Refused(error)) => return Err(error),
             Some(Clash::MayRepeat(open)) => {
                 // The person deciding did not know, so they are asked again with this reason.
+                record.decision = None;
+                // A reason that names them all keeps its time, so an approval given since counts.
+                if !record.hold.as_ref().is_some_and(|hold| hold.names(&open)) {
+                    record.hold = Some(may_repeat(&open, inner.clock.now()));
+                }
+                let reason = record.hold.as_ref().map(ToString::to_string).unwrap_or_default();
                 let error = conflict(
                     WALLET_PAYMENT_UNCERTAIN_CODE,
                     format!(
-                        "payment {payment_id} may repeat payment {}, which may already have been \
-                         made; it waits for a decision that takes this into account",
-                        open.id
+                        "payment {payment_id} waits for a decision that takes into account that \
+                         {reason}"
                     ),
                 );
-                record.decision = None;
-                let told = matches!(
-                    &record.hold,
-                    Some(HoldReason::MayRepeat { payment_id, .. }) if *payment_id == open.id
-                );
-                // A reason that stands keeps its time, so an approval given since counts.
-                if !told {
-                    let since = inner.clock.now();
-                    record.hold = Some(HoldReason::MayRepeat { payment_id: open.id, since });
-                }
                 if !inner.store.update_if(&record, PaymentState::Held).await? {
                     return Err(not_held());
                 }
@@ -1083,9 +1105,10 @@ impl Wallet {
     /// Settles an [uncertain](PaymentState::Uncertain) payment by what the person deciding
     /// found out from the payee or the rail.
     ///
-    /// Paid, it is recorded as settled and spent. Not paid, its debit is voided, its budget is
-    /// freed and it is recorded as failed, after which the same payment can be asked for with a
-    /// new key.
+    /// Paid, it is recorded as settled and spent, and the next payment of the same amount to the
+    /// same payee with the same rail data is held for the owner, since the caller that never got
+    /// an answer may ask again. Not paid, its debit is voided, its budget is freed and it is
+    /// recorded as failed, after which the same payment can be asked for with a new key.
     ///
     /// # Example
     ///
@@ -1105,8 +1128,9 @@ impl Wallet {
     /// # Errors
     ///
     /// Returns `wallet.owner_decision_required` when the decision is not an owner's,
-    /// `wallet.payment_not_found`, `wallet.not_uncertain` when the payment has an outcome, or
-    /// the store's error.
+    /// `wallet.payment_not_found`, `wallet.not_uncertain` when the payment has an outcome,
+    /// `wallet.payment_in_progress` for one settled as not paid while this process still waits
+    /// for the rail's answer, or the store's error.
     pub async fn resolve_uncertain(
         &self,
         payment_id: &str,
@@ -1132,6 +1156,15 @@ impl Wallet {
                 settled_at: self.inner.clock.now(),
                 proof: None,
             }),
+            UncertainOutcome::NotPaid if self.inner.attempts().live.contains(payment_id) => {
+                return Err(conflict(
+                    WALLET_PAYMENT_IN_PROGRESS_CODE,
+                    format!(
+                        "payment {payment_id} is still being made: the rail has not answered yet \
+                         and may still pay it. Settle it once the call that makes it has ended"
+                    ),
+                ));
+            }
             UncertainOutcome::NotPaid => None,
         };
         self.settle_uncertain(record, settlement, "owner", &caller).await
@@ -1253,7 +1286,8 @@ impl Wallet {
     /// An [uncertain](PaymentState::Uncertain) payment its rail's own statement shows is settled
     /// first, at the amount shown. The provider's statement does not settle one: it shows the
     /// debit taken before the rail was asked to pay. One that stays uncertain is a discrepancy.
-    /// The provider is asked again to return the debits of failed payments it still holds.
+    /// The provider is asked again to return the debits of failed payments it still holds,
+    /// whenever those were made, and the report lists the ones it does not return.
     ///
     /// # Errors
     ///
@@ -1264,10 +1298,12 @@ impl Wallet {
         to: DateTime<Utc>,
     ) -> Result<ReconciliationReport> {
         let inner = &self.inner;
-        let failed = PaymentQuery::new(&inner.id).state(PaymentState::Failed).between(from, to);
-        for mut record in inner.store.list(&failed).await? {
-            if record.debit_outstanding && self.return_debit(&mut record).await {
-                inner.store.update_if(&record, PaymentState::Failed).await?;
+        // Of any window: a payment can be settled as not paid long after it was asked for.
+        let mut outstanding = self.in_state(PaymentState::Failed).await?;
+        outstanding.retain(|record| record.debit_outstanding);
+        for record in &mut outstanding {
+            if self.return_debit(record).await {
+                inner.store.update_if(record, PaymentState::Failed).await?;
             }
         }
         let provider_source = format!("provider:{}", inner.provider.name());
@@ -1305,7 +1341,13 @@ impl Wallet {
                 }
             }
         }
-        let payments = inner.store.list(&PaymentQuery::new(&inner.id).between(from, to)).await?;
+        let window = PaymentQuery::new(&inner.id).between(from, to);
+        let mut payments = inner.store.list(&window).await?;
+        payments.extend(
+            outstanding
+                .into_iter()
+                .filter(|record| record.debit_outstanding && !window.matches(record)),
+        );
         let in_window: BTreeSet<&str> = payments.iter().map(|record| record.id.as_str()).collect();
         let mut known_elsewhere = BTreeSet::new();
         for entries in by_source.values() {
@@ -1470,29 +1512,83 @@ impl Wallet {
         self.inner.store.list(&PaymentQuery::new(&self.inner.id).state(state)).await
     }
 
-    /// The payments that were open at any moment since `asked_at`. They are read in the order a
-    /// payment moves through the states, so one that moves meanwhile is not missed.
+    /// The payments that were open at any moment since `asked_at`, and the confirmed ones. They
+    /// are read in the order a payment moves through the states, so one that moves meanwhile is
+    /// not missed.
     async fn unsettled(&self, asked_at: DateTime<Utc>) -> Result<Unsettled> {
+        let inner = &self.inner;
+        let mut confirmed = inner.confirmed.lock().await;
+        let now = inner.clock.now();
+        let margin = Duration::seconds(CLOCK_MARGIN);
         let executing = self.in_state(PaymentState::Executing).await?;
         let uncertain = self.in_state(PaymentState::Uncertain).await?;
+        let open: HashSet<String> =
+            executing.iter().chain(&uncertain).map(|payment| payment.id.clone()).collect();
+        // `reconcile_due` confirms payments as old as the last full window.
+        let (read_at, was_open) = confirmed.read.take().unwrap_or_else(|| {
+            let days = Duration::days(CONFIRMED_DAYS);
+            (previous_window(inner.policy.reconciliation, now - days).0, HashSet::new())
+        });
         let since = PaymentQuery {
-            from: Some(asked_at),
-            ..PaymentQuery::new(&self.inner.id).state(PaymentState::Settled)
+            from: Some(read_at.min(asked_at) - margin),
+            ..PaymentQuery::new(&inner.id).state(PaymentState::Settled)
         };
-        let mut settled = self.inner.store.list(&since).await?;
-        settled.retain(|paid| paid.settled_at.is_some_and(|at| at > asked_at));
-        Ok(Unsettled { executing, uncertain, settled })
+        let mut settled = inner.store.list(&since).await?;
+        // A payment that was open may have settled at any earlier time, by its rail's statement.
+        for id in was_open.difference(&open) {
+            if !settled.iter().any(|paid| paid.id == *id)
+                && let Some(record) = inner.store.get(&inner.id, id).await?
+                && record.state == PaymentState::Settled
+            {
+                settled.push(record);
+            }
+        }
+        for paid in settled.iter().filter(|paid| paid.error.is_some()) {
+            if !confirmed.payments.iter().any(|known| known.id == paid.id) {
+                confirmed.payments.push(paid.clone());
+            }
+        }
+        // The owner was asked about it, and the same payment was made as a second one.
+        confirmed.payments.retain(|paid| {
+            !settled.iter().any(|later| {
+                later.owner_approved()
+                    && later.rail_data == paid.rail_data
+                    && later
+                        .hold
+                        .as_ref()
+                        .is_some_and(|hold| hold.names(std::slice::from_ref(paid)))
+            })
+        });
+        confirmed.read = Some((now, open));
+        let attempts = inner.attempts();
+        settled.retain(|paid| {
+            // This process compares its own payments by one clock.
+            let margin =
+                if attempts.made.contains_key(&paid.id) { Duration::zero() } else { margin };
+            paid.error.is_none() && paid.settled_at.is_some_and(|at| at > asked_at - margin)
+        });
+        drop(attempts);
+        Ok(Unsettled { executing, uncertain, settled, confirmed: confirmed.payments.clone() })
+    }
+
+    /// The payments confirmed as paid after they had been uncertain, of which the same payment
+    /// is held for the owner.
+    pub(crate) async fn confirmed(&self) -> Result<Vec<PaymentRecord>> {
+        Ok(self.unsettled(self.inner.clock.now()).await?.confirmed)
     }
 
     /// The payment `asked` may repeat, if any (spec 3.5 §7.14): the same money to the same payee,
     /// and the same rail data unless only the owner can tell. The description and the category
     /// are left out, since an agent asking again may word or file it anew.
     fn clash(&self, unsettled: &Unsettled, asked: &PaymentRecord) -> Option<Clash> {
+        // A model may write the payee's id itself.
+        let payee = |payment: &PaymentRecord| payment.payee.id.trim().to_lowercase();
+        let asked_payee = payee(asked);
         // A payment with the same key is replayed by `WalletStore::insert`.
         let same_money = |open: &&PaymentRecord| {
             open.id != asked.id
                 && open.key != asked.key
-                && open.payee.id == asked.payee.id
+                && payee(open) == asked_payee
                 && open.amount == asked.amount
                 && open.currency.eq_ignore_ascii_case(&asked.currency)
         };
@@ -1516,23 +1612,22 @@ impl Wallet {
             return Some(Clash::Refused(conflict(
                 WALLET_PAYMENT_IN_PROGRESS_CODE,
                 format!(
-                    "payment {} of {} to {} was being made when this one was asked for, and has \
-                     settled since; ask again only if a second one is meant",
+                    "payment {} of {} to {} was being made when this one was asked for, or a \
+                     moment before, and has settled; if a second one is meant, ask again in a few \
+                     seconds",
                     paid.id, paid.amount, paid.payee.id
                 ),
             )));
         }
-        // The owner who approved it knew which payment it may repeat.
-        let approved = |open: &&PaymentRecord| {
-            matches!(
-                (&asked.hold, &asked.decision),
-                (Some(HoldReason::MayRepeat { payment_id, since }), Some(decision))
-                    if *payment_id == open.id && decision.decided_at >= *since
-            )
-        };
-        uncertain()
-            .find(|open| !approved(open))
-            .map(|open| Clash::MayRepeat(Box::new(open.clone())))
+        let confirmed = unsettled.confirmed.iter().filter(same_money).filter(same);
+        let open: Vec<PaymentRecord> = uncertain().chain(confirmed).cloned().collect();
+        // The owner who approved it knew which payments it may repeat.
+        let approved = matches!(
+            (&asked.hold, &asked.decision),
+            (Some(hold @ HoldReason::MayRepeat { since, .. }), Some(decision))
+                if hold.names(&open) && decision.decided_at >= *since
+        );
+        (!open.is_empty() && !approved).then_some(Clash::MayRepeat(open))
     }
 
     /// Why `record`, now executing in the journal, is not paid after all. Another process may have
@@ -1542,7 +1637,13 @@ impl Wallet {
         match self.unsettled(asked_at).await {
             Ok(unsettled) => self.clash(&unsettled, record).map(|clash| match clash {
                 Clash::Refused(error) => error,
-                Clash::MayRepeat(open) => may_be_paid(&open),
+                Clash::MayRepeat(open) => conflict(
+                    WALLET_PAYMENT_UNCERTAIN_CODE,
+                    format!(
+                        "it was not paid: {}. It needs the owner's approval",
+                        may_repeat(&open, record.created_at)
+                    ),
+                ),
             }),
             Err(error) => Some(error),
         }
@@ -1563,12 +1664,7 @@ impl Wallet {
         self.record_unrecorded().await;
         let now = self.inner.clock.now();
         for record in self.in_state(PaymentState::Executing).await? {
-            // A held payment starts executing when it is approved.
-            let started = record
-                .decision
-                .as_ref()
-                .map_or(record.created_at, |decision| decision.decided_at.max(record.created_at));
-            if now - started >= self.inner.interrupted_after {
+            if now - started_at(&record) >= self.inner.interrupted_after {
                 self.give_up(&record.id).await?;
             }
         }
@@ -1684,10 +1780,11 @@ impl Wallet {
         let paid = settlement.is_some();
         match settlement {
             Some(settlement) => {
-                record.settled_at = Some(settlement.settled_at);
+                // A statement may show the day only. `unsettled` relies on this order.
+                record.settled_at = Some(settlement.settled_at.max(started_at(&record)));
                 record.settlement = Some(settlement);
                 record.state = PaymentState::Settled;
-                record.error = None;
+                record = confirmed_late(&record);
             }
             None => {
                 record.state = PaymentState::Failed;
@@ -1956,11 +2053,12 @@ impl Wallet {
                 if stored.state != PaymentState::Settled {
                     // It was settled as not paid; the rail knows better.
                     tracing::error!(payment.id = %record.id, "a payment settled as not paid was paid");
-                    inner.store.update(record).await?;
+                    inner.store.update(&confirmed_late(record)).await?;
                     taken = true;
                 } else {
                     // An earlier try was stored though the store reported a failure.
-                    taken = stored == *record && gate.0.contains_key(&record.id);
+                    let ours = stored == *record || stored == confirmed_late(record);
+                    taken = ours && gate.0.contains_key(&record.id);
                 }
             }
             if taken {
@@ -1982,7 +2080,7 @@ impl Wallet {
     async fn close(&self, record: &PaymentRecord) -> Result<bool> {
         let store = &self.inner.store;
         Ok(store.update_if(record, PaymentState::Executing).await?
-            || store.update_if(record, PaymentState::Uncertain).await?)
+            || store.update_if(&confirmed_late(record), PaymentState::Uncertain).await?)
     }
 
     /// Records `units` as spent on `record`, against its reservation while this process still
@@ -2182,6 +2280,31 @@ impl Wallet {
     }
 }
 
+/// When `record` started executing: a held payment does when it is approved.
+fn started_at(record: &PaymentRecord) -> DateTime<Utc> {
+    record
+        .decision
+        .as_ref()
+        .map_or(record.created_at, |decision| decision.decided_at.max(record.created_at))
+}
+
+/// `record` as the journal keeps it once it leaves [`PaymentState::Uncertain`]: a paid one keeps
+/// why its outcome was unknown, which marks it for [`Confirmed`].
+fn confirmed_late(record: &PaymentRecord) -> PaymentRecord {
+    let mut record = record.clone();
+    if record.state == PaymentState::Settled {
+        let late = || "it was uncertain before the rail answered".to_string();
+        record.error.get_or_insert_with(late);
+    }
+    record
+}
+
+/// Holds a payment for the owner because of `open`.
+fn may_repeat(open: &[PaymentRecord], since: DateTime<Utc>) -> HoldReason {
+    let payment_ids = open.iter().map(|payment| payment.id.clone()).collect();
+    HoldReason::MayRepeat { payment_ids, since }
+}
+
 fn settled_amount(record: &PaymentRecord) -> u64 {
     record.settlement.as_ref().map_or(record.amount, |settlement| settlement.amount)
 }
@@ -2227,8 +2350,8 @@ fn may_be_paid(open: &PaymentRecord) -> AdkError {
         WALLET_PAYMENT_UNCERTAIN_CODE,
         format!(
             "payment {} of {} to {} may already have been made: {}. Do not pay it again under \
-             another key; it can be paid again once the owner or the rail's statement settles it \
-             as not paid",
+             another key until the owner or the rail's statement settles it. If it was not made, \
+             ask for it again then; if it was, a second one waits for the owner",
             open.id,
             open.amount,
             open.payee.id,

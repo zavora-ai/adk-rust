@@ -260,7 +260,8 @@ impl PaymentRail for Turnstile {
 /// once, and a second purchase is made once the first has settled.
 pub async fn the_same_payment_is_made_once_across_instances(backend: &dyn Backend, rounds: usize) {
     let id = wallet_id("same");
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let time = ManualClock::new(Utc::now());
+    let clock: Arc<dyn Clock> = Arc::new(time.clone());
     let policy = WalletPolicy::new("USD").with_mandate(
         SpendCategory::Other,
         Mandate::new(100_000, 1_000, RailRef::new("turnstile")).with_payee(PayeeRule::Any),
@@ -304,6 +305,8 @@ pub async fn the_same_payment_is_made_once_across_instances(backend: &dyn Backen
         }
         assert!(entered() <= 1, "round {round}: the same payment was made twice");
         for wallet in &wallets {
+            // Longer than the clocks of two instances may be apart.
+            time.advance(std::time::Duration::from_secs(60));
             let second = wallet.pay(ask(&format!("again-{}", entered())), &growth()).await;
             assert!(second.expect("nothing is open").is_settled(), "round {round}");
         }
@@ -320,7 +323,8 @@ pub async fn instances_never_settle_past_the_cap(
 ) {
     for round in 0..rounds {
         let id = wallet_id("cap");
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let time = ManualClock::new(Utc::now());
+        let clock: Arc<dyn Clock> = Arc::new(time.clone());
         let services = Services::new(clock.clone());
         let limits = policy().spend_limits(&id).unwrap();
         let a = backend.open(limits.clone(), clock.clone()).await;
@@ -360,6 +364,7 @@ pub async fn instances_never_settle_past_the_cap(
         let mut fills = 0;
         while settled < MODELS_CAP {
             let cents = (MODELS_CAP - settled).min(500);
+            time.advance(std::time::Duration::from_secs(60));
             let outcome = wallets[fills % 2]
                 .pay_challenge(
                     &format!("fill-{fills}"),
@@ -376,6 +381,7 @@ pub async fn instances_never_settle_past_the_cap(
             settled += cents;
             fills += 1;
         }
+        time.advance(std::time::Duration::from_secs(60));
         for (index, wallet) in wallets.iter().enumerate() {
             let over = wallet
                 .pay_challenge(

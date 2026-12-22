@@ -4,7 +4,7 @@
 //! | Tool | Effect | Scope | What it does |
 //! |------|--------|-------|--------------|
 //! | `wallet_pay` | `NonIdempotent` | `payments:payment:execute` | Pays within the category's mandate; holds a payment over a limit for the owner through the run's confirmation flow |
-//! | `wallet_status` | `ReadOnly` | — | Caps, spend, remaining budget, pauses, held and uncertain payments |
+//! | `wallet_status` | `ReadOnly` | — | Caps, spend, remaining budget, pauses, held and uncertain payments, and those confirmed as paid after they had been uncertain |
 //!
 //! There is no tool to raise a cap, add a payee, add a payment method or open an account,
 //! and `wallet_pay` refuses arguments beyond its schema, so no model can ask for one.
@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use super::engine::{PaymentRequest, Wallet, WalletCaller};
 use super::policy::{Payee, SpendCategory, category_name};
-use super::store::{HoldReason, PaymentRecord};
+use super::store::{HoldReason, PaymentRecord, PaymentState};
 use crate::auth::PAYMENT_EXECUTE_SCOPES;
 
 /// The name of the tool that pays from the wallet.
@@ -83,6 +83,27 @@ fn held_response(record: &PaymentRecord) -> Value {
     })
 }
 
+/// Where a confirmation request lists the payments a held one may repeat, beside its arguments.
+const MAY_REPEAT: &str = "mayRepeat";
+
+/// The arguments the owner is asked about. An approval of the same payment from before the wallet
+/// knew that it may repeat another has another fingerprint, so it does not answer this request.
+fn shown_args(args: &Value, record: &PaymentRecord) -> Value {
+    let mut shown = args.clone();
+    if let Some(HoldReason::MayRepeat { payment_ids, .. }) = &record.hold {
+        shown[MAY_REPEAT] = json!(payment_ids);
+    }
+    shown
+}
+
+/// `args` without what [`shown_args`] added.
+fn asked_args(mut args: Value) -> Value {
+    if let Some(args) = args.as_object_mut() {
+        args.remove(MAY_REPEAT);
+    }
+    args
+}
+
 struct WalletPayTool {
     wallet: Wallet,
 }
@@ -101,7 +122,7 @@ impl WalletPayTool {
         let request = ToolConfirmationRequest {
             tool_name: WALLET_PAY_TOOL.to_string(),
             function_call_id: Some(ctx.function_call_id().to_string()),
-            args: args.clone(),
+            args: shown_args(&args, &record),
             acting: Some(Box::new(acting.clone())),
             origin: Some(ToolOrigin::of(self)),
             evidence: Vec::new(),
@@ -133,7 +154,8 @@ impl WalletPayTool {
                             "message": record.decision.and_then(|decision| decision.message),
                         }))
                     }
-                    ToolConfirmationDecision::Approve => match approval.edited_args {
+                    ToolConfirmationDecision::Approve => match approval.edited_args.map(asked_args)
+                    {
                         Some(edited) if edited != args => {
                             self.wallet
                                 .decide_governed(
@@ -148,17 +170,26 @@ impl WalletPayTool {
                                 .await
                         }
                         _ => {
-                            let record = self
+                            let message = approval.message;
+                            let decided = self
                                 .wallet
-                                .decide_governed(
-                                    &record.id,
-                                    true,
-                                    subject,
-                                    approval.message,
-                                    caller,
-                                )
-                                .await?;
-                            Ok(settled_response(&record))
+                                .decide_governed(&record.id, true, subject, message, caller)
+                                .await;
+                            let error = match decided {
+                                Ok(record) => return Ok(settled_response(&record)),
+                                Err(error) => error,
+                            };
+                            // The wallet found meanwhile that it may repeat a payment: the
+                            // approver is asked again, now that the request says so.
+                            match self.wallet.payment(&record.id).await? {
+                                Some(held)
+                                    if held.state == PaymentState::Held
+                                        && held.hold != record.hold =>
+                                {
+                                    Box::pin(self.on_held(ctx, args, key, held, caller)).await
+                                }
+                                _ => Err(error),
+                            }
                         }
                     },
                 };
@@ -285,6 +316,8 @@ impl Tool for WalletPayTool {
     }
 
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value> {
+        // A host may make a held call again with the arguments it showed.
+        let args = asked_args(args);
         let parsed = parse_pay_args(args.clone())?;
         // The call id without the invocation, so a held call resumed by a later run is the
         // same payment.
@@ -317,8 +350,9 @@ impl Tool for WalletStatusTool {
 
     fn description(&self) -> &str {
         "Read the site wallet: each category's cap, spend this period, remaining budget, \
-         rail, allowed payees and pause, the payments waiting for the owner, the payments that \
-         may or may not have been made, and the balance."
+         rail, allowed payees and pause, the payments waiting for the owner, the uncertain \
+         payments, which may or may not have been made, the confirmed payments, which were \
+         uncertain and turned out to be paid, so they need no second payment, and the balance."
     }
 
     fn parameters_schema(&self) -> Option<Value> {
@@ -351,6 +385,7 @@ impl Tool for WalletStatusTool {
             records.iter().map(line).collect::<Vec<Value>>()
         };
         let uncertain = list(self.wallet.uncertain().await?, |record| record.error.clone());
+        let confirmed = list(self.wallet.confirmed().await?, |record| record.error.clone());
         let held =
             list(self.wallet.held().await?, |record| record.hold.as_ref().map(ToString::to_string));
         Ok(json!({
@@ -360,6 +395,7 @@ impl Tool for WalletStatusTool {
             "categories": self.wallet.status().await?,
             "held": held,
             "uncertain": uncertain,
+            "confirmed": confirmed,
         }))
     }
 }
