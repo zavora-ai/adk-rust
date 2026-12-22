@@ -8,11 +8,15 @@ Realtime agents differ from text-based LlmAgents in several key ways:
 
 | Feature | LlmAgent | RealtimeAgent |
 |---------|----------|---------------|
-| Input | Text | Audio/Text |
-| Output | Text | Audio/Text |
-| Connection | HTTP requests | WebSocket |
-| Latency | Request/response | Real-time streaming |
-| VAD | N/A | Server-side voice detection |
+| Input | Text | Text: the run's message |
+| Output | Text | Speech with its transcript, or text |
+| Connection | HTTP requests | WebSocket, WebRTC |
+| Session history | Sent to the model | Not replayed to the provider |
+
+> **Note:** `RealtimeAgent` has no microphone input, so a caller cannot speak to it or interrupt
+> it. For a spoken conversation, stream audio into `RealtimeRunner` or
+> `IntegratedRealtimeRunner` ([Realtime](../realtime/index.md)): they take the caller's audio,
+> report `SpeechStarted`, and, on the integrated runner, carry earlier turns into the session.
 
 ## Architecture
 
@@ -415,15 +419,21 @@ reply under its own event id (`{invocation}:realtime-transcript:{item}`, or
 agent names its item `reply-{uuid}` when the reply starts; a session backend that keys events
 by id, such as SQLite, stores every reply of a run.
 
+The model's speech reaches the client as partial events, one per chunk, which are not stored.
+Each spoken reply is stored once, whole, as an `audio/wav` part
+(`provider_metadata["adk.realtime.audio_playback"]`).
+
 ### Client Events
 
 | Event | Description |
 |-------|-------------|
-| `AudioInput` | Send audio chunk |
-| `AudioCommit` | Commit audio buffer |
-| `ItemCreate` | Send text or tool response |
-| `CreateResponse` | Request a response |
-| `CancelResponse` | Cancel current response |
+| `AudioDelta` | Send audio chunk |
+| `InputAudioBufferCommit`, `InputAudioBufferClear` | Commit or clear the input audio |
+| `ConversationItemCreate` | Send text or tool response |
+| `ResponseCreate` | Request a response |
+| `ResponseCancel` | Cancel current response |
+| `ConversationItemTruncate` | Cut an interrupted reply to what was heard (OpenAI over WebSocket); the runners send it |
+| `OutputAudioBufferClear` | Stop the speech OpenAI still has to play (WebRTC, SIP); `interrupt` sends it |
 | `SessionUpdate` | Update configuration |
 
 ## Vertex AI Live (Google Cloud)

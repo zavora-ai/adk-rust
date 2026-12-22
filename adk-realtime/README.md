@@ -271,6 +271,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 and publishes model audio to the room. `bridge_input(track, &runner)` feeds a participant's audio
 track into a `RealtimeRunner`; `bridge_gemini_input` does the same at Gemini's 16 kHz.
 
+> **Note:** `LiveKitEventHandler` hands speech to the room at the pace it plays, and the runner
+> reads the next event only then. Speech that arrived before the user interrupted is therefore
+> played to its end first: the bridge does not cut a reply short.
+
 ### Muse Realtime Voice
 
 ```toml
@@ -386,6 +390,29 @@ fn main() {
 - `Manual` (default): the application cancels responses explicitly.
 - `Automatic`: VAD detects the start of user speech and cancels the agent's audio output.
 
+Audio arrives faster than it plays, so stop your player when `SpeechStarted` arrives. The
+runners tell OpenAI how much of the reply was heard, so the model does not take the rest as said:
+
+| Transport | On an interruption |
+|-----------|--------------------|
+| OpenAI over WebSocket | The runner sends `conversation.item.truncate` for each reply not heard to its end |
+| OpenAI over WebRTC, SIP | OpenAI plays the audio and truncates by itself; `interrupt()` also clears what it still has to play |
+| Gemini Live | Nothing can be sent: Gemini keeps in its history all it had sent the client, heard or not |
+
+The position is estimated as if audio plays when it arrives. A player that starts late or
+pauses reports the real one:
+
+```rust
+use std::time::Duration;
+
+use adk_realtime::RealtimeRunner;
+
+/// Called by the player, which knows how many 24 kHz samples of the item it has output.
+fn on_progress(runner: &RealtimeRunner, item_id: &str, samples: u64) {
+    runner.report_playback(item_id, Duration::from_millis(samples / 24));
+}
+```
+
 ## Tool governance
 
 `RealtimeAgent`, `RealtimeRunner`, and `IntegratedRealtimeRunner` (`integration` feature) dispatch
@@ -409,7 +436,7 @@ the runners take them from `tool_governance` on their builders, and without it g
 | Governing agent | `agent_name(name)` on either runner builder names the agent calls are governed, metered and held under (default `realtime`); a surface running an existing agent's tools sets that agent's name, so its tool policy recognises them |
 | Held calls | A call the governed path holds, or that a tool's delegate holds (an `AgentTool` whose agent held a call), is answered to the model as `confirmation_pending`, recorded in the session under the runner's agent name (`agent_name`, default `realtime`) and in the run's `ApprovalStore`, and surfaced as `ServerEvent::ToolConfirmationRequested`; `held_calls()` lists them and `resume_held_calls()` runs each one that has a decision under its original call ID. `RealtimeAgent` holds its own call when its delegate holds one and resumes decided calls at the start of a run |
 | Approval binding | A held call's request names the runner's acting agent and the tool's origin: an ADK tool's `Tool::origin()`, or for a native handler `REALTIME_HANDLER_ORIGIN` (`realtime`) with a digest of its `ToolDefinition` (`ToolDefinition::handler_origin`), so an approval never covers another agent's call, a `Tool` of the same name, or a handler redefined since |
-| Concurrent dispatch | `IntegratedRealtimeRunnerBuilder::concurrent_tool_dispatch(true)` runs each dispatch on its own task, so `next_event` keeps reading provider events while a tool runs; off by default |
+| Concurrent dispatch | Tools run beside the event stream on every runner, so audio, transcripts and interruptions go on while they work, and one response is requested once every result is in. An ADK tool runs beside others, up to `max_concurrent_tools`, only when it is read-only, concurrency-safe and in no batch; any other runs alone, in the model's order, and a tool's `resource_lane` is honoured. `IntegratedRealtimeRunnerBuilder::concurrent_tool_dispatch(false)` runs each inside `next_event` instead. A tool that is running when the user interrupts continues, and one that is running when the session ends or fails finishes and is recorded, but its result is not sent. A tool that panics is answered with an error |
 | Waiting for results | On the deprecated `gemini-3.8-live` a tool is declared `BLOCKING`, so the model answers with the result in the turn that called it; `ToolDefinition::with_behavior(ToolBehavior::NonBlocking)` lets the conversation continue while a tool runs. `gemini-3.8-live-extended-thinking` accepts only non-blocking tools; other models keep their own default |
 | Metering | With a `spend_ledger` in the governance config, every response reserves a hold (the run's `LlmSpendEstimate`) when it starts and commits its cost when it ends: `RealtimeUsage::from_response` reads OpenAI's `response.usage` or Gemini's `usageMetadata`, `realtime_pricing(RealtimePricing)` prices it, and without pricing the estimate is committed. A refused hold ends the session with `RealtimeError::SpendRefused`. `RealtimeAgent` yields the usage on an event at each response's end |
 | Output guardrails | `output_guardrails(GuardrailSet)` (feature `guardrails`) screens each completed turn as `LlmAgent` screens final text: a transform replaces the persisted text; a block interrupts the response, persists nothing of the turn and reports `RealtimeError::OutputBlocked` (the agent ends the run with the guardrail's error) |
@@ -430,7 +457,13 @@ the runners take them from `tool_governance` on their builders, and without it g
 | `modalities(vec)` | Output modalities, such as `["audio"]` or `["text"]`. Unset, the provider's default applies: audio with a transcript on OpenAI and Gemini Live |
 | `transcription()` | Transcribe the user's speech (and, on Gemini Live, the model's), so spoken turns are saved |
 | `on_audio`, `on_transcript`, `on_speech_started`, `on_speech_stopped` | Event callbacks |
-| `avatar(AvatarConfig)`, `avatar_provider(provider)` | Video avatar (`video-avatar`) |
+| `max_concurrent_tools(n)` | How many tools of a session may run at once (4 by default), among those that allow it; any other runs alone |
+| `avatar(AvatarConfig)`, `avatar_provider(provider)` | Video avatar (`video-avatar`): the model's speech goes to your `AvatarProvider` instead of the event stream |
+
+`RealtimeAgent` takes the run's text message and answers in speech. It has no microphone input
+and does not replay the session's history to the provider: stream a caller's audio, and handle
+their interruptions, with `RealtimeRunner` or `IntegratedRealtimeRunner`. Speech arrives as
+partial events, and each reply is stored in the session once, as a WAV.
 
 Under `Runner`, the agent saves each of the user's spoken turns (with `transcription()`) as a
 user event ahead of the model's reply: on OpenAI when its transcript completes, on Gemini Live,
@@ -466,6 +499,8 @@ provider's reason.
 | `InputAudioBufferCommit`, `InputAudioBufferClear` | Commit or clear the input buffer |
 | `ConversationItemCreate` | Send a text message or tool response |
 | `ResponseCreate`, `ResponseCancel` | Request or cancel a response |
+| `ConversationItemTruncate` | Cut an interrupted reply to what was heard (OpenAI over WebSocket); the runners send it |
+| `OutputAudioBufferClear` | Stop the speech OpenAI still has to play (WebRTC, SIP); `interrupt` sends it |
 | `SessionUpdate` | Update the session configuration |
 | `Message` | A message with `adk_core` roles and parts |
 | `UpdateSession` | Mid-session instruction and tool update for the runner to intercept; never serialized to the provider |

@@ -862,6 +862,69 @@ mod recovery {
         assert_eq!(*seen.transcripts.lock(), vec!["done".to_string()]);
     }
 
+    /// A tool that finishes while the session reconnects has its result delivered to the
+    /// session that takes over, which is then asked for the answer. The lost session's
+    /// response, still active when it was lost, does not hold the request back.
+    #[tokio::test]
+    async fn a_result_during_the_reconnect_is_answered_by_the_session_that_takes_over() {
+        let connected = |id: &str| ServerEvent::SessionCreated {
+            event_id: "session".into(),
+            session: json!({ "id": id }),
+        };
+        let model = ScriptModel::new(vec![
+            Connect::Session {
+                id: "s1",
+                steps: vec![
+                    Step::event(connected("s1")),
+                    Step::event(response_created()),
+                    Step::event(call("c1", "lookup")),
+                    Step::Eof(None),
+                ],
+            },
+            Connect::Fail(|| RealtimeError::connection("connection refused")),
+            Connect::Session {
+                id: "s2",
+                steps: vec![
+                    Step::event(connected("s2")),
+                    Step::WaitToolOutput,
+                    Step::event(transcript("done")),
+                    Step::Hang,
+                ],
+            },
+        ]);
+        let seen = Arc::new(Seen::default());
+        let slow_backoff =
+            policy().with_backoff(Duration::from_millis(400), Duration::from_millis(400));
+        let runner = Arc::new(
+            RealtimeRunner::builder()
+                .model(model.clone())
+                .event_handler_arc(seen.clone())
+                .tool(
+                    ToolDefinition::new("lookup"),
+                    Slow { runs: Arc::default(), delay: Duration::from_millis(20) },
+                )
+                .recovery(
+                    slow_backoff,
+                    Arc::new(Reconnect { preserves: true, ..Reconnect::default() }),
+                )
+                .build()
+                .unwrap(),
+        );
+        runner.connect().await.unwrap();
+        let running = tokio::spawn({
+            let runner = Arc::clone(&runner);
+            async move { runner.run().await }
+        });
+        let asked = ("s2".to_string(), Write::CreateResponse);
+        eventually("the request for the answer", || model.writes().contains(&asked)).await;
+        eventually("the answer", || !seen.transcripts.lock().is_empty()).await;
+        running.abort();
+        assert_eq!(
+            model.outputs(),
+            vec![("s2".to_string(), "c1".to_string(), json!({"ok": true}))]
+        );
+    }
+
     /// A call held for approval stays held across a reconnect: the replay is answered with
     /// the held answer, no second approval request is recorded, and the tool never runs.
     #[tokio::test]

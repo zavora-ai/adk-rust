@@ -107,12 +107,16 @@
 
 #![allow(clippy::result_large_err)]
 
+mod admission;
 pub mod agent;
 pub mod audio;
 pub mod config;
+mod dispatch;
 pub mod error;
 pub mod events;
+mod follow_up;
 pub mod model;
+mod playback;
 pub mod runner;
 pub mod session;
 

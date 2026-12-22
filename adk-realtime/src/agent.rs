@@ -52,9 +52,12 @@
 //! runner.run(session, user_content).await?;
 //! ```
 
+use crate::admission::{Admission, Place};
 use crate::config::{RealtimeConfig, ToolDefinition, VadConfig, VadMode};
 use crate::events::{ServerEvent, ToolResponse};
+use crate::follow_up::{FollowUp, refuses_a_second_response};
 use crate::metering::{RealtimePricing, RealtimeUsage, ResponseMeter};
+use crate::runner::{DRAIN_GRACE, transport_lost};
 use adk_core::{
     AdkError, AfterAgentCallback, AfterToolCallback, Agent, AgentInteractionMode,
     BeforeAgentCallback, BeforeToolCallback, CallbackContext, Content, Event, EventActions,
@@ -64,6 +67,7 @@ use adk_core::{
 };
 use async_stream::stream;
 use async_trait::async_trait;
+use futures::StreamExt;
 
 use std::sync::{Arc, Mutex};
 
@@ -77,6 +81,25 @@ pub type BoxedRealtimeModel = Arc<dyn crate::model::RealtimeModel>;
 /// `RealtimeAgent` provides bidirectional audio streaming while maintaining
 /// compatibility with the standard ADK agent ecosystem. It supports the same
 /// callbacks, tools, and instruction patterns as `LlmAgent`.
+///
+/// # Tools
+///
+/// A tool runs beside the event stream, so audio and transcripts keep arriving while it runs.
+/// Each call takes the same governed steps in the same order as on `LlmAgent`, each result is
+/// recorded and sent under its call ID, and one response is requested once every result is in.
+///
+/// Calls overlap only where every tool allows it ([`adk_core::tool_may_overlap`]), up to
+/// [`max_concurrent_tools`](RealtimeAgentBuilder::max_concurrent_tools); any other call runs
+/// alone, in the order the model made it. A call of a tool that names a
+/// [resource lane](Tool::resource_lane) waits for the lane first. A tool that panics is
+/// answered with an error, and the session goes on.
+///
+/// A tool that is running when the run ends finishes within
+/// [`tool_timeout`](RealtimeAgentBuilder::tool_timeout) and is recorded; its result is not
+/// sent. That holds however the run ends: the provider closed the session or reported an
+/// error, a guardrail blocked the reply, the budget or the spend ledger refused, another tool
+/// escalated, or the model transferred. An error is yielded after those records. When the run
+/// fails, a call that has not started is recorded as not run.
 pub struct RealtimeAgent {
     name: String,
     description: String,
@@ -105,6 +128,7 @@ pub struct RealtimeAgent {
     before_tool_callbacks: Arc<Vec<BeforeToolCallback>>,
     after_tool_callbacks: Arc<Vec<AfterToolCallback>>,
     tool_results: ToolResultPolicy,
+    max_concurrent_tools: usize,
 
     // Realtime-specific callbacks
     on_audio: Option<AudioCallback>,
@@ -181,6 +205,7 @@ pub struct RealtimeAgentBuilder {
     before_tool_callbacks: Vec<BeforeToolCallback>,
     after_tool_callbacks: Vec<AfterToolCallback>,
     tool_timeout: std::time::Duration,
+    max_concurrent_tools: usize,
     tool_result_screen: Option<Arc<dyn adk_core::ToolResultScreen>>,
     expose_tool_error_messages: bool,
     tool_confirmation_policy: adk_core::ToolConfirmationPolicy,
@@ -222,6 +247,7 @@ impl RealtimeAgentBuilder {
             before_tool_callbacks: Vec::new(),
             after_tool_callbacks: Vec::new(),
             tool_timeout: crate::runner::DEFAULT_REALTIME_TOOL_TIMEOUT,
+            max_concurrent_tools: crate::runner::RunnerConfig::default().max_concurrent_tools,
             tool_result_screen: None,
             expose_tool_error_messages: false,
             tool_confirmation_policy: adk_core::ToolConfirmationPolicy::Never,
@@ -368,6 +394,28 @@ impl RealtimeAgentBuilder {
     /// Defaults to [`DEFAULT_REALTIME_TOOL_TIMEOUT`](crate::runner::DEFAULT_REALTIME_TOOL_TIMEOUT).
     pub fn tool_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.tool_timeout = timeout;
+        self
+    }
+
+    /// Sets how many tool calls may run at once; the default is 4, as on
+    /// [`RunnerConfig`](crate::runner::RunnerConfig). The bound applies to tools that allow
+    /// it ([`adk_core::tool_may_overlap`]: read-only, concurrency-safe and in no batch); a call
+    /// of any other tool runs alone. Calls wait in the order the model made them, so `1` runs
+    /// all of them one after another. Zero is read as one. Audio and transcripts are never
+    /// held back by a running tool.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_realtime::RealtimeAgent;
+    /// use adk_realtime::model::BoxedModel;
+    ///
+    /// fn agent(model: BoxedModel) -> adk_core::Result<RealtimeAgent> {
+    ///     RealtimeAgent::builder("voice").model(model).max_concurrent_tools(1).build()
+    /// }
+    /// ```
+    pub fn max_concurrent_tools(mut self, max: usize) -> Self {
+        self.max_concurrent_tools = max.max(1);
         self
     }
 
@@ -542,9 +590,16 @@ impl RealtimeAgentBuilder {
 
     /// Set the video avatar provider for this agent.
     ///
-    /// When both an `AvatarConfig` (with a provider kind) and an `AvatarProvider`
-    /// instance are set, the runner routes audio through the avatar provider
-    /// for lip-sync rendering instead of sending raw audio to the client.
+    /// When both an `AvatarConfig` and an `AvatarProvider` are set, the model's speech goes to
+    /// [`AvatarProvider::send_audio`](crate::avatar::AvatarProvider::send_audio) instead of
+    /// the event stream, for the provider to lip-sync. A session the provider refuses is
+    /// logged, and the agent goes on with audio alone.
+    ///
+    /// Neither provider in this crate speaks the agent's words. HeyGen has retired the API
+    /// `HeyGenProvider` uses, so it opens no session. A D-ID agent answers with its own model
+    /// and voice, so `DIDProvider` drops the agent's speech and the user does not hear it.
+    /// Implement [`AvatarProvider`](crate::avatar::AvatarProvider) for a service that takes
+    /// audio.
     ///
     /// Requires the `video-avatar` feature flag.
     ///
@@ -552,9 +607,9 @@ impl RealtimeAgentBuilder {
     ///
     /// ```rust,ignore
     /// use std::sync::Arc;
-    /// use adk_realtime::avatar::heygen::{HeyGenConfig, HeyGenProvider};
     ///
-    /// let provider = Arc::new(HeyGenProvider::new(HeyGenConfig::new("key")));
+    /// // Your implementation of `AvatarProvider`.
+    /// let provider = Arc::new(MyAvatarProvider::new());
     /// let agent = RealtimeAgentBuilder::new("assistant")
     ///     .avatar(avatar_config)
     ///     .avatar_provider(provider)
@@ -605,6 +660,7 @@ impl RealtimeAgentBuilder {
                 expose_error_messages: self.expose_tool_error_messages,
                 confirmation: self.tool_confirmation_policy,
             },
+            max_concurrent_tools: self.max_concurrent_tools,
             #[cfg(feature = "guardrails")]
             output_guardrails: self.output_guardrails.map(Arc::new),
             pricing: self.pricing,
@@ -801,6 +857,7 @@ impl Agent for RealtimeAgent {
         let before_tool_callbacks = self.before_tool_callbacks.clone();
         let after_tool_callbacks = self.after_tool_callbacks.clone();
         let tool_results = self.tool_results.clone();
+        let admission = Admission::new(self.max_concurrent_tools);
         #[cfg(feature = "guardrails")]
         let output_guardrails = self.output_guardrails.clone();
         let pricing = self.pricing;
@@ -1067,22 +1124,25 @@ impl Agent for RealtimeAgent {
             // ===== SEND INITIAL USER CONTENT =====
             // If user provided text input, send it to start the conversation
             let user_content = ctx.user_content();
-            for part in &user_content.parts {
-                if let Part::Text { text } = part {
-                    if let Err(e) = session.send_text(text).await {
-                        closer.close().await;
-                        yield Err(AdkError::model(format!("Failed to send text: {}", e)));
-                        return;
-                    }
-                    // A model that decides when to answer (GPT-Live) refuses the request.
-                    if !model.answers_on_its_own()
-                        && let Err(e) = session.create_response().await
-                    {
-                        closer.close().await;
-                        yield Err(AdkError::model(format!("Failed to create response: {}", e)));
-                        return;
-                    }
+            let mut asked = false;
+            for text in user_content.parts.iter().filter_map(Part::text) {
+                if let Err(e) = session.send_text(text).await {
+                    closer.close().await;
+                    yield Err(AdkError::model(format!("Failed to send text: {}", e)));
+                    return;
                 }
+                asked = true;
+            }
+            // One request for the whole message: a provider refuses a second while the first
+            // response is active, and a model that decides when to answer (GPT-Live) refuses
+            // any.
+            if asked
+                && !model.answers_on_its_own()
+                && let Err(e) = session.create_response().await
+            {
+                closer.close().await;
+                yield Err(AdkError::model(format!("Failed to create response: {}", e)));
+                return;
             }
 
             // ===== PROCESS REALTIME EVENTS =====
@@ -1097,11 +1157,157 @@ impl Agent for RealtimeAgent {
             let mut reply_item: Option<String> = None;
             // Why the provider closed the session, when its close code reports a failure.
             let mut failed_close: Option<crate::session::DisconnectReason> = None;
-            loop {
-                let event = session.next_event().await;
+            // Tool calls run on this set rather than inline, so reading the next provider event
+            // never waits for one.
+            let hooks = DispatchHooks {
+                before_tool_callbacks: before_tool_callbacks.as_ref(),
+                after_tool_callbacks: after_tool_callbacks.as_ref(),
+                policy: &tool_results,
+            };
+            let mut running_tools = futures::stream::FuturesUnordered::new();
+            // The calls on that set, by ID and name.
+            let mut unfinished: Vec<(String, String)> = Vec::new();
+            // Calls given up while the run waited for them.
+            let mut given_up = std::collections::VecDeque::<FinishedCall>::new();
+            let mut follow_up = FollowUp::new(!model.answers_on_its_own());
+            // Set once the provider is not read any more; the tools already running still finish.
+            let mut ending: Option<RunEnd> = None;
+            // An error the provider reported on a session that goes on. A runner drops this
+            // stream at its first error, so the running tools are recorded before it.
+            let mut reported: Option<AdkError> = None;
+            'events: loop {
+                // A failed run starts nothing more.
+                if matches!(ending, Some(RunEnd::Failed(_))) {
+                    admission.turn_away_waiting();
+                }
+                if ending.is_none()
+                    && reported.is_none()
+                    && follow_up.take_request()
+                    && !model.answers_on_its_own()
+                    && let Err(e) = session.create_response().await
+                    && !transport_lost(&e)
+                {
+                    closer.close().await;
+                    ending = Some(RunEnd::Failed(AdkError::model(format!(
+                        "Failed to create response: {e}"
+                    ))));
+                }
+
+                let next = if let Some(call) = given_up.pop_front() {
+                    Next::Tool(Box::new(call))
+                } else if ending.is_some() || reported.is_some() {
+                    let limit = tool_results.timeout + DRAIN_GRACE;
+                    match tokio::time::timeout(limit, running_tools.next()).await {
+                        Ok(Some(finished)) => Next::Tool(Box::new(finished)),
+                        Ok(None) => match reported.take() {
+                            Some(error) => {
+                                yield Err(error);
+                                continue;
+                            }
+                            None => break,
+                        },
+                        // A tool ends within its timeout. What is left waits for something
+                        // without one, such as an approver or a callback.
+                        Err(_) => {
+                            running_tools.clear();
+                            given_up.extend(unfinished.iter().cloned().map(FinishedCall::given_up));
+                            continue;
+                        }
+                    }
+                } else if running_tools.is_empty() {
+                    Next::Provider(Box::new(session.next_event().await))
+                } else {
+                    tokio::select! {
+                        biased;
+                        Some(finished) = running_tools.next() => Next::Tool(Box::new(finished)),
+                        event = session.next_event() => Next::Provider(Box::new(event)),
+                    }
+                };
+
+                let event = match next {
+                    Next::Provider(event) => *event,
+                    Next::Tool(finished) => {
+                        let FinishedCall { call_id, name, outcome } = *finished;
+                        follow_up.tool_finished();
+                        if let Some(index) = unfinished.iter().position(|(id, _)| *id == call_id) {
+                            unfinished.remove(index);
+                        }
+                        let mut outcome = match outcome {
+                            Ok(outcome) => outcome,
+                            Err(error) => {
+                                // The kill switch or the approval service ended the run.
+                                closer.close().await;
+                                if !matches!(ending, Some(RunEnd::Failed(_))) {
+                                    ending = Some(RunEnd::Failed(error));
+                                }
+                                continue;
+                            }
+                        };
+                        if let Some(request) = outcome.held.take() {
+                            // Surfaced for an approver; the session continues and the model is
+                            // told the call was not run.
+                            let mut held_event = Event::new(&invocation_id);
+                            held_event.author = agent_name.clone();
+                            held_event.actions.tool_confirmation = Some(request);
+                            yield Ok(held_event);
+                        }
+                        let part = outcome.part(&name, &call_id);
+                        let ToolDispatch { result, actions, .. } = outcome;
+                        let stops = actions.escalate || actions.skip_summarization;
+
+                        let mut tool_event = Event::new(&invocation_id);
+                        tool_event.author = agent_name.clone();
+                        tool_event.actions = actions;
+                        tool_event.llm_response.content = Some(Content {
+                            role: "function".to_string(),
+                            parts: vec![part],
+                        });
+                        yield Ok(tool_event);
+
+                        if stops {
+                            closer.close().await;
+                            admission.turn_away_waiting();
+                            ending.get_or_insert(RunEnd::Stopped);
+                            continue;
+                        }
+                        // A session that only fell silent takes the result and is read again.
+                        if matches!(ending, Some(RunEnd::Session(None))) && session.is_connected() {
+                            ending = None;
+                        }
+                        if ending.is_some() {
+                            tracing::debug!(
+                                call.id = %call_id,
+                                "the session ended before the tool finished; its result is not sent"
+                            );
+                            continue;
+                        }
+                        let response = ToolResponse { call_id: call_id.clone(), output: result };
+                        follow_up.sending_result(&call_id);
+                        let sent = session.send_tool_output(response).await;
+                        follow_up.result_sent(&call_id, sent.is_ok());
+                        match sent {
+                            Ok(()) => {}
+                            // The event stream reports how the session ended.
+                            Err(e) if transport_lost(&e) => tracing::warn!(
+                                error.kind = e.kind(),
+                                "a tool result could not be delivered"
+                            ),
+                            Err(e) => {
+                                closer.close().await;
+                                ending = Some(RunEnd::Failed(AdkError::model(format!(
+                                    "Failed to send tool response: {e}"
+                                ))));
+                            }
+                        }
+                        continue;
+                    }
+                };
 
                 match event {
                     Some(Ok(server_event)) => {
+                        follow_up.observe(&server_event);
+                        // Every request on this session is the run's own.
+                        let refused = refuses_a_second_response(&server_event);
                         // A transcript streamed without an item id (Gemini Live) is never
                         // completed by the provider: it ends where the model's turn starts or
                         // ends, so it is saved ahead of the model's reply to it.
@@ -1181,9 +1387,11 @@ impl Agent for RealtimeAgent {
                                     }
                                 }
 
-                                // Yield audio event (delta is already raw bytes)
+                                // Yield audio event (delta is already raw bytes). Partial:
+                                // the session stores the whole reply, once.
                                 let mut audio_event = Event::new(&invocation_id);
                                 audio_event.author = agent_name.clone();
+                                audio_event.llm_response.partial = true;
                                 audio_event.provider_metadata.insert(
                                     "adk.realtime.audio_stream".to_string(),
                                     "pcm16-24000-mono".to_string(),
@@ -1206,22 +1414,7 @@ impl Agent for RealtimeAgent {
                                     && let Some(pcm) = audio_buffers.remove(&item_id)
                                     && !pcm.is_empty()
                                 {
-                                    let mut audio_event = Event::new(&invocation_id);
-                                    audio_event.author = agent_name.clone();
-                                    audio_event.provider_metadata.insert(
-                                        "adk.realtime.audio_playback".to_string(),
-                                        "wav-24000-mono".to_string(),
-                                    );
-                                    audio_event.llm_response.content = Some(Content {
-                                        role: "model".to_string(),
-                                        parts: vec![Part::InlineData {
-                                            mime_type: "audio/wav".to_string(),
-                                            data: pcm16_mono_wav(&pcm, 24_000),
-                                            uri: None,
-                                            annotations: None,
-                                        }],
-                                    });
-                                    yield Ok(audio_event);
+                                    yield Ok(spoken_reply(&invocation_id, &agent_name, &pcm));
                                 }
                             }
 
@@ -1245,9 +1438,8 @@ impl Agent for RealtimeAgent {
                                 if let Some(meter) = &meter
                                     && let Err(e) = meter.begin_response().await
                                 {
-                                    yield Err(AdkError::model(e.to_string()));
                                     closer.close().await;
-                                    return;
+                                    ending = Some(RunEnd::Failed(AdkError::model(e.to_string())));
                                 }
                             }
 
@@ -1264,9 +1456,9 @@ impl Agent for RealtimeAgent {
                                     Ok(text) => text,
                                     Err(error) => {
                                         let _ = session.interrupt().await;
-                                        yield Err(error);
                                         closer.close().await;
-                                        return;
+                                        ending = Some(RunEnd::Failed(error));
+                                        continue;
                                     }
                                 };
                                 let mut text_event = Event::with_id(
@@ -1317,9 +1509,9 @@ impl Agent for RealtimeAgent {
                                     Ok(transcript) => transcript,
                                     Err(error) => {
                                         let _ = session.interrupt().await;
-                                        yield Err(error);
                                         closer.close().await;
-                                        return;
+                                        ending = Some(RunEnd::Failed(error));
+                                        continue;
                                     }
                                 };
                                 let mut transcript_event = Event::with_id(
@@ -1373,19 +1565,31 @@ impl Agent for RealtimeAgent {
                                         yield Ok(transfer_event);
 
                                         closer.close().await;
-                                        return;
+                                        ending = Some(RunEnd::Stopped);
+                                        continue;
                                     }
                                     // A transfer with no readable target is answered, not followed.
                                     let response = ToolResponse {
-                                        call_id,
+                                        call_id: call_id.clone(),
                                         output: serde_json::json!({
                                             "error": "transfer_to_agent needs an `agent_name` argument"
                                         }),
                                     };
-                                    if let Err(e) = session.send_tool_response(response).await {
-                                        yield Err(AdkError::model(format!("Failed to send tool response: {}", e)));
-                                        closer.close().await;
-                                        return;
+                                    follow_up.sending_result(&call_id);
+                                    let sent = session.send_tool_output(response).await;
+                                    follow_up.result_sent(&call_id, sent.is_ok());
+                                    match sent {
+                                        Ok(()) => {}
+                                        Err(e) if transport_lost(&e) => tracing::warn!(
+                                            error.kind = e.kind(),
+                                            "a tool result could not be delivered"
+                                        ),
+                                        Err(e) => {
+                                            closer.close().await;
+                                            ending = Some(RunEnd::Failed(AdkError::model(format!(
+                                                "Failed to send tool response: {e}"
+                                            ))));
+                                        }
                                     }
                                     continue;
                                 }
@@ -1408,83 +1612,27 @@ impl Agent for RealtimeAgent {
                                         parts: vec![outcome.part(&name, &call_id)],
                                     });
                                     yield Ok(budget_event);
-                                    yield Err(exceeded.into());
                                     closer.close().await;
-                                    return;
+                                    ending = Some(RunEnd::Failed(exceeded.into()));
+                                    continue;
                                 }
 
                                 // Execute tool through the governed path.
+                                follow_up.tool_started();
                                 let tool = resolved_tools.iter().find(|t| t.name() == name);
-
-                                let outcome = if let Some(tool) = tool {
-                                    match dispatch_tool(
-                                        &ctx,
-                                        tool,
-                                        &call_id,
-                                        &arguments,
-                                        &DispatchHooks {
-                                            before_tool_callbacks: before_tool_callbacks.as_ref(),
-                                            after_tool_callbacks: after_tool_callbacks.as_ref(),
-                                            policy: &tool_results,
-                                        },
-                                        None,
-                                    )
-                                    .await
-                                    {
-                                        Ok(mut outcome) => {
-                                            if let Some(request) = outcome.held.take() {
-                                                // Surfaced for an approver; the session continues
-                                                // and the model is told the call was not run.
-                                                let mut held_event = Event::new(&invocation_id);
-                                                held_event.author = agent_name.clone();
-                                                held_event.actions.tool_confirmation = Some(request);
-                                                yield Ok(held_event);
-                                            }
-                                            outcome
-                                        }
-                                        Err(error) => {
-                                            // The kill switch or the approval service ended the run.
-                                            yield Err(error);
-                                            closer.close().await;
-                                            return;
-                                        }
-                                    }
-                                } else {
-                                    ToolDispatch::answer(
-                                        serde_json::json!({ "error": format!("Tool {} not found", name) }),
-                                        ToolResultStatus::NotRun,
-                                        None,
-                                    )
-                                };
-                                let part = outcome.part(&name, &call_id);
-                                let ToolDispatch { result, actions, .. } = outcome;
-
-                                // Yield tool event
-                                let mut tool_event = Event::new(&invocation_id);
-                                tool_event.author = agent_name.clone();
-                                tool_event.actions = actions.clone();
-                                tool_event.llm_response.content = Some(Content {
-                                    role: "function".to_string(),
-                                    parts: vec![part],
-                                });
-                                yield Ok(tool_event);
-
-                                // Check for escalation
-                                if actions.escalate || actions.skip_summarization {
-                                    closer.close().await;
-                                    return;
-                                }
-
-                                // Send tool response back to session
-                                let response = ToolResponse {
+                                // A call no tool takes is only answered, beside any other.
+                                let overlaps =
+                                    tool.is_none_or(|tool| adk_core::tool_may_overlap(tool.as_ref()));
+                                unfinished.push((call_id.clone(), name.clone()));
+                                running_tools.push(run_call(
+                                    &ctx,
+                                    tool,
+                                    admission.enter(&call_id, overlaps),
+                                    &hooks,
                                     call_id,
-                                    output: result,
-                                };
-                                if let Err(e) = session.send_tool_response(response).await {
-                                    yield Err(AdkError::model(format!("Failed to send tool response: {}", e)));
-                                    closer.close().await;
-                                    return;
-                                }
+                                    name,
+                                    arguments,
+                                ));
                             }
 
                             ServerEvent::ResponseDone { response, .. } => {
@@ -1503,9 +1651,9 @@ impl Agent for RealtimeAgent {
                                             Ok(text) => text,
                                             Err(error) => {
                                                 let _ = session.interrupt().await;
-                                                yield Err(error);
                                                 closer.close().await;
-                                                return;
+                                                ending = Some(RunEnd::Failed(error));
+                                                continue 'events;
                                             }
                                         };
                                         let mut final_event = Event::with_id(
@@ -1527,6 +1675,11 @@ impl Agent for RealtimeAgent {
                                     }
                                 }
                                 reply_item = None;
+                                // Gemini Live sends no `AudioDone` either.
+                                oversized_audio.clear();
+                                for (_, pcm) in audio_buffers.drain().filter(|(_, pcm)| !pcm.is_empty()) {
+                                    yield Ok(spoken_reply(&invocation_id, &agent_name, &pcm));
+                                }
 
                                 // The response's usage, metered in the run's spend ledger and
                                 // reported on an event so cost per run is visible.
@@ -1534,9 +1687,9 @@ impl Agent for RealtimeAgent {
                                     Some(meter) => match meter.end_response(&response).await {
                                         Ok(usage) => usage,
                                         Err(e) => {
-                                            yield Err(AdkError::model(e.to_string()));
                                             closer.close().await;
-                                            return;
+                                            ending = Some(RunEnd::Failed(AdkError::model(e.to_string())));
+                                            continue;
                                         }
                                     },
                                     None => RealtimeUsage::from_response(&response).map(|usage| {
@@ -1552,14 +1705,19 @@ impl Agent for RealtimeAgent {
                                 }
                             }
 
+                            // Asked for again once the active response is over.
+                            ServerEvent::Error { .. } if refused => {
+                                tracing::debug!("a response is active; the request is repeated after it");
+                            }
+
+                            // Yielded once the running tools are recorded.
                             ServerEvent::Error { error, .. } => {
-                                yield Err(AdkError::model(format!(
+                                reported = Some(AdkError::model(format!(
                                     "Realtime error: {} - {}",
                                     error.code.unwrap_or_default(),
                                     error.message
                                 )));
                             }
-
 
                             _ => {
                                 // Ignore other events
@@ -1567,8 +1725,9 @@ impl Agent for RealtimeAgent {
                         }
                     }
                     Some(Err(e)) => {
-                        yield Err(AdkError::model(format!("Session error: {}", e)));
-                        break;
+                        ending = Some(RunEnd::Session(Some(AdkError::model(format!(
+                            "Session error: {e}"
+                        )))));
                     }
                     None => {
                         // A provider that refuses the setup (Gemini Live: 1007 on a response
@@ -1577,9 +1736,18 @@ impl Agent for RealtimeAgent {
                         failed_close = session
                             .disconnect_reason()
                             .filter(|reason| reason.code.is_some_and(|code| !matches!(code, 1000 | 1001)));
-                        break;
+                        ending = Some(RunEnd::Session(None));
                     }
                 }
+            }
+            match ending {
+                Some(RunEnd::Failed(error)) => {
+                    yield Err(error);
+                    return;
+                }
+                Some(RunEnd::Stopped) => return,
+                Some(RunEnd::Session(Some(error))) => yield Err(error),
+                Some(RunEnd::Session(None)) | None => {}
             }
             // The session failed or ended; either way it is closed before the run finishes.
             closer.close().await;
@@ -1713,6 +1881,25 @@ fn user_turn(invocation_id: &str, text: String) -> Event {
     event
 }
 
+/// The event that stores a whole spoken reply, as a playable WAV.
+fn spoken_reply(invocation_id: &str, agent_name: &str, pcm: &[u8]) -> Event {
+    let mut event = Event::new(invocation_id);
+    event.author = agent_name.to_string();
+    event
+        .provider_metadata
+        .insert("adk.realtime.audio_playback".to_string(), "wav-24000-mono".to_string());
+    event.llm_response.content = Some(Content {
+        role: "model".to_string(),
+        parts: vec![Part::InlineData {
+            mime_type: "audio/wav".to_string(),
+            data: pcm16_mono_wav(pcm, 24_000),
+            uri: None,
+            annotations: None,
+        }],
+    });
+    event
+}
+
 fn pcm16_mono_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
     let data_len = u32::try_from(pcm.len()).unwrap_or(u32::MAX);
     let mut wav = Vec::with_capacity(44 + pcm.len());
@@ -1771,6 +1958,75 @@ async fn screen_output(
 #[cfg(not(feature = "guardrails"))]
 async fn screen_output(text: String) -> Result<String> {
     Ok(text)
+}
+
+/// What the run handles next.
+enum Next {
+    /// The provider's next event; `None` once the session ended.
+    Provider(Box<Option<crate::error::Result<ServerEvent>>>),
+    /// A tool call that finished.
+    Tool(Box<FinishedCall>),
+}
+
+/// Why the run stopped reading the provider.
+enum RunEnd {
+    /// The session ended, or failed with an error; the run finishes after it.
+    Session(Option<AdkError>),
+    /// A transfer or an escalation ended the run.
+    Stopped,
+    /// The run failed.
+    Failed(AdkError),
+}
+
+/// A dispatched call and what it produced.
+struct FinishedCall {
+    call_id: String,
+    name: String,
+    outcome: Result<ToolDispatch>,
+}
+
+impl FinishedCall {
+    /// A call the run no longer waits for, which may have taken effect.
+    fn given_up((call_id, name): (String, String)) -> Self {
+        let message = format!("the run ended before the call to '{name}' finished");
+        let outcome = ToolDispatch::answer(
+            adk_core::interrupted_call_response(&message),
+            ToolResultStatus::OutcomeUnknown,
+            None,
+        );
+        Self { call_id, name, outcome: Ok(outcome) }
+    }
+}
+
+/// Runs one call beside the event loop, once its `place` in line lets it. A call to a name no
+/// tool has is answered as not found, and one the run ended before is answered as not run.
+async fn run_call(
+    ctx: &Arc<dyn InvocationContext>,
+    tool: Option<&Arc<dyn Tool>>,
+    place: Place,
+    hooks: &DispatchHooks<'_>,
+    call_id: String,
+    name: String,
+    arguments: String,
+) -> FinishedCall {
+    let outcome = match tool {
+        Some(tool) if place.admitted().await => {
+            dispatch_tool(ctx, tool, &call_id, &arguments, hooks, None).await
+        }
+        Some(_) => Ok(ToolDispatch::answer(
+            serde_json::json!({
+                "error": format!("Tool '{name}' was not run: the run ended before its turn")
+            }),
+            ToolResultStatus::NotRun,
+            None,
+        )),
+        None => Ok(ToolDispatch::answer(
+            serde_json::json!({ "error": format!("Tool {name} not found") }),
+            ToolResultStatus::NotRun,
+            None,
+        )),
+    };
+    FinishedCall { call_id, name, outcome }
 }
 
 /// The callbacks and result policy one dispatch runs under.
@@ -1899,7 +2155,8 @@ async fn dispatch_tool(
     let mut status = None;
     let mut cause = None;
     for hook in hooks {
-        match hook.before_tool(cb_ctx.clone()).await {
+        let called = hook.before_tool(cb_ctx.clone());
+        match adk_core::guard_callback("before-tool callback", called).await {
             Ok(Some(content)) => {
                 short_circuit = Some(content_to_tool_result(&content));
                 break;
@@ -1917,7 +2174,8 @@ async fn dispatch_tool(
     }
     if short_circuit.is_none() {
         for callback in before_tool_callbacks {
-            match callback(cb_ctx.clone()).await {
+            let called = callback(cb_ctx.clone());
+            match adk_core::guard_callback("before-tool callback", called).await {
                 Ok(Some(content)) => {
                     short_circuit = Some(content_to_tool_result(&content));
                     break;
@@ -1938,7 +2196,7 @@ async fn dispatch_tool(
     let mut held = None;
     let mut confirmation = None;
     let mut executed = false;
-    // Set when a non-idempotent call timed out, so its effect is unknown.
+    // Set when a non-idempotent call timed out or panicked, so its effect is unknown.
     let mut outcome_unknown = false;
     let mut result = match short_circuit {
         Some(result) => result,
@@ -1982,6 +2240,13 @@ async fn dispatch_tool(
                 adk_core::ToolAuthorization::Execute { args, confirmation: decision } => {
                     confirmation = decision;
                     let effect = tool.effect();
+                    let lane = crate::dispatch::take_lane(
+                        tool.as_ref(),
+                        ctx.resource_lanes(),
+                        ctx.run_config(),
+                        ctx.app_name(),
+                    )
+                    .await?;
                     // A non-idempotent call executes at most once per idempotency key: a
                     // record that exists answers it, and a ledger that cannot be read or
                     // written fails it closed.
@@ -2019,7 +2284,9 @@ async fn dispatch_tool(
                                 tool_ctx.as_ref(),
                                 tool.execute(tool_ctx.clone(), args.clone()),
                             );
-                            match tokio::time::timeout(timeout, execution).await {
+                            let ran =
+                                crate::dispatch::execute(&name, timeout, lane.as_ref(), execution);
+                            match ran.await {
                                 Ok(Ok(value)) => {
                                     if let Some(ledgered) = ledgered {
                                         ledgered.complete(&name, Some(&value), "").await;
@@ -2040,11 +2307,10 @@ async fn dispatch_tool(
                                     cause = Some(e);
                                     response
                                 }
-                                Err(_) => {
-                                    let message =
-                                        format!("Tool '{name}' timed out after {timeout:?}");
-                                    // A timed-out call was dropped mid-flight, as in `LlmAgent`;
-                                    // its begun record stays open, so a replay reports it as
+                                Err(unanswered) => {
+                                    let message = unanswered.message.clone();
+                                    // The call ended mid-flight, as in `LlmAgent`; its begun
+                                    // record stays open, so a replay reports it as
                                     // unknown instead of running it again.
                                     outcome_unknown = effect == adk_core::ToolEffect::NonIdempotent;
                                     status = Some(if outcome_unknown {
@@ -2052,12 +2318,7 @@ async fn dispatch_tool(
                                     } else {
                                         ToolResultStatus::Failed
                                     });
-                                    cause = Some(AdkError::new(
-                                        adk_core::ErrorComponent::Tool,
-                                        adk_core::ErrorCategory::Timeout,
-                                        "tool.timeout",
-                                        message.clone(),
-                                    ));
+                                    cause = Some(unanswered);
                                     if outcome_unknown {
                                         adk_core::record_outcome_unknown(
                                             ctx.run_config(),
@@ -2136,7 +2397,8 @@ async fn dispatch_tool(
         let mut failed: Option<AdkError> = None;
         let mut replaced = false;
         for hook in hooks {
-            match hook.after_tool(cb_ctx.clone()).await {
+            let called = hook.after_tool(cb_ctx.clone());
+            match adk_core::guard_callback("after-tool callback", called).await {
                 Ok(Some(modified)) => {
                     result = content_to_tool_result(&modified);
                     replaced = true;
@@ -2151,7 +2413,8 @@ async fn dispatch_tool(
         }
         if failed.is_none() && !replaced {
             for callback in after_tool_callbacks {
-                match callback(cb_ctx.clone()).await {
+                let called = callback(cb_ctx.clone());
+                match adk_core::guard_callback("after-tool callback", called).await {
                     Ok(Some(modified)) => {
                         result = content_to_tool_result(&modified);
                         replaced = true;
