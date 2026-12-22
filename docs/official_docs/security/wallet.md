@@ -58,6 +58,7 @@ payee rules allows no payee; `PayeeRule::Any`, `PayeeRule::Id` and `PayeeRule::D
 | The wallet's currency and an amount above zero | Refused |
 | A payee rule allows the payee | Refused, `wallet.payee_outside_mandate` |
 | The mandate's rail is held and its data describes this payment | Refused |
+| The same payment is not [uncertain](#uncertain-payments) under another key | Refused, `wallet.payment_uncertain` |
 | The category is not paused | Refused, `wallet.category_paused` |
 | The amount is within `max_per_payment` | Held for the owner |
 | The category stays within `cap_per_period` | Held for the owner |
@@ -77,6 +78,46 @@ calls do.
 
 A payment key makes each payment exactly once: a repeated key returns the first outcome,
 and the same key for another payment is refused with `wallet.key_reused`.
+
+## Uncertain payments
+
+A rail that times out may have paid. The wallet records such a payment as `uncertain`, not as
+failed, keeps its debit and its budget, and raises a P2 alarm:
+
+| What happened | State |
+|---------------|-------|
+| The rail or the provider returned `Timeout`, `Cancelled` or `Internal`, or code `wallet.outcome_unknown` | `uncertain` |
+| The rail or the provider returned any other error: a refusal, or a payee that is down | `failed` |
+| The process stopped, or its caller gave up, while the payment was executing | `uncertain`, once it has been executing for `WalletBuilder::interrupted_after` (15 minutes) |
+
+Until it is settled, asking again with its key, or for the same amount to the same payee with the
+same rail data under another key, is refused with `wallet.payment_uncertain`. The description is
+not compared, since an agent words it anew. A repeated metered call at the same price carries the
+same challenge, so it waits too. The payment is settled in one of three ways:
+
+- **The rail's own statement shows it.** `Wallet::reconcile` settles it at the amount shown. The
+  provider's statement does not: it shows the debit taken before the rail was asked to pay. A
+  payment that stays uncertain is reported as a discrepancy.
+- **An owner checks with the payee.** `Wallet::uncertain` lists the open payments and
+  `Wallet::resolve_uncertain` records what the owner found. A payment that was not made has its
+  debit returned and its budget freed, and can be asked for again with a new key.
+- **The rail answers after all.** A payment that outlives `interrupted_after` still records its
+  own outcome.
+
+```rust
+use adk_core::{ApprovalDecision, Result, SubjectRef};
+use adk_payments::wallet::{UncertainOutcome, Wallet};
+
+async fn settle(wallet: &Wallet, payment_id: &str, receipt: Option<String>) -> Result<()> {
+    let owner = ApprovalDecision::approve(SubjectRef::human("owner@example.com"));
+    let outcome = match receipt {
+        Some(reference) => UncertainOutcome::Paid { reference },
+        None => UncertainOutcome::NotPaid,
+    };
+    wallet.resolve_uncertain(payment_id, outcome, &owner).await?;
+    Ok(())
+}
+```
 
 ## Holds and owner decisions
 
@@ -150,7 +191,7 @@ async fn main() -> adk_core::Result<()> {
 - **Reconciliation.** `Wallet::reconcile_due` reconciles the last full cadence window
   against the provider's statement and every rail that keeps its own, and reports
   payments missing from a statement, statement lines the wallet did not make, amount
-  mismatches and debits a failed payment left behind. A mismatch raises a P2 alarm.
+  mismatches, debits a failed payment left behind and payments still uncertain. A mismatch raises a P2 alarm.
 - **KPI source.** `WalletKpiSource` answers the KPI tracker's reads for the `spend` source:
   `spend`, `spend.{category}`, and, with `CommerceOutcomes`, `revenue`, `profit`,
   `cost_per_lead` and `cost_per_sale`, in major units. A wallet answers only for its own
@@ -159,7 +200,7 @@ async fn main() -> adk_core::Result<()> {
 ## Audit records
 
 With `WalletBuilder::audit`, the wallet records `wallet.payment` (allowed, refused,
-settled, failed), `wallet.held` (held, approved, rejected), `wallet.anomaly` (paused,
+settled, failed, outcome unknown), `wallet.held` (held, approved, rejected), `wallet.anomaly` (paused,
 resumed) and `wallet.reconciled`, each with the acting agent, its run, the category, payee,
 amount, rail and, when the caller gives one, the charter version (spec 3.5 §9.3). Under
 `AuditFailureMode::Block` a payment whose record cannot be written does not run.

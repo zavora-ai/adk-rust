@@ -40,6 +40,10 @@ pub enum PaymentState {
     Rejected,
     /// The rail or provider failed; nothing was paid unless `debit_outstanding` says so.
     Failed,
+    /// The money may have moved: the rail or provider did not say, or the process stopped
+    /// while it was being paid. It holds its budget until the rail's statement or an owner
+    /// settles it ([`Wallet::resolve_uncertain`](super::Wallet::resolve_uncertain)).
+    Uncertain,
 }
 
 impl PaymentState {

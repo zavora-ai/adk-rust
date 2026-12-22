@@ -1,7 +1,7 @@
 //! The wallet: payments under the owner's mandates, caps checked before execution
 //! (spec 3.5 §7.14, D-10, A-I16).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use adk_core::audit_log::{
@@ -22,23 +22,28 @@ use super::anomaly::{WalletAlarm, WalletAlarmHook, WalletAlarmKind, judge};
 use super::error::{
     WALLET_CATEGORY_PAUSED_CODE, WALLET_CURRENCY_MISMATCH_CODE, WALLET_INVALID_AMOUNT_CODE,
     WALLET_INVALID_POLICY_CODE, WALLET_KEY_REUSED_CODE, WALLET_NO_MANDATE_CODE,
-    WALLET_NOT_HELD_CODE, WALLET_PAYEE_OUTSIDE_MANDATE_CODE, WALLET_PAYMENT_FAILED_CODE,
-    WALLET_PAYMENT_IN_PROGRESS_CODE, WALLET_PAYMENT_NOT_FOUND_CODE, WALLET_PAYMENT_REJECTED_CODE,
-    WALLET_RAIL_UNAVAILABLE_CODE, WALLET_UNSUPPORTED_DECISION_CODE, conflict, invalid, not_found,
+    WALLET_NOT_HELD_CODE, WALLET_NOT_UNCERTAIN_CODE, WALLET_PAYEE_OUTSIDE_MANDATE_CODE,
+    WALLET_PAYMENT_FAILED_CODE, WALLET_PAYMENT_IN_PROGRESS_CODE, WALLET_PAYMENT_NOT_FOUND_CODE,
+    WALLET_PAYMENT_REJECTED_CODE, WALLET_PAYMENT_UNCERTAIN_CODE, WALLET_RAIL_UNAVAILABLE_CODE,
+    WALLET_UNSUPPORTED_DECISION_CODE, conflict, invalid, not_found, outcome_unknown,
     owner_required, refused,
 };
 use super::policy::{
     Mandate, Payee, PayeeRule, RailRef, SpendCategory, WalletPolicy, category_name, category_scope,
     owner_approved_scope, previous_window,
 };
-use super::provider::{DebitRequest, WalletProvider};
-use super::rail::{PaymentRail, RailFunding, RailPayment};
+use super::provider::{DebitRequest, StatementEntry, StatementKind, WalletProvider};
+use super::rail::{PaymentRail, RailFunding, RailPayment, RailSettlement};
 use super::reconcile::{ReconciliationReport, Statements, compare};
 use super::store::{
     CategoryPause, HoldReason, InMemoryWalletStore, OwnerDecisionRecord, PaymentQuery,
     PaymentRecord, PaymentState, WalletStore,
 };
 use super::use_based::PaymentChallenge;
+
+/// How long a payment may stay [`PaymentState::Executing`] before the wallet takes it for
+/// interrupted, unless [`WalletBuilder::interrupted_after`] says otherwise.
+const INTERRUPTED_AFTER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// A payment the site asks the wallet to make (spec 3.5 §7.14).
 ///
@@ -149,6 +154,20 @@ impl PaymentOutcome {
     }
 }
 
+/// What became of an [uncertain](PaymentState::Uncertain) payment, as the person who checked
+/// with the payee found it ([`Wallet::resolve_uncertain`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UncertainOutcome {
+    /// The payee was paid, under the payee's or rail's `reference`.
+    Paid {
+        /// The reference the payment is known by.
+        reference: String,
+    },
+    /// The payee was not paid, and will not be.
+    NotPaid,
+}
+
 /// Who asks the wallet to pay: the agent, the run, the subject, the charter version
 /// (spec 3.5 §9.3).
 ///
@@ -207,7 +226,8 @@ pub struct CategoryStatus {
     pub max_per_payment: u64,
     /// What the category spent this period, owner-approved payments included.
     pub spent: u64,
-    /// What the site may still spend this period without the owner.
+    /// What the site may still spend this period without the owner: the cap less what was
+    /// spent and what [uncertain](PaymentState::Uncertain) payments hold.
     pub remaining: u64,
     /// The rail payments go through.
     pub rail: RailRef,
@@ -246,9 +266,25 @@ struct Inner {
     audit: Option<AuditTrail>,
     owners: Vec<SubjectRef>,
     clock: Arc<dyn Clock>,
-    /// Serialises the cap check with the reservation; holds each category's autonomous
-    /// payments in flight, in ledger units.
-    gate: Mutex<BTreeMap<SpendCategory, u64>>,
+    interrupted_after: Duration,
+    /// Serialises the cap check with the reservation; holds the reservation of each payment
+    /// this process has open, by payment id.
+    gate: Mutex<Open>,
+}
+
+/// The payments a process has open, by payment id.
+#[derive(Default)]
+struct Open(HashMap<String, Reserved>);
+
+impl Open {
+    /// What `category`'s autonomous payments hold while they are paid, in ledger units. An
+    /// uncertain payment is counted from the journal instead, which every process reads.
+    fn in_flight(&self, category: SpendCategory) -> u64 {
+        self.0
+            .values()
+            .filter(|held| held.category == category && held.autonomous && !held.uncertain)
+            .fold(0, |total, held| total.saturating_add(held.units))
+    }
 }
 
 /// An owner-funded wallet the site pays from under mandates (spec 3.5 §7.14, D-10).
@@ -268,7 +304,11 @@ struct Inner {
 ///
 /// Then it reserves in the spend ledger, debits the provider for a wallet-funded rail,
 /// pays through the rail and commits the reservation; a failed rail voids the debit and
-/// releases the reservation. Refusals carry `payment_policy_rejected` for the AWP edge.
+/// releases the reservation. A rail or provider that does not say whether the money moved, or a
+/// process that stops while paying, leaves the payment [`PaymentState::Uncertain`]: it keeps its
+/// budget and its debit, the same payment is refused under another key, and
+/// [`reconcile`](Self::reconcile) or [`resolve_uncertain`](Self::resolve_uncertain) settles it.
+/// Refusals carry `payment_policy_rejected` for the AWP edge.
 ///
 /// The site cannot open accounts, add payment methods, change payees outside the mandate
 /// or raise a cap (A-I16): the policy is read-only once built, neither
@@ -339,6 +379,7 @@ pub struct WalletBuilder {
     audit: Option<AuditTrail>,
     owners: Vec<SubjectRef>,
     clock: Arc<dyn Clock>,
+    interrupted_after: std::time::Duration,
 }
 
 impl WalletBuilder {
@@ -394,6 +435,16 @@ impl WalletBuilder {
     #[must_use]
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Sets how long a payment may be executing before the wallet takes the process paying it
+    /// for stopped and the payment for [uncertain](PaymentState::Uncertain): 15 minutes by
+    /// default. Keep it above the longest a rail and the provider take to answer. A payment
+    /// that finishes later still records its outcome.
+    #[must_use]
+    pub fn interrupted_after(mut self, after: std::time::Duration) -> Self {
+        self.interrupted_after = after;
         self
     }
 
@@ -458,26 +509,33 @@ impl WalletBuilder {
                 audit: self.audit,
                 owners: self.owners,
                 clock: self.clock,
-                gate: Mutex::new(BTreeMap::new()),
+                interrupted_after: Duration::from_std(self.interrupted_after)
+                    .unwrap_or(Duration::MAX),
+                gate: Mutex::default(),
             }),
         })
     }
 }
 
-/// How a reserved payment leaves the category's in-flight total.
-enum Landing<'a> {
-    /// Paid: the settled units are committed and the settled record is stored.
-    Settled { record: &'a PaymentRecord, units: u64 },
+/// How a payment stops executing.
+enum Landing {
+    /// Paid: the settled units are committed.
+    Settled(u64),
     /// Not paid: the reservation is released.
-    Released(SpendCategory),
+    Released,
+    /// Unknown: the reservation is kept.
+    Uncertain,
 }
 
-/// A reservation the wallet took for a payment it is about to execute.
+/// A reservation the wallet took for a payment.
 struct Reserved {
+    category: SpendCategory,
     reservation: ReservationId,
     units: u64,
-    /// Counted in the category's autonomous in-flight total until settled.
+    /// Within the mandate, so counted in the category's in-flight total.
     autonomous: bool,
+    /// The payment's outcome is unknown.
+    uncertain: bool,
 }
 
 impl Wallet {
@@ -498,6 +556,7 @@ impl Wallet {
             audit: None,
             owners: Vec::new(),
             clock: Arc::new(SystemClock),
+            interrupted_after: INTERRUPTED_AFTER,
         }
     }
 
@@ -526,8 +585,10 @@ impl Wallet {
     /// # Errors
     ///
     /// Returns a refusal (`wallet.*`, category `Forbidden`, with `awpError` set to
-    /// `payment_policy_rejected`), `wallet.key_reused` for a reused key, the provider's or
-    /// rail's error when the payment failed, or `audit.record_failed` when a blocking audit
+    /// `payment_policy_rejected`), `wallet.key_reused` for a reused key,
+    /// `wallet.payment_uncertain` when this payment may already have been made, with this key
+    /// or another, the provider's or rail's error when the payment failed or its outcome is
+    /// unknown, or `audit.record_failed` when a blocking audit
     /// trail cannot record it.
     pub async fn pay(
         &self,
@@ -539,7 +600,9 @@ impl Wallet {
             return Err(invalid(WALLET_INVALID_AMOUNT_CODE, "a payment needs an idempotency key"));
         }
         let digest = request.digest();
-        if let Some(existing) = inner.store.by_key(&inner.id, &request.key).await? {
+        if let Some(existing) = inner.store.by_key(&inner.id, &request.key).await?
+            && existing.state != PaymentState::Executing
+        {
             return replay(existing, &digest);
         }
         let mandate = inner.policy.mandate(request.category).cloned();
@@ -560,9 +623,15 @@ impl Wallet {
             Err(error) => return Err(self.refuse(&record, caller, error).await),
         };
 
+        self.recover_interrupted().await?;
         let mut gate = inner.gate.lock().await;
         if let Some(existing) = inner.store.by_key(&inner.id, &request.key).await? {
             return replay(existing, &digest);
+        }
+        let mut uncertain = self.uncertain_in(request.category).await?;
+        if let Some(open) = uncertain.iter().find(|open| same_payment(open, &record)) {
+            drop(gate);
+            return Err(self.refuse(&record, caller, may_be_paid(open)).await);
         }
         if let Some(pause) = self.pause_of(request.category).await? {
             drop(gate);
@@ -584,9 +653,12 @@ impl Wallet {
             };
             return self.hold(record, reason, caller).await;
         }
-        let in_flight = gate.get(&request.category).copied().unwrap_or(0);
-        let spent_units =
-            self.period_spend_units(request.category).await?.saturating_add(in_flight);
+        let in_flight = gate.in_flight(request.category);
+        let spent_units = self
+            .period_spend_units(request.category)
+            .await?
+            .saturating_add(in_flight)
+            .saturating_add(self.held_units(&uncertain));
         let cap_units = inner.policy.to_ledger_units(mandate.cap_per_period).unwrap_or(u64::MAX);
         if spent_units.saturating_add(units) > cap_units {
             drop(gate);
@@ -597,19 +669,16 @@ impl Wallet {
             };
             return self.hold(record, reason, caller).await;
         }
-        if let Some(anomaly) = self.anomaly(request.category, request.amount, in_flight).await? {
+        let today = inner.clock.now().date_naive();
+        uncertain.retain(|open| !open.owner_approved() && open.created_at.date_naive() == today);
+        let open = in_flight.saturating_add(self.held_units(&uncertain));
+        if let Some(anomaly) = self.anomaly(request.category, request.amount, open).await? {
             drop(gate);
             let error =
                 self.pause_for_anomaly(request.category, request.amount, anomaly, caller).await;
             return Err(self.refuse(&record, caller, error).await);
         }
-        let key = SpendKey::org(category_scope(&inner.id, request.category))
-            .with_vendor(request.payee.id.clone());
-        let key = match &caller.agent {
-            Some(agent) => key.with_agent(agent.clone()),
-            None => key,
-        };
-        let reservation = match inner.ledger.reserve(&key, units).await {
+        let reservation = match inner.ledger.reserve(&self.spend_key(&record), units).await {
             Ok(reservation) => reservation,
             Err(error) if error.code == SPEND_LIMIT_EXCEEDED_CODE => {
                 drop(gate);
@@ -629,18 +698,26 @@ impl Wallet {
             let _ = inner.ledger.release(reservation).await;
             return replay(stored, &digest);
         }
-        *gate.entry(request.category).or_insert(0) += units;
+        gate.0.insert(
+            stored.id.clone(),
+            Reserved {
+                category: request.category,
+                reservation,
+                units,
+                autonomous: true,
+                uncertain: false,
+            },
+        );
         drop(gate);
 
-        let reserved = Reserved { reservation, units, autonomous: true };
         if let Err(error) = self
             .audit("wallet.payment", &stored, caller, Some(AuditDecision::Allowed), None, &[])
             .await
         {
-            self.abandon(stored, reserved, &error).await;
+            self.abandon(stored, &error).await;
             return Err(error);
         }
-        self.execute(stored, rail, reserved, caller).await.map(PaymentOutcome::Settled)
+        self.execute(stored, rail, units, caller).await.map(PaymentOutcome::Settled)
     }
 
     /// Pays a use-based `challenge` from a metered resource in `category`
@@ -746,7 +823,8 @@ impl Wallet {
         caller: &WalletCaller,
     ) -> Result<PaymentRecord> {
         let inner = &self.inner;
-        let gate = inner.gate.lock().await;
+        self.recover_interrupted().await?;
+        let mut gate = inner.gate.lock().await;
         let mut record = inner.store.get(&inner.id, payment_id).await?.ok_or_else(|| {
             not_found(
                 WALLET_PAYMENT_NOT_FOUND_CODE,
@@ -786,17 +864,15 @@ impl Wallet {
             .await?;
             return Ok(record);
         }
+        let uncertain = self.uncertain_in(record.category).await?;
+        if let Some(open) = uncertain.iter().find(|open| same_payment(open, &record)) {
+            return Err(may_be_paid(open));
+        }
         let rail = self.rail_for(&record.rail)?;
         let units = inner.policy.to_ledger_units(record.amount).ok_or_else(|| {
             invalid(WALLET_INVALID_AMOUNT_CODE, "the amount does not fit the spend ledger")
         })?;
-        let key = SpendKey::org(owner_approved_scope(&inner.id, record.category))
-            .with_vendor(record.payee.id.clone());
-        let key = match &record.agent {
-            Some(agent) => key.with_agent(agent.clone()),
-            None => key,
-        };
-        let reservation = inner.ledger.reserve(&key, units).await?;
+        let reservation = inner.ledger.reserve(&self.spend_key(&record), units).await?;
         record.state = PaymentState::Executing;
         let moved = match inner.store.update_if(&record, PaymentState::Held).await {
             Ok(moved) => moved,
@@ -810,16 +886,94 @@ impl Wallet {
             let _ = inner.ledger.release(reservation).await;
             return Err(not_held());
         }
+        gate.0.insert(
+            record.id.clone(),
+            Reserved {
+                category: record.category,
+                reservation,
+                units,
+                autonomous: false,
+                uncertain: false,
+            },
+        );
         drop(gate);
-        let reserved = Reserved { reservation, units, autonomous: false };
         if let Err(error) = self
             .audit("wallet.held", &record, caller, Some(AuditDecision::Approved), None, &[])
             .await
         {
-            self.abandon(record, reserved, &error).await;
+            self.abandon(record, &error).await;
             return Err(error);
         }
-        self.execute(record, rail, reserved, caller).await
+        self.execute(record, rail, units, caller).await
+    }
+
+    /// The payments whose outcome is unknown, oldest first, once every payment a stopped
+    /// process left executing is among them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub async fn uncertain(&self) -> Result<Vec<PaymentRecord>> {
+        self.recover_interrupted().await?;
+        let query = PaymentQuery::new(&self.inner.id).state(PaymentState::Uncertain);
+        self.inner.store.list(&query).await
+    }
+
+    /// Settles an [uncertain](PaymentState::Uncertain) payment by what the person deciding
+    /// found out from the payee or the rail.
+    ///
+    /// Paid, it is recorded as settled and spent. Not paid, its debit is voided, its budget is
+    /// freed and it is recorded as failed, after which the same payment can be asked for with a
+    /// new key.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_core::ApprovalDecision;
+    /// use adk_payments::wallet::{UncertainOutcome, Wallet};
+    ///
+    /// # async fn settle(wallet: &Wallet, owner: ApprovalDecision) -> adk_core::Result<()> {
+    /// for payment in wallet.uncertain().await? {
+    ///     // The payee's records show no payment under this id.
+    ///     wallet.resolve_uncertain(&payment.id, UncertainOutcome::NotPaid, &owner).await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns `wallet.owner_decision_required` when the decision is not an owner's,
+    /// `wallet.payment_not_found`, `wallet.not_uncertain` when the payment has an outcome, or
+    /// the store's error.
+    pub async fn resolve_uncertain(
+        &self,
+        payment_id: &str,
+        outcome: UncertainOutcome,
+        decision: &ApprovalDecision,
+    ) -> Result<PaymentRecord> {
+        self.check_owner(&decision.approver, decision.via_delegation.as_ref())?;
+        let record = self.inner.store.get(&self.inner.id, payment_id).await?.ok_or_else(|| {
+            not_found(
+                WALLET_PAYMENT_NOT_FOUND_CODE,
+                format!("wallet {} has no payment {payment_id}", self.inner.id),
+            )
+        })?;
+        let caller = WalletCaller {
+            agent: None,
+            actor: AuditActor::subject(decision.approver.clone()),
+            charter_version: None,
+        };
+        let settlement = match outcome {
+            UncertainOutcome::Paid { reference } => Some(RailSettlement {
+                reference,
+                amount: record.amount,
+                settled_at: self.inner.clock.now(),
+                proof: None,
+            }),
+            UncertainOutcome::NotPaid => None,
+        };
+        self.settle_uncertain(record, settlement, "owner", &caller).await
     }
 
     /// Lifts an anomaly pause by a person's `decision` (spec 3.5 §7.14). Returns whether the
@@ -888,15 +1042,20 @@ impl Wallet {
     pub async fn status(&self) -> Result<Vec<CategoryStatus>> {
         let inner = &self.inner;
         let pauses = inner.store.pauses(&inner.id).await?;
+        let uncertain = self.uncertain().await?;
         let mut statuses = Vec::new();
         for (category, mandate) in &inner.policy.categories {
             let spent = inner.policy.minor_from_ledger(self.period_spend_units(*category).await?);
+            let held = uncertain
+                .iter()
+                .filter(|record| record.category == *category)
+                .fold(0u64, |total, record| total.saturating_add(record.amount));
             statuses.push(CategoryStatus {
                 category: *category,
                 cap_per_period: mandate.cap_per_period,
                 max_per_payment: mandate.max_per_payment,
                 spent,
-                remaining: mandate.cap_per_period.saturating_sub(spent),
+                remaining: mandate.cap_per_period.saturating_sub(spent).saturating_sub(held),
                 rail: mandate.rail.clone(),
                 payees: mandate.payees.clone(),
                 paused: pauses
@@ -930,6 +1089,10 @@ impl Wallet {
     /// its own (spec 3.5 §7.14), records `wallet.reconciled`, and raises a P2 alarm when
     /// they disagree.
     ///
+    /// An [uncertain](PaymentState::Uncertain) payment its rail's own statement shows is settled
+    /// first, at the amount shown. The provider's statement does not settle one: it shows the
+    /// debit taken before the rail was asked to pay. One that stays uncertain is a discrepancy.
+    ///
     /// # Errors
     ///
     /// Returns a provider's, rail's or store's error.
@@ -949,6 +1112,29 @@ impl Wallet {
             }
             if rail.funding() == RailFunding::ProviderBilling {
                 billing.insert(name.clone());
+            }
+        }
+        for record in self.uncertain().await? {
+            let Some(entries) = by_source.get(&record.rail.to_string()) else { continue };
+            if let Some(settlement) = shown_paid(&record, entries) {
+                let payment = record.id.clone();
+                let settled = self
+                    .settle_uncertain(
+                        record,
+                        Some(settlement),
+                        "statement",
+                        &WalletCaller::default(),
+                    )
+                    .await;
+                match settled {
+                    // Someone else settled it meanwhile.
+                    Err(error) if error.code == WALLET_NOT_UNCERTAIN_CODE => {
+                        tracing::debug!(payment.id = %payment, "the payment is already settled");
+                    }
+                    settled => {
+                        settled?;
+                    }
+                }
             }
         }
         let payments = inner.store.list(&PaymentQuery::new(&inner.id).between(from, to)).await?;
@@ -1098,6 +1284,166 @@ impl Wallet {
         self.inner.rails.get(name).cloned().ok_or_else(|| {
             refused(WALLET_RAIL_UNAVAILABLE_CODE, format!("the wallet holds no {name} rail"))
         })
+    }
+
+    /// Who `record`'s spend is attributed to in the ledger.
+    fn spend_key(&self, record: &PaymentRecord) -> SpendKey {
+        let scope = if record.owner_approved() { owner_approved_scope } else { category_scope };
+        let key = SpendKey::org(scope(&self.inner.id, record.category))
+            .with_vendor(record.payee.id.clone());
+        match &record.agent {
+            Some(agent) => key.with_agent(agent.clone()),
+            None => key,
+        }
+    }
+
+    /// The uncertain payments of `category`.
+    async fn uncertain_in(&self, category: SpendCategory) -> Result<Vec<PaymentRecord>> {
+        let query =
+            PaymentQuery::new(&self.inner.id).category(category).state(PaymentState::Uncertain);
+        self.inner.store.list(&query).await
+    }
+
+    /// What `payments` hold of the budget, in ledger units.
+    fn held_units(&self, payments: &[PaymentRecord]) -> u64 {
+        payments.iter().fold(0, |total, record| {
+            let units = self.inner.policy.to_ledger_units(record.amount).unwrap_or(u64::MAX);
+            total.saturating_add(units)
+        })
+    }
+
+    /// Marks uncertain every payment that has been executing for longer than a rail takes: the
+    /// process paying it stopped, or its caller did, and nobody knows how far it came.
+    async fn recover_interrupted(&self) -> Result<()> {
+        let inner = &self.inner;
+        let mut recovered = Vec::new();
+        let now = inner.clock.now();
+        let query = PaymentQuery::new(&inner.id).state(PaymentState::Executing);
+        for mut record in inner.store.list(&query).await? {
+            let started = record.decision.as_ref().map_or(record.created_at, |decision| {
+                // A held payment starts executing when it is approved.
+                decision.decided_at.max(record.created_at)
+            });
+            if now - started < inner.interrupted_after {
+                continue;
+            }
+            record.state = PaymentState::Uncertain;
+            record.error = Some("the payment was interrupted while it was being made".to_string());
+            let mut gate = inner.gate.lock().await;
+            if inner.store.update_if(&record, PaymentState::Executing).await? {
+                if let Some(held) = gate.0.get_mut(&record.id) {
+                    held.uncertain = true;
+                }
+                drop(gate);
+                recovered.push(record);
+            }
+        }
+        // Outside the gate, since an alarm hook may read the wallet.
+        for record in &recovered {
+            self.report_uncertain(record, "interrupted", &WalletCaller::default()).await;
+        }
+        Ok(())
+    }
+
+    /// Records and raises that `record`'s outcome is unknown.
+    async fn report_uncertain(&self, record: &PaymentRecord, why: &str, caller: &WalletCaller) {
+        tracing::error!(wallet.id = %self.inner.id, payment.id = %record.id, reason = why, "a payment may or may not have been made");
+        if let Err(error) = self
+            .audit(
+                "wallet.payment",
+                record,
+                caller,
+                None,
+                Some(AuditRecordOutcome::OutcomeUnknown),
+                &[("error", Value::String(why.to_string()))],
+            )
+            .await
+        {
+            tracing::warn!(error = %error, "an uncertain payment could not be audited");
+        }
+        self.raise(WalletAlarm {
+            wallet: self.inner.id.clone(),
+            kind: WalletAlarmKind::UncertainPayment {
+                payment_id: record.id.clone(),
+                category: record.category,
+                amount: record.amount,
+            },
+            raised_at: self.inner.clock.now(),
+        })
+        .await;
+    }
+
+    /// Gives an uncertain payment its outcome: paid as `settlement` says, or not paid.
+    /// `source` is who said so, for the audit record.
+    async fn settle_uncertain(
+        &self,
+        mut record: PaymentRecord,
+        settlement: Option<RailSettlement>,
+        source: &str,
+        caller: &WalletCaller,
+    ) -> Result<PaymentRecord> {
+        let inner = &self.inner;
+        let not_uncertain = |state: &str| {
+            conflict(
+                WALLET_NOT_UNCERTAIN_CODE,
+                format!("payment {} is not uncertain; {state}", record.id),
+            )
+        };
+        if record.state != PaymentState::Uncertain {
+            return Err(not_uncertain(&format!("it is {:?}", record.state)));
+        }
+        let gone = not_uncertain("it was settled meanwhile");
+        let mut gate = inner.gate.lock().await;
+        let paid = settlement.is_some();
+        match settlement {
+            Some(settlement) => {
+                record.settled_at = Some(settlement.settled_at);
+                record.settlement = Some(settlement);
+                record.state = PaymentState::Settled;
+                record.error = None;
+            }
+            None => record.state = PaymentState::Failed,
+        }
+        if !inner.store.update_if(&record, PaymentState::Uncertain).await? {
+            return Err(gone);
+        }
+        let reservation = gate.0.remove(&record.id).map(|held| held.reservation);
+        if paid {
+            let units = inner.policy.to_ledger_units(settled_amount(&record)).unwrap_or(u64::MAX);
+            self.commit(&record, reservation, units).await;
+        } else if let Some(reservation) = reservation {
+            let _ = inner.ledger.release(reservation).await;
+        }
+        drop(gate);
+        if !paid {
+            if record.debit.is_none()
+                && self
+                    .rail_for(&record.rail)
+                    .is_ok_and(|rail| rail.funding() == RailFunding::Wallet)
+            {
+                // Its debit was never recorded. Asking again under the same reference returns
+                // the one there is, or makes it, and the void returns the money either way.
+                match inner.provider.debit(&debit_request(&record)).await {
+                    Ok(debit) => record.debit = Some(debit),
+                    Err(error) => {
+                        tracing::warn!(error = %error, payment.id = %record.id, "no debit could be found for a payment that was not made");
+                    }
+                }
+            }
+            self.void_debit(&mut record).await;
+            inner.store.update(&record).await?;
+        }
+        let outcome = if paid { AuditRecordOutcome::Succeeded } else { AuditRecordOutcome::Failed };
+        self.audit(
+            "wallet.payment",
+            &record,
+            caller,
+            None,
+            Some(outcome),
+            &[("resolvedBy", Value::String(source.to_string()))],
+        )
+        .await?;
+        Ok(record)
     }
 
     async fn pause_of(&self, category: SpendCategory) -> Result<Option<CategoryPause>> {
@@ -1263,79 +1609,104 @@ impl Wallet {
     }
 
     /// Gives up a reserved payment before any money moved.
-    async fn abandon(&self, mut record: PaymentRecord, reserved: Reserved, error: &AdkError) {
-        let _ = self.land(&reserved, Landing::Released(record.category)).await;
+    async fn abandon(&self, mut record: PaymentRecord, error: &AdkError) {
         record.state = PaymentState::Failed;
         record.error = Some(error.message.clone());
-        if let Err(store_error) = self.inner.store.update(&record).await {
+        if let Err(store_error) = self.land(&record, Landing::Released).await {
             tracing::error!(error = %store_error, "an abandoned payment could not be recorded");
         }
     }
 
-    /// Takes a payment out of the category's in-flight total in one step under the gate with
-    /// its outcome in the spend ledger and, once settled, in the journal (spec 3.5 §7.14): a
-    /// payment checking the cap or the anomaly rule meanwhile sees it either in flight or
-    /// recorded, never in both and never in neither, so in-cap payments are not held for
-    /// spend counted twice.
-    async fn land(&self, reserved: &Reserved, landing: Landing<'_>) -> Result<()> {
+    /// Records how a payment stopped executing, taking it out of the category's in-flight total
+    /// in one step under the gate with its outcome in the spend ledger and in the journal (spec
+    /// 3.5 §7.14): a payment checking the cap or the anomaly rule meanwhile sees it either in
+    /// flight or recorded, never in both and never in neither, so in-cap payments are not held
+    /// for spend counted twice. Returns whether the journal took `record`: a payment that ran
+    /// for so long that it was marked uncertain may have been settled by then.
+    async fn land(&self, record: &PaymentRecord, landing: Landing) -> Result<bool> {
         let inner = &self.inner;
         let mut gate = inner.gate.lock().await;
-        let reservation = reserved.reservation.clone();
-        let (category, stored) = match landing {
-            Landing::Settled { record, units } => {
-                if let Err(error) = inner.ledger.commit(reservation, units).await {
-                    tracing::error!(error = %error, payment.id = %record.id, "settled spend could not be committed");
-                }
-                (record.category, inner.store.update(record).await)
+        let mut stored = match self.close(record).await {
+            Err(error) if matches!(landing, Landing::Uncertain) => {
+                // Still executing in the journal, so its units stay in flight.
+                return Err(error);
             }
-            Landing::Released(category) => {
-                let _ = inner.ledger.release(reservation).await;
-                (category, Ok(()))
-            }
+            stored => stored,
         };
-        if reserved.autonomous
-            && let Some(units) = gate.get_mut(&category)
-        {
-            *units = units.saturating_sub(reserved.units);
+        if matches!(landing, Landing::Uncertain) && matches!(stored, Ok(true)) {
+            if let Some(held) = gate.0.get_mut(&record.id) {
+                held.uncertain = true;
+            }
+            return stored;
+        }
+        let reservation = gate.0.remove(&record.id).map(|held| held.reservation);
+        if let Landing::Settled(units) = landing {
+            if matches!(stored, Ok(false))
+                && let Some(settled) = inner.store.get(&inner.id, &record.id).await?
+                && settled.state != PaymentState::Settled
+            {
+                // It was settled as not paid; the rail knows better.
+                tracing::error!(payment.id = %record.id, "a payment settled as not paid was paid");
+                stored = inner.store.update(record).await.map(|()| true);
+            }
+            if !matches!(stored, Ok(false)) {
+                self.commit(record, reservation, units).await;
+                return stored;
+            }
+        }
+        if let Some(reservation) = reservation {
+            let _ = inner.ledger.release(reservation).await;
         }
         stored
+    }
+
+    /// Stores `record`'s outcome while its payment has none; `false` when it already has one.
+    async fn close(&self, record: &PaymentRecord) -> Result<bool> {
+        let store = &self.inner.store;
+        Ok(store.update_if(record, PaymentState::Executing).await?
+            || store.update_if(record, PaymentState::Uncertain).await?)
+    }
+
+    /// Records `units` as spent on `record`, against its reservation while this process still
+    /// has it.
+    async fn commit(&self, record: &PaymentRecord, reservation: Option<ReservationId>, units: u64) {
+        let ledger = &self.inner.ledger;
+        let committed = match reservation {
+            Some(reservation) => ledger.commit(reservation, units).await,
+            None => ledger.commit_unreserved(&self.spend_key(record), units).await,
+        };
+        if let Err(error) = committed {
+            tracing::error!(error = %error, payment.id = %record.id, "settled spend could not be committed");
+        }
     }
 
     async fn execute(
         &self,
         mut record: PaymentRecord,
         rail: Arc<dyn PaymentRail>,
-        reserved: Reserved,
+        units: u64,
         caller: &WalletCaller,
     ) -> Result<PaymentRecord> {
         let inner = &self.inner;
         if rail.funding() == RailFunding::Wallet {
-            let request = DebitRequest {
-                reference: record.id.clone(),
-                payee: record.payee.clone(),
-                amount: record.amount,
-                currency: record.currency.clone(),
-                description: record.description.clone(),
-            };
-            match inner.provider.debit(&request).await {
+            match inner.provider.debit(&debit_request(&record)).await {
                 Ok(debit) => record.debit = Some(debit),
                 Err(error) => {
-                    self.fail(record, reserved, &error, caller).await;
+                    self.not_settled(record, &error, caller).await;
                     return Err(error);
                 }
             }
         }
         match rail.execute(&rail_payment(&record)).await {
             Ok(settlement) => {
-                let units =
-                    inner.policy.to_ledger_units(settlement.amount).unwrap_or(reserved.units);
+                let units = inner.policy.to_ledger_units(settlement.amount).unwrap_or(units);
                 if settlement.amount != record.amount {
                     tracing::warn!(payment.id = %record.id, requested = record.amount, settled = settlement.amount, "rail settled another amount");
                 }
                 record.state = PaymentState::Settled;
                 record.settlement = Some(settlement);
                 record.settled_at = Some(inner.clock.now());
-                self.land(&reserved, Landing::Settled { record: &record, units }).await?;
+                self.land(&record, Landing::Settled(units)).await?;
                 tracing::info!(wallet.id = %inner.id, payment.id = %record.id, "payment settled");
                 if let Err(error) = self
                     .audit(
@@ -1353,32 +1724,38 @@ impl Wallet {
                 Ok(record)
             }
             Err(error) => {
-                self.fail(record, reserved, &error, caller).await;
+                self.not_settled(record, &error, caller).await;
                 Err(error)
             }
         }
     }
 
-    /// Records a payment whose rail or provider failed: voids the debit, releases the
-    /// reservation.
-    async fn fail(
+    /// Records a payment whose rail or provider returned `error`. When it says nothing was
+    /// paid, the debit is voided and the reservation released; when the money may have moved,
+    /// both are kept and the payment is uncertain.
+    async fn not_settled(
         &self,
         mut record: PaymentRecord,
-        reserved: Reserved,
         error: &AdkError,
         caller: &WalletCaller,
     ) {
-        let inner = &self.inner;
-        if let Some(debit) = &record.debit
-            && let Err(void_error) = inner.provider.void(debit).await
-        {
-            tracing::error!(error = %void_error, payment.id = %record.id, "a failed payment's debit could not be voided");
-            record.debit_outstanding = true;
-        }
-        let _ = self.land(&reserved, Landing::Released(record.category)).await;
-        record.state = PaymentState::Failed;
         record.error = Some(error.message.clone());
-        if let Err(store_error) = inner.store.update(&record).await {
+        if outcome_unknown(error) {
+            record.state = PaymentState::Uncertain;
+            match self.land(&record, Landing::Uncertain).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                // It is still stored as executing, which `recover_interrupted` picks up.
+                Err(store_error) => {
+                    tracing::error!(error = %store_error, payment.id = %record.id, "an uncertain payment could not be recorded");
+                }
+            }
+            self.report_uncertain(&record, error.code, caller).await;
+            return;
+        }
+        self.void_debit(&mut record).await;
+        record.state = PaymentState::Failed;
+        if let Err(store_error) = self.land(&record, Landing::Released).await {
             tracing::error!(error = %store_error, "a failed payment could not be recorded");
         }
         if let Err(audit_error) = self
@@ -1393,6 +1770,16 @@ impl Wallet {
             .await
         {
             tracing::warn!(error = %audit_error, "a failed payment could not be audited");
+        }
+    }
+
+    /// Returns the debit of a payment that was not made, or marks it outstanding.
+    async fn void_debit(&self, record: &mut PaymentRecord) {
+        if let Some(debit) = &record.debit
+            && let Err(error) = self.inner.provider.void(debit).await
+        {
+            tracing::error!(error = %error, payment.id = %record.id, "a failed payment's debit could not be voided");
+            record.debit_outstanding = true;
         }
     }
 
@@ -1467,6 +1854,16 @@ fn settled_amount(record: &PaymentRecord) -> u64 {
     record.settlement.as_ref().map_or(record.amount, |settlement| settlement.amount)
 }
 
+fn debit_request(record: &PaymentRecord) -> DebitRequest {
+    DebitRequest {
+        reference: record.id.clone(),
+        payee: record.payee.clone(),
+        amount: record.amount,
+        currency: record.currency.clone(),
+        description: record.description.clone(),
+    }
+}
+
 fn rail_payment(record: &PaymentRecord) -> RailPayment {
     RailPayment {
         payment_id: record.id.clone(),
@@ -1478,6 +1875,50 @@ fn rail_payment(record: &PaymentRecord) -> RailPayment {
         rail_data: record.rail_data.clone(),
         debit: record.debit.clone(),
     }
+}
+
+/// Whether `asked` would pay what `open` may already have paid: the same money to the same
+/// payee with the same rail data. The description is left out, since an agent asking again
+/// words it anew.
+fn same_payment(open: &PaymentRecord, asked: &PaymentRecord) -> bool {
+    open.category == asked.category
+        && open.payee.id == asked.payee.id
+        && open.amount == asked.amount
+        && open.currency.eq_ignore_ascii_case(&asked.currency)
+        && open.rail_data == asked.rail_data
+}
+
+/// Refuses to pay again what `open` may already have paid.
+fn may_be_paid(open: &PaymentRecord) -> AdkError {
+    conflict(
+        WALLET_PAYMENT_UNCERTAIN_CODE,
+        format!(
+            "payment {} of {} to {} may already have been made: {}. Do not pay it again under \
+             another key; it can be paid again once the owner or the rail's statement settles it \
+             as not paid",
+            open.id,
+            open.amount,
+            open.payee.id,
+            open.error.as_deref().unwrap_or("no answer came")
+        ),
+    )
+}
+
+/// The settlement `entries`, the statement of `record`'s rail, shows for it.
+fn shown_paid(record: &PaymentRecord, entries: &[StatementEntry]) -> Option<RailSettlement> {
+    let ours = || entries.iter().filter(|line| line.reference.as_deref() == Some(&record.id));
+    let net = ours().fold(0i128, |net, line| match line.kind {
+        StatementKind::Debit => net + i128::from(line.amount),
+        StatementKind::Reversal => net - i128::from(line.amount),
+        StatementKind::Funding => net,
+    });
+    let charge = ours().find(|line| line.kind == StatementKind::Debit)?;
+    Some(RailSettlement {
+        reference: charge.id.clone(),
+        amount: u64::try_from(net).ok().filter(|net| *net > 0)?,
+        settled_at: charge.at,
+        proof: None,
+    })
 }
 
 /// The outcome of a payment asked for again with its key.
@@ -1498,6 +1939,7 @@ fn replay(existing: PaymentRecord, digest: &str) -> Result<PaymentOutcome> {
             WALLET_PAYMENT_IN_PROGRESS_CODE,
             format!("payment {} is being paid; ask again once it settles", existing.id),
         )),
+        PaymentState::Uncertain => Err(may_be_paid(&existing)),
         PaymentState::Rejected => Err(refused(
             WALLET_PAYMENT_REJECTED_CODE,
             format!("the owner refused payment {}", existing.id),
