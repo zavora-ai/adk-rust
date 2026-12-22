@@ -5,34 +5,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::ops::{Deref, DerefMut};
 
-/// Controls how the realtime session handles user interruptions during agent
-/// audio output.
+/// A preference for how the user's speech interrupts the model.
 ///
-/// When set to [`Automatic`](InterruptionDetection::Automatic), the session
-/// uses voice activity detection to detect user speech onset and immediately
-/// cancels the current agent audio output, enabling natural conversational
-/// turn-taking.
-///
-/// When set to [`Manual`](InterruptionDetection::Manual) (the default), the
-/// session relies on explicit API calls (e.g. `response.cancel`) to signal
-/// that the user is interrupting. This gives the application full control
-/// over interruption behavior.
+/// > **Note:** nothing reads this setting yet: choosing either variant changes no session.
+/// > Turn detection decides whether speech interrupts the model. With server-side detection,
+/// > which is the default, it does; [`VadConfig::with_interrupt`] turns that off on OpenAI.
+/// > With [`RealtimeConfig::without_vad`] the application interrupts with
+/// > [`RealtimeRunner::interrupt`](crate::runner::RealtimeRunner::interrupt).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterruptionDetection {
-    /// Rely on explicit API calls to signal interruptions.
-    ///
-    /// The application is responsible for detecting user speech and calling
-    /// the appropriate cancellation method on the session. No automatic
-    /// voice activity detection is performed for interruption purposes.
+    /// The application interrupts the model itself.
     #[default]
     Manual,
-    /// Detect user speech onset and cancel the current agent audio output.
-    ///
-    /// The session monitors incoming audio for voice activity. When user
-    /// speech is detected while the agent is producing audio, the agent's
-    /// audio output is automatically cancelled, allowing the user to
-    /// take the conversational turn.
+    /// The user's speech interrupts the model.
     Automatic,
 }
 
@@ -303,11 +289,8 @@ pub struct RealtimeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cached_content: Option<String>,
 
-    /// Interruption detection mode for voice sessions.
-    ///
-    /// Controls whether the session automatically detects user speech to
-    /// cancel agent audio output, or relies on explicit API calls.
-    /// Defaults to [`Manual`](InterruptionDetection::Manual) when `None`.
+    /// The interruption preference. Nothing reads it yet; see [`InterruptionDetection`] for
+    /// what decides an interruption.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interruption_detection: Option<InterruptionDetection>,
 
@@ -579,18 +562,15 @@ impl RealtimeConfig {
         self
     }
 
-    /// Set the interruption detection mode.
-    ///
-    /// See [`InterruptionDetection`] for details on each variant.
+    /// Set the interruption preference, which nothing reads yet; see
+    /// [`InterruptionDetection`].
     pub fn with_interruption_detection(mut self, mode: InterruptionDetection) -> Self {
         self.interruption_detection = Some(mode);
         self
     }
 
-    /// Enable automatic interruption detection.
-    ///
-    /// The session will detect user speech onset and cancel the current
-    /// agent audio output automatically.
+    /// Set the interruption preference to [`InterruptionDetection::Automatic`], which nothing
+    /// reads yet. Server-side turn detection interrupts the model without it.
     pub fn with_automatic_interruption(self) -> Self {
         self.with_interruption_detection(InterruptionDetection::Automatic)
     }
@@ -660,7 +640,8 @@ impl RealtimeConfigBuilder {
         self
     }
 
-    /// Set the interruption detection mode.
+    /// Set the interruption preference, which nothing reads yet; see
+    /// [`InterruptionDetection`].
     pub fn interruption_detection(mut self, mode: InterruptionDetection) -> Self {
         self.config.interruption_detection = Some(mode);
         self

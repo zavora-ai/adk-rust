@@ -376,19 +376,28 @@ spend cap carry over, a governance freeze stops recovery, and terminal errors â€
 an expired session â€” surface unchanged. See
 [Session recovery](../docs/official_docs/realtime/recovery.md).
 
-## Interruption detection
+## Interruption
+
+Turn detection decides whether the user's speech interrupts the model:
+
+| Provider | Setting | On speech over a reply |
+|----------|---------|------------------------|
+| OpenAI | Server or semantic VAD (default) | The provider cancels the reply |
+| OpenAI | `VadConfig::with_interrupt(false)` | The reply continues |
+| Gemini Live | Automatic activity detection (default) | The provider cuts the reply; there is no setting to keep it |
+| OpenAI, Gemini Live | `without_vad()` | Your application calls `interrupt()` |
 
 ```rust
-use adk_realtime::{InterruptionDetection, RealtimeConfig};
+use adk_realtime::{RealtimeConfig, VadConfig};
 
 fn main() {
-    let config = RealtimeConfig::default().with_interruption_detection(InterruptionDetection::Automatic);
-    assert_eq!(config.interruption_detection, Some(InterruptionDetection::Automatic));
+    let config = RealtimeConfig::default().with_vad(VadConfig::server_vad().with_interrupt(false));
+    assert_eq!(config.turn_detection.unwrap().interrupt_response, Some(false));
 }
 ```
 
-- `Manual` (default): the application cancels responses explicitly.
-- `Automatic`: VAD detects the start of user speech and cancels the agent's audio output.
+> **Note:** `RealtimeConfig::interruption_detection` is not read yet. Choosing
+> `InterruptionDetection::Manual` or `Automatic` changes no session.
 
 Audio arrives faster than it plays, so stop your player when `SpeechStarted` arrives. The
 runners tell OpenAI how much of the reply was heard, so the model does not take the rest as said:
