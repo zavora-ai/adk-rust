@@ -153,6 +153,47 @@ runs only the failed node:
 A node with an external side effect still needs an idempotency key: a crash between
 the side effect and the checkpoint repeats the node.
 
+## Changing a graph while threads wait
+
+A checkpoint names the nodes that still have to run. Resuming it on a graph without one of
+them — a node, or a join waiting for its other branches, that was renamed or removed — fails
+with `GraphError::PendingNodesNotFound` (`graph.node_not_found`), which names the thread, the
+checkpoint and the missing nodes. No node runs and nothing is stored, so a graph that has the
+nodes still resumes the thread. The check covers every way to resume: `invoke`, every
+`StreamMode`, a pause by its ID, and a fork.
+
+| Change | A waiting thread |
+|--------|------------------|
+| A node added, or a node the thread is not waiting on renamed or removed | Resumes and follows the new graph's edges |
+| A node the thread waits on, given a new body or new edges | Resumes with the new body and edges |
+| A node or join the thread waits on, renamed or removed | Fails with `graph.node_not_found` |
+| Any change, once the thread has finished | Reads its final state; a `GraphAgent`'s next turn starts at the new entry nodes |
+
+To rename a node while threads wait on it, keep the old name with an edge to its replacement
+until none does:
+
+```rust
+use adk_graph::edge::{END, START};
+use adk_graph::graph::{CompiledGraph, StateGraph};
+use adk_graph::node::NodeOutput;
+use serde_json::json;
+
+fn renamed() -> adk_graph::Result<CompiledGraph> {
+    StateGraph::with_channels(&["decision"])
+        .add_node_fn("sign_off", |_ctx| async {
+            Ok(NodeOutput::new().with_update("decision", json!("approved")))
+        })
+        // The earlier name of `sign_off`: only threads that already wait on it run it.
+        .add_node_fn("approve", |_ctx| async { Ok(NodeOutput::new()) })
+        .add_edge(START, "sign_off")
+        .add_edge("approve", "sign_off")
+        .add_edge("sign_off", END)
+        .compile()
+}
+```
+
+`Checkpoint::pending_nodes` of a thread's newest checkpoint lists the nodes it waits on.
+
 ## Run and step records
 
 Every checkpoint a run writes carries what happened since the previous one, so a

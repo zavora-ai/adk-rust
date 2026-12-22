@@ -14,6 +14,7 @@ mod agent_node_failure_tests;
 mod agent_node_streaming_tests;
 mod branch_isolation_tests;
 mod cache_property_tests;
+mod changed_graph_resume_tests;
 mod channel_enforcement_tests;
 mod checkpoint_correctness_tests;
 mod checkpoint_model_tests;
