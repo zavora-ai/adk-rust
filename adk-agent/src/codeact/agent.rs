@@ -3577,6 +3577,14 @@ impl ReadonlyContext for CodeToolContext {
     fn is_authenticated(&self) -> bool {
         self.inner.is_authenticated()
     }
+
+    fn acting_agent_name(&self) -> &str {
+        self.inner.acting_agent_name()
+    }
+
+    fn state(&self) -> Option<&dyn adk_core::State> {
+        self.inner.state()
+    }
 }
 
 #[async_trait]
@@ -3586,6 +3594,18 @@ impl CallbackContext for CodeToolContext {
     }
     fn shared_state(&self) -> Option<Arc<SharedState>> {
         self.inner.shared_state()
+    }
+
+    fn tool_outcome(&self) -> Option<adk_core::ToolOutcome> {
+        self.inner.tool_outcome()
+    }
+
+    fn tool_name(&self) -> Option<&str> {
+        self.inner.tool_name()
+    }
+
+    fn tool_input(&self) -> Option<&serde_json::Value> {
+        self.inner.tool_input()
     }
 }
 
@@ -3711,6 +3731,14 @@ impl ReadonlyContext for ToolOutcomeContext {
     fn is_authenticated(&self) -> bool {
         self.inner.is_authenticated()
     }
+
+    fn acting_agent_name(&self) -> &str {
+        self.inner.acting_agent_name()
+    }
+
+    fn state(&self) -> Option<&dyn adk_core::State> {
+        self.inner.state()
+    }
 }
 
 #[async_trait]
@@ -3723,6 +3751,14 @@ impl CallbackContext for ToolOutcomeContext {
     }
     fn tool_outcome(&self) -> Option<ToolOutcome> {
         Some(self.outcome.clone())
+    }
+
+    fn tool_name(&self) -> Option<&str> {
+        self.inner.tool_name()
+    }
+
+    fn tool_input(&self) -> Option<&serde_json::Value> {
+        self.inner.tool_input()
     }
 }
 
