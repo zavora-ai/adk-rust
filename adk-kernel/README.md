@@ -106,7 +106,7 @@ builds a kernel from a harness (`Harness::kernel`).
 
 ```toml
 [dependencies]
-adk-kernel = "3.0.0"
+adk-kernel = "3.1.0"
 ```
 
 Or use the umbrella crate: `harness-kernel` re-exports this crate as `adk_rust::kernel` with the
@@ -118,7 +118,7 @@ builds an agent on `autonomy` end to end.
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["autonomy"] }
+adk-rust = { version = "3.1.0", features = ["autonomy"] }
 ```
 
 ## Example

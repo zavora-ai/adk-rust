@@ -10,7 +10,7 @@ archives the legacy export encrypted.
 
 ```toml
 [dependencies]
-adk-site = { version = "3.0.0", features = ["migrate"] }
+adk-site = { version = "3.1.0", features = ["migrate"] }
 ```
 
 `adk-rust site migrate` and `adk-rust site freeze` run these stages on a site project from the

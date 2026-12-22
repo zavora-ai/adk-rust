@@ -6,7 +6,7 @@ on this page is feature `observe` of `adk-harness`, on by default (spec 3.1 §7.
 
 ```toml
 [dependencies]
-adk-harness = { version = "3.0.0", features = ["observe"] }
+adk-harness = { version = "3.1.0", features = ["observe"] }
 ```
 
 ## Spans

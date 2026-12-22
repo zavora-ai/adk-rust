@@ -25,7 +25,7 @@ This crate is provider-agnostic and can be used through:
 
 ```toml
 [dependencies]
-adk-skill = "3.0.0"
+adk-skill = "3.1.0"
 ```
 
 Or use the meta-crate, where the `skills` feature (included in `standard`) re-exports it and turns
@@ -33,7 +33,7 @@ on the `skills` features of `adk-agent` and `adk-runner`:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["skills"] }
+adk-rust = { version = "3.1.0", features = ["skills"] }
 ```
 
 | Feature | Description |

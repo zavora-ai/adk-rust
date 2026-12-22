@@ -4,6 +4,7 @@ Welcome to the official documentation for ADK-Rust (Agent Development Kit for Ru
 
 ## Getting Started
 
+- [What's New in 3.1](whats-new-3.1.md) - Decision models, receipts and budgets, provider-neutral request options, GPT-Live, Muse Realtime Voice and Gemini Live Interactions, and the current-generation defaults
 - [What's New in 3.0](whats-new-3.0.md) - Autonomous agents, the governed tool path, the durable runtime, the harness, the kernel, surfaces, AWP 2.0 websites and vision, by area
 - [Introduction](introduction.md) - Overview of ADK-Rust, its architecture, and key concepts
 - [Quickstart](quickstart.md) - Scaffold an agent server, run it, and talk to it over the REST API in under 5 minutes

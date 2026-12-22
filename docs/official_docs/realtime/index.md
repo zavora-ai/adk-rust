@@ -60,8 +60,8 @@ Live — documented there.)
 
 ```toml
 [dependencies]
-adk-realtime = { version = "3.0.0", features = ["openai", "gemini", "integration"] }
-adk-session = "3.0.0"
+adk-realtime = { version = "3.1.0", features = ["openai", "gemini", "integration"] }
+adk-session = "3.1.0"
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
 ```

@@ -36,7 +36,7 @@ OpenTelemetry integration for Rust Agent Development Kit (ADK-Rust) agent observ
 
 ```toml
 [dependencies]
-adk-telemetry = "3.0.0"
+adk-telemetry = "3.1.0"
 ```
 
 | Feature | Default | Enables |
@@ -51,7 +51,7 @@ Or use the meta-crate:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["telemetry"] }
+adk-rust = { version = "3.1.0", features = ["telemetry"] }
 ```
 
 ## Quick Start
@@ -106,7 +106,7 @@ deploy. Enable the `sqlite` feature (`adk-rust` forwards it as
 `telemetry-sqlite`):
 
 ```toml
-adk-telemetry = { version = "3.0.0", features = ["sqlite"] }
+adk-telemetry = { version = "3.1.0", features = ["sqlite"] }
 ```
 
 The exporter links the same `libsqlite3-sys` as SQLx's SQLite driver, so it shares a
@@ -159,7 +159,7 @@ Logging-parseable JSON logs. `adk-rust` forwards it as `gcp-telemetry`,
 and the `gemini-agent-platform` meta-feature includes it:
 
 ```toml
-adk-telemetry = { version = "3.0.0", features = ["gcp"] }
+adk-telemetry = { version = "3.1.0", features = ["gcp"] }
 ```
 
 This block needs the `gcp` feature, which no `adk-rust` tier enables:

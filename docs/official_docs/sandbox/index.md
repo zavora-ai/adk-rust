@@ -247,11 +247,11 @@ read-only conformance script above before it lets sandboxed commands run unappro
 ```toml
 [dependencies]
 # Auto-detect platform enforcer
-adk-sandbox = { version = "3.0.0", features = ["process", "sandbox-native"] }
+adk-sandbox = { version = "3.1.0", features = ["process", "sandbox-native"] }
 
 # Or pick a specific platform
-adk-sandbox = { version = "3.0.0", features = ["process", "sandbox-macos"] }
-adk-sandbox = { version = "3.0.0", features = ["process", "sandbox-linux"] }
+adk-sandbox = { version = "3.1.0", features = ["process", "sandbox-macos"] }
+adk-sandbox = { version = "3.1.0", features = ["process", "sandbox-linux"] }
 ```
 
 ### SandboxPolicy

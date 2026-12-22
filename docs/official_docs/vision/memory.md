@@ -10,9 +10,9 @@ source removes all of it. This page implements spec 3.7 §7.15
 
 ```toml
 [dependencies]
-adk-vision = { version = "3.0.0", features = ["memory", "onnx"] }
-adk-rag = "3.0.0"
-adk-memory = { version = "3.0.0", features = ["graph-memory"] }
+adk-vision = { version = "3.1.0", features = ["memory", "onnx"] }
+adk-rag = "3.1.0"
+adk-memory = { version = "3.1.0", features = ["graph-memory"] }
 ```
 
 `memory` brings the visual memory and the S16 week corpus; `onnx` brings `SigLip2`, the

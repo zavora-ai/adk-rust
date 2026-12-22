@@ -71,7 +71,7 @@ cargo test                 # publishing waits for a decision; no API key needed
 The project depends on one crate:
 
 ```toml
-adk-rust = { version = "3.0.0", default-features = false, features = ["anthropic", "autonomy", "cli", "minimal"] }
+adk-rust = { version = "3.1.0", default-features = false, features = ["anthropic", "autonomy", "cli", "minimal"] }
 ```
 
 | File | Purpose |

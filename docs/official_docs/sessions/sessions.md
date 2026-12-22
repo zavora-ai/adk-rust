@@ -300,7 +300,7 @@ ADK-Rust provides multiple session service implementations:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["vertex-session"] }
+adk-rust = { version = "3.1.0", features = ["vertex-session"] }
 ```
 
 ### VertexAiSessionService
@@ -578,7 +578,7 @@ before a power loss.
 
 > **Note**: The `SqliteSessionService` requires the `sqlite` feature flag:
 > ```toml
-> adk-session = { version = "3.0.0", features = ["sqlite"] }
+> adk-session = { version = "3.1.0", features = ["sqlite"] }
 > ```
 
 ### PostgresSessionService
@@ -611,7 +611,7 @@ async fn main() -> anyhow::Result<()> {
 
 > **Note**: Requires the `postgres` feature flag:
 > ```toml
-> adk-session = { version = "3.0.0", features = ["postgres"] }
+> adk-session = { version = "3.1.0", features = ["postgres"] }
 > ```
 
 ### MongoSessionService
@@ -656,7 +656,7 @@ async fn main() -> anyhow::Result<()> {
 
 > **Note**: Requires the `mongodb` feature flag:
 > ```toml
-> adk-session = { version = "3.0.0", features = ["mongodb"] }
+> adk-session = { version = "3.1.0", features = ["mongodb"] }
 > ```
 
 #### MongoDB deployment modes
@@ -708,7 +708,7 @@ async fn main() -> anyhow::Result<()> {
 
 > **Note**: Requires the `neo4j` feature flag:
 > ```toml
-> adk-session = { version = "3.0.0", features = ["neo4j"] }
+> adk-session = { version = "3.1.0", features = ["neo4j"] }
 > ```
 
 ### RedisSessionService
@@ -737,7 +737,7 @@ let cluster_service = RedisSessionService::new(RedisSessionConfig {
 
 > **Note**: Requires the `redis` feature flag:
 > ```toml
-> adk-session = { version = "3.0.0", features = ["redis"] }
+> adk-session = { version = "3.1.0", features = ["redis"] }
 > ```
 
 The service picks its key layout from the connection. A standalone server keeps the key names
@@ -821,7 +821,7 @@ Firestore aborts a transaction that contends with another for a document. Such a
 
 > **Note**: Requires the `firestore` feature flag:
 > ```toml
-> adk-session = { version = "3.0.0", features = ["firestore"] }
+> adk-session = { version = "3.1.0", features = ["firestore"] }
 > ```
 
 ## Archive, Unarchive and Export
@@ -916,7 +916,7 @@ All database-backed session services (SQLite, PostgreSQL, MongoDB, Neo4j) includ
 Wrap any `SessionService` with `EncryptedSession` to encrypt session state and event payloads at rest using AES-256-GCM. Requires the `encrypted-session` feature flag.
 
 ```toml
-adk-session = { version = "3.0.0", features = ["encrypted-session"] }
+adk-session = { version = "3.1.0", features = ["encrypted-session"] }
 ```
 
 #### Basic Usage

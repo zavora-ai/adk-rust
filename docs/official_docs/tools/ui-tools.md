@@ -10,7 +10,7 @@ agent for the call, which the agent holds for the person to decide on the home's
 
 ```toml
 [dependencies]
-adk-surface = { version = "3.0.0", features = ["web", "genui"] }
+adk-surface = { version = "3.1.0", features = ["web", "genui"] }
 ```
 
 ```rust,ignore

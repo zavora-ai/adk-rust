@@ -12,7 +12,7 @@ No tier includes `cli`; add it to the tier you use:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["cli"] }
+adk-rust = { version = "3.1.0", features = ["cli"] }
 ```
 
 The `cli-*` variants also enable a model provider in `adk-cli`.
@@ -361,7 +361,7 @@ An agent with a tool that runs in both modes:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["tools", "cli"] }
+adk-rust = { version = "3.1.0", features = ["tools", "cli"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

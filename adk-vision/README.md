@@ -37,7 +37,7 @@ Local-first perception for Rust Agent Development Kit (ADK-Rust) agents.
 
 ```toml
 [dependencies]
-adk-vision = { version = "3.0.0", features = ["fetch"] }
+adk-vision = { version = "3.1.0", features = ["fetch"] }
 ```
 
 Through the umbrella crate, `adk-rust` feature `vision` (in `full`) brings the pure-Rust

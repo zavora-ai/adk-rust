@@ -80,7 +80,7 @@ cargo new my_agent && cd my_agent
 
 ```toml
 [dependencies]
-adk-rust = "3.0.0"
+adk-rust = "3.1.0"
 tokio = { version = "1", features = ["full"] }
 dotenvy = "0.15"
 ```
@@ -236,7 +236,7 @@ fn voice(api_key: &str) -> Result<RealtimeAgent> {
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["openai-realtime"] }
+adk-rust = { version = "3.1.0", features = ["openai-realtime"] }
 ```
 
 `realtime-recovery` (Experimental, in no tier; `adk_rust::realtime::recovery`) adds opt-in recovery of long-lived sessions: a supervisor reconnects a Gemini Live session or a GPT-Live sideband when its transport drops, within bounded retries.
@@ -271,33 +271,33 @@ fn protected_transfer() -> impl Tool {
 
 ```toml
 # Minimal (default) — agents, models, Gemini, runner, sessions
-adk-rust = "3.0.0"
+adk-rust = "3.1.0"
 
 # Standard — minimal + OpenAI, Anthropic (and the adk-anthropic client), skills, graph,
 # auth, server, eval, guardrail, plugin, artifacts, tools, memory, telemetry, computer-use
-adk-rust = { version = "3.0.0", features = ["standard"] }
+adk-rust = { version = "3.1.0", features = ["standard"] }
 
 # Enterprise — standard + realtime, browser, rag, payments, awp, and autonomy: the
 # harness, its kernel, durable and background runs, approvals and signed audit
-adk-rust = { version = "3.0.0", features = ["enterprise"] }
+adk-rust = { version = "3.1.0", features = ["enterprise"] }
 
 # Autonomy alone — an agent that runs unattended, on any tier
-adk-rust = { version = "3.0.0", features = ["minimal", "anthropic", "autonomy", "cli"] }
+adk-rust = { version = "3.1.0", features = ["minimal", "anthropic", "autonomy", "cli"] }
 
 # Full — enterprise + audio, code, sandbox, code-tools, the AWP website, vision, decision
 # models, and the graph-functional, graph-node-cache, graph-delta, graph-time-travel, and
 # graph-yaml capabilities
-adk-rust = { version = "3.0.0", features = ["full"] }
+adk-rust = { version = "3.1.0", features = ["full"] }
 
 # Gemini Enterprise Agent Platform — every Vertex/EAP integration except realtime
 # transports; composable with any tier. Deploy-time tooling is host-side and not included.
-adk-rust = { version = "3.0.0", features = ["standard", "gemini-agent-platform"] }
+adk-rust = { version = "3.1.0", features = ["standard", "gemini-agent-platform"] }
 
 # gemini-agent-platform + the Vertex AI Live API (pulls in the realtime stack)
-adk-rust = { version = "3.0.0", features = ["standard", "gemini-agent-platform-full"] }
+adk-rust = { version = "3.1.0", features = ["standard", "gemini-agent-platform-full"] }
 
 # Custom selection
-adk-rust = { version = "3.0.0", default-features = false, features = ["agents", "gemini", "runner", "sessions", "tools"] }
+adk-rust = { version = "3.1.0", default-features = false, features = ["agents", "gemini", "runner", "sessions", "tools"] }
 ```
 
 Features outside the tiers, composable with any of them:
@@ -323,6 +323,18 @@ Features outside the tiers, composable with any of them:
 ## Modules
 
 Each enabled crate is re-exported as a module: `agent`, `model`, `tool`, `skill`, `session`, `artifact`, `memory`, `runner`, `server`, `telemetry`, `graph`, `realtime`, `browser`, `eval`, `guardrail`, `auth`, `payment`, `plugin`, `audio`, `rag`, `code`, `sandbox`, `computer_use`, `managed`, `harness`, `kernel`, `surface`, `awp`, `acp`, `website`, `site`, `vision`, `anthropic_client`, `deploy`, and others. `adk_core` is re-exported at the crate root, and `adk_rust::prelude` brings the common types into scope.
+
+## Changes in 3.1
+
+3.1.0 is additive; a 3.0 project compiles unchanged.
+
+- Decision models: `DecisionModel`, typed decision turns, the decision gate, and the `decisions` feature (in `full`) for the Gemini Decisions, System One and logprob backends.
+- A `Receipt` for every metered model call, rate cards for every current-generation model, hierarchical budget ledgers and exactly-once model turns.
+- `RequestOptions`: effort, tool choice, service tier, cache policy, end-user identity and compaction in one provider-neutral form.
+- Realtime: `openai-live` (GPT-Live 1.2), `muse-voice` (Muse Realtime Voice), `gemini-live-interactions` and `realtime-recovery`, each Experimental.
+- Defaults: `gemini-helium` for Gemini, `gpt-6.2-sol` for OpenAI and `gemini-live-1` for Gemini Live.
+
+See [What's new in 3.1](../docs/official_docs/whats-new-3.1.md) and the [changelog](../CHANGELOG.md).
 
 ## Changes in 3.0
 

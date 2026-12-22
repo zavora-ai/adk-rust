@@ -25,10 +25,10 @@ with a confidence. `adk-gemini` provides the client behind the `decisions` featu
 
 ```toml
 # AI Studio
-adk-gemini = { version = "3.0.0", features = ["decisions"] }
+adk-gemini = { version = "3.1.0", features = ["decisions"] }
 
 # AI Studio and Google Cloud
-adk-gemini = { version = "3.0.0", features = ["decisions", "vertex"] }
+adk-gemini = { version = "3.1.0", features = ["decisions", "vertex"] }
 ```
 
 `decisions` implies `interactions`: the shared input takes the Interactions API content blocks
@@ -169,8 +169,8 @@ and the [System One backends](systemone.md), and passes the same conformance sui
 
 ```toml
 [dependencies]
-adk-model = { version = "3.0.0", features = ["gemini-decisions"] }
-adk-core = "3.0.0"
+adk-model = { version = "3.1.0", features = ["gemini-decisions"] }
+adk-core = "3.1.0"
 ```
 
 Through the umbrella crate, the `decisions` feature (in `full`) forwards `gemini-decisions`, and
@@ -178,7 +178,7 @@ the type is `adk_rust::model::GeminiDecisionModel`:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["decisions"] }
+adk-rust = { version = "3.1.0", features = ["decisions"] }
 ```
 
 ```rust

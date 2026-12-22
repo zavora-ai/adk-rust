@@ -23,10 +23,10 @@ Deployment manifest, bundling, and control-plane client for ADK-Rust agents.
 
 ```toml
 [dependencies]
-adk-deploy = "3.0.0"
+adk-deploy = "3.1.0"
 
 # Or, with the Agent Engine (ReasoningEngine) deployment client:
-# adk-deploy = { version = "3.0.0", features = ["gcp"] }
+# adk-deploy = { version = "3.1.0", features = ["gcp"] }
 ```
 
 | Feature | Description |

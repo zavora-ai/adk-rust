@@ -10,7 +10,7 @@ open accounts, add payment methods, change payees or raise a cap.
 
 ```toml
 [dependencies]
-adk-payments = { version = "3.0.0", features = ["wallet"] }
+adk-payments = { version = "3.1.0", features = ["wallet"] }
 ```
 
 Add `ap2` for the AP2 rail: `features = ["wallet", "ap2"]`.
@@ -209,9 +209,9 @@ the same database:
 
 ```toml
 [dependencies]
-adk-core = "3.0.0"
-adk-payments = { version = "3.0.0", features = ["postgres"] }
-adk-session = { version = "3.0.0", features = ["postgres"] }
+adk-core = "3.1.0"
+adk-payments = { version = "3.1.0", features = ["postgres"] }
+adk-session = { version = "3.1.0", features = ["postgres"] }
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```

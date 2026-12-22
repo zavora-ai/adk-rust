@@ -30,7 +30,7 @@ rest, including TLS for PostgreSQL, through Cargo feature unification.
 ```toml
 [dependencies]
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
-adk-graph = { version = "3.0.0", features = ["sqlite"] }
+adk-graph = { version = "3.1.0", features = ["sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

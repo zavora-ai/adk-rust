@@ -19,7 +19,7 @@ digest the action records.
 
 ```toml
 [dependencies]
-adk-vision = { version = "3.0.0", features = ["computer-use"] }
+adk-vision = { version = "3.1.0", features = ["computer-use"] }
 ```
 
 The `computer-use` feature adds `GroundedTarget::target_evidence`; everything else on this page

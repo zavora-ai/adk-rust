@@ -10,7 +10,7 @@ The memory system provides searchable storage that outlives a single session. Se
 
 ```toml
 [dependencies]
-adk-memory = "3.0.0"
+adk-memory = "3.1.0"
 ```
 
 ## Core Concepts

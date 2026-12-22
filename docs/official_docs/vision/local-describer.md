@@ -11,8 +11,8 @@ reaches the egress gate, and the image privacy guardrail does not guard it.
 
 ```toml
 [dependencies]
-adk-vision = { version = "3.0.0", features = ["mistralrs"] }
-adk-mistralrs = "3.0.0"
+adk-vision = { version = "3.1.0", features = ["mistralrs"] }
+adk-mistralrs = "3.1.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -132,8 +132,8 @@ refuses it. The image goes in the message's native `images`, so the model sees i
 
 ```toml
 [dependencies]
-adk-vision = { version = "3.0.0", features = ["cloud"] }
-adk-model = { version = "3.0.0", default-features = false, features = ["ollama"] }
+adk-vision = { version = "3.1.0", features = ["cloud"] }
+adk-model = { version = "3.1.0", default-features = false, features = ["ollama"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

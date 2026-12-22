@@ -177,7 +177,7 @@ leaves the host only through it.
 
 ```toml
 [dependencies]
-adk-kernel = { version = "3.0.0", features = ["proc-baselines"] }
+adk-kernel = { version = "3.1.0", features = ["proc-baselines"] }
 ```
 
 ```rust

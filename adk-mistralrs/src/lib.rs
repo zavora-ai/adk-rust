@@ -5,7 +5,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! adk-mistralrs = "3.0.0"
+//! adk-mistralrs = "3.1.0"
 //! ```
 //!
 //! ## Features

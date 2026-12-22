@@ -44,7 +44,7 @@ Granularity differs by backend; the shape does not:
 
 ```toml
 [dependencies]
-adk-vision = { version = "3.0.0", features = ["ocr", "fetch"] }
+adk-vision = { version = "3.1.0", features = ["ocr", "fetch"] }
 ```
 
 ```rust,ignore
@@ -81,7 +81,7 @@ from the `inference.yml` pinned beside the model.
 
 ```toml
 [dependencies]
-adk-vision = { version = "3.0.0", features = ["ocr-vl", "fetch"] }
+adk-vision = { version = "3.1.0", features = ["ocr-vl", "fetch"] }
 ```
 
 ```rust,ignore
@@ -104,7 +104,7 @@ manifest does not pin, because Candle would load every one it finds.
 
 ```toml
 [dependencies]
-adk-vision = { version = "3.0.0", features = ["nim", "ocr", "guardrail", "fetch"] }
+adk-vision = { version = "3.1.0", features = ["nim", "ocr", "guardrail", "fetch"] }
 ```
 
 The page leaves only through the egress gate; here local PP-OCRv6 finds the personal text

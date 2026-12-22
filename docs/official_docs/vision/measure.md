@@ -8,7 +8,7 @@ for an agent. This page implements the calibration and measurement bullet of spe
 
 ```toml
 [dependencies]
-adk-vision = "3.0.0"
+adk-vision = "3.1.0"
 ```
 
 > **Important:** a measurement is valid only for an object lying in the fiducial's plane, seen

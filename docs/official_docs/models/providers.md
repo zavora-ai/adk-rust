@@ -76,7 +76,7 @@ tier includes Gemini; add the feature of each other provider you use:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["openai", "anthropic", "deepseek", "groq", "muse", "openrouter"] }
+adk-rust = { version = "3.1.0", features = ["openai", "anthropic", "deepseek", "groq", "muse", "openrouter"] }
 anyhow = "1"
 dotenvy = "0.15"
 tokio = { version = "1", features = ["full"] }
@@ -86,10 +86,10 @@ To depend on the clients alone, use `adk-model` with the same feature names:
 
 ```toml
 [dependencies]
-adk-model = { version = "3.0.0", features = ["openai", "anthropic"] }
+adk-model = { version = "3.1.0", features = ["openai", "anthropic"] }
 # Every provider at once: gemini, openai, anthropic, deepseek, ollama, groq,
 # muse, openrouter, opencode, bedrock and azure-ai.
-# adk-model = { version = "3.0.0", features = ["all-providers"] }
+# adk-model = { version = "3.1.0", features = ["all-providers"] }
 ```
 
 Put the keys in `.env` or the environment:
@@ -1409,7 +1409,7 @@ Enable the `muse-responses` feature:
 
 ```toml
 [dependencies]
-adk-model = { version = "3.0.0", features = ["muse-responses"] }
+adk-model = { version = "3.1.0", features = ["muse-responses"] }
 ```
 
 ```rust

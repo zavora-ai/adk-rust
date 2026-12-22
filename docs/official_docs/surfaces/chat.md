@@ -14,7 +14,7 @@ which applies every rule: pairing, what a card carries, what chat may decide, st
 
 ```toml
 [dependencies]
-adk-surface = { version = "3.0.0", features = ["channels"] }
+adk-surface = { version = "3.1.0", features = ["channels"] }
 ```
 
 ## What reaches Telegram
@@ -227,7 +227,7 @@ stranger waits out a rate limit. The cards read as Telegram's do, in the same wo
 
 ```toml
 [dependencies]
-adk-surface = { version = "3.0.0", features = ["slack", "discord", "matrix", "whatsapp", "teams"] }
+adk-surface = { version = "3.1.0", features = ["slack", "discord", "matrix", "whatsapp", "teams"] }
 ```
 
 Each feature implies `channels`. Every adapter is built like Telegram's — `approvals`,

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "adk-agent"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-telemetry",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "adk-core"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "adk-devtools"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-sandbox",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "adk-managed"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-core",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "adk-model"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-telemetry",
@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "adk-runner"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-session",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "adk-rust-macros"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "adk-sandbox"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "adk-session"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "adk-telemetry"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "thiserror",
  "tracing",
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "adk-tool"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-rust-macros",

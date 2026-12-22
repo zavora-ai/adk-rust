@@ -36,9 +36,9 @@ later through the Responses API.
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["openai"] }
-adk-model = { version = "3.0.0", features = ["openai"] }
-adk-tool = "3.0.0"
+adk-rust = { version = "3.1.0", features = ["openai"] }
+adk-model = { version = "3.1.0", features = ["openai"] }
+adk-tool = "3.1.0"
 anyhow = "1"
 dotenvy = "0.15"
 schemars = "1"   # tool parameter schemas
@@ -51,7 +51,7 @@ Or with `adk-model` directly:
 
 ```toml
 [dependencies]
-adk-model = { version = "3.0.0", features = ["openai"] }
+adk-model = { version = "3.1.0", features = ["openai"] }
 ```
 
 > **Note:** the `openai` feature enables the `byot` feature of `async-openai` 0.41, and
@@ -1002,7 +1002,7 @@ chunk with the rest of the response.
 
 ```toml
 [dependencies]
-adk-model = { version = "3.0.0", features = ["openai-ws"] }
+adk-model = { version = "3.1.0", features = ["openai-ws"] }
 anyhow = "1"
 async-openai = { version = "0.41", default-features = false, features = ["rustls", "responses"] }
 futures = "0.3"

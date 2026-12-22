@@ -34,14 +34,14 @@ Agent implementations for ADK-Rust (LLM, Custom, Workflow agents).
 
 ```toml
 [dependencies]
-adk-agent = "3.0.0"
+adk-agent = "3.1.0"
 ```
 
 Or use the umbrella crate, whose default `minimal` tier includes agents:
 
 ```toml
 [dependencies]
-adk-rust = "3.0.0"
+adk-rust = "3.1.0"
 ```
 
 ## Feature Flags

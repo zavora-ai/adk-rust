@@ -24,8 +24,8 @@ Argument types derive their JSON Schema with `schemars`, and every tool receives
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["tools"] }
-adk-tool = "3.0.0"
+adk-rust = { version = "3.1.0", features = ["tools"] }
+adk-tool = "3.1.0"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

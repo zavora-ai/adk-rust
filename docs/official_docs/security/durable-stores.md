@@ -176,7 +176,7 @@ them by implementing a harness and invoking one macro per store:
 
 ```toml
 [dev-dependencies]
-adk-core = { version = "3.0.0", features = ["conformance"] }
+adk-core = { version = "3.1.0", features = ["conformance"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

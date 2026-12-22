@@ -183,7 +183,7 @@ builder with the harness registered:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["harness-kernel"] }
+adk-rust = { version = "3.1.0", features = ["harness-kernel"] }
 ```
 
 ```rust

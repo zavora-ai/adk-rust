@@ -7,6 +7,1493 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-21
+
+### Highlights
+
+- **Decision models.** `DecisionModel` answers a named, bounded question instead of writing
+  prose, on OpenAI Decisions, Gemini Decisions, System One, a logprob backend or any `Llm`.
+  A `DecisionGate` puts one in front of a governed call, and `DecisionNode` and
+  `DecisionAgent` branch a workflow on one. [What's new in
+  3.1](docs/official_docs/whats-new-3.1.md) lists every area the release adds.
+
+- **Receipts and budgets.** Every metered model call leaves a `Receipt` with the model and
+  tier the provider served, its usage and its cost from a rate card that prices every
+  current-generation model. `BudgetLedger` holds a call's worst case before it runs, across
+  a tree of budgets and across processes, and `TurnJournal` keeps a resumed run from paying
+  for a model turn twice.
+
+- **One set of request options.** `RequestOptions` carries effort, tool choice, service
+  tier, cache policy, end-user identity and compaction in a provider-neutral form that the
+  OpenAI, Anthropic, Gemini, DeepSeek, Mistral and Muse clients each map to their own API.
+
+- **Realtime.** GPT-Live 1.2 (`openai-live`), Muse Realtime Voice (`muse-voice`) and Gemini
+  Live Interactions (`gemini-live-interactions`) join `adk-realtime`, each Experimental, with
+  delegation to a full agent run and duration metering; `RecoverySupervisor`
+  (`realtime-recovery`) reconnects a long-lived session and restores its state.
+
+- **Governance.** Effect classes, standing grants and pause per task, resource lanes,
+  tool-declared confirmation, post-condition checks and final policy stops extend the governed
+  tool path; OpenAI's client-executed shell, patch and computer calls run through it.
+
+- **Current-generation defaults.** `gemini-helium` is the Gemini default and `gemini-live-1`
+  the Gemini Live default; the catalog adds GPT-6.3 and 6.2, Mistral 5 and Muse Ember 1.1,
+  and refuses retired IDs before sending.
+
+### Security
+
+- **`serde_json` 1.0.157 is the workspace minimum** — earlier versions carry
+  RUSTSEC-2026-0650, a denial of service when parsing untrusted JSON. The workspace,
+  `adk-plugin` and `awp-types` require `1.0.157`, and every lockfile resolves to it.
+  Rebuild a deployed server whose lockfile resolves `serde_json` below 1.0.157.
+
+- **Tool wrappers forward call intent and resource lanes** (`adk-auth`, `adk-harness`,
+  `adk-kernel`, `adk-vision`, `adk-website`, `adk-graph`): the RBAC and scope wrappers, the
+  harness's tool wrappers, `CrossingTool`, `LocalOnlyTool` and the nurture send forward
+  `Tool::call_intent` and `Tool::resource_lane`, so a hidden argument of a wrapped `IntentTool`
+  is returned unmade and a wrapped desktop tool takes its lane. `GovernedBrowserTool` also
+  forwards its batch group and approval evidence. `SandboxTool`, `BashTool` and
+  `VertexSandboxTool` report `EffectClass::Execute`. A graph node's agent takes its caller's
+  resource lanes.
+
+- **`adk-sandbox` requires Wasmtime 48.0.12** (`wasm` feature): earlier 48.x releases
+  carry RUSTSEC-2026-0633 to RUSTSEC-2026-0643 and RUSTSEC-2026-0646 to
+  RUSTSEC-2026-0648, among them guest-triggered host segfaults and memory corruption,
+  missing Spectre guards on bulk memory operations, and fuel limits a guest can exceed.
+  48.0.12 also fixes three advisories published on 2026-12-17. Rebuild a deployment
+  whose lockfile resolves `wasmtime` below 48.0.12.
+
+### Added
+
+- **Post-condition checks on governed actions** (`adk-core`, `adk-agent`): a tool states what a
+  call should leave with `CallIntent::expecting`, and `LlmAgentBuilder::post_condition` and
+  `CodeActAgentBuilder::post_condition` check it with a `PostCondition` after the call runs.
+  `verify_post_condition` reports a `PostConditionCheck` — met, unmet, or not made (the check
+  failed, ran past `PostCondition::timeout`, 30 s by default, or the kill switch stopped it) —
+  and `PostConditionCheck::unconfirmed` answers a call it does not confirm by whether a repeat is
+  safe: a `ReadOnly` or `Idempotent` call is returned unmade (`{"status": "unmade", "note": ...}`,
+  `ToolResultStatus::Unmade`); a `NonIdempotent` call is answered `outcome_unknown`, never as not
+  done, its action-ledger record is completed as succeeded (unmet) or left begun (not made), and
+  a repeat of it in the same run requires confirmation. An unconfirmed call stops its ordered
+  batch; `CodeActAgent` raises the answer into the script. `DecisionPostCondition` asks a
+  `DecisionModel` about a screenshot from a `ComputerActuator` (`with_timeout` bounds it);
+  `perform_checked` performs a batch of computer actions and stops at the first check that is not
+  met. Spec 3.8 §7.11.
+
+- **Anthropic async tools** (`adk-model`): `AnthropicClient` sends a pending tool result
+  (`PendingToolResult`) as a `tool_result` with `status: "running"` that keeps the tool's own
+  pending answer after the running text, declares the `wait_20261101` tool, and keeps the
+  call's later result final. A `wait` call from the model ends the turn as an opaque item and
+  is answered in the next message. Async tools follow the model's `async_tools` capability row;
+  `with_async_tools(true)` turns them on from the first request and for a model whose row is
+  unknown, `with_async_tools(false)` turns them off. A tool of the caller's named `wait` keeps
+  them off where they follow the row, and fails the first request under
+  `with_async_tools(true)`; on-demand compaction is refused only while an async call has no
+  final result.
+
+- **Anthropic bearer-token credentials** (`adk-model`): `AnthropicClient::with_auth_token`
+  sends `Authorization: Bearer` in place of `x-api-key`; `AnthropicClient::from_env` reads
+  `ANTHROPIC_API_KEY`, then `ANTHROPIC_AUTH_TOKEN`; `with_token_provider` asks an
+  `AnthropicTokenProvider` for a fresh token before every attempt.
+
+- **Anthropic retry hints** (`adk-anthropic`): an error response's `x-should-retry: false`
+  stops a retry and `true` retries any status but a 4xx, and `Anthropic::with_max_retry_after` replaces the fixed
+  60-second limit on the `retry-after` a retry waits for.
+
+- **`Anthropic::with_detailed_errors`** (`adk-anthropic`): returns every HTTP error response
+  as `Error::Api` with its status, `error_type`, message, request ID and `retry_after`. The
+  request ID comes from the `request-id` header, or the body's `request_id` when the header is
+  absent. `is_bad_request`, `is_authentication`, `is_permission`, `is_not_found`, `is_timeout`,
+  `is_rate_limit` and `is_server_error` answer for `Error::Api` by status.
+
+- **Anthropic Files and Skills GA** (`adk-anthropic`): `list_files_page` (`FilePage`, by page
+  token or up to 100 IDs), `get_file_metadata` and `upload_file_with_expiry`
+  (`expires_in_seconds`) return the GA `FileMetadata` with `expires_at`; `create_skill_files`
+  uploads a Skill as multipart `files[]`, and `create_skill_version`, `retrieve_skill`,
+  `list_skills_page`, `list_skill_versions`, `retrieve_skill_version` and
+  `delete_skill_version` return the GA `Skill` and `SkillVersion`.
+
+- **Managed Agents completeness** (`adk-anthropic`, `managed-agents`): `update_agent`,
+  `list_agent_versions`, `update_session`, `list_environments` and `update_environment`;
+  deployments (`create_deployment`, `update_deployment`, `get_deployment`, `list_deployments`,
+  `pause_deployment`, `unpause_deployment`, `archive_deployment`, `run_deployment`) and their
+  runs (`list_deployment_runs`, `get_deployment_run`); the self-hosted work queue
+  (`poll_work`, `ack_work`, `heartbeat_work`, `get_work`) with
+  `ManagedAgentsClient::from_bearer_token` for the environment key.
+  These paths and fields are unverified against the live API; a `WorkItem`'s `secret` is never
+  serialized and its `Debug` output redacts credential-like fields.
+
+- **Raw Anthropic requests** (`adk-anthropic`, `adk-model`): `Anthropic::send_raw`,
+  `stream_raw`, `send_raw_with_headers` and `stream_raw_with_headers` send a
+  `serde_json::Value` Messages body and return the typed `Message` and stream events. Through
+  `AnthropicClient`, a request adapter that adds a field `MessageCreateParams` does not model
+  sends the body through the raw path instead of failing, and an
+  `extensions["anthropic"]["built_in_tools"]` entry `ToolUnionParam` cannot hold is sent as
+  given instead of failing with `model.anthropic.invalid_tool`.
+
+- **Anthropic request options** (`adk-model`, feature `anthropic`): `AnthropicClient` maps
+  `RequestOptions` onto the Messages API — `effort` to `output_config.effort` (`xhigh` and
+  `max` included, clamped or refused per the capability row), `tool_choice` to `none` or `any`,
+  `service_tier` `Priority` to `speed: "fast"` and `Standard` to no `speed`, `cache.ttl` and
+  `cache.breakpoints` to `cache_control`, and `end_user` to `metadata.user_id`. A forced tool
+  choice on the Claude 5 models that return 400 for it, `ToolChoice::Only` with names, and a
+  tier the Messages API does not serve fail before sending; options with no Anthropic field
+  are logged at debug level.
+
+- **Anthropic tool versions** (`adk-anthropic`): `tools::web_search_20260318()`,
+  `tools::web_fetch_20260318()`, `tools::wait_20261101()`, `tools::code_execution_20260521()`
+  and `tools::memory_20250818()` return the JSON definitions of tool versions `ToolUnionParam`
+  does not model, for `send_raw`, `stream_raw` and `adk-model`'s raw path.
+
+- **`gpt-6-cyber` and `gemini-live-duplex-1` in the catalog** (`adk-model`): `gpt-6-cyber`
+  (Daybreak programme, already priced) is an active OpenAI flagship entry, and
+  `gemini-live-duplex-1`, the full-duplex Live Interactions model in v1beta since 2026-12-16,
+  is a preview `gemini-live` entry. The `adk_model::deepseek` module table lists each DeepSeek
+  model once, with thinking on by default for both.
+
+- **Accessibility targets and batches for computer actuators** (`adk-core`, `adk-computer-use`,
+  `adk-vision`): `ComputerAction` gains `DragPath`, `ScrollBy`, `ExtraButton`, `MoveWith` and
+  `ClickTarget`, which clicks a `ScreenTarget`: an accessibility `Element { reference }`, a
+  `Text { label }`, or a `Point`. `ComputerActuator` gains `supports_target` and
+  `perform_batch`, which performs in order and stops at the first failure (`BatchActuation`);
+  the default `supports` withholds the new kinds until an actuator performs them.
+  `McpComputerActuator` performs paths with `mouse_drag`, modified moves with `mouse_move`, and
+  targeted clicks with `click` (a point, or the ref of an `observe` call) or `click_text`.
+  `FittedActuator` scales the new actions' points back to the full screenshot.
+  `computer_actuator_conformance_tests!` (feature `conformance`) checks an actuator over a test
+  environment.
+
+- **Hierarchical budgets across processes** (`adk-core`): `BudgetLedger` holds a call's worst
+  case (`worst_case_micro_usd`, retries included) against every ceiling on a programme → batch →
+  slot `BudgetPath`, with lifetime, day and month windows in an IANA time zone. Claims are
+  create-only, so a replayed slot returns its first hold and is never charged twice;
+  `Charge::Uncertain` keeps a hold past its time to live until `reconcile` matches the holds to a
+  provider `Statement` by request ID or claim and reports unexplained micro-dollars.
+  `InMemoryBudgetLedger`, `SpendMirroredBudgetLedger` (every hold also held in a `SpendLedger`)
+  and `budget_ledger_conformance_tests!` ship with it.
+
+- **Advisory decision gate on the governed path** (`adk-core`, `adk-agent`): `DecisionGate`
+  asks about each tool call the policy and the tool guardrails allow, and its `GateAdvice` can
+  turn `Allow` into `RequireApproval`, never the reverse. `DecisionModelGate` asks any
+  `DecisionModel` its `GateRule`s — a question and the outcomes whose probability, at or above
+  the caller's threshold, hold the call; a refused, unsure, unavailable or missing answer, a
+  blocked request and a gate error hold it too. `LlmAgentBuilder::decision_gate`,
+  `CodeActAgentBuilder::decision_gate` and `ToolGate::with_decision_gate` attach one. A held
+  call is audited with `policy_ref` `decision_gate`, is never decided by the run's
+  `ToolReviewer`, and resumes on the decision recorded for it.
+
+- **Decision models** (`adk-core`): the `DecisionModel` trait answers named, bounded questions
+  about a state — `Binary`, `Choice` and `Score` questions, or a provider's own kind, over
+  `Part`s — with one probability vector per question in request order, a `Confidence` that
+  names its kind, a `Readout` provenance (`Native`, `LogprobReadout`, `Recalibrated`,
+  `Sampled`, `Prompted`) and a `Receipt`. A whole-request block is
+  `DecisionOutcome::Blocked`; a single refusal is `AnswerStatus::Refused`, beside `Unsure` and
+  `Unavailable`. `DecisionProfile::check` refuses a request before it is sent, with
+  `decision.invalid_request` or `decision.profile` naming the first limit it breaks;
+  `Answer::choice`, `Answer::score` and `normalize_probabilities` normalise weights to sum to 1
+  within `PROBABILITY_TOLERANCE`; `DecisionRequest::input_digest` is the receipt's input
+  digest. The `conformance` feature adds `decision_model_conformance_tests!` and
+  `DecisionModelHarness`, the suite every backend passes.
+
+- **Typed decision turns with validator-driven repair** (`adk-core`): `DecisionTurn<T>` asks
+  any `Llm` for one structured value of `T` matching a JSON Schema — `schemars::schema_for!(T)`
+  or one written by hand — with images in as `Part::InlineData`, no tools and no forced
+  `tool_choice`. A reply that does not deserialize, or that the caller's validator rejects, is
+  repaired with the validator's message at most `with_repair_budget` times. The result is a
+  `Receipted<T>` carrying one `Receipt` per call, the repairs made and whether it was replayed;
+  `DecisionTurn::input_digest` identifies the turn's input before any call.
+
+- **Effect classes in core** (`adk-core`, `adk-tool`): `adk_core::EffectClass` names what a
+  tool does to the world, ordered by gravity, and adds `execute` and `system_change` to the
+  kernel's eight classes. `Tool::effect_class()` defaults to `read` for a read-only tool and
+  `other` for every other; MCP tools map `destructiveHint: true` to `delete`, the
+  code-execution tools (`adk-tool`'s `code` presets and `adk-code`'s `CodeTool`) report
+  `execute`, driver and screen-action tools report their manifest's class, and every tool
+  wrapper forwards its inner tool's class. `PolicyCall` gains `effect_class` and
+  `declared_effect`; `effective_effect()` takes the graver of the two, so a model's declared
+  effect only raises a call's class, and `has_effect(class)` matches a category on either. A
+  call with a declared class is put to the policy and the decision gate with and without it, and
+  the stricter answer stands, so a declaration never moves a call out of a held category.
+
+- **Configuration changes, opaque provider items and pending tool results in history**
+  (`adk-core`): `ConfigChange` records a mid-conversation change to the tools
+  (`ToolSetChange`), the effort or the output format; `OpaqueItem` keeps a provider item the
+  framework does not model and replays it unchanged; `PendingToolResult` is an async tool
+  call's immediate answer, and `complete` builds the late result under the same call ID. Each
+  builds its history part with `to_part` and reads it back with `from_part`.
+  `history::retain_replayable` leaves an opaque item out of every request to another provider.
+
+- **Policy verdicts, returned-unmade calls and approval windows** (`adk-core`, `adk-agent`,
+  `adk-realtime`, `adk-tool`): `ToolPolicy::evaluate_verdict` returns a `PolicyVerdict` —
+  `Allow`, `Deny`, `RequireApproval` with an `expires_at` window and an `anchor`, `ReturnUnmade`
+  with a note the model reads as the call's result, and `NotNow`, which the governed path asks
+  again after `retry_after` without a model call (`NOT_NOW_RETRIES`, `NOT_NOW_WAIT_LIMIT`). Its
+  default converts `evaluate_call`'s decision, so existing policies decide as before.
+  `authorize_tool_call_outcome` returns every outcome as a `ToolGateOutcome`;
+  `authorize_tool_call` keeps its signature and refuses a call returned unmade or not made now.
+  An approval at or after the window's close is a denial, a handler that has not answered when it
+  closes declines the call, and `ToolGate::with_clock` reads the time from a `ManualClock`. The
+  window is fixed when a call is first held: `LlmAgent` records it in the held response
+  (`confirmation_pending_response_until`, read back with `held_call_window`) and `CodeActAgent`
+  beside its checkpoint, and `CallFacts::with_held_window` passes it on resume, where a later
+  evaluation can close the window earlier but never extend it.
+  `LlmAgent`, `CodeActAgent` and the realtime runners pass each call's `CallFacts`: the tool's
+  `effect_class` and `Tool::call_intent`, so `PolicyCall` and `GateCall` now carry the effect
+  class and the declared effect, and an `IntentTool` call that sets a hidden argument is returned
+  unmade before the policy is asked. A call returned unmade is answered with the new
+  `ToolResultStatus::Unmade`. Spec 3.8 §7.11.
+
+- **Prompted decision model and `Decider` on any decision backend** (`adk-core`):
+  `PromptedDecisionModel` answers `DecisionRequest`s with any `Llm`, one schema-constrained
+  call per question, putting all probability on the option the model names, with its stated
+  confidence as `ConfidenceKind::Prompted`, `Readout::Prompted`, and a receipt that adds up the
+  calls; it passes `decision_model_conformance_tests!`. `Decider` now asks its choice through
+  it, sending the same request as before, and `Decider::with_decision_model` sends the choice
+  to any `DecisionModel`. `NamedAnswer::rationale` (`with_rationale`) carries a model's reason.
+
+- **Provider-neutral request options** (`adk-core`): `RequestOptions`, carried in
+  `GenerateContentConfig::extensions["adk"]`, names the controls current models share once
+  for every provider — an `EffortLevel` from `none` to `max` with an `EffortPolicy` that clamps
+  or refuses, `ToolChoice`, `ServiceTier`, a `CachePolicy` with `CacheTtl`, breakpoints and
+  diagnostics, an `EndUser` (`EndUser::hashed` derives it from a salted SHA-256 of the user
+  ID; `EndUserIdentity::hashed_session_user(salt)` fills it from a session's user ID), a
+  `CompactionPolicy`, and a per-request `model`. `apply` and `apply_to_request` write
+  the options, `from_config` and `from_request` read them back, and an entry that does not
+  parse fails with `request_options.invalid`. A client that reads no options (OpenAI Chat
+  Completions and the compatible presets other than Mistral, Groq, Ollama, Bedrock, Azure AI
+  Inference and OpenRouter) logs the controls a request set, and every provider client the
+  `model` override it ignores, at debug level.
+
+- **Standing grants and pause per task** (`adk-core`, `adk-runner`): a run names its task with
+  `RunConfigBuilder::task` (`RunConfig::task`, `TASK_METADATA_KEY`). A `StandingGrant` approves
+  one effect class within one task until it lapses: `record_standing_grant` audits and stores it,
+  `ApprovalStore::grant_standing` and `standing_grant_for` keep it (`InMemoryApprovalStore`
+  implements both; the defaults hold none), and the governed path answers a policy's hold of a
+  call whose tool's own class is exactly that class in that task — never a call declared graver
+  than its tool, a `financial`, `publish_public` or `other` call (no grant of those classes is
+  accepted), one a person asked for, one the agent's confirmation policy sends to a person, one
+  the decision gate holds, or one whose class is unknown. `GovernanceControl::pause_task` and
+  `resume_task` hold a task's runs at their next tool call — at the governed path, and again
+  after an approval or lane wait (`wait_while_task_paused`; a call naming a lane releases it while
+  paused) — while other tasks proceed; a freeze still ends them. `GovernanceScope::Task` keys a task's state, and a mirrored control reads a
+  frozen task state as a pause. Spec 3.8 §7.11.
+
+- **Exactly-once model turns** (`adk-core`): `TurnJournal` records a model turn under a
+  `TurnKey` — scope, turn name and input digest — with create-only claims, so of concurrent runs
+  exactly one makes the turn. `DecisionTurn::with_journal` claims before the first call, records
+  the value or a final failure (refusal, truncation, rejection, policy stop) after, and answers a
+  recorded turn with `replayed: true` and no provider call; other input, a turn in flight and a
+  turn with an unknown outcome fail with `decision_turn.digest_mismatch`, `decision_turn.in_flight`
+  and `decision_turn.uncertain` instead of being sent again. `InMemoryTurnJournal` and
+  `turn_journal_conformance_tests!` ship with it.
+
+- **Decision thresholds and calibration runs** (`adk-core`, `adk-eval`): `ThresholdStore` keeps
+  the caller's thresholds under a `ThresholdKey` of provider, model version, question
+  fingerprint and batch fingerprint (SHA-256 over the ordered question fingerprints), so a
+  threshold tuned on one batch shape never applies to another. `ThresholdedDecisionModel` and
+  `apply_thresholds` turn answers below their stored threshold into `AnswerStatus::Unsure`; an
+  answer with no stored threshold stays answered, and a threshold applies only to the
+  confidence kind and readout it was tuned on. `adk_eval::CalibrationRun` sends labelled
+  examples to a `DecisionModel`, reports a reliability curve per question and chooses the lowest
+  confidence that reaches a target accuracy; `CalibrationReport::write` stores the thresholds.
+
+- **Model reviewer and judges on any decision model** (`adk-core`, `adk-eval`):
+  `ModelApprover::with_decision_model` asks the review verdict of a `DecisionModel` as a
+  `deny`/`escalate`/`approve` score question; an approval or denial needs both the level's
+  probability and the answer's confidence at `min_confidence`, and anything else escalates.
+  `LlmJudge::with_decision_model` and `StructuredJudge::with_decision_model` ask each judgement
+  as a score question, scored as the probability-weighted mean of its levels, with what is
+  judged sent as untrusted state; `Evaluator::set_judge` puts such a judge in an evaluator. The
+  prompted path stays the default for all three.
+
+- **`DecisionNode` and `DecisionAgent` on any decision model** (`adk-graph`, `adk-agent`):
+  `DecisionNode::decision_model` and `DecisionAgentBuilder::decision_model` take an
+  `Arc<dyn DecisionModel>`. The route is the answer's most probable option, held to
+  `min_confidence` by the answer's confidence, and the decision record gains `readout` and
+  `confidence_kind` beside the choice. The prompted decision stays the default and keeps its
+  record unchanged.
+
+- **DeepSeek discovery and balance** (`adk-model`, feature `deepseek`):
+  `DeepSeekClient::list_models` reads `GET /models` into `DeepSeekModelInfo` (limits,
+  modalities, effort levels, Anthropic Messages capabilities) and `DeepSeekClient::balance`
+  reads `GET /user/balance`. A catalog drift test checks the catalog against a recorded
+  `/models` answer, and the context windows of `deepseek-flash` and `deepseek-v4-pro` are
+  1,048,576 tokens, as `/models` reports. The DeepSeek documentation adds a computer-use
+  recipe over the `dsh_cua` MCP server, and the Ollama guide lists the current DeepSeek tags.
+
+- **DeepSeek effort on its own scale** (`adk-model`): `DeepSeekEffort` (`None`, `Low`,
+  `High`, `Max`) and `DeepSeekClient::with_effort` set every call's reasoning effort, with
+  `None` turning thinking off. `DeepSeekClient` reads a request's
+  `adk_core::RequestOptions::effort` over `GenerateContentConfig::effort`, sends `minimal`,
+  `medium` and `xhigh` as the API aliases them, and refuses them before sending with
+  `model.deepseek.effort_unsupported` under `EffortPolicy::Refuse`.
+
+- **DeepSeek Files API** (`adk-model`, feature `deepseek`): `DeepSeekFiles` uploads (with
+  `DeepSeekFilePurpose` and an optional lifetime of one hour to thirty days), lists, retrieves
+  and deletes files. A `Part::FileData` whose `file_uri` is a file ID is sent as a `file` part:
+  an image as `{"file": {"file_id": …}}`, a document as `{"file_id": …}`.
+
+- **DeepSeek hosted web tools** (`adk-model`, feature `deepseek`; `adk-tool`; `adk-core`):
+  `adk_tool::DeepSeekHostedWebTool::web_search()` and `::read_url()` declare
+  `deepseek_web_search` and `deepseek_read_url` to `DeepSeekClient` on `deepseek-flash`. A
+  response's `server_tool_calls` is kept as an `OpaqueItem` and sent back unchanged, each
+  `signature` included; `url_citation` annotations become `citation_metadata`, and
+  `usage.server_tool_use` becomes `builtin_tool_uses`. A hosted tool declared twice, declared
+  with an option, named by `tool_choice`, or sent to another model is refused before sending.
+  `NativeWebSearchTool::DeepSeekHostedWebSearch` names the hosted search.
+
+- **DeepSeek safety check, end user, tool choice and title** (`adk-model`, feature
+  `deepseek`): `DeepSeekClient::with_safety_check(DeepSeekSafety)` sends `safety_check`, and a
+  blocked reply finishes with `FinishReason::Safety` and its `refusal` text in
+  `LlmResponse::error_message`; `RequestOptions::end_user` becomes `user_id` (1 to 512 ASCII
+  bytes); `RequestOptions::tool_choice` becomes `tool_choice`, refused before sending with
+  `model.deepseek.tool_choice_in_thinking_mode` when it forces a tool while thinking is on;
+  `extensions["deepseek"]["title"]` asks for a conversation title, returned in
+  `provider_metadata["deepseek"]["title"]`.
+
+- **The developer panel shows a model call's request and response** (`adk-surface`): the
+  inspector reads a model step's request — system prompt, messages, tool calls and results,
+  tools offered, settings — and its response with the model's thinking, in full, readable or
+  raw, with copy, and a tool step's arguments and result together. It says when a payload was
+  not recorded or was cut, and which setting records it.
+
+- **`web::home_with(HomeOptions::new().inspect_only())`** (`adk-surface`): serves the web home
+  as the developer panel alone, with the roster's sessions to move between and no control that
+  acts, for a server that shows runs it does not steer.
+
+- **Spans name their parent** (`adk-telemetry`): `AdkSpanLayer` records `parent_span_id`, the
+  nearest ancestor the sink keeps, so the developer panel nests concurrent agents' spans by
+  parent. `SpanSink::keeps` says which spans a sink keeps; it defaults to every span.
+
+- **A failed or refused model call records its error** (`adk-agent`): `call_llm` carries
+  `error.type` with the error's code, such as `spend.limit_exceeded`, and `gen_ai.agent.name`.
+
+- **Judge questions can be calibrated** (`adk-eval`): `LlmJudge::semantic_match_request`,
+  `rubric_request`, `safety_request` and `hallucination_request`, and
+  `StructuredJudge::judge_request` and `rubric_request`, return the decision request each
+  judgement sends, so `CalibrationRun` tunes thresholds for the judges' own questions. A judge on
+  a decision model refuses a rubric level or scale point scored outside 0.0..=1.0 with
+  `EvalError::ConfigError` before any call.
+
+- **Calibration runs keep the answers they paid for** (`adk-eval`): `CalibrationRun::run` checks
+  every label before the first request, lists an example whose request fails in
+  `CalibrationReport::failed` (`FailedExample`) and goes on; a budget, spend-cap or kill-switch
+  refusal still ends the run. A boolean label names a boolean choice option.
+
+- **Gemini Decisions client** (`adk-gemini`, `decisions` feature): `Gemini::create_decision` asks
+  up to 1,000 keyed `noul`, choice and score questions about one multimodal input on AI Studio
+  (`POST /v1beta/decisions`) and, with `vertex`, on Google Cloud in the `global`, `us` and `eu`
+  locations, with Priority PayGo, `X-Goog-User-Project` and the API version as
+  `DecisionOptions`. `CreateDecisionRequest::builder()` refuses a request outside the documented
+  limits before sending it, and a blocked request — AI Studio's HTTP 400 with a string
+  `error.code` or Google Cloud's HTTP 200 with `prompt_feedback` — returns a response whose
+  `block()` is set. The Google Cloud path is Experimental while the API is in Preview.
+
+- **Gemini Helium in the catalog** (`adk-model`, `adk-gemini`): `gemini-helium` has a catalog
+  row, a standard price ($1.50 / $7.50, $0.075 cached), a rate card (priority 1.8×, flex and
+  batch 0.5×), a 1,048,576-token context and 65,536 output tokens, and a capability row
+  (`minimal` to `xhigh`, `high` by default; no explicit cache; `top_k` refused and in-range
+  `temperature` and `top_p` ignored). `gemini-4-hydrogen` stays active, with `gemini-helium` as
+  its named successor. `adk_gemini::Model::gemini_helium()` and `GeminiPricing::GEMINI_HELIUM`
+  are new, and the Interactions API transport accepts `gemini-helium` as a model target.
+
+- **Gemini request options** (`adk-model`, feature `gemini`): `GeminiModel` reads
+  `RequestOptions`. `effort` becomes the thinking level in place of
+  `GenerateContentConfig::effort`, clamped to the model's capability row or refused with
+  `model.gemini.effort_unsupported` under `EffortPolicy::Refuse`; `tool_choice` becomes the
+  function-calling mode, with an empty `Only` as `NONE` and `Only` with names refused
+  (`model.gemini.tool_choice_unsupported`), since `ANY` would force a call on every turn. On
+  the Interactions transport, `tool_choice` becomes `generation_config.tool_choice` and
+  `service_tier` the interaction's `service_tier` (`standard`, `flex`, `priority`); the
+  `generateContent` transport sends no tier and refuses any but `auto` and `standard`
+  (`model.gemini.service_tier_unsupported`).
+
+- **Mistral 5, Small 4 and Large 4 IDs in the catalog** (`adk-model`): `mistral-5-flash` and
+  `mistral-5-nano` (Public Preview since 2026-12-17, with their `-5-0-` IDs) are priced at
+  $0.21 / $0.60 and $0.105 / $0.30 per million tokens with a 1M context, so a cost cap admits
+  them; `mistral-small-2603` and `mistral-large-4-0` gain catalog rows and the `mistral-large`
+  alias is priced at the Large 4 rate. The GLM and DeepSeek models Mistral hosts are priced at
+  Mistral's rates. A Mistral rate card prices Priority Tier at 1.75×, batch at 0.5× and regional
+  inference at 1.1×.
+
+- **Mistral request options** (`adk-model`, feature `openai`): through
+  `OpenAICompatibleConfig::mistral`, a request's effort reaches Mistral Small 4 and Medium 3.5
+  as well as Large 4, checked against their capability rows under the request's
+  `EffortPolicy`; `ServiceTier::Auto`, `Standard` and `Priority` become `service_tier`
+  (`auto`, `standard_only`, `priority`) and other tiers fail with
+  `model.mistral.service_tier_unsupported`; `CachePolicy::key` becomes `prompt_cache_key`; and
+  the tier Mistral reports in `usage.service_tier` is the response's `ProviderEcho`, so the
+  receipt and the price follow the tier served.
+
+- **Receipts for every metered model call** (`adk-core`, `adk-runner`): `Receipt` records
+  the requested and served model, the tier served, usage by modality (`ModalityUsage`:
+  text, image, audio and video input, text and audio output, reasoning, cache reads, short
+  and long cache writes), cost in micro-USD, the provider request id, the prompt-cache
+  diagnostics a request asked for (`cache_diagnostics`), a SHA-256 digest of the canonical
+  request with its media, and the acting agent. `ModelCallScope` attaches it
+  to the turn-complete response at `provider_metadata["adk"]["receipt"]` and stores it in
+  each `ReceiptSink` — set with `Runner::builder().receipt_sink`,
+  `RunConfig::builder().receipt_sink` or `ModelCallScope::with_receipt_sink`;
+  `InMemoryReceiptSink` keeps them in memory. Model clients report the provider's echo
+  (served model, tier, request id, cache diagnostics) with `ProviderEcho`: OpenAI Responses
+  and Chat Completions, the OpenAI-compatible presets, Mistral, Anthropic, Gemini
+  (`generateContent` and Interactions), DeepSeek, Muse and Groq record the response or
+  message id as the request id, and OpenAI (`service_tier`), Mistral (`usage.service_tier`)
+  and Anthropic (`usage.speed`) the tier served.
+
+- **Model capability rows** (`adk-model`): `catalog::capabilities(provider, model)` returns a
+  `ModelCapabilities` row for current OpenAI, Anthropic, Gemini, DeepSeek, Muse and Mistral
+  models — the `EffortLevel`s the model accepts and its default, the `RequestParameter`s it
+  refuses or ignores, its `ServiceTier`s, `CapabilitySupport` for async tools, persistent
+  reasoning, configuration changes and compaction, and its context and output limits from the
+  pricing catalog. `catalog::validate_effort` sends the nearest accepted level under
+  `EffortPolicy::Clamp` and refuses under `EffortPolicy::Refuse` with
+  `model.<provider>.effort_unsupported`. The Mistral Large 4 effort check reads its model IDs
+  and levels from the table.
+
+- **The model catalog lists GPT-6.3/6.2, GPT-Live and the Decisions models** (`adk-model`):
+  `gpt-6.3-astra`, `gpt-6.2-astra` and `gpt-6.2-sol` under `openai`; new providers
+  `openai-live` (`gpt-live-1.2`, `gpt-live-1.1`), `openai-decisions` (`gpt-6-luna`) and
+  `gemini-decisions` (`gemini-decision-2`, `gemini-decision-1`), with the constants
+  `OPENAI_LIVE_DEFAULT`, `OPENAI_DECISION_DEFAULT` and `GEMINI_DECISION_DEFAULT`; and
+  `gemini-live-1`, `gemini-4-live` and `gpt-realtime-2.1-mini`. The pricing catalog adds a
+  session card for `gpt-live-1.2` ($0.05 per active minute, $0.02 per standby minute).
+
+- **Gemini Decisions as a `DecisionModel`** (`adk-model`, feature `gemini-decisions`, which
+  implies `gemini`): `GeminiDecisionModel` implements `DecisionModel` over the `adk-gemini`
+  Decisions client on AI Studio, or on Google Cloud through `from_google_cloud_client` (an
+  Experimental path while the API is in Preview) — up to 1,000 `noul`, `choice` and `score`
+  questions about text, images, audio, video and documents, answered with `Readout::Native`
+  probabilities in request order; Decision 2 score confidences are `SpreadAware`. Both block
+  shapes (AI Studio's HTTP 400 with a string code, Google Cloud's `prompt_feedback`) are
+  `DecisionOutcome::Blocked` with every question refused. Request instructions open every
+  question; question names that are not valid keys are sent by position. The receipt carries
+  usage by modality and the cost from the `gemini-decisions` rate card, with the priority and
+  `us`/`eu` regional rates on Google Cloud; calls are metered under the current
+  `ModelCallScope`. The backend passes the decision-model conformance suite against recorded
+  responses.
+
+- **Audio and video input in the capability rows** (`adk-model`): `ModelCapabilities` gains
+  `audio_input` and `video_input`, `Supported` on `gpt-6.3-astra` and `Unsupported` on the
+  other GPT-6 models. `OpenAIResponsesClient` refuses an audio or video part before sending
+  to a model whose row says `Unsupported`, with `model.openai_responses.audio_input_unsupported`
+  or `model.openai_responses.video_input_unsupported`.
+
+- **OpenAI Decisions** (`adk-model`, feature `openai`): `OpenAIDecisionModel` implements
+  `DecisionModel` over `POST /v1/decisions` on `gpt-6-luna` — up to 400 `predicate`, `choice`
+  and `score` questions about text and images, with 255 options and 10 levels, answered with
+  `Readout::Native` probabilities in request order. A refused question is
+  `AnswerStatus::Refused` and leaves the others answered. `cache_key` and `end_user` map to
+  `prompt_cache_key` and `safety_identifier`; `extensions["openai"]` and
+  `["openai-decisions"]` merge into the body and win. The receipt carries the served model,
+  the `x-request-id`, usage with cache reads and writes, and the cost from the
+  `openai-decisions` rate card; calls are metered under the current `ModelCallScope`, and a
+  billed response that cannot be read fails with its usage attached. The backend passes the
+  decision-model conformance suite against recorded responses.
+
+- **Rate cards price every current-generation model** (`adk-model`): `pricing::RateCard`
+  prices service tiers keyed by the tier the provider reports serving, cache writes by TTL,
+  long-context bands, background-window discounts, regional uplifts and per-minute session
+  time. The standard catalog adds `gpt-6.3-astra`, `gpt-6.2-astra` and `gpt-6.2-sol`, and
+  cards for the GPT-6 family (Fast 2×, Ultrafast 3× then 6× from 2027-03-01, Flex and Batch
+  0.5×, background `2h` and `8h`), `gpt-6-luna` on `openai-decisions` and
+  `gemini-decision-1`/`-2` (input only), `gpt-live-1.1` and `gpt-live-1` ($0.05 per active
+  minute, $0.02 per standby minute), Gemini 4 (priority 1.8×, flex and batch 0.5×, cache
+  writes from 2027-01-12) and Claude 5 (fast mode 2×, batches 0.5×), so cost caps admit these
+  models. `PricingCatalog::cost_usd_with`, `rate_card` and `receipt_cost_micro_usd` are new.
+
+- **Role constants in the model catalog** (`adk-model`): `GEMINI_FLAGSHIP`
+  (`gemini-4-carbon`), `GEMINI_ECONOMY` (`gemini-3.5-flash-lite`), `OPENAI_FLAGSHIP`
+  (`gpt-6.3-astra`), `OPENAI_FAST` (`gpt-6.1-terra`), `OPENAI_ECONOMY` (`gpt-6-luna`),
+  `ANTHROPIC_FLAGSHIP` (`claude-fable-5-2`), `ANTHROPIC_REASONING` (`claude-opus-5-5`) and
+  `ANTHROPIC_ECONOMY` (`claude-haiku-5-5`) name the other picks beside each provider's
+  `*_DEFAULT`. Each names an active, priced catalog row.
+
+- **Decision routing** (`adk-model`): `RoutedLlm` holds one client per route and sends each
+  request to the route a `DecisionRouter` chooses — one choice question about the latest user
+  text, answered by any `DecisionModel`. An `Unsure` answer, or one below
+  `with_min_confidence`, escalates to the next route; no answer takes the no-answer route, the
+  most capable by default (`no_answer_route`); a route that fails before its first response
+  hands the request on under the `FallbackTrigger` rules (`escalate_on`, `never_escalate_on`).
+  The router remembers recent choices, so a tool loop pays for one decision.
+  `RequestOptions::model` names a route, by route name or by the model of one route, for one
+  request and skips the decision. A policy stop from a route or from
+  the decision model is returned and never reaches another route. Every complete response
+  carries `provider_metadata["routed"]` with the route, model, reason and confidence.
+
+- **System One, vLLM and logprob decision backends** (`adk-model`, feature `systemone`):
+  `SystemOneDecisionModel` implements `DecisionModel` over System One servers
+  (`POST /v1/systemone`: state, positional images, questions keyed by name, `box` questions as
+  extensions) and vLLM's text-only `POST /v1/decisions`, where a `refusal` answer is
+  `AnswerStatus::Refused` and HTTP 501 leaves every question `Unavailable`; confidences are
+  normalised entropy. `LogprobDecisionModel` reads answers from the first token's
+  `top_logprobs` over any OpenAI-compatible chat endpoint, one call per question, as a softmax
+  over the option labels (`LabelStyle::Letters` or `Names`, `Readout::LogprobReadout`), and
+  refuses labels that cannot be told apart by their first character with
+  `model.logprob.label_tokens` before sending; its confidence is provider-defined, the top
+  label's share times the label mass. All three pass the decision-model conformance
+  suite and are metered with receipts.
+
+- **Muse built-in tools are metered** (`adk-model`): web search at $2.50 per 1,000 queries, and
+  `code_interpreter` at $0 until Meta's pilot ends at 23:59 UTC on 2027-01-15, recorded with
+  `PricingCatalog::with_builtin_tool_fee_until` and read back with `builtin_tool_fee_ends`. A
+  spend hold counts `max_tool_calls` from `extensions["muse"]`, and a client-executed built-in
+  tool (computer use) no longer leaves a call unbounded.
+  `ModelCapabilities` gains `web_search`, `code_execution` and `computer_use`, which the Muse
+  rows mark as supported on Responses.
+
+- **Muse realtime transcription options** (`adk-model`, feature `muse-realtime`):
+  `AsrEncoding::OggOpus`, `RealtimeAsrOptions::with_partial_mode` (`AsrPartialMode`),
+  `with_speaker_label_emission` (`AsrSpeakerLabelEmission`) and `with_audio_progress`.
+
+- **Muse Ember 1.1, Image 2, Video 2 and Realtime Voice in the catalog** (`adk-model`):
+  `muse-ember-1.1` is priced at $0.07 / $0.35 per million tokens ($0.002 cached) with a
+  524,288-token output limit and is the new `MUSE_ECONOMY` constant; `muse-image-2.0` is priced
+  at $0.01 per image, `muse-video-2.0` (`MUSE_VIDEO_DEFAULT`) at $0.08 per second of video, and
+  `muse-realtime-voice-1.0` (`MUSE_REALTIME_DEFAULT`) at $0.02 per session minute, so a cost cap
+  admits them.
+
+- **Muse Image 2 requests and the Video 2 client** (`adk-model`): `MuseImagesClient::generate_image`
+  and `edit_images` take an `ImageRequest` with an exact size, `output_format`, up to ten input
+  images sent as JSON `images` (`MuseMediaReference`), `n` up to 10 and `safety_identifier`, and
+  return an `ImageResult` with the served format and size. `MuseVideosClient` creates, polls,
+  waits for and downloads `muse-video-2.0` videos from a `VideoRequest` (reference images,
+  videos and audio, duration, ratio, moderation, `safety_identifier`), metered at $0.08 per
+  requested second and per second of reference video: `with_reference_video_seconds` declares
+  their length, a reference to a generated video holds 30 seconds, and a reference video by URL
+  or file ID of undeclared length is refused under a cost cap. A creation sent and its answer
+  lost commits the hold with its receipt. A content-policy block (`block_reasons`) is
+  `model.policy_stop` and is never retried. Requests outside the documented limits are refused
+  before sending.
+
+- **Muse request options** (`adk-model`, feature `muse`): `RequestOptions::end_user` is sent as
+  `safety_identifier` (at most 64 characters, refused before sending otherwise) and
+  `RequestOptions::cache` as `prompt_cache_key` and `prompt_cache_retention`, on Chat
+  Completions and Responses. Responses mode (`muse-responses`) forwards `prompt_cache_key`,
+  `prompt_cache_retention`, `max_tool_calls`, `parallel_tool_calls` and `safety_identifier`
+  from `extensions["muse"]`, and `MuseConfig::ember_1_1` selects `muse-ember-1.1`. A
+  `RequestOptions::tool_choice` other than `Auto` fails with `model.unsupported_config` before
+  sending.
+
+- **Responses `parallel_tool_calls`** (`adk-model`, feature `openai`): `OpenAIResponsesClient`
+  sends `parallel_tool_calls` from `extensions["openai"]`.
+
+- **OpenAI async tools** (`adk-core`, `adk-model`, `adk-agent`, `adk-runner`): on a model whose
+  capability row offers async tools (GPT-6 Astra and later), a long-running tool is declared
+  `async: true`. A call whose answer says it is still running —
+  `PendingToolResult::running_answer(handle)`, `{"status": "pending", "handle": ...}` — is
+  recorded as an `adk_core::PendingToolResult` while the turn goes on; any other answer of a
+  long-running tool is final, as in 3.0. A run leaves at most
+  `LlmAgentBuilder::max_pending_tool_calls` calls pending (`DEFAULT_MAX_PENDING_TOOL_CALLS`, 4).
+  `Runner::deliver_tool_result` delivers the late result on the original `call_id`: it claims the
+  session in one step (`SessionActivity::try_enter`), so of two concurrent deliveries exactly one
+  goes on and none starts while a turn runs (`DELIVER_SESSION_BUSY_CODE`); the issuing agent's
+  `Agent::screen_late_tool_result` (`LlmAgent`'s tool guardrails) screens the result; the agent
+  that made the call runs on it (`DELIVER_NO_AGENT_CODE` when it is gone); and the result takes
+  the pending answer's place in every later turn. Other models receive the tool, its pending
+  answer while it runs, and the result afterwards.
+
+- **Audio input on `OpenAIResponsesClient`** (`adk-model`): audio parts in user messages and
+  in tool results become `input_audio` blocks — a data URL of inline bytes or a Files API ID,
+  with the format from the MIME type (`audio/pcm;rate=16000` for PCM). Other formats, audio
+  URLs, audio in model turns, data URLs over 50 MiB and more than 64 MiB of audio in one
+  request are refused before sending. Inline PCM and WAV audio is counted in
+  `UsageMetadata::audio_input_token_count` at the rate card's 1,200 tokens a minute, so
+  receipts report it as `input_audio`.
+
+- **Client-executed OpenAI calls on the governed path** (`adk-model`, `adk-agent`): a
+  `shell_call`, `apply_patch_call`, `computer_call`, `custom_tool_call`, client
+  `tool_search_call` or `mcp_approval_request` becomes a function call to the declared tool that
+  runs it, so `LlmAgent` authorizes and runs it like any call; its answer goes back as the
+  matching `*_output` item, and an MCP approval request is answered with an
+  `mcp_approval_response` written from the authorization outcome. An approval request is never
+  approved by default: with no `ToolPolicy` it waits for a confirmation decision, and with one
+  only the policy's `Allow` or a decision approves it.
+
+- **Standalone compaction of a conversation** (`adk-model`):
+  `OpenAIResponsesClient::compact_history` sends a request's history to
+  `POST /responses/compact` and returns a `CompactedHistory` — the window that replaces it, as
+  `Content`s the next request sends, with the pass's usage. `ModelCapabilities` gains
+  `cached_instructions` and `message_phases`.
+
+- **OpenAI's computer tool on the governed path** (`adk-computer-use`, feature `openai-computer`):
+  `OpenAIComputerTool` is a toolset for OpenAI's GA `computer` tool over a `ComputerActuator`:
+  the `computer` tool, one member tool per kind of action (`computer.left_click`,
+  `computer.type`, ...) and `computer.capture_screen`. The OpenAI Responses client expands each
+  `computer_call` into one call per action (`x-adk-openai-computer-member`), so the agent
+  governs each action on its own path — policy, held calls, the kill switch, budgets, lanes and
+  the action ledger — in one ordered batch that stops at the first refused, held or failed
+  action, and folds the answers into one `computer_call_output` with the latest screenshot.
+  A `computer` call with pending safety checks requires confirmation, so with no decision it is
+  held and the run parks until a later run resumes it; the checks are acknowledged only on a
+  person's decision (`ConfirmationSource::is_person`), never on a `tool_approvals` entry, a grant,
+  a reviewer or an automated handler. Clicks go to the accessibility element an `ElementResolver` finds at their
+  pixel where the actuator clicks elements.
+
+- **`OpenAIResponsesClient` sends configuration changes and compaction policies**
+  (`adk-model`): a `ConfigChange` in a model turn becomes a `configuration_update` item in its
+  place (effort, output format, tools added, removed or replaced), and is left out for a model
+  without updates or a truncating request. `RequestOptions::compaction` sends
+  `context_management` (`Auto`) or a trailing `compaction_trigger` (`OnDemand`), and a model
+  without compaction refuses it. `compact_history` leaves out configuration updates and the
+  trigger, which the endpoint refuses, and forwards `safety_identifier`.
+
+- **Persistent reasoning on `OpenAIResponsesClient`** (`adk-model`): `persistent_reasoning: true`
+  in the `openai` extension sends `reasoning.experimental.persistent.deadline: "24h"` with the
+  `clock` tool and no effort, and `renew_reasoning_deadline: true` appends the renewing
+  `configuration_update`. A model without it, a stored conversation and `truncation: auto` are
+  refused before sending. Timing items and the reasoning beside them replay in their original
+  order, and the latest deadline is in `provider_metadata["openai"]["reasoning_deadline"]`.
+
+- **`OpenAIResponsesClient` sends `RequestOptions`** (`adk-model`): the neutral effort (`max`
+  included), tool choice (`Only` as `allowed_tools`), service tier, prompt cache key, TTL and
+  breakpoints, and end user map to `reasoning.effort`, `tool_choice`, `service_tier`,
+  `prompt_cache_key`, `prompt_cache_options`, `prompt_cache_breakpoint` and
+  `safety_identifier`. An effort the model's capability row lacks is clamped or refused; a
+  tier it is not served at, a tool choice it rejects, an undeclared or hosted tool in `Only`,
+  and an over-long cache key or identifier are refused before sending, whether the value comes
+  from `RequestOptions` or from `extensions["openai"]`.
+
+- **OpenAI Responses receipts name the served model and tier** (`adk-model`): every final
+  response sets `LlmResponse::model` to the model the API reports and records an
+  `adk_core::ProviderEcho` with that model, the served `service_tier` and the response ID, so a
+  metered call's `Receipt` carries `served_model`, `tier_served` and `request_id` and is priced
+  at the served tier. `CachePolicy::with_diagnostics` sends
+  `prompt_cache_options.comparison_response_id` with the request's `previous_response_id`, and
+  the response's `prompt_cache_diagnostics` is in `provider_metadata["openai"]` and the
+  receipt's `cache_diagnostics`.
+
+- **Video input on `OpenAIResponsesClient`** (`adk-model`): a video `FileData` part with a
+  Files API ID becomes an `input_video_reference` read by the hosted `video_read` tool, which
+  the request gains unless it declares one. Its `video_metadata_call` and `video_read_call`
+  items replay in order. Inline video and video URLs fail with
+  `model.openai_responses.video_upload_required` before sending.
+
+- **Policy stops are final** (`adk-core`, `adk-model`): `AdkError::policy_stop(provider,
+  policy, message)` is the error for a request a provider stopped under its safety policy,
+  such as OpenAI's `misalignment_policy_violation` — `Forbidden`, code `model.policy_stop`,
+  the provider's reason in `details.metadata["policy"]`. `AdkError::is_policy_stop()`
+  identifies it and `is_retryable()` is always false for it; `RetryConfig` never retries it,
+  whatever the classifier says, and `FallbackLlm` never sends the request to another model.
+
+- **`FinishReason::Steered` and `FinishReason::DeadlineExceeded`** (`adk-core`): terminal
+  states, not errors, for a turn a steering input redirected (OpenAI `steered`) and one whose
+  time limit ran out (OpenAI `reasoning_deadline_exceeded`, GPT-Live `expired`).
+
+- **Gemini Live Interactions** (`adk-realtime`, `gemini-interactions`, Experimental):
+  `gemini::interactions::GeminiInteractionsModel` runs `gemini-live-1` as a stateful
+  interaction, created with `POST /v1beta/interactions` and attached over the
+  `interactions/live` WebSocket, behind `RealtimeModel` and `RealtimeSession`, so
+  `RealtimeAgent` and `RealtimeRunner` host it and its tool calls run through the governed
+  path. A session in a metered `ModelCallScope` meters its tokens at `gemini-live-1`'s
+  published prices (`InteractionsPricing`), refuses to start when the scope cannot cover a
+  hold (an unpriced model under a cost cap included), and marks each `ResponseDone` so the
+  response meter does not commit its usage twice. Repeated and stale tool results are dropped
+  locally, both `interaction.cancelled` spellings end the session, unknown frames are ignored,
+  and `interaction.requires_reconnection` arrives as a `SessionUpdated` event. Sanitized
+  frames recorded against the service are in `adk-realtime/tests/fixtures/gemini_interactions/`.
+
+- **GPT-Live 1.2 speech eagerness and caller audio** (`adk-realtime`, `openai-live`):
+  `LiveConfig::with_speech_eagerness` starts a session with `SpeechEagerness` `Low`, `Medium`
+  or `High`, read back as `LiveSessionInfo::speech_eagerness` (`None` from an older
+  snapshot). `ResponsesBackend::include_input_audio` sends the backend up to 15 s of the
+  caller's latest turn; `LiveSession::update_delegation` and `LiveSessions::fork` refuse it,
+  even `false`, since it is fixed at creation and a fork inherits it.
+
+- **GPT-Live 1.2 video** (`adk-realtime`, `openai-live`; `adk-model`; `adk-core`):
+  `WebRtcOffer::carries_h264_video` reads the browser's offer, and `create_webrtc` warns when
+  a `gpt-live-1.2` offer has no H.264 `m=video` section. `LiveSession::video_sharing_changed`
+  sends the silent instructions append for sharing stopped or resumed, repeats a change made
+  on standby on `session.resumed`, and runs `LiveMeter`'s video clock; shared video is billed
+  at $0.02 a minute on top of session time and recorded in the new
+  `ModalityUsage::duration_video_ms`. `DurationRates` gains `video_per_minute_usd`, and the
+  `gpt-live-1.2` rate card prices video. `LiveResponsesDriver::with_meter` commits the
+  backend's token usage, camera-frame image tokens included, from each nested
+  `response.done`.
+
+- **Complete GPT-Live session configuration** (`adk-realtime`, `openai-live`): the four
+  WebSocket audio formats (`LiveAudioFormat`), named and custom voices (`Voice`), a
+  multi-role startup history (`LiveMessage`, at most 128 messages and 8,192 estimated
+  tokens, built from `adk_core::Content`), `safety_identifier` from an `EndUser`, an
+  instructions length check, `store`, the acknowledgement delay, and Responses delegation
+  (`ResponsesBackend`). `LiveSession` mutes and unmutes input, plays fixture clips of up to
+  30 s, takes caller-supplied event IDs, updates delegation settings, and refuses a
+  delegation ID under Responses delegation before sending.
+
+- **GPT-Live store, fork and reconnect** (`adk-realtime`, `openai-live`):
+  `LiveSessions::fork` starts a session from a stored session on the fork WebSocket with
+  `ForkOptions` (`store`, audio format, Responses backend), and takes the inherited audio
+  format and delegation type from the `session.started` echo. `LiveSessions::reconnect`
+  forks a stored session and falls back to a new session seeded from a `TranscriptBuffer`
+  (at most 128 messages and 8,192 estimated tokens, oldest dropped first);
+  `SessionContinuation` and `LiveSessions::resume` choose explicitly.
+  `LiveSession::append_result` sends a late result of an earlier session's delegation
+  session-wide. `LiveSessions::download_recording` fetches a stored session's stereo WAV
+  with a five-minute total timeout.
+
+- **GPT-Live Decisions delegation and transcript triggers** (`adk-realtime`, `openai-live`):
+  `LiveDelegationMode::Decisions(DecisionsBackend)` and `LiveConfig::with_triggers` ask
+  `adk_core::NamedQuestion`s of OpenAI Decisions, per delegation or as either transcript
+  arrives. Each `decision.event` reads as `LiveEvent::Decision` carrying a
+  `DecisionResponse` with `Readout::Native` and a receipt. `LiveSession::set_triggers`,
+  `force_delegation` (`response.create`) and `create_decision` (`decision.create`) are new, and
+  `ForceDelegation` forces a delegation at most once per utterance, and only for the caller's
+  current utterance, when a predicate passes a threshold; a short backchannel from Live does
+  not split an utterance. `LiveDelegationMode` no longer implements `Eq`.
+
+- **GPT-Live delegation bridge** (`adk-realtime`, `openai-live`): `DelegationBridge` runs each
+  client delegation as a governed `Runner` run on the conversation since the previous
+  delegation, optionally as the Live session's acting agent (`with_acting_context`). A held
+  call is reported to Live as waiting for approval and listed by `held`, and `resume` runs
+  the runner's held-call path with the decision and speaks the result. The caller's next
+  utterance is steered into the run (`Runner::steer`), every parallel delegation's result is
+  spoken unless `stop` discards it, and the verified result goes back as one commentary
+  append of at most 500 estimated tokens. `DelegationHandler` takes a handler of your own.
+  `openai-live` now depends on `adk-runner`.
+
+- **GPT-Live camera frames for delegated runs** (`adk-realtime`, `openai-live`):
+  `LiveEvent::VideoChunk` carries `session.delegation.video.delta`, and `FrameAssembler`
+  reassembles chunks in any order into `DelegationFrame`s. `DelegationBridge` waits up to two
+  seconds for the frames a client delegation announces and passes them to the run as image
+  parts; `DelegationContext::frames` carries them to a handler of your own.
+
+- **Duration metering for GPT-Live** (`adk-realtime`): `DurationUsage` and `DurationPricing`
+  price duration-billed sessions in integer micro-dollars (GPT-Live: $0.05 per active
+  minute, $0.02 per standby minute, $0.02 more per minute of shared video on `gpt-live-1.2`;
+  `DurationPricing::gpt_live_for` prices by model). `LiveMeter` (`openai-live`) meters the
+  session, not a socket: it reserves each next minute in the run's spend ledger and budget
+  on its own clock, ten seconds ahead of use, commits Live's running totals once each with
+  an `openai-live` receipt, settles on `session.closed`, and commits the decision tokens Live
+  asks of OpenAI Decisions with `openai-decisions` receipts (`with_decision_pricing`). A
+  refused minute closes the session, every later read returns `SpendRefused`, and a session
+  still open ten seconds later is stopped. `OpenAILiveModel` attaches one to every session
+  connected inside a metered `ModelCallScope`, as `RealtimeAgent` and `RealtimeRunner` now
+  connect; `LiveSideband::with_meter` meters a WebRTC or SIP session across reattaches.
+
+- **GPT-Live Responses delegation driver** (`adk-realtime`, `openai-live`):
+  `LiveEvent::ResponseEvent` carries the backend's `response.event` stream, and
+  `LiveResponsesDriver` runs the calls the backend leaves to the client — function, custom
+  tool, MCP approval, computer, shell, apply-patch and client tool-search calls — as governed
+  `Runner` runs of an `LlmAgent` on `LiveResponsesModel`, so `authorize_tool_call` decides
+  each one. Results and refusals go back as the matching output items with
+  `LiveSession::create_response_item`, followed by `response.create`. A held call is listed
+  by `LiveResponsesDriver::held` and reaches the backend through `resume`, which runs the
+  runner's held-call path, or is answered as not approved after `with_hold_timeout`. Each
+  driver needs its own ADK session, and drivers sharing one model keep their calls apart. A
+  rejected output item fails the task loudly, backend spend the cap refuses is still
+  recorded, and a hosted `mcp` backend tool asks before every call unless
+  `ResponsesBackend::allow_ungoverned_hosted_tools` is set.
+
+- **GPT-Live behind `RealtimeModel` and `RealtimeSession`** (`adk-realtime`, `openai-live`):
+  `OpenAILiveModel` maps a `RealtimeConfig`'s model, instruction, voice and audio format onto
+  a `LiveConfig` and refuses declared tools. `LiveSession` implements `RealtimeSession`: text
+  becomes a thinking append, an instruction-only `mutate_context` an instructions append,
+  and operations GPT-Live has no equivalent for (`commit_audio`, `clear_audio`,
+  `create_response`, `interrupt`, `send_tool_response`, `send_video_frame`) return
+  `ProviderError`. `LiveSession::subscribe` carries the Live-only events, such as
+  delegations and usage, while the trait drives the session. `OPENAI_LIVE_VOICES` lists the
+  48 built-in voices.
+
+- **GPT-Live sideband and standby** (`adk-realtime`, `openai-live`): `LiveSideband` attaches a
+  server to a session a browser or a call carries (`/attach`). Each attach returns a
+  `LiveSession` that skips events an earlier attach delivered, by event ID, refuses to send
+  audio, and reads reflected audio as `LiveEvent::ReflectedAudio`. `WebRtcOffer` takes
+  `with_idle_timeout` and `with_wake_on_speech`; `LiveEvent::Paused` and `LiveEvent::Resumed`
+  report standby.
+
+- **GPT-Live SIP telephony with DTMF** (`adk-realtime`, `openai-live`, which now implies
+  `telephony`): `incoming_live_call` reads the `live.transport.incoming` webhook;
+  `LiveSessions::accept_call`, `reject_call`, `refer_call`, `hang_up_call` and `create_sip`
+  control inbound and outbound calls, the latter through a `SipTrunk`. `OpenAILiveModel` is a
+  `CallAnswerer`, `LiveSipDialer` an `OutboundDialer`, and `LiveSipCall` a `CallControl` that
+  sends DTMF over the call's sideband (`LiveSession::send_dtmf`). Call progress arrives as
+  `LiveEvent::CallProgress` with the new `telephony::CallProgress`.
+
+- **GPT-Live WebRTC sessions** (`adk-realtime`, `openai-live`): `LiveSessions::create_webrtc`
+  creates a browser's session from its SDP offer (`WebRtcOffer`, forwarded unchanged, with an
+  optional pre-negotiated `dcid`) and returns the SDP answer. `DataChannelPolicy` sets what
+  the browser may send and receive on the `oai-events` data channel; its default allows only
+  mute, unmute and close.
+
+- **GPT-Live behind `openai-live`** (`adk-realtime`, Experimental): `openai::live::LiveSessions`
+  opens `gpt-live-1.2` sessions on the primary WebSocket, on the default or the US and EU
+  residency endpoints (`with_base_url`). Context appends are checked against a conservative
+  500-token estimate (`estimate_tokens`) before sending; provider errors are
+  `LiveEvent::Error` events, and only an error before `session.started` is fatal;
+  `session.closed` reports a `CloseReason` and the final active and standby seconds.
+
+- **Muse Realtime Voice behind `muse-voice`** (`adk-realtime`, `adk-rust`, Experimental):
+  `muse::MuseVoiceSessions` opens `muse-realtime-voice-1.0` sessions on Meta's WebSocket, with
+  the key in the handshake frame only. Both delegation types run tools through
+  `adk_core::authorize_tool_call`: `MuseDelegationBridge` runs each client delegation as a
+  governed `Runner` run and has its answer spoken, and `MuseToolDriver` runs each Responses
+  backend function call as a governed tool call; a held call resumes through the runner's
+  held-call path. `MuseVoiceMeter` meters session time at $0.02 a minute
+  (`DurationPricing::muse_realtime_voice`) and the backend's tokens in the run's spend ledger,
+  and refuses a capped session it cannot meter before it connects. `MuseVoiceModel` serves
+  Muse as a `RealtimeModel`. The umbrella's `muse-voice` feature forwards it; the wire shapes
+  come from sessions recorded live, in `adk-realtime/tests/fixtures/muse_voice/`.
+
+- **Opt-in recovery of long-lived realtime sessions** (`adk-realtime`, `recovery` feature,
+  Experimental; `adk-rust` `realtime-recovery`): `RealtimeRunnerBuilder::recovery` or a
+  `RecoverySupervisor` reconnects a session when its transport drops or the provider asks
+  for a rotation, through a provider's new `RealtimeRecovery` hook and within a bounded
+  `RecoveryPolicy` (attempts, backoff ceiling, timeouts, write queue). Tool calls in flight
+  keep their call IDs and run once, held calls stay held, the meter and spend cap carry over,
+  a governance freeze stops recovery, and terminal errors surface unchanged. Hooks ship for
+  Gemini Live session resumption (`GeminiLiveRecovery`, which also rotates on `goAway`) and
+  the GPT-Live sideband (`LiveSidebandRecovery`). Without a policy the runner does not
+  reconnect, as before. Gemini Live's `goAway` now reaches callers as a `SessionUpdated`
+  event carrying `goAway`, where it was `Unknown`.
+
+- **Exclusive resource lanes** (`adk-core`, `adk-runner`, `adk-agent`): `Tool::resource_lane`
+  names a resource only one call may use at a time, such as `desktop`. `LlmAgent` and
+  `CodeActAgent` take the lane from `InvocationContext::resource_lanes` after the governed path
+  authorizes the call, so an approval wait never holds it, and before the tool's timeout starts,
+  so time queued is not counted; a busy lane queues the call first come first served and emits
+  `LaneState::Queued`, then `LaneState::Acquired` (`Event::tool_lane`). Lane names are scoped by
+  app (`take_resource_lane` takes `"{app}/{lane}"`), so apps in one process never share a lane;
+  a call made inside a call that holds a lane — a delegated agent's tool — takes it from the
+  holder one nested call at a time (`LanePermit::hold_while`, `carry_held_lanes`) instead of
+  deadlocking. `ToolContext::resource_lanes` gives a tool its invocation's lanes.
+  `LaneRegistry::shared` is the process-wide default;
+  `RunnerConfigBuilder::resource_lanes` and `Runner::with_resource_lanes` give a runner its own
+  `ResourceLanes`. Spec 3.8 §7.11.
+
+- **`decisions` umbrella feature** (`adk-rust`, in `full`): forwards `adk-model`'s `systemone`
+  and `gemini-decisions`, so `GeminiDecisionModel`, `SystemOneDecisionModel` and
+  `LogprobDecisionModel` are under `adk_rust::model` and, with the `DecisionModel` trait, in
+  `adk_rust::prelude`. `OpenAIDecisionModel` stays with `openai`; Gemini Decisions on Google
+  Cloud also needs `gemini-vertex`.
+
+- **`gemini-live-interactions` umbrella feature** (`adk-rust`): forwards
+  `adk-realtime/gemini-interactions`, so Gemini Live Interactions is reachable as
+  `adk_rust::realtime::gemini::interactions`. Experimental and in no tier.
+
+- **`openai-live` umbrella feature** (`adk-rust`): forwards `adk-realtime/openai-live`, so
+  GPT-Live is reachable as `adk_rust::realtime::openai::live`. Experimental and in no tier.
+  The GPT-Live guide in `realtime/providers.md` gains the deprecated `gpt-live-1` row and
+  the price table.
+
+- **Durable budget ledgers** (`adk-session`): `SqliteBudgetLedger` (`sqlite`) and
+  `PostgresBudgetLedger` (`postgres`) hold an `adk_core::BudgetLedger` across processes. A
+  reservation checks every ceiling on its path under the write lock (SQLite) or an advisory
+  lock on the path's top node (PostgreSQL); claims are create-only, uncertain charges keep
+  counting until `reconcile`, and each charge's request IDs are indexed for reconciliation.
+  Both pass `adk_core::budget_ledger_conformance_tests!`, restart cases included.
+
+- **Durable turn journals** (`adk-session`): `SqliteTurnJournal` (`sqlite`) and
+  `PostgresTurnJournal` (`postgres`) store `DecisionTurn::with_journal` claims and records in an
+  `adk_turn_journal` table with create-only claims, so a model turn is made at most once across
+  restarts and processes. Both pass `adk_core::turn_journal_conformance_tests!`, crash cases
+  included.
+
+- **Tool-declared confirmation and the decision source** (`adk-core`, `adk-agent`, `adk-tool`,
+  `adk-auth`, `adk-harness`, `adk-kernel`): `Tool::requires_confirmation(&args)` lets a tool
+  require a confirmation decision for one call; `LlmAgent` and `CodeActAgent` hold such a call
+  through the normal held-call path and resume it with the decision, and every forwarding wrapper
+  passes it on. `ToolGateOutcome::Execute` names what let a call run (`ConfirmationSource`:
+  `Policy`, `Person`, `Handler`, `StandingApproval`, `StandingGrant`, `Reviewer`), which both
+  agents hand to the tool through `ToolContext::confirmation_source()`.
+  `ToolConfirmationHandler::asks_a_person` marks a handler whose decisions are a person's. All
+  three default to the 3.0 behaviour. Spec 3.8 §7.11, V-I11.
+
+- **Intent and hidden arguments** (`adk-tool`): `IntentTool::wrap(tool).with_intent()` adds the
+  required `why` and `effect` arguments to a tool's schema; the policy and approval requests see
+  them with the call's arguments, and the wrapped tool runs without them. `hide(["force"])`
+  removes arguments from the schema the model sees, and a call that sets one anyway is returned
+  unmade: the tool does not run and the model reads a `not_run` result with a note.
+  `DeclaredIntent::from_args` reads a call's declared effect for a policy. With an audit trail
+  on the run, each such call adds a `tool_intent` record with the declared and effective
+  classes.
+
+### Changed
+
+- **`AnthropicConfig::api_version` reaches the `anthropic-version` header** (`adk-model`):
+  3.0 ignored the setting and always sent `2023-06-01`. A configured version is now sent, so
+  its API behaviour applies — under `2026-10-21` and later, sampling parameters and documents
+  in assistant turns are refused before sending — and a version that is not a valid header
+  value fails `AnthropicClient::new`.
+
+- **Anthropic failures without an HTTP response have their own codes** (`adk-model`): they
+  were all `model.anthropic.api_error` with provider code `client_error`. They are now
+  `model.anthropic.decode`, `model.anthropic.stream`, `model.anthropic.transport`,
+  `model.anthropic.validation`, `model.anthropic.invalid_url`, `model.anthropic.aborted`,
+  `model.anthropic.unknown` and `model.anthropic.unimplemented`. For one minor release,
+  `details.metadata["previous_code"]` holds `model.anthropic.api_error` on these errors. A
+  streamed turn that such a failure ends carries the same code as its `error_code` instead of
+  `client_error`.
+
+- **`AnthropicClient::inner()` returns every HTTP error as `adk_anthropic::Error::Api`**
+  (`adk-model`): with its status, error type and request ID. The status predicates, such as
+  `is_rate_limit()`, answer as before; `inner().clone().with_detailed_errors(false)` restores
+  the per-status variants.
+
+- **Anthropic fast mode set on the client is held at the priority tier** (`adk-model`): with
+  `AnthropicConfig::with_fast_mode(true)` and no tier on the request, the spend hold is now
+  taken at the fast-mode (priority) rate the request is billed at, not the standard rate, so a
+  cost cap that admitted such a call at the standard bound may now refuse it. A request that
+  asks for `ServiceTier::Standard` turns fast mode off and is held at the standard rate.
+
+- **`Anthropic::list_files` deprecated** (`adk-anthropic`): the generally available Files API
+  answers with `next_page` and no `has_more`, so `list_files` reads only the first page; use
+  `list_files_page`. `FilesClient` stays on the `files-api-2025-04-14` beta in 3.x.
+
+- **`ManagedAgentsClient` timeouts** (`adk-anthropic`): non-streaming calls give up after 600
+  seconds (`with_request_timeout` sets another) and every call after 60 seconds without a
+  connection; 3.0 waited without limit. Event streams keep their per-read `with_sse_timeout`.
+
+- **Anthropic retries** (`adk-anthropic`): multipart uploads — `Anthropic::upload_file`,
+  `upload_file_with_expiry`, `create_skill_files` and `create_skill_version` — are sent once
+  and never retried, since a retry can store a second file or Skill; `upload_file` retried in
+  3.0. An error response's `x-should-retry: true` retries any status but a 4xx, which the
+  status still decides; `x-should-retry: false` stops any retry.
+
+- **Beta Skills methods deprecated** (`adk-anthropic`): `Anthropic::create_skill`,
+  `get_skill`, `update_skill` and `list_skills` send the beta Skills shapes the API no longer
+  takes; use `create_skill_files`, `retrieve_skill`, `create_skill_version` and
+  `list_skills_page`. They are unchanged otherwise.
+
+- **Anthropic failures without an HTTP response get their real category** (`adk-model`): a
+  decode failure is `Internal`; a stream, I/O or HTTP-client failure is `Unavailable` and
+  retried; a validation or URL failure is `InvalidInput`; an abort is `Cancelled`. Each keeps
+  its own message, and none records upstream status `0`. They were all `InvalidInput` and never
+  retried.
+
+- **`cargo adk bench` sends only the sampling parameters the model takes** (`adk-bench`,
+  `cargo-adk`): `InstrumentedLlm::with_provider` makes the wrapped model's capability row decide,
+  and the bench runner names `gemini`, so `gemini-helium`, the default, and `gemini-3.8-flash`
+  are sent the seed without `temperature` or `top_p`. Every call of a default run failed with
+  `model.gemini.sampling_unsupported`. A model without a row is still sent all three.
+
+- **A built-in tool's cost bound comes from its own fee** (`adk-model`):
+  `PricingCatalog::max_cost_micro_usd` prices each declared built-in tool at its recorded fee,
+  never another tool's. A server-run tool with no recorded fee — OpenAI `code_interpreter` and
+  hosted shell (container-billed), MCP, image generation, Anthropic code execution — leaves the
+  call unbounded, so a cost cap refuses it; 3.0 bounded Anthropic code execution with `max_uses`
+  at web search's $0.01 per use, Gemini 2.5 code execution or URL context at the grounding
+  fees, and a capped server tool off the vendor's own API (Anthropic web search on Bedrock),
+  where no fee is recorded, at zero. A per-use tool priced at zero (Anthropic web fetch, Gemini code execution, Meta's
+  `code_interpreter` pilot) still needs `max_uses` or `max_tool_calls`, and a fee recorded with
+  an end bounds only while it stays in force for the next day. Client-executed tools
+  (Anthropic's computer and browser toolsets, bash, text editor and memory, OpenAI
+  `apply_patch` and a `local` shell) need neither.
+
+- **A built-in tool fee added later overrides an earlier one** (`adk-model`):
+  `PricingCatalog::with_builtin_tool_fee` matches the latest fee for a kind and model first, in
+  both the cost and the bound; 3.0 matched the first one added, so an override of a standard fee
+  was ignored.
+
+- **`cargo adk new --with-yaml` no longer writes `config: temperature: 0.7`** (`cargo-adk`): the YAML
+  agent loader never read the `config` map, and the default Gemini model ignores temperature.
+
+- **The CLI's and `GeminiStt`'s model defaults follow the catalog** (`adk-cli`, `adk-audio`):
+  - An agent added through `adk-rust up` starts on `catalog::OPENAI_DEFAULT` (`gpt-6.2-sol`,
+    the same $2 / $10 per million tokens as `gpt-6.1-sol`) and `catalog::GEMINI_DEFAULT`
+    (`gemini-helium`, $1.50 / $7.50 against `gemini-3.8-flash`'s $0.75 / $3.75 until
+    2026-12-31 and equal from 2027-01-01).
+  - `adk-rust vision run describe --backend gemini` defaults to `catalog::GEMINI_ECONOMY`
+    (`gemini-3.5-flash-lite`, $0.30 / $2.50) in place of the deprecated `gemini-3.7-flash`,
+    which Google routes to `gemini-3.8-flash`.
+  - `GeminiStt` transcribes with `gemini-helium`, `catalog::GEMINI_TRANSCRIPTION_DEFAULT`, in
+    place of `gemini-3.8-flash`, at the prices above; `with_model` keeps another model.
+
+- **Codestral 25.08 is retired** (`adk-model`): Mistral shuts `codestral-2508` and
+  `codestral-latest` down on 2026-12-31 and names no replacement. The catalog marks both
+  `Retired` with `mistral-small-latest` as the replacement, so `validate_model_selection` rejects
+  them, and their price rows are removed, so a cost cap no longer admits them. A client whose
+  provider name is `mistral` refuses any retired ID before sending, with
+  `model.catalog.retired_model` naming the replacement; deprecated IDs are still sent.
+
+- **DeepSeek input rejections are policy stops** (`adk-model`): the safety check's HTTP 400
+  `Content Exists Risk` fails with `AdkError::policy_stop("deepseek", "content_exists_risk", …)`,
+  carrying the usage when DeepSeek reports it, instead of an `InvalidInput` API error, so
+  `FallbackLlm` no longer sends the rejected input to the next model.
+
+- **DeepSeek requests leave out the output cap and the penalties** (`adk-model`):
+  - `DeepSeekConfig::v4_pro` and `DeepSeekConfig::reasoner` no longer cap output at 8,192
+    tokens. `max_tokens` counts thinking tokens, so long reasoning ended in `MaxTokens`
+    before any answer; the server default now applies. `with_max_tokens` sets a cap.
+  - `presence_penalty` and `frequency_penalty`, which DeepSeek ignores, are no longer sent.
+
+- **The Gemini Live default is `gemini-live-1`** (`adk-model`, `adk-realtime`, `adk-gemini`):
+  `catalog::GEMINI_LIVE_DEFAULT` moves from `gemini-3.1-flash-live-preview` to the GA
+  `gemini-live-1`, and `gemini::DEFAULT_MODEL` (what `GeminiRealtimeModel::with_default_model`
+  connects to) from `models/gemini-3.1-flash-live-preview` to `models/gemini-live-1`; the
+  catalog lists the 3.1 preview as Preview. `adk-rust --voice`, `adk-rust serve` and the
+  `voice_home` example follow the constant. On Gemini Live, `gemini-live-1` tools that set no
+  `ToolBehavior` are declared `BLOCKING` when no thinking level is set and `NON_BLOCKING` when
+  one is, the only behavior the model accepts with a level. `GeminiPricing::for_model_id`
+  prices `gemini-live-1` from <https://aistudio.google.com/docs/pricing#gemini-live-1>.
+
+- **`Content::video_uri` always sends a MIME type** (`adk-gemini`, feature `interactions`): 3.0
+  sent none; the type now comes from the URI's extension, and `video/mp4` for any other URI,
+  YouTube links included. Whether the API takes `video/mp4` for a YouTube link is unconfirmed;
+  `Content::video_uri_with_mime` sends another type.
+
+- **`adk_kernel::drivers::EffectClass` is `adk_core::EffectClass`** (`adk-kernel`): the type is
+  re-exported from core. `EffectClass::ALL` is a `&'static [EffectClass]` slice, no longer an
+  `[EffectClass; 8]` array, holding ten classes in gravity order (`execute` and
+  `system_change` added), so `for &class in EffectClass::ALL` replaces
+  `for class in EffectClass::ALL`; parsing an unknown class fails with
+  `adk_core::UnknownEffectClass`, which converts into `KernelError::Config`. The eight existing
+  classes keep their names, serde form, order and strictness.
+
+- **Mistral requests replay thinking** (`adk-model`): `OpenAICompatible` with provider
+  `mistral` sends each earlier `Part::Thinking` back as a `thinking` chunk of the assistant
+  `content`, as Mistral asks, so a conversation with reasoning turns sends larger requests and
+  more input tokens than in 3.0. `with_reasoning_replay(false)` turns it off.
+
+- **`gemini-helium` is the Gemini default** (`adk-model`, `adk-gemini`, `cargo-adk`):
+  `catalog::GEMINI_DEFAULT` (and `GEMINI_TRANSCRIPTION_DEFAULT`, which follows it),
+  `adk_gemini::Model::default()`, `Gemini::new`, `provider_from_env`, the `cargo adk` templates
+  and `cargo adk bench --model` move from `gemini-3.8-flash` to `gemini-helium`, generally
+  available since 2026-12-18. Helium costs $1.50 input, $7.50 output and $0.075 cached input
+  per million tokens: twice 3.8 Flash's introductory rates until 2026-12-31, and from
+  2027-01-01 the same input and output rates with half the cached-input rate. `GeminiModel`
+  refuses explicit context caching (`model.gemini.explicit_cache_unsupported`) and
+  `temperature`, `top_p` and `top_k` (`model.gemini.sampling_unsupported`) on it, as it did for
+  3.8 Flash's sampling parameters, and accepts every thinking level from `minimal` to `xhigh`;
+  Helium thinks at `high` unless a request sets a level, where 3.8 Flash thought at `medium`,
+  and returns text only. `Model::gemini_helium()` names it, and `Model::gemini_3_8_flash()` and
+  `"gemini-3.8-flash"` keep the previous model, which still takes explicit caches.
+
+- **`gpt-6.2-sol` is the OpenAI default** (`adk-model`, `cargo-adk`): `catalog::OPENAI_DEFAULT`,
+  `OpenAIConfig::default()`, `provider_from_env` and the `cargo adk` templates move from
+  `gpt-6.1-sol` to `gpt-6.2-sol`, at the same $2 input, $10 output and $0.10 cached input per
+  million tokens. OpenAI rejects `temperature` and `top_p` on it and offers no Flex tier;
+  `gpt-6.1-sol` keeps both.
+
+- **`OpenAICompatibleConfig::gemini` refuses sampling parameters on Gemini Helium and Gemini 4**
+  (`adk-model`): a request to `gemini-helium`, `gemini-4-hydrogen`, `gemini-4-neon`,
+  `gemini-4-carbon` or `gemini-4-argon` that sets `temperature`, `top_p` or `top_k` fails with
+  `model.gemini.sampling_unsupported` before it is sent, as on `GeminiModel` and as for 3.6–3.8
+  Flash. The models ignore in-range values.
+
+- **Muse Contributor checkpoints are retired** (`adk-model`): Meta removed
+  `muse-spark-1.3-contributor` and `muse-spark-1.2-contributor` on 2026-12-16. The catalog marks
+  them `Retired` with `muse-spark-1.3` and `muse-spark-1.2` as replacements, so
+  `validate_model_selection` rejects them, and their price rows are removed.
+
+- **Muse Images requests are sent once and bounded in time** (`adk-model`): every
+  `MuseImagesClient` request has a ten-minute total timeout, where 3.0 set only an idle timeout.
+  A generation or edit is sent again only when the connection never opened or Meta answered
+  429, no longer after a 5xx or a timeout, which could bill a second generation. When a sent
+  request's answer is lost or cannot be read, `generate` and `edit` commit the requested image
+  count and return a non-retryable error carrying the call's receipt under
+  `details.metadata["receipts"]`, where 3.0 released the spend hold. `MuseImagesClient::new`
+  replaces an Ember model with `muse-image-1.0`, as it does a Spark one.
+
+- **Muse refuses a forced tool choice** (`adk-model`): a `tool_choice` in `extensions["muse"]`
+  other than `"auto"` is refused with `model.unsupported_config` before sending, on Chat
+  Completions and in Responses mode, where 3.0 sent it.
+
+- **OpenAI Responses requests take their shape from the capability table** (`adk-model`):
+  `temperature` and `top_p` are left out for models that refuse them, in place of an API error;
+  system text goes first in `input` as a `developer` message on GPT-6.2 and later, which bill
+  `instructions` uncached; and replayed assistant text carries `phase: final_answer` on models
+  that take message phases.
+
+- **Client-call answers follow the call's outcome** (`adk-model`): a held `shell_call`,
+  `apply_patch_call` or `computer_call` (the call or any of its actions) is left unanswered until
+  a later run decides it, as an approval request already was; an unmade shell or patch call is
+  answered as failed (exit code 1, or `status: "failed"`). A computer call acknowledges only the
+  safety checks its item listed in `pending_safety_checks`, and only from an answer that ran —
+  not one that was unmade or held. An `mcp_approval_request` whose `arguments` are not valid JSON
+  is declined with the parse error instead of reaching the policy as `{}`.
+
+- **`compact_response` returns a compaction ID, not a response ID** (`adk-model`): the ID moved
+  from `provider_metadata["openai"]["response_id"]` to `["compaction_id"]`, and
+  `["response_id"]` is no longer set. The compaction ID cannot be chained as
+  `previous_response_id`; send the returned window as the next request's history, as the
+  porting note in the OpenAI Responses guide shows.
+
+- **`extensions["openai"]` request keys reach the Responses body, checked** (`adk-model`):
+  `OpenAIResponsesClient` now sends the extension's `tool_choice`, `prompt_cache_key`,
+  `prompt_cache_options`, `safety_identifier`, `parallel_tool_calls` and every documented
+  `service_tier` string, which 3.0 ignored (it read four tier strings). Each passes the check its
+  `RequestOptions` counterpart does: a tier the model is not served at, `batch` or an unknown
+  tier, a `none`, `required` or named choice the capability row rejects, a cache key over 64 or
+  an identifier over 128 characters, and a `prompt_cache_options` that is not an object are
+  refused before sending. The extension's `prompt_cache_options` keys win one by one over the
+  neutral TTL and diagnostics instead of replacing them.
+
+- **A per-request `xhigh` on a client built with `Max` is sent as `xhigh`** (`adk-model`): 3.0
+  sent the client's `max`.
+
+- **A tier the catalog does not price leaves the cost unset** (`adk-model`): when a provider
+  reports serving a tier the model's rate card does not price, or a model without a rate card
+  serves a non-standard tier, the response's `usage.cost` is left unset with a warning, where
+  it was priced at the standard rate and under-counted a priority call. An unrecognised served
+  tier, such as OpenAI's legacy `scale`, is unpriced in `PriceContext::with_served_tier` and
+  `PricingCatalog::receipt_cost_micro_usd`. `PricingCatalog::max_cost_micro_usd` no longer
+  bounds a request for the `priority` or `ultrafast` tier at the standard rate on a model
+  without a rate card, so a cost cap refuses it.
+
+### Fixed
+
+- **`AgentTool` sub-agents queue on their caller's resource lanes** (`adk-tool`): the
+  sub-agent's context forwards `InvocationContext::resource_lanes` from the calling tool's
+  `ToolContext::resource_lanes`, so with `Runner::builder().resource_lanes(..)` set its
+  lane-scoped calls queue behind the parent session's instead of taking the process registry.
+
+- **Anthropic API version `2026-10-21`** (`adk-model`, `adk-anthropic`): under `2026-10-21` and
+  later, `AnthropicClient` (`adk-model`) refuses a request with `temperature`, `top_p` or
+  `top_k` with `model.anthropic.sampling_unsupported`, and a document block in an assistant turn
+  with `model.anthropic.version_unsupported_content`, before sending; both crates send budget
+  thinking without the forced `temperature: 1.0` these versions reject. The default version
+  stays `2023-06-01`.
+
+- **Anthropic request IDs reach `AdkError` for every status** (`adk-model`): `AnthropicClient`
+  turns on `Anthropic::with_detailed_errors`, so 400, 401, 403, 404 and 429 responses carry
+  `details.request_id` and the API's `error.type` as `provider_error_code`, as 500 already did.
+
+- **Anthropic file lists** (`adk-anthropic`): `PaginatedList::has_more` defaults to `false`
+  and `FileObject` reads the GA shape (`size_bytes`, RFC 3339 `created_at`, no `purpose`), so
+  `Anthropic::list_files` and `get_file` parse the generally available responses.
+
+- **Fast mode no longer accepts Claude Opus 4.8** (`adk-model`, `adk-anthropic`): Anthropic
+  removed it on 2026-11-30, so `with_fast_mode(true)` on `claude-opus-4-8` fails with
+  `model.anthropic.fast_mode_unsupported` before sending; the pricing and configuration docs and
+  the `fast_mode` example name Opus 5.5, Fable 5.2, Mythos 5.2 and Opus 5.
+
+- **Claude lifecycles follow Anthropic's retirements** (`adk-model`): `claude-sonnet-4-5` and
+  its dated snapshot are `Retired` as of 2026-11-30, so `validate_model_selection` rejects them
+  in favour of `claude-sonnet-5-5`; `claude-opus-4-5` and `claude-opus-4-5-20251101` are
+  `Deprecated` with a 2027-01-22 shutdown and `claude-opus-5-5` as the replacement.
+
+- **The Messages request limit is 128 MB on the first-party API** (`adk-anthropic`): text plus
+  base64 media is held to 128 MB when the base URL is `api.anthropic.com` and to 32 MB on any
+  other base URL, so a first-party request between 32 MB and 128 MB no longer fails validation
+  before sending.
+
+- **Memory store calls send `agent-memory-2026-07-22`** (`adk-anthropic`): `ManagedAgentsClient`
+  memory store, memory and memory-version calls send that beta header in place of
+  `managed-agents-2026-04-01`, which the API answers with 400 when both are sent.
+
+- **Grounding and preview search fees** (`adk-model`): Google Search grounding on
+  `gemini-helium` is priced at $14 per 1,000 queries like Gemini 3 and 4, and Maps grounding on
+  Gemini 3, 4 and Helium at $14 per 1,000, where both were left out of costs and receipts.
+  OpenAI `web_search_preview` is bounded at its own $25 per 1,000 calls instead of web search's
+  $10. DeepSeek's hosted web tools are recorded as free per call.
+
+- **Computer use tools take the desktop lane** (`adk-computer-use`): every member of
+  `ComputerUseToolset` but `wait` names the `desktop` resource lane (`COMPUTER_LANE`), so two
+  sessions driving one desktop act one at a time. `with_resource_lane` names another lane and
+  `without_resource_lane` takes none.
+
+- **Decision gate and decision models hardened** (`adk-core`, `adk-agent`, `adk-graph`):
+  - `CodeActAgent` resumes a call the decision gate held on the decision recorded for it, as
+    `LlmAgent` does, so a declined call no longer runs on a fresh gate answer.
+  - The governed path waits for a `DecisionGate` at most `DecisionGate::timeout` (60 seconds
+    by default, `DecisionModelGate::with_timeout`), ends the wait on a freeze, and records each
+    raise as an approval record with the gate's per-rule details and an `info` log.
+  - `DecisionTurn` ends on a refusal, a safety stop or a reply cut at the output limit instead
+    of repairing it, and every error after a paid call carries its receipts, as do
+    `PromptedDecisionModel` errors. The repair message names the parse error without quoting
+    the reply.
+  - `PromptedDecisionModel` sends its instructions as a system content and escapes `</input`
+    in the state.
+  - `DecisionProfile::check` refuses choice options that read alike and repeated score labels.
+  - `ModelApprover` no longer approves on a confidence that is not a number, or on
+    probabilities that are not normalised; the decision gate holds such an answer and the
+    `Decider` fails on it (`Answer::is_normalized`).
+  - An `Unsure` answer sets `Decision::unsure`; `DecisionNode` and `DecisionAgent` route it to
+    the fallback and record `"unsure": true`.
+  - The decision-model conformance suite fails on an `Unsure` answer from a bare backend, and
+    `DecisionModelHarness::provider_refusal_request` checks a provider-signalled refusal
+    against the profile.
+  - `Receipted::new`, `ModelApprover::decision_request` and `DECISION_TURN_TRUNCATED_CODE`
+    are public.
+
+- **Compaction keeps pending async calls** (`adk-core`, `adk-session`): `held_call_compaction_limit`
+  and `held_call_content_limit` treat a call whose latest answer is a `PendingToolResult` as held,
+  and `balanced_cut`/`balanced_content_cut` keep a pending answer with its late result, so a
+  compaction no longer summarises away a running call whose late result then has nothing to
+  answer. A session holding such a call refuses rewinds, edits and forks that would copy it with
+  `session.history.held_call` until the result is delivered.
+
+- **A blank DeepSeek JSON Output reply is a retryable error** (`adk-model`, feature
+  `deepseek`): DeepSeek sends spaces in place of JSON it cannot complete, so a
+  `response_format: json_object` reply with blank content and `finish_reason: "stop"` fails
+  with `model.deepseek.blank_json_output`, a retryable `Unavailable` that carries the billed
+  usage. The DeepSeek docs name `OpenAIResponsesClient` on `https://api.deepseek.com` as the
+  path that enforces a `json_schema`.
+
+- **DeepSeek requests and failures match the current API** (`adk-model`):
+  - A request's effort is sent at its own level: `low` is no longer sent as `high`, and
+    `none` turns thinking off for the call. The `ReasoningEffort` docs describe the API's
+    aliases correctly.
+  - On `deepseek-flash`, images a tool returns stay in its `tool` message, and images in a
+    `system` message are sent as images. `deepseek-v4-pro` still receives them in a user
+    message after the tool messages.
+  - A generation that fails after HTTP 200 fails the call with the usage DeepSeek billed
+    for it: a non-streaming body carrying `error` with `model.deepseek.stream_error`,
+    retryable `Unavailable` unless the error names another category, as a stream's final
+    error chunk already did; `finish_reason: "insufficient_system_resource"` with the
+    retryable `model.deepseek.insufficient_system_resource` instead of an answer finished
+    with `Other`. `finish_reason: "aborted"` marks the response interrupted.
+  - The reasoning of a config that sets no thinking mode, such as `DeepSeekConfig::v4_flash`,
+    streams as it arrives instead of arriving with the final chunk.
+
+- **`AdkSpanExporter` and `SqliteSpanExporter` keep agent and inference spans**
+  (`adk-telemetry`): the exporters matched their allowlist against the exported name, so they
+  dropped `invoke_agent {agent}` and `chat {model}`, and the debug route returned no agent and
+  no token counts.
+
+- **The developer panel reads the spans the runtime exports** (`adk-surface`): one model call's
+  `call_llm`, provider and `chat {model}` spans are one step; a team delegation's tool call,
+  relationship and member run are one handoff; `team.status` `failed` and `error.type` mark a
+  step, its agent and the run as failed; an agent's busy time counts each moment once; the user
+  ID and app default to the ones the session's spans name; the A2A card is looked for once,
+  when Protocols opens.
+
+- **`read_file`, `grep` and `glob` results stay within a byte bound** (`adk-devtools`): a
+  result takes at most `INLINE_RESULT_BYTES` (120,000) bytes as JSON, or
+  `Workspace::max_output_bytes` when that is smaller, so a search over long lines no longer
+  produces a request the provider refuses. A cut result keeps whole matches, paths or lines,
+  clips a `grep` line to 2,000 bytes and a `read_file` line too long to fit on its own, and adds
+  `truncated: true`, a `hint` naming how to continue and, for `grep` and `glob`,
+  `total_matches`. Results within the bound are unchanged.
+
+- **`CostTracker` prices dated snapshot IDs** (`adk-eval`): `compute_cost` resolves a served
+  identifier the table does not list by name, such as `gpt-6.2-sol-2026-11-20`, through
+  `PricingCatalog::lookup`, as the model layer does, instead of returning `None`.
+
+- **Gemini on Vertex AI reaches the `us` and `eu` multi-region hosts** (`adk-gemini`): a
+  `us` or `eu` location now resolves to `aiplatform.us.rep.googleapis.com` or
+  `aiplatform.eu.rep.googleapis.com` instead of `{location}-aiplatform.googleapis.com`, which
+  answers 404 or 501. `global` and single-region locations keep their hosts, and the Studio
+  backend recognises the `.rep` hosts as Vertex AI.
+
+- **A string `error.code` survives decoding** (`adk-gemini`): `ClientError::ErrorInResponse`
+  keeps an error object's string `code`, such as a Decisions block's `safety`, in `status` when
+  the object has no `status`, instead of dropping it.
+
+- **Gemini Interactions video blocks and modalities** (`adk-gemini`, feature `interactions`):
+  `Content::video_uri` infers the MIME type from the URI's extension (`video/mp4` for any other
+  URI, YouTube included), which Vertex AI requires, and `Content::video_uri_with_mime` sets it.
+  A usage entry for a modality `ResponseModality` does not name is skipped, with one warning
+  per process, and kept in `Usage::raw` instead of failing the interaction. The Interactions examples use
+  `Model::gemini_helium()`.
+
+- **Held calls keep their approval window outside the two agents** (`adk-realtime`,
+  `adk-graph`, `adk-server`): `RealtimeAgent` answers a held call with a confirmation-pending
+  response, not an error, so the hold stays in the session and a later run resumes it.
+  `RealtimeAgent`, `IntegratedRealtimeRunner`, governed graph nodes and the AWP edge record the
+  window when a call is first held and pass it on resume (`CallFacts::with_held_window`), so an
+  approval after it closed declines the call. Realtime runners honour `Tool::requires_confirmation`.
+  Fixes E-CORE-2 (remainder).
+
+- **The Interactions transport refuses `gemini-3.1-flash-tts-preview`** (`adk-model`,
+  `gemini-interactions`): the model shut down on 2026-12-18, so `InteractionTarget::parse` and
+  `use_interactions_api` return `model.gemini.interactions.unsupported_target` before sending,
+  in place of the provider's error. `gemini-3.8-flash-tts` replaces it on the `generateContent`
+  path.
+
+- **Mistral requests follow Mistral's chat schema** (`adk-model`): `OpenAICompatible` with
+  provider `mistral` sends `max_tokens` and `random_seed` instead of `max_completion_tokens` and
+  `seed`, and no `stream_options`, none of which Mistral's schema accepts. Streamed usage is read
+  from the final chunk, where Mistral sends it. Other providers send the same fields as before.
+
+- **Reasoning replies from Mistral keep their answer** (`adk-model`): `content` returned as a list
+  of `thinking` and `text` chunks, in a reply or in stream deltas, becomes `Part::Thinking`, with
+  its signature, and the reply text, in order. A reasoning model's reply no longer comes back
+  empty, and a stream no longer loses its thinking and its first answer fragment.
+
+- **Mistral thinking is replayed** (`adk-model`): the new `ReasoningReplayField::ContentChunks`
+  sends each `Part::Thinking` back as a `thinking` chunk of the assistant `content`, as Mistral
+  asks. It is the default for provider `mistral`; `with_reasoning_replay(false)` turns it off.
+
+- **Mistral Large 4 reasoning effort** (`adk-model`): a request's `effort` reaches
+  `mistral-large-4`, `mistral-large-4-0`, `mistral-large-latest` and `mistral-large`, and a
+  level Large 4 answers with HTTP 400 (`none`, `minimal`, `xhigh`, `max`) is sent as the
+  nearest it takes, or under `EffortPolicy::Refuse` fails before sending with
+  `model.mistral.effort_unsupported`.
+
+- **Catalog lifecycles follow the December deprecations** (`adk-model`): `gpt-5`,
+  `gpt-5-mini`, `gpt-5-nano`, `gpt-5-pro`, `o3` and the new `o3-pro` entry are `Retired` after
+  their 2026-12-11 shutdown, so `validate_model_selection` rejects them in favour of
+  `gpt-6.2-sol`, `gpt-6.1-terra` or `gpt-6-luna`; `gpt-5.1` and `gpt-5.3-codex` now point to
+  `gpt-6.2-sol`. `gpt-live-1` and `gpt-realtime-2` are `Deprecated` to 2027-06-01, and
+  `gpt-realtime` and `gpt-realtime-mini` to 2027-01-20. `gemini-4-argon` is `Deprecated` toward
+  `gemini-4-carbon`, `gemini-3.8-live` and `-extended-thinking` toward `gemini-live-1`;
+  `gemini-3.1-flash-tts-preview`, the two Gemini 2.5 TTS previews and
+  `gemini-live-2.5-flash-native-audio` are `Retired` after their shutdown dates.
+  `gemini-3.6-flash` and `gemini-3.1-pro-preview` name `gemini-4-hydrogen` and `gemini-4-neon`
+  as successors, `gemini-2.5-pro` names `gemini-4-hydrogen`, and `deepseek-v4-flash` and the
+  new `deepseek-v4-flash-vision-exp` entry carry their 2026-09-10 retirement date.
+
+- **`adk_eval::pricing::default_pricing` is derived from the pricing catalog** (`adk-eval`):
+  the table is `adk_model::pricing::PricingCatalog::standard()` at today's rates, less the
+  models the catalog marks retired, so it no longer drifts from the prices the runtime meters
+  with and gains every model priced there.
+
+- **Catalog rows and snapshot resolution** (`adk-model`): a retired Mistral `-YYMM` release
+  such as `mistral-large-2411` no longer resolves to the current model's price. Every
+  replacement names a model still offered: the retired and deprecated Gemini Live models point
+  at `gemini-live-1`, `gemini-3.1-flash-lite-preview` at `gemini-3.5-flash-lite`, and
+  `grok-build-0.1` has a catalog row. Capability rows cover `gemini-3.6-flash`,
+  `gemini-3.1-pro-preview`, `gemini-live-1`, `gemini-4-live`, `gemini-live-duplex-1`,
+  `claude-fable-5-1`, `claude-fable-5`, Mistral 5 Flash and Nano, `mistral-medium-latest`, and
+  GLM 5.3 and 5.3 Flash on Mistral (`low`, `high`, `max`), whose request effort is now sent;
+  `gpt-6.2-sol` defaults to medium effort, and `gemini-helium` lists Search, code execution and
+  computer use. Mistral's `zai-glm-5`, `zai-glm-latest` and `deepseek-v4-flash-1017` are
+  priced as the models they name. `PRICING_EFFECTIVE_DATE` is 2026-12-19.
+
+- **Decision backends and routing hardened** (`adk-model`, `adk-gemini`):
+  - OpenAI Decisions, Gemini Decisions, System One, vLLM and logprob read a choice or score
+    answer only when it gives every option or level one probability summing to 1 within
+    0.01; a missing, unknown or repeated key, or a one-based score, is `Unavailable` instead
+    of renormalised.
+  - A successful reply that cannot be read commits the call's spend hold and fails with the
+    receipt under `details.metadata["receipts"]`, without a retry; a Gemini block that reports
+    no usage costs 0.
+  - Every decision attempt has a 60-second total timeout (`with_request_timeout`), and an HTTP
+    error coded `misalignment_policy_violation` or `cyber_policy` is a policy stop.
+  - OpenAI choice and score confidences are always `ProviderDefined`, and Gemini scores after
+    Decision 1 always `SpreadAware`; an answer without one is `Unavailable`. Decision 1 is
+    recognised behind `models/`.
+  - `GeminiDecisionModel::from_google_cloud_client` takes the wrapped client's location and
+    refuses an AI Studio client or another location, so regional prices match the endpoint.
+  - System One reads a `refusal` as `Unavailable` unless the profile declares per-question
+    refusal, fails a reply without `answers` with `model.systemone.response`, and refuses
+    unsupported parts with `decision.profile`.
+  - `LogprobDecisionModel` takes 64 questions by default (`with_max_questions`), holds the
+    budget for every call, fails the request on an authentication, quota or policy-stop error,
+    names its provider `logprob` unless `with_provider` sets one with a rate card, refuses a
+    non-ASCII first label character with `LabelStyle::Names`, and matches raw `▁`/`Ġ` pieces.
+  - `RoutedLlm` sends a request with no readable answer to the most capable route, reads only a
+    normalised choice over every route, counts the decision model toward its data locality
+    (`DecisionRouter::with_data_locality`), and matches route names before model names, with
+    `model.routed.ambiguous_model` for a model several routes share.
+
+- **Vertex AI calls time out, and locations are normalised** (`adk-gemini`): every Vertex AI
+  REST call shares one client with the default connect and read timeouts instead of a client
+  without any, `with_google_cloud` trims and lowercases its location, and
+  `Gemini::google_cloud_location` reports it. An AI Studio Decisions HTTP 400 with any non-empty
+  string `error.code` is a block, an unnamed code as `DecisionBlockReason::Other`.
+
+- **OpenAI cache writes and dated snapshots are priced** (`adk-model`, `adk-core`): GPT-6
+  cache writes bill at 1.25× input (30 minutes) and 2.5× input (12 hours) instead of the
+  input rate, the Responses client reports `cache_write_tokens`, and `ModalityUsage` reads
+  the `ttl_12h_tokens` share as `cache_write_long`. `openai::pricing::lookup_pricing` resolves
+  dated snapshots such as `gpt-6.3-astra-2026-12-11`, and `deepseek-v4-flash-vision-exp` is
+  priced at the Flash rate.
+
+- **Muse Chat Completions refuses built-in tools** (`adk-model`): a request declaring web
+  search, code interpreter or computer use fails with `model.unsupported_config` before sending,
+  instead of declaring the tool as an empty function; Meta offers them on Responses only.
+
+- **Muse realtime ASR counts Ogg Opus audio from the stream's start** (`adk-model`): with
+  `AsrEncoding::OggOpus`, the audio sent is measured from the first audio page's starting
+  position less the `OpusHead` pre-skip, summed over chained streams, and bytes that begin no
+  page are skipped to the next `OggS` capture pattern. A capture resumed at a large granule
+  position no longer stalls the pacer or overbills, and a damaged page no longer freezes the
+  count.
+
+- **Muse requests follow the Meta Model API contract** (`adk-model`): `MuseClient` on Chat
+  Completions refuses stop sequences and frequency and presence penalties with
+  `model.unsupported_config` before sending, where Meta answered HTTP 400. A `response_schema` with an optional property at any depth is sent with
+  `strict: false`, which Meta still constrains the output to; a schema whose every object
+  requires all its properties stays strict, and `required` is sent as given.
+
+- **Muse `max` effort reaches the Responses API** (`adk-model`, feature `muse-responses`): a
+  request at `max`, from `extensions["muse"]["reasoning"]["effort"]` or
+  `RequestOptions::effort`, is sent as `reasoning.effort: "max"` instead of keeping the previous
+  level. A Muse request's effort, on Chat Completions and Responses, is checked against the
+  model's capability row under the request's `EffortPolicy`.
+
+- **OpenAI requests follow the capability row and the API's input rules** (`adk-model`): a
+  `ConfigChange` becomes a `configuration_update` only on a model whose capability row offers
+  configuration updates, so a model with no row (an older model, an Azure deployment name) no
+  longer receives an item it rejects. `ToolChoice::Only` refuses a hosted tool, and a request
+  that needs a tool ADK adds (`clock`, `video_read`), with
+  `model.openai_responses.tool_choice_unsupported`. Documents a tool returns reach the model as
+  `input_file` blocks in its output instead of being dropped, and a tool's video is refused with
+  `model.openai_responses.unsupported_media`. `compact_history` maps a 4xx carrying a policy
+  code (`cyber_policy`, `misalignment_policy_violation`, ...) to a final policy stop that is
+  never retried.
+
+- **OpenAI audio is counted as sent** (`adk-model`): the 64 MiB request audio budget counts
+  `data:` URLs at their decoded size, and a receipt's `input_audio` no longer counts audio in a
+  system content, which sends only its text.
+
+- **OpenAI Responses requests follow each model's request rules** (`adk-model`):
+  `OpenAIResponsesConfig::with_service_tier` and `with_prompt_cache_retention` now reach the
+  request; an `openai` extension value still wins. `auto_compaction` and `compact_threshold`
+  are sent as `context_management` instead of request metadata. `compact_response` calls
+  `POST /responses/compact` with `previous_response_id`, where it posted to a path the API
+  does not serve. Requests sent over the WebSocket transport carry the body HTTP sends: the
+  `max` reasoning effort, the request adapter's edits and `context_management`.
+
+- **OpenAI Responses reads every output item and ends settled turns** (`adk-model`):
+  - An output item the client does not model no longer fails the turn. A new item type,
+    `compaction`, `tool_search_call`, `tool_search_output` and the `*_output` items become
+    `adk_core::OpaqueItem` parts, and a replayed model turn sends them back unchanged, on HTTP
+    and WebSocket. A hosted tool call the SDK cannot read, such as an MCP call carrying a
+    typed error object, is kept the same way. Background polls read items the same way.
+  - `incomplete` for `steered`, `reasoning_deadline_exceeded` or `max_messages` finishes with
+    `FinishReason::Steered`, `DeadlineExceeded` or `Other` instead of failing; tool calls the
+    model finished before the stop stand.
+  - `misalignment_policy_violation` and `cyber_policy`, over HTTP, mid-stream or over
+    WebSocket, fail with `model.policy_stop` and are never retried.
+  - An `x-adk-openai-tool` declaration is sent as declared; one the SDK does not model no
+    longer becomes a function tool.
+  - Image and document `InlineData` and `FileData` parts map to `input_image` and
+    `input_file`. Audio, video, other file types and URIs OpenAI cannot fetch fail with
+    `model.openai_responses.unsupported_media`, `unsupported_file_type` or
+    `unsupported_file_uri` instead of being dropped.
+
+- **Rejected OpenRouter responses count their usage** (`adk-model`, `adk-core`): a reply
+  that ends in an unfinished or unnamed tool call still fails with
+  `model.openrouter.invalid_tool_call`, and now records the tokens and cost OpenRouter
+  reported in the run budget and the spend ledger, once, and stores the call's receipt, in
+  unary and streamed Responses mode and on streamed Chat Completions. Failed, cancelled and
+  incomplete Responses replies record theirs too. The error carries the usage
+  (`AdkError::with_usage_metadata`, `AdkError::usage_metadata`, under
+  `AdkError::USAGE_METADATA_KEY`), and `ModelCallMeter::observe_error` and
+  `ModelSpendHold::observe_error` count it.
+
+- **`RealtimeAgent` hosts GPT-Live** (`adk-realtime`): the agent no longer asks a model that
+  decides when to answer for a response after the user's typed text, which GPT-Live refused and
+  which ended the run. `RealtimeModel::answers_on_its_own` (default `false`; `true` for
+  `OpenAILiveModel`) reports it. The agent closes its session on every path that ends the run,
+  and when a runner drops the run's stream after the first error, rather than dropping it open.
+
+- **Realtime hosts meter duration-billed sessions** (`adk-realtime`): `RealtimeAgent` and
+  `RealtimeRunner` connect their model inside the run's `ModelCallScope`, so a GPT-Live
+  session they host is metered and stopped at the run's spend cap instead of running
+  uncapped.
+
+- **`hang_up_on_freeze` retries a refused hang-up** (`adk-realtime`): four more attempts,
+  half a second apart and doubling, before the call is logged as still up.
+
+- **Flex on Gemini Flash and US inference on Claude are priced** (`adk-model`):
+  `gemini-3.8-flash`, `gemini-3.6-flash` and `gemini-3.5-flash-lite` have rate cards that
+  price flex at 50%; their priority and batch tiers stay unpriced, since Google publishes no
+  per-model figure. Claude Opus 5.5, Fable 5.2, Sonnet 5.5 and Haiku 5.5 price
+  `inference_geo: "us"` at 1.1× through `PriceContext::with_regional_processing`.
+
+- **A wake that reaches a sleeper while it parks is no longer lost** (`adk-kernel`): the park
+  hook rewrote the process row it had read, restoring a wake set that a wake routed in between
+  had consumed, so the woken run parked again at its claim and slept through the occurrence.
+  The hook now clears only the sleep request.
+
+- **Spend a refused reservation did not stop is recorded** (`adk-core`, `adk-session`,
+  `adk-realtime`): `SpendLedger::commit_unreserved` records spend without a reservation,
+  past every limit, and `ModelCallScope::commit_unreserved` records a refused call's cost,
+  units and receipt. `InMemorySpendLedger`, `SqliteSpendLedger` and `PostgresSpendLedger`
+  override the default, which a ledger already past a cap refuses. A GPT-Live backend
+  response refused with the ledger already over its cap, and decision tokens read after the
+  session's last commit, are now committed rather than left with only a receipt.
+
+- **Sandboxed Windows commands run Git's MSYS2 programs again** (`adk-sandbox`): Git for
+  Windows 2.56.1(2) builds `msys-2.0.dll` with ASLR, so the call's private copy of the runtime
+  was mapped elsewhere than Git's own, and every program of the installation a restricted-token
+  shell started — `ls`, `sleep`, `cat` — exited with status 127 at once. The private copy is now
+  relocated to the address where the installation's runtime is mapped, with ASLR off.
+
 ## [3.0.0] - 2026-11-30
 
 ### Highlights
@@ -17004,7 +18491,8 @@ Initial release - Published to crates.io.
 - Tokio async runtime
 - Google API key for Gemini
 
-[Unreleased]: https://github.com/zavora-ai/adk-rust/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/zavora-ai/adk-rust/compare/v3.1.0...HEAD
+[3.1.0]: https://github.com/zavora-ai/adk-rust/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/zavora-ai/adk-rust/compare/v2.3.0...v3.0.0
 [2.3.0]: https://github.com/zavora-ai/adk-rust/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/zavora-ai/adk-rust/compare/v2.1.0...v2.2.0

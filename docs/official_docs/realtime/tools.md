@@ -411,8 +411,8 @@ With the `guardrails` feature, `output_guardrails` screens each completed model 
 
 ```toml
 [dependencies]
-adk-realtime = { version = "3.0.0", features = ["openai", "integration", "guardrails"] }
-adk-guardrail = "3.0.0"
+adk-realtime = { version = "3.1.0", features = ["openai", "integration", "guardrails"] }
+adk-guardrail = "3.1.0"
 ```
 
 | Runtime | What is screened | A transform | A block |

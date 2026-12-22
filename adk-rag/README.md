@@ -26,7 +26,7 @@ A RAG pipeline with Gemini embeddings and the in-memory vector store. The progra
 
 ```toml
 [dependencies]
-adk-rag = { version = "3.0.0", features = ["gemini"] }
+adk-rag = { version = "3.1.0", features = ["gemini"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -78,12 +78,12 @@ An agent that searches a knowledge base to answer questions. The agent decides w
 
 ```toml
 [dependencies]
-adk-rag = { version = "3.0.0", features = ["gemini"] }
-adk-agent = "3.0.0"
-adk-core = "3.0.0"
-adk-model = "3.0.0"
-adk-runner = "3.0.0"
-adk-session = "3.0.0"
+adk-rag = { version = "3.1.0", features = ["gemini"] }
+adk-agent = "3.1.0"
+adk-core = "3.1.0"
+adk-model = "3.1.0"
+adk-runner = "3.1.0"
+adk-session = "3.1.0"
 futures = "0.3"
 tokio = { version = "1", features = ["full"] }
 ```
@@ -197,7 +197,7 @@ The `RagPipeline` wires these together. The `RagTool` wraps the pipeline as an `
 Uses Google's `gemini-embedding-2` model (3072 dimensions).
 
 ```toml
-adk-rag = { version = "3.0.0", features = ["gemini"] }
+adk-rag = { version = "3.1.0", features = ["gemini"] }
 ```
 
 ```rust
@@ -220,7 +220,7 @@ embedding task.
 Uses `text-embedding-3-small` (1536 dimensions) by default. Supports dimension truncation via Matryoshka.
 
 ```toml
-adk-rag = { version = "3.0.0", features = ["openai"] }
+adk-rag = { version = "3.1.0", features = ["openai"] }
 ```
 
 ```rust
@@ -286,7 +286,7 @@ fn main() {
 Connects to a Qdrant server over gRPC (`QdrantVectorStore::default_url()` uses `http://localhost:6334`).
 
 ```toml
-adk-rag = { version = "3.0.0", features = ["qdrant"] }
+adk-rag = { version = "3.1.0", features = ["qdrant"] }
 ```
 
 ```rust
@@ -308,7 +308,7 @@ returns the original chunk ID, and `delete` maps IDs the same way.
 Embedded vector database with no server required. Data persists to disk.
 
 ```toml
-adk-rag = { version = "3.0.0", features = ["lancedb"] }
+adk-rag = { version = "3.1.0", features = ["lancedb"] }
 ```
 
 > Requires `protoc` installed: `brew install protobuf` (macOS), `apt install protobuf-compiler` (Ubuntu).
@@ -334,7 +334,7 @@ collection's dimensions returns `RagError::VectorStoreError`.
 Use your existing PostgreSQL database for vector search.
 
 ```toml
-adk-rag = { version = "3.0.0", features = ["pgvector"] }
+adk-rag = { version = "3.1.0", features = ["pgvector"] }
 ```
 
 ```rust
@@ -367,7 +367,7 @@ a hyphen, so `my_docs` is the collection `my-docs`. Any other name returns
 `RagError::VectorStoreError` instead of being rewritten.
 
 ```toml
-adk-rag = { version = "3.0.0", features = ["agent-retrieval"] }
+adk-rag = { version = "3.1.0", features = ["agent-retrieval"] }
 ```
 
 ```rust
@@ -406,7 +406,7 @@ retrieval tool (corpus creation and file import stay in the Vertex AI console
 or management APIs):
 
 ```toml
-adk-rag = { version = "3.0.0", features = ["vertex-rag"] }
+adk-rag = { version = "3.1.0", features = ["vertex-rag"] }
 ```
 
 ```rust
@@ -509,7 +509,7 @@ The default `NoOpReranker` passes results through unchanged. Write your own to i
 
 ```toml
 [dependencies]
-adk-rag = { version = "3.0.0", features = ["gemini"] }
+adk-rag = { version = "3.1.0", features = ["gemini"] }
 async-trait = "0.1"
 tokio = { version = "1", features = ["full"] }
 ```
@@ -565,19 +565,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```toml
 # Core only (in-memory store, all chunkers, no external deps)
-adk-rag = "3.0.0"
+adk-rag = "3.1.0"
 
 # With Gemini embeddings
-adk-rag = { version = "3.0.0", features = ["gemini"] }
+adk-rag = { version = "3.1.0", features = ["gemini"] }
 
 # With OpenAI embeddings
-adk-rag = { version = "3.0.0", features = ["openai"] }
+adk-rag = { version = "3.1.0", features = ["openai"] }
 
 # With a persistent vector store
-adk-rag = { version = "3.0.0", features = ["gemini", "qdrant"] }
+adk-rag = { version = "3.1.0", features = ["gemini", "qdrant"] }
 
 # Everything
-adk-rag = { version = "3.0.0", features = ["full"] }
+adk-rag = { version = "3.1.0", features = ["full"] }
 ```
 
 | Feature | Enables | Extra dependency |

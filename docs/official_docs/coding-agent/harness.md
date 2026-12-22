@@ -33,11 +33,11 @@ let agent = coding.agent();   // Arc<dyn Agent> — hand to a Runner
 
 ```toml
 [dependencies]
-adk-agent = { version = "3.0.0", features = ["coding"] }
-adk-core = "3.0.0"
-adk-devtools = "3.0.0"
-adk-runner = "3.0.0"
-adk-session = "3.0.0"
+adk-agent = { version = "3.1.0", features = ["coding"] }
+adk-core = "3.1.0"
+adk-devtools = "3.1.0"
+adk-runner = "3.1.0"
+adk-session = "3.1.0"
 anyhow = "1"
 ```
 

@@ -32,8 +32,8 @@ Use `adk-awp` when you need to:
 
 ```toml
 [dependencies]
-adk-awp = "3.0.0"
-awp-types = "3.0.0"
+adk-awp = "3.1.0"
+awp-types = "3.1.0"
 async-trait = "0.1"
 axum = "0.8"
 serde_json = "1"
@@ -44,7 +44,7 @@ Or use the meta-crate, where the `awp` feature (in `enterprise` and `full`) re-e
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["awp"] }
+adk-rust = { version = "3.1.0", features = ["awp"] }
 ```
 
 | Feature | Default | Enables |
@@ -120,7 +120,7 @@ fn edge() -> axum::Router {
 
 ```toml
 [dependencies]
-adk-awp = { version = "3.0.0", features = ["verify"] }
+adk-awp = { version = "3.1.0", features = ["verify"] }
 ```
 
 ## Quick Start

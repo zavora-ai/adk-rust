@@ -14,9 +14,9 @@ advisor tool, and any `Llm` can be the advisor.
 
 ```toml
 [dependencies]
-adk-agent = "3.0.0"
-adk-model = { version = "3.0.0", features = ["anthropic"] }
-adk-tool = "3.0.0"
+adk-agent = "3.1.0"
+adk-model = { version = "3.1.0", features = ["anthropic"] }
+adk-tool = "3.1.0"
 ```
 
 ## Usage

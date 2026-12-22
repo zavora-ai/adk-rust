@@ -61,11 +61,11 @@ An agent with tools needs a model whose library page lists tools. Thinking outpu
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["ollama"] }
+adk-rust = { version = "3.1.0", features = ["ollama"] }
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
 # For the tool-calling sample:
-adk-tool = "3.0.0"
+adk-tool = "3.1.0"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -66,13 +66,13 @@ Local stdio MCP support is opt-in:
 
 ```toml
 [dependencies]
-adk-tool = { version = "3.0.0", features = ["mcp"] }
+adk-tool = { version = "3.1.0", features = ["mcp"] }
 ```
 
 Add Streamable HTTP when connecting to remote services:
 
 ```toml
-adk-tool = { version = "3.0.0", features = ["mcp", "http-transport"] }
+adk-tool = { version = "3.1.0", features = ["mcp", "http-transport"] }
 ```
 
 Through the umbrella crate, the `mcp`, `mcp-http`, and `mcp-sampling` features of
@@ -277,7 +277,7 @@ A server may give a tool an interactive app (MCP Apps 2026-01-26): the tool's
 `mcp-apps` feature reads it on the client side:
 
 ```toml
-adk-tool = { version = "3.0.0", features = ["mcp", "mcp-apps"] }
+adk-tool = { version = "3.1.0", features = ["mcp", "mcp-apps"] }
 ```
 
 | Part | What it does |

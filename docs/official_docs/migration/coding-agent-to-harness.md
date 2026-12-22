@@ -23,17 +23,17 @@ attribute; the [2.x → 3.0 guide](2.x-to-3.0.md) covers the rest of the upgrade
 ```toml
 [dependencies]
 # Before: adk_agent::coding
-# adk-agent = { version = "3.0.0", features = ["coding"] }
+# adk-agent = { version = "3.1.0", features = ["coding"] }
 
 # After
-adk-harness = "3.0.0"
-adk-devtools = "3.0.0"
-adk-model = "3.0.0"
-adk-runner = "3.0.0"
-adk-session = "3.0.0"
+adk-harness = "3.1.0"
+adk-devtools = "3.1.0"
+adk-model = "3.1.0"
+adk-runner = "3.1.0"
+adk-session = "3.1.0"
 ```
 
-`adk-rust = { version = "3.0.0", features = ["harness"] }` brings the same crates through
+`adk-rust = { version = "3.1.0", features = ["harness"] }` brings the same crates through
 the umbrella, as `adk_rust::harness`.
 
 ## The preset

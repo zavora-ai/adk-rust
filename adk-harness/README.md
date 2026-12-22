@@ -78,7 +78,7 @@ see [`adk-kernel`](https://github.com/zavora-ai/adk-rust/blob/main/adk-kernel/RE
 
 ```toml
 [dependencies]
-adk-harness = "3.0.0"
+adk-harness = "3.1.0"
 ```
 
 Or use the umbrella crate:
@@ -91,7 +91,7 @@ Or use the umbrella crate:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["autonomy"] }
+adk-rust = { version = "3.1.0", features = ["autonomy"] }
 ```
 
 The [autonomous agent guide](https://github.com/zavora-ai/adk-rust/blob/main/docs/official_docs/autonomy/index.md)

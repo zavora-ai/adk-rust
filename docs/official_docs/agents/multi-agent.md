@@ -198,7 +198,7 @@ Add dependencies to `Cargo.toml`:
 
 ```toml
 [dependencies]
-adk-rust = "3.0.0"
+adk-rust = "3.1.0"
 tokio = { version = "1", features = ["full"] }
 dotenvy = "0.15"
 ```

@@ -22,7 +22,7 @@ Plugin system for ADK-Rust agents.
 
 ```toml
 [dependencies]
-adk-plugin = "3.0.0"
+adk-plugin = "3.1.0"
 ```
 
 ## Quick Start

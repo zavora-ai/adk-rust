@@ -11,7 +11,7 @@ writes a signed `vision.*` audit record. This page implements spec 3.7 §7.8, §
 
 ```toml
 [dependencies]
-adk-vision = { version = "3.0.0", features = ["guardrail"] }
+adk-vision = { version = "3.1.0", features = ["guardrail"] }
 ```
 
 > **Note:** spec 3.7 Q1, revised 2026-11-25: every restriction is an opt-in. With no rules
@@ -239,7 +239,7 @@ through `VisionCx::with_audit`; the gate also writes each release and refusal to
 
 ```toml
 [dependencies]
-adk-harness = { version = "3.0.0", features = ["vision"] }
+adk-harness = { version = "3.1.0", features = ["vision"] }
 ```
 
 ```rust
@@ -293,7 +293,7 @@ redactor wiring:
 
 ```toml
 [dependencies]
-adk-harness = { version = "3.0.0", features = ["vision-local"] }
+adk-harness = { version = "3.1.0", features = ["vision-local"] }
 ```
 
 | Class | `vision-local` | Without it |

@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "adk-agent"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-guardrail",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "adk-anthropic"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "adk-artifact"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "adk-auth"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "adk-computer-use"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-auth",
  "adk-core",
@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "adk-core"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "adk-devtools"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-sandbox",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "adk-eval"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-model",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "adk-gemini"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "async-stream",
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "adk-graph"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "async-stream",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "adk-guardrail"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "adk-managed"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-core",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "adk-memory"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "adk-model"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-anthropic",
  "adk-core",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "adk-plugin"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "serde_json",
@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "adk-runner"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-artifact",
  "adk-core",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "adk-rust"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-anthropic",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "adk-rust-macros"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "adk-sandbox"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "adk-server"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "a2a-protocol-types",
  "adk-agent",
@@ -411,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "adk-session"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "adk-skill"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-plugin",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "adk-telemetry"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "adk-tool"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-rust-macros",

@@ -19,7 +19,7 @@ kernel and "Confirm it's you". It implies `web`.
 
 ```toml
 [dependencies]
-adk-surface = { version = "3.0.0", features = ["mobile"] }
+adk-surface = { version = "3.1.0", features = ["mobile"] }
 ```
 
 ## Serving the phone with `adk-rust up`

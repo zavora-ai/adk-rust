@@ -282,9 +282,9 @@ the harness from the definition, and the runtime runs it in its supervised sessi
 
 ```toml
 [dependencies]
-adk-harness = { version = "3.0.0", features = ["managed"] }
-adk-managed = { version = "3.0.0", features = ["openai"] }
-adk-session = "3.0.0"
+adk-harness = { version = "3.1.0", features = ["managed"] }
+adk-managed = { version = "3.1.0", features = ["openai"] }
+adk-session = "3.1.0"
 ```
 
 ```rust

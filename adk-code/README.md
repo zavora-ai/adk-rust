@@ -33,15 +33,15 @@ The crate provides:
 
 ```toml
 [dependencies]
-adk-code = "3.0.0"
-adk-sandbox = "3.0.0"
+adk-code = "3.1.0"
+adk-sandbox = "3.1.0"
 ```
 
 Or use the meta-crate, where the `code` feature (included in `full`) re-exports it:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["code"] }
+adk-rust = { version = "3.1.0", features = ["code"] }
 ```
 
 ## Architecture

@@ -16,11 +16,11 @@ Action nodes are the building blocks of visual and programmatic workflow graphs:
 
 ```toml
 [dependencies]
-adk-action = "3.0.0"
-adk-graph = { version = "3.0.0", features = ["action"] }
+adk-action = "3.1.0"
+adk-graph = { version = "3.1.0", features = ["action"] }
 
 # Or through the umbrella crate (re-exports `adk_action` and `adk_rust::graph`)
-adk-rust = { version = "3.0.0", features = ["action"] }
+adk-rust = { version = "3.1.0", features = ["action"] }
 ```
 
 | Feature (`adk-graph` / `adk-rust`) | Adds |

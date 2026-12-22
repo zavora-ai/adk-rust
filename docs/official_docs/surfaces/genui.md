@@ -16,7 +16,7 @@ home's own card, as for any held call.
 
 ```toml
 [dependencies]
-adk-surface = { version = "3.0.0", features = ["web", "genui"] }
+adk-surface = { version = "3.1.0", features = ["web", "genui"] }
 ```
 
 | Part | Feature | What it is |
@@ -45,7 +45,7 @@ and `adk-tool/mcp-apps` (wave 4 decision 16):
 
 ```toml
 [dependencies]
-adk-surface = { version = "3.0.0", features = ["web", "genui-apps"] }
+adk-surface = { version = "3.1.0", features = ["web", "genui-apps"] }
 ```
 
 ## In `adk-rust`

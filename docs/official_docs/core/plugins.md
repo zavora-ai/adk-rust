@@ -12,11 +12,11 @@ guardrails, caching, cost tracking, and other middleware. It has two plugin kind
 
 ```toml
 [dependencies]
-adk-plugin = "3.0.0"
-adk-runner = "3.0.0"
+adk-plugin = "3.1.0"
+adk-runner = "3.1.0"
 # `EnhancedPlugin` on `LlmAgent` needs adk-agent's `enhanced-plugins` feature;
 # adk-rust's `plugin` feature (in the `standard` tier) enables it.
-adk-agent = { version = "3.0.0", features = ["enhanced-plugins"] }
+adk-agent = { version = "3.1.0", features = ["enhanced-plugins"] }
 ```
 
 ## Runner plugins

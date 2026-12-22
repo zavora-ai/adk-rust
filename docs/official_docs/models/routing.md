@@ -16,9 +16,9 @@ providers behind the routes and of the decision backend:
 
 ```toml
 [dependencies]
-adk-agent = "3.0.0"
-adk-core = "3.0.0"
-adk-model = { version = "3.0.0", features = ["gemini", "openai"] }
+adk-agent = "3.1.0"
+adk-core = "3.1.0"
+adk-model = { version = "3.1.0", features = ["gemini", "openai"] }
 ```
 
 ## Usage

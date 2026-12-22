@@ -5,7 +5,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! adk-rust = { version = "3.0.0", features = ["openai"] }
+//! adk-rust = { version = "3.1.0", features = ["openai"] }
 //! ```
 
 use adk_rust::Launcher;

@@ -184,7 +184,7 @@ combinations prevent duplicate execution.
 
 ```toml
 [dependencies]
-adk-session = { version = "3.0.0", features = ["sqlite"] }
+adk-session = { version = "3.1.0", features = ["sqlite"] }
 ```
 
 ```rust

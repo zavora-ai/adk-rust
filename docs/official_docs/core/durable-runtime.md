@@ -175,7 +175,7 @@ Day names (`Mon-Fri`, `SAT,SUN`) mean the same days in both. Evaluating cron spe
 
 ```toml
 [dependencies]
-adk-core = { version = "3.0.0", features = ["cron"] }
+adk-core = { version = "3.1.0", features = ["cron"] }
 ```
 
 `ScheduleStore::upsert` assigns revisions: 1 on insert, the previous revision plus one on a

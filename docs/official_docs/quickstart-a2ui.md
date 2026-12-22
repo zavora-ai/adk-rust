@@ -13,10 +13,10 @@ the home's own card. [Agent-Drawn UI](surfaces/genui.md) covers the feature in f
 
 ```toml
 [dependencies]
-adk-surface = { version = "3.0.0", features = ["web", "genui"] }
-adk-agent = "3.0.0"
-adk-model = "3.0.0"
-adk-tool = "3.0.0"
+adk-surface = { version = "3.1.0", features = ["web", "genui"] }
+adk-agent = "3.1.0"
+adk-model = "3.1.0"
+adk-tool = "3.1.0"
 anyhow = "1"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }

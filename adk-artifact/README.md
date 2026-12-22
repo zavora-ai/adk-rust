@@ -34,9 +34,9 @@ Auto-assigned versions start at `0` (matching adk-python; the in-memory and file
 
 ```toml
 [dependencies]
-adk-artifact = { version = "3.0.0", features = ["gcs"] }
+adk-artifact = { version = "3.1.0", features = ["gcs"] }
 # or via the umbrella crate:
-adk-rust = { version = "3.0.0", features = ["minimal", "gcs-artifacts"] }
+adk-rust = { version = "3.1.0", features = ["minimal", "gcs-artifacts"] }
 ```
 
 ```rust,no_run
@@ -52,14 +52,14 @@ fn main() -> adk_core::Result<()> {
 
 ```toml
 [dependencies]
-adk-artifact = "3.0.0"
+adk-artifact = "3.1.0"
 ```
 
 Or via the umbrella crate:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["artifacts"] }
+adk-rust = { version = "3.1.0", features = ["artifacts"] }
 ```
 
 ## Quick Start

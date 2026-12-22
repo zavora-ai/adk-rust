@@ -837,8 +837,8 @@ Run eval sets from an integration test, where the agent under test is constructe
 
 ```toml
 [dev-dependencies]
-adk-core = "3.0.0"
-adk-eval = { version = "3.0.0", features = ["ci-helpers"] }
+adk-core = "3.1.0"
+adk-eval = { version = "3.1.0", features = ["ci-helpers"] }
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
@@ -940,7 +940,7 @@ A Rust agent binary that speaks the protocol, built from the same agent as the a
 
 ```toml
 [dependencies]
-adk-rust = "3.0.0"
+adk-rust = "3.1.0"
 anyhow = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread"] }
@@ -1115,7 +1115,7 @@ The same functions run in Rust, over an export or over daily series a caller agg
 
 ```toml
 [dependencies]
-adk-eval = "3.0.0"
+adk-eval = "3.1.0"
 chrono = "0.4"
 ```
 

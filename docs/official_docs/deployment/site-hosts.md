@@ -24,7 +24,7 @@ the releases that share it.
 
 ```toml
 [dependencies]
-adk-site = { version = "3.0.0", features = ["host-s3", "host-netlify"] }
+adk-site = { version = "3.1.0", features = ["host-s3", "host-netlify"] }
 ```
 
 A host with `Atomicity::None` cannot serve a site whose batch window is under one minute

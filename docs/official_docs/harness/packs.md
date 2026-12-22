@@ -13,10 +13,10 @@ off by default (`adk-harness` features `browser` and `computer-use`; on the umbr
 
 ```toml
 [dependencies]
-adk-harness = { version = "3.0.0", features = ["browser"] }
-adk-browser = "3.0.0"
-adk-devtools = "3.0.0"
-adk-core = "3.0.0"
+adk-harness = { version = "3.1.0", features = ["browser"] }
+adk-browser = "3.1.0"
+adk-devtools = "3.1.0"
+adk-core = "3.1.0"
 anyhow = "1"
 ```
 
@@ -93,10 +93,10 @@ allowlist. Start a `chromedriver` on that port first.
 
 ```toml
 [dependencies]
-adk-harness = { version = "3.0.0", features = ["computer-use"] }
-adk-computer-use = "3.0.0"
-adk-devtools = "3.0.0"
-adk-core = "3.0.0"
+adk-harness = { version = "3.1.0", features = ["computer-use"] }
+adk-computer-use = "3.1.0"
+adk-devtools = "3.1.0"
+adk-core = "3.1.0"
 anyhow = "1"
 ```
 

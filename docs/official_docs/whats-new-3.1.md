@@ -1,0 +1,159 @@
+# What's New in 3.1
+
+ADK-Rust 3.1.0 adds decision models, receipts for every metered model call, provider-neutral
+request options and three new realtime transports, and moves every default to a
+current-generation model. This page lists what 3.1 adds, by area, with the feature that turns
+it on and the guide that covers it.
+
+> **Note:** 3.1.0 is a minor release: every public change is additive and a 3.0 project
+> compiles unchanged. [Changed defaults](#changed-defaults) lists the behaviour that differs
+> without a code change; the [changelog](../../CHANGELOG.md) has an entry for every change.
+
+| Area | Crates | Feature | Start with |
+|------|--------|---------|------------|
+| [Decision models](#decision-models) | `adk-core`, `adk-model`, `adk-gemini`, `adk-agent`, `adk-graph`, `adk-eval` | every tier; `decisions` in `full` for the Gemini, System One and logprob backends | [Decision models](core/core.md#decision-models) |
+| [Receipts and budgets](#receipts-and-budgets) | `adk-core`, `adk-runner`, `adk-model`, `adk-session` | every tier | [Receipts](security/spend-ledger.md#receipts) |
+| [Request options](#request-options) | `adk-core`, `adk-model` | every tier | [Request options](core/core.md#request-options) |
+| [Governance](#governance) | `adk-core`, `adk-agent`, `adk-runner`, `adk-tool`, `adk-computer-use` | every tier | [Tool authorization](security/tool-authorization.md) |
+| [Realtime](#realtime) | `adk-realtime` | `openai-live`, `muse-voice`, `gemini-live-interactions`, `realtime-recovery`; in no tier | [Realtime providers](realtime/providers.md) |
+| [Models and providers](#models-and-providers) | `adk-model`, `adk-anthropic`, `adk-gemini` | per provider feature | [Model providers](models/providers.md) |
+
+## Decision Models
+
+A decision model answers a named, bounded question — approve or deny, pick one of these, score
+this — instead of writing prose.
+
+- **`DecisionModel`** (`adk-core`) is the trait; `DecisionTurn<T>` asks for a typed answer and
+  repairs a reply its validator rejects.
+- **Backends**: OpenAI Decisions (`OpenAIDecisionModel`, feature `openai`), Gemini Decisions
+  (feature `gemini-decisions`), System One, vLLM and logprob backends (feature `systemone`), and
+  `PromptedDecisionModel`, which asks any `Llm`.
+- **On the tool path**: `DecisionGate` puts an advisory decision in front of a governed call; a
+  model reviewer and the `adk-eval` judges run on any decision model.
+- **In workflows**: `DecisionNode` (`adk-graph`) and `DecisionAgent` (`adk-agent`) branch on a
+  decision; `RoutedLlm` sends each request to the client its route names.
+- **Calibration**: `ThresholdStore` keeps the threshold each question passes at, and `adk-eval`
+  runs calibration sets against it.
+
+Guides: [Decision models](core/core.md#decision-models),
+[Typed decision turns](core/core.md#typed-decision-turns),
+[Decision gate](security/tool-authorization.md#decision-gate),
+[Gemini Decisions](models/gemini-decisions.md), [System One](models/systemone.md),
+[Routing](models/routing.md).
+
+## Receipts and Budgets
+
+- **`Receipt`** records every metered model call: the model and tier the provider served, the
+  request ID, token and unit usage, and the cost the rate card gives it.
+- **Rate cards** (`adk_model::pricing::RateCard`) price every current-generation model,
+  including cache writes, dated snapshots, service tiers and built-in tool fees. A tier the
+  catalog does not price leaves the cost unset instead of guessing.
+- **`BudgetLedger`** holds a call's worst case before it runs and settles it after, across a
+  tree of parent and child budgets and across processes; `SqliteBudgetLedger` and the
+  PostgreSQL ledger make it durable.
+- **`TurnJournal`** records a model turn under a key so a resumed run replays the recorded
+  answer instead of paying for the turn twice; `adk-session` ships durable journals.
+- **Capability rows**: `catalog::capabilities(provider, model)` states what a model accepts —
+  audio and video input, effort levels, sampling parameters — and providers shape requests
+  from it.
+
+Guides: [Receipts](security/spend-ledger.md#receipts),
+[Budget tree](security/spend-ledger.md#budget-tree),
+[Durable stores](security/durable-stores.md).
+
+## Request Options
+
+`RequestOptions` carries the options every provider understands in one neutral form: effort
+and its fallback policy, tool choice, service tier, cache policy, end-user identity, compaction
+policy and a per-request model. Each provider maps the options it supports and reports the
+ones it does not.
+
+- `EndUser::hashed` and `EndUserIdentity::hashed_session_user` name the end user by a salted
+  hash, so a provider never receives the raw user ID.
+- History carries configuration changes, opaque provider items and pending tool results, so a
+  conversation that used them replays on the same provider.
+- Async tools: on a model that supports them, a long-running tool returns a pending result
+  and the answer arrives in a later turn (`OpenAIResponsesClient`, `AnthropicClient`).
+
+Guides: [Request options](core/core.md#request-options),
+[History items](core/core.md#history-items), [GPT-6](models/openai-gpt6.md).
+
+## Governance
+
+Each item extends the one governed tool path 3.0 introduced.
+
+| Addition | What it does |
+|----------|--------------|
+| Effect classes | `adk_core::EffectClass` names what a tool does to the world; policies and grants match on it |
+| Policy verdicts and approval windows | A verdict can return a call unmade, and a held call's approval deadline is fixed when it is first held |
+| Standing grants and pause per task | A run names its task; a grant covers that task's calls of one effect class, and a task pauses on its own |
+| Tool-declared confirmation | `Tool::requires_confirmation` asks for approval from inside the tool; `ConfirmationSource` records whether a person or a program answered |
+| Resource lanes | `Tool::resource_lane` makes calls that share a resource, such as the desktop, run one at a time |
+| Post-condition checks | A tool states what a successful action leaves behind; an unmet check on a non-idempotent call is reported as outcome unknown |
+| Policy stops | `AdkError::policy_stop` marks a provider's safety refusal as final, so nothing retries it |
+| Client-executed provider calls | OpenAI's shell, patch and computer calls run through the governed path, one governed call per action |
+
+Guides: [Tool authorization](security/tool-authorization.md),
+[Computer use](computer-use/index.md).
+
+## Realtime
+
+| Transport | Feature | Tier | Adds |
+|-----------|---------|------|------|
+| OpenAI GPT-Live 1.2 | `openai-live` | Experimental | Speech and video sessions over WebSocket, WebRTC and SIP; sideband and standby; store, fork and reconnect; delegation to a Responses or Decisions run; duration metering |
+| Meta Muse Realtime Voice | `muse-voice` | Experimental | Voice sessions with tool calls and a delegation bridge |
+| Gemini Live Interactions | `gemini-live-interactions` | Experimental | `gemini-live-1` over the Interactions API |
+| Session recovery | `realtime-recovery` | Experimental | `RecoverySupervisor` reconnects a long-lived session before or after the provider ends it and restores its state |
+
+`gemini-live-1` is the Gemini Live default. `RealtimeAgent` and the realtime runners host all
+three transports and meter sessions billed by duration.
+
+Guides: [Realtime providers](realtime/providers.md), [Recovery](realtime/recovery.md),
+[Telephony](realtime/telephony.md).
+
+## Models and Providers
+
+| Provider | Additions |
+|----------|-----------|
+| OpenAI | GPT-6.3, GPT-6.2, GPT-Live and the Decisions models in the catalog; audio and video input, persistent reasoning, standalone compaction and configuration changes on `OpenAIResponsesClient` |
+| Anthropic | API version `2026-10-21`, bearer-token credentials, async tools, raw requests, detailed errors, the generally available Files and Skills APIs, Managed Agents completeness, current tool versions |
+| Gemini | `gemini-helium`, Gemini Decisions, request options, the `us` and `eu` multi-region Vertex AI hosts |
+| DeepSeek | Files API, hosted web tools, model discovery and balance, effort on its own scale, the safety check |
+| Mistral | Mistral 5, Small 4 and Large 4 in the catalog; thinking replay; requests that follow Mistral's chat schema |
+| Meta Muse | Ember 1.1, Image 2, Video 2 and Realtime Voice in the catalog; the Image 2 and Video 2 clients; metered built-in tools |
+
+Guides: [Model providers](models/providers.md), [Anthropic](models/anthropic.md),
+[OpenAI Responses](models/openai-responses.md).
+
+## Changed Defaults
+
+A 3.0 project that names no model, or names one of the models below, behaves differently on
+3.1 without a code change.
+
+| Default | 3.0 | 3.1 |
+|---------|-----|-----|
+| Gemini (`GEMINI_DEFAULT`) | `gemini-3.8-flash` | `gemini-helium` |
+| OpenAI (`OPENAI_DEFAULT`) | `gpt-6.1-sol` | `gpt-6.2-sol` |
+| Gemini Live (`GEMINI_LIVE_DEFAULT`) | `gemini-3.1-flash-live-preview` | `gemini-live-1` |
+| Codestral 25.08 | Accepted | Refused before sending; `mistral-small-latest` replaces it |
+| Muse Contributor checkpoints | Accepted | Retired by Meta; refused before sending |
+| `cargo adk new --with-yaml` | Writes `temperature: 0.7` | Writes no sampling parameter |
+| DeepSeek requests | Send the output cap and penalties | Leave them out |
+
+`adk-model/src/catalog.rs` lists every provider's default, deprecated and retired IDs.
+
+## Security
+
+- `serde_json` 1.0.157 is the workspace minimum.
+- `adk-sandbox` requires Wasmtime 48.0.12 with the `wasm` feature.
+- Tool wrappers in `adk-auth`, `adk-harness` and the other wrapping crates forward a call's
+  intent and resource lanes, so a wrapped tool is governed as the tool it wraps.
+
+## Not in 3.1.0
+
+| Item | State |
+|------|-------|
+| Steering a running turn (spec 3.8 C9) | Designed; not built |
+| Programmatic tool calling (spec 3.8 C11) | Designed; not built |
+| `Runner::builder().end_user_identity(..)` | `EndUserIdentity` ships in `adk-core`; the runner does not apply it yet |
+| Recovery on the Gemini Live Interactions transport | The transport reports `requiresReconnection`; `RecoverySupervisor` does not act on it yet |

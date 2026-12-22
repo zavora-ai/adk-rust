@@ -43,23 +43,23 @@ Tool system for Rust Agent Development Kit (ADK-Rust) agents (FunctionTool, MCP,
 
 ```toml
 [dependencies]
-adk-tool = "3.0.0"
+adk-tool = "3.1.0"
 
 # Or, for local MCP servers via stdio:
-# adk-tool = { version = "3.0.0", features = ["mcp"] }
+# adk-tool = { version = "3.1.0", features = ["mcp"] }
 
 # Or, for remote MCP servers via HTTP (implies `mcp`):
-# adk-tool = { version = "3.0.0", features = ["http-transport"] }
+# adk-tool = { version = "3.1.0", features = ["http-transport"] }
 
 # Or, to publish tools as an MCP server (implies `mcp`):
-# adk-tool = { version = "3.0.0", features = ["mcp-server"] }
+# adk-tool = { version = "3.1.0", features = ["mcp-server"] }
 ```
 
 Or use the meta-crate:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["tools"] }
+adk-rust = { version = "3.1.0", features = ["tools"] }
 ```
 
 ## Quick Start

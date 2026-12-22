@@ -13,7 +13,7 @@ a team of eight agents inside the authority, budget and guardrails of its charte
 
 ```toml
 [dependencies]
-adk-website = "3.0.0"
+adk-website = "3.1.0"
 ```
 
 The product holds no framework code: the agents, tools, partitions and autonomy ladder come

@@ -18,11 +18,11 @@ wiring: `adk-realtime` carries the session, the hold, the metering and the guard
 
 ```toml
 [dependencies]
-adk-harness = { version = "3.0.0", features = ["voice"] }
-adk-realtime = { version = "3.0.0", features = ["integration", "gemini"] }
-adk-devtools = "3.0.0"
-adk-session = "3.0.0"
-adk-core = "3.0.0"
+adk-harness = { version = "3.1.0", features = ["voice"] }
+adk-realtime = { version = "3.1.0", features = ["integration", "gemini"] }
+adk-devtools = "3.1.0"
+adk-session = "3.1.0"
+adk-core = "3.1.0"
 anyhow = "1"
 ```
 

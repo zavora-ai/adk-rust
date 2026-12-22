@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "adk-acp"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-core",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "adk-action"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "proptest",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "adk-agent"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-auth",
  "adk-core",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "adk-anthropic"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "adk-artifact"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-gcp",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "adk-audio"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-model",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "adk-auth"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "adk-awp"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-auth",
  "adk-core",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "adk-bench"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-core",
@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "adk-browser"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "adk-cli"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-artifact",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "adk-code"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-gcp",
@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "adk-codeact-monty"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-code",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "adk-computer-use"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-auth",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "adk-core"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "async-stream",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "adk-deploy"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-gcp",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "adk-devtools"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-sandbox",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "adk-drivers"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-core",
@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "adk-enterprise"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "async-stream",
  "bytes",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "adk-eval"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-core",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "adk-gcp"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "axum",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "adk-gemini"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "async-stream",
@@ -714,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "adk-graph"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-action",
  "adk-agent",
@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "adk-guardrail"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-gcp",
@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "adk-harness"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-acp",
  "adk-agent",
@@ -843,7 +843,7 @@ dependencies = [
 
 [[package]]
 name = "adk-kernel"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-core",
@@ -900,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "adk-managed"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-core",
@@ -927,7 +927,7 @@ dependencies = [
 
 [[package]]
 name = "adk-memory"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-gcp",
@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "adk-mistralrs"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-core",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "adk-model"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-anthropic",
  "adk-core",
@@ -1021,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "adk-payments"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-artifact",
@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "adk-plugin"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "serde_json",
@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "adk-rag"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-gcp",
@@ -1100,7 +1100,7 @@ dependencies = [
 
 [[package]]
 name = "adk-realtime"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-core",
@@ -1155,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "adk-retry-reflect"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-plugin",
@@ -1168,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "adk-runner"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-artifact",
  "adk-core",
@@ -1194,7 +1194,7 @@ dependencies = [
 
 [[package]]
 name = "adk-rust"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-acp",
  "adk-action",
@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "adk-rust-macros"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-tool",
@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "adk-sandbox"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "async-trait",
@@ -1294,7 +1294,7 @@ dependencies = [
 
 [[package]]
 name = "adk-server"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "a2a-protocol-types",
  "adk-agent",
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "adk-session"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-gcp",
@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "adk-site"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-artifact",
  "adk-auth",
@@ -1432,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "adk-skill"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-core",
  "adk-gcp",
@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "adk-surface"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-action",
  "adk-agent",
@@ -1531,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "adk-telemetry"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "google-cloud-auth 1.19.0",
  "http",
@@ -1550,7 +1550,7 @@ dependencies = [
 
 [[package]]
 name = "adk-tool"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-code",
@@ -1591,7 +1591,7 @@ dependencies = [
 
 [[package]]
 name = "adk-vision"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-artifact",
@@ -1643,7 +1643,7 @@ dependencies = [
 
 [[package]]
 name = "adk-vision-sam-codec"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "proptest",
  "serde_json",
@@ -1652,7 +1652,7 @@ dependencies = [
 
 [[package]]
 name = "adk-website"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-agent",
  "adk-artifact",
@@ -2799,7 +2799,7 @@ dependencies = [
 
 [[package]]
 name = "awp-types"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "chrono",
  "proptest",
@@ -4401,7 +4401,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-adk"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "adk-bench",
  "adk-core",

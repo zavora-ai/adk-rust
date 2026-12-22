@@ -19,7 +19,7 @@ All components use the `cpal` crate for cross-platform audio (CoreAudio on macOS
 ```toml
 [dependencies]
 # Cross-platform (macOS, Linux, Windows) via cpal
-adk-audio = { version = "3.0.0", features = ["desktop-audio"] }
+adk-audio = { version = "3.1.0", features = ["desktop-audio"] }
 ```
 
 The `desktop-audio` feature adds `cpal` as a dependency; `VadProcessor` is always compiled. It is not part of the `all` feature, since it needs audio hardware. On Linux it links ALSA, so install `libasound2-dev`.

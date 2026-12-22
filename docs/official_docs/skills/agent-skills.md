@@ -20,7 +20,7 @@ and `Runner` use it behind their `skills` feature.
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["standard"] }
+adk-rust = { version = "3.1.0", features = ["standard"] }
 ```
 
 > **Note:** `skills` is not a default feature of `adk-agent` or `adk-runner`, and `minimal`
@@ -29,9 +29,9 @@ adk-rust = { version = "3.0.0", features = ["standard"] }
 
 ```toml
 [dependencies]
-adk-agent = { version = "3.0.0", features = ["skills"] }
-adk-runner = { version = "3.0.0", features = ["skills"] }
-adk-skill = "3.0.0"
+adk-agent = { version = "3.1.0", features = ["skills"] }
+adk-runner = { version = "3.1.0", features = ["skills"] }
+adk-skill = "3.1.0"
 ```
 
 | Feature | Crate | Adds |

@@ -197,7 +197,7 @@ sends (S-I9).
 
 ```toml
 [dependencies]
-adk-kernel = { version = "3.0.0", features = ["channels"] }
+adk-kernel = { version = "3.1.0", features = ["channels"] }
 ```
 
 | Rule | What the gateway does |

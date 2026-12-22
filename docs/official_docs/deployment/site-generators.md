@@ -18,7 +18,7 @@ the same launch gate.
 
 ```toml
 [dependencies]
-adk-site = { version = "3.0.0", features = ["gen-hugo"] }
+adk-site = { version = "3.1.0", features = ["gen-hugo"] }
 ```
 
 ## How a build runs

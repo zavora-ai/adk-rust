@@ -47,7 +47,7 @@ sequenceDiagram
 
 ```toml
 [dependencies]
-adk-runner = "3.0.0"
+adk-runner = "3.1.0"
 ```
 
 ## Building a Runner

@@ -33,14 +33,14 @@ Agents reach memory through the runner, which attaches a memory service to each 
 
 ```toml
 [dependencies]
-adk-memory = "3.0.0"
+adk-memory = "3.1.0"
 ```
 
 Or use the meta-crate:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["memory"] }
+adk-rust = { version = "3.1.0", features = ["memory"] }
 ```
 
 ## Quick Start
@@ -49,8 +49,8 @@ The examples use these dependencies:
 
 ```toml
 [dependencies]
-adk-core = "3.0.0"
-adk-memory = "3.0.0"
+adk-core = "3.1.0"
+adk-memory = "3.1.0"
 chrono = "0.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -237,10 +237,10 @@ fn main() {
 
 ```toml
 # SQLite
-adk-memory = { version = "3.0.0", features = ["sqlite-memory"] }
+adk-memory = { version = "3.1.0", features = ["sqlite-memory"] }
 
 # PostgreSQL + pgvector
-adk-memory = { version = "3.0.0", features = ["database-memory"] }
+adk-memory = { version = "3.1.0", features = ["database-memory"] }
 ```
 
 ## Backend Notes

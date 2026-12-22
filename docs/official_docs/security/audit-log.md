@@ -20,9 +20,9 @@ standard signed-note verifiers and witnesses accept them.
 
 ```toml
 [dependencies]
-adk-auth = { version = "3.0.0", features = ["signed-audit"] }
-adk-core = "3.0.0"
-adk-session = { version = "3.0.0", features = ["postgres"] }
+adk-auth = { version = "3.1.0", features = ["signed-audit"] }
+adk-core = "3.1.0"
+adk-session = { version = "3.1.0", features = ["postgres"] }
 ```
 
 ```rust

@@ -13,7 +13,7 @@ while their switches are on. The record keeps a note of the answer, never the re
 
 ```toml
 [dependencies]
-adk-surface = { version = "3.0.0", features = ["web", "voice"] }
+adk-surface = { version = "3.1.0", features = ["web", "voice"] }
 ```
 
 | Light | Dark |

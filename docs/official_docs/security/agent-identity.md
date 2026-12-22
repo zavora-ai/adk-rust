@@ -356,7 +356,7 @@ subject; it then fetches the issuer's keys itself, so the agent holds no secret 
 
 ```toml
 [dependencies]
-adk-auth = { version = "3.0.0", features = ["agent-federation"] }
+adk-auth = { version = "3.1.0", features = ["agent-federation"] }
 ```
 
 ### The issuer

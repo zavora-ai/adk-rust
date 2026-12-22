@@ -30,14 +30,14 @@ Agent execution runtime for ADK-Rust.
 
 ```toml
 [dependencies]
-adk-runner = "3.0.0"
+adk-runner = "3.1.0"
 ```
 
 Or use the umbrella crate, whose default `minimal` tier includes the runner:
 
 ```toml
 [dependencies]
-adk-rust = "3.0.0"
+adk-rust = "3.1.0"
 ```
 
 ## Feature Flags

@@ -41,8 +41,8 @@ that may cross.
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["harness-kernel"] }
-adk-devtools = "3.0.0"
+adk-rust = { version = "3.1.0", features = ["harness-kernel"] }
+adk-devtools = "3.1.0"
 ```
 
 ```rust
@@ -336,7 +336,7 @@ A new backend passes `partition_store_conformance_tests!` (feature `conformance`
 
 ```toml
 [dev-dependencies]
-adk-kernel = { version = "3.0.0", features = ["conformance"] }
+adk-kernel = { version = "3.1.0", features = ["conformance"] }
 async-trait = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -395,10 +395,10 @@ default partition.
 
 ```toml
 [dependencies]
-adk-kernel = { version = "3.0.0", features = ["managed"] }
-adk-harness = { version = "3.0.0", features = ["managed", "kernel"] }
-adk-managed = "3.0.0"
-adk-session = "3.0.0"
+adk-kernel = { version = "3.1.0", features = ["managed"] }
+adk-harness = { version = "3.1.0", features = ["managed", "kernel"] }
+adk-managed = "3.1.0"
+adk-session = "3.1.0"
 ```
 
 ```rust

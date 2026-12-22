@@ -36,9 +36,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-adk-mistralrs = "3.0.0"
-adk-agent = "3.0.0"
-adk-rust = "3.0.0"
+adk-mistralrs = "3.1.0"
+adk-agent = "3.1.0"
+adk-rust = "3.1.0"
 tokio = { version = "1", features = ["full"] }
 anyhow = "1.0"
 image = "0.25" # only for the vision example
@@ -48,20 +48,20 @@ For hardware acceleration, add feature flags:
 
 ```toml
 # macOS with Apple Silicon
-adk-mistralrs = { version = "3.0.0", features = ["metal"] }
+adk-mistralrs = { version = "3.1.0", features = ["metal"] }
 
 # NVIDIA GPU (requires CUDA toolkit)
-adk-mistralrs = { version = "3.0.0", features = ["cuda"] }
+adk-mistralrs = { version = "3.1.0", features = ["cuda"] }
 ```
 
 For MCP servers as agent tools ([MCP Tools](#mcp-tools)), add the `mcp` feature:
 
 ```toml
-adk-mistralrs = { version = "3.0.0", features = ["mcp"] }
+adk-mistralrs = { version = "3.1.0", features = ["mcp"] }
 ```
 
 The umbrella crate re-exports the same API as `adk_rust::mistralrs` behind its `mistralrs`
-feature, so `adk-rust = { version = "3.0.0", features = ["mistralrs"] }` can replace the
+feature, so `adk-rust = { version = "3.1.0", features = ["mistralrs"] }` can replace the
 `adk-mistralrs` line when no GPU feature is needed.
 
 ---
@@ -152,7 +152,7 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-This example also needs `adk-tool = "3.0.0"`, `schemars = "1"`, `serde` and `serde_json`.
+This example also needs `adk-tool = "3.1.0"`, `schemars = "1"`, `serde` and `serde_json`.
 
 | Behaviour | Detail |
 |-----------|--------|
@@ -439,7 +439,7 @@ guardrail that gates what leaves the machine passes its requests through. See
 ### macOS (Apple Silicon)
 
 ```toml
-adk-mistralrs = { version = "3.0.0", features = ["metal"] }
+adk-mistralrs = { version = "3.1.0", features = ["metal"] }
 ```
 
 `metal` builds mistral.rs with Metal support for Apple Silicon.
@@ -447,7 +447,7 @@ adk-mistralrs = { version = "3.0.0", features = ["metal"] }
 ### NVIDIA GPU
 
 ```toml
-adk-mistralrs = { version = "3.0.0", features = ["cuda"] }
+adk-mistralrs = { version = "3.1.0", features = ["cuda"] }
 ```
 
 `cuda` needs the CUDA toolkit installed. `flash-attn`, `cudnn`, `nccl`, `mkl`, and

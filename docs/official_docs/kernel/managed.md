@@ -12,11 +12,11 @@ service wakes it.
 
 ```toml
 [dependencies]
-adk-kernel = { version = "3.0.0", features = ["managed"] }
-adk-harness = { version = "3.0.0", features = ["managed", "kernel"] }
-adk-managed = { version = "3.0.0", features = ["anthropic"] }
-adk-core = "3.0.0"
-adk-session = "3.0.0"
+adk-kernel = { version = "3.1.0", features = ["managed"] }
+adk-harness = { version = "3.1.0", features = ["managed", "kernel"] }
+adk-managed = { version = "3.1.0", features = ["anthropic"] }
+adk-core = "3.1.0"
+adk-session = "3.1.0"
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 ```

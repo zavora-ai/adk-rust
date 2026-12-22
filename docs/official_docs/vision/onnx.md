@@ -12,7 +12,7 @@ answer reaches the caller in source pixels.
 
 ```toml
 [dependencies]
-adk-vision = { version = "3.0.0", features = ["onnx"] }
+adk-vision = { version = "3.1.0", features = ["onnx"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -406,8 +406,8 @@ it before the first model loads:
 
 ```toml
 [dependencies]
-adk-core = { version = "3.0.0", features = ["ort"] }
-adk-vision = { version = "3.0.0", features = ["onnx"] }
+adk-core = { version = "3.1.0", features = ["ort"] }
+adk-vision = { version = "3.1.0", features = ["onnx"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std"] }
 ```
 

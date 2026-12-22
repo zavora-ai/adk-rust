@@ -47,10 +47,10 @@ behind the `unstable-protocol-v2` feature; see [Draft protocol v2](#draft-protoc
 
 ```toml
 [dependencies]
-adk-acp = "3.0.0"
+adk-acp = "3.1.0"
 
 # Or, to also expose an ADK-Rust agent to a client:
-# adk-acp = { version = "3.0.0", features = ["server"] }
+# adk-acp = { version = "3.1.0", features = ["server"] }
 ```
 
 | Feature | Description |
@@ -63,7 +63,7 @@ Or use the meta-crate's `acp` feature, which is not part of any tier:
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["acp"] }
+adk-rust = { version = "3.1.0", features = ["acp"] }
 ```
 
 ## Use an ACP agent as an ADK-Rust tool

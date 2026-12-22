@@ -44,16 +44,16 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-adk-realtime = { version = "3.0.0", features = ["openai"] }
+adk-realtime = { version = "3.1.0", features = ["openai"] }
 
 # For Vertex AI Live (Google Cloud with ADC auth)
-# adk-realtime = { version = "3.0.0", features = ["vertex-live"] }
+# adk-realtime = { version = "3.1.0", features = ["vertex-live"] }
 
 # For LiveKit WebRTC bridge
-# adk-realtime = { version = "3.0.0", features = ["livekit"] }
+# adk-realtime = { version = "3.1.0", features = ["livekit"] }
 
 # For all transports (except WebRTC which needs cmake)
-# adk-realtime = { version = "3.0.0", features = ["full"] }
+# adk-realtime = { version = "3.1.0", features = ["full"] }
 ```
 
 ### Basic Usage
@@ -542,7 +542,7 @@ Add one transport feature for each provider the application uses:
 | `livekit` | `adk-realtime/livekit` |
 
 ```toml
-adk-rust = { version = "3.0.0", features = ["minimal", "gemini-live"] }
+adk-rust = { version = "3.1.0", features = ["minimal", "gemini-live"] }
 ```
 
 ## LiveKit WebRTC Bridge

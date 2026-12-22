@@ -9,7 +9,7 @@ tiers and published without a model unless it needs writing (spec 3.5 §7.8.3).
 
 ```toml
 [dependencies]
-adk-site = "3.0.0"
+adk-site = "3.1.0"
 ```
 
 ## Lanes

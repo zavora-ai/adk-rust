@@ -9,8 +9,8 @@ implements spec 3.7 §7.10 ([spec](../../design/spec-3.7-vision.md)).
 
 ```toml
 [dependencies]
-adk-vision = "3.0.0"
-adk-kernel = { version = "3.0.0", features = ["vision"] }
+adk-vision = "3.1.0"
+adk-kernel = { version = "3.1.0", features = ["vision"] }
 ```
 
 > **Note:** the spec's open-question defaults are in force; for streams, frames are never

@@ -10,7 +10,7 @@ by default; both tiers are off in the library until a builder method turns them 
 
 ```toml
 [dependencies]
-adk-harness = { version = "3.0.0", features = ["memory"] }
+adk-harness = { version = "3.1.0", features = ["memory"] }
 ```
 
 ## Working notes

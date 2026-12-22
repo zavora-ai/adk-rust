@@ -70,7 +70,7 @@ Enable `webhook-ingress` on `adk-server` and register hooks with
 
 ```toml
 [dependencies]
-adk-server = { version = "3.0.0", features = ["webhook-ingress"] }
+adk-server = { version = "3.1.0", features = ["webhook-ingress"] }
 ```
 
 ```rust
@@ -181,7 +181,7 @@ Google-signed OIDC token. Enable `google-triggers` on `adk-server` and register 
 
 ```toml
 [dependencies]
-adk-server = { version = "3.0.0", features = ["google-triggers", "background"] }
+adk-server = { version = "3.1.0", features = ["google-triggers", "background"] }
 ```
 
 ```rust

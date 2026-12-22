@@ -48,9 +48,9 @@ Agent evaluation framework for Rust Agent Development Kit (ADK-Rust).
 
 ```toml
 [dependencies]
-adk-eval = "3.0.0"
-adk-agent = "3.0.0"
-adk-model = "3.0.0"
+adk-eval = "3.1.0"
+adk-agent = "3.1.0"
+adk-model = "3.1.0"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -430,7 +430,7 @@ async fn geography_agent_passes_its_eval_set() {
 
 ```toml
 [dependencies]
-adk-eval = { version = "3.0.0", features = ["embedding", "ci-helpers", "statistics"] }
+adk-eval = { version = "3.1.0", features = ["embedding", "ci-helpers", "statistics"] }
 ```
 
 | Feature | Dependency | Capability |

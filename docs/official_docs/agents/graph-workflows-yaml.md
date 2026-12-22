@@ -18,7 +18,7 @@ supplies only what the file names: agents, models, tools and functions, through 
 
 ```toml
 [dependencies]
-adk-graph = { version = "3.0.0", features = ["yaml"] }
+adk-graph = { version = "3.1.0", features = ["yaml"] }
 ```
 
 Through the umbrella crate, the `graph-yaml` feature (in `full`) turns it on, and the module is

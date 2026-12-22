@@ -25,7 +25,7 @@ HTTP server and A2A protocol for Rust Agent Development Kit (ADK-Rust) agents.
 
 ```toml
 [dependencies]
-adk-server = "3.0.0"
+adk-server = "3.1.0"
 ```
 
 Or use the umbrella crate. Its `server` feature, in the `standard` tier and above, also enables
@@ -34,7 +34,7 @@ Or use the umbrella crate. Its `server` feature, in the `standard` tier and abov
 
 ```toml
 [dependencies]
-adk-rust = { version = "3.0.0", features = ["standard"] }
+adk-rust = { version = "3.1.0", features = ["standard"] }
 ```
 
 ## Feature Flags

@@ -52,7 +52,7 @@ This project is an **unofficial** community-maintained library. It is not affili
 
 ```toml
 [dependencies]
-adk-anthropic = "3.0.0"
+adk-anthropic = "3.1.0"
 ```
 
 | Feature | Enables |
