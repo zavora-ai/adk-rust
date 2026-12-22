@@ -34,6 +34,12 @@ struct Observed {
     authenticated: bool,
     /// Whether the agent's lanes are the caller's registry.
     caller_lanes: bool,
+    /// The delegation depth and its limit.
+    delegation: (u32, Option<u32>),
+    /// The orchestration root and the relationship execution that started the run.
+    lineage: (String, Option<String>),
+    /// Whether the caller's rules hold a call to `delegate_to_ops`.
+    confirms_delegation: bool,
 }
 
 /// The caller's lane registry, distinct from the process-wide one.
@@ -76,6 +82,12 @@ impl Agent for ObservingAgent {
                 Arc::as_ptr(&ctx.resource_lanes()),
                 Arc::as_ptr(&caller_lanes()),
             ),
+            delegation: (ctx.delegation_depth(), ctx.max_delegation_depth()),
+            lineage: (
+                ctx.orchestration_root_invocation_id().to_string(),
+                ctx.orchestration_edge_id().map(str::to_string),
+            ),
+            confirms_delegation: ctx.requires_tool_confirmation("delegate_to_ops"),
         };
         *self.observed.lock().unwrap() = Some(observed);
         Ok(Box::pin(futures::stream::empty()))
@@ -211,6 +223,21 @@ impl InvocationContext for SentinelContext {
     fn resource_lanes(&self) -> Arc<dyn ResourceLanes> {
         caller_lanes()
     }
+    fn delegation_depth(&self) -> u32 {
+        2
+    }
+    fn max_delegation_depth(&self) -> Option<u32> {
+        Some(3)
+    }
+    fn orchestration_root_invocation_id(&self) -> &str {
+        "root-invocation"
+    }
+    fn orchestration_edge_id(&self) -> Option<&str> {
+        Some("edge-1")
+    }
+    fn requires_tool_confirmation(&self, tool_name: &str) -> bool {
+        tool_name == "delegate_to_ops"
+    }
     async fn get_secret(&self, _name: &str) -> Result<Option<String>> {
         Ok(Some("sentinel-secret".to_string()))
     }
@@ -279,6 +306,14 @@ async fn a_node_agent_queues_on_the_callers_resource_lanes() {
         observed.caller_lanes,
         "a desktop call inside a graph node took another registry than the caller's"
     );
+}
+
+#[tokio::test]
+async fn a_node_agent_keeps_the_callers_delegation_limits_and_lineage() {
+    let observed = run_in_graph(Some(Arc::new(SentinelContext::new(false)))).await;
+    assert_eq!(observed.delegation, (2, Some(3)), "the delegation limit restarted in the graph");
+    assert_eq!(observed.lineage, ("root-invocation".to_string(), Some("edge-1".to_string())));
+    assert!(observed.confirms_delegation, "the caller's confirmation rule was dropped");
 }
 
 #[tokio::test]

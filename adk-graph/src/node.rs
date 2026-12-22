@@ -1477,6 +1477,29 @@ impl adk_core::InvocationContext for GraphInvocationContext {
         self.parent.as_ref().map(|parent| parent.request_metadata()).unwrap_or_default()
     }
 
+    fn delegation_depth(&self) -> u32 {
+        self.parent.as_ref().map_or(0, |parent| parent.delegation_depth())
+    }
+
+    fn max_delegation_depth(&self) -> Option<u32> {
+        self.parent.as_ref().and_then(|parent| parent.max_delegation_depth())
+    }
+
+    fn orchestration_root_invocation_id(&self) -> &str {
+        match &self.parent {
+            Some(parent) => parent.orchestration_root_invocation_id(),
+            None => &self.invocation_id,
+        }
+    }
+
+    fn orchestration_edge_id(&self) -> Option<&str> {
+        self.parent.as_ref().and_then(|parent| parent.orchestration_edge_id())
+    }
+
+    fn requires_tool_confirmation(&self, tool_name: &str) -> bool {
+        self.parent.as_ref().is_some_and(|parent| parent.requires_tool_confirmation(tool_name))
+    }
+
     // A node's agent queues on the caller's lanes, so its desktop call and the caller's take
     // the same registry.
     fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
