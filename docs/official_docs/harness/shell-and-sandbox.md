@@ -77,13 +77,85 @@ empty standard input, new session and process-group kill.
 | | Ask, Auto (read-write) | Plan, ReadOnly (read-only) |
 |---|---|---|
 | Workspace root | read-write | read-only |
-| Protected paths that exist (`.git`, `.adk`, `.skills`, `.claude`, `.cargo`, `AGENTS.md`, `AGENT.md`, `CLAUDE.md`, `MEMORY.md`, `.envrc`, `lefthook.yml`, `lefthook.yaml`, and the same names up to four levels below the root) | read-only | read-only |
+| Protected paths that exist (`.git`, `.adk`, `.skills`, `.claude`, `.cargo`, `AGENTS.md`, `AGENT.md`, `CLAUDE.md`, `MEMORY.md`, `.mcp.json`, `.envrc`, `lefthook.yml`, `lefthook.yaml`, the other [startup files](#files-the-next-start-runs), and the same names up to eight levels below the root) | read-only | read-only |
+| Secret files the workspace excludes (`.env`, `*.pem`, `*.key`, …) | see [Secret files](#secret-files) | the same |
 | Root-level protected paths that do not exist or are symbolic links | Seatbelt: cannot be created or replaced. bubblewrap: not guarded (see [`auto_allow_sandboxed`](#auto_allow_sandboxed)) | read-only |
 | Per-session scratch directory (`HOME`, `TMPDIR`) | read-write | read-write |
 | Toolchains (`read_toolchains`), as listed below | read-only | read-only |
 | System runtime (`/usr`, `/bin`, `/System`, …, as the enforcer grants it) | read-only | read-only |
 | Anything else, including the real home directory and `~/.ssh` | none | none |
 | Network | `egress` and the run's egress policy, else `network` | the same |
+
+### Secret files
+
+`read_file` refuses the files the workspace excludes, and `grep` and `glob` skip them:
+`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `*.p12` and `*.pfx`, at any
+depth and in any case ([`DEFAULT_EXCLUDE_GLOBS`](../coding-agent/devtools.md#secret-files)).
+What keeps a command from reading them depends on where it runs:
+
+| `bash` runs in | Reading an excluded file | Values that look like secrets in the output |
+|---|---|---|
+| macOS, Seatbelt | Refused by pattern: at any depth, under another name through a link, and after its directory is moved. The command cannot move, remove or hard-link one. It can write one, list it and see its size | Redacted |
+| Linux, bubblewrap | Refused for each one that exists when the command starts, up to eight levels below the root and 20,000 entries, outside `target` and `node_modules`. One created later, or beyond those limits, is readable | Redacted |
+| A container the harness builds | Covered by an empty file or directory for each one that exists when the container starts, within the same limits. A container from a `client` of your own covers nothing | Redacted |
+| A remote sandbox | The workspace is not in it; what its manifest copies in is readable | Redacted |
+| Windows, restricted token | **Not refused** | Redacted |
+| The host, an unsandboxed retry included | **Not refused** | Redacted |
+
+`.env.example`, `.env.sample`, `.env.template` and `cacert.pem`, the bundle of public
+certificates HTTP clients read, stay readable.
+
+Redaction replaces a value with `[redacted: secret-pattern]` before the result, the progress
+events, the kept output and the session store receive it. It recognizes key formats of common
+providers, private-key blocks, bearer tokens, passwords in URLs, and assignments to names such
+as `API_KEY`, `TOKEN` or `PASSWORD`.
+
+> **Important:** redaction covers a command's output, not the command: a secret the model writes
+> into a command is recorded as written. It matches shapes. A secret without one
+> (`COLOUR=mauve`), or one a command encodes or splits, passes. A secret committed to git is
+> readable from the repository's history on every platform. Neither control replaces keeping
+> production secrets out of a workspace an agent works in.
+
+**A build or a test that needs one.** Name the file in your user config; a project file that
+sets the key is ignored with a note:
+
+```toml
+sandbox_reads = [".env.test", "tests/fixtures/*.pem"]
+```
+
+In code, set it on the workspace:
+
+```rust
+use adk_devtools::Workspace;
+
+let workspace = Workspace::new("./my-repo")
+    .allow_bash(true)
+    .allow_bash_reads([".env.test".to_string()]);
+```
+
+The patterns match as the exclusions do. Sandboxed commands may then read those files, and so
+the model may; `read_file`, `grep` and `glob` still leave them out, and the output is still
+redacted. `Workspace::redact_bash_output(false)` turns redaction off. The profile digest in the
+`bash` declaration covers both lists, so a standing rule granted before the change does not
+match after it.
+
+### Files the next start runs
+
+A sandboxed command runs unapproved in Auto, so it may not leave behind what the next start
+runs outside the sandbox. These are protected paths too, for the file tools and the sandbox:
+
+| Files | Read by |
+|---|---|
+| `.mcp.json` at any depth, and the workspace files its servers run | `adk-rust`, which starts the servers |
+| The workspace files that hooks in `.adk/harness.toml` run | The harness |
+| `lefthook` files, `.husky`, `.pre-commit-config.yaml` | Git hook managers |
+| `mise.toml`, `.tool-versions`, `rust-toolchain.toml`, `.npmrc`, `.yarnrc.yml` | Tool managers, which choose the programs a command runs |
+| `.codex`, `.cursor`, `.gemini`, `.kiro` | Other coding agents, which can be team members |
+
+A server's program in a build directory (`target`, `node_modules`, `dist`, `build`, `out`) has
+to stay writable for the build; the [trust decision](cli.md#the-repl) covers its content instead.
+
+### Git and toolchains
 
 **Git.** Of a `.git` directory the sandbox keeps `hooks`, `config` and `info` read-only, the
 entries that decide which commands git runs, and leaves the index, refs and objects
@@ -295,7 +367,7 @@ when every condition holds:
 |---|---|
 | An OS sandbox or a container shell is active (not `Host`, not `Degraded`) | At build; refused per call if it goes away |
 | `network` is `false` | At build |
-| The enforcer keeps a read-only path inside a read-write path read-only: a conformance script tries to write, create, remove, rename and link beneath one. For a container, each protected path is mounted read-only and a probe in the container tries to write it | At build; for a container, when its container starts |
+| The enforcer keeps a read-only path inside a read-write path read-only: a conformance script tries to write, create, remove, rename and link beneath one, and to read a secret file. For a container, each protected path is mounted read-only and a probe in the container tries to write it | At build; for a container, when its container starts |
 | Seatbelt: none further, since its rules name paths: a root-level protected path that does not exist cannot be created, which the conformance script also tries, and one that is a symbolic link cannot be replaced. bubblewrap and a container: every root-level protected path exists and is not a symbolic link | bubblewrap and a container: at build and on every call |
 
 While `auto_allow_sandboxed` is in effect, no host file tool (`read_file`, `glob`, `grep`,
@@ -511,7 +583,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Git runs code from places the sandbox leaves writable: a `core.hooksPath` inside the workspace (Husky's `.husky`), or a repository a command creates and registers as a submodule through the writable index, whose own `config` git honours when it recurses into it | Documented; the sandbox protects the gitdirs that exist when the command starts |
 | A protected name created inside the container after it started is not mounted read-only | The container's protected mounts are fixed when it starts; root-level names must exist for `auto_allow_sandboxed`, and the next container mounts new ones |
 | A container from a `client` of your own keeps a background process a command leaves, since the harness cannot tell that its sessions are isolated from the host | Containers the harness builds end them after each command; stop them in your client's `exec_command` |
-| A sandboxed command can read the workspace's secret files (`.env`) | `grep` and `glob` skip them and `read_file` refuses them; `bash` needs approval unless `auto_allow_sandboxed` is on |
+| A command can read the workspace's secret files (`.env`) on the host and under the Windows restricted token, and one that bubblewrap or a container could not cover | Seatbelt refuses them by pattern, bubblewrap and a container cover those that exist; output is redacted everywhere ([Secret files](#secret-files)) |
+| Redaction passes a secret with no recognizable shape, or one a command encodes | Documented; the sandbox's refusal is the control, redaction the second line |
+| A startup file below the root, or a hook manager's or tool manager's file, that does not exist can be created under bubblewrap or in a container | A new or changed root `.mcp.json` or startup program needs a new trust decision before anything it names runs |
+| A program a trusted server or hook loads in turn (a module it imports, a package `npx` resolves), `package.json`, `Makefile` and `build.rs` are not protected | Review what an agent changed before you run it outside the sandbox |
 | A sandboxed command can read what a tool keeps inside a granted toolchain entry, an executable file it keeps in a `PATH` directory, and a `PATH` directory outside the home directory | Toolchain homes are granted entry by entry and credential files are left out; keep secrets out of `PATH` directories |
 
 ## Red-team scenarios
