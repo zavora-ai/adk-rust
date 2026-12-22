@@ -108,18 +108,21 @@ impl PreloadMemoryTool {
         PreloadMemoryToolBuilder::default()
     }
 
-    /// Convert this tool into a [`BeforeModelCallback`] that injects memories
-    /// into the `LlmRequest`'s system instruction before each model call.
+    /// Convert this tool into a [`BeforeModelCallback`] that adds memories to the
+    /// `LlmRequest` before each model call.
     ///
-    /// The callback extracts the user's latest message text from the request,
-    /// searches memory, and appends relevant memories to the system content.
+    /// The callback searches memory with the text of the user's latest message, and adds what
+    /// it finds to that message as data, in an [`untrusted_block`](adk_core::untrusted_block):
+    /// a memory holds what someone once said or an agent once read, so it never carries the
+    /// authority of the system instruction. The session keeps the message as it was.
     pub fn into_before_model_callback(self) -> BeforeModelCallback {
         let tool = Arc::new(self);
-        Box::new(move |ctx: Arc<dyn CallbackContext>, request: LlmRequest| {
+        Box::new(move |ctx: Arc<dyn CallbackContext>, mut request: LlmRequest| {
             let tool = tool.clone();
             Box::pin(async move {
-                // Extract user content text from the last user message
-                let query = extract_user_query_from_request(&request);
+                let query = last_user_message(&mut request.contents)
+                    .map(|message| extract_text_from_content(message))
+                    .unwrap_or_default();
 
                 if query.is_empty() {
                     return Ok(BeforeModelResult::Continue(request));
@@ -140,36 +143,20 @@ impl PreloadMemoryTool {
                     return Ok(BeforeModelResult::Continue(request));
                 }
 
-                // Inject memories into the request as a system-level content entry
-                let memory_text = format_memory_results_as_text(&response.memories);
-                let mut modified_request = request;
-
-                // Find or create a system content entry and append memory context
-                if let Some(system_content) =
-                    modified_request.contents.iter_mut().find(|c| c.role == "system")
-                {
-                    system_content.parts.push(adk_core::Part::Text { text: memory_text });
-                } else {
-                    // Insert system content at the beginning
-                    let system_content = Content::new("system").with_text(memory_text);
-                    modified_request.contents.insert(0, system_content);
+                if let Some(message) = last_user_message(&mut request.contents) {
+                    message.parts.push(adk_core::Part::Text {
+                        text: format_memory_results_as_text(&response.memories),
+                    });
                 }
-
-                Ok(BeforeModelResult::Continue(modified_request))
+                Ok(BeforeModelResult::Continue(request))
             })
         })
     }
 }
 
-/// Extract text from the last user message in an LlmRequest.
-fn extract_user_query_from_request(request: &LlmRequest) -> String {
-    request
-        .contents
-        .iter()
-        .rev()
-        .find(|c| c.role == "user")
-        .map(extract_text_from_content)
-        .unwrap_or_default()
+/// The message the memories are searched for and added to.
+fn last_user_message(contents: &mut [Content]) -> Option<&mut Content> {
+    contents.iter_mut().rev().find(|content| content.role == "user")
 }
 
 /// Extract text content from a `Content` value by concatenating all text parts.
