@@ -152,7 +152,7 @@ pub trait UseBasedScheme: Send + Sync {
     ///
     /// Returns the scheme's error when the payment did not settle. Its category and code say
     /// whether the money may have moved, as for
-    /// [`PaymentRail::execute`](super::PaymentRail::execute).
+    /// [`PaymentRail::execute`].
     async fn pay(
         &self,
         challenge: &PaymentChallenge,
