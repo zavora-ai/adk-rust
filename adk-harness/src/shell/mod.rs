@@ -16,6 +16,8 @@ mod pids;
 mod protect;
 #[cfg(feature = "remote-shell")]
 mod remote;
+#[cfg(any(feature = "sandbox", feature = "docker"))]
+mod scan;
 
 use std::fmt;
 
@@ -44,7 +46,7 @@ pub use output::{SHELL_OUTPUT, ShellOutputTool, ShellOutputs};
 pub use pids::SqliteShellPidRegistry;
 pub use pids::{InMemoryShellPidRegistry, ShellPidRecord, ShellPidRegistry, reap_orphaned_shells};
 pub use protect::SANDBOX_PROTECTED_PATHS;
-pub(crate) use protect::protected_paths;
+pub(crate) use protect::root_protected_paths;
 #[cfg(feature = "remote-shell")]
 pub use remote::RemoteShellConfig;
 
@@ -503,7 +505,7 @@ fn auto_allow_refusal(launcher: &SandboxLauncher, root: &std::path::Path) -> Opt
     if launcher.guards_protected_names() {
         return None;
     }
-    let protected = protected_paths(root);
+    let protected = root_protected_paths(root);
     (!protected.unprotectable.is_empty()).then(|| {
         format!(
             "these protected paths cannot be kept read-only inside the sandbox: {}; create them \
@@ -518,7 +520,7 @@ fn auto_allow_refusal(launcher: &SandboxLauncher, root: &std::path::Path) -> Opt
 /// read-only, re-checked per call while sandboxed commands run unapproved under an enforcer
 /// that does not guard protected names (I26).
 pub(crate) fn protected_paths_hold(root: &std::path::Path) -> bool {
-    protected_paths(root).unprotectable.is_empty()
+    root_protected_paths(root).unprotectable.is_empty()
 }
 
 /// Records `harness.bash.retry_unsandboxed` for an unsandboxed retry the policy decided

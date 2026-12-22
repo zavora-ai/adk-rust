@@ -10,6 +10,7 @@ mod prompt;
 mod rule;
 #[cfg(feature = "computer-use")]
 mod screen_plan;
+pub(crate) mod startup;
 mod store;
 
 pub use changeset::{

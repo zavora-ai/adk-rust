@@ -32,9 +32,11 @@ The mode decides each tool class:
 A call's class comes from its origin and name in the harness's tool-class registry, never
 from an MCP server's `readOnlyHint` alone; `trust_mcp_read_only_hints(true)` trusts the
 hint for external tools. Protected paths are the files that steer the agent or the build:
-`.git`, `.adk`, `.skills`, `.claude`, `AGENTS.md`, `CLAUDE.md`, `MEMORY.md`, `.envrc`,
-`lefthook.yml` and `.cargo/config*` at any depth, matched as written and at the target a
-symlink resolves to. An `apply_patch` call is judged on every path its patch names — a
+`.git`, `.adk`, `.skills`, `.claude`, `AGENTS.md`, `CLAUDE.md`, `MEMORY.md`, `.mcp.json`,
+`.envrc`, `lefthook.yml`, `.cargo/config*` and the other
+[files the next start runs](shell-and-sandbox.md#files-the-next-start-runs) at any depth,
+matched as a case-insensitive volume opens them, as written and at the target a symlink
+resolves to. An `apply_patch` call is judged on every path its patch names — a
 move's source and destination included — so one protected path anywhere makes the whole call
 non-waivable, and one path outside the workspace refuses it. The [`adk-harness` README](https://github.com/zavora-ai/adk-rust/blob/main/adk-harness/README.md#mode-table)
 lists the root-level ones.

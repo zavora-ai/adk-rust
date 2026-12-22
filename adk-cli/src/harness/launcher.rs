@@ -1482,6 +1482,22 @@ impl HarnessLauncher {
     }
 }
 
+/// `text` as one line of a trust prompt: control characters, line breaks included, and the
+/// marks that reorder text are written as escapes, so a command cannot forge or hide a line.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}' => c.escape_unicode().to_string(),
+            control if control.is_control() => control.escape_unicode().to_string(),
+            other => other.to_string(),
+        })
+        .collect()
+}
+
 /// Seals the harness's audit log once its server has stopped, so the last records verify.
 async fn seal_audit(audit: Option<Arc<dyn adk_core::audit_log::AuditRecorder>>) {
     if let Some(audit) = audit
@@ -2064,49 +2080,87 @@ impl Shared {
         })
     }
 
-    /// Asks once whether to trust the workspace's instruction files (spec 3.1 §7.7).
+    /// Asks whether to trust what the workspace brings: its instruction files (spec 3.1 §7.7),
+    /// its hooks (§7.22) and the servers of its `.mcp.json` (§7.21). The decision covers their
+    /// content, so any change asks again.
     async fn decide_trust(&self, trust: bool) -> Result<()> {
         let harness = self.harness();
         let runtime = harness.agent().runtime();
         let instructions = runtime.instructions();
-        if runtime.workspace_trusted() || instructions.project_files().is_empty() {
+        let files = instructions.project_files();
+        let hooks = runtime
+            .hooks()
+            .map(|set| set.describe(adk_harness::hooks::HookSource::Workspace))
+            .unwrap_or_default();
+        let servers = runtime.mcp().map(|mcp| mcp.workspace_commands()).unwrap_or_default();
+        if runtime.workspace_trusted()
+            || (files.is_empty() && hooks.is_empty() && servers.is_empty())
+        {
             return Ok(());
         }
         if trust {
             return harness.trust_workspace(&self.user, TrustDecision::Trusted).await;
         }
         if !self.console.is_terminal() {
-            self.console.print(
-                "Instruction files in this workspace are not loaded: it is not trusted. Pass \
-                 --trust to load them.\n",
-            );
+            if !files.is_empty() {
+                self.console.print(
+                    "Instruction files in this workspace are not loaded: it is not trusted. Pass \
+                     --trust to load them.\n",
+                );
+            }
+            if !hooks.is_empty() || !servers.is_empty() {
+                self.console.print(
+                    "This workspace declares commands that do not run: it is not trusted. Read \
+                     .mcp.json and the hooks in .adk/harness.toml, then pass --trust to run them.\n",
+                );
+                for command in servers.iter().chain(&hooks) {
+                    self.console.print(&format!("  {}\n", one_line(command)));
+                }
+            }
             return Ok(());
         }
-        let mut text =
-            String::from("\nThis workspace has instruction files the agent would follow:\n");
-        for file in instructions.project_files() {
-            text.push_str(&format!(
+        let decided = runtime.trust_store().get(instructions.root_digest()).ok().flatten();
+        let mut text = String::from("\n");
+        if decided.is_some_and(|earlier| earlier.decision == TrustDecision::Trusted) {
+            text.push_str("What this workspace brings changed since you last trusted it.\n");
+        }
+        let listed = |file: &adk_harness::InstructionFile| {
+            format!(
                 "  {}  {} bytes  sha256 {}\n",
-                terminal_safe(&file.logical_path),
+                one_line(&file.logical_path),
                 file.bytes,
                 &file.sha256[..file.sha256.len().min(12)]
-            ));
+            )
+        };
+        if !files.is_empty() {
+            text.push_str("This workspace has instruction files the agent would follow:\n");
+            text.extend(files.iter().map(listed));
+            text.push_str("They cannot grant permissions; they shape what the agent tries.\n");
         }
-        text.push_str("They cannot grant permissions; they shape what the agent tries.\n");
         // A trusted workspace also runs its hooks, so the prompt lists each with its
         // command (spec 3.1 §7.22, §9.2 I54).
-        let hooks = runtime
-            .hooks()
-            .map(|set| set.describe(adk_harness::hooks::HookSource::Workspace))
-            .unwrap_or_default();
         if !hooks.is_empty() {
             text.push_str(&format!(
                 "Hooks in {} that would run on tool events, as the shell runs:\n",
                 adk_harness::hooks::WORKSPACE_HOOKS_FILE
             ));
             for hook in &hooks {
-                text.push_str(&format!("  {}\n", terminal_safe(hook)));
+                text.push_str(&format!("  {}\n", one_line(hook)));
             }
+        }
+        // And starts its servers, outside any sandbox (spec 3.1 §7.21, §9.2 I3).
+        if !servers.is_empty() {
+            text.push_str(
+                "MCP servers in .mcp.json that would start now, on this computer, with your \
+                 permissions and outside any sandbox:\n",
+            );
+            for server in servers {
+                text.push_str(&format!("  {}\n", one_line(server)));
+            }
+        }
+        if !instructions.startup_programs().is_empty() {
+            text.push_str("Workspace files those commands run:\n");
+            text.extend(instructions.startup_programs().iter().map(listed));
         }
         self.console.print(&text);
         let decision = match self.console.read_line("Trust them? [y/N] > ").await {

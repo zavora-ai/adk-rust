@@ -130,7 +130,8 @@ let ws = Workspace::new("./my-repo")
 
   A file with more than one hard link is not read: `read_file` and `edit_file`
   refuse it, since another link to the same file can lie outside the workspace and
-  the workspace cannot tell. `write_file` replaces it, keeping its permissions,
+  the workspace cannot tell. `grep` skips it and reports how many it skipped as
+  `skipped_hard_linked`. `write_file` replaces it, keeping its permissions,
   rather than truncating it, so a link from outside the workspace keeps its
   contents.
 
@@ -195,6 +196,18 @@ path a symlink resolves to as well, so a link named `settings.txt` pointing at
 `.env` is refused. `Workspace::exclude_globs` replaces the list and
 `exclude_globs([])` turns exclusion off; `Workspace::is_excluded` answers the same
 question for a path, so a harness can require approval before reading one.
+
+A pattern does not bind a command run on the host: `bash` can read every file the user can.
+Two controls limit that:
+
+| Control | Effect |
+|---|---|
+| Output redaction, on by default | Values in a command's output that look like secrets — key formats of common providers, private-key blocks, bearer tokens, passwords in URLs, assignments to names such as `API_KEY` — become `[redacted: secret-pattern]` in the result, the progress events and the output file. A secret with no such shape passes. `Workspace::redact_bash_output(false)` turns it off; `redact_secrets` applies it to text of your own |
+| A sandboxing `CommandLauncher` | One that honours `Workspace::bash_may_read` refuses the read. The harness's `SandboxLauncher` does on macOS and Linux ([Secret files](../harness/shell-and-sandbox.md#secret-files)) |
+
+`Workspace::allow_bash_reads([".env.test".to_string()])` lets sandboxed commands read an
+excluded file that a build or a test needs. `DEFAULT_BASH_READ_GLOBS` (`.env.example`,
+`.env.sample`, `.env.template`, `cacert.pem`) are readable from the start.
 
 ### Read records and the before-hash
 
@@ -312,7 +325,7 @@ timeout and a cleared environment, and only when the workspace allows it
 | The command cannot read the agent's environment variables | The command can reach the network |
 | A timeout, a cancelled call or the shell's exit kills the command's process group, or on Windows its Job Object | On Unix, a descendant that calls `setsid` or `setpgid` leaves the group and survives |
 | The command has no controlling terminal and reads `/dev/null` | Nothing limits the command's own memory or CPU |
-| Captured output is capped per stream as it is read | `bash` can read excluded secret files; exclusion applies to the file tools |
+| Captured output is capped per stream as it is read, and values that look like secrets are redacted | `bash` on the host can read excluded secret files; exclusion applies to the file tools and to a sandboxing launcher |
 
 ### Command launchers
 

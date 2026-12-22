@@ -25,7 +25,7 @@ Classes (read-only | plan | ask | auto):
   read, todos and members (glob grep harness_help read_file shell_kill shell_output update_todo write_todos): allow | allow | allow | allow
   plan exit (exit_plan_mode): deny | ask every time | deny | deny
   edit (apply_patch edit_file write_file): deny | deny | ask | allow
-  edit, protected path (AGENTS.md, CLAUDE.md, MEMORY.md, .envrc, lefthook.yml and anything under .git, .adk, .skills or .claude): deny | deny | ask every time | ask every time
+  edit, protected path (AGENTS.md, CLAUDE.md, MEMORY.md, .mcp.json, .envrc, lefthook.yml and anything under .git, .adk, .skills or .claude): deny | deny | ask every time | ask every time
   shell (host) (bash): deny | deny | ask | ask
   other (MCP servers, drivers, skills, extras): deny | deny | ask | ask
 Standing rules can turn "ask" into allow or deny; the reminder lists the ones that apply. "ask every time" is never covered by a rule.
