@@ -578,9 +578,16 @@ impl RealtimeAgentBuilder {
 
     /// Set the video avatar provider for this agent.
     ///
-    /// When both an `AvatarConfig` (with a provider kind) and an `AvatarProvider`
-    /// instance are set, the runner routes audio through the avatar provider
-    /// for lip-sync rendering instead of sending raw audio to the client.
+    /// When both an `AvatarConfig` and an `AvatarProvider` are set, the model's speech goes to
+    /// [`AvatarProvider::send_audio`](crate::avatar::AvatarProvider::send_audio) instead of
+    /// the event stream, for the provider to lip-sync. A session the provider refuses is
+    /// logged, and the agent goes on with audio alone.
+    ///
+    /// Neither provider in this crate speaks the agent's words. HeyGen has retired the API
+    /// `HeyGenProvider` uses, so it opens no session. A D-ID agent answers with its own model
+    /// and voice, so `DIDProvider` drops the agent's speech and the user does not hear it.
+    /// Implement [`AvatarProvider`](crate::avatar::AvatarProvider) for a service that takes
+    /// audio.
     ///
     /// Requires the `video-avatar` feature flag.
     ///
@@ -588,9 +595,9 @@ impl RealtimeAgentBuilder {
     ///
     /// ```rust,ignore
     /// use std::sync::Arc;
-    /// use adk_realtime::avatar::heygen::{HeyGenConfig, HeyGenProvider};
     ///
-    /// let provider = Arc::new(HeyGenProvider::new(HeyGenConfig::new("key")));
+    /// // Your implementation of `AvatarProvider`.
+    /// let provider = Arc::new(MyAvatarProvider::new());
     /// let agent = RealtimeAgentBuilder::new("assistant")
     ///     .avatar(avatar_config)
     ///     .avatar_provider(provider)

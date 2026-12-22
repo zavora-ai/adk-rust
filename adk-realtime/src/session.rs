@@ -141,7 +141,11 @@ pub trait RealtimeSession: Send + Sync {
     /// `item_id`, so the conversation does not hold words they missed.
     ///
     /// The runners call this when the user interrupts. The default does nothing, for a
-    /// provider that tracks its own playback or has no such message.
+    /// provider that plays the audio itself or has no such message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the message cannot be sent.
     async fn truncate_audio(
         &self,
         _item_id: &str,

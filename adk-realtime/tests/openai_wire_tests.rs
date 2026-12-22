@@ -6,6 +6,7 @@
 #![cfg(feature = "openai")]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use adk_realtime::audio::AudioEncoding;
 use adk_realtime::config::{RealtimeConfig, VadConfig};
@@ -21,6 +22,8 @@ use serde_json::{Value, json};
 #[derive(Clone, Default)]
 struct Wire {
     sent: Arc<Mutex<Vec<Value>>>,
+    /// OpenAI plays the audio, as over WebRTC and SIP.
+    plays_audio: bool,
 }
 
 #[async_trait]
@@ -38,9 +41,46 @@ impl OpenAITransportLink for Wire {
     async fn receive_raw(&self) -> Option<Result<ServerEvent>> {
         None
     }
+    fn provider_plays_audio(&self) -> bool {
+        self.plays_audio
+    }
     async fn close(&self) -> Result<()> {
         Ok(())
     }
+}
+
+/// What an interruption after 1.5 s of `reply` sends.
+async fn interruption(plays_audio: bool) -> Vec<Value> {
+    let wire = Wire { plays_audio, ..Default::default() };
+    let session = OpenAIProtocolHandler::new(wire.clone());
+    session.interrupt().await.unwrap();
+    session.truncate_audio("reply", 0, Duration::from_micros(1_500_900)).await.unwrap();
+    wire.sent.lock().clone()
+}
+
+#[tokio::test]
+async fn an_interrupted_reply_is_truncated_over_a_websocket() {
+    assert_eq!(
+        interruption(false).await,
+        [
+            json!({ "type": "response.cancel" }),
+            json!({
+                "type": "conversation.item.truncate",
+                "item_id": "reply",
+                "content_index": 0,
+                "audio_end_ms": 1500
+            }),
+        ]
+    );
+}
+
+/// OpenAI truncates by itself where it plays the audio, and has some left to play.
+#[tokio::test]
+async fn an_interruption_clears_the_audio_openai_still_has_to_play() {
+    assert_eq!(
+        interruption(true).await,
+        [json!({ "type": "response.cancel" }), json!({ "type": "output_audio_buffer.clear" })]
+    );
 }
 
 /// The `session.audio` object of the `session.update` for `config`.
