@@ -26,6 +26,7 @@ mod checkpointer_conformance_neo4j;
 mod checkpointer_conformance_postgres;
 mod checkpointer_conformance_redis;
 mod checkpointer_from_pool_tests;
+mod checkpointer_journal_tests;
 mod child_invocation_tests;
 mod concurrency_bound_tests;
 mod decision_node_model_tests;
