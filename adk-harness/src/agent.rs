@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use adk_core::audit_log::AuditActor;
 use adk_core::{
-    AdkError, Agent, AgentCapabilities, AgentTopology, ApprovalService, ApprovalStore,
+    ActingContext, AdkError, Agent, AgentCapabilities, AgentInteractionMode, AgentTopology,
+    AgentTransferDecision, AgentTransferRequest, ApprovalService, ApprovalStore, Content,
     DEFAULT_TOOL_CONFIRMATION_TIMEOUT, ErrorCategory, ErrorComponent, EventStream,
     EventsCompactionConfig, InvocationContext, Result, RunBudget, RunConfig, Session, SpendLedger,
     ToolConfirmationHandler, ToolPolicy, async_trait,
@@ -910,6 +911,46 @@ impl Agent for HarnessAgent {
         self.root.prewarm().await
     }
 
+    async fn screen_user_input(&self, content: &Content) -> Result<Option<Content>> {
+        self.root.screen_user_input(content).await
+    }
+
+    async fn screen_late_tool_result(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        result: Value,
+    ) -> Result<Value> {
+        self.root.screen_late_tool_result(tool_name, args, result).await
+    }
+
+    fn interaction_mode(&self) -> AgentInteractionMode {
+        self.root.interaction_mode()
+    }
+
+    async fn cancel_remote_task(&self, task_id: &str, acting: &ActingContext) -> Result<()> {
+        self.root.cancel_remote_task(task_id, acting).await
+    }
+
+    fn strict_transfer_policy(&self) -> bool {
+        self.root.strict_transfer_policy()
+    }
+
+    async fn govern_transfer(
+        &self,
+        request: &AgentTransferRequest,
+    ) -> Result<AgentTransferDecision> {
+        self.root.govern_transfer(request).await
+    }
+
+    fn allows_transfer_to_parent(&self) -> bool {
+        self.root.allows_transfer_to_parent()
+    }
+
+    fn allows_transfer_to_peers(&self) -> bool {
+        self.root.allows_transfer_to_peers()
+    }
+
     async fn run(&self, ctx: Arc<dyn InvocationContext>) -> Result<EventStream> {
         // A partition's harness runs only its own partition's sessions (spec 3.2 K-I15).
         #[cfg(feature = "kernel")]
@@ -1222,6 +1263,58 @@ impl Agent for GovernedRoot {
 
     async fn prewarm(&self) -> Result<()> {
         self.root.prewarm().await
+    }
+
+    fn topology(&self) -> Option<AgentTopology> {
+        self.root.topology()
+    }
+
+    fn capabilities(&self) -> AgentCapabilities {
+        AgentCapabilities { handoff: self.supports_agent_transfer(), ..self.root.capabilities() }
+    }
+
+    fn transfer_targets_for(&self, agent_name: &str) -> Option<Vec<String>> {
+        self.root.transfer_targets_for(agent_name)
+    }
+
+    async fn screen_user_input(&self, content: &Content) -> Result<Option<Content>> {
+        self.root.screen_user_input(content).await
+    }
+
+    async fn screen_late_tool_result(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        result: Value,
+    ) -> Result<Value> {
+        self.root.screen_late_tool_result(tool_name, args, result).await
+    }
+
+    fn interaction_mode(&self) -> AgentInteractionMode {
+        self.root.interaction_mode()
+    }
+
+    async fn cancel_remote_task(&self, task_id: &str, acting: &ActingContext) -> Result<()> {
+        self.root.cancel_remote_task(task_id, acting).await
+    }
+
+    fn strict_transfer_policy(&self) -> bool {
+        self.root.strict_transfer_policy()
+    }
+
+    async fn govern_transfer(
+        &self,
+        request: &AgentTransferRequest,
+    ) -> Result<AgentTransferDecision> {
+        self.root.govern_transfer(request).await
+    }
+
+    fn allows_transfer_to_parent(&self) -> bool {
+        self.root.allows_transfer_to_parent()
+    }
+
+    fn allows_transfer_to_peers(&self) -> bool {
+        self.root.allows_transfer_to_peers()
     }
 
     async fn run(&self, ctx: Arc<dyn InvocationContext>) -> Result<EventStream> {

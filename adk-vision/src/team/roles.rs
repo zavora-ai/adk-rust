@@ -481,6 +481,39 @@ impl Agent for Perceiver {
         &[]
     }
 
+    async fn screen_user_input(&self, content: &Content) -> adk_core::Result<Option<Content>> {
+        match &self.agent {
+            Some(agent) => agent.screen_user_input(content).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn screen_late_tool_result(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        result: Value,
+    ) -> adk_core::Result<Value> {
+        match &self.agent {
+            Some(agent) => agent.screen_late_tool_result(tool_name, args, result).await,
+            // Without a model the perceiver makes no tool calls, so none has a late result.
+            None => Err(AdkError::agent("a perceiver without a model makes no tool calls")),
+        }
+    }
+
+    async fn prewarm(&self) -> adk_core::Result<()> {
+        match &self.agent {
+            Some(agent) => agent.prewarm().await,
+            None => Ok(()),
+        }
+    }
+
+    async fn close(&self) {
+        if let Some(agent) = &self.agent {
+            agent.close().await;
+        }
+    }
+
     async fn run(&self, ctx: Arc<dyn InvocationContext>) -> adk_core::Result<EventStream> {
         if let Some(agent) = &self.agent {
             return agent.run(ctx).await;
