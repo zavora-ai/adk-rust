@@ -73,20 +73,20 @@ more reliable than absolute times.
 | REL-1 | Files that make the harness start a process or grant a permission are protected and part of the workspace trust decision | `adk-harness`, `adk-cli` | In progress ([#1691](https://github.com/zavora-ai/adk-rust/pull/1691)) |
 | REL-2 | Secret files stay unreadable to sandboxed commands where the platform can enforce it | `adk-sandbox`, `adk-devtools` | In progress ([#1691](https://github.com/zavora-ai/adk-rust/pull/1691)) |
 | REL-3 | A run budget covers the whole run across approvals, freezes and restarts; goals take cost and call limits | `adk-server`, `adk-runner`, `adk-kernel`, `adk-cli` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699), goals to follow) |
-| REL-4 | The rubric judge returns a verdict for every criterion | `adk-eval` | In progress |
+| REL-4 | The rubric judge returns a verdict for every criterion | `adk-eval` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
 | REL-5 | Late tool results pass the acting agent's guardrails in every wrapper | `adk-agent`, `adk-harness` | In progress ([#1689](https://github.com/zavora-ai/adk-rust/pull/1689)) |
 | REL-6 | Several skills stay active together | `adk-agent`, `adk-skill` | In progress ([#1689](https://github.com/zavora-ai/adk-rust/pull/1689)) |
 | REL-7 | A graph resumed after its nodes changed fails with a coded error instead of finishing | `adk-graph` | In progress ([#1689](https://github.com/zavora-ai/adk-rust/pull/1689)) |
 | REL-8 | A request digest is computed only when a receipt or journal needs it, in a versioned format | `adk-core` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
 | REL-9 | Spend, budget and checkpoint stores use their indexes and a write-ahead log | `adk-session`, `adk-graph` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
-| REL-10 | Gemini Interactions, Bedrock and large Anthropic events work in the default configuration | `adk-model`, `adk-anthropic` | In progress |
-| REL-11 | Keyword memory answers ordinary questions on every backend | `adk-memory` | In progress |
-| REL-12 | Built-in guardrails screen thinking text | `adk-guardrail` | In progress |
-| REL-13 | Realtime tools run beside the audio; interruption tells the provider what was heard; `build_voice_agent` runs the agent | `adk-realtime`, `adk-audio` | In progress ([#1690](https://github.com/zavora-ai/adk-rust/pull/1690)) |
+| REL-10 | Gemini Interactions, Bedrock and large Anthropic events work in the default configuration | `adk-model`, `adk-anthropic` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-11 | Keyword memory answers ordinary questions on every backend | `adk-memory` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-12 | Built-in guardrails screen thinking text | `adk-guardrail` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-13 | Realtime tools run beside the audio; interruption tells the provider what was heard; `build_voice_agent` runs the agent | `adk-realtime`, `adk-audio` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
 | REL-14 | Surface forms follow the current drawing; adding a passkey needs the person | `adk-surface` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
 | REL-15 | Published comparisons, feature lists and first-contact documentation match the code | documentation | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
-| REL-16 | A payment left unfinished by a crash is reconciled before the same payment can be sent again | `adk-payments` | In progress ([#1695](https://github.com/zavora-ai/adk-rust/pull/1695)) |
-| REL-17 | Agent, model and tool wrappers forward every trait method; a gate finds one that does not | workspace | In progress ([#1694](https://github.com/zavora-ai/adk-rust/pull/1694)) |
+| REL-16 | A payment left unfinished by a crash is reconciled before the same payment can be sent again | `adk-payments` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-17 | Agent, model and tool wrappers forward every trait method; a gate finds one that does not | workspace | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
 
 ### 3.2.0
 
@@ -102,11 +102,13 @@ more reliable than absolute times.
 | RTC-7 | LiveKit clears queued playback on interruption; a LiveAvatar provider replaces the retired HeyGen one | `adk-realtime` | Planned |
 | RTC-8 | An interrupted turn stores only the speech that was heard; avatar sessions close on every exit; Gemini tool cancellation reaches the running tool | `adk-realtime` | Planned |
 | RTC-9 | Audio pipelines honour pause and resume, and report provider errors | `adk-audio` | Planned |
+| RTC-10 | Realtime runners stop a batch after a failed call, honour a paused task, report tool lanes and give a sub-agent its tool ceiling, as `LlmAgent` does; CI runs the LiveKit tests | `adk-realtime` | Planned |
 | RTC-3 | The digest of a vision frame is computed from pixels, not from a PNG | `adk-vision` | Planned |
 | PERF-1 | Sessions share events instead of copying them; unchanged tool declarations are reused; compaction counts only new entries | `adk-runner`, `adk-session`, `adk-agent` | Planned |
 | PERF-2 | Hardware SHA-256 on every supported platform | workspace | Planned |
 | PERF-3 | One indexed process snapshot per kernel tick; finished rows are pruned | `adk-kernel` | Planned |
 | PERF-6 | Every SQLite store uses a write-ahead log, and the in-memory budget ledger drops settled holds | `adk-session`, `adk-core` | Planned |
+| DUR-8 | A team budget continues across the attempts of a durable run, as the run budget does | `adk-agent`, `adk-server` | Planned |
 | DX-1 | `ask` and `ask_typed` return an agent's answer in one call; a session is created on first use | `adk-runner`, `adk-core` | Planned |
 | DX-2 | Three reading paths by role; everything else is reference | documentation | Planned |
 | DX-3 | A test with a scripted model in every template, and a "Test your agent" page | `cargo-adk` | Planned |
