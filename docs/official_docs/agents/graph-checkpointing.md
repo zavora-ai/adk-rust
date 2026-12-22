@@ -40,6 +40,11 @@ of each driver.
 > Every checkpoint is still synced to disk before `save` returns. A file it cannot switch — read
 > only, or held in rollback mode by another process — keeps its mode and logs a warning. Build
 > the pool yourself and pass it to `from_pool` to choose another mode.
+>
+> While a program has the file open, back it up with `VACUUM INTO` or the `.backup` command of
+> `sqlite3`: a copy of `<file>` alone misses the newest checkpoints, which are still in the log.
+> SQLite does not support this mode on a network drive; there, pass `from_pool` a pool with
+> `journal_mode(SqliteJournalMode::Delete)`, or use PostgreSQL.
 
 ```toml
 [dependencies]
