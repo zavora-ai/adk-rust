@@ -29,7 +29,13 @@ const RESUMPTION_BACKOFF: std::time::Duration = std::time::Duration::from_millis
 
 /// What a tool call may take besides the tool itself once nothing reads the provider any more:
 /// its ledger record, its callbacks and its screen.
-pub(crate) const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long the end of a session waits for one of its tools to finish. A timeout of
+/// `Duration::MAX`, which stands for none, stays that.
+pub(crate) fn drain_limit(tool_timeout: std::time::Duration) -> std::time::Duration {
+    tool_timeout.saturating_add(DRAIN_GRACE)
+}
 
 /// The tool calls [`RealtimeRunner::run`] has under way.
 type RunningTools<'a> =
@@ -1551,7 +1557,7 @@ impl RealtimeRunner {
     /// rest are dropped.
     #[cfg(feature = "integration")]
     pub(crate) async fn dispatch_settled(&self) -> bool {
-        self.dispatches.settled(self.tool_timeout + DRAIN_GRACE).await
+        self.dispatches.settled(drain_limit(self.tool_timeout)).await
     }
 
     /// Whether `event` refuses a response the runner requested and will request again. Asked
@@ -1679,8 +1685,7 @@ impl RealtimeRunner {
         // a call that waits for something without one, such as an approver, is given up.
         let mut drained = Ok(());
         loop {
-            match tokio::time::timeout(self.tool_timeout + DRAIN_GRACE, running_tools.next()).await
-            {
+            match tokio::time::timeout(drain_limit(self.tool_timeout), running_tools.next()).await {
                 Ok(Some(finished)) => drained = drained.and(finished),
                 Ok(None) => break,
                 Err(_) => {

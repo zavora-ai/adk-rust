@@ -1212,6 +1212,32 @@ async fn a_failed_run_waits_for_its_tools_for_a_bounded_time() {
     assert!(events.last().unwrap().is_err());
 }
 
+/// `Duration::MAX` stands for no tool timeout.
+#[tokio::test]
+async fn a_session_without_a_tool_timeout_ends() {
+    let provider = Provider::new(vec![vec![call("c1", "crowd")], vec![]]);
+    let agent = RealtimeAgent::builder("voice")
+        .model(Arc::new(ProviderModel(provider)))
+        .tool(Arc::new(Crowd::of(1)))
+        .tool_timeout(Duration::MAX)
+        .build()
+        .unwrap();
+    let events = within("the agent", agent_events(agent).await.collect::<Vec<_>>()).await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+
+    let provider = Provider::new(vec![]);
+    let runner = RealtimeRunner::builder()
+        .model(Arc::new(ProviderModel(provider.clone())))
+        .tool(ToolDefinition::new("crowd"), Crowd::of(1))
+        .tool_timeout(Duration::MAX)
+        .build()
+        .unwrap();
+    runner.connect().await.unwrap();
+    provider.emit(call("c1", "crowd"));
+    provider.hang_up();
+    within("the runner", runner.run()).await.unwrap();
+}
+
 #[cfg(feature = "integration")]
 mod integrated {
     use super::*;
@@ -1472,6 +1498,19 @@ mod integrated {
             tokio::time::sleep(Duration::from_secs(1)).await;
             assert!(tool.started.notified().now_or_never().is_none(), "the refund was made");
         }
+    }
+
+    /// `Duration::MAX` stands for no tool timeout.
+    #[tokio::test]
+    async fn a_session_without_a_tool_timeout_ends() {
+        let provider = Provider::new(vec![]);
+        let runner = runner(&provider, vec![Arc::new(Crowd::of(1))], |builder| {
+            builder.tool_timeout(Duration::MAX)
+        })
+        .await;
+        provider.emit(call("c1", "crowd"));
+        provider.hang_up();
+        within("the stream", async { while runner.next_event().await.is_some() {} }).await;
     }
 
     /// A call held for approval is surfaced at once, although the provider says nothing more.

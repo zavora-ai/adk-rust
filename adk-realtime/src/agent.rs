@@ -57,7 +57,7 @@ use crate::config::{RealtimeConfig, ToolDefinition, VadConfig, VadMode};
 use crate::events::{ServerEvent, ToolResponse};
 use crate::follow_up::{FollowUp, refuses_a_second_response};
 use crate::metering::{RealtimePricing, RealtimeUsage, ResponseMeter};
-use crate::runner::{DRAIN_GRACE, transport_lost};
+use crate::runner::{drain_limit, transport_lost};
 use adk_core::{
     AdkError, AfterAgentCallback, AfterToolCallback, Agent, AgentInteractionMode,
     BeforeAgentCallback, BeforeToolCallback, CallbackContext, Content, Event, EventActions,
@@ -1199,7 +1199,7 @@ impl Agent for RealtimeAgent {
                 let next = if let Some(call) = given_up.pop_front() {
                     Next::Tool(Box::new(call))
                 } else if ending.is_some() || reported.is_some() {
-                    let limit = tool_results.timeout + DRAIN_GRACE;
+                    let limit = drain_limit(tool_results.timeout);
                     match tokio::time::timeout(limit, running_tools.next()).await {
                         Ok(Some(finished)) => Next::Tool(Box::new(finished)),
                         Ok(None) => match reported.take() {
