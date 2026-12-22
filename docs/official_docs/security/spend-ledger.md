@@ -105,6 +105,10 @@ schema version unchanged, so processes on both releases can share it during a ro
 > CREATE INDEX CONCURRENTLY adk_spend_entries_reserved ON adk_spend_entries
 >     (org, expires_at_us, agent, vendor, reserved_micro_usd) WHERE state = 'reserved';
 > ```
+>
+> A concurrent build that is interrupted leaves an index of that name which no query reads.
+> `migrate` logs a warning for it and does not replace it: run `DROP INDEX CONCURRENTLY` on it,
+> then create it again.
 
 ## Model spend
 
