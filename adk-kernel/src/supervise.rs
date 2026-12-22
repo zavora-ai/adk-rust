@@ -653,8 +653,15 @@ impl Supervision {
 pub(crate) const RECUR_LABEL: &str = "kernel.recur";
 
 /// The label a process deferred by admission carries: `quiet_hours`, `budget`, `quota`, or
-/// [`AGENT_LIMIT_HOLD`] (spec 3.2 §7.9, spec 3.3 §5.7).
-pub(crate) const ADMISSION_LABEL: &str = "kernel.admission";
+/// `the agent's daily limit` (spec 3.2 §7.9, spec 3.3 §5.7). A process whose partition crosses
+/// its daily cap while it runs carries it too.
+///
+/// # Example
+///
+/// ```rust
+/// assert_eq!(adk_kernel::ADMISSION_LABEL, "kernel.admission");
+/// ```
+pub const ADMISSION_LABEL: &str = "kernel.admission";
 
 /// The [`ADMISSION_LABEL`] of unattended work its added agent's own daily limit holds (spec
 /// 3.3 §5.7).
@@ -929,13 +936,161 @@ impl Supervision {
         (count, background)
     }
 
-    /// The cost cap of the budget of the agenda item `meta` runs; 0 without one.
-    async fn item_need(&self, meta: &ProcessMeta) -> u64 {
-        let Some(id) = &meta.agenda_item else { return 0 };
-        match self.agenda.get(id).await {
-            Ok(Some(item)) => item.budget.and_then(|budget| budget.max_cost_micro_usd).unwrap_or(0),
-            _ => 0,
+    /// What `run` may still spend of the cost it declared, in micro-USD; 0 when it declared
+    /// none (spec 3.2 §7.9).
+    ///
+    /// | Declared by | Counted |
+    /// |---|---|
+    /// | The agenda item it runs | The item's cost cap |
+    /// | The run's own `runLimits`, or the budget of the goal it runs | The lower of the two, less what the process already spent, at most `cap` |
+    ///
+    /// Without the bound by `cap` a goal whose budget spans several days would never start:
+    /// it starts on a day with the whole cap left, and [`hold_over_cap`](Self::hold_over_cap)
+    /// parks it when the day's cap is reached.
+    async fn need(&self, run: &RunRecord, meta: &ProcessMeta, cap: Option<u64>) -> u64 {
+        if let Some(id) = &meta.agenda_item {
+            return match self.agenda.get(id).await {
+                Ok(Some(item)) => {
+                    item.budget.and_then(|budget| budget.max_cost_micro_usd).unwrap_or(0)
+                }
+                _ => 0,
+            };
         }
+        let limits = adk_core::RunLimits::of_input(&run.input).ok().flatten();
+        let own = limits.and_then(|limits| limits.budget?.max_cost_micro_usd);
+        let goal = if meta.kind == ProcessKind::Goal || run.target == GOAL_TARGET {
+            match self.progress_for(&run.target, &meta.partition) {
+                Some(progress) => progress
+                    .goal_progress(run)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|goal| Some((goal.max_cost?, goal.spend))),
+                None => None,
+            }
+        } else {
+            None
+        };
+        if own.is_none() && goal.is_none() {
+            return 0;
+        }
+        let scope = crate::stores::SpendScope::Process(run.run_id.clone());
+        let today = self.clock.now().date_naive();
+        let spent = self
+            .processes
+            .spend(&scope, run.created_at.date_naive(), today)
+            .await
+            .unwrap_or_default();
+        let left = [
+            own.map(|max| max.saturating_sub(spent)),
+            // A goal counts its spend over every run that worked on it.
+            goal.map(|(max, counted)| max.saturating_sub(counted.max(spent))),
+        ];
+        left.into_iter().flatten().min().unwrap_or(0).min(cap.unwrap_or(u64::MAX))
+    }
+
+    /// Holds the unattended process `pid` this replica runs once a daily limit admission
+    /// applies to it is reached: it gets the wake and the [`ADMISSION_LABEL`] a deferred
+    /// process gets, parks at its next model-call boundary, and resumes when the budget
+    /// replenishes. `true` when it was held.
+    ///
+    /// The spend that crossed the cap is already made, so a partition overshoots by at most
+    /// the calls its processes had in flight.
+    async fn hold_over_cap(&self, pid: &str) -> bool {
+        let Some(local) = self.local.lock().unwrap_or_else(|e| e.into_inner()).get(pid).cloned()
+        else {
+            return false;
+        };
+        let run = &local.run;
+        if is_wake_run(run) {
+            return false;
+        }
+        // The hold is written under the gate `readmit` takes, as admission's own is.
+        let _gate = self.admission.lock().await;
+        let mut meta = self.stored_meta(run).await.unwrap_or_else(|| self.inferred_meta(run));
+        let class = class_of(run, &meta);
+        if class == ProcessClass::Interactive
+            || meta.wake.is_some()
+            || meta.suspend_requested
+            || meta.suspended_by.is_some()
+        {
+            return false;
+        }
+        let (wake, reason) = if let Some(hold) = self.agent_limit_hold(run, &meta).await {
+            hold
+        } else {
+            let quotas = self.quotas_of(&meta.partition).await;
+            let proactive = class == ProcessClass::Proactive && self.daily_budget_caps();
+            if !quotas.caps_daily_usage() && !proactive {
+                return false;
+            }
+            if !self.daily_usage_reached(&meta.partition, class, &quotas).await {
+                return false;
+            }
+            (
+                Wake::BudgetReplenished { partition: meta.partition.clone() },
+                Admission::Budget.reason().unwrap_or_default(),
+            )
+        };
+        meta.wake = Some(WakeSet::any_of([wake]));
+        meta.labels.insert(ADMISSION_LABEL.to_string(), reason.to_string());
+        self.put_meta(meta.clone()).await;
+        self.suspend_local(pid);
+        tracing::info!(
+            process.pid = pid,
+            partition = %meta.partition,
+            admission = reason,
+            "a daily limit was reached; the running process parks until it replenishes"
+        );
+        true
+    }
+
+    /// Holds every process this replica runs whose daily limit is reached, by its own spend,
+    /// another's or a cap a person lowered.
+    pub(crate) async fn hold_all_over_cap(&self) {
+        let pids: Vec<String> =
+            self.local.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
+        for pid in pids {
+            self.hold_over_cap(&pid).await;
+        }
+    }
+
+    /// Whether a daily limit that holds work of `class` in `partition` has nothing left.
+    async fn daily_usage_reached(
+        &self,
+        partition: &PartitionId,
+        class: ProcessClass,
+        quotas: &Quotas,
+    ) -> bool {
+        let used = self.partition_usage(partition).await;
+        if quotas.daily_spend_cap.is_some_and(|cap| used.micro_usd >= cap)
+            || quotas.daily_caps.iter().any(|(unit, max)| used.units.get(*unit) >= *max)
+        {
+            return true;
+        }
+        if class != ProcessClass::Proactive || !self.daily_budget_caps() {
+            return false;
+        }
+        let used = self.proactive_usage(partition).await;
+        let (calls, tokens) = self.daily_budget_calls_and_tokens();
+        self.daily_budget_cost().is_some_and(|cap| used.micro_usd >= cap)
+            || calls.is_some_and(|max| used.model_calls >= max)
+            || tokens.is_some_and(|max| used.total_tokens >= max)
+    }
+
+    /// The hold of unattended work whose added agent has reached its own daily limit, until
+    /// the next UTC day (spec 3.3 §5.7, K-I11).
+    async fn agent_limit_hold(
+        &self,
+        run: &RunRecord,
+        meta: &ProcessMeta,
+    ) -> Option<(Wake, &'static str)> {
+        let limit = self.targets.daily_limit(&run.target)?;
+        if self.agent_spent(&run.target, &meta.partition).await < limit {
+            return None;
+        }
+        let next_day = self.clock.now().date_naive() + chrono::Days::new(1);
+        Some((Wake::At(next_day.and_time(chrono::NaiveTime::MIN).and_utc()), AGENT_LIMIT_HOLD))
     }
 
     /// Admits the claimed `run` or defers it (spec 3.2 §7.9, K-I11): a deferred process gets
@@ -951,17 +1106,11 @@ impl Supervision {
         // The settings are read and a hold is written under the gate that `readmit` takes, so
         // a change either reaches this decision or finds the hold it made.
         let _gate = self.admission.lock().await;
-        // An added agent's own daily limit holds its unattended work until the next UTC day
-        // (spec 3.3 §5.7, K-I11).
         if class != ProcessClass::Interactive
-            && let Some(limit) = self.targets.daily_limit(&run.target)
-            && self.agent_spent(&run.target, &meta.partition).await >= limit
+            && let Some((wake, reason)) = self.agent_limit_hold(run, meta).await
         {
-            let next_day = self.clock.now().date_naive() + chrono::Days::new(1);
-            meta.wake = Some(WakeSet::any_of([Wake::At(
-                next_day.and_time(chrono::NaiveTime::MIN).and_utc(),
-            )]));
-            meta.labels.insert(ADMISSION_LABEL.to_string(), AGENT_LIMIT_HOLD.to_string());
+            meta.wake = Some(WakeSet::any_of([wake]));
+            meta.labels.insert(ADMISSION_LABEL.to_string(), reason.to_string());
             self.put_meta(meta.clone()).await;
             self.suspend_local(&run.run_id);
             return Admission::Budget;
@@ -980,7 +1129,7 @@ impl Supervision {
                 } else {
                     UsageTotals::default()
                 },
-                self.item_need(meta).await,
+                self.need(run, meta, quotas.daily_spend_cap).await,
             )
         } else {
             (UsageTotals::default(), UsageTotals::default(), 0)
@@ -1244,8 +1393,9 @@ impl Supervision {
                 Ok(Some(run)) if run.state == RunState::Waiting => run,
                 _ => continue,
             };
-            let need = self.item_need(meta).await;
             for partition in budgets {
+                let cap = self.quotas_of(partition).await.daily_spend_cap;
+                let need = self.need(&run, meta, cap).await;
                 let asleep = partitions.entry(partition.clone()).or_insert(Asleep {
                     proactive: false,
                     held: false,
@@ -2079,22 +2229,34 @@ impl WorkerHooks for KernelHooks {
         if usage.is_none() && tool_calls == 0 {
             return;
         }
-        let mut table = self.sup.local.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = table.get_mut(&run.run_id) else { return };
-        let turn = &mut entry.turn;
-        turn.tool_calls += tool_calls;
-        if let Some(usage) = usage {
-            let tokens = |count: i32| u64::try_from(count).unwrap_or(0);
-            turn.model_calls += 1;
-            turn.total_tokens = turn.total_tokens.saturating_add(tokens(usage.total_token_count));
-            turn.cost_micro_usd = turn.cost_micro_usd.saturating_add(
-                usage.cost.and_then(adk_core::usd_to_micro_usd).unwrap_or_default(),
-            );
-            turn.units.merge(
-                &UsageVector::new()
-                    .with(adk_core::UsageUnit::InputTokens, tokens(usage.prompt_token_count))
-                    .with(adk_core::UsageUnit::OutputTokens, tokens(usage.candidates_token_count)),
-            );
+        {
+            let mut table = self.sup.local.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = table.get_mut(&run.run_id) else { return };
+            let turn = &mut entry.turn;
+            turn.tool_calls += tool_calls;
+            if let Some(usage) = usage {
+                let tokens = |count: i32| u64::try_from(count).unwrap_or(0);
+                turn.model_calls += 1;
+                turn.total_tokens =
+                    turn.total_tokens.saturating_add(tokens(usage.total_token_count));
+                turn.cost_micro_usd = turn.cost_micro_usd.saturating_add(
+                    usage.cost.and_then(adk_core::usd_to_micro_usd).unwrap_or_default(),
+                );
+                turn.units.merge(
+                    &UsageVector::new()
+                        .with(adk_core::UsageUnit::InputTokens, tokens(usage.prompt_token_count))
+                        .with(
+                            adk_core::UsageUnit::OutputTokens,
+                            tokens(usage.candidates_token_count),
+                        ),
+                );
+            }
+        }
+        // The day's cap is checked after every model call rather than at the next tick, so a
+        // process that crosses it makes no further call.
+        if usage.is_some() {
+            self.sup.attribute(&run.run_id).await;
+            self.sup.hold_over_cap(&run.run_id).await;
         }
     }
 
@@ -2199,6 +2361,7 @@ impl WorkerHooks for KernelHooks {
         {
             meta.suspend_requested = false;
             meta.suspended_by = None;
+            meta.labels.remove(ADMISSION_LABEL);
             let had_wake = meta.wake.take().is_some();
             sup.put_meta(meta).await;
             if had_wake {

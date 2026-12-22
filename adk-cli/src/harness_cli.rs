@@ -13,8 +13,9 @@ use adk_cli::harness::ultracode::{
     UltracodeLimits, Verdict, WorkspaceSnapshot, route,
 };
 use adk_cli::harness::{
-    ConsolePrompter, HarnessArgs, HarnessLauncher, KernelSettings, OPERATOR_SCOPE,
+    ConsolePrompter, GoalLimitArgs, HarnessArgs, HarnessLauncher, KernelSettings, OPERATOR_SCOPE,
     ResolvedHarnessArgs, RubricArgs, SearchArg, TurnOutcome, exhausted_hint, goal_banner,
+    loop_guard,
 };
 use adk_core::audit_log::AuditRecorder;
 use adk_core::{
@@ -142,6 +143,9 @@ struct Models {
 #[derive(Default)]
 struct AgentExtras {
     budget: Option<RunBudget>,
+    /// Stops an agent that repeats itself: on for goals and the kernel's work, which nobody
+    /// watches (spec 3.1 §7.13).
+    loop_guard: Option<adk_harness::LoopGuard>,
     audit: Option<Arc<dyn AuditRecorder>>,
     /// Long-term memory with an approval service: `adk-rust up`, the user's own kernel,
     /// keeps it, where `serve` turns it off (spec 3.2 §8.1).
@@ -646,6 +650,9 @@ impl Setup {
         // §7.10, I63).
         if let Some(budget) = extras.budget {
             builder = builder.budget(budget);
+        }
+        if let Some(guard) = extras.loop_guard {
+            builder = builder.loop_guard(guard);
         }
         if let Some(recorder) = extras.audit {
             builder = builder.audit_log(recorder);
@@ -1253,6 +1260,15 @@ pub struct GoalArgs {
     pub until: Option<String>,
     /// `--rubric`, `--rubric-from-goal` and their options, else the `[goal]` table.
     pub rubric: RubricArgs,
+    /// `--max-cost` and `--max-calls`: what the goal may spend in total.
+    pub limits: GoalLimitArgs,
+    /// `--home`: the kernel home whose kernel and harness.db the goal uses.
+    pub home: Option<PathBuf>,
+    /// `--loop-limit`: identical tool calls in a row that stop the agent; 0 for none.
+    pub loop_limit: usize,
+    /// The kernel answering at the home, which runs a goal that is not resumed.
+    #[cfg(feature = "persist")]
+    pub kernel: Option<adk_kernel::control::ControlClient>,
     pub max_iters: u32,
     /// How long one run of the check may take (`--check-timeout`).
     pub check_timeout: std::time::Duration,
@@ -1270,9 +1286,11 @@ pub async fn goal(
     model: ResolvedModel,
     instruction: Option<String>,
     args: HarnessArgs,
-    goal: GoalArgs,
+    #[cfg_attr(not(feature = "persist"), allow(unused_mut))] mut goal: GoalArgs,
 ) -> Result<i32> {
-    let setup = Setup::new(model, instruction, args, HarnessMode::Ask).await?;
+    install_tracing();
+    let setup =
+        Setup::open(model, instruction, args, HarnessMode::Ask, None, goal.home.as_deref()).await?;
     setup.print_notes();
     setup.memory_notice();
     if !matches!(setup.resolved.mode, HarnessMode::Ask | HarnessMode::Auto) {
@@ -1290,16 +1308,22 @@ pub async fn goal(
     // A running kernel over harness.db runs the goal on its background queue
     // (spec 3.2 §8.1); `--resume` continues here.
     #[cfg(feature = "persist")]
-    if !goal.resume
-        && setup.db.is_some()
-        && let Some(client) = crate::kernel_cli::local().await?
+    if setup.db.is_some()
+        && let Some(client) = goal.kernel.take()
     {
         return goal_on_kernel(&setup, client, goal, mirror).await;
     }
     let console = ConsoleIo::terminal()?;
     let prompter = setup.unattended_prompter(&console);
-    let agent =
-        setup.agent(APP_NAME, setup.resolved.mode, setup.resolved.sandbox, prompter, None)?;
+    let agent = setup.agent_with(
+        setup.resolved.effort,
+        APP_NAME,
+        setup.resolved.mode,
+        setup.resolved.sandbox,
+        prompter,
+        None,
+        AgentExtras { loop_guard: loop_guard(goal.loop_limit), ..AgentExtras::default() },
+    )?;
     let sessions = setup.sessions();
     let workspace = setup.resolved.workspace.clone();
 
@@ -1329,7 +1353,7 @@ pub async fn goal(
     let outcome = if goal.resume && (resumed.is_some() || setup.args.session.is_some()) {
         let session = resumed.as_deref().or(setup.args.session.as_deref()).unwrap_or_default();
         println!("resuming goal in session {session}");
-        launcher.resume_goal(Some(goal.max_iters)).await?
+        launcher.resume_goal_with(Some(goal.max_iters), goal.limits.budget()).await?
     } else {
         if goal.resume {
             println!("no unfinished goal in this workspace; starting fresh.");
@@ -1452,6 +1476,9 @@ fn goal_spec(goal: &GoalArgs, workspace: &Path) -> Result<GoalSpec> {
     }
     if let Some(rubric) = rubric {
         spec = spec.with_rubric(rubric);
+    }
+    if let Some(budget) = goal.limits.budget() {
+        spec = spec.with_budget(budget);
     }
     Ok(spec)
 }

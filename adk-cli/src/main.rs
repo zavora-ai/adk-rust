@@ -146,7 +146,7 @@ async fn run() -> Result<()> {
             if !in_process
                 && !harness.ephemeral
                 && !harness.continue_session
-                && let Some(client) = kernel_cli::local().await?
+                && let Some(client) = kernel_cli::local(None).await?
             {
                 return kernel_cli::repl(client, harness.session.clone()).await;
             }
@@ -214,18 +214,40 @@ async fn run() -> Result<()> {
             goal,
             until,
             rubric,
+            limits,
+            home,
+            loop_limit,
             harness,
             max_iters,
             check_timeout,
             state,
             resume,
         }) => {
+            // A goal queued on a running kernel runs on the kernel's model, so none is set up
+            // here for it (spec 3.2 §8.1).
+            #[cfg(feature = "persist")]
+            let kernel = if resume || harness.ephemeral {
+                None
+            } else {
+                kernel_cli::local(home.as_deref()).await?
+            };
+            #[cfg(feature = "persist")]
+            let model = match &kernel {
+                Some(_) => ResolvedModel::on_kernel(&options),
+                None => resolve_model(&options).await?,
+            };
+            #[cfg(not(feature = "persist"))]
             let model = resolve_model(&options).await?;
             let check_timeout = std::time::Duration::from_secs(check_timeout);
             let goal = harness_cli::GoalArgs {
                 goal,
                 until,
                 rubric,
+                limits,
+                home,
+                loop_limit,
+                #[cfg(feature = "persist")]
+                kernel,
                 max_iters,
                 check_timeout,
                 state,
@@ -464,6 +486,39 @@ impl ResolvedModel {
     #[cfg(feature = "harness")]
     pub(crate) fn built(&self) -> BuiltModel {
         BuiltModel { llm: self.llm.clone(), cache_capable: self.cache_capable.clone() }
+    }
+
+    /// The model of a goal this process only queues: the kernel's own model runs it, so no
+    /// provider is configured here and a call to this one fails.
+    #[cfg(all(feature = "harness", feature = "persist"))]
+    fn on_kernel(options: &AgentOptions) -> Self {
+        struct KernelModel;
+
+        #[async_trait::async_trait]
+        impl Llm for KernelModel {
+            fn name(&self) -> &str {
+                "kernel"
+            }
+
+            async fn generate_content(
+                &self,
+                _request: adk_core::LlmRequest,
+                _stream: bool,
+            ) -> adk_core::Result<adk_core::LlmResponseStream> {
+                Err(adk_core::AdkError::config(
+                    "this process only queues work on the kernel; the kernel's model runs it",
+                ))
+            }
+        }
+
+        Self {
+            llm: Arc::new(KernelModel),
+            id: "kernel".to_string(),
+            provider: None,
+            instruction: options.instruction.clone().unwrap_or_else(setup::default_instruction),
+            api_key: None,
+            cache_capable: None,
+        }
     }
 
     /// The provider, for the long-term memory embedder and the local posture.

@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use adk_cli::console::{ConsoleInput, ConsoleIo};
@@ -75,9 +75,13 @@ pub async fn client(target: &KernelTarget) -> Result<ControlClient> {
 
 /// The kernel running at the default home, if one answers: `adk-rust` with no subcommand
 /// and `adk-rust goal` use it (spec 3.2 §7.11, §8.1).
-pub async fn local() -> Result<Option<ControlClient>> {
-    let Ok(home) = default_home() else {
-        return Ok(None);
+pub async fn local(home: Option<&Path>) -> Result<Option<ControlClient>> {
+    let home = match home {
+        Some(home) => home.to_path_buf(),
+        None => match default_home() {
+            Ok(home) => home,
+            Err(_) => return Ok(None),
+        },
     };
     Ok(ControlClient::connect_local(&home).await?)
 }

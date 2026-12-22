@@ -30,9 +30,9 @@ use adk_core::{
 };
 use adk_kernel::proc::{Activity, LateLedgerSink, LedgerAuditTap, LedgerSink};
 use adk_kernel::{
-    AgendaHandle, AgendaItem, AgendaOrigin, ApprovalWakeSource, GoalProgress, KernelBuilder,
-    KernelConfig, PartitionId, PartitionMode, PlanRef, ProcessHandle, ProgressSource,
-    ProposalOutcome, RuleAge, StandingRuleSource, Wake,
+    AgendaHandle, AgendaItem, AgendaOrigin, ApprovalWakeSource, GoalOutcome, GoalProgress,
+    KernelBuilder, KernelConfig, PartitionId, PartitionMode, PlanRef, ProcessHandle,
+    ProgressSource, ProposalOutcome, RuleAge, StandingRuleSource, Wake,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 
 use crate::approvals::{OriginPin, StandingRuleStore};
 use crate::builder::HarnessAgentBuilder;
-use crate::goal::{GoalBook, GoalParker, GoalStore};
+use crate::goal::{GoalBook, GoalParker, GoalStatus, GoalStore};
 use crate::harness::Harness;
 use crate::mode::{HarnessMode, ModeRecord, ModeSource, ModeStore};
 use crate::policy::{OriginClasses, ToolKind, has_harness_layer};
@@ -357,6 +357,18 @@ impl ProgressSource for HarnessProgress {
             let tail = track.and_then(|track| track.last_tail).unwrap_or_default();
             progress = progress.with_last_check(exit, tail);
         }
+        if let Some(spent) = &record.state.spent {
+            progress = progress.with_spend(spent.cost_micro_usd);
+        }
+        if let Some(max) = record.spec.budget.and_then(|budget| budget.max_cost_micro_usd) {
+            progress = progress.with_max_cost(max);
+        }
+        progress = match record.state.status {
+            GoalStatus::Running => progress,
+            GoalStatus::Done => progress.with_outcome(GoalOutcome::Met),
+            GoalStatus::Exhausted => progress.with_outcome(GoalOutcome::Exhausted),
+            GoalStatus::Cancelled => progress.with_outcome(GoalOutcome::Cancelled),
+        };
         Ok(Some(progress))
     }
 

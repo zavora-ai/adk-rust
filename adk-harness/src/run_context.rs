@@ -10,11 +10,10 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 use std::sync::{Arc, Mutex};
 
-#[cfg(any(feature = "team", feature = "graph"))]
-use adk_core::{Agent, SecretRequest};
 use adk_core::{
-    Artifacts, CallbackContext, Content, Event, EventActions, InvocationContext, Memory,
-    MemoryEntry, ReadonlyContext, Result, RunConfig, Session, SharedState, State, ToolContext,
+    Agent, Artifacts, CallbackContext, Content, Event, EventActions, InvocationContext, Memory,
+    MemoryEntry, ReadonlyContext, Result, RunConfig, SecretRequest, Session, SharedState, State,
+    ToolContext,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -138,17 +137,16 @@ impl Session for OverlaySession {
 }
 
 /// An invocation context over another one, overriding only what is set.
-#[cfg(any(feature = "team", feature = "graph"))]
 pub(crate) struct ScopedContext {
     inner: Arc<dyn InvocationContext>,
     agent: Option<Arc<dyn Agent>>,
     agent_name: Option<String>,
     user_content: Option<Content>,
+    run_config: Option<RunConfig>,
     #[cfg(feature = "team")]
     overlay: Option<OverlaySession>,
 }
 
-#[cfg(any(feature = "team", feature = "graph"))]
 impl ScopedContext {
     pub(crate) fn new(inner: Arc<dyn InvocationContext>) -> Self {
         Self {
@@ -156,9 +154,16 @@ impl ScopedContext {
             agent: None,
             agent_name: None,
             user_content: None,
+            run_config: None,
             #[cfg(feature = "team")]
             overlay: None,
         }
+    }
+
+    /// Runs under `config` instead of the wrapped context's run configuration.
+    pub(crate) fn with_run_config(mut self, config: RunConfig) -> Self {
+        self.run_config = Some(config);
+        self
     }
 
     /// Runs `agent` under the wrapped context, named `name`.
@@ -193,7 +198,6 @@ impl ScopedContext {
     }
 }
 
-#[cfg(any(feature = "team", feature = "graph"))]
 #[async_trait]
 impl ReadonlyContext for ScopedContext {
     fn invocation_id(&self) -> &str {
@@ -243,7 +247,6 @@ impl ReadonlyContext for ScopedContext {
     }
 }
 
-#[cfg(any(feature = "team", feature = "graph"))]
 #[async_trait]
 impl CallbackContext for ScopedContext {
     fn artifacts(&self) -> Option<Arc<dyn Artifacts>> {
@@ -267,7 +270,6 @@ impl CallbackContext for ScopedContext {
     }
 }
 
-#[cfg(any(feature = "team", feature = "graph"))]
 #[async_trait]
 impl InvocationContext for ScopedContext {
     fn agent(&self) -> Arc<dyn Agent> {
@@ -287,7 +289,7 @@ impl InvocationContext for ScopedContext {
     }
 
     fn run_config(&self) -> &RunConfig {
-        self.inner.run_config()
+        self.run_config.as_ref().unwrap_or_else(|| self.inner.run_config())
     }
 
     fn end_invocation(&self) {

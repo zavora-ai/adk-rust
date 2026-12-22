@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use adk_core::{
     AdkError, ApprovalAction, ApprovalScope, ApprovalState, DurableRunStore, Enqueued, Event,
-    EventStream, NewRun, OnConflict, Part, Result, RunCheckpointRef, RunFilter, RunState,
+    EventStream, NewRun, OnConflict, Part, Result, RunBudget, RunCheckpointRef, RunFilter,
+    RunState,
 };
 use adk_harness::{
     GOAL_QUEUE, GOAL_STATE_KEY, GOAL_TARGET, GoalRubric, GoalSpec, GoalState, GoalStatus,
@@ -151,6 +152,127 @@ impl RubricArgs {
     }
 }
 
+/// What a goal may spend, as the flags `adk-rust goal` and a launcher's `goal` take.
+///
+/// The limits are one total over everything that works on the goal — its iterations, their
+/// tools and sub-agents, the grading rounds, and every `--resume` — and the goal is
+/// `exhausted` when one is reached.
+///
+/// # Example
+///
+/// ```rust
+/// use clap::Parser;
+///
+/// #[derive(Parser)]
+/// struct Command {
+///     #[command(flatten)]
+///     limits: adk_cli::harness::GoalLimitArgs,
+/// }
+///
+/// let command = Command::parse_from(["goal", "--max-cost", "0.50", "--max-calls", "40"]);
+/// let budget = command.limits.budget().unwrap();
+/// assert_eq!(budget.max_cost_micro_usd, Some(500_000));
+/// assert_eq!(budget.max_model_calls, Some(40));
+/// assert!(Command::try_parse_from(["goal", "--max-cost", "0"]).is_err());
+/// ```
+#[derive(clap::Args, Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GoalLimitArgs {
+    /// Stop the goal once its model calls have cost this many USD, such as 0.50; with
+    /// --resume, the goal's new total. A model without a known price is refused: use
+    /// --max-calls for one
+    #[arg(long = "max-cost", value_name = "USD", value_parser = parse_usd)]
+    pub max_cost_micro_usd: Option<u64>,
+    /// Stop the goal after this many model calls; with --resume, the goal's new total
+    #[arg(long = "max-calls", value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_model_calls: Option<u64>,
+}
+
+impl GoalLimitArgs {
+    /// The limits as a budget, `None` when no flag sets one.
+    pub fn budget(&self) -> Option<RunBudget> {
+        limits_budget(self.max_cost_micro_usd, self.max_model_calls)
+    }
+}
+
+/// The `--loop-limit` of `adk-rust goal` and `adk-rust up`: identical tool calls in a row
+/// before the agent is stopped.
+///
+/// # Example
+///
+/// ```rust
+/// assert_eq!(adk_cli::harness::DEFAULT_LOOP_LIMIT, 5);
+/// ```
+pub const DEFAULT_LOOP_LIMIT: usize = 5;
+
+/// The loop guard of `--loop-limit`: the same call, or the same short sequence of calls,
+/// `limit` times in a row within the last 20 calls is a loop. `None` for 0, which turns the
+/// guard off.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_cli::harness::loop_guard;
+///
+/// assert_eq!(loop_guard(5).unwrap().max_identical_calls, 5);
+/// assert!(loop_guard(0).is_none());
+/// ```
+pub fn loop_guard(limit: usize) -> Option<adk_harness::LoopGuard> {
+    // The trace analyzer counts a repeated call as redundant and as a loop, so a run of
+    // `limit` equal calls is `2 * (limit - 1)` redundant ones.
+    (limit > 0).then(|| adk_harness::LoopGuard {
+        window: 20.max(2 * limit),
+        max_identical_calls: limit,
+        max_redundant: (2 * limit.saturating_sub(1)).max(1),
+    })
+}
+
+/// The budget of a cost cap in micro-USD and a model-call cap, `None` without either.
+///
+/// # Example
+///
+/// ```rust
+/// let budget = adk_cli::harness::limits_budget(Some(500_000), None).unwrap();
+/// assert_eq!(budget.max_cost_micro_usd, Some(500_000));
+/// assert!(adk_cli::harness::limits_budget(None, None).is_none());
+/// ```
+pub fn limits_budget(
+    max_cost_micro_usd: Option<u64>,
+    max_model_calls: Option<u64>,
+) -> Option<RunBudget> {
+    let mut budget = RunBudget::new();
+    budget.max_cost_micro_usd = max_cost_micro_usd;
+    budget.max_model_calls = max_model_calls;
+    (!budget.is_unlimited()).then_some(budget)
+}
+
+/// Parses an amount of USD above zero, such as `0.50` or `$2`, into micro-USD.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_cli::harness::parse_usd;
+///
+/// assert_eq!(parse_usd("0.50"), Ok(500_000));
+/// assert_eq!(parse_usd("$2"), Ok(2_000_000));
+/// assert!(parse_usd("0").is_err());
+/// ```
+///
+/// # Errors
+///
+/// Describes why `text` is not an amount above zero.
+pub fn parse_usd(text: &str) -> std::result::Result<u64, String> {
+    let amount = text.trim();
+    amount
+        .strip_prefix('$')
+        .unwrap_or(amount)
+        .parse::<f64>()
+        .ok()
+        .and_then(adk_core::usd_to_micro_usd)
+        .filter(|micro| *micro > 0)
+        .ok_or_else(|| format!("`{text}` is not an amount of USD above 0, such as 0.50"))
+}
+
 /// The `[goal]` table of `workspace`'s `.adk/harness.toml`, if the file has one.
 fn project_goal_table(workspace: &std::path::Path) -> Result<Option<GoalTable>> {
     let path = workspace.join(adk_harness::HARNESS_CONFIG_FILE);
@@ -179,6 +301,8 @@ pub(super) struct GoalCommand {
     until: Option<String>,
     #[command(flatten)]
     rubric: RubricArgs,
+    #[command(flatten)]
+    limits: GoalLimitArgs,
     /// Iterations toward the goal before it counts as exhausted
     #[arg(long, default_value_t = 8)]
     max_iters: u32,
@@ -266,6 +390,9 @@ impl HarnessLauncher {
                 if let Some(rubric) = rubric {
                     spec = spec.with_rubric(rubric);
                 }
+                if let Some(budget) = command.limits.budget() {
+                    spec = spec.with_budget(budget);
+                }
                 Some(spec)
             }
             _ => None,
@@ -301,7 +428,7 @@ impl HarnessLauncher {
                     "resuming the goal in session {}\n",
                     terminal_safe(self.session_id.as_deref().unwrap_or_default())
                 ));
-                self.resume_goal(Some(command.max_iters)).await?
+                self.resume_goal_with(Some(command.max_iters), command.limits.budget()).await?
             }
         };
         let state = self.goal().await?;
@@ -555,7 +682,8 @@ impl HarnessLauncher {
     /// iteration it reached, with its conversation.
     ///
     /// `max_iterations` replaces the goal's cap; an exhausted goal runs again when the new
-    /// cap is above the iterations it used. A durable run parked on held calls is woken
+    /// cap is above the iterations it used, and one stopped by its budget once
+    /// [`resume_goal_with`](Self::resume_goal_with) raises the budget. A durable run parked on held calls is woken
     /// once every one of them is decided, for example with `adk-rust approvals approve`;
     /// while one is undecided nothing runs and the calls are returned in
     /// [`TurnOutcome::held`]. A run a stopped process left is reclaimed when its lease
@@ -567,6 +695,33 @@ impl HarnessLauncher {
     /// cancelled, or the cap is not above the iterations an exhausted goal used; or the
     /// store's error.
     pub async fn resume_goal(&mut self, max_iterations: Option<u32>) -> Result<TurnOutcome> {
+        self.resume_goal_with(max_iterations, None).await
+    }
+
+    /// [`resume_goal`](Self::resume_goal) with new limits on what the goal may spend.
+    ///
+    /// Each limit `budget` sets replaces the goal's own and stays the goal's total: what the
+    /// goal spent before counts against it. The other limits keep their value.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use adk_core::RunBudget;
+    ///
+    /// // The goal stopped at its cost cap; let it spend up to one dollar in total.
+    /// let outcome =
+    ///     launcher.resume_goal_with(None, Some(RunBudget::new().max_cost_usd(1.0))).await?;
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`resume_goal`](Self::resume_goal), and a configuration error when the goal has
+    /// already spent what its budget allows.
+    pub async fn resume_goal_with(
+        &mut self,
+        max_iterations: Option<u32>,
+        budget: Option<RunBudget>,
+    ) -> Result<TurnOutcome> {
         let echo = self.echo;
         let shared = self.open().await?;
         let harness = shared.harness();
@@ -586,6 +741,35 @@ impl HarnessLauncher {
             }
             GoalStatus::Running | GoalStatus::Exhausted => {}
         }
+        let mut changed = false;
+        if let Some(budget) = budget {
+            let own = record.spec.budget.get_or_insert_default();
+            own.max_model_calls = budget.max_model_calls.or(own.max_model_calls);
+            own.max_total_tokens = budget.max_total_tokens.or(own.max_total_tokens);
+            own.max_wall_time = budget.max_wall_time.or(own.max_wall_time);
+            own.max_tool_calls = budget.max_tool_calls.or(own.max_tool_calls);
+            own.max_units.extend(budget.max_units);
+            if budget.max_cost_micro_usd.is_some() {
+                own.max_cost_micro_usd = budget.max_cost_micro_usd;
+                own.allow_unpriced_models = budget.allow_unpriced_models;
+            }
+            changed = true;
+        }
+        if let Some(exceeded) = record.over_budget() {
+            return Err(AdkError::config(format!(
+                "the goal has no budget left ({}); resume with a higher --max-cost or \
+                 --max-calls",
+                exceeded.message()
+            )));
+        }
+        // Its budget has room again, so only its iterations can still hold it.
+        if record.state.stopped_by.take().is_some()
+            && record.state.status == GoalStatus::Exhausted
+            && record.state.iteration < record.state.max_iterations
+        {
+            record.state.status = GoalStatus::Running;
+            changed = true;
+        }
         if let Some(max) = max_iterations
             && max != record.state.max_iterations
         {
@@ -600,6 +784,9 @@ impl HarnessLauncher {
             if record.state.status == GoalStatus::Exhausted {
                 record.state.status = GoalStatus::Running;
             }
+            changed = true;
+        }
+        if changed {
             record.state.updated_at = chrono::Utc::now();
             goals.set(&app, &user, &session, record.clone()).await?;
             mirror(&shared, &record.state).await?;
@@ -780,6 +967,15 @@ async fn drive_durable(
     if let Some(run) = runs.get(&run_id).await?
         && run.state == RunState::Failed
     {
+        // A goal its budget stopped says so itself, with how to go on.
+        if shared
+            .harness()
+            .goal(&shared.user, &shared.session)
+            .await?
+            .is_some_and(|state| state.stopped_by.is_some())
+        {
+            return Ok(TurnOutcome { error: run.error, ..outcome });
+        }
         return Err(AdkError::new(
             adk_core::ErrorComponent::Agent,
             adk_core::ErrorCategory::Internal,
@@ -866,8 +1062,8 @@ fn goal_exit(console: &ConsoleIo, state: Option<&GoalState>) -> i32 {
     code
 }
 
-/// What to do about an exhausted goal: more iterations, or, when its rubric's grading rounds
-/// ran out first, a new start with more of them.
+/// What to do about an exhausted goal: more iterations, a higher budget when its own stopped
+/// it, or, when its rubric's grading rounds ran out first, a new start with more of them.
 ///
 /// # Example
 ///
@@ -878,7 +1074,9 @@ fn goal_exit(console: &ConsoleIo, state: Option<&GoalState>) -> i32 {
 /// assert!(adk_cli::harness::exhausted_hint(&record.state).contains("--max-evaluations"));
 /// ```
 pub fn exhausted_hint(state: &GoalState) -> &'static str {
-    if state.iteration < state.max_iterations {
+    if state.stopped_by.is_some() {
+        "Resume with --resume and a higher --max-cost or --max-calls."
+    } else if state.iteration < state.max_iterations {
         "Its rubric's grading rounds are used up: start it again with a higher --max-evaluations."
     } else {
         "Resume with --resume and a higher --max-iters."
@@ -915,7 +1113,16 @@ pub fn goal_banner(spec: &GoalSpec) -> String {
             },
         ));
     }
-    banner.push_str(&format!("budget: {} iterations\n", spec.max_iterations));
+    banner.push_str(&format!("budget: {} iterations", spec.max_iterations));
+    if let Some(budget) = &spec.budget {
+        if let Some(calls) = budget.max_model_calls {
+            banner.push_str(&format!(", {calls} model calls"));
+        }
+        if let Some(cost) = budget.max_cost_micro_usd {
+            banner.push_str(&format!(", ${:.2}", cost as f64 / 1_000_000.0));
+        }
+    }
+    banner.push('\n');
     banner
 }
 
