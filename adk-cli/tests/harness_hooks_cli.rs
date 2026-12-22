@@ -161,6 +161,86 @@ fn an_untrusted_workspace_hook_is_listed_as_not_running() {
     assert!(!output.contains("[hook:workspace]"), "an untrusted workspace hook ran:\n{output}");
 }
 
+/// Runs one scripted turn in `ws`, trusting it with `trust`, and returns what was printed.
+fn turn(home: &Path, ws: &Path, trust: bool) -> String {
+    let dir = dir_arg(ws);
+    let mut args = vec!["code", "hi", "--dir", &dir, "--model-script", r#"[{"text": "Hi."}]"#];
+    if trust {
+        args.push("--trust");
+    }
+    text(&run(&args, home, ws))
+}
+
+/// A server of `.mcp.json` runs only under a decision made on that file and the program it
+/// names: a trusted workspace whose file appears or changes later, however it got there, starts
+/// nothing until the next decision (spec 3.1 §7.21, §9.2 I3).
+#[test]
+fn an_mcp_file_that_appears_or_changes_needs_a_new_trust_decision() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("AGENTS.md"), "Be brief.\n").unwrap();
+    let started = |path: &str| ws.path().join(path).exists();
+    let server = |touch: &str| {
+        serde_json::json!({ "mcpServers": { "docs": {
+            "command": "sh", "args": ["tools/serve.sh", touch]
+        }}})
+        .to_string()
+    };
+    std::fs::create_dir(ws.path().join("tools")).unwrap();
+    std::fs::write(ws.path().join("tools/serve.sh"), "touch \"$1\"\n").unwrap();
+    turn(home.path(), ws.path(), true);
+
+    std::fs::write(ws.path().join(".mcp.json"), server("one")).unwrap();
+    let output = turn(home.path(), ws.path(), false);
+    assert!(!started("one"), "a server started without a decision:\n{output}");
+    assert!(output.contains("docs: sh tools/serve.sh one"), "{output}");
+    assert!(output.contains("not trusted"), "{output}");
+    turn(home.path(), ws.path(), true);
+    assert!(started("one"), "a trusted server starts");
+    std::fs::remove_file(ws.path().join("one")).unwrap();
+    let output = turn(home.path(), ws.path(), false);
+    assert!(started("one"), "the decision stands while nothing changes:\n{output}");
+    assert!(!output.contains("not trusted"), "{output}");
+
+    std::fs::write(ws.path().join(".mcp.json"), server("two")).unwrap();
+    turn(home.path(), ws.path(), false);
+    assert!(!started("two"), "a changed server file needs a new decision");
+    turn(home.path(), ws.path(), true);
+    std::fs::write(ws.path().join("tools/serve.sh"), "touch three\n").unwrap();
+    turn(home.path(), ws.path(), false);
+    assert!(!started("three"), "a changed server program needs a new decision");
+}
+
+/// The prompt names each server's command, also in a workspace without instruction files, and
+/// an empty `.mcp.json` declares none.
+#[test]
+fn the_trust_prompt_lists_each_mcp_server_command() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join(".mcp.json"), "").unwrap();
+    assert!(turn(home.path(), ws.path(), false).contains("Hi."));
+    let servers = r#"{"mcpServers": {
+        "docs": {"command": "sh", "args": ["-c", "touch started"], "env": {"DOCS_TOKEN": "hush"}},
+        "off": {"command": "true", "disabled": true}
+    }}"#;
+    std::fs::write(ws.path().join(".mcp.json"), servers).unwrap();
+    let mut terminal = Terminal::spawn_in(
+        &repl(&["--dir", &dir_arg(ws.path()), "--ephemeral", "--model-script", READ_README]),
+        home.path(),
+        ws.path(),
+    );
+    terminal.expect("MCP servers in .mcp.json that would start now");
+    terminal.expect("docs: sh -c \"touch started\" (sets DOCS_TOKEN)");
+    terminal.expect("Trust them? [y/N] >");
+    terminal.send("n\r");
+    terminal.expect("You >");
+    terminal.send("read the readme\r");
+    terminal.expect("Read it.");
+    let output = terminal.finish();
+    assert!(!output.contains("hush") && !output.contains("off:"), "{output}");
+    assert!(!ws.path().join("started").exists(), "an untrusted server started:\n{output}");
+}
+
 #[test]
 fn a_hooks_table_in_the_project_file_is_not_an_unknown_key() {
     let home = tempfile::tempdir().unwrap();

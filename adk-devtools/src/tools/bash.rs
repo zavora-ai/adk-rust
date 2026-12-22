@@ -35,6 +35,7 @@ use tokio::task::JoinHandle;
 
 use crate::error::DevToolError;
 use crate::launcher::{CommandLauncher, HostLauncher};
+use crate::redact::Redactor;
 use crate::tools::output::{Collector, OutputStore, Stream};
 use crate::tools::read::require_str;
 use crate::workspace::Workspace;
@@ -55,7 +56,9 @@ const PROGRESS_LINE_MAX: usize = 8192;
 /// out (spec 3.1 §7.33 fix 8). With an [`OutputStore`]
 /// ([`with_output_store`](Self::with_output_store)) the whole output, up to
 /// [`Workspace::max_output`] bytes, goes to a file the marker and the result's `output_id`
-/// name. Memory stays bounded either way.
+/// name. Memory stays bounded either way. Values that look like secrets are replaced before
+/// any of these receives them ([`redact_secrets`](crate::redact_secrets)), unless
+/// [`Workspace::redact_bash_output`] turns that off.
 ///
 /// The command reads end of file from standard input and starts in a new session,
 /// so it has no controlling terminal and leads its own process group. When the
@@ -177,10 +180,14 @@ impl BashTool {
             command,
             self.workspace.max_output(),
         ));
+        let redact = self.workspace.redacts_bash_output();
         let pumps = [(stdout, Stream::Stdout), (stderr, Stream::Stderr)]
             .into_iter()
             .filter_map(|(pipe, stream)| {
-                pipe.map(|pipe| tokio::spawn(pump(pipe, stream, output.clone(), ctx.clone())))
+                let redactor = redact.then(Redactor::default);
+                pipe.map(|pipe| {
+                    tokio::spawn(pump(pipe, stream, output.clone(), ctx.clone(), redactor))
+                })
             })
             .collect();
         let kill = Arc::new(Notify::new());
@@ -239,7 +246,7 @@ impl BashTool {
                 ));
             }
         }
-        self.spawn_process(script, ctx.as_ref(), kill_group_on_exit)
+        self.spawn_process(script, ctx, kill_group_on_exit).await
     }
 }
 
@@ -511,13 +518,23 @@ async fn supervise(
 impl BashTool {
     /// Spawns the launcher's command for `script`: standard input at end of file, output
     /// piped, in a new session on Unix and in a Job Object on Windows.
-    fn spawn_process(
+    async fn spawn_process(
         &self,
         script: &str,
-        ctx: &dyn ToolContext,
+        ctx: &Arc<dyn ToolContext>,
         kill_group_on_exit: bool,
     ) -> Result<(Running, ProcessGroupGuard, Option<Pipe>, Option<Pipe>)> {
-        let (mut cmd, launch) = self.launcher.guarded_command(&self.workspace, script, ctx)?;
+        // A sandboxing launcher searches the workspace before each command, so it runs on the
+        // blocking pool.
+        let (launcher, ws, script, call) =
+            (self.launcher.clone(), self.workspace.clone(), script.to_string(), ctx.clone());
+        let (mut cmd, launch) = tokio::task::spawn_blocking(move || {
+            launcher.guarded_command(&ws, &script, call.as_ref())
+        })
+        .await
+        .map_err(|error| {
+            DevToolError::Other(format!("the command could not be started: {error}"))
+        })??;
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
 
         // A new session detaches the command from any controlling terminal, so it cannot
@@ -748,11 +765,18 @@ async fn wait_for_exit(pid: Option<u32>) -> bool {
 }
 
 /// Reads one output stream to its end into `output`, forwarding complete lines as
-/// progress through `ctx` (spec 3.1 §10 D10).
+/// progress through `ctx` (spec 3.1 §10 D10). Everything passes `redactor` first, so no
+/// secret it recognizes is kept or shown.
 ///
 /// Every byte is read, so a writer never blocks on a full pipe; `output` keeps the start
 /// and end in memory and the rest in its file, if any.
-async fn pump(mut pipe: Pipe, stream: Stream, output: Arc<Collector>, ctx: Arc<dyn ToolContext>) {
+async fn pump(
+    mut pipe: Pipe,
+    stream: Stream,
+    output: Arc<Collector>,
+    ctx: Arc<dyn ToolContext>,
+    mut redactor: Option<Redactor>,
+) {
     let mut chunk = [0u8; 8192];
     // Output read but not yet forwarded: the partial line after the last newline.
     let mut line = Vec::new();
@@ -761,8 +785,16 @@ async fn pump(mut pipe: Pipe, stream: Stream, output: Arc<Collector>, ctx: Arc<d
             Ok(0) | Err(_) => break,
             Ok(read) => read,
         };
-        output.push(stream, &chunk[..read]);
-        line.extend_from_slice(&chunk[..read]);
+        let redacted;
+        let ready = match &mut redactor {
+            Some(redactor) => {
+                redacted = redactor.push(&chunk[..read]);
+                redacted.as_slice()
+            }
+            None => &chunk[..read],
+        };
+        output.push(stream, ready);
+        line.extend_from_slice(ready);
         let end = match line.iter().rposition(|&byte| byte == b'\n') {
             Some(newline) => newline + 1,
             None if line.len() > PROGRESS_LINE_MAX => line.len(),
@@ -771,6 +803,10 @@ async fn pump(mut pipe: Pipe, stream: Stream, output: Arc<Collector>, ctx: Arc<d
         let rest = line.split_off(end);
         ctx.emit_progress(stream.name(), &String::from_utf8_lossy(&line)).await;
         line = rest;
+    }
+    if let Some(rest) = redactor.as_mut().map(Redactor::finish) {
+        output.push(stream, &rest);
+        line.extend(rest);
     }
     if !line.is_empty() {
         ctx.emit_progress(stream.name(), &String::from_utf8_lossy(&line)).await;

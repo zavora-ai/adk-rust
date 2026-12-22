@@ -449,6 +449,9 @@ struct ConfigFile {
     yes: Option<bool>,
     sandbox: Option<bool>,
     allow_unsandboxed: Option<bool>,
+    /// `sandbox_reads = [".env.test"]`: secret files sandboxed commands may read; the user
+    /// config only. Read through `ResolvedHarnessArgs::sandbox_reads`.
+    sandbox_reads: Option<Vec<String>>,
     /// `auto_review = true`: the model reviews what auto mode holds; the user config only.
     auto_review: Option<bool>,
     fail_if_unavailable: Option<bool>,
@@ -688,6 +691,21 @@ impl SnapshotsTable {
             max_file_bytes: self.max_file_bytes.unwrap_or(defaults.max_file_bytes),
             skip_dirs: self.skip_dirs.clone().unwrap_or(defaults.skip_dirs),
         })
+    }
+}
+
+impl ResolvedHarnessArgs {
+    /// `sandbox_reads` of the user config: patterns of the secret files, such as `.env.test`,
+    /// that sandboxed commands may read, for
+    /// [`Workspace::allow_bash_reads`](adk_devtools::Workspace::allow_bash_reads). A project
+    /// file that sets it is ignored with a note.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error when the file cannot be read or does not parse.
+    pub fn sandbox_reads(user_config: Option<&Path>) -> Result<Vec<String>> {
+        let user = user_config.map(ConfigFile::load).transpose()?.flatten();
+        Ok(user.and_then(|user| user.sandbox_reads).unwrap_or_default())
     }
 }
 
@@ -1061,6 +1079,10 @@ impl HarnessArgs {
             for (key, set) in [
                 ("yes", project.yes == Some(true)),
                 ("allow_unsandboxed", project.allow_unsandboxed == Some(true)),
+                (
+                    "sandbox_reads",
+                    project.sandbox_reads.as_ref().is_some_and(|globs| !globs.is_empty()),
+                ),
                 ("auto_review", project.auto_review == Some(true)),
                 ("trust", project.trust == Some(true)),
                 ("packs", project.packs.as_ref().is_some_and(|packs| !packs.is_empty())),
@@ -1445,7 +1467,7 @@ enabled = false
         write(
             &dir.path().join(PROJECT_CONFIG_FILE),
             "mode = \"auto\"\nyes = true\ntrust = true\nallow_unsandboxed = true\n\
-             auto_review = true\nmembers = [\"x=acp:evil\"]\npacks = [\"payments\"]\n\
+             sandbox_reads = [\".env\"]\nauto_review = true\nmembers = [\"x=acp:evil\"]\npacks = [\"payments\"]\n\
              surprise = 1\n",
         );
         let resolved = args_in(dir.path()).resolve(HarnessMode::Ask, None).unwrap();
@@ -1459,6 +1481,7 @@ enabled = false
             "yes",
             "trust",
             "allow_unsandboxed",
+            "sandbox_reads",
             "auto_review",
             "members",
             "packs",
@@ -1470,6 +1493,21 @@ enabled = false
                 resolved.notes
             );
         }
+    }
+
+    #[test]
+    fn the_user_config_names_the_secret_files_commands_may_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.toml");
+        assert_eq!(ResolvedHarnessArgs::sandbox_reads(None).unwrap(), Vec::<String>::new());
+        assert_eq!(ResolvedHarnessArgs::sandbox_reads(Some(&user)).unwrap(), Vec::<String>::new());
+        write(&user, "sandbox_reads = [\".env.test\", \"certs/*.pem\"]\n");
+        assert_eq!(
+            ResolvedHarnessArgs::sandbox_reads(Some(&user)).unwrap(),
+            [".env.test", "certs/*.pem"]
+        );
+        let resolved = args_in(dir.path()).resolve(HarnessMode::Ask, Some(&user)).unwrap();
+        assert!(resolved.notes.iter().all(|note| !note.contains("sandbox_reads")));
     }
 
     #[test]
