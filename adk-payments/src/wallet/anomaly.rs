@@ -39,6 +39,15 @@ pub enum WalletAlarmKind {
         /// How many discrepancies it found.
         discrepancies: usize,
     },
+    /// A payment may or may not have been made, and waits to be settled.
+    UncertainPayment {
+        /// The wallet's payment id.
+        payment_id: String,
+        /// The category it is spent in.
+        category: SpendCategory,
+        /// Its amount, in minor units.
+        amount: u64,
+    },
 }
 
 /// An alarm the wallet raises to the owner (spec 3.5 §7.14, §7.21).
@@ -75,11 +84,13 @@ pub struct WalletAlarm {
 }
 
 impl WalletAlarm {
-    /// How urgently the owner hears of it: an anomaly is P1, a reconciliation mismatch P2.
+    /// How urgently the owner hears of it: an anomaly is P1, a reconciliation mismatch and a
+    /// payment with an unknown outcome P2.
     pub fn urgency(&self) -> Urgency {
         match self.kind {
             WalletAlarmKind::Anomaly { .. } => Urgency::P1,
-            WalletAlarmKind::ReconciliationMismatch { .. } => Urgency::P2,
+            WalletAlarmKind::ReconciliationMismatch { .. }
+            | WalletAlarmKind::UncertainPayment { .. } => Urgency::P2,
         }
     }
 
@@ -99,6 +110,11 @@ impl WalletAlarm {
                  providers",
                 from.date_naive(),
                 to.date_naive()
+            ),
+            WalletAlarmKind::UncertainPayment { payment_id, category, amount } => format!(
+                "a {} payment of {amount} ({payment_id}) may or may not have been made; check \
+                 with the payee and settle it",
+                category_name(*category)
             ),
         }
     }

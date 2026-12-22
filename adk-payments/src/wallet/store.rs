@@ -40,6 +40,10 @@ pub enum PaymentState {
     Rejected,
     /// The rail or provider failed; nothing was paid unless `debit_outstanding` says so.
     Failed,
+    /// The money may have moved: the rail or provider did not say, or the caller gave up or the
+    /// process stopped while it was being paid. It holds its budget until the rail's statement or an owner
+    /// settles it ([`Wallet::resolve_uncertain`](super::Wallet::resolve_uncertain)).
+    Uncertain,
 }
 
 impl PaymentState {
@@ -84,6 +88,15 @@ pub enum HoldReason {
         /// The payment's amount.
         requested: u64,
     },
+    /// The payment may repeat one whose outcome is unknown: the same amount to the same payee,
+    /// with other rail data, such as a cart or a challenge the payee issued anew.
+    MayRepeat {
+        /// The [uncertain](PaymentState::Uncertain) payment.
+        payment_id: String,
+        /// When the wallet saw that. An approval given before did not take it into account, so
+        /// it does not count.
+        since: DateTime<Utc>,
+    },
 }
 
 impl std::fmt::Display for HoldReason {
@@ -96,6 +109,11 @@ impl std::fmt::Display for HoldReason {
             Self::OverCategoryCap { cap, spent, requested } => write!(
                 f,
                 "{requested} on top of {spent} spent this period is over the category cap of {cap}"
+            ),
+            Self::MayRepeat { payment_id, .. } => write!(
+                f,
+                "it may repeat payment {payment_id} of the same amount to the same payee, which may \
+                 already have been made"
             ),
         }
     }
@@ -115,7 +133,7 @@ pub struct OwnerDecisionRecord {
     /// What the decider said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    /// When.
+    /// When. For an approval, when the wallet took it, which is when it started to pay.
     pub decided_at: DateTime<Utc>,
 }
 
@@ -160,7 +178,8 @@ pub struct PaymentRecord {
     /// The provider's debit, for a wallet-funded rail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debit: Option<Debit>,
-    /// Whether a debit is still outstanding on a failed payment, for reconciliation.
+    /// Whether a debit is, or may be, still outstanding on a failed payment. Reconciliation asks
+    /// the provider for it again.
     #[serde(default)]
     pub debit_outstanding: bool,
     /// What the rail reported once it settled.
