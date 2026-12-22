@@ -11,6 +11,9 @@
 //!
 //! A reservation that is neither committed nor released stops counting once its
 //! `expires_at` passes; its row stays for audit.
+//!
+//! A limit check reads the entries committed in its window and the holds still live, each a
+//! range of a partial covering index, so spend outside the window costs it nothing.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,14 +63,38 @@ fn limit_exceeded(
     })
 }
 
+/// The indexes a limit check reads, by name.
+///
+/// They are kept out of the versioned steps: `migrate` of an earlier release refuses a registry
+/// newer than its own, and it must keep working on a database this release has opened, as in a
+/// rolling deployment. The table and what the entries mean are unchanged.
+const INDEXES: [(&str, &str); 2] = [
+    (
+        "adk_spend_entries_committed",
+        "CREATE INDEX IF NOT EXISTS adk_spend_entries_committed ON adk_spend_entries \
+         (org, settled_at_us, agent, vendor, committed_micro_usd) WHERE state = 'committed'",
+    ),
+    (
+        "adk_spend_entries_reserved",
+        "CREATE INDEX IF NOT EXISTS adk_spend_entries_reserved ON adk_spend_entries \
+         (org, expires_at_us, agent, vendor, reserved_micro_usd) WHERE state = 'reserved'",
+    ),
+];
+
+/// Reports an index `migrate` could not create. The ledger is correct without it, only slower,
+/// so a role that may not alter the table can still use one that is there.
+fn index_not_created(name: &str, error: &sqlx::Error) {
+    tracing::warn!(index = name, %error, "failed to create a spend ledger index; limit checks read more rows");
+}
+
 #[cfg(feature = "sqlite")]
-mod sqlite {
+pub(crate) mod sqlite {
     use super::*;
     use sqlx::{Row, sqlite::SqlitePool};
 
     const REGISTRY_TABLE: &str = "_adk_spend_migrations";
 
-    const MIGRATIONS: &[(i64, &str, &str)] = &[(
+    pub(crate) const MIGRATIONS: &[(i64, &str, &str)] = &[(
         1,
         "create spend ledger entries",
         "\
@@ -87,15 +114,15 @@ CREATE INDEX IF NOT EXISTS adk_spend_entries_org_state ON adk_spend_entries (org
     )];
 
     /// Committed spend in the window plus live holds, for one limit's scope.
-    const CONSUMED: &str = "\
-SELECT COALESCE(SUM(CASE \
-    WHEN state = 'committed' AND settled_at_us >= ?1 THEN committed_micro_usd \
-    WHEN state = 'reserved' AND expires_at_us > ?2 THEN reserved_micro_usd \
-    ELSE 0 END), 0) AS consumed \
-FROM adk_spend_entries \
-WHERE org = ?3 AND (?4 IS NULL OR agent = ?4) AND (?5 IS NULL OR vendor = ?5)";
+    pub(crate) const CONSUMED: &str = "\
+SELECT (SELECT COALESCE(SUM(committed_micro_usd), 0) FROM adk_spend_entries \
+    WHERE state = 'committed' AND org = ?3 AND settled_at_us >= ?1 \
+    AND (?4 IS NULL OR agent = ?4) AND (?5 IS NULL OR vendor = ?5)) \
++ (SELECT COALESCE(SUM(reserved_micro_usd), 0) FROM adk_spend_entries \
+    WHERE state = 'reserved' AND org = ?3 AND expires_at_us > ?2 \
+    AND (?4 IS NULL OR agent = ?4) AND (?5 IS NULL OR vendor = ?5)) AS consumed";
 
-    const SPENT: &str = "\
+    pub(crate) const SPENT: &str = "\
 SELECT COALESCE(SUM(committed_micro_usd), 0) AS spent \
 FROM adk_spend_entries \
 WHERE state = 'committed' AND settled_at_us >= ?1 \
@@ -166,7 +193,8 @@ WHERE state = 'committed' AND settled_at_us >= ?1 \
             self
         }
 
-        /// Creates or upgrades the ledger table.
+        /// Creates or upgrades the ledger table and its indexes. Safe on a database an earlier
+        /// release created, which can go on using it.
         ///
         /// # Errors
         ///
@@ -178,7 +206,13 @@ WHERE state = 'committed' AND settled_at_us >= ?1 \
                 MIGRATIONS,
                 || async { Ok(false) },
             )
-            .await
+            .await?;
+            for (name, create) in INDEXES {
+                if let Err(error) = sqlx::query(create).execute(&self.pool).await {
+                    index_not_created(name, &error);
+                }
+            }
+            Ok(())
         }
     }
 
@@ -307,13 +341,13 @@ WHERE state = 'committed' AND settled_at_us >= ?1 \
 pub use sqlite::SqliteSpendLedger;
 
 #[cfg(feature = "postgres")]
-mod postgres {
+pub(crate) mod postgres {
     use super::*;
     use sqlx::{Row, postgres::PgPool};
 
     const REGISTRY_TABLE: &str = "_adk_spend_migrations";
 
-    const MIGRATIONS: &[(i64, &str, &str)] = &[(
+    pub(crate) const MIGRATIONS: &[(i64, &str, &str)] = &[(
         1,
         "create spend ledger entries",
         "\
@@ -333,15 +367,16 @@ CREATE TABLE IF NOT EXISTS adk_spend_entries (\
 CREATE INDEX IF NOT EXISTS adk_spend_entries_org_state ON adk_spend_entries (org, state);",
     )];
 
-    const CONSUMED: &str = "\
-SELECT COALESCE(SUM(CASE \
-    WHEN state = 'committed' AND settled_at_us >= $1 THEN committed_micro_usd \
-    WHEN state = 'reserved' AND expires_at_us > $2 THEN reserved_micro_usd \
-    ELSE 0 END), 0)::BIGINT AS consumed \
-FROM adk_spend_entries \
-WHERE org = $3 AND ($4::TEXT IS NULL OR agent = $4) AND ($5::TEXT IS NULL OR vendor = $5)";
+    /// Committed spend in the window plus live holds, for one limit's scope.
+    pub(crate) const CONSUMED: &str = "\
+SELECT ((SELECT COALESCE(SUM(committed_micro_usd), 0) FROM adk_spend_entries \
+    WHERE state = 'committed' AND org = $3 AND settled_at_us >= $1 \
+    AND ($4::TEXT IS NULL OR agent = $4) AND ($5::TEXT IS NULL OR vendor = $5)) \
++ (SELECT COALESCE(SUM(reserved_micro_usd), 0) FROM adk_spend_entries \
+    WHERE state = 'reserved' AND org = $3 AND expires_at_us > $2 \
+    AND ($4::TEXT IS NULL OR agent = $4) AND ($5::TEXT IS NULL OR vendor = $5)))::BIGINT AS consumed";
 
-    const SPENT: &str = "\
+    pub(crate) const SPENT: &str = "\
 SELECT COALESCE(SUM(committed_micro_usd), 0)::BIGINT AS spent \
 FROM adk_spend_entries \
 WHERE state = 'committed' AND settled_at_us >= $1 \
@@ -412,15 +447,53 @@ WHERE state = 'committed' AND settled_at_us >= $1 \
             self
         }
 
-        /// Creates or upgrades the ledger tables under an advisory lock, so concurrent
-        /// processes can call it at startup.
+        /// Creates or upgrades the ledger tables and indexes under an advisory lock, so
+        /// concurrent processes can call it at startup. Safe on a database an earlier release
+        /// created, which can go on using it.
+        ///
+        /// The first call after an upgrade from 3.0 builds two indexes, during which writes to
+        /// `adk_spend_entries` wait. On a very large table, create them beforehand with
+        /// `CREATE INDEX CONCURRENTLY` under the names `adk_spend_entries_committed` and
+        /// `adk_spend_entries_reserved`; `migrate` then finds them.
         ///
         /// # Errors
         ///
         /// Returns an error when a migration statement fails.
         pub async fn migrate(&self) -> Result<()> {
-            crate::migration::run_pg_migrations_locked(&self.pool, REGISTRY_TABLE, MIGRATIONS).await
+            crate::migration::run_pg_migrations_locked(&self.pool, REGISTRY_TABLE, MIGRATIONS)
+                .await?;
+            for (name, create) in INDEXES {
+                if let Err(error) = create_index(&self.pool, name, create).await {
+                    index_not_created(name, &error);
+                }
+            }
+            Ok(())
         }
+    }
+
+    /// Creates the index `name` unless it exists.
+    ///
+    /// `CREATE INDEX IF NOT EXISTS` waits for the table's writers before it looks for the index,
+    /// so the lookup comes first; the advisory lock keeps two starting processes from both
+    /// building it.
+    async fn create_index(
+        pool: &PgPool,
+        name: &'static str,
+        create: &'static str,
+    ) -> std::result::Result<(), sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 3810))")
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !exists {
+            sqlx::query(create).execute(&mut *tx).await?;
+        }
+        tx.commit().await
     }
 
     #[async_trait::async_trait]

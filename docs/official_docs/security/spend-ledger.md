@@ -90,6 +90,22 @@ let ledger = SqliteSpendLedger::new("sqlite://spend.db?mode=rwc")
 ledger.migrate().await?;
 ```
 
+The SQLite and PostgreSQL ledgers check a limit against the entries committed in its window and
+the holds still live, each read from an index of its own, so the check does not slow down as past
+spend accumulates. `migrate` adds the two indexes to a database from ADK-Rust 3.0 and leaves its
+schema version unchanged, so processes on both releases can share it during a rolling deployment.
+
+> **Note:** On PostgreSQL, writes to `adk_spend_entries` wait while the first `migrate` after the
+> upgrade builds the indexes. For a very large table, create `adk_spend_entries_committed` and
+> `adk_spend_entries_reserved` beforehand with `CREATE INDEX CONCURRENTLY`:
+>
+> ```sql
+> CREATE INDEX CONCURRENTLY adk_spend_entries_committed ON adk_spend_entries
+>     (org, settled_at_us, agent, vendor, committed_micro_usd) WHERE state = 'committed';
+> CREATE INDEX CONCURRENTLY adk_spend_entries_reserved ON adk_spend_entries
+>     (org, expires_at_us, agent, vendor, reserved_micro_usd) WHERE state = 'reserved';
+> ```
+
 ## Model spend
 
 With a ledger on the run config, every model call made on behalf of the run reserves before
@@ -496,7 +512,8 @@ reservation does. `SpendMirroredBudgetLedger` also holds every reservation in a 
 under one `SpendKey`, so run budgets, spend limits and the developer panel see the same spend.
 `InMemoryBudgetLedger` is process-local; `adk_session::SqliteBudgetLedger` and
 `adk_session::PostgresBudgetLedger` hold budgets across processes, and every backend passes
-`adk_core::budget_ledger_conformance_tests!`.
+`adk_core::budget_ledger_conformance_tests!`. A ceiling check in the two SQL ledgers reads an
+index over the holds under its node, not the other holds in the table.
 
 ```rust
 use adk_core::{
