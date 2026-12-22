@@ -119,7 +119,7 @@ Autonomous agents that do vertically integrated tasks well, demonstrating:
 
 | Feature | Status | Crate |
 |---------|--------|-------|
-| Performance benchmarking framework | ✅ | `adk-bench` — real LLM benchmarks, 4.6× faster cold start vs Python |
+| Performance benchmarking framework | ✅ | `adk-bench` — framework time per model call against a live model, and harnesses for LangGraph and the Gemini Python SDK |
 | Agent Client Protocol | ✅ | `adk-acp` — connect to Claude Code, Codex, Kiro CLI as tools |
 | Managed agent runtime | 🚧 | `adk-managed` — durable sessions, event streaming, provider parity |
 | Enterprise client SDK | 🚧 | `adk-enterprise` — lightweight HTTP/SSE client for managed agents |
@@ -382,20 +382,15 @@ This is a deliberate divergence from the other ADK implementations, where the
 classic orchestrators are deprecated in favour of a workflow engine. Short linear
 pipelines are common, and requiring a graph for them costs more than it returns.
 
-## Benchmark Results (June 2026)
+## Benchmarks
 
-Real measurements against `gemini-2.5-flash`:
+`cargo adk bench` measures the framework's time per model call against a live Gemini model.
+[Benchmarks](docs/official_docs/evaluation/benchmarks.md) defines each metric and says which ones compare across
+frameworks.
 
-| Framework | Cold Start | Loop Overhead | Peak RSS |
-|-----------|-----------|---------------|----------|
-| **ADK-Rust** | **109 ms** | **568 μs** | ~15 MB |
-| Gemini Python SDK | 501 ms | 253 μs | 69.7 MB |
-| LangGraph | 502 ms | Not measured | 92.7 MB |
-
-The LangGraph harness times a whole turn, model response included (1,228 ms), so its loop overhead is not
-comparable with the other rows.
-
-Run `cargo adk bench --confirm-cost` to reproduce.
+The June 2026 comparison with LangGraph and the Gemini Python SDK is withdrawn: no row measured the same thing
+for every framework. A comparison returns when each harness times the same work (PROOF-5 in
+[the road to 4.0](docs/design/roadmap-4.0.md)).
 
 ---
 

@@ -70,21 +70,21 @@ more reliable than absolute times.
 
 | ID | Work | Crates | Status |
 |----|------|--------|--------|
-| REL-1 | Files that make the harness start a process or grant a permission are protected and part of the workspace trust decision | `adk-harness`, `adk-cli` | In progress |
-| REL-2 | Secret files stay unreadable to sandboxed commands where the platform can enforce it | `adk-sandbox`, `adk-devtools` | In progress |
-| REL-3 | A run budget covers the whole run across approvals, freezes and restarts; goals take cost and call limits | `adk-server`, `adk-runner`, `adk-kernel`, `adk-cli` | In progress |
+| REL-1 | Files that make the harness start a process or grant a permission are protected and part of the workspace trust decision | `adk-harness`, `adk-cli` | In progress ([#1691](https://github.com/zavora-ai/adk-rust/pull/1691)) |
+| REL-2 | Secret files stay unreadable to sandboxed commands where the platform can enforce it | `adk-sandbox`, `adk-devtools` | In progress ([#1691](https://github.com/zavora-ai/adk-rust/pull/1691)) |
+| REL-3 | A run budget covers the whole run across approvals, freezes and restarts; goals take cost and call limits | `adk-server`, `adk-runner`, `adk-kernel`, `adk-cli` | In progress ([#1692](https://github.com/zavora-ai/adk-rust/pull/1692), goals to follow) |
 | REL-4 | The rubric judge returns a verdict for every criterion | `adk-eval` | In progress |
-| REL-5 | Late tool results pass the acting agent's guardrails in every wrapper | `adk-agent`, `adk-harness` | In progress |
-| REL-6 | Several skills stay active together | `adk-agent`, `adk-skill` | In progress |
-| REL-7 | A graph resumed after its nodes changed fails with a coded error instead of finishing | `adk-graph` | In progress |
+| REL-5 | Late tool results pass the acting agent's guardrails in every wrapper | `adk-agent`, `adk-harness` | In progress ([#1689](https://github.com/zavora-ai/adk-rust/pull/1689)) |
+| REL-6 | Several skills stay active together | `adk-agent`, `adk-skill` | In progress ([#1689](https://github.com/zavora-ai/adk-rust/pull/1689)) |
+| REL-7 | A graph resumed after its nodes changed fails with a coded error instead of finishing | `adk-graph` | In progress ([#1689](https://github.com/zavora-ai/adk-rust/pull/1689)) |
 | REL-8 | A request digest is computed only when a receipt or journal needs it, in a versioned format | `adk-core` | In progress |
 | REL-9 | Spend, budget and checkpoint stores use their indexes and a write-ahead log | `adk-session`, `adk-graph` | In progress |
 | REL-10 | Gemini Interactions, Bedrock and large Anthropic events work in the default configuration | `adk-model`, `adk-anthropic` | In progress |
 | REL-11 | Keyword memory answers ordinary questions on every backend | `adk-memory` | In progress |
 | REL-12 | Built-in guardrails screen thinking text | `adk-guardrail` | In progress |
-| REL-13 | Realtime tools run beside the audio; interruption tells the provider what was heard; `build_voice_agent` runs the agent | `adk-realtime`, `adk-audio` | In progress |
+| REL-13 | Realtime tools run beside the audio; interruption tells the provider what was heard; `build_voice_agent` runs the agent | `adk-realtime`, `adk-audio` | In progress ([#1690](https://github.com/zavora-ai/adk-rust/pull/1690)) |
 | REL-14 | Surface forms follow the current drawing; adding a passkey needs the person | `adk-surface` | In progress |
-| REL-15 | Published comparisons, feature lists and first-contact documentation match the code | documentation | In progress |
+| REL-15 | Published comparisons, feature lists and first-contact documentation match the code | documentation | In progress ([#1693](https://github.com/zavora-ai/adk-rust/pull/1693)) |
 
 ### 3.2.0
 
@@ -108,6 +108,7 @@ more reliable than absolute times.
 | SIZE-1 | A gate runs every wrapper against every defaulted trait method | `adk-core` | Planned |
 | PROOF-1 | Traces cover handoffs, graphs and code-writing agents, and cross process boundaries as W3C trace context | `adk-telemetry`, `adk-runner`, `adk-graph` | Planned |
 | PROOF-2 | Pull request feedback in under 60 minutes | CI | Planned |
+| PROOF-5 | Benchmark harnesses time the same work for every framework, so cross-framework comparisons can return | `adk-bench` | Planned |
 | MEM-1 | An agent proposes a skill; nothing uses it until an evaluation and a person or rule promote it | `adk-skill`, `adk-harness`, `adk-eval` | Planned |
 
 ### 4.0.0
