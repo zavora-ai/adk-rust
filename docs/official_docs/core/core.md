@@ -243,7 +243,7 @@ method, and how a custom agent takes steering messages.
 | `run(ctx)` | Yes | Runs the agent and returns an `EventStream` |
 | `close()` | No | Releases what the agent holds; the default closes each sub-agent. `Runner::close` calls it on the root agent |
 | `allows_transfer_to_parent()`, `allows_transfer_to_peers()` | No | Transfer restrictions the runner enforces (default `true`) |
-| `screen_user_input(content)` | No | Screens a user message with the input guardrails of the agent and every agent below it; the runner calls it on the root agent and saves only what it returns |
+| `screen_user_input(content)` | No | Screens a user message with the input guardrails of the agent and every agent below it; the runner calls it on the root agent and saves only what it returns, [except in graphs](../agents/graph-agents.md#which-guardrails-see-the-users-message), whose nodes may screen it only when they run |
 
 ```rust
 use adk_core::{Agent, Content, Event, EventStream, InvocationContext, Result};

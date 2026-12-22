@@ -353,8 +353,9 @@ so a message never reaches another user's or another session's run.
    data, file data, embedded resources), with some non-blank text or an attachment. A `system`
    or `model` message, a function call or response, and a blank message are refused.
 2. **Screening.** The plugins' `on_user_message` callbacks, then every agent's input guardrails
-   (`Agent::screen_user_input`), screen it exactly as they screen the run's own message. A block
-   returns the guardrail's error to the caller; a transform is what gets queued.
+   (`Agent::screen_user_input`), screen it exactly as they screen the run's own message, with the
+   same exception [in graphs](../agents/graph-agents.md#which-guardrails-see-the-users-message).
+   A block returns the guardrail's error to the caller; a transform is what gets queued.
 3. **Queueing.** The screened message joins the queue of the most recently started run of the
    identity, and `steer` returns a `SteerReceipt` with its `steer_id()` and `sequence()`.
 4. **Delivery.** At a safe point — after a tool step's results are in the agent's history and
