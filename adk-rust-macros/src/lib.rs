@@ -49,16 +49,21 @@
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
-use syn::{FnArg, ItemFn, Meta, Type, parse_macro_input};
+use syn::{FnArg, GenericArgument, ItemFn, Meta, PathArguments, ReturnType, Type, parse_macro_input};
 
 /// Attribute macro that generates a `Tool` implementation from an async function.
 ///
 /// # Requirements
 ///
 /// - The function must be `async`
-/// - It must take exactly one argument (the args struct) that implements
-///   `serde::de::DeserializeOwned` and `schemars::JsonSchema`
+/// - It must take at most one argument (the args struct) that implements
+///   `serde::de::DeserializeOwned` and `schemars::JsonSchema`, after an optional
+///   `Arc<dyn ToolContext>`
 /// - It must return `Result<serde_json::Value, adk_tool::AdkError>`
+///
+/// The macro reports a function that breaks one of these at the part of the signature to
+/// change.
+///
 /// - Doc comments become the tool description
 ///
 /// # Attributes
@@ -132,6 +137,10 @@ use syn::{FnArg, ItemFn, Meta, Type, parse_macro_input};
 #[proc_macro_attribute]
 pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
     let input_fn = parse_macro_input!(item as ItemFn);
+    if let Err(error) = check_tool_signature(&input_fn) {
+        let error = error.to_compile_error();
+        return quote! { #error #input_fn }.into();
+    }
 
     // Parse optional attributes:
     // #[tool(read_only, idempotent, concurrency_safe, long_running, lenient_args)]
@@ -344,15 +353,108 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
     output.into()
 }
 
+/// Reports what `#[tool]` cannot generate a `Tool` from, one error per problem, at the part of
+/// the signature to change. Every signature refused here fails to compile inside the generated
+/// code, where the message names code the author did not write.
+fn check_tool_signature(func: &ItemFn) -> syn::Result<()> {
+    const RETURNS: &str = "#[tool] functions must return `Result<serde_json::Value, adk_tool::AdkError>`";
+
+    let sig = &func.sig;
+    let mut errors = Vec::new();
+
+    // `None` for a type this check does not recognise, such as an alias.
+    let returned = match &sig.output {
+        ReturnType::Default => Some(syn::Error::new_spanned(&sig.ident, RETURNS)),
+        ReturnType::Type(_, ty) if is_plain_value(ty) => Some(syn::Error::new_spanned(
+            ty,
+            format!("{RETURNS}; wrap the value: `Ok(serde_json::json!(value))`"),
+        )),
+        ReturnType::Type(_, ty) => match result_ok_type(ty) {
+            Some(ok) if is_plain_value(ok) && !names(ok, "Value") => Some(syn::Error::new_spanned(
+                ok,
+                format!("{RETURNS}; convert the value: `Ok(serde_json::json!(value))`"),
+            )),
+            _ => None,
+        },
+    };
+    // A function that is not `async` may still return a future.
+    let returns_a_result =
+        matches!(&sig.output, ReturnType::Type(_, ty) if result_ok_type(ty).is_some());
+    if sig.asyncness.is_none() && (returned.is_some() || returns_a_result) {
+        errors.push(syn::Error::new_spanned(sig.fn_token, "#[tool] functions must be `async`"));
+    }
+    errors.extend(returned);
+
+    let mut args_param = None;
+    for param in &sig.inputs {
+        match param {
+            FnArg::Receiver(receiver) => errors.push(syn::Error::new_spanned(
+                receiver,
+                "#[tool] works on a free function, not a method; for a tool with state, implement \
+                 `Tool` or capture the state in a `FunctionTool` closure",
+            )),
+            FnArg::Typed(typed) if is_tool_context(&typed.ty) => {
+                if args_param.is_some() {
+                    errors.push(syn::Error::new_spanned(
+                        typed,
+                        "#[tool] functions take the `Arc<dyn ToolContext>` before the arguments",
+                    ));
+                }
+            }
+            FnArg::Typed(typed) if args_param.is_some() => errors.push(syn::Error::new_spanned(
+                typed,
+                "#[tool] functions take one arguments value; make each argument a field of one \
+                 struct that derives `serde::Deserialize` and `schemars::JsonSchema`",
+            )),
+            FnArg::Typed(typed) => args_param = Some(typed),
+        }
+    }
+
+    errors
+        .into_iter()
+        .reduce(|mut all, error| {
+            all.combine(error);
+            all
+        })
+        .map_or(Ok(()), Err)
+}
+
+/// The `T` of a `Result<T, ..>`, under any path; `None` for another type.
+fn result_ok_type(ty: &Type) -> Option<&Type> {
+    let Type::Path(path) = ty else { return None };
+    let last = path.path.segments.last().filter(|segment| segment.ident == "Result")?;
+    let PathArguments::AngleBracketed(arguments) = &last.arguments else { return None };
+    arguments.args.iter().find_map(|argument| match argument {
+        GenericArgument::Type(ty) => Some(ty),
+        _ => None,
+    })
+}
+
+/// Whether `ty` is certainly a value rather than a `Result`, a future or an alias of one.
+fn is_plain_value(ty: &Type) -> bool {
+    const VALUES: &[&str] = &[
+        "String", "Value", "Vec", "Option", "HashMap", "BTreeMap", "bool", "char", "f32", "f64",
+        "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
+    ];
+    matches!(ty, Type::Reference(_) | Type::Tuple(_)) || VALUES.iter().any(|name| names(ty, name))
+}
+
+/// Whether the last segment of the path `ty` is `name`.
+fn names(ty: &Type, name: &str) -> bool {
+    matches!(ty, Type::Path(path) if path.path.segments.last().is_some_and(|s| s.ident == name))
+}
+
+fn is_tool_context(ty: &Type) -> bool {
+    quote!(#ty).to_string().contains("ToolContext")
+}
+
 /// Extract the args type from the function signature.
 /// Skips any `Arc<dyn ToolContext>` parameter.
 fn extract_args_type(func: &ItemFn) -> Option<Type> {
     for arg in &func.sig.inputs {
         if let FnArg::Typed(pat_type) = arg {
             // Skip context parameters (Arc<dyn ToolContext>)
-            let ty = &pat_type.ty;
-            let ty_str = quote!(#ty).to_string();
-            if ty_str.contains("ToolContext") {
+            if is_tool_context(&pat_type.ty) {
                 continue;
             }
             return Some((*pat_type.ty).clone());
@@ -363,15 +465,10 @@ fn extract_args_type(func: &ItemFn) -> Option<Type> {
 
 /// Check if the function has an Arc<dyn ToolContext> parameter.
 fn has_tool_context_param(func: &ItemFn) -> bool {
-    func.sig.inputs.iter().any(|arg| {
-        if let FnArg::Typed(pat_type) = arg {
-            let ty = &pat_type.ty;
-            let ty_str = quote!(#ty).to_string();
-            ty_str.contains("ToolContext")
-        } else {
-            false
-        }
-    })
+    func.sig
+        .inputs
+        .iter()
+        .any(|arg| matches!(arg, FnArg::Typed(pat_type) if is_tool_context(&pat_type.ty)))
 }
 
 /// Parsed attributes from
@@ -1258,4 +1355,84 @@ fn snake_case(name: &str) -> String {
         }
     }
     snake
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syn::parse_quote;
+
+    fn problems(func: ItemFn) -> Vec<String> {
+        match check_tool_signature(&func) {
+            Ok(()) => Vec::new(),
+            Err(errors) => errors.into_iter().map(|error| error.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn signatures_the_macro_supports_are_accepted() {
+        let supported: Vec<ItemFn> = vec![
+            parse_quote! { async fn f() -> Result<Value, AdkError> {} },
+            parse_quote! { async fn f(args: Args) -> std::result::Result<serde_json::Value, AdkError> {} },
+            parse_quote! { async fn f(ctx: Arc<dyn ToolContext>) -> adk_tool::Result<Value> {} },
+            parse_quote! { async fn f(ctx: Arc<dyn ToolContext>, args: Args) -> Result<Value> {} },
+            // An alias, and a function that returns a future, compile without `async` or `Result`.
+            parse_quote! { async fn f(args: Args) -> ToolOutput {} },
+            parse_quote! { fn f(args: Args) -> BoxFuture<'static, Result<Value, AdkError>> {} },
+            parse_quote! { fn f(args: Args) -> impl Future<Output = Result<Value, AdkError>> {} },
+        ];
+        for func in supported {
+            let shown = quote!(#func).to_string();
+            assert_eq!(problems(func), Vec::<String>::new(), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_function_that_is_not_async_is_named_as_such() {
+        let func = parse_quote! { fn f(args: Args) -> Result<Value, AdkError> {} };
+        assert_eq!(problems(func), ["#[tool] functions must be `async`"]);
+    }
+
+    #[test]
+    fn a_return_type_that_is_not_a_result_of_a_value_is_named_as_such() {
+        let returns =
+            "#[tool] functions must return `Result<serde_json::Value, adk_tool::AdkError>`";
+        assert_eq!(problems(parse_quote! { async fn f(args: Args) {} }), [returns]);
+        assert_eq!(
+            problems(parse_quote! { async fn f(args: Args) -> String {} }),
+            [format!("{returns}; wrap the value: `Ok(serde_json::json!(value))`")]
+        );
+        assert_eq!(
+            problems(parse_quote! { async fn f(args: Args) -> Result<String, AdkError> {} }),
+            [format!("{returns}; convert the value: `Ok(serde_json::json!(value))`")]
+        );
+    }
+
+    #[test]
+    fn arguments_the_macro_cannot_fill_are_named_as_such() {
+        let two = problems(parse_quote! {
+            async fn f(city: String, units: String) -> Result<Value, AdkError> {}
+        });
+        assert_eq!(two.len(), 1, "{two:?}");
+        assert!(two[0].starts_with("#[tool] functions take one arguments value"), "{two:?}");
+
+        let context_last = problems(parse_quote! {
+            async fn f(args: Args, ctx: Arc<dyn ToolContext>) -> Result<Value, AdkError> {}
+        });
+        assert_eq!(
+            context_last,
+            ["#[tool] functions take the `Arc<dyn ToolContext>` before the arguments"]
+        );
+
+        let method = problems(parse_quote! {
+            async fn f(&self, args: Args) -> Result<Value, AdkError> {}
+        });
+        assert_eq!(method.len(), 1, "{method:?}");
+        assert!(method[0].starts_with("#[tool] works on a free function"), "{method:?}");
+    }
+
+    #[test]
+    fn every_problem_is_reported_at_once() {
+        assert_eq!(problems(parse_quote! { fn f(a: i64, b: i64) -> i64 {} }).len(), 3);
+    }
 }
