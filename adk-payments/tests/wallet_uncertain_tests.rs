@@ -433,7 +433,7 @@ async fn two_wallets_asked_at_once_make_one_payment() {
             Wallet::builder(SITE, f.wallet.policy().clone(), Arc::new(f.provider.clone()))
                 .rail(Arc::new(bank.clone()))
                 .spend_ledger(f.ledger.clone() as Arc<dyn SpendLedger>)
-                .store(Arc::new(Yielding(f.store.clone())))
+                .store(Arc::new(Slow(f.store.clone(), Duration::ZERO)))
                 .clock(Arc::new(f.clock.clone()))
                 .build()
                 .unwrap()
@@ -526,44 +526,73 @@ async fn a_rail_that_answers_late_records_its_own_outcome() {
     }
 }
 
-/// A store that lets other tasks run before each step.
-struct Yielding(InMemoryWalletStore);
+/// A process that is slow to look finds the same payment settled, and still does not make it
+/// again: it was asked while the other one was being made.
+#[tokio::test]
+async fn a_payment_that_settled_since_it_was_asked_for_is_not_repeated() {
+    let (f, bank) = wallet(RailFunding::Wallet, false);
+    let process = |step: Duration| {
+        Wallet::builder(SITE, f.wallet.policy().clone(), Arc::new(f.provider.clone()))
+            .rail(Arc::new(bank.clone()))
+            .store(Arc::new(Slow(f.store.clone(), step)))
+            .build()
+            .unwrap()
+    };
+    let small = |key: &str| {
+        PaymentRequest::new(key, SpendCategory::Other, Payee::new("landlord"), 300, "USD")
+    };
+    let slow = tokio::spawn({
+        let (wallet, request) = (process(Duration::from_millis(20)), small("a"));
+        async move { wallet.pay(request, &finance()).await }
+    });
+    tokio::task::yield_now().await;
+    assert!(process(Duration::ZERO).pay(small("b"), &finance()).await.unwrap().is_settled());
+    assert_eq!(slow.await.unwrap().unwrap_err().code, WALLET_PAYMENT_IN_PROGRESS_CODE);
+    assert_eq!(bank.calls(), 1, "the same payment was made twice");
+}
+
+/// A store that lets other tasks run before each step, for this long.
+struct Slow(InMemoryWalletStore, Duration);
+
+impl Slow {
+    async fn step(&self) -> &InMemoryWalletStore {
+        if self.1.is_zero() {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::sleep(self.1).await;
+        }
+        &self.0
+    }
+}
 
 #[async_trait]
-impl WalletStore for Yielding {
+impl WalletStore for Slow {
     async fn insert(&self, record: PaymentRecord) -> Result<(PaymentRecord, bool)> {
-        tokio::task::yield_now().await;
-        self.0.insert(record).await
+        self.step().await.insert(record).await
     }
     async fn update(&self, record: &PaymentRecord) -> Result<()> {
-        tokio::task::yield_now().await;
-        self.0.update(record).await
+        self.step().await.update(record).await
     }
     async fn update_if(&self, record: &PaymentRecord, expected: PaymentState) -> Result<bool> {
-        tokio::task::yield_now().await;
-        self.0.update_if(record, expected).await
+        self.step().await.update_if(record, expected).await
     }
     async fn get(&self, wallet: &str, id: &str) -> Result<Option<PaymentRecord>> {
-        tokio::task::yield_now().await;
-        self.0.get(wallet, id).await
+        self.step().await.get(wallet, id).await
     }
     async fn by_key(&self, wallet: &str, key: &str) -> Result<Option<PaymentRecord>> {
-        tokio::task::yield_now().await;
-        self.0.by_key(wallet, key).await
+        self.step().await.by_key(wallet, key).await
     }
     async fn list(&self, query: &PaymentQuery) -> Result<Vec<PaymentRecord>> {
-        tokio::task::yield_now().await;
-        self.0.list(query).await
+        self.step().await.list(query).await
     }
     async fn pause(&self, pause: CategoryPause) -> Result<()> {
-        self.0.pause(pause).await
+        self.step().await.pause(pause).await
     }
     async fn resume(&self, wallet: &str, category: SpendCategory) -> Result<Option<CategoryPause>> {
-        self.0.resume(wallet, category).await
+        self.step().await.resume(wallet, category).await
     }
     async fn pauses(&self, wallet: &str) -> Result<Vec<CategoryPause>> {
-        tokio::task::yield_now().await;
-        self.0.pauses(wallet).await
+        self.step().await.pauses(wallet).await
     }
 }
 

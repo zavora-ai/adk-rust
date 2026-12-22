@@ -686,6 +686,7 @@ impl Wallet {
         caller: &WalletCaller,
     ) -> Result<PaymentOutcome> {
         let inner = &self.inner;
+        let asked_at = inner.clock.now();
         if request.key.trim().is_empty() {
             return Err(invalid(WALLET_INVALID_AMOUNT_CODE, "a payment needs an idempotency key"));
         }
@@ -718,7 +719,7 @@ impl Wallet {
         if let Some(existing) = inner.store.by_key(&inner.id, &request.key).await? {
             return replay(existing, &digest);
         }
-        let unsettled = self.unsettled(record.created_at).await?;
+        let unsettled = self.unsettled(asked_at).await?;
         let may_repeat = match self.clash(&unsettled, &record) {
             Some(Clash::Refused(error)) => {
                 drop(gate);
@@ -818,7 +819,7 @@ impl Wallet {
                 return Err(error);
             }
         }
-        let overtaken = self.overtaken(&record, record.created_at).await;
+        let overtaken = self.overtaken(&record, asked_at).await;
         drop(gate);
         if let Some(error) = overtaken {
             self.abandon(attempt, record.clone(), &error).await;
