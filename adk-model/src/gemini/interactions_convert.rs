@@ -41,6 +41,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::Value;
 
+use super::interactions_held::{Held, transcript, unsent};
 use super::interactions_target::InteractionTarget;
 
 /// The declaration key that marks a built-in (server-side) Gemini tool.
@@ -301,11 +302,12 @@ fn status_label(status: InteractionStatus) -> &'static str {
 ///
 /// - **System instruction.** All `Content` entries with role `"system"` have
 ///   their text parts concatenated (newline-joined) into `system_instruction`.
-/// - **Input.** When stateful continuation applies (see below) only the most
-///   recent user turn is sent as [`Input::Content`]; otherwise the full
-///   transcript is sent. A lone user turn is sent as [`Input::Content`], while a
-///   multi-turn transcript is mapped to [`Input::Steps`] (`user_input`,
-///   `model_output`, `function_call`, and `function_result` steps).
+/// - **Input.** When stateful continuation applies (see below) everything after
+///   the last model turn is sent — every tool result, and any user turn that
+///   follows them; otherwise the full transcript is sent. A lone user turn is
+///   sent as [`Input::Content`], while anything else is mapped to
+///   [`Input::Steps`] (`user_input`, `thought`, `model_output`, `function_call`,
+///   and `function_result` steps).
 /// - **Tools.** Each declaration in [`LlmRequest::tools`] is mapped to a
 ///   [`Tool::Function`]. (Tool-mixing validation is layered on by a later task.)
 /// - **Response format.** `config.response_schema` becomes
@@ -316,7 +318,10 @@ fn status_label(status: InteractionStatus) -> &'static str {
 ///   `top_logprobs` have no Interactions field and fail the request with
 ///   `model.unsupported_config`.
 /// - **Continuity.** When `stateful` and `store` are both `true` and the request
-///   carries a `previous_response_id`, it is set as `previous_interaction_id`.
+///   carries a `previous_response_id`, it is set as `previous_interaction_id`,
+///   and the ID is taken to be that of the last model turn in the request. A
+///   request that ends with a model turn has nothing to continue with, so its
+///   full transcript is sent without the ID.
 ///
 /// # Arguments
 ///
@@ -359,43 +364,52 @@ pub fn build_request(
     stateful: bool,
     store: bool,
 ) -> adk_core::Result<CreateInteractionRequest> {
+    build_request_after(request, target, thinking_level, stateful, store, None)
+}
+
+/// [`build_request`], with what the interaction `previous_response_id` names is known to hold.
+///
+/// The request continues that interaction only when the conversation still starts with what it
+/// holds and adds no model turn of its own; otherwise it carries the full transcript.
+pub(crate) fn build_request_after(
+    request: &LlmRequest,
+    target: &InteractionTarget,
+    thinking_level: Option<ThinkingLevel>,
+    stateful: bool,
+    store: bool,
+    held: Option<Held>,
+) -> adk_core::Result<CreateInteractionRequest> {
     // 1. Separate system content from the conversation transcript.
     let mut system_texts: Vec<String> = Vec::new();
-    let mut transcript: Vec<&Content> = Vec::new();
-    for content in &request.contents {
-        if content.role == "system" {
-            for part in &content.parts {
-                if let Part::Text { text } = part {
-                    system_texts.push(text.clone());
-                }
+    for content in request.contents.iter().filter(|content| content.role == "system") {
+        for part in &content.parts {
+            if let Part::Text { text } = part {
+                system_texts.push(text.clone());
             }
-        } else {
-            transcript.push(content);
         }
     }
+    let transcript: Vec<&Content> = transcript(&request.contents).collect();
     let system_instruction =
         if system_texts.is_empty() { None } else { Some(system_texts.join("\n")) };
 
-    // 2. Determine whether stateful continuation applies. Per Requirement 3.6,
-    //    `store == false` disables continuation regardless of `stateful`.
-    let continuation_id = if stateful && store && request.previous_response_id.is_some() {
-        request.previous_response_id.clone()
-    } else {
-        None
+    // 2. Continue the previous interaction with everything the server lacks, tool results
+    //    included, or send the full transcript. Per Requirement 3.6, `store == false`
+    //    disables continuation regardless of `stateful`.
+    let continued = request
+        .previous_response_id
+        .as_ref()
+        .filter(|_| stateful && store)
+        .and_then(|id| Some((id, build_transcript_input(unsent(&transcript, held)?)?)));
+    let (continuation_id, input) = match continued {
+        Some((id, input)) => (Some(id.clone()), input),
+        None => (
+            None,
+            build_transcript_input(&transcript).unwrap_or_else(|| Input::Content(Vec::new())),
+        ),
     };
 
-    // 3. Build the input. When chaining statefully, send only the latest user
-    //    turn (Property 4: stateful minimization); otherwise send the full
-    //    transcript.
-    let input = if continuation_id.is_some() {
-        let latest_user = transcript.iter().rev().find(|c| c.role == "user");
-        match latest_user {
-            Some(content) => Input::Content(content_parts(content)),
-            None => Input::Content(Vec::new()),
-        }
-    } else {
-        build_transcript_input(&transcript)
-    };
+    // 3. The API keeps only the conversation: the system instruction, tools and generation
+    //    config below go out with every request.
 
     // 4. Validate the tool set and map it to uniform `Tool` declarations. The
     //    Interactions API forbids mixing built-in (server-side) tools with
@@ -498,86 +512,104 @@ pub fn build_request(
     })
 }
 
-/// Builds the `input` field from a full conversation transcript.
+/// Builds the `input` field from the turns of a conversation, or `None` when none of them has
+/// anything the API takes.
 ///
-/// A single user turn is sent as [`Input::Content`]; any multi-turn transcript
-/// (or one that contains model/function turns) is sent as [`Input::Steps`].
-fn build_transcript_input(transcript: &[&Content]) -> Input {
-    if transcript.len() == 1 && transcript[0].role == "user" {
-        return Input::Content(content_parts(transcript[0]));
-    }
-
+/// A single user turn is sent as [`Input::Content`]; anything else is sent as
+/// [`Input::Steps`].
+fn build_transcript_input(turns: &[&Content]) -> Option<Input> {
     let mut steps: Vec<Step> = Vec::new();
-    for content in transcript {
+    for content in turns {
         append_steps(content, &mut steps);
     }
-
-    if steps.is_empty() { Input::Content(Vec::new()) } else { Input::Steps(steps) }
-}
-
-/// Appends the [`Step`]s produced by a single ADK [`Content`] to `steps`.
-///
-/// User content becomes a single `user_input` step; model content becomes
-/// `function_call` steps (for tool calls) plus a `model_output` step (for the
-/// remaining content); function content becomes one `function_result` step per
-/// [`Part::FunctionResponse`].
-fn append_steps(content: &Content, steps: &mut Vec<Step>) {
-    match content.role.as_str() {
-        "user" => {
-            let blocks = content_parts(content);
-            if !blocks.is_empty() {
-                steps.push(Step::UserInput { content: blocks });
-            }
-        }
-        "model" => {
-            let mut output_blocks: Vec<IxContent> = Vec::new();
-            for part in &content.parts {
-                match part {
-                    Part::FunctionCall { name, args, id, thought_signature } => {
-                        steps.push(Step::FunctionCall {
-                            id: id.clone().unwrap_or_default(),
-                            name: name.clone(),
-                            arguments: args.clone(),
-                            signature: thought_signature.clone(),
-                        });
-                    }
-                    other => {
-                        if let Some(block) = part_to_content(other) {
-                            output_blocks.push(block);
-                        }
-                    }
-                }
-            }
-            if !output_blocks.is_empty() {
-                steps.push(Step::ModelOutput { content: output_blocks });
-            }
-        }
-        "function" => {
-            for part in &content.parts {
-                if let Part::FunctionResponse { function_response, id, .. } = part {
-                    steps.push(Step::FunctionResult {
-                        call_id: id.clone().unwrap_or_default(),
-                        name: Some(function_response.name.clone()),
-                        result: function_response.response.clone(),
-                        // Only an answer the agent wrote says the call failed or never ran.
-                        is_error: part
-                            .tool_result_status()
-                            .is_some_and(adk_core::ToolResultStatus::is_error)
-                            .then_some(true),
-                        signature: None,
-                    });
-                }
-            }
-        }
-        _ => {}
+    if let [Step::UserInput { content }] = steps.as_mut_slice() {
+        return Some(Input::Content(std::mem::take(content)));
     }
+    (!steps.is_empty()).then_some(Input::Steps(steps))
 }
 
-/// Converts the parts of a [`Content`] into Interactions content blocks,
-/// skipping parts that have no input representation (thinking traces, tool
-/// calls/responses, server-tool parts).
-fn content_parts(content: &Content) -> Vec<IxContent> {
-    content.parts.iter().filter_map(part_to_content).collect()
+/// Appends the [`Step`]s produced by a single ADK [`Content`] to `steps`, in part order.
+///
+/// A model turn becomes `model_output` steps for its content, `function_call` steps for its
+/// tool calls and `thought` steps for its signed thinking: the API takes the steps of an
+/// earlier turn back as it sent them, signatures included. Any other turn becomes one
+/// `function_result` step per [`Part::FunctionResponse`] and `user_input` steps for the rest.
+fn append_steps(content: &Content, steps: &mut Vec<Step>) {
+    let model = match content.role.as_str() {
+        "model" | "assistant" => true,
+        "user" | "function" | "tool" => false,
+        other => {
+            tracing::warn!(content.role = %other, "skipping a turn the Interactions API has no step for");
+            return;
+        }
+    };
+    let mut blocks: Vec<IxContent> = Vec::new();
+    let flush = |blocks: &mut Vec<IxContent>, steps: &mut Vec<Step>| {
+        if !blocks.is_empty() {
+            let content = std::mem::take(blocks);
+            steps.push(if model {
+                Step::ModelOutput { content }
+            } else {
+                Step::UserInput { content }
+            });
+        }
+    };
+    for part in &content.parts {
+        let step = match part {
+            Part::FunctionCall { name, args, id, thought_signature } if model => {
+                Step::FunctionCall {
+                    id: id.clone().unwrap_or_default(),
+                    name: name.clone(),
+                    arguments: args.clone(),
+                    signature: thought_signature.clone(),
+                }
+            }
+            Part::Thinking { thinking, signature: Some(signature) } if model => Step::Thought {
+                signature: Some(signature.clone()),
+                summary: if thinking.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![IxContent::text(thinking.clone())]
+                },
+            },
+            Part::FunctionResponse { function_response, id, .. } if !model => {
+                Step::FunctionResult {
+                    call_id: id.clone().unwrap_or_default(),
+                    name: Some(function_response.name.clone()),
+                    result: function_result(function_response),
+                    // Only an answer the agent wrote says the call failed or never ran.
+                    is_error: part
+                        .tool_result_status()
+                        .is_some_and(adk_core::ToolResultStatus::is_error)
+                        .then_some(true),
+                    signature: None,
+                }
+            }
+            other => {
+                blocks.extend(part_to_content(other));
+                continue;
+            }
+        };
+        flush(&mut blocks, steps);
+        steps.push(step);
+    }
+    flush(&mut blocks, steps);
+}
+
+/// The `result` of a `function_result` step: the tool's JSON, or, when the tool also returned
+/// media, a list of content blocks with the JSON as its first text block.
+fn function_result(response: &adk_core::FunctionResponseData) -> Value {
+    if response.inline_data.is_empty() && response.file_data.is_empty() {
+        return response.response.clone();
+    }
+    let media = response
+        .inline_data
+        .iter()
+        .map(|data| inline_content(&data.mime_type, crate::attachment::encode_base64(&data.data)))
+        .chain(response.file_data.iter().map(|file| uri_content(&file.mime_type, &file.file_uri)));
+    let blocks: Vec<IxContent> =
+        std::iter::once(IxContent::text(response.response.to_string())).chain(media).collect();
+    serde_json::json!(blocks)
 }
 
 /// Converts a single ADK [`Part`] into an Interactions [`IxContent`] block.
