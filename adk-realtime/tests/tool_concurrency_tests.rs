@@ -959,6 +959,9 @@ impl Tool for Boom {
     fn description(&self) -> &str {
         "panics"
     }
+    fn is_read_only(&self) -> bool {
+        true
+    }
     async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> adk_core::Result<Value> {
         panic!("the tool panicked")
     }
@@ -1034,7 +1037,7 @@ async fn the_running_tool_finishes_when_the_run_fails_on_the_runner() {
 
 /// How a run ends while its tool is running.
 struct Ended {
-    /// The calls recorded in the session, with their answers.
+    /// The calls recorded in the session, with their answers, by call ID.
     recorded: Vec<(String, Value)>,
     error: String,
 }
@@ -1065,7 +1068,9 @@ async fn run_that_fails(
     let mut events = within("the run", events.collect::<Vec<_>>()).await;
     release.abort();
     let error = events.pop().expect("the run has events").expect_err("the error comes last");
-    let recorded = events.iter().flat_map(|event| answers(event.as_ref().unwrap())).collect();
+    let mut recorded: Vec<_> =
+        events.iter().flat_map(|event| answers(event.as_ref().unwrap())).collect();
+    recorded.sort_by(|(first, _), (second, _)| first.cmp(second));
     Ended { recorded, error: error.to_string() }
 }
 

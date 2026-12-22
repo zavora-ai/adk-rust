@@ -49,6 +49,9 @@ pub(crate) struct FollowUp {
     unconfirmed: HashSet<String>,
     /// A response is active, or was requested from a provider that announces its responses.
     active: bool,
+    /// A provider that does not announce its responses is giving one. It ignores a request, so
+    /// this holds back only what must not cut the response short.
+    speaking: bool,
     /// The caller is speaking, or stopped and awaits the provider's own answer.
     caller_speaking: bool,
     /// The provider announces its responses.
@@ -78,6 +81,7 @@ impl FollowUp {
             // response active. What was sent to it stays owed.
             ServerEvent::SessionCreated { .. } => {
                 self.active = false;
+                self.speaking = false;
                 self.caller_speaking = false;
                 self.awaiting = false;
                 self.answer_due = None;
@@ -86,6 +90,7 @@ impl FollowUp {
             ServerEvent::ResponseCreated { .. } => {
                 self.announces = true;
                 self.active = true;
+                self.speaking = false;
                 self.caller_speaking = false;
                 // A response the provider started by itself answers the results only when
                 // they were in the conversation before it.
@@ -94,13 +99,17 @@ impl FollowUp {
                     self.requested.clear();
                 }
             }
-            ServerEvent::FunctionCallDone { .. } => self.output_began(),
+            ServerEvent::FunctionCallDone { .. } => {
+                self.active = true;
+                self.answer_due = None;
+            }
             ServerEvent::AudioDelta { .. }
             | ServerEvent::TextDelta { .. }
             | ServerEvent::TranscriptDelta { .. }
                 if self.ends_responses && !self.announces =>
             {
-                self.output_began();
+                self.speaking = true;
+                self.answer_due = None;
             }
             ServerEvent::ResponseDone { .. } => {
                 self.ends_responses = true;
@@ -126,11 +135,6 @@ impl FollowUp {
         }
     }
 
-    fn output_began(&mut self) {
-        self.active = true;
-        self.answer_due = None;
-    }
-
     /// Whether `event` refuses a response requested here, which is requested again once the
     /// active one is over, so it is no failure to report. Asked before
     /// [`observe`](Self::observe).
@@ -141,6 +145,7 @@ impl FollowUp {
     /// The active response is over.
     fn response_done(&mut self) {
         self.active = false;
+        self.speaking = false;
         if std::mem::take(&mut self.awaiting) {
             self.requested.clear();
             self.unconfirmed.clear();
@@ -197,6 +202,7 @@ impl FollowUp {
             && self.sending == 0
             && (self.owed.is_empty() || self.covered)
             && !self.active
+            && !self.speaking
     }
 
     /// Until when an answer the provider does not announce may still begin, when that is all
@@ -483,6 +489,23 @@ mod tests {
         state.observe(&spoke());
         assert!(!state.is_settled(), "the model speaks");
         state.observe(&started());
+        state.observe(&done());
+        assert!(state.is_settled());
+    }
+
+    /// Speech a provider did not announce holds back a swap, not a request, which such a
+    /// provider ignores.
+    #[test]
+    fn unannounced_speech_does_not_hold_the_request_back() {
+        let mut state = FollowUp::new(true);
+        state.observe(&called());
+        state.tool_started();
+        state.observe(&done());
+        state.observe(&spoke());
+        send(&mut state, "a");
+        state.tool_finished();
+        assert!(state.take_request());
+        assert!(!state.is_settled(), "the model speaks");
         state.observe(&done());
         assert!(state.is_settled());
     }

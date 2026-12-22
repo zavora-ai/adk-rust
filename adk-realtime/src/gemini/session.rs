@@ -2144,7 +2144,9 @@ mod tests {
         let (outbound_tx, mut outbound_rx) = mpsc::channel(WRITER_CHANNEL_CAPACITY);
         let writer_task = tokio::spawn(async move {
             while let Some(message) = outbound_rx.recv().await {
-                if sink.send(message).await.is_err() {
+                // A close frame is the last, as on the session's own writer.
+                let closes = matches!(message, Message::Close(_));
+                if sink.send(message).await.is_err() || closes {
                     break;
                 }
             }

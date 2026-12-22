@@ -277,6 +277,7 @@ async fn the_loop_waits_for_the_new_session() {
     let running = run(&call.runner);
     first.emit(text("one"));
     first.emit(done());
+    within("the first session", call.heard.text.notified()).await;
     within("the end of the turn", call.heard.turn.notified()).await;
 
     let update = tokio::spawn({
@@ -362,7 +363,8 @@ async fn a_swap_that_keeps_failing_ends_as_a_disconnect() {
     let call = connected(vec![Attempt::Connects(first.clone())]).await;
     let running = run(&call.runner);
     first.emit(text("one"));
-    within("the first session", call.heard.text.notified()).await;
+    first.emit(done());
+    within("the first session", call.heard.turn.notified()).await;
     call.runner.update_session(persona("a pirate")).await.unwrap_err();
     within("the end", running).await.unwrap().unwrap();
     assert_eq!(*call.heard.disconnects.lock(), 1);
