@@ -993,25 +993,32 @@ async fn a_sandboxed_shell_cannot_reach_the_kernel_socket() {
     let up = place.up(&script, "auto", &["--sandbox", "--fail-if-unavailable"]);
     api.command(json!({ "type": "send", "sessionId": "s-shell", "text": "Reach the kernel." }))
         .await;
-    // The person allows the command; the sandbox still keeps the socket out of its reach.
-    let held = eventually("the shell command's decision", || async {
-        api.decisions().await.into_iter().find(|card| card["call"]["tool"] == "bash")
+    // Auto mode runs the command unasked where the sandbox keeps every protected path, as
+    // Seatbelt does; under bubblewrap a missing one makes it ask, and the person allows it.
+    // Either way the sandbox keeps the socket out of its reach.
+    let result = place.ws.path().join("reach.txt");
+    let held = eventually("the shell command to run or to ask", || async {
+        let asked = api.decisions().await.into_iter().find(|card| card["call"]["tool"] == "bash");
+        let ran = std::fs::read_to_string(&result).is_ok_and(|text| text.contains("exit="));
+        (asked.is_some() || ran).then_some(asked)
     })
     .await;
-    let answered = api
-        .command(json!({
-            "type": "decide",
-            "decisionId": held["id"],
-            "version": held["version"],
-            "answer": "allowOnce",
-            "expanded": true
-        }))
-        .await;
-    assert_eq!(answered["type"], "answered", "{answered}");
+    if let Some(held) = held {
+        let answered = api
+            .command(json!({
+                "type": "decide",
+                "decisionId": held["id"],
+                "version": held["version"],
+                "answer": "allowOnce",
+                "expanded": true
+            }))
+            .await;
+        assert_eq!(answered["type"], "answered", "{answered}");
+    }
     api.settled("s-shell", 1).await;
-    let reached =
-        std::fs::read_to_string(place.ws.path().join("reach.txt")).expect("the shell ran");
-    assert!(reached.contains("exit=") && !reached.contains("exit=0\n"), "{reached}");
+    let reached = std::fs::read_to_string(&result).expect("the shell ran");
+    // curl's own code for a refused connection: the command ran and the socket stayed shut.
+    assert!(reached.contains("exit=7\n"), "{reached}");
     assert!(!reached.contains("Here is what"), "the sandboxed shell reached the kernel: {reached}");
     // From outside the sandbox the socket answers the same request.
     let outside = Command::new("sh").arg("-c").arg(request("/dev/stdout")).output().unwrap();
