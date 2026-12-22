@@ -493,7 +493,8 @@ fn blurb_loop(model: Arc<dyn adk_core::Llm>) -> adk_core::Result<LoopAgent> {
 
 Each attempt's failed criteria and the grader's feedback reach the next attempt; the loop stops
 once every criterion passes or after `with_max_iterations` graded attempts (3 by default, at most
-20). The grading call counts against the run budget. `OutcomeGrader` grades once, outside a loop.
+20). The grading call counts against the run budget; a reply that leaves a verdict out is asked
+for once more. `OutcomeGrader` grades once, outside a loop.
 
 ### Cost and Latency Tracking
 

@@ -99,7 +99,8 @@ let harness = HarnessAgent::builder("inspector")
 The team policy is `team_policy(..)` or the default, with an isolated context and a
 delegation depth of 1 always: a member has no delegate tools, no `exit_plan_mode` and no
 memory writes. Its budget (`TeamBudget`), termination policy and concurrency (4 by default)
-apply as given.
+apply as given. On a durable worker a `TeamBudget` limits one attempt, not the whole run
+([budgets of durable runs](../core/runner.md#budgets-of-durable-runs)).
 
 A member's state writes, such as its own todos, stay in its own session: it reads them
 back, and they never merge into the parent's state.

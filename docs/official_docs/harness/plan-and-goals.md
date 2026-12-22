@@ -147,8 +147,8 @@ The command is the operator's, so it is not a governed call; it is audited.
 
 A rubric is a list of independently gradeable criteria. After each iteration a grader checks
 the iteration's deliverable against every criterion, in a context of its own: its one request
-holds the goal, the criteria, the iteration's final message and the rubric's `deliverables`
-files, never the conversation that produced them. It answers pass or fail with feedback per
+holds the goal, the criteria, the output of the `until` command that passed, the iteration's
+final message and the rubric's `deliverables` files, never the conversation that produced them. It answers pass or fail with feedback per
 criterion, and the failed criteria with their feedback are what the next iteration reads.
 
 ```rust,no_run
@@ -185,9 +185,11 @@ async fn start(harness: &Harness, user: &UserId, session: &SessionId) -> adk_cor
 - **Budget.** The grading call runs in the run's `ModelCallScope`: it counts against the run
   budget and spend ledger, and a refused call stops the run with the budget's error before it
   reaches the provider.
-- **Fail closed.** A criterion the grader gives no verdict on fails, and a reply with no
-  readable JSON fails every criterion. The request carries a JSON response schema, which a
-  provider with structured outputs enforces.
+- **Complete.** The request's JSON response schema has one required key per criterion, which a
+  provider with structured outputs enforces. A reply that still leaves a verdict out, or holds
+  no JSON, is asked for once more within the same grading round.
+- **Fail closed.** A criterion neither reply gives a verdict on fails, and two replies with no
+  readable JSON fail every criterion.
 - **Outcome.** `GoalState` keeps `evaluations` and `last_grade` (an `adk_eval::OutcomeGrade`),
   and `GoalState::outcome` states how the goal ended, naming the criteria that still fail.
 
@@ -220,6 +222,50 @@ goal runs, every turn of the session continues it.
 | `harness.goal.iteration` | `iteration`, `max`, `checkExitCode`, `rubricSatisfied`, `status` |
 
 Each check runs in a `harness.goal` span with `harness.goal.iteration`.
+
+### What a goal may spend
+
+`GoalSpec::with_budget` gives a goal a budget of its own: one total over every run that works
+on it, with its iterations, their tools and sub-agents, and the grading rounds.
+
+```rust
+use adk_core::RunBudget;
+use adk_harness::GoalSpec;
+
+fn main() {
+    let goal = GoalSpec::new("make the failing test pass")
+        .with_until("cargo test --quiet")
+        .with_budget(RunBudget::new().max_cost_usd(0.50).max_model_calls(60));
+    assert!(goal.budget.is_some());
+}
+```
+
+- **Kept with the goal.** `GoalState::spent` is stored after each model call, so an approval, a
+  restart or a resume continues the count.
+- **At a limit.** The next model call is refused, the goal is `Exhausted` with
+  `GoalState::stopped_by` naming the limit, and its run fails with the `budget.*` error.
+- **The run's budget applies as well.** When the run's own limit is the one reached, the run
+  stops and the goal stays `Running`, to be resumed.
+
+### Stalled goals
+
+On the [agent kernel](../kernel/index.md) a goal that stops making progress parks as suspended
+with a `harness.goal.stalled` record, keeping its remaining iterations; `adk-rust resume PID`
+continues it.
+
+| `reason` | When |
+|---|---|
+| `same_check` | `GOAL_STALL_WINDOW` (3) checks in a row found the same |
+| `no_tool_call` | An iteration made no tool call and its `until` command failed. An iteration a grader read may answer in text |
+
+Two checks found the same when they agree in what they found, not in every byte:
+
+| In the check | Compared |
+|---|---|
+| Text and plain numbers | As printed: "2 of 10 tests failed" after "3 of 10" is progress |
+| Times and dates, process and thread ids, seeds, addresses, UUIDs, temporary names | Not at all |
+| Durations | Only for a trend: times that keep falling, or rising, by a tenth or more at every check are progress |
+| A grading round | The criteria that fail and the graded files; without `deliverables`, the final message |
 
 ### Durable goals
 
