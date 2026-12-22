@@ -202,7 +202,7 @@ lives in [adk-playground](https://github.com/zavora-ai/adk-playground).
 | Coding agents — read, edit and run code in a confined workspace | [coding-agent](docs/official_docs/coding-agent/index.md) | `coding_goal` |
 | Realtime voice and video — OpenAI Realtime and GPT-Live, Gemini Live, Muse Realtime Voice, Vertex, LiveKit, WebRTC, session recovery | [realtime](docs/official_docs/agents/realtime-agents.md) | `realtime_voice` |
 | Decision models — typed answers to bounded questions, a decision gate on tool calls, decision nodes and agents, calibration | [decision models](docs/official_docs/core/core.md#decision-models) | — |
-| Receipts and budgets — a receipt per metered model call, rate cards, budget ledgers across processes | [spend ledger](docs/official_docs/security/spend-ledger.md#receipts) | — |
+| Receipts and budgets — a receipt per metered model call, rate cards, and a budget-tree ledger your code reserves in | [spend ledger](docs/official_docs/security/spend-ledger.md#receipts) | — |
 | Governed computer use — approval interrupts bound to a digest | [computer-use](docs/official_docs/computer-use/index.md) | — |
 | RAG — chunking, embeddings, vector search on five vector stores, Vertex AI RAG Engine retrieval | [rag](docs/official_docs/tools/rag.md) | — |
 | Memory — semantic search, project isolation, a bi-temporal knowledge graph | [memory](docs/official_docs/tools/memory-tools.md) | [`examples/skill_memory_improvements`](examples/skill_memory_improvements) |

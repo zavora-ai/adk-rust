@@ -329,7 +329,7 @@ Each enabled crate is re-exported as a module: `agent`, `model`, `tool`, `skill`
 3.1.0 is additive; a 3.0 project compiles unchanged.
 
 - Decision models: `DecisionModel`, typed decision turns, the decision gate, and the `decisions` feature (in `full`) for the Gemini Decisions, System One and logprob backends.
-- A `Receipt` for every metered model call, rate cards for every current-generation model, hierarchical budget ledgers and exactly-once model turns.
+- A `Receipt` for every metered model call and rate cards for every current-generation model. `BudgetLedger`, a budget tree your code reserves in, and `TurnJournal`, which makes a `DecisionTurn` exactly once; agent runs use neither.
 - `RequestOptions`: effort, tool choice, service tier, cache policy, end-user identity and compaction in one provider-neutral form.
 - Realtime: `openai-live` (GPT-Live 1.2), `muse-voice` (Muse Realtime Voice), `gemini-live-interactions` and `realtime-recovery`, each Experimental.
 - Defaults: `gemini-helium` for Gemini, `gpt-6.2-sol` for OpenAI and `gemini-live-1` for Gemini Live.

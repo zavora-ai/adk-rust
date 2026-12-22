@@ -460,7 +460,7 @@ let ledger = InMemorySpendLedger::new(
 );
 ```
 
-`BudgetLedger` caps a programme → batch → slot tree (`BudgetPath`) across processes: `reserve` holds a call's worst case (`worst_case_micro_usd`, retries included) against every node's ceiling under a create-only claim, `charge` settles it with `Charge::Known` or keeps it with `Charge::Uncertain` until `reconcile` matches it to a provider `Statement`. Ceilings take lifetime, day or month windows in an IANA time zone. `InMemoryBudgetLedger` is process-local, `SpendMirroredBudgetLedger` also holds in a `SpendLedger`, and `adk-session` provides SQLite and PostgreSQL ledgers.
+`BudgetLedger` caps a programme → batch → slot tree (`BudgetPath`) across processes. Your code calls it around its own model calls; no agent run reserves in it. `reserve` holds a call's worst case (`worst_case_micro_usd`, retries included) against every node's ceiling under a create-only claim, `charge` settles it with `Charge::Known` or keeps it with `Charge::Uncertain` until `reconcile` matches it to a provider `Statement`. Ceilings take lifetime, day or month windows in an IANA time zone. `InMemoryBudgetLedger` is process-local, `SpendMirroredBudgetLedger` also holds in a `SpendLedger`, and `adk-session` provides SQLite and PostgreSQL ledgers.
 
 `ModelCallScope` applies the run budget and the spend ledger to model calls made outside an agent's own loop — compaction summaries, LLM routing, MCP sampling. `generate_metered` and `MeteredLlm` meter against the scope made current with `ModelCallScope::within`. `LlmResponse` carries `model` and `provider` so usage and cost are attributable.
 

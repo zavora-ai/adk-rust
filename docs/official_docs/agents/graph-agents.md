@@ -1830,7 +1830,7 @@ shares it.
 
 ### Delta checkpoints
 
-The `delta` feature stores the difference between super-steps rather than the whole
+The `delta-checkpoint` feature stores the difference between super-steps rather than the whole
 state, which matters when state is large and steps are many.
 
 ### Time travel
