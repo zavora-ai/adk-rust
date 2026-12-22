@@ -10,7 +10,6 @@
 
 mod common;
 
-use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -172,50 +171,51 @@ fn up(place: &Place, script: &str, flags: &[&str]) -> Up {
     up
 }
 
-fn name_kernel_home(place: &Place, kernel: &Path) {
-    let config = common::config_dir(place.home.path());
-    std::fs::create_dir_all(&config).unwrap();
-    let table = format!("[kernel]\nhome = {:?}\n", kernel.display().to_string());
-    std::fs::write(config.join("harness.toml"), table).unwrap();
-}
-
-/// A goal is queued on the kernel at `--home`, or at the user config's `[kernel] home`, with
-/// no provider configured here, since the kernel's model runs it. `ps` finds the same kernel
-/// and shows a goal that used up its iterations as `exhausted`.
-#[test]
-fn a_goal_reaches_the_kernel_at_the_home_that_names_it() {
+/// Queues a goal that is met and one that is not, with no provider configured here, since the
+/// kernel's model runs them, on the kernel that `flags` or the user config names. `ps` finds the
+/// same kernel and shows the goal that used up its iterations as `exhausted`.
+fn queue_goals_on_the_kernel(place: &Place, flags: &[&str]) {
     let script = r#"[
         {"call": {"name": "write_file", "args": {"path": "done.txt", "content": "ok"}}},
         {"text": "Created."},
         {"text": "Tried."}
     ]"#;
-    for configured in [false, true] {
-        let place = Place::new();
-        let kernel = place.home.path().join("kernel");
-        let kernel_arg = kernel.display().to_string();
-        let home: &[&str] = if configured { &[] } else { &["--home", &kernel_arg] };
-        if configured {
-            name_kernel_home(&place, &kernel);
-        }
-        let _up = up(&place, script, home);
+    let _up = up(place, script, flags);
 
-        let met = place.goal(UNTIL, None, home);
-        let shown = text(&met);
-        assert_eq!(met.status.code(), Some(0), "configured {configured}:\n{shown}");
-        assert!(shown.contains("goal mode on the kernel at"), "{shown}");
+    let met = place.goal(UNTIL, None, flags);
+    let shown = text(&met);
+    assert_eq!(met.status.code(), Some(0), "{shown}");
+    assert!(shown.contains("goal mode on the kernel at"), "{shown}");
 
-        let unmet = place.goal("false", None, &[home, &["--max-iters", "1"]].concat());
-        let shown = text(&unmet);
-        assert_eq!(unmet.status.code(), Some(1), "configured {configured}:\n{shown}");
+    let unmet = place.goal("false", None, &[flags, &["--max-iters", "1"]].concat());
+    assert_eq!(unmet.status.code(), Some(1), "{}", text(&unmet));
 
-        let listed = place.command(&[&["ps"], home].concat()).output().unwrap();
-        let shown = text(&listed);
-        assert!(listed.status.success(), "configured {configured}:\n{shown}");
-        let states: Vec<&str> = shown
-            .lines()
-            .filter(|line| line.contains("goal"))
-            .filter_map(|line| line.split_whitespace().nth(1))
-            .collect();
-        assert!(states.contains(&"exhausted") && states.contains(&"completed"), "{shown}");
-    }
+    let listed = place.command(&[&["ps"], flags].concat()).output().unwrap();
+    let shown = text(&listed);
+    assert!(listed.status.success(), "{shown}");
+    let states: Vec<&str> = shown
+        .lines()
+        .filter(|line| line.contains("goal"))
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .collect();
+    assert!(states.contains(&"exhausted") && states.contains(&"completed"), "{shown}");
+}
+
+#[test]
+fn a_goal_reaches_the_kernel_at_the_home_it_names() {
+    let place = Place::new();
+    let kernel = place.home.path().join("kernel").display().to_string();
+    queue_goals_on_the_kernel(&place, &["--home", &kernel]);
+}
+
+/// `adk-rust up` starts in `[kernel] home` of the user config, so the commands that reach the
+/// kernel look there too.
+#[test]
+fn a_goal_reaches_the_kernel_at_the_configured_home() {
+    let place = Place::new();
+    let config = common::config_dir(place.home.path());
+    std::fs::create_dir_all(&config).unwrap();
+    let kernel = place.home.path().join("kernel").display().to_string();
+    std::fs::write(config.join("harness.toml"), format!("[kernel]\nhome = {kernel:?}\n")).unwrap();
+    queue_goals_on_the_kernel(&place, &[]);
 }
