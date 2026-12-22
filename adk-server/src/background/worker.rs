@@ -237,11 +237,12 @@ use adk_core::audit_log::{
 };
 use adk_core::history::SYSTEM_NOTICE_PREFIX;
 use adk_core::{
-    ActingConfig, AdkError, AgentId, AgentPrincipal, BeforeModelResult, BudgetTracker,
-    CallbackContext, ClaimedRun, Clock, Content, DurableRunStore, ErrorCategory, ErrorComponent,
-    Event, GOVERNANCE_FROZEN_CODE, GOVERNANCE_STALE_CODE, GovernanceControl, InvocationHooks,
-    LlmRequest, LlmResponse, PRINCIPAL_NOT_ALLOWED_CODE, Part, RequestedCall, RunCheckpointRef,
-    RunFilter, RunOutcome, RunRecord, RunSpend, RunState, SessionId, SystemClock, UserId,
+    ActingConfig, AdkError, AgentId, AgentPrincipal, ApprovalScope, BeforeModelResult,
+    BudgetTracker, CallbackContext, ClaimedRun, Clock, Content, DurableRunStore, ErrorCategory,
+    ErrorComponent, Event, GOVERNANCE_FROZEN_CODE, GOVERNANCE_STALE_CODE, GovernanceControl,
+    InvocationHooks, LlmRequest, LlmResponse, PRINCIPAL_NOT_ALLOWED_CODE, Part, RequestedCall,
+    RunCheckpointRef, RunFilter, RunOutcome, RunRecord, RunSpend, RunState, SessionId, SystemClock,
+    UserId,
     run_store::{RUN_NOT_FOUND_CODE, RUN_STALE_EPOCH_CODE, RetryBackoff},
 };
 use adk_runner::Runner;
@@ -1677,6 +1678,7 @@ impl DurableWorker {
                     return Ok(Err(Failure::fatal(error.to_string())));
                 }
             };
+        let approvals = config.approval_store.clone();
         let invocation = match runner.start_with_config(user, session, content, Some(config)).await
         {
             Ok(invocation) => invocation,
@@ -1853,13 +1855,28 @@ impl DurableWorker {
             &record.run_id,
             epoch,
             RunCheckpointRef::AwaitingApproval {
-                session_id,
+                session_id: session_id.clone(),
                 invocation_id: Some(invocation_id),
-                fingerprints: held,
+                fingerprints: held.clone(),
                 expires_at: until,
             },
         )
         .await?;
+        // A decision wakes the runs whose checkpoint names the call, and the run its request
+        // names, which is an earlier one when this run held the call again. One made before
+        // the checkpoint above was written has woken no one else, so the run parks as woken.
+        if let Some(approvals) = approvals {
+            let scope = ApprovalScope::new(runner.app_name(), user_id, session_id);
+            for fingerprint in &held {
+                match approvals.has_decision(&scope, fingerprint).await {
+                    Ok(true) => return Ok(Ok(Attempt::Parked(Some(now)))),
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(run.id = %record.run_id, error = %error, "could not check a held call for a decision before parking");
+                    }
+                }
+            }
+        }
         Ok(Ok(Attempt::Parked(until)))
     }
 }

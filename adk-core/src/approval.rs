@@ -2350,13 +2350,14 @@ impl StoreApprovalService {
         if let Some(runs) = &self.run_store {
             // The run the request names, and every run of the session parked on the call: a
             // run that held the call again while the request was open got this request back
-            // under the earlier run's id (spec 3.3 §7.3).
+            // under the earlier run's id (spec 3.3 §7.3). A running one with this checkpoint
+            // is about to park, and the store keeps its wake.
             let mut waiting: Vec<String> = request.run_id.iter().cloned().collect();
             let parked = crate::RunFilter::default()
                 .app_name(request.scope.app_name.clone())
                 .user_id(request.scope.user_id.clone())
                 .session_id(request.scope.session_id.clone())
-                .states([crate::RunState::Waiting]);
+                .states([crate::RunState::Waiting, crate::RunState::Running]);
             match runs.list(parked).await {
                 Ok(parked) => waiting.extend(
                     parked
@@ -3340,6 +3341,41 @@ mod tests {
         assert_eq!(runs.get(&first).await.unwrap().unwrap().state, RunState::Cancelled);
         let woken = runs.claim("q", "w", Duration::from_secs(60)).await.unwrap();
         assert_eq!(woken.map(|claim| claim.record.run_id), Some(second), "the later run wakes");
+    }
+
+    /// A later run that has recorded which call it holds, and has not parked yet, keeps the
+    /// wake of a decision its request brings under the earlier run's id.
+    #[tokio::test]
+    async fn resolving_a_request_wakes_a_later_run_about_to_park_on_the_call() {
+        use crate::{DurableRunStore, InMemoryApprovalStore, InMemoryRunStore, NewRun};
+
+        let runs = Arc::new(InMemoryRunStore::new());
+        let service = StoreApprovalService::new(Arc::new(InMemoryApprovalStore::new()))
+            .with_run_store(runs.clone());
+        let call = ToolConfirmationRequest::new("pay", json!({ "cents": 500 }));
+        let request = ApprovalRequest::new(
+            "req",
+            ApprovalScope::new("app", "u", "s-1"),
+            &call,
+            ApprovalPolicy::new([ApproverSelector::human("ana")]),
+        );
+        let new = NewRun::new("q", "app", "u", "agent", json!({})).with_session_id("s-1");
+        let run_id = runs.enqueue(new).await.unwrap().record().unwrap().run_id.clone();
+        let claim = runs.claim("q", "w", Duration::from_secs(60)).await.unwrap().unwrap();
+        let checkpoint = crate::RunCheckpointRef::AwaitingApproval {
+            session_id: "s-1".into(),
+            invocation_id: None,
+            fingerprints: vec![call.fingerprint()],
+            expires_at: None,
+        };
+        runs.set_checkpoint(&run_id, claim.epoch, checkpoint).await.unwrap();
+
+        let request = service.submit(request).await.unwrap();
+        let approve = ApprovalDecision::approve(SubjectRef::human("ana"));
+        service.decide(&request.id, request.version, approve).await.unwrap();
+        runs.wait(&run_id, claim.epoch, None).await.unwrap();
+        let woken = runs.claim("q", "w", Duration::from_secs(60)).await.unwrap();
+        assert_eq!(woken.map(|claim| claim.record.run_id), Some(run_id));
     }
 
     /// Wave 2 review finding 14 (spec 3.3 §7.3): the outcome of a decision is in the store

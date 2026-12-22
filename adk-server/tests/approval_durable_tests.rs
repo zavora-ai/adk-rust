@@ -5,7 +5,7 @@
 #![cfg(feature = "background")]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use adk_agent::LlmAgentBuilder;
@@ -13,12 +13,12 @@ use adk_core::principal::SubjectRef;
 use adk_core::run_store::RunCheckpointRef;
 use adk_core::{
     ApprovalDecision, ApprovalPolicy, ApprovalService, ApprovalState, ApproverSelector, Content,
-    DurableRunStore, InMemoryActionLedger, InMemoryApprovalStore, InMemoryRunStore, InboxQuery,
-    Llm, LlmRequest, LlmResponse, LlmResponseStream, NewRun, Part, Result, RunConfig, RunRecord,
-    RunState, StoreApprovalService, Tool, ToolContext, ToolEffect,
+    DurableRunStore, Event, InMemoryActionLedger, InMemoryApprovalStore, InMemoryRunStore,
+    InboxQuery, Llm, LlmRequest, LlmResponse, LlmResponseStream, NewRun, Part, Result, RunConfig,
+    RunRecord, RunState, StoreApprovalService, Tool, ToolContext, ToolEffect,
 };
 use adk_runner::Runner;
-use adk_server::background::{DurableWorker, DurableWorkerConfig};
+use adk_server::background::{DurableWorker, DurableWorkerConfig, WorkerHooks};
 use adk_session::{InMemorySessionService, SessionService};
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -180,4 +180,85 @@ async fn a_quorum_decision_wakes_the_parked_run_and_the_call_executes_once() {
         finished.result.as_ref().unwrap()["text"],
         format!("transfer: {}", json!({ "status": "sent" }))
     );
+}
+
+/// Approves the open request of a held call the moment the run says it holds it, which is
+/// before the worker parks the run.
+struct DecideBeforePark {
+    service: Arc<StoreApprovalService>,
+    armed: AtomicBool,
+}
+
+#[async_trait]
+impl WorkerHooks for DecideBeforePark {
+    async fn on_event(&self, _run: &RunRecord, event: &Event) {
+        if event.actions.tool_confirmation.is_none() || !self.armed.load(Ordering::SeqCst) {
+            return;
+        }
+        let inbox = self.service.inbox(InboxQuery::for_group("finance")).await.unwrap();
+        let request = inbox.items.first().expect("the held call has an open request");
+        self.service.decide(&request.id, request.version, finance("ana")).await.unwrap();
+    }
+}
+
+/// A run that holds a call again while the request of an earlier, cancelled run is open gets
+/// that request back, which names the earlier run. A decision made before the later run parks
+/// still resumes it: it does not wait for a wake that went to the earlier one.
+#[tokio::test]
+async fn a_decision_made_before_a_later_run_parks_on_the_call_resumes_it() {
+    let runs: Arc<dyn DurableRunStore> = Arc::new(InMemoryRunStore::new());
+    let service = Arc::new(
+        StoreApprovalService::new(Arc::new(InMemoryApprovalStore::new()))
+            .with_run_store(Arc::clone(&runs))
+            .with_router(ApprovalPolicy::new([ApproverSelector::group("finance")])),
+    );
+    let executions = Arc::new(AtomicUsize::new(0));
+    let agent = LlmAgentBuilder::new("ops")
+        .model(Arc::new(TransferModel) as Arc<dyn Llm>)
+        .tool(Arc::new(TransferTool { executions: Arc::clone(&executions) }))
+        .require_tool_confirmation("transfer")
+        .build()
+        .unwrap();
+    let runner = Arc::new(
+        Runner::builder()
+            .app_name("ops")
+            .agent(Arc::new(agent))
+            .session_service(Arc::new(InMemorySessionService::new()) as Arc<dyn SessionService>)
+            .run_config(RunConfig::builder().approval_service(service.clone()).build())
+            .action_ledger(Arc::new(InMemoryActionLedger::new()))
+            .build()
+            .unwrap(),
+    );
+    let hooks =
+        Arc::new(DecideBeforePark { service: service.clone(), armed: AtomicBool::new(false) });
+    let worker = DurableWorker::new(Arc::clone(&runs))
+        .with_agent("ops", runner)
+        .with_hooks(hooks.clone())
+        .with_config(
+            DurableWorkerConfig::default()
+                .with_worker_id("w")
+                .with_poll_interval(Duration::from_millis(20)),
+        )
+        .spawn();
+    let enqueue = |text: &str| {
+        let run = NewRun::new("default", "ops", "alice", "ops", json!(text));
+        let runs = Arc::clone(&runs);
+        async move {
+            let enqueued = runs.enqueue(run.with_session_id("pay-2")).await.unwrap();
+            enqueued.record().unwrap().run_id.clone()
+        }
+    };
+
+    let first = enqueue("send 50 USD").await;
+    wait_for_run(&runs, &first, |run| run.state == RunState::Waiting).await;
+    runs.request_cancel(&first).await.unwrap();
+
+    hooks.armed.store(true, Ordering::SeqCst);
+    let second = enqueue("send it now").await;
+    let finished = wait_for_run(&runs, &second, |run| run.state.is_terminal()).await;
+    worker.shutdown().await;
+    assert_eq!(finished.state, RunState::Completed, "{finished:?}");
+    assert_eq!(executions.load(Ordering::SeqCst), 1, "the approved call executes once");
+    let decided = service.inbox(InboxQuery::for_group("finance")).await.unwrap();
+    assert!(decided.items.is_empty(), "no second request was opened: {decided:?}");
 }
