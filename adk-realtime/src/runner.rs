@@ -3,8 +3,8 @@
 //! This module provides the bridge between realtime audio sessions and
 //! the ADK agent framework, handling tool execution and event routing.
 
-use crate::admission::Admission;
 use crate::config::{RealtimeConfig, SessionUpdateConfig, ToolDefinition};
+use crate::dispatch::{Dispatched, Dispatches};
 use crate::error::{RealtimeError, Result};
 use crate::events::{ServerEvent, ToolCall, ToolResponse};
 use crate::follow_up::FollowUp;
@@ -15,7 +15,7 @@ use crate::session::ContextMutationOutcome;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::RwLock;
 
 /// How long a realtime tool may run before its call is answered with a timeout error.
@@ -26,6 +26,14 @@ const MAX_RESUMPTION_ATTEMPTS: u8 = 3;
 
 /// The wait before a failed reconnection is attempted again, times the failures so far.
 const RESUMPTION_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// What a tool call may take besides the tool itself once nothing reads the provider any more:
+/// its ledger record, its callbacks and its screen.
+pub(crate) const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The tool calls [`RealtimeRunner::run`] has under way.
+type RunningTools<'a> =
+    futures::stream::FuturesUnordered<futures::future::BoxFuture<'a, Result<()>>>;
 
 /// The agent a realtime runner governs and meters its tool calls under unless
 /// [`RealtimeRunnerBuilder::agent_name`] names another; `IntegratedRealtimeRunner` also
@@ -293,14 +301,15 @@ pub(crate) fn transport_lost(error: &RealtimeError) -> bool {
     )
 }
 
-/// The outcome of a finished dispatch for the run loop.
-fn tool_delivered(finished: Result<()>) -> Result<()> {
-    match finished {
+/// The outcome of sending a tool result or asking for its answer: a session that is gone is no
+/// failure of the call, and the event stream reports how it ended.
+fn delivered(sent: Result<()>) -> Result<()> {
+    match sent {
         Err(error) if transport_lost(&error) => {
             tracing::warn!(error.kind = error.kind(), "a tool result could not be delivered");
             Ok(())
         }
-        finished => finished,
+        sent => sent,
     }
 }
 
@@ -728,6 +737,7 @@ impl RealtimeRunnerBuilder {
         );
 
         let playback = parking_lot::Mutex::new(Playback::new(config.output_audio_format));
+        let follow_up = FollowUp::new(!model.answers_on_its_own());
 
         Ok(RealtimeRunner {
             model,
@@ -739,11 +749,8 @@ impl RealtimeRunnerBuilder {
             state: Arc::new(RwLock::new(RunnerState::Idle)),
             swap: tokio::sync::Mutex::new(()),
             closed: AtomicBool::new(false),
-            follow_up: parking_lot::Mutex::new(FollowUp::default()),
+            dispatches: Dispatches::new(max_concurrent_tools, follow_up),
             playback,
-            dispatches: AtomicUsize::new(0),
-            dispatch_settled: tokio::sync::Notify::new(),
-            admission: Admission::new(max_concurrent_tools),
             governance,
             control,
             confirmation: self.confirmation,
@@ -808,17 +815,11 @@ pub struct RealtimeRunner {
     swap: tokio::sync::Mutex<()>,
     /// Set by [`close`](Self::close), so a reconnection under way does not outlive it.
     closed: AtomicBool,
-    /// Decides when the single response owed after tool results may be requested.
-    follow_up: parking_lot::Mutex<FollowUp>,
+    /// The tool calls under way, up to [`RunnerConfig::max_concurrent_tools`] at once, and the
+    /// response their results owe.
+    dispatches: Arc<Dispatches>,
     /// What the user has heard of the model's speech.
     playback: parking_lot::Mutex<Playback>,
-    /// Calls dispatched whose result, and the response it owes, are not both sent.
-    dispatches: AtomicUsize,
-    /// Signalled when a dispatch settles.
-    dispatch_settled: tokio::sync::Notify,
-    /// Bounds how many tool handlers run at once, from
-    /// [`RunnerConfig::max_concurrent_tools`], and orders repeated deliveries of a call.
-    admission: Admission,
     /// Policy, kill switches, and confirmation applied to every dispatched call.
     governance: ToolGovernance,
     /// The runner's own kill switch, also among `governance.config.governance`.
@@ -909,7 +910,7 @@ impl RealtimeRunner {
     /// Makes `session` the current one, with a conversation in which nothing is owed yet.
     async fn install(&self, session: crate::session::BoxedSession) {
         *self.session.write().await = Some(session.into());
-        self.follow_up.lock().session_replaced();
+        self.dispatches.follow_up.lock().session_replaced();
         self.playback.lock().clear();
     }
 
@@ -1101,9 +1102,10 @@ impl RealtimeRunner {
                         );
                     }
                     // Tearing the socket down during a response or a tool call would lose it;
-                    // the event loop runs the resumption once the turn is over.
-                    let resumable =
-                        *state == RunnerState::Idle && !self.follow_up.lock().is_running();
+                    // the event loop runs the resumption once the turn is over. Asked of the
+                    // follow-up and not of `state`, which learns of a response only where the
+                    // provider announces it.
+                    let resumable = self.dispatches.follow_up.lock().is_settled();
                     *state = RunnerState::PendingResumption { config, bridge_message, attempts: 0 };
                     resumable
                 };
@@ -1269,7 +1271,7 @@ impl RealtimeRunner {
     /// [`report_playback`](Self::report_playback).
     pub async fn interrupt(&self) -> Result<()> {
         let session = self.session_handle().await?;
-        self.follow_up.lock().interrupted();
+        self.dispatches.follow_up.lock().interrupted();
         session.interrupt().await?;
         self.truncate_unheard().await;
         Ok(())
@@ -1396,7 +1398,7 @@ impl RealtimeRunner {
         &self,
         event: &ServerEvent,
     ) -> Result<Option<adk_core::UsageMetadata>> {
-        self.follow_up.lock().observe(event);
+        self.dispatches.follow_up.lock().observe(event);
         match event {
             ServerEvent::ResponseCreated { .. } => {
                 let mut state = self.state.write().await;
@@ -1460,40 +1462,69 @@ impl RealtimeRunner {
         &self.governance.scope
     }
 
-    /// Runs `dispatch` as the runner's call `call_id`: it waits for an earlier delivery of the
-    /// same call and for a place under [`RunnerConfig::max_concurrent_tools`], and the
-    /// response owed after the results waits for it. Count it with
-    /// [`tool_started`](Self::tool_started) first.
+    /// Runs `dispatch`, the call `call` counts, once its turn has come. The response owed after
+    /// the results waits for it.
+    ///
+    /// A panic around the tool, in a plugin or a result screen, is answered as an error; a
+    /// panic of the tool itself is answered by the dispatch.
     pub(crate) async fn run_dispatch(
         &self,
-        call_id: String,
+        mut call: Dispatched,
+        call_id: &str,
+        name: &str,
         dispatch: impl std::future::Future<Output = Result<()>>,
     ) -> Result<()> {
+        use futures::FutureExt;
+
         // Waited for here and not by the caller, so queueing a call never blocks event intake.
-        let admitted = self.admission.admit(&call_id).await;
-        let dispatched = dispatch.await;
-        drop(admitted);
-        self.follow_up.lock().tool_finished();
+        if !call.admitted().await {
+            tracing::debug!(tool.name = %name, call.id = %call_id, "the run ended before the call started");
+            return Ok(());
+        }
+        let delivered = match std::panic::AssertUnwindSafe(dispatch).catch_unwind().await {
+            Ok(delivered) => delivered,
+            Err(_panic) => {
+                tracing::error!(tool.name = %name, call.id = %call_id, "a realtime tool dispatch panicked");
+                let answer = serde_json::json!({
+                    "error": format!("Tool '{name}' failed: its dispatch panicked")
+                });
+                self.send_tool_result(call_id, answer).await
+            }
+        };
+        call.finish();
         let requested = self.request_follow_up().await;
-        self.dispatches.fetch_sub(1, Ordering::AcqRel);
-        self.dispatch_settled.notify_one();
-        dispatched.and(requested)
+        self.await_unannounced_answer().await;
+        delivered.and(requested)
     }
 
-    /// Counts a call as dispatched, before its future is first polled.
-    pub(crate) fn tool_started(&self) {
-        self.dispatches.fetch_add(1, Ordering::AcqRel);
-        self.follow_up.lock().tool_started();
+    /// While a session update is queued, gives a provider that does not announce its answers
+    /// the time to begin one, after which the caller runs the queue. With an answer under way
+    /// the queue runs when it ends.
+    async fn await_unannounced_answer(&self) {
+        // Both bound first: neither guard may live across the wait.
+        let due = self.dispatches.follow_up.lock().answer_due();
+        let queued = matches!(*self.state.read().await, RunnerState::PendingResumption { .. });
+        if let Some(due) = due.filter(|_| queued) {
+            tokio::time::sleep_until(due).await;
+        }
+    }
+
+    /// Counts a call as dispatched and takes its place in line, before its future is first
+    /// polled. `overlaps` says whether it may run beside other calls.
+    pub(crate) fn dispatch_started(&self, call_id: &str, overlaps: bool) -> Dispatched {
+        self.dispatches.start(call_id, overlaps)
     }
 
     /// Waits until one more dispatch has settled. Returns `false` at once when none is left.
     #[cfg(feature = "integration")]
     pub(crate) async fn dispatch_settled(&self) -> bool {
-        if self.dispatches.load(Ordering::Acquire) == 0 {
-            return false;
-        }
-        self.dispatch_settled.notified().await;
-        true
+        self.dispatches.settled().await
+    }
+
+    /// Whether `event` refuses a response the runner requested and will request again. Asked
+    /// before [`observe_event`](Self::observe_event).
+    pub(crate) fn repeats_request(&self, event: &ServerEvent) -> bool {
+        self.dispatches.follow_up.lock().repeats(event)
     }
 
     /// Requests the response owed after tool results, unless a tool is running, a response is
@@ -1501,12 +1532,9 @@ impl RealtimeRunner {
     /// asks again.
     pub(crate) async fn request_follow_up(&self) -> Result<()> {
         // Bound first: the guard must not live across the await.
-        let request = self.follow_up.lock().take_request();
-        if request
-            && let Ok(session) = self.session_handle().await
-            && session.is_connected()
-        {
-            session.create_response().await?;
+        let request = self.dispatches.follow_up.lock().take_request();
+        if request && let Ok(session) = self.session_handle().await {
+            delivered(session.create_response().await)?;
         }
         Ok(())
     }
@@ -1555,7 +1583,9 @@ impl RealtimeRunner {
     /// then needs the result delivered exactly as `execute_tool_call` would deliver it: the
     /// output is sent now, and the single follow-up `create_response` is deferred until the
     /// dispatching response closes, so several parallel calls produce one response. A result
-    /// that arrives after the session ended is dropped.
+    /// that arrives after the session ended is dropped; one that arrives while
+    /// [recovery](RealtimeRunnerBuilder::recovery) reconnects goes to the session that takes
+    /// over.
     ///
     /// # Example
     ///
@@ -1568,16 +1598,14 @@ impl RealtimeRunner {
             return Ok(());
         }
 
+        // Whether the session still takes it is the session's to say: one that is being
+        // recovered is not connected, and holds the result for the session that takes over.
         if let Ok(session) = self.session_handle().await {
-            if !session.is_connected() {
-                tracing::debug!(
-                    call.id = %call_id,
-                    "the session ended before the tool finished; its result is not sent"
-                );
-                return Ok(());
-            }
-            session.send_tool_output(ToolResponse { call_id: call_id.to_string(), output }).await?;
-            self.follow_up.lock().result_sent(call_id);
+            let response = ToolResponse { call_id: call_id.to_string(), output };
+            let sending = self.dispatches.sending(call_id);
+            let sent = session.send_tool_output(response).await;
+            sending.finish(sent.is_ok());
+            delivered(sent)?;
         }
         Ok(())
     }
@@ -1592,23 +1620,57 @@ impl RealtimeRunner {
     /// |---|---|
     /// | The caller speaks | It continues and its result is sent. The provider's answer to the caller covers it, or one response is requested after that answer |
     /// | [`interrupt`](Self::interrupt) | It continues and its result is sent; the application's next response answers it |
-    /// | The session ends or is [closed](Self::close) | It finishes, within the tool timeout, before `run` returns; its result is not sent |
+    /// | The session ends, is [closed](Self::close), or `run` fails | It finishes, within the tool timeout, before `run` returns; its result is not sent. After a failure a call that has not started does not |
+    /// | It panics | The call is answered with an error and the loop goes on |
+    ///
+    /// Native handlers declare no concurrency flags, so they run beside each other up to the
+    /// bound.
     pub async fn run(&self) -> Result<()> {
-        use futures::stream::{FuturesUnordered, StreamExt};
+        use futures::StreamExt;
 
         // Tool handlers run as futures on this set rather than inline, so reading the next
-        // provider event never waits for a tool. `max_concurrent_tools` bounds how many
-        // are past their permit acquisition at once.
-        let mut running_tools = FuturesUnordered::new();
-        let mut started = false;
+        // provider event never waits for a tool.
+        let mut running_tools = RunningTools::new();
+        let ended = self.process_events(&mut running_tools).await;
+        if ended.is_err() {
+            self.dispatches.turn_away_waiting();
+        }
 
+        // However the loop ended, dispatched tools finish rather than being dropped mid-flight,
+        // where the outcome of their effects would be unknown. A tool ends within its timeout;
+        // a call that waits for something without one, such as an approver, is given up.
+        let mut drained = Ok(());
+        loop {
+            match tokio::time::timeout(self.tool_timeout + DRAIN_GRACE, running_tools.next()).await
+            {
+                Ok(Some(finished)) => drained = drained.and(finished),
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::warn!(
+                        tool.calls = running_tools.len(),
+                        "tool calls did not finish after the session ended; they are dropped"
+                    );
+                    break;
+                }
+            }
+        }
+        ended?;
+        drained?;
+        // Surfaced distinctly: `run` returning `Ok(())` alone cannot be told apart from a
+        // graceful `close`.
+        self.event_handler.on_disconnect().await
+    }
+
+    /// Reads and handles events until the session ends, adding the calls it dispatches to
+    /// `running_tools`.
+    async fn process_events<'a>(&'a self, running_tools: &mut RunningTools<'a>) -> Result<()> {
+        use futures::StreamExt;
+
+        let mut started = false;
         loop {
             let session = match self.current_session().await {
                 Some(session) => session,
-                None if started => {
-                    self.disconnected(running_tools).await?;
-                    break;
-                }
+                None if started => return Ok(()),
                 None => return Err(RealtimeError::connection("Not connected")),
             };
             started = true;
@@ -1621,7 +1683,7 @@ impl RealtimeRunner {
                 tokio::select! {
                     biased;
                     Some(finished) = running_tools.next() => {
-                        tool_delivered(finished)?;
+                        finished?;
                         self.check_resumption_queue().await;
                         continue;
                     }
@@ -1631,15 +1693,22 @@ impl RealtimeRunner {
 
             match event {
                 Some(Ok(event)) => {
+                    let repeats = self.repeats_request(&event);
                     if let Err(error) = self.observe_event(&event).await {
                         self.event_handler.on_error(&error).await?;
                         let _ = self.close().await;
                         return Err(error);
                     }
+                    if repeats {
+                        tracing::debug!("a response is active; the request is repeated after it");
+                        continue;
+                    }
                     if let Some(call) = self.handle_event(event).await? {
-                        self.tool_started();
-                        running_tools.push(self.run_dispatch(call.call_id.clone(), async move {
-                            self.execute_tool_call(&call.call_id, &call.name, &call.arguments).await
+                        let dispatched = self.dispatch_started(&call.call_id, true);
+                        running_tools.push(Box::pin(async move {
+                            let PendingToolCall { call_id, name, arguments } = &call;
+                            let dispatch = self.execute_tool_call(call_id, name, arguments);
+                            self.run_dispatch(dispatched, call_id, name, dispatch).await
                         }));
                     }
                 }
@@ -1653,28 +1722,10 @@ impl RealtimeRunner {
                     {
                         continue;
                     }
-                    self.disconnected(running_tools).await?;
-                    break;
+                    return Ok(());
                 }
             }
         }
-        Ok(())
-    }
-
-    /// Ends the loop on a disconnect. Dispatched tools finish rather than being dropped
-    /// mid-flight, where the outcome of their effects would be unknown.
-    async fn disconnected(
-        &self,
-        mut running_tools: impl futures::Stream<Item = Result<()>> + Unpin,
-    ) -> Result<()> {
-        use futures::StreamExt;
-
-        while let Some(finished) = running_tools.next().await {
-            tool_delivered(finished)?;
-        }
-        // Surfaced distinctly: `run` returning `Ok(())` alone cannot be told apart from a
-        // graceful `close`.
-        self.event_handler.on_disconnect().await
     }
 
     /// Process a single event.
@@ -1695,6 +1746,8 @@ impl RealtimeRunner {
             ServerEvent::SpeechStopped { audio_end_ms, .. } => {
                 self.event_handler.on_speech_stopped(audio_end_ms).await?;
             }
+            // A recovered session is asked for the answer the lost one owed.
+            ServerEvent::SessionCreated { .. } => self.request_follow_up().await?,
             ServerEvent::ResponseDone { .. } => {
                 self.event_handler.on_response_done().await?;
                 // If this response dispatched tool call(s), send the one owed
@@ -1724,7 +1777,7 @@ impl RealtimeRunner {
     /// is active, no tool is running and every result is answered.
     pub(crate) async fn check_resumption_queue(&self) {
         // Bound first: the guard must not live across an await.
-        let settled = self.follow_up.lock().is_settled();
+        let settled = self.dispatches.follow_up.lock().is_settled();
         if !settled {
             return;
         }
@@ -1845,7 +1898,9 @@ impl RealtimeRunner {
                             name: name.to_string(),
                             arguments: args,
                         };
-                        match tokio::time::timeout(self.tool_timeout, handler.execute(&call)).await
+                        let execution = handler.execute(&call);
+                        match crate::dispatch::execute(name, self.tool_timeout, None, execution)
+                            .await
                         {
                             Ok(Ok(value)) => value,
                             Ok(Err(e)) => {
@@ -1870,12 +1925,9 @@ impl RealtimeRunner {
                                     serde_json::json!({ "error": format!("tool '{name}' failed") })
                                 }
                             }
-                            Err(_) => serde_json::json!({
-                                "error": format!(
-                                    "Tool '{name}' timed out after {:?}",
-                                    self.tool_timeout
-                                )
-                            }),
+                            Err(unanswered) => {
+                                serde_json::json!({ "error": unanswered.message })
+                            }
                         }
                     }
                     adk_core::ToolAuthorization::Refuse { reason, .. } => {
@@ -1947,7 +1999,7 @@ impl RealtimeRunner {
     /// While the caller is speaking no request is made: the provider answers the caller with
     /// the results in the conversation.
     pub async fn respond_after_tools(&self) -> Result<()> {
-        self.follow_up.lock().response_done();
+        self.dispatches.follow_up.lock().response_done();
         self.request_follow_up().await
     }
 

@@ -114,7 +114,8 @@ impl VoiceAgent {
         tokio::join!(self.answer(said, sentences_tx), self.speak(sentences_rx));
     }
 
-    /// Runs the agent and passes on its text, one sentence at a time.
+    /// Runs the agent and passes on its text, one sentence at a time. A run that fails says no
+    /// more: what is left of its text is part of a sentence, so it is dropped.
     async fn answer(&self, said: &str, sentences: mpsc::Sender<String>) {
         let started = Instant::now();
         let Conversation { runner, user_id, session_id } = &self.conversation;
@@ -135,7 +136,7 @@ impl VoiceAgent {
                 Ok(event) => event,
                 Err(error) => {
                     tracing::error!(error = %error, "voice agent run failed");
-                    break;
+                    return;
                 }
             };
             // A tool's progress output is not something the agent says.

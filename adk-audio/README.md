@@ -398,7 +398,8 @@ and `vad_speech_ratio`. `pipeline::presets` has `ivr_pipeline(tts, stt, vad, age
 
 `build_voice_agent()` runs the agent once for each thing the caller says, and for each
 `PipelineInput::Text`, and speaks its answer sentence by sentence as it is generated. Thinking
-and tool output are not spoken. A turn that fails is logged, says nothing, and the next one runs.
+and tool output are not spoken. When a turn fails, the failure is logged, no further sentence is
+spoken, and the next turn runs.
 
 | Set | The conversation is kept |
 |-----|--------------------------|

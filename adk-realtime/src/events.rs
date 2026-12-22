@@ -78,8 +78,8 @@ pub enum ClientEvent {
     /// Trigger a response from the model.
     #[serde(rename = "response.create")]
     ResponseCreate {
-        /// Optional response configuration.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        /// Optional response configuration, sent as `response`.
+        #[serde(rename = "response", alias = "config", skip_serializing_if = "Option::is_none")]
         config: Option<Value>,
     },
 

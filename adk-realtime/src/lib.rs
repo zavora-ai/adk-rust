@@ -111,6 +111,7 @@ mod admission;
 pub mod agent;
 pub mod audio;
 pub mod config;
+mod dispatch;
 pub mod error;
 pub mod events;
 mod follow_up;

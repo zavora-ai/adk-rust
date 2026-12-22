@@ -52,12 +52,12 @@
 //! runner.run(session, user_content).await?;
 //! ```
 
-use crate::admission::Admission;
+use crate::admission::{Admission, Place};
 use crate::config::{RealtimeConfig, ToolDefinition, VadConfig, VadMode};
 use crate::events::{ServerEvent, ToolResponse};
 use crate::follow_up::{FollowUp, refuses_a_second_response};
 use crate::metering::{RealtimePricing, RealtimeUsage, ResponseMeter};
-use crate::runner::transport_lost;
+use crate::runner::{DRAIN_GRACE, transport_lost};
 use adk_core::{
     AdkError, AfterAgentCallback, AfterToolCallback, Agent, AgentInteractionMode,
     BeforeAgentCallback, BeforeToolCallback, CallbackContext, Content, Event, EventActions,
@@ -87,10 +87,19 @@ pub type BoxedRealtimeModel = Arc<dyn crate::model::RealtimeModel>;
 /// A tool runs beside the event stream, so audio and transcripts keep arriving while it runs.
 /// Each call takes the same governed steps in the same order as on `LlmAgent`, each result is
 /// recorded and sent under its call ID, and one response is requested once every result is in.
-/// A tool that is running when the run ends — the provider closed the session, another tool
-/// escalated, the model transferred — finishes within
+///
+/// Calls overlap only where every tool allows it ([`adk_core::tool_may_overlap`]), up to
+/// [`max_concurrent_tools`](RealtimeAgentBuilder::max_concurrent_tools); any other call runs
+/// alone, in the order the model made it. A call of a tool that names a
+/// [resource lane](Tool::resource_lane) waits for the lane first. A tool that panics is
+/// answered with an error, and the session goes on.
+///
+/// A tool that is running when the run ends finishes within
 /// [`tool_timeout`](RealtimeAgentBuilder::tool_timeout) and is recorded; its result is not
-/// sent.
+/// sent. That holds however the run ends: the provider closed the session or reported an
+/// error, a guardrail blocked the reply, the budget or the spend ledger refused, another tool
+/// escalated, or the model transferred. An error is yielded after those records. When the run
+/// fails, a call that has not started is recorded as not run.
 pub struct RealtimeAgent {
     name: String,
     description: String,
@@ -389,9 +398,11 @@ impl RealtimeAgentBuilder {
     }
 
     /// Sets how many tool calls may run at once; the default is 4, as on
-    /// [`RunnerConfig`](crate::runner::RunnerConfig). Calls over the bound wait in the order
-    /// the model made them, so `1` runs them one after another. Zero is read as one. Audio
-    /// and transcripts are never held back by a running tool.
+    /// [`RunnerConfig`](crate::runner::RunnerConfig). The bound applies to tools that allow
+    /// it ([`adk_core::tool_may_overlap`]: read-only, concurrency-safe and in no batch); a call
+    /// of any other tool runs alone. Calls wait in the order the model made them, so `1` runs
+    /// all of them one after another. Zero is read as one. Audio and transcripts are never
+    /// held back by a running tool.
     ///
     /// # Example
     ///
@@ -1154,11 +1165,23 @@ impl Agent for RealtimeAgent {
                 policy: &tool_results,
             };
             let mut running_tools = futures::stream::FuturesUnordered::new();
-            let mut follow_up = FollowUp::default();
+            // The calls on that set, by ID and name.
+            let mut unfinished: Vec<(String, String)> = Vec::new();
+            // Calls given up while the run waited for them.
+            let mut given_up = std::collections::VecDeque::<FinishedCall>::new();
+            let mut follow_up = FollowUp::new(!model.answers_on_its_own());
             // Set once the provider is not read any more; the tools already running still finish.
             let mut ending: Option<RunEnd> = None;
-            loop {
+            // An error the provider reported on a session that goes on. A runner drops this
+            // stream at its first error, so the running tools are recorded before it.
+            let mut reported: Option<AdkError> = None;
+            'events: loop {
+                // A failed run starts nothing more.
+                if matches!(ending, Some(RunEnd::Failed(_))) {
+                    admission.turn_away_waiting();
+                }
                 if ending.is_none()
+                    && reported.is_none()
                     && follow_up.take_request()
                     && !model.answers_on_its_own()
                     && let Err(e) = session.create_response().await
@@ -1170,10 +1193,26 @@ impl Agent for RealtimeAgent {
                     ))));
                 }
 
-                let next = if ending.is_some() {
-                    match running_tools.next().await {
-                        Some(finished) => Next::Tool(Box::new(finished)),
-                        None => break,
+                let next = if let Some(call) = given_up.pop_front() {
+                    Next::Tool(Box::new(call))
+                } else if ending.is_some() || reported.is_some() {
+                    let limit = tool_results.timeout + DRAIN_GRACE;
+                    match tokio::time::timeout(limit, running_tools.next()).await {
+                        Ok(Some(finished)) => Next::Tool(Box::new(finished)),
+                        Ok(None) => match reported.take() {
+                            Some(error) => {
+                                yield Err(error);
+                                continue;
+                            }
+                            None => break,
+                        },
+                        // A tool ends within its timeout. What is left waits for something
+                        // without one, such as an approver or a callback.
+                        Err(_) => {
+                            running_tools.clear();
+                            given_up.extend(unfinished.iter().cloned().map(FinishedCall::given_up));
+                            continue;
+                        }
                     }
                 } else if running_tools.is_empty() {
                     Next::Provider(Box::new(session.next_event().await))
@@ -1190,6 +1229,9 @@ impl Agent for RealtimeAgent {
                     Next::Tool(finished) => {
                         let FinishedCall { call_id, name, outcome } = *finished;
                         follow_up.tool_finished();
+                        if let Some(index) = unfinished.iter().position(|(id, _)| *id == call_id) {
+                            unfinished.remove(index);
+                        }
                         let mut outcome = match outcome {
                             Ok(outcome) => outcome,
                             Err(error) => {
@@ -1224,6 +1266,7 @@ impl Agent for RealtimeAgent {
 
                         if stops {
                             closer.close().await;
+                            admission.turn_away_waiting();
                             ending.get_or_insert(RunEnd::Stopped);
                             continue;
                         }
@@ -1239,8 +1282,11 @@ impl Agent for RealtimeAgent {
                             continue;
                         }
                         let response = ToolResponse { call_id: call_id.clone(), output: result };
-                        match session.send_tool_output(response).await {
-                            Ok(()) => follow_up.result_sent(&call_id),
+                        follow_up.sending_result(&call_id);
+                        let sent = session.send_tool_output(response).await;
+                        follow_up.result_sent(&call_id, sent.is_ok());
+                        match sent {
+                            Ok(()) => {}
                             // The event stream reports how the session ended.
                             Err(e) if transport_lost(&e) => tracing::warn!(
                                 error.kind = e.kind(),
@@ -1260,6 +1306,8 @@ impl Agent for RealtimeAgent {
                 match event {
                     Some(Ok(server_event)) => {
                         follow_up.observe(&server_event);
+                        // Every request on this session is the run's own.
+                        let refused = refuses_a_second_response(&server_event);
                         // A transcript streamed without an item id (Gemini Live) is never
                         // completed by the provider: it ends where the model's turn starts or
                         // ends, so it is saved ahead of the model's reply to it.
@@ -1279,7 +1327,6 @@ impl Agent for RealtimeAgent {
                                 yield Ok(user_turn(&invocation_id, text));
                             }
                         }
-                        let refused = refuses_a_second_response(&server_event);
                         match server_event {
                             ServerEvent::InputTranscriptDelta { item_id, delta, .. } => {
                                 match user_transcripts.iter_mut().find(|(id, _)| *id == item_id) {
@@ -1391,9 +1438,8 @@ impl Agent for RealtimeAgent {
                                 if let Some(meter) = &meter
                                     && let Err(e) = meter.begin_response().await
                                 {
-                                    yield Err(AdkError::model(e.to_string()));
                                     closer.close().await;
-                                    return;
+                                    ending = Some(RunEnd::Failed(AdkError::model(e.to_string())));
                                 }
                             }
 
@@ -1410,9 +1456,9 @@ impl Agent for RealtimeAgent {
                                     Ok(text) => text,
                                     Err(error) => {
                                         let _ = session.interrupt().await;
-                                        yield Err(error);
                                         closer.close().await;
-                                        return;
+                                        ending = Some(RunEnd::Failed(error));
+                                        continue;
                                     }
                                 };
                                 let mut text_event = Event::with_id(
@@ -1463,9 +1509,9 @@ impl Agent for RealtimeAgent {
                                     Ok(transcript) => transcript,
                                     Err(error) => {
                                         let _ = session.interrupt().await;
-                                        yield Err(error);
                                         closer.close().await;
-                                        return;
+                                        ending = Some(RunEnd::Failed(error));
+                                        continue;
                                     }
                                 };
                                 let mut transcript_event = Event::with_id(
@@ -1529,8 +1575,11 @@ impl Agent for RealtimeAgent {
                                             "error": "transfer_to_agent needs an `agent_name` argument"
                                         }),
                                     };
-                                    match session.send_tool_output(response).await {
-                                        Ok(()) => follow_up.result_sent(&call_id),
+                                    follow_up.sending_result(&call_id);
+                                    let sent = session.send_tool_output(response).await;
+                                    follow_up.result_sent(&call_id, sent.is_ok());
+                                    match sent {
+                                        Ok(()) => {}
                                         Err(e) if transport_lost(&e) => tracing::warn!(
                                             error.kind = e.kind(),
                                             "a tool result could not be delivered"
@@ -1570,10 +1619,15 @@ impl Agent for RealtimeAgent {
 
                                 // Execute tool through the governed path.
                                 follow_up.tool_started();
+                                let tool = resolved_tools.iter().find(|t| t.name() == name);
+                                // A call no tool takes is only answered, beside any other.
+                                let overlaps =
+                                    tool.is_none_or(|tool| adk_core::tool_may_overlap(tool.as_ref()));
+                                unfinished.push((call_id.clone(), name.clone()));
                                 running_tools.push(run_call(
                                     &ctx,
-                                    resolved_tools.iter().find(|t| t.name() == name),
-                                    &admission,
+                                    tool,
+                                    admission.enter(&call_id, overlaps),
                                     &hooks,
                                     call_id,
                                     name,
@@ -1597,9 +1651,9 @@ impl Agent for RealtimeAgent {
                                             Ok(text) => text,
                                             Err(error) => {
                                                 let _ = session.interrupt().await;
-                                                yield Err(error);
                                                 closer.close().await;
-                                                return;
+                                                ending = Some(RunEnd::Failed(error));
+                                                continue 'events;
                                             }
                                         };
                                         let mut final_event = Event::with_id(
@@ -1633,9 +1687,9 @@ impl Agent for RealtimeAgent {
                                     Some(meter) => match meter.end_response(&response).await {
                                         Ok(usage) => usage,
                                         Err(e) => {
-                                            yield Err(AdkError::model(e.to_string()));
                                             closer.close().await;
-                                            return;
+                                            ending = Some(RunEnd::Failed(AdkError::model(e.to_string())));
+                                            continue;
                                         }
                                     },
                                     None => RealtimeUsage::from_response(&response).map(|usage| {
@@ -1656,14 +1710,14 @@ impl Agent for RealtimeAgent {
                                 tracing::debug!("a response is active; the request is repeated after it");
                             }
 
+                            // Yielded once the running tools are recorded.
                             ServerEvent::Error { error, .. } => {
-                                yield Err(AdkError::model(format!(
+                                reported = Some(AdkError::model(format!(
                                     "Realtime error: {} - {}",
                                     error.code.unwrap_or_default(),
                                     error.message
                                 )));
                             }
-
 
                             _ => {
                                 // Ignore other events
@@ -1931,22 +1985,41 @@ struct FinishedCall {
     outcome: Result<ToolDispatch>,
 }
 
-/// Runs one call beside the event loop, once `admission` lets it. A call to a name no tool
-/// has is answered as not found.
+impl FinishedCall {
+    /// A call the run no longer waits for, which may have taken effect.
+    fn given_up((call_id, name): (String, String)) -> Self {
+        let message = format!("the run ended before the call to '{name}' finished");
+        let outcome = ToolDispatch::answer(
+            adk_core::interrupted_call_response(&message),
+            ToolResultStatus::OutcomeUnknown,
+            None,
+        );
+        Self { call_id, name, outcome: Ok(outcome) }
+    }
+}
+
+/// Runs one call beside the event loop, once its `place` in line lets it. A call to a name no
+/// tool has is answered as not found, and one the run ended before is answered as not run.
 async fn run_call(
     ctx: &Arc<dyn InvocationContext>,
     tool: Option<&Arc<dyn Tool>>,
-    admission: &Admission,
+    place: Place,
     hooks: &DispatchHooks<'_>,
     call_id: String,
     name: String,
     arguments: String,
 ) -> FinishedCall {
     let outcome = match tool {
-        Some(tool) => {
-            let _admitted = admission.admit(&call_id).await;
+        Some(tool) if place.admitted().await => {
             dispatch_tool(ctx, tool, &call_id, &arguments, hooks, None).await
         }
+        Some(_) => Ok(ToolDispatch::answer(
+            serde_json::json!({
+                "error": format!("Tool '{name}' was not run: the run ended before its turn")
+            }),
+            ToolResultStatus::NotRun,
+            None,
+        )),
         None => Ok(ToolDispatch::answer(
             serde_json::json!({ "error": format!("Tool {name} not found") }),
             ToolResultStatus::NotRun,
@@ -2082,7 +2155,8 @@ async fn dispatch_tool(
     let mut status = None;
     let mut cause = None;
     for hook in hooks {
-        match hook.before_tool(cb_ctx.clone()).await {
+        let called = hook.before_tool(cb_ctx.clone());
+        match adk_core::guard_callback("before-tool callback", called).await {
             Ok(Some(content)) => {
                 short_circuit = Some(content_to_tool_result(&content));
                 break;
@@ -2100,7 +2174,8 @@ async fn dispatch_tool(
     }
     if short_circuit.is_none() {
         for callback in before_tool_callbacks {
-            match callback(cb_ctx.clone()).await {
+            let called = callback(cb_ctx.clone());
+            match adk_core::guard_callback("before-tool callback", called).await {
                 Ok(Some(content)) => {
                     short_circuit = Some(content_to_tool_result(&content));
                     break;
@@ -2121,7 +2196,7 @@ async fn dispatch_tool(
     let mut held = None;
     let mut confirmation = None;
     let mut executed = false;
-    // Set when a non-idempotent call timed out, so its effect is unknown.
+    // Set when a non-idempotent call timed out or panicked, so its effect is unknown.
     let mut outcome_unknown = false;
     let mut result = match short_circuit {
         Some(result) => result,
@@ -2165,6 +2240,13 @@ async fn dispatch_tool(
                 adk_core::ToolAuthorization::Execute { args, confirmation: decision } => {
                     confirmation = decision;
                     let effect = tool.effect();
+                    let lane = crate::dispatch::take_lane(
+                        tool.as_ref(),
+                        ctx.resource_lanes(),
+                        ctx.run_config(),
+                        ctx.app_name(),
+                    )
+                    .await?;
                     // A non-idempotent call executes at most once per idempotency key: a
                     // record that exists answers it, and a ledger that cannot be read or
                     // written fails it closed.
@@ -2202,7 +2284,9 @@ async fn dispatch_tool(
                                 tool_ctx.as_ref(),
                                 tool.execute(tool_ctx.clone(), args.clone()),
                             );
-                            match tokio::time::timeout(timeout, execution).await {
+                            let ran =
+                                crate::dispatch::execute(&name, timeout, lane.as_ref(), execution);
+                            match ran.await {
                                 Ok(Ok(value)) => {
                                     if let Some(ledgered) = ledgered {
                                         ledgered.complete(&name, Some(&value), "").await;
@@ -2223,11 +2307,10 @@ async fn dispatch_tool(
                                     cause = Some(e);
                                     response
                                 }
-                                Err(_) => {
-                                    let message =
-                                        format!("Tool '{name}' timed out after {timeout:?}");
-                                    // A timed-out call was dropped mid-flight, as in `LlmAgent`;
-                                    // its begun record stays open, so a replay reports it as
+                                Err(unanswered) => {
+                                    let message = unanswered.message.clone();
+                                    // The call ended mid-flight, as in `LlmAgent`; its begun
+                                    // record stays open, so a replay reports it as
                                     // unknown instead of running it again.
                                     outcome_unknown = effect == adk_core::ToolEffect::NonIdempotent;
                                     status = Some(if outcome_unknown {
@@ -2235,12 +2318,7 @@ async fn dispatch_tool(
                                     } else {
                                         ToolResultStatus::Failed
                                     });
-                                    cause = Some(AdkError::new(
-                                        adk_core::ErrorComponent::Tool,
-                                        adk_core::ErrorCategory::Timeout,
-                                        "tool.timeout",
-                                        message.clone(),
-                                    ));
+                                    cause = Some(unanswered);
                                     if outcome_unknown {
                                         adk_core::record_outcome_unknown(
                                             ctx.run_config(),
@@ -2319,7 +2397,8 @@ async fn dispatch_tool(
         let mut failed: Option<AdkError> = None;
         let mut replaced = false;
         for hook in hooks {
-            match hook.after_tool(cb_ctx.clone()).await {
+            let called = hook.after_tool(cb_ctx.clone());
+            match adk_core::guard_callback("after-tool callback", called).await {
                 Ok(Some(modified)) => {
                     result = content_to_tool_result(&modified);
                     replaced = true;
@@ -2334,7 +2413,8 @@ async fn dispatch_tool(
         }
         if failed.is_none() && !replaced {
             for callback in after_tool_callbacks {
-                match callback(cb_ctx.clone()).await {
+                let called = callback(cb_ctx.clone());
+                match adk_core::guard_callback("after-tool callback", called).await {
                     Ok(Some(modified)) => {
                         result = content_to_tool_result(&modified);
                         replaced = true;
@@ -2522,6 +2602,11 @@ impl ToolContext for RealtimeToolContext {
     /// the standard loop.
     fn run_config(&self) -> Option<&RunConfig> {
         Some(self.parent_ctx.run_config())
+    }
+
+    /// The invocation's lanes, so a delegated agent queues where this call does.
+    fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
+        self.parent_ctx.resource_lanes()
     }
 }
 

@@ -247,8 +247,8 @@ impl AudioPipelineBuilder {
     ///
     /// Each thing the caller says, and each [`PipelineInput::Text`], is one run of the agent
     /// in one conversation. Its text is spoken sentence by sentence as it is generated;
-    /// thinking and tool output are not. A turn that fails is logged and says nothing, and
-    /// the next one runs.
+    /// thinking and tool output are not. When a turn fails, the failure is logged, no further
+    /// sentence is spoken, and the next turn runs.
     ///
     /// Input that arrives during a turn waits for its end, so the caller cannot interrupt the
     /// agent. `adk-realtime` has voice agents that can be interrupted.

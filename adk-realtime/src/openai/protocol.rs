@@ -57,7 +57,8 @@ pub trait OpenAITransportLink: Send + Sync {
             "type": "session.update",
             "session": update_json
         });
-        tracing::info!(payload = %serde_json::to_string_pretty(&event).unwrap_or_default(), "sending session.update to OpenAI");
+        // The payload holds the instructions, which can be private, so it is not logged.
+        tracing::debug!("sending session.update to OpenAI");
         self.send_raw(&event).await
     }
 }

@@ -677,6 +677,12 @@ impl IntegratedRealtimeRunner {
                 }
             };
             match read {
+                // The runner makes this request again by itself, so it is no error to report.
+                Some(Ok(event)) if inner.runner.repeats_request(&event) => {
+                    if let Err(error) = inner.runner.observe_event(&event).await {
+                        return Some(Err(error));
+                    }
+                }
                 Some(event) => break event,
                 // The tools still running are recorded before the stream ends, and a hold one
                 // of them surfaces is returned.
@@ -743,13 +749,18 @@ impl IntegratedRealtimeRunner {
                     let task_inner = Arc::clone(inner);
                     let (call_id, name, arguments) =
                         (call_id.clone(), name.clone(), arguments.clone());
-                    // Counted here, so a `ResponseDone` read before the task first runs
-                    // knows about the call.
-                    task_inner.runner.tool_started();
+                    // Counted here, so a `ResponseDone` read before the task first runs knows
+                    // about the call, and calls run in the model's order whichever task starts
+                    // first. A native handler declares nothing, so it runs alone.
+                    let overlaps = inner
+                        .adk_tools
+                        .get(&name)
+                        .is_some_and(|tool| adk_core::tool_may_overlap(tool.as_ref()));
+                    let call = inner.runner.dispatch_started(&call_id, overlaps);
                     tokio::spawn(async move {
                         let dispatch = task_inner.dispatch_with_policy(&call_id, &name, &arguments);
                         if let Err(e) =
-                            task_inner.runner.run_dispatch(call_id.clone(), dispatch).await
+                            task_inner.runner.run_dispatch(call, &call_id, &name, dispatch).await
                         {
                             tracing::warn!(
                                 tool = %name,
@@ -768,6 +779,13 @@ impl IntegratedRealtimeRunner {
                         "tool dispatch failed (non-fatal)"
                     );
                 }
+            }
+
+            // A recovered session is asked for the answer the lost one owed.
+            if let ServerEvent::SessionCreated { .. } = server_event
+                && let Err(e) = inner.runner.request_follow_up().await
+            {
+                tracing::warn!(error = %e, "post-tool response trigger failed (non-fatal)");
             }
 
             // When the dispatch response finishes, send the single owed follow-up
@@ -851,6 +869,12 @@ impl IntegratedRealtimeRunner {
                 );
                 continue;
             };
+            // A resumed call stands in line with the calls of the live conversation.
+            let mut turn =
+                inner.runner.dispatch_started(&call_id, adk_core::tool_may_overlap(tool.as_ref()));
+            if !turn.admitted().await {
+                continue;
+            }
             let ctx = inner.create_tool_context(&call_id);
             let call =
                 adk_core::GovernedCall::for_tool(tool.as_ref(), call_id.clone(), held.args.clone())
@@ -870,6 +894,7 @@ impl IntegratedRealtimeRunner {
                     .await,
             );
             inner.persist_answer(&call_id, &held.name, &held.args, &outcome).await;
+            turn.finish();
             inner.deliver_resumed_result(&call_id, &held.name, &outcome.result).await?;
             resumed.push(ResumedToolCall { call_id, name: held.name, result: outcome.result });
         }
@@ -1340,6 +1365,14 @@ impl Inner {
                 {
                     return Err(failed(exceeded.into()));
                 }
+                let lane = crate::dispatch::take_lane(
+                    tool.as_ref(),
+                    adk_core::ToolContext::resource_lanes(ctx.as_ref()),
+                    config,
+                    adk_core::ReadonlyContext::app_name(ctx.as_ref()),
+                )
+                .await
+                .map_err(failed)?;
                 let ledgered = match adk_core::begin_ledgered_call(
                     config,
                     ctx.as_ref(),
@@ -1379,9 +1412,10 @@ impl Inner {
                 );
                 let mut status = None;
                 let mut cause = None;
-                // Set when a non-idempotent call timed out, so its effect is unknown.
+                // Set when a non-idempotent call timed out or panicked, so its effect is unknown.
                 let mut outcome_unknown = false;
-                let result = match tokio::time::timeout(timeout, execution).await {
+                let ran = crate::dispatch::execute(tool.name(), timeout, lane.as_ref(), execution);
+                let result = match ran.await {
                     Ok(Ok(value)) => value,
                     Ok(Err(e)) => {
                         if self.runner.records_payloads() {
@@ -1407,22 +1441,17 @@ impl Inner {
                         cause = Some(e);
                         response
                     }
-                    Err(_) => {
-                        let message = format!("Tool '{}' timed out after {timeout:?}", tool.name());
-                        // A timed-out call was dropped mid-flight, as in `LlmAgent`.
+                    Err(unanswered) => {
+                        // The call ended mid-flight, as in `LlmAgent`.
                         outcome_unknown = tool.effect() == adk_core::ToolEffect::NonIdempotent;
                         status = Some(if outcome_unknown {
                             adk_core::ToolResultStatus::OutcomeUnknown
                         } else {
                             adk_core::ToolResultStatus::Failed
                         });
-                        cause = Some(adk_core::AdkError::new(
-                            adk_core::ErrorComponent::Tool,
-                            adk_core::ErrorCategory::Timeout,
-                            "tool.timeout",
-                            message.clone(),
-                        ));
-                        serde_json::json!({ "error": message })
+                        let answer = serde_json::json!({ "error": unanswered.message });
+                        cause = Some(unanswered);
+                        answer
                     }
                 };
                 // A call that ended mid-flight keeps its begun record, so a replay is answered
