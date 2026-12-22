@@ -1135,8 +1135,8 @@ impl Tool for ContainerBashTool {
             Ok(Ok(Ok(output))) => {
                 let (stdout, stderr) = if self.workspace.redacts_bash_output() {
                     (
-                        adk_devtools::redact_secrets(&output.stdout).0,
-                        adk_devtools::redact_secrets(&output.stderr).0,
+                        adk_devtools::redact_command_output(&output.stdout).0,
+                        adk_devtools::redact_command_output(&output.stderr).0,
                     )
                 } else {
                     (output.stdout, output.stderr)

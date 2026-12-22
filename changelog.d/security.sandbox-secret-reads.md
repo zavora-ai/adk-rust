@@ -6,8 +6,8 @@
   `Workspace::allow_bash_reads`.
 - **`bash` output is redacted** (`adk-devtools`, `adk-harness`): values that look like secrets
   become `[redacted: secret-pattern]` before the model, the progress events, the kept output or
-  the session store receive them. `Workspace::redact_bash_output(false)` turns it off, and
-  `redact_secrets` is public.
+  the session store receive them; source code, paths and placeholders stay as they are.
+  `Workspace::redact_bash_output(false)` turns it off, and `redact_command_output` is public.
 - **`grep` skips files with more than one hard link** (`adk-devtools`), as `read_file` refuses
   them, and reports how many as `skipped_hard_linked`. Excluded names also match the letters a
   case-insensitive volume folds to ASCII.

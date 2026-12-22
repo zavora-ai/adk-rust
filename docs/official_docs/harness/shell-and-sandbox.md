@@ -107,8 +107,10 @@ certificates HTTP clients read, stay readable.
 
 Redaction replaces a value with `[redacted: secret-pattern]` before the result, the progress
 events, the kept output and the session store receive it. It recognizes key formats of common
-providers, private-key blocks, bearer tokens, passwords in URLs, and assignments to names such
-as `API_KEY`, `TOKEN` or `PASSWORD`.
+providers, private-key blocks, bearer tokens, passwords in URLs, and assignments to variables
+such as `API_KEY`, `TOKEN` or `PASSWORD`. Paths, placeholders, references to other variables,
+expressions in source code and names that only contain such a word (`SORT_KEY`, `SSH_KEY_PATH`)
+keep their value, so the text a model edits by is the text in the file.
 
 > **Important:** redaction covers a command's output, not the command: a secret the model writes
 > into a command is recorded as written. It matches shapes. A secret without one
