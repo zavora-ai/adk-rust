@@ -1248,6 +1248,7 @@ impl UntilCheckAgent {
         ctx: &Arc<dyn InvocationContext>,
         record: &GoalRecord,
         rubric: &GoalRubric,
+        command: Option<&CommandCheck>,
         final_message: Option<String>,
         audit: Option<&HarnessAudit>,
     ) -> Result<(adk_eval::OutcomeGrade, CheckResult)> {
@@ -1263,14 +1264,26 @@ impl UntilCheckAgent {
         let worker = self.worker.clone().unwrap_or_else(|| ctx.agent_name().to_string());
         let final_message = final_message
             .or_else(|| latest_text(&ctx.session().conversation_history_for_agent(&worker)));
-        let mut deliverable = String::from("Final message of the iteration:\n");
+        let mut deliverable = String::new();
+        if let (Some(check), Some(until)) = (command, &record.spec.until) {
+            deliverable.push_str(&format!(
+                "The check `{until}` exited 0 after the iteration. Its output:\n{}\n\n",
+                match check.output.trim() {
+                    "" => "(none)",
+                    output => tail(output, CHECK_OUTPUT_TAIL),
+                }
+            ));
+        }
+        let message_from = deliverable.len();
+        deliverable.push_str("Final message of the iteration:\n");
         match final_message.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
             Some(text) => deliverable.push_str(tail(text, FINAL_MESSAGE_MAX_BYTES)),
             None => deliverable.push_str("(none)"),
         }
         // The final message is worded anew each time, so it counts as a revision only when it
-        // is the deliverable.
-        let files_from = if rubric.deliverables.is_empty() { 0 } else { deliverable.len() };
+        // is the deliverable. The check's output is not part of what was delivered.
+        let delivered_from =
+            if rubric.deliverables.is_empty() { message_from } else { deliverable.len() };
         for path in &rubric.deliverables {
             deliverable.push_str(&format!("\n\nFile `{path}`:\n"));
             match self.workspace.read_for_review(path).await {
@@ -1333,7 +1346,7 @@ impl UntilCheckAgent {
                 )
                 .await?;
         }
-        let check = CheckResult::graded(&failed, &deliverable[files_from..]);
+        let check = CheckResult::graded(&failed, &deliverable[delivered_from..]);
         Ok((grade, check))
     }
 
@@ -1359,9 +1372,10 @@ impl UntilCheckAgent {
         let (grade, graded) = match record.spec.rubric.clone() {
             Some(rubric) if command_passed => {
                 record.state.evaluations += 1;
-                self.grade(&ctx, &record, &rubric, final_message, audit.as_ref())
-                    .await
-                    .map(|(grade, check)| (Some(grade), Some(check)))?
+                let (grade, check) = self
+                    .grade(&ctx, &record, &rubric, command.as_ref(), final_message, audit.as_ref())
+                    .await?;
+                (Some(grade), Some(check))
             }
             _ => (None, None),
         };

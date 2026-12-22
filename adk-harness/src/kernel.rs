@@ -312,6 +312,9 @@ impl Harness {
     }
 }
 
+/// How far the clock of a run store's database may lag this computer's.
+const STORE_CLOCK_SKEW: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
+
 /// What the harness tells the kernel about the processes it runs (spec 3.2 §7.3, §10 HK3).
 pub(crate) struct HarnessProgress {
     goals: Arc<dyn GoalStore>,
@@ -363,8 +366,12 @@ impl ProgressSource for HarnessProgress {
         if let Some(max) = record.spec.budget.and_then(|budget| budget.max_cost_micro_usd) {
             progress = progress.with_max_cost(max);
         }
+        // A goal that changed after the run ended was resumed or replaced by another run.
+        let moved_on = run.state.is_terminal()
+            && record.state.updated_at > run.updated_at + STORE_CLOCK_SKEW;
         progress = match record.state.status {
             GoalStatus::Running => progress,
+            _ if moved_on => progress,
             GoalStatus::Done => progress.with_outcome(GoalOutcome::Met),
             GoalStatus::Exhausted => progress.with_outcome(GoalOutcome::Exhausted),
             GoalStatus::Cancelled => progress.with_outcome(GoalOutcome::Cancelled),

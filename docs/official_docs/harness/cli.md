@@ -518,9 +518,22 @@ harness goal store, mirrored to the session as `harness:goal`.
 |---|---|
 | A call is held (no terminal and no `--yes`) | The run parks and the command exits `3`. Approve with `adk-rust approvals approve ID`, which prints the `goal … --resume` command; `--resume` continues the run at the held call, which runs once |
 | `--resume` before the call is decided | Nothing runs; the command lists the held call and exits `3` again |
-| The budget runs out | Exit `1`; `--resume --max-iters N`, with `N` above the iterations used, continues the goal |
+| The iterations run out | Exit `1`; `--resume --max-iters N`, with `N` above the iterations used, continues the goal. `--resume` without `--max-iters` keeps the goal's own cap |
+| `--max-cost` or `--max-calls` is reached | Exit `1`, the goal `exhausted`; `--resume` with a higher limit continues it from what it spent |
+| The agent makes the same calls `--loop-limit` times in a row | Exit `1` and the session tightened to read-only ([loop guard](observability.md#loop-guard)); `--resume --mode ask` or `auto` continues the goal |
 | A turn fails, such as on a model error | Exit `1` with the error as the last line; `--resume` continues the goal |
 | Ctrl-C, or the process stops | Exit `130` on Ctrl-C; `--resume` continues the goal in its session, reclaiming the stopped process's run once its 10-second lease lapses |
+
+What a goal may spend is one total over everything that works on it — its iterations, their
+tools and sub-agents, the grading rounds, and every `--resume`:
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--max-iters N` | 8 | Iterations toward the goal |
+| `--max-cost USD` | none | Stops the goal once its model calls have cost this much, such as `0.50`. A model without a known price is refused; use `--max-calls` for one |
+| `--max-calls N` | none | Stops the goal after this many model calls |
+| `--loop-limit N` | 5 | Stops the agent once it makes the same tool calls `N` times in a row; `0` never does |
+| `--home DIR` | the config directory's `adk-rust` | The home the goal is kept in, and whose kernel runs it when one answers there ([goals on the kernel](../kernel/cli.md#adk-rust-goal-on-a-running-kernel)) |
 
 `--resume` continues the latest unfinished goal in this workspace, in its session and with
 its whole conversation. Goals need ask or auto mode. Exit codes: `0` met, `1` budget
@@ -672,7 +685,7 @@ async fn run(model: Arc<dyn adk_core::Llm>) -> adk_core::Result<()> {
 | (none), `chat` | The REPL |
 | `serve [--port P] [--host H]` | The harness behind the server, with the approvals inbox |
 | `up [--port P] [--host H]` | The agent kernel with the harness, its control socket at the home |
-| `goal TEXT --until CMD` | A goal: on the kernel answering at the home, followed until it ends or holds a call, else in this process; `--mode`, `--sandbox`, `--yes`, `--max-iters`, `--session` and `--resume` as for `adk-rust goal`. Exits `1` unmet, `3` held, `130` interrupted |
+| `goal TEXT --until CMD` | A goal: on the kernel answering at the home, followed until it ends or holds a call, else in this process; `--mode`, `--sandbox`, `--yes`, `--max-iters`, `--max-cost`, `--max-calls`, `--session` and `--resume` as for `adk-rust goal`. Exits `1` unmet, `3` held, `130` interrupted |
 
 | Builder | Effect on `up` and `goal` |
 |---|---|

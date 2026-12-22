@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use adk_cli::console::{ConsoleInput, ConsoleIo};
+use adk_cli::harness::KernelSettings;
 use adk_core::{ApprovalAction, ApprovalState, ErrorCategory, Event, Part, RunState};
 use adk_harness::escape_control;
 use adk_kernel::control::ControlClient;
@@ -19,7 +20,7 @@ use adk_kernel::control::api::{
 use adk_kernel::proc::baselines::BaselineSnapshot;
 use adk_kernel::proc::{Direction, Phrasing};
 use adk_kernel::{
-    AgendaItem, AgendaState, AgendaStateKind, EventRecord, KernelEvent, PartitionId, Process,
+    AgendaItem, AgendaState, AgendaStateKind, EventRecord, GoalOutcome, KernelEvent, PartitionId, Process,
     ProcessKind, QueueClass, Suspension, WakeSet,
 };
 use anyhow::{Context, Result, bail};
@@ -41,11 +42,14 @@ const FOLLOW_INTERVAL: Duration = Duration::from_millis(300);
 /// How long `events` without `--follow` waits for one more held event.
 const EVENTS_IDLE: Duration = Duration::from_secs(1);
 
-/// The kernel home commands reach by default: where `adk-rust up` keeps its socket.
+/// The kernel home commands reach by default, as `adk-rust up` chooses it: `[kernel] home` in
+/// the user config, else the config directory's adk-rust.
 fn default_home() -> Result<PathBuf> {
-    Ok(dirs::config_dir()
+    let config = dirs::config_dir()
         .context("could not determine the config directory; pass --home or --server")?
-        .join("adk-rust"))
+        .join("adk-rust");
+    let named = KernelSettings::user_home(Some(&config.join("harness.toml")))?;
+    Ok(named.unwrap_or(config))
 }
 
 /// A client of the kernel `target` names: its HTTP control plane with `--server`, else the
@@ -73,17 +77,30 @@ pub async fn client(target: &KernelTarget) -> Result<ControlClient> {
     }
 }
 
-/// The kernel running at the default home, if one answers: `adk-rust` with no subcommand
-/// and `adk-rust goal` use it (spec 3.2 §7.11, §8.1).
-pub async fn local(home: Option<&Path>) -> Result<Option<ControlClient>> {
+/// A kernel answering on this computer.
+pub struct LocalKernel {
+    /// Where it keeps its socket and `harness.db`.
+    pub home: PathBuf,
+    /// Its control plane.
+    pub client: ControlClient,
+}
+
+/// The kernel running at `home`, else at the default home, if one answers: `adk-rust` with no
+/// subcommand and `adk-rust goal` use it (spec 3.2 §7.11, §8.1).
+pub async fn local(home: Option<&Path>) -> Result<Option<LocalKernel>> {
     let home = match home {
         Some(home) => home.to_path_buf(),
         None => match default_home() {
             Ok(home) => home,
-            Err(_) => return Ok(None),
+            // Only `adk-rust up` stops on an error in the user config (spec 3.3 §10 H1).
+            Err(error) => {
+                tracing::warn!(error = %error, "no kernel home to look in; going on without a kernel");
+                return Ok(None);
+            }
         },
     };
-    Ok(ControlClient::connect_local(&home).await?)
+    let client = ControlClient::connect_local(&home).await?;
+    Ok(client.map(|client| LocalKernel { home, client }))
 }
 
 /// `adk-rust ps`.
@@ -1179,7 +1196,7 @@ fn row(process: &Process) -> String {
     format!(
         "{:<36}  {:<9}  {:<13}  {:<11}  {:>7}  {:>9}  {:>9}  {}",
         process.meta.pid,
-        state_name(process.run.state),
+        shown_state(process),
         process.meta.kind.to_string(),
         process.meta.queue.as_str(),
         age(view.age),
@@ -1187,6 +1204,19 @@ fn row(process: &Process) -> String {
         format!("{}/{}", view.model_calls, view.tool_calls),
         note(process)
     )
+}
+
+/// The state `ps` shows: a finished goal's own, since the run of a goal that used up its
+/// iterations completes like the run of one whose check passed.
+fn shown_state(process: &Process) -> String {
+    match process.view.goal.as_ref().and_then(|goal| goal.outcome) {
+        Some(outcome @ (GoalOutcome::Exhausted | GoalOutcome::Cancelled))
+            if process.run.state.is_terminal() =>
+        {
+            outcome.to_string()
+        }
+        _ => state_name(process.run.state),
+    }
 }
 
 /// What `ps` says about a process beyond its columns: suspension, sleep, goal, loop guard.
@@ -1466,6 +1496,38 @@ mod tests {
         assert!(shown.starts_with("run-1"), "{shown}");
         assert!(shown.contains("suspended: freeze · goal 3/10, check exit 1"), "{shown}");
         assert!(shown.contains("background"), "{shown}");
+    }
+
+    #[test]
+    fn a_finished_goal_shows_its_own_state() {
+        let shown = |state: RunState, outcome: Option<GoalOutcome>| {
+            let new = adk_core::NewRun::new(
+                "background",
+                "adk-rust",
+                "ana",
+                "harness.goal",
+                serde_json::json!({}),
+            );
+            let mut run = adk_core::RunRecord::queued("run-1", new, Utc::now());
+            run.state = state;
+            let meta = adk_kernel::ProcessMeta::new(
+                "run-1",
+                adk_kernel::QueueClass::Background,
+                adk_kernel::ProcessKind::Goal,
+            );
+            let mut goal = adk_kernel::GoalProgress::new(8, 8).with_last_check(1, "1 failed");
+            goal.outcome = outcome;
+            let mut view = adk_kernel::ProcessView::default();
+            view.goal = Some(goal);
+            let row = row(&Process::new(run, meta).with_view(view));
+            row.split_whitespace().nth(1).unwrap().to_string()
+        };
+        assert_eq!(shown(RunState::Completed, Some(GoalOutcome::Exhausted)), "exhausted");
+        assert_eq!(shown(RunState::Completed, Some(GoalOutcome::Met)), "completed");
+        // Its own budget stopped it, which fails the run.
+        assert_eq!(shown(RunState::Failed, Some(GoalOutcome::Exhausted)), "exhausted");
+        assert_eq!(shown(RunState::Failed, None), "failed");
+        assert_eq!(shown(RunState::Running, None), "running");
     }
 
     /// LIVE on Anthropic `claude-haiku-5-5`: a kernel agent woken by a jittered cron tick, then

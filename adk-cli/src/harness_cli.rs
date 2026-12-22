@@ -1269,7 +1269,9 @@ pub struct GoalArgs {
     /// The kernel answering at the home, which runs a goal that is not resumed.
     #[cfg(feature = "persist")]
     pub kernel: Option<adk_kernel::control::ControlClient>,
-    pub max_iters: u32,
+    /// `--max-iters`: a new goal takes [`DEFAULT_GOAL_ITERATIONS`] without it, a resumed one
+    /// keeps its own cap.
+    pub max_iters: Option<u32>,
     /// How long one run of the check may take (`--check-timeout`).
     pub check_timeout: std::time::Duration,
     pub state: Option<String>,
@@ -1353,7 +1355,7 @@ pub async fn goal(
     let outcome = if goal.resume && (resumed.is_some() || setup.args.session.is_some()) {
         let session = resumed.as_deref().or(setup.args.session.as_deref()).unwrap_or_default();
         println!("resuming goal in session {session}");
-        launcher.resume_goal_with(Some(goal.max_iters), goal.limits.budget()).await?
+        launcher.resume_goal_with(goal.max_iters, goal.limits.budget()).await?
     } else {
         if goal.resume {
             println!("no unfinished goal in this workspace; starting fresh.");
@@ -1469,7 +1471,7 @@ fn goal_spec(goal: &GoalArgs, workspace: &Path) -> Result<GoalSpec> {
         );
     }
     let mut spec = GoalSpec::new(goal.goal.clone())
-        .with_max_iterations(goal.max_iters)
+        .with_max_iterations(goal.max_iters.unwrap_or(DEFAULT_GOAL_ITERATIONS))
         .with_check_timeout(goal.check_timeout);
     if let Some(until) = &goal.until {
         spec = spec.with_until(until.clone());

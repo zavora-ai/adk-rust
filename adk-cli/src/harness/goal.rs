@@ -11,7 +11,7 @@ use adk_core::{
     RunState,
 };
 use adk_harness::{
-    GOAL_QUEUE, GOAL_STATE_KEY, GOAL_TARGET, GoalRubric, GoalSpec, GoalState, GoalStatus,
+    DEFAULT_GOAL_ITERATIONS, GOAL_QUEUE, GOAL_STATE_KEY, GOAL_TARGET, GoalRubric, GoalSpec, GoalState, GoalStatus,
     HarnessMode, IsolationStatus,
 };
 use adk_kernel::control::ControlClient;
@@ -303,9 +303,10 @@ pub(super) struct GoalCommand {
     rubric: RubricArgs,
     #[command(flatten)]
     limits: GoalLimitArgs,
-    /// Iterations toward the goal before it counts as exhausted
-    #[arg(long, default_value_t = 8)]
-    max_iters: u32,
+    /// Iterations toward the goal before it counts as exhausted: 8 for a new goal; with
+    /// --resume, the goal keeps its own unless this sets another
+    #[arg(long, value_name = "N")]
+    max_iters: Option<u32>,
     /// Seconds one run of the check may take before it counts as failed
     #[arg(long, value_name = "SECS", default_value_t = 600)]
     check_timeout: u64,
@@ -382,7 +383,7 @@ impl HarnessLauncher {
                     ));
                 }
                 let mut spec = GoalSpec::new(goal.clone())
-                    .with_max_iterations(command.max_iters)
+                    .with_max_iterations(command.max_iters.unwrap_or(DEFAULT_GOAL_ITERATIONS))
                     .with_check_timeout(Duration::from_secs(command.check_timeout));
                 if let Some(until) = &command.until {
                     spec = spec.with_until(until.clone());
@@ -428,7 +429,7 @@ impl HarnessLauncher {
                     "resuming the goal in session {}\n",
                     terminal_safe(self.session_id.as_deref().unwrap_or_default())
                 ));
-                self.resume_goal_with(Some(command.max_iters), command.limits.budget()).await?
+                self.resume_goal_with(command.max_iters, command.limits.budget()).await?
             }
         };
         let state = self.goal().await?;
@@ -683,9 +684,10 @@ impl HarnessLauncher {
     ///
     /// `max_iterations` replaces the goal's cap; an exhausted goal runs again when the new
     /// cap is above the iterations it used, and one stopped by its budget once
-    /// [`resume_goal_with`](Self::resume_goal_with) raises the budget. A durable run parked on held calls is woken
-    /// once every one of them is decided, for example with `adk-rust approvals approve`;
-    /// while one is undecided nothing runs and the calls are returned in
+    /// [`resume_goal_with`](Self::resume_goal_with) raises the budget. `None` keeps the cap the
+    /// goal has. A durable run parked on held calls is woken once every one of them is
+    /// decided, for example with `adk-rust approvals approve`; while one is undecided nothing
+    /// runs and the calls are returned in
     /// [`TurnOutcome::held`]. A run a stopped process left is reclaimed when its lease
     /// lapses, and a running goal without a run gets a new one.
     ///

@@ -1,6 +1,7 @@
 //! Live evaluation against Anthropic: a real `LlmAgent` on `claude-haiku-5-5`, judged by the
-//! same model — repeated eval runs under one budget for the agent's and the judge's calls, and
-//! online evaluation of sampled `Runner` traffic under the evaluator's own budget.
+//! same model — repeated eval runs under one budget for the agent's and the judge's calls,
+//! online evaluation of sampled `Runner` traffic under the evaluator's own budget, and rubric
+//! grading that answers every criterion.
 //!
 //! The tests are ignored by default. Run them with `ANTHROPIC_API_KEY` set:
 //!
@@ -9,11 +10,13 @@
 //! ```
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use adk_agent::LlmAgentBuilder;
 use adk_core::{
-    Agent, Content, GovernanceControl, InMemorySpendLedger, Llm, RunBudget, RunConfig, SessionId,
-    SpendKey, SpendLedger, SpendLimits, SpendPeriod, Tool, ToolContext, UserId,
+    Agent, Content, GovernanceControl, InMemorySpendLedger, Llm, LlmRequest, LlmResponseStream,
+    RunBudget, RunConfig, SchemaAdapter, SessionId, SpendKey, SpendLedger, SpendLimits,
+    SpendPeriod, Tool, ToolContext, UserId, usd_to_micro_usd,
 };
 use adk_eval::online::{
     JsonlOnlineEvalStore, ONLINE_EVAL_AGENT_NAME, OnlineEvalConfig, OnlineEvalQuery,
@@ -22,7 +25,7 @@ use adk_eval::online::{
 use adk_eval::schema::{ContentData, IntermediateData};
 use adk_eval::{
     ConversationScorerConfig, EvalCase, EvaluationConfig, EvaluationCriteria, Evaluator,
-    JUDGE_AGENT_NAME, MultiRunConfig, Rubric, TestFile, ToolUse, Turn,
+    JUDGE_AGENT_NAME, MultiRunConfig, OutcomeGrader, Rubric, RubricConfig, TestFile, ToolUse, Turn,
 };
 use adk_plugin::PluginManager;
 use adk_runner::Runner;
@@ -317,4 +320,78 @@ async fn sampled_live_traffic_is_judged_online_by_a_live_judge() {
     println!("jsonl lines: {}", std::fs::read_to_string(&records_path).unwrap().lines().count());
     assert!(spent > 0);
     online.shutdown().await;
+}
+
+/// Counts the requests a grader sends and what they cost.
+struct Counted {
+    model: Arc<dyn Llm>,
+    requests: AtomicU64,
+    micro_usd: Arc<AtomicU64>,
+}
+
+#[async_trait]
+impl Llm for Counted {
+    fn name(&self) -> &str {
+        self.model.name()
+    }
+
+    fn schema_adapter(&self) -> &dyn SchemaAdapter {
+        self.model.schema_adapter()
+    }
+
+    async fn generate_content(
+        &self,
+        request: LlmRequest,
+        stream: bool,
+    ) -> adk_core::Result<LlmResponseStream> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        let spent = Arc::clone(&self.micro_usd);
+        let replies = self.model.generate_content(request, stream).await?;
+        Ok(Box::pin(replies.inspect(move |reply| {
+            let cost = reply.as_ref().ok().and_then(|reply| reply.usage_metadata.as_ref()?.cost);
+            spent.fetch_add(cost.and_then(usd_to_micro_usd).unwrap_or(0), Ordering::SeqCst);
+        })))
+    }
+}
+
+/// A rubric of three criteria, two of which one deliverable meets, graded over and over: the
+/// first reply gives a verdict on every criterion, so no grade fails a criterion for want of
+/// one or costs a second request.
+#[tokio::test]
+#[ignore = "calls the Anthropic API; needs ANTHROPIC_API_KEY"]
+async fn a_live_grader_answers_every_criterion() {
+    const GRADES: u64 = 18;
+    let model = Arc::new(Counted {
+        model: model(),
+        requests: AtomicU64::new(0),
+        micro_usd: Arc::default(),
+    });
+    let grader = OutcomeGrader::new(model.clone());
+    let rubric = RubricConfig::from_criteria([
+        "Names the product, Ferris Notes",
+        "States the monthly price",
+        "Is at most 60 words long",
+    ]);
+    let blurb = "Ferris Notes keeps every note in sync across your laptop and phone, even \
+                 offline. Write in plain Markdown, search it instantly, and share a page with \
+                 one link.";
+    let (mut incomplete, mut wrong) = (0, 0);
+    for _ in 0..GRADES {
+        let grade = grader
+            .grade("Write the launch blurb for Ferris Notes", blurb, &rubric)
+            .await
+            .expect("the grader answers");
+        let passed: Vec<bool> = grade.criteria.iter().map(|criterion| criterion.passed).collect();
+        incomplete += u64::from(
+            grade.criteria.iter().any(|criterion| criterion.feedback.contains("gave no verdict")),
+        );
+        wrong += u64::from(passed != [true, false, true]);
+    }
+    let requests = model.requests.load(Ordering::SeqCst);
+    println!(
+        "{GRADES} grades on {MODEL}: {incomplete} lacked a verdict, {wrong} wrong, {requests} \
+         requests, {} micro-USD",
+        model.micro_usd.load(Ordering::SeqCst)
+    );
+    assert_eq!((incomplete, wrong, requests), (0, 0, GRADES));
 }

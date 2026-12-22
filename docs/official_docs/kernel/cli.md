@@ -91,6 +91,8 @@ succeeds only when control commands reach the kernel too.
 | `--bind HOST:PORT` | `[kernel] bind`, else `127.0.0.1:8080` | Anything but loopback needs `--auth-token` (K-I18) |
 | `--auth-token T` | `$ADK_SERVE_TOKEN` | Bearer token HTTP callers present |
 | `--store URL` | `harness.db` | `postgres://…` or `redis://…`: every store, the kernel's included, shared by replicas |
+| `--max-cost USD`, `--max-calls N` | none | What one run — a turn, a goal, scheduled work — may spend; approvals and restarts continue the count ([run budgets](../core/runner.md#budgets-of-durable-runs)) |
+| `--loop-limit N` | 5 | Stops an agent that makes the same tool calls `N` times in a row; `0` never does ([loop guard](../harness/observability.md#loop-guard)) |
 | `--no-memory`, `--no-consolidation` | memory and the tick on | Long-term memory stays on under `up`; the consolidation tick runs in ask and auto mode ([Long-term memory](../harness/memory.md#consolidation)) |
 | `--install` | — | Installs the kernel as a service with the other flags, as you; refuses `--api-key`, `--auth-token`, a non-loopback `--bind` and a `--store` URL with a password ([service installation](service.md)) |
 | `--print` | — | With `--install`: prints the service definition instead of installing it |
@@ -317,6 +319,7 @@ PID                                   STATE      KIND           QUEUE           
 
 | Column | Source |
 |---|---|
+| `STATE` | The run's state; a finished goal's own state when it did not meet its checks: `exhausted` or `cancelled`. `--state` filters by the run's |
 | `AGE` | Since the last state change: a sleeper's time asleep, a parked run's wait |
 | `TODAY` | Spend today (UTC) from the spend ledger |
 | `CALLS` | Model calls / tool calls |
@@ -327,12 +330,14 @@ current rate) and lists only unfinished processes, highest burn first.
 
 ## `adk-rust goal` on a running kernel
 
-With a kernel running at the default home over `harness.db`, `goal` writes the goal to the
+With a kernel running at `--home` — by default `[kernel] home` in your user config, else
+`<config dir>/adk-rust` — over the `harness.db` there, `goal` writes the goal to the
 session and enqueues it on the kernel's `background` queue instead of running a worker of its
 own, then follows it. The goal runs as you, authenticated as a goal in this process is, so
 the session's `--mode` and your standing rules apply on the kernel: in Auto a call the mode
 allows runs without asking. Commands run in the kernel's shell, under the sandbox `up` was
-started with. The banner states the mode the goal runs in:
+started with. The kernel's model runs the goal, so this command needs no provider, and
+`up --loop-limit` applies in place of the goal's. The banner states the mode the goal runs in:
 
 ```text
 $ adk-rust goal "add factorial with a test" --until "python3 -m unittest -q" --mode auto --yes
@@ -355,7 +360,8 @@ listed as decided by `model:<model id>`, and only a call the model escalates wai
 | A call waits for a decision and no terminal answered it | `3`; the goal waits on the kernel |
 | Ctrl-C | `0`; the goal keeps running on the kernel |
 
-`--resume` and `--ephemeral` run the goal in this process, as without a kernel.
+`--resume` and `--ephemeral` run the goal in this process, as without a kernel. To resume a
+goal of a kernel that is stopped, name its home: `goal … --resume --home DIR`.
 
 ## `adk-rust agenda`
 

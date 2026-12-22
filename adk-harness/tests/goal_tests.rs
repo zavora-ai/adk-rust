@@ -6,7 +6,8 @@ use crate::common;
 
 use std::time::Duration;
 
-use adk_harness::{GOAL_STATE_KEY, GoalRubric, GoalSpec, GoalStatus, HarnessMode};
+use adk_core::RunBudget;
+use adk_harness::{GOAL_STATE_KEY, GoalRubric, GoalSpec, GoalState, GoalStatus, HarnessMode};
 use adk_model::ScriptedResponse;
 use common::*;
 use serde_json::{Value, json};
@@ -223,6 +224,25 @@ async fn with_until_the_grader_runs_only_once_the_command_passes() {
     assert_eq!(f.records("harness.bash.begin").len(), 2);
     assert_eq!(f.records("harness.goal.grade").len(), 1, "no grading while the command fails");
     assert_eq!(f.model.remaining(), 0);
+    // The grader is told what the command found.
+    let asked = serde_json::to_string(&f.model.requests().last().unwrap().contents).unwrap();
+    assert!(asked.contains("The check `test -f done.txt` exited 0"), "{asked}");
+}
+
+/// A reply that leaves verdicts out is asked for once more within the same grading round.
+#[tokio::test]
+async fn an_incomplete_grade_does_not_use_up_a_grading_round() {
+    let script = vec![
+        write("blurb.md"),
+        text("first draft"),
+        text(r#"{"criteria": [{"id": 1, "passed": true, "feedback": "met"}], "summary": "ok"}"#),
+        grade(&[true, true]),
+    ];
+    let f = fixture(script, |b| b.mode(HarnessMode::Auto).without_default_members()).await;
+    run_goal(&f, graded_goal(blurb_rubric().with_max_evaluations(1))).await;
+    let state = f.harness.goal(&f.user, &f.session).await.unwrap().unwrap();
+    assert_eq!((state.status, state.iteration, state.evaluations), (GoalStatus::Done, 1, 1));
+    assert_eq!(f.model.remaining(), 0);
 }
 
 #[tokio::test]
@@ -242,6 +262,91 @@ async fn the_graders_call_counts_against_the_run_budget() {
     assert_eq!(f.model.requests().len(), 2, "the refused grading call never reached the model");
     assert_eq!(f.model.remaining(), 1);
     assert!(f.records("harness.goal.grade").is_empty());
+}
+
+async fn state_of(f: &Fixture) -> GoalState {
+    f.harness.goal(&f.user, &f.session).await.unwrap().unwrap()
+}
+
+/// Runs `stream` to its end and returns the error it stops with.
+async fn stopped(stream: adk_core::EventStream) -> adk_core::AdkError {
+    let results: Vec<_> = futures::StreamExt::collect(stream).await;
+    results.into_iter().find_map(Result::err).expect("the run stops with an error")
+}
+
+/// A goal's own budget is one total over its iterations, on either engine: the goal ends
+/// `Exhausted` with the limit that stopped it, and goes on from what it spent once the limit
+/// is raised.
+#[cfg(feature = "graph")]
+#[tokio::test]
+async fn a_goals_budget_is_one_total_over_everything_that_works_on_it() {
+    for engine in [adk_harness::GoalEngine::Loop, adk_harness::GoalEngine::Graph] {
+        let script = vec![
+            write("a.txt"),
+            text("first"),
+            write("b.txt"),
+            text("second"),
+            write("done.txt"),
+            text("done"),
+        ];
+        let f = fixture(script, |b| {
+            b.mode(HarnessMode::Auto).without_default_members().goal_engine(engine)
+        })
+        .await;
+        let spec = goal(8).with_budget(RunBudget::new().max_model_calls(3));
+        let error = stopped(f.harness.start_goal(&f.user, &f.session, spec).await.unwrap()).await;
+        assert_eq!(error.category, adk_core::ErrorCategory::ResourceExhausted, "{error}");
+        assert_eq!(f.model.requests().len(), 3, "{engine:?}: the fourth call is refused");
+        let state = state_of(&f).await;
+        assert_eq!((state.status, state.iteration), (GoalStatus::Exhausted, 1), "{engine:?}");
+        assert_eq!(state.spent.as_ref().map(|spent| spent.model_calls), Some(3), "{engine:?}");
+        let outcome = state.outcome().unwrap();
+        assert!(outcome.contains("3 of 3 model calls used"), "{outcome}");
+
+        // Two more calls in total: the goal does not start counting again.
+        let goals = f.harness.agent().runtime().goal_store().clone();
+        let (user, session) = (f.user.as_ref(), f.session.as_ref());
+        let mut record = goals.get(APP, user, session).await.unwrap().unwrap();
+        record.spec.budget = Some(RunBudget::new().max_model_calls(5));
+        record.state.status = GoalStatus::Running;
+        record.state.stopped_by = None;
+        goals.set(APP, user, session, record).await.unwrap();
+        stopped(f.harness.resume(&f.user, &f.session).await.unwrap()).await;
+        assert_eq!(f.model.requests().len(), 5, "{engine:?}");
+        assert_eq!(state_of(&f).await.status, GoalStatus::Exhausted, "{engine:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_graders_call_counts_against_the_goals_budget() {
+    let script = vec![write("blurb.md"), text("first draft"), grade(&[true, true])];
+    let f = fixture(script, |b| b.mode(HarnessMode::Auto).without_default_members()).await;
+    let spec = graded_goal(blurb_rubric()).with_budget(RunBudget::new().max_model_calls(2));
+    stopped(f.harness.start_goal(&f.user, &f.session, spec).await.unwrap()).await;
+    assert_eq!(f.model.requests().len(), 2, "the refused grading call never reached the model");
+    let state = state_of(&f).await;
+    assert_eq!(state.status, GoalStatus::Exhausted);
+    assert!(state.stopped_by.is_some(), "{state:?}");
+}
+
+/// A limit of the run's own, not the goal's, stops the run and leaves the goal to resume.
+#[tokio::test]
+async fn a_runs_own_budget_does_not_exhaust_the_goal() {
+    let script = vec![write("a.txt"), text("first"), write("done.txt"), text("done")];
+    let f = fixture(script, |b| {
+        b.mode(HarnessMode::Auto)
+            .without_default_members()
+            .budget(RunBudget::new().max_model_calls(2))
+    })
+    .await;
+    let spec = goal(8).with_budget(RunBudget::new().max_model_calls(20));
+    stopped(f.harness.start_goal(&f.user, &f.session, spec).await.unwrap()).await;
+    let state = state_of(&f).await;
+    assert_eq!((state.status, state.stopped_by), (GoalStatus::Running, None));
+    collect(f.harness.resume(&f.user, &f.session).await.unwrap()).await;
+    let state = state_of(&f).await;
+    assert_eq!(state.status, GoalStatus::Done);
+    assert_eq!(state.spent.map(|spent| spent.model_calls), Some(4));
 }
 
 #[tokio::test]

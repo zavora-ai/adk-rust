@@ -473,9 +473,10 @@ pub enum Commands {
         #[arg(short, long, default_value = ".")]
         dir: String,
 
-        /// Maximum number of plan→act→verify iterations (budget).
-        #[arg(long, default_value_t = 8)]
-        max_iters: u32,
+        /// Maximum number of plan→act→verify iterations (budget): 8 for a new goal; with
+        /// --resume, the goal keeps its own unless this sets another
+        #[arg(long, value_name = "N")]
+        max_iters: Option<u32>,
 
         /// Seconds one run of the `--until` check may take before it counts as failed
         #[cfg(feature = "harness")]

@@ -196,12 +196,13 @@ goal waits on the kernel: close the terminal, or the laptop lid, and nothing is 
 | `--mode ask\|auto` | The session's mode; the template's default is `auto` |
 | `--sandbox` | Refuses to run unless `bash` is in the OS sandbox; the template's `.adk/harness.toml` turns it on |
 | `--yes` | Approves every call that reaches the prompt, through the inbox while this terminal follows; never an unsandboxed retry without `--allow-unsandboxed` |
-| `--max-iters N` | Turns toward the goal before it counts as exhausted (default 8) |
+| `--max-iters N` | Turns toward the goal before it counts as exhausted (default 8; with `--resume`, the goal's own) |
+| `--max-cost USD`, `--max-calls N` | What the goal may spend in total, over its turns, its grading and every `--resume` |
 | `--rubric FILE`, `--rubric-from-goal` | The criteria a separate grader checks each iteration against; the template's `[goal]` table names `rubric.md` |
 | `--deliverable PATH`, `--max-evaluations N`, `--rubric-hidden` | The files the grader reads, its grading rounds (default 3, at most 20), and criteria shown to the grader only |
 | `--resume [--session ID]` | Continues the latest unfinished goal, or the one in `ID` |
 
-The same flags work on `adk-rust goal`, the built-in coding agent: `adk-rust goal "…" --until
+`adk-rust goal`, the built-in coding agent, takes the same flags, and `--loop-limit` and `--home`: `adk-rust goal "…" --until
 "…" --mode auto --sandbox` runs it unattended in any repository.
 
 > **Note:** under Seatbelt on macOS, `auto` runs every sandboxed command without asking. Under
@@ -347,7 +348,8 @@ A webhook wakes the agent the same way: a `Trigger` on `Wake::Webhook { hook }` 
 | Limit | Set in | What happens |
 |---|---|---|
 | Per run | `HarnessAgentBuilder::budget(RunBudget::new().max_model_calls(40).max_cost_usd(0.50))` | Once a limit is reached the run makes no further model call and ends `ResourceExhausted` with a `budget.*` code. The limit is the run's across every approval, freeze and crash; time spent parked is not counted ([run budgets](../core/runner.md#budgets-of-durable-runs)) |
-| Per day | `Quotas::new().with_daily_spend_cap(2_000_000)` (micro-USD) | A background or scheduled process sleeps with the label `kernel.admission: budget` until the next UTC day ([scheduling](../kernel/scheduling.md)) |
+| Per goal | `goal --max-cost 0.50 --max-calls 60`, or `GoalSpec::with_budget(..)` | The goal ends `exhausted`; `--resume` with a higher limit continues it from what it spent |
+| Per day | `Quotas::new().with_daily_spend_cap(2_000_000)` (micro-USD) | A background or scheduled process does not start, and a running one parks at its next model call, with the label `kernel.admission: budget` until the next UTC day ([scheduling](../kernel/scheduling.md)) |
 | Everything, now | `adk-rust freeze --home .adk --reason "…"` | Every process parks at its next checkpoint and nothing new starts, on every replica, until `adk-rust unfreeze --home .adk` |
 
 ```bash

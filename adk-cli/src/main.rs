@@ -146,9 +146,9 @@ async fn run() -> Result<()> {
             if !in_process
                 && !harness.ephemeral
                 && !harness.continue_session
-                && let Some(client) = kernel_cli::local(None).await?
+                && let Some(kernel) = kernel_cli::local(None).await?
             {
-                return kernel_cli::repl(client, harness.session.clone()).await;
+                return kernel_cli::repl(kernel.client, harness.session.clone()).await;
             }
             let model = resolve_model(&options).await?;
             #[cfg(feature = "voice")]
@@ -226,10 +226,16 @@ async fn run() -> Result<()> {
             // A goal queued on a running kernel runs on the kernel's model, so none is set up
             // here for it (spec 3.2 §8.1).
             #[cfg(feature = "persist")]
-            let kernel = if resume || harness.ephemeral {
+            let running = if harness.ephemeral {
                 None
             } else {
                 kernel_cli::local(home.as_deref()).await?
+            };
+            #[cfg(feature = "persist")]
+            let (home, kernel) = match running {
+                // The goal is kept in the kernel's harness.db, where --resume finds it too.
+                Some(kernel) => (Some(kernel.home), (!resume).then_some(kernel.client)),
+                None => (home, None),
             };
             #[cfg(feature = "persist")]
             let model = match &kernel {
