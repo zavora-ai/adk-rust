@@ -271,6 +271,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 and publishes model audio to the room. `bridge_input(track, &runner)` feeds a participant's audio
 track into a `RealtimeRunner`; `bridge_gemini_input` does the same at Gemini's 16 kHz.
 
+> **Note:** an interruption does not clear the speech already queued in `audio_source`, so the
+> user hears the rest of it. Call `NativeAudioSource::clear_buffer` from your handler's
+> `on_speech_started`.
+
 ### Muse Realtime Voice
 
 ```toml

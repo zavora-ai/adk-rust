@@ -11,7 +11,7 @@ use adk_audio::{
     TtsRequest, VadProcessor, Voice, ivr_pipeline,
 };
 use adk_core::identity::{SessionId, UserId};
-use adk_core::{Agent, AdkError, Content, Event, EventStream, InvocationContext, Part};
+use adk_core::{AdkError, Agent, Content, Event, EventStream, InvocationContext, Part};
 use adk_runner::Runner;
 use adk_session::{CreateRequest, GetRequest, InMemorySessionService, SessionService};
 use async_trait::async_trait;
@@ -102,7 +102,11 @@ impl Agent for TestAgent {
                 let asked: String =
                     ctx.user_content().parts.iter().filter_map(Part::text).collect();
                 let seen = ctx.session().conversation_history().len();
-                vec![Ok(says(id, vec![text(&format!("You asked {asked}, message {seen}."))], false))]
+                vec![Ok(says(
+                    id,
+                    vec![text(&format!("You asked {asked}, message {seen}."))],
+                    false,
+                ))]
             }
             Answers::Streamed => {
                 let thinking = Part::Thinking { thinking: "Look it up.".into(), signature: None };
@@ -129,7 +133,10 @@ impl Agent for TestAgent {
 }
 
 fn builder() -> AudioPipelineBuilder {
-    AudioPipelineBuilder::new().tts(Arc::new(SilentTts)).stt(Arc::new(FixedStt)).vad(Arc::new(RateVad))
+    AudioPipelineBuilder::new()
+        .tts(Arc::new(SilentTts))
+        .stt(Arc::new(FixedStt))
+        .vad(Arc::new(RateVad))
 }
 
 /// The caller speaks, then is silent for long enough to end the turn.
