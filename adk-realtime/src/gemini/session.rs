@@ -1401,7 +1401,7 @@ impl RealtimeSession for GeminiRealtimeSession {
             }
             ClientEvent::ConversationItemTruncate { .. } | ClientEvent::OutputAudioBufferClear => {
                 tracing::warn!(
-                    "Gemini Live tracks an interrupted reply by itself and has no truncate or output clear event. Dropping event."
+                    "Gemini Live has no truncate or output clear event: it keeps what it had sent before an interruption. Dropping event."
                 );
                 Ok(())
             }

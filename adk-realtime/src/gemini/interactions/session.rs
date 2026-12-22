@@ -687,7 +687,7 @@ impl RealtimeSession for GeminiInteractionsSession {
             }
             ClientEvent::ConversationItemTruncate { .. } | ClientEvent::OutputAudioBufferClear => {
                 Err(RealtimeError::config(
-                    "Gemini Live Interactions tracks an interrupted reply by itself and has no truncate or output clear event",
+                    "Gemini Live Interactions has no conversation.item.truncate or output_audio_buffer.clear; stop your own playback instead",
                 ))
             }
             ClientEvent::SessionUpdate { .. } | ClientEvent::ConversationItemCreate { .. } => {

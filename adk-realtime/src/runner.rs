@@ -1277,7 +1277,8 @@ impl RealtimeRunner {
     /// Reports that `played` of the speech of `item_id` has been played to the user.
     ///
     /// When the user interrupts, the provider is told what they heard, so the model does not
-    /// take the rest as said (OpenAI over a WebSocket; other transports track it themselves).
+    /// take the rest as said. OpenAI takes this over a WebSocket; over WebRTC and SIP it plays
+    /// the audio and knows by itself, and Gemini Live has no such message.
     /// The runner estimates the position as if audio plays as soon as it arrives. An
     /// application whose player starts late, or pauses, reports the real position here,
     /// before the interruption: the estimate goes on from the last report.
