@@ -156,7 +156,7 @@ fn a_goal_that_repeats_a_sequence_is_stopped_at_the_same_count() {
         {"call": {"name": "read_file", "args": {"path": "b.txt"}}},
         {"call": {"name": "bash", "args": {"command": "echo x >> count.txt"}}}
     "#;
-    let script = format!("[{}, {{\"text\": \"Gave up.\"}}]", vec![round; 7].join(","));
+    let script = format!("[{}, {{\"text\": \"Gave up.\"}}]", [round; 7].join(","));
     let output = place.goal(UNTIL, Some(&script), &["--max-iters", "1"]);
     let shown = text(&output);
     assert_eq!(output.status.code(), Some(1), "{shown}");
