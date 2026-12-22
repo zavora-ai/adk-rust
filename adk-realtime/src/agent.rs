@@ -2603,11 +2603,6 @@ impl ToolContext for RealtimeToolContext {
     fn run_config(&self) -> Option<&RunConfig> {
         Some(self.parent_ctx.run_config())
     }
-
-    /// The invocation's lanes, so a delegated agent queues where this call does.
-    fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
-        self.parent_ctx.resource_lanes()
-    }
 }
 
 #[cfg(test)]
