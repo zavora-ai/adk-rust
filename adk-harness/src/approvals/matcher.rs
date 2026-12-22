@@ -23,6 +23,7 @@ use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
 use super::rule::{ArgSpec, RulePredicate, StandingDecision, StandingRule};
+use super::startup::startup_programs;
 use crate::policy::ToolKind;
 
 /// The facts a standing rule is matched against (spec 3.1 §7.5).
@@ -413,12 +414,57 @@ pub fn shell_prefix_matches(command: &str, tokens: &[String]) -> bool {
     })
 }
 
-/// Directory names whose contents are protected at any depth (spec 3.1 §9.1).
-const PROTECTED_DIRS: &[&str] = &[".git", ".adk", ".skills", ".claude"];
-/// File names protected at any depth: instruction files, memory, and files a shell or
-/// hook manager executes (spec 3.1 §9.1).
-const PROTECTED_FILES: &[&str] =
-    &["agents.md", "agent.md", "claude.md", "memory.md", ".envrc", "lefthook.yml", "lefthook.yaml"];
+/// Directory names whose contents are protected at any depth (spec 3.1 §9.1): the
+/// repository's and the harness's own, the configuration of the coding agents that can be
+/// members, and git hooks kept in the tree.
+const PROTECTED_DIRS: &[&str] =
+    &[".git", ".adk", ".skills", ".claude", ".codex", ".cursor", ".gemini", ".kiro", ".husky"];
+/// File names protected at any depth: instruction files, memory, the MCP servers a start
+/// runs, and files a shell, a hook manager or a tool manager executes or takes its programs
+/// from (spec 3.1 §9.1).
+const PROTECTED_FILES: &[&str] = &[
+    "agents.md",
+    "agent.md",
+    "claude.md",
+    "memory.md",
+    ".mcp.json",
+    ".envrc",
+    "lefthook.yml",
+    "lefthook.yaml",
+    "lefthook.toml",
+    "lefthook.json",
+    ".lefthook.yml",
+    ".lefthook.yaml",
+    ".lefthook.toml",
+    ".lefthook.json",
+    "lefthook-local.yml",
+    "lefthook-local.yaml",
+    "lefthook-local.toml",
+    "lefthook-local.json",
+    ".lefthook-local.yml",
+    ".lefthook-local.yaml",
+    ".lefthook-local.toml",
+    ".lefthook-local.json",
+    ".pre-commit-config.yaml",
+    ".pre-commit-config.yml",
+    "mise.toml",
+    ".mise.toml",
+    "mise.local.toml",
+    ".mise.local.toml",
+    ".tool-versions",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+];
+/// Files protected at any depth by the directory that holds them and their name.
+const PROTECTED_PAIRS: &[(&str, &str)] = &[
+    (".cargo", "config.toml"),
+    (".cargo", "config"),
+    (".mise", "config.toml"),
+    ("mise", "config.toml"),
+];
 
 /// Paths protected from the workspace root, the extended set every harness protects
 /// (spec 3.4 §7.5, §10 P1): the evaluator, the governance and approval code, the harness's
@@ -462,8 +508,10 @@ fn root_protected(components: &[String]) -> bool {
     })
 }
 
-fn fold(component: &str) -> String {
-    component.nfc().collect::<String>().to_lowercase()
+/// Folds a file name as a case-insensitive file system compares it: NFC, then upper and lower
+/// case, which also maps the letters whose capitals are ASCII, such as `ſ` to `s`.
+pub(super) fn fold(component: &str) -> String {
+    component.nfc().flat_map(char::to_uppercase).flat_map(char::to_lowercase).collect()
 }
 
 /// Folds display text so wording that only looks different matches: compatibility
@@ -577,11 +625,11 @@ fn look_alike(c: char) -> char {
 
 /// Whether `path` (relative to the workspace root) is a protected path (spec 3.1 §9.2 I29).
 ///
-/// Instruction, memory, hook and tool-configuration names are protected at any depth; the
-/// extended set of spec 3.4 §7.5 (`Cargo.toml`, `Cargo.lock`, `.github/**`, `scripts/**`,
-/// the evaluator and the governance sources, and more) from the workspace root. Matching
-/// is case-folded and Unicode-normalized (NFC), so `Agents.MD`, `.GIT/config` and
-/// decomposed spellings are protected too.
+/// Instruction, memory, MCP server (`.mcp.json`), hook and tool-configuration names are
+/// protected at any depth; the extended set of spec 3.4 §7.5 (`Cargo.toml`, `Cargo.lock`,
+/// `.github/**`, `scripts/**`, the evaluator and the governance sources, and more) from the
+/// workspace root. Matching is case-folded and Unicode-normalized (NFC), so `Agents.MD`,
+/// `.GIT/config` and decomposed spellings are protected too.
 ///
 /// # Example
 ///
@@ -592,6 +640,7 @@ fn look_alike(c: char) -> char {
 /// assert!(is_protected_path("crates/x/Agents.MD"));
 /// assert!(is_protected_path(".git/hooks/pre-commit"));
 /// assert!(is_protected_path(".cargo/config.toml"));
+/// assert!(is_protected_path("tools/.mcp.json"));
 /// assert!(is_protected_path("Cargo.toml"));
 /// assert!(is_protected_path(".github/workflows/ci.yml"));
 /// assert!(!is_protected_path("crates/x/Cargo.toml"));
@@ -610,7 +659,7 @@ pub fn is_protected_path(path: &str) -> bool {
     }
     components
         .windows(2)
-        .any(|pair| pair[0] == ".cargo" && (pair[1] == "config.toml" || pair[1] == "config"))
+        .any(|pair| PROTECTED_PAIRS.iter().any(|(dir, file)| pair[0] == *dir && pair[1] == *file))
 }
 
 /// Whether `raw`, resolved against `root`, is a protected path as written or at the
@@ -619,8 +668,10 @@ pub fn is_protected_path(path: &str) -> bool {
 /// The deepest existing ancestor of the lexically normalized path is canonicalized,
 /// which resolves every symlink on the way, and the components that do not exist yet are
 /// appended to it: that is the file a write creates or truncates. The path is protected
-/// when either spelling is. A path that cannot be resolved — a NUL, a dangling or
-/// looping symlink on the way, or a target outside the root — counts as protected.
+/// when either spelling is, and when it is a program inside the workspace that the servers of
+/// `.mcp.json` or the hooks of `.adk/harness.toml` run. A path that cannot be resolved — a
+/// NUL, a dangling or looping symlink on the way, or a target outside the root — counts as
+/// protected.
 ///
 /// # Example
 ///
@@ -658,10 +709,15 @@ pub fn is_protected_target(root: &Path, raw: &str) -> bool {
     let Ok(relative) = normalized.strip_prefix(root) else {
         return true;
     };
-    if is_protected_path(&relative.to_string_lossy()) {
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let programs = startup_programs(&canonical_root);
+    let protected = |relative: &Path| {
+        is_protected_path(&relative.to_string_lossy())
+            || programs.iter().any(|program| program.is(&canonical_root, relative))
+    };
+    if protected(relative) {
         return true;
     }
-    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut existing = normalized.as_path();
     let mut missing = Vec::new();
     loop {
@@ -669,7 +725,7 @@ pub fn is_protected_target(root: &Path, raw: &str) -> bool {
             Ok(canonical) => {
                 let target = missing.iter().rev().fold(canonical, |path, name| path.join(name));
                 return match target.strip_prefix(&canonical_root) {
-                    Ok(relative) => is_protected_path(&relative.to_string_lossy()),
+                    Ok(relative) => protected(relative),
                     Err(_) => true,
                 };
             }
@@ -817,6 +873,68 @@ mod tests {
         assert!(is_protected_path("sub/.SKILLS/x/SKILL.md"));
         assert!(is_protected_path(".cargo\\config"));
         assert!(!is_protected_path("docs/agents.md.bak"));
+        // APFS opens these spellings as the ASCII names.
+        assert!(is_protected_path("agent\u{17f}.md"));
+        assert!(is_protected_path(".s\u{212a}ills/x/SKILL.md"));
+        assert!(is_protected_path(".hu\u{17f}ky/pre-commit"));
+    }
+
+    #[test]
+    fn files_a_start_or_a_launched_tool_executes_are_protected_at_any_depth() {
+        for path in [
+            ".mcp.json",
+            ".MCP.json",
+            ".mcp.j\u{17f}on",
+            "sub/deep/er/still/.mcp.json",
+            ".husky/pre-commit",
+            "web/.husky/_/husky.sh",
+            ".lefthook.toml",
+            "lefthook-local.yml",
+            ".config/lefthook.yaml",
+            ".pre-commit-config.yaml",
+            "mise.toml",
+            ".mise/config.toml",
+            ".config/mise/config.toml",
+            ".tool-versions",
+            "crates/x/rust-toolchain.toml",
+            "rust-toolchain",
+            ".npmrc",
+            ".yarnrc.yml",
+            ".codex/config.toml",
+            ".gemini/settings.json",
+            ".cursor/mcp.json",
+            ".kiro/settings/mcp.json",
+        ] {
+            assert!(is_protected_path(path), "{path}");
+        }
+        for path in ["mcp.json", "docs/mcp.json.md", "src/mise.rs", "config.toml", "package.json"] {
+            assert!(!is_protected_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_program_the_workspace_configuration_runs_is_a_protected_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for path in ["tools/server.py", "tools/fmt.sh", "tools/other.py"] {
+            assert!(!is_protected_target(&root, path), "{path}");
+        }
+        std::fs::create_dir_all(root.join(".adk")).unwrap();
+        std::fs::write(
+            root.join(".mcp.json"),
+            r#"{"mcpServers": {"s": {"command": "python3", "args": ["tools/server.py"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".adk/harness.toml"),
+            "[[hooks]]\nevent = \"post_edit\"\ncommand = \"sh tools/fmt.sh\"\n",
+        )
+        .unwrap();
+        for path in ["tools/server.py", "tools/./fmt.sh", "TOOLS/Server.py"] {
+            assert!(is_protected_target(&root, path), "{path}");
+            assert!(!path_within(&root, path, "."), "{path}");
+        }
+        assert!(!is_protected_target(&root, "tools/other.py"));
     }
 
     #[cfg(unix)]

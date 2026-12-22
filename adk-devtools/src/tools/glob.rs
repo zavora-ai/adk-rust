@@ -2,6 +2,7 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use adk_core::{Result, Tool, ToolContext};
 use async_trait::async_trait;
@@ -11,6 +12,7 @@ use walkdir::WalkDir;
 use crate::error::DevToolError;
 use crate::tools::bound;
 use crate::tools::read::require_str;
+use crate::tools::search::off_runtime;
 use crate::workspace::Workspace;
 
 const MAX_RESULTS: usize = 1000;
@@ -108,32 +110,41 @@ impl Tool for GlobTool {
             .collect();
         let start = base.join(literal);
 
-        let mut matches = Vec::new();
-        let mut total = 0;
-        if start.exists() {
+        let ws = self.workspace.clone();
+        let (matches, total) = off_runtime(move |stop| {
+            let mut matches = Vec::new();
+            let mut total = 0;
+            if !start.exists() {
+                return (matches, total);
+            }
             // Symlinked directories are listed but not descended: one that points outside
             // the workspace would otherwise be walked before containment is checked.
             for entry in WalkDir::new(&start).sort_by_file_name().into_iter().flatten() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let path = entry.path();
                 let Ok(relative) = path.strip_prefix(&base) else { continue };
                 if relative.as_os_str().is_empty()
                     || !matcher.matches_path_with(relative, options)
-                    || self.workspace.is_excluded(path)
+                    || ws.is_excluded(path)
                 {
                     continue;
                 }
                 // A symlink can point anywhere.
                 let contained = std::fs::canonicalize(path)
-                    .is_ok_and(|canonical| canonical.starts_with(self.workspace.root()));
+                    .is_ok_and(|canonical| canonical.starts_with(ws.root()));
                 if !contained {
                     continue;
                 }
                 total += 1;
                 if matches.len() < MAX_RESULTS {
-                    matches.push(self.workspace.display(path));
+                    matches.push(ws.display(path));
                 }
             }
-        }
+            (matches, total)
+        })
+        .await?;
 
         let max_bytes = bound::result_limit(&self.workspace);
         if total == matches.len() {

@@ -271,7 +271,9 @@ screens and delimits what a provider returns, as for every governed search.
 Servers are declared to the builder as `McpServerSet`s. Operator-declared servers start
 with the first run; workspace-declared servers (`.mcp.json` in the workspace, read by
 `adk-rust`) start only once the workspace is trusted, and their elicitations are high-risk
-approvals.
+approvals. The trust decision covers the content of `.mcp.json` and of the workspace files its
+servers run, and the prompt lists each command ([The REPL](cli.md#the-repl)); the agent cannot
+write either without an approval no rule waives.
 
 ```rust
 use std::collections::HashMap;
@@ -321,7 +323,7 @@ prompts. Nothing a server sends changes its trust, its tools' class or any rule.
 | `--allow-domain HOST` | Repeatable; `allow_domains` in the user config too; a project file may only turn web off. Hosts `web_fetch` reads without approval, never a search filter |
 | `[web] search_domains` | The search filter, `{ allowed = [..] }` or `{ blocked = [..] }`, in the user config; a project file's narrows it |
 | `/web` | The allowlist; `/web allow HOST` grants a `DomainIn` rule for `web_fetch` to the user |
-| `.mcp.json` | Servers in the workspace, started once the workspace is trusted |
+| `.mcp.json` | Servers in the workspace, started once the workspace is trusted with that file's content |
 | `/mcp` | The servers and their status; `/mcp resources SERVER` lists what one publishes |
 | `@server:uri` | In a turn, appends the resource inside its untrusted block, recorded as `harness.mcp.resource.read` with `via: mention`; Tab completes the mention from the resources the servers publish, refreshed after each turn and after `/mcp resources SERVER` |
 

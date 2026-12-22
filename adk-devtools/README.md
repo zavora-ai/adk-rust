@@ -101,6 +101,8 @@ edit approved in another process finds its read.
 | Output file of an `OutputStore` | 64 MiB (`DEFAULT_MAX_OUTPUT_BYTES`) | `max_output_bytes` |
 | `read_file`, `grep` and `glob` result | 120,000 bytes as JSON (`INLINE_RESULT_BYTES`), whole lines, matches or paths | `max_output_bytes`, when smaller |
 | Secret files | `DEFAULT_EXCLUDE_GLOBS` (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `*.p12`, `*.pfx`) skipped by `grep`/`glob`, refused by `read_file`; `exclude_globs([])` turns exclusion off | `exclude_globs` |
+| Secret files a sandboxed `bash` may read | `DEFAULT_BASH_READ_GLOBS` (`.env.example`, `.env.sample`, `.env.template`, `cacert.pem`); needs a launcher that honours `bash_may_read`, since a host command reads every file the user can | `allow_bash_reads` |
+| Values that look like secrets in `bash` output | Replaced by `[redacted: secret-pattern]` | `redact_bash_output` |
 | Read-before-edit record | Per session and agent; clones of a workspace keep sessions apart | — |
 
 Containment is checked against resolved paths: a symlink pointing outside the root is refused,
@@ -110,7 +112,7 @@ leads outside. On Unix, `read_file`, `edit_file` and `write_file` open the canon
 check found without following a symlink on any component (`openat2` with `RESOLVE_BENEATH |
 RESOLVE_NO_SYMLINKS` on Linux, a component-by-component `O_NOFOLLOW` walk elsewhere), so a file
 or directory swapped for a symlink after the check fails the call. `read_file` and `edit_file`
-refuse a file with more than one hard link; writing one replaces it, keeping its permissions,
+refuse a file with more than one hard link and `grep` skips it; writing one replaces it, keeping its permissions,
 instead of truncating it, so a link outside the workspace keeps its contents. On Windows each
 open is verified on its handle: opened with `FILE_FLAG_OPEN_REPARSE_POINT`, it is refused when it
 is a symlink or a junction or when `GetFinalPathNameByHandleW` names anything but the checked
