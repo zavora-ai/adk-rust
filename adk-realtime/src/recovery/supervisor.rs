@@ -1222,8 +1222,8 @@ impl RecoveryHandle {
 /// A [`RealtimeModel`] whose sessions are supervised: each `connect` returns a
 /// [`RecoverySupervisor`] over the inner model's session.
 ///
-/// [`RealtimeRunnerBuilder::recovery`](crate::RealtimeRunnerBuilder::recovery) wraps the
-/// runner's model in one; build one yourself to supervise sessions outside a runner.
+/// [`RealtimeRunnerBuilder::recovery`](crate::runner::RealtimeRunnerBuilder::recovery) wraps
+/// the runner's model in one; build one yourself to supervise sessions outside a runner.
 ///
 /// # Example
 ///

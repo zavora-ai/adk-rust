@@ -16,7 +16,7 @@ const MESSAGE_LIMIT: usize = 512;
 ///
 /// It holds at most 512 messages. [`seed`](Self::seed) gives the newest of them that fit
 /// Muse's preseeded history — 8,192 tokens in all, 1,024 per item — to continue the
-/// conversation in a new session ([`MuseVoiceSessions::reconnect`](super::MuseVoiceSessions::reconnect)),
+/// conversation in a new session ([`MuseVoiceSession::continuation`](super::MuseVoiceSession::continuation)),
 /// as after Muse's 60-minute limit.
 ///
 /// # Example
