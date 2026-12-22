@@ -95,6 +95,8 @@ more reliable than absolute times.
 | UI-3 | Drawings stay out of the model's history; the model reads them on request | `adk-surface` | Planned |
 | RTC-1 | One realtime runner behind every transport, with one governed tool path | `adk-realtime` | Planned |
 | RTC-2 | End-of-turn prediction by default; no fixed waits in the media path | `adk-realtime` | Planned |
+| RTC-6 | `RealtimeAgent` takes microphone input and replays session history on connect | `adk-realtime` | Planned |
+| RTC-7 | LiveKit clears queued playback on interruption; a LiveAvatar provider replaces the retired HeyGen one | `adk-realtime` | Planned |
 | RTC-3 | The digest of a vision frame is computed from pixels, not from a PNG | `adk-vision` | Planned |
 | PERF-1 | Sessions share events instead of copying them; unchanged tool declarations are reused; compaction counts only new entries | `adk-runner`, `adk-session`, `adk-agent` | Planned |
 | PERF-2 | Hardware SHA-256 on every supported platform | workspace | Planned |
@@ -127,7 +129,7 @@ more reliable than absolute times.
 | DUR-1 | Model turns are journalled in every agent, so a crash never pays for a turn twice | No | Planned |
 | DUR-2 | One budget tree for agents, teams, graphs, goals and voice sessions | Yes | Planned |
 | DUR-3 | One durable run host behind `adk-server`, `adk-kernel` and `adk-managed` | Yes | Planned |
-| DUR-4 | Versioned graphs and agents with migrations | No | Planned |
+| DUR-4 | Versioned graphs and agents with migrations, and steering inside graph nodes | No | Planned |
 | DUR-5 | An uncertain outcome shared by payments, tools, budgets and turns, with one way to reconcile it | Yes | Planned |
 | DUR-6 | A goal's checks are fixed when it starts; a change to them is held or reported | No | Planned |
 | DUR-7 | One retention policy for every durable store | No | Planned |
