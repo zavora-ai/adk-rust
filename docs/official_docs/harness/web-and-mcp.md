@@ -273,7 +273,8 @@ with the first run; workspace-declared servers (`.mcp.json` in the workspace, re
 `adk-rust`) start only once the workspace is trusted, and their elicitations are high-risk
 approvals. The trust decision covers the content of `.mcp.json` and of the workspace files its
 servers run, and the prompt lists each command ([The REPL](cli.md#the-repl)); the agent cannot
-write either without an approval no rule waives.
+write either without an approval no rule waives. Each server's files are compared again just
+before it starts.
 
 ```rust
 use std::collections::HashMap;
