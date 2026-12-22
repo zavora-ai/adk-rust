@@ -223,6 +223,56 @@ async fn the_contact_book_survives_a_restart_and_erasure_reaches_it() {
     assert!(records.by_email("ana@example.com").await.unwrap().is_empty());
 }
 
+/// Erasure deletes the visitor's leads with the contact (spec 3.5 §7.5): a form's answers, such
+/// as a phone number, are personal data too. Another visitor's lead stays.
+#[tokio::test]
+async fn erasing_a_visitor_deletes_the_answers_in_its_leads() {
+    use adk_awp::v2::store::ConsentRecord;
+    use adk_server::awp::SubjectData;
+    use adk_website::edge::adapters::SiteSubjectData;
+
+    let leads = Arc::new(InMemoryLeadStore::default());
+    let records = Arc::new(SqliteLeadRecords::in_memory().await.unwrap());
+    let (mine, theirs) = (receipt("contact"), receipt("contact"));
+    for (id, held) in [("mine", &mine), ("theirs", &theirs)] {
+        let contact_ref = ContactRef(format!("contact:{id}"));
+        records
+            .put(Contact {
+                contact_ref: contact_ref.clone(),
+                email: Some(format!("{id}@mail.example")),
+                name: None,
+                consent: vec![held.id],
+                at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        leads
+            .insert(Lead {
+                id: LeadRef(id.into()),
+                captured_at: Utc::now(),
+                source: Channel::Http,
+                contact_ref,
+                consent: vec![ConsentReceiptRef(held.id)],
+                answers: [("phone".to_string(), Bounded::truncated("+254 700 000 000", 2000))]
+                    .into_iter()
+                    .collect(),
+                thread_ref: None,
+                score: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let data = SiteSubjectData::new(leads.clone(), records.clone());
+    let receipts = [ConsentRecord { receipt: mine.clone(), revoked_at: None }];
+    assert_eq!(data.erase("subj_1", &receipts).await.unwrap(), 2, "one lead and one contact");
+
+    let left = leads.since(chrono::DateTime::<Utc>::MIN_UTC).await.unwrap();
+    assert_eq!(left.iter().map(|lead| lead.id.0.as_str()).collect::<Vec<_>>(), ["theirs"]);
+    assert!(records.by_receipts(&[mine.id]).await.unwrap().is_empty());
+    assert_eq!(records.by_receipts(&[theirs.id]).await.unwrap().len(), 1);
+}
+
 /// The charter in force sets the handoff threshold (spec 3.5 §5 S8, §7.6): the captured lead
 /// scores 60, short of the default 70 and past the owner's 50.
 #[tokio::test]
