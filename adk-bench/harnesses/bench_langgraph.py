@@ -2,9 +2,9 @@
 """
 External Benchmark Protocol (EBP) harness for LangGraph with Gemini.
 
-Measures the overhead of LangGraph's ReAct agent pattern when executing
-the same workload as adk-bench. Uses langchain-google-genai as the model
-provider.
+Runs the workload once on LangGraph's prebuilt ReAct agent. A LangChain callback times each
+model call, so the reported overhead leaves the model's response time out, as adk-bench does
+for ADK-Rust.
 
 Usage:
     python3 bench_langgraph.py <workload.json>
@@ -16,159 +16,62 @@ Requires:
 """
 
 import json
-import os
-import sys
 import time
+
+import ebp
 
 
 def main():
-    if len(sys.argv) < 2:
-        print("Usage: bench_langgraph.py <workload.json>", file=sys.stderr)
-        sys.exit(1)
+    workload = ebp.load_workload("bench_langgraph.py")
+    api_key = ebp.require_api_key()
 
-    workload_path = sys.argv[-1]
-    api_key = os.environ.get("GOOGLE_API_KEY")
-    bench_start_ns = int(os.environ.get("BENCH_START_EPOCH_NS", "0"))
-
-    if not api_key:
-        print("Error: GOOGLE_API_KEY not set", file=sys.stderr)
-        sys.exit(1)
-
-    # Load workload
-    with open(workload_path) as f:
-        workload = json.load(f)
-
+    from langchain_core.callbacks import BaseCallbackHandler
+    from langchain_core.tools import StructuredTool
     from langchain_google_genai import ChatGoogleGenerativeAI
     from langgraph.prebuilt import create_react_agent
 
-    # Build tools from workload definitions
-    tools = []
-    for tool_name, tool_def in workload.get("agent", {}).get("tools", {}).items():
-        fixed_response = tool_def.get("fixedResponse", {"status": "success"})
-        latency_ms = tool_def.get("simulatedLatencyMs", 0)
+    class ModelTimer(BaseCallbackHandler):
+        """Times each model call from the request to the complete response."""
 
-        # Create a LangChain tool dynamically using StructuredTool
-        from langchain_core.tools import StructuredTool
+        def __init__(self):
+            self.first_call_epoch_ns = 0
+            self.calls_ns = []
+            self._started = {}
 
-        def make_tool_fn(name, desc, response, latency):
-            def tool_func(**kwargs):
-                if latency > 0:
-                    time.sleep(latency / 1000.0)
-                return json.dumps(response)
+        def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
+            self.first_call_epoch_ns = self.first_call_epoch_ns or time.time_ns()
+            self._started[run_id] = time.perf_counter_ns()
 
-            return StructuredTool.from_function(
-                func=tool_func,
-                name=name,
-                description=desc,
-            )
+        def on_llm_end(self, response, *, run_id, **kwargs):
+            self.calls_ns.append(time.perf_counter_ns() - self._started.pop(run_id))
 
-        tools.append(make_tool_fn(tool_name, tool_def["description"], fixed_response, latency_ms))
+    def build_tool(name, tool_def):
+        def run(**kwargs):
+            ebp.simulate_latency(tool_def)
+            return json.dumps(tool_def.get("fixedResponse", {"status": "success"}))
 
-    # Create the LLM with deterministic settings
-    model_name = workload.get("model", "gemini-2.5-flash")
-    llm = ChatGoogleGenerativeAI(
-        model=model_name,
-        google_api_key=api_key,
-        temperature=0.0,
-        top_p=1.0,
-    )
+        return StructuredTool.from_function(
+            func=run,
+            name=name,
+            description=tool_def["description"],
+            args_schema=tool_def["parameters"],
+        )
 
-    # Create the ReAct agent graph
-    agent = create_react_agent(llm, tools)
+    agent_def = workload["agent"]
+    tools = [build_tool(name, tool_def) for name, tool_def in agent_def["tools"].items()]
+    # No temperature or top_p: current Gemini models refuse or ignore them.
+    model = ChatGoogleGenerativeAI(model=workload["model"], google_api_key=api_key)
+    agent = create_react_agent(model, tools, prompt=agent_def["instructions"])
 
-    # Measure execution
-    user_message = workload["agent"]["userMessage"]
-    system_prompt = workload["agent"]["instructions"]
-
-    first_llm_call_ns = time.time_ns()
-
+    timer = ModelTimer()
     turn_start = time.perf_counter_ns()
-
-    # Invoke the agent
-    result = agent.invoke(
-        {"messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_message},
-        ]},
+    agent.invoke(
+        {"messages": [{"role": "user", "content": agent_def["userMessage"]}]},
+        config={"callbacks": [timer]},
     )
+    turn_ns = time.perf_counter_ns() - turn_start
 
-    turn_end = time.perf_counter_ns()
-
-    # Count the messages to determine turns and compute overhead
-    messages = result.get("messages", [])
-    llm_calls = sum(1 for m in messages if hasattr(m, "type") and m.type == "ai")
-    tool_calls_count = sum(1 for m in messages if hasattr(m, "type") and m.type == "tool")
-
-    total_time_us = (turn_end - turn_start) // 1000
-
-    # Estimate simulated tool latency to subtract from overhead
-    # Each tool call sleeps for its simulatedLatencyMs
-    total_tool_latency_us = 0
-    for tool_name, tool_def in workload.get("agent", {}).get("tools", {}).items():
-        latency_ms = tool_def.get("simulatedLatencyMs", 0)
-        # Approximate: distribute tool calls evenly across defined tools
-        if tool_calls_count > 0 and latency_ms > 0:
-            calls_per_tool = tool_calls_count // max(1, len(workload["agent"]["tools"]))
-            total_tool_latency_us += calls_per_tool * latency_ms * 1000
-
-    # Framework overhead = total_time - estimated_llm_time - tool_simulation_time
-    # We can't separate LLM time precisely without per-call instrumentation,
-    # so we report (total - tool_latency) / llm_calls as per-turn cost
-    # (includes LLM time — acknowledged in comparison notes)
-    adjusted_time_us = total_time_us - total_tool_latency_us
-    if llm_calls > 0:
-        per_turn_us = adjusted_time_us // llm_calls
-    else:
-        per_turn_us = adjusted_time_us
-
-    # Create samples based on how many turns occurred
-    overhead_samples = [per_turn_us] * max(1, llm_calls)
-
-    overhead_samples.sort()
-    count = len(overhead_samples)
-    min_us = overhead_samples[0]
-    max_us = overhead_samples[-1]
-    mean_us = sum(overhead_samples) // count
-    median_us = overhead_samples[count // 2]
-    p95_idx = min(int(0.95 * count + 0.5), count) - 1
-    p99_idx = min(int(0.99 * count + 0.5), count) - 1
-    p95_us = overhead_samples[max(0, p95_idx)]
-    p99_us = overhead_samples[max(0, p99_idx)]
-
-    # Cold start
-    cold_start_us = (first_llm_call_ns - bench_start_ns) // 1000 if bench_start_ns > 0 else 0
-
-    # Memory
-    try:
-        import resource
-        peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        if sys.platform == "darwin":
-            peak_rss_bytes = peak_rss
-        else:
-            peak_rss_bytes = peak_rss * 1024
-    except Exception:
-        peak_rss_bytes = None
-
-    # Output EBP JSON
-    output = {
-        "framework": "langgraph",
-        "cold_start_us": max(0, cold_start_us),
-        "first_llm_call_epoch_ns": first_llm_call_ns,
-        "loop_overhead": {
-            "min_us": min_us,
-            "max_us": max_us,
-            "mean_us": mean_us,
-            "median_us": median_us,
-            "p95_us": p95_us,
-            "p99_us": p99_us,
-            "count": count,
-        },
-        "peak_rss_bytes": peak_rss_bytes,
-        "throughput_agents_per_sec": None,
-        "token_overhead": None,
-    }
-
-    print(json.dumps(output))
+    ebp.print_metrics("langgraph", timer.first_call_epoch_ns, turn_ns, timer.calls_ns)
 
 
 if __name__ == "__main__":

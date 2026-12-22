@@ -4,7 +4,7 @@ Guarantee that Gemini traffic reaches only Vertex AI (`{location}-aiplatform.goo
 
 ## Endpoint Decision
 
-`GeminiModel::from_env` and `provider_from_env` consult two environment flags before any API key. A flag is truthy when its value is `1` or a case-insensitive `true`.
+`GeminiModel::from_env`, `provider_from_env` and `adk_rust::run` consult two environment flags before any API key; `run` uses the provider `provider_from_env` returns. A flag is truthy when its value is `1` or a case-insensitive `true`.
 
 | Flag | Status | Notes |
 |------|--------|-------|
@@ -16,7 +16,7 @@ Guarantee that Gemini traffic reaches only Vertex AI (`{location}-aiplatform.goo
 | Truthy | Compiled | Vertex AI via Application Default Credentials (`GOOGLE_CLOUD_PROJECT` + `GOOGLE_CLOUD_LOCATION`); `provider_from_env` uses the default Gemini model |
 | Truthy, project or location missing | Compiled | Error `model.gemini.vertex_env_incomplete` naming the missing variable — no Studio fallback |
 | Truthy | Not compiled | `GeminiModel::from_env` fails with `model.gemini.vertex_feature_missing`; `provider_from_env` emits a `tracing` warning and falls through to API-key detection, which may select Studio |
-| Not truthy | — | `GeminiModel::from_env`: Gemini API (Studio) via `GOOGLE_API_KEY` or `GEMINI_API_KEY`. `provider_from_env`: `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY`, then `GOOGLE_API_KEY` |
+| Not truthy | — | `GeminiModel::from_env`: Gemini API (Studio) via `GOOGLE_API_KEY` or `GEMINI_API_KEY`. `provider_from_env`: `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY`, then `GOOGLE_API_KEY` or `GEMINI_API_KEY` |
 
 > **Important:** the flags take precedence over every API key, including `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` in `provider_from_env`. A stray API key cannot divert a Vertex-pinned deployment to Studio.
 

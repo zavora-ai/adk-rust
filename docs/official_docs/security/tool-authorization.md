@@ -1291,8 +1291,8 @@ applies to the exact call the model made:
 ```rust
 use adk_agent::LlmAgentBuilder;
 use adk_core::{
-    Content, RunConfig, SessionId, ToolConfirmationDecision, ToolConfirmationHandler,
-    ToolConfirmationRequest, UserId, async_trait,
+    Content, EventTextDeltas, RunConfig, SessionId, ToolConfirmationDecision,
+    ToolConfirmationHandler, ToolConfirmationRequest, UserId, async_trait,
 };
 use adk_model::GeminiModel;
 use adk_runner::Runner;
@@ -1360,7 +1360,7 @@ impl ToolConfirmationHandler for TerminalApprover {
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
     let api_key = std::env::var("GOOGLE_API_KEY")?;
-    let model = GeminiModel::new(&api_key, "gemini-3.8-flash")?;
+    let model = GeminiModel::new(&api_key, "gemini-helium")?;
 
     let agent = LlmAgentBuilder::new("file-manager")
         .model(Arc::new(model))
@@ -1410,8 +1410,13 @@ async fn main() -> anyhow::Result<()> {
             )
             .await?;
 
+        // Streamed deltas end with a snapshot of the whole answer; EventTextDeltas
+        // reduces that snapshot to the text not yet printed.
+        let mut text_deltas = EventTextDeltas::default();
         while let Some(event) = stream.next().await {
-            if let Some(content) = event?.llm_response.content {
+            let event = event?;
+            let event = text_deltas.push(&event);
+            if let Some(content) = &event.llm_response.content {
                 for part in &content.parts {
                     if let Some(text) = part.text() {
                         print!("{text}");

@@ -44,15 +44,20 @@ Guides: [Decision models](core/core.md#decision-models),
 ## Receipts and Budgets
 
 - **`Receipt`** records every metered model call: the model and tier the provider served, the
-  request ID, token and unit usage, and the cost the rate card gives it.
+  request ID, token and unit usage, and the cost the rate card gives it. A run is metered when it
+  has a budget, a spend ledger or a receipt sink.
 - **Rate cards** (`adk_model::pricing::RateCard`) price every current-generation model,
   including cache writes, dated snapshots, service tiers and built-in tool fees. A tier the
   catalog does not price leaves the cost unset instead of guessing.
-- **`BudgetLedger`** holds a call's worst case before it runs and settles it after, across a
-  tree of parent and child budgets and across processes; `SqliteBudgetLedger` and the
-  PostgreSQL ledger make it durable.
-- **`TurnJournal`** records a model turn under a key so a resumed run replays the recorded
-  answer instead of paying for the turn twice; `adk-session` ships durable journals.
+- **`BudgetLedger`** is a ledger your code calls around its own model calls: `reserve` holds a
+  call's worst case across a tree of parent and child budgets and across processes, and `charge`
+  settles it. `SqliteBudgetLedger` and `PostgresBudgetLedger` make it durable. Agent, graph and
+  team runs do not reserve in it; their limits are the run budget and the
+  [spend ledger](security/spend-ledger.md).
+- **`TurnJournal`** makes a [typed decision turn](core/core.md#exactly-once-turns) exactly once:
+  `DecisionTurn::with_journal` answers a turn it has already recorded from the record instead of
+  paying for it twice, and `adk-session` ships durable journals. An agent run is not journaled:
+  resuming one calls the model again for a turn that was not saved.
 - **Capability rows**: `catalog::capabilities(provider, model)` states what a model accepts —
   audio and video input, effort levels, sampling parameters — and providers shape requests
   from it.
@@ -153,7 +158,8 @@ A 3.0 project that names no model, or names one of the models below, behaves dif
 
 | Item | State |
 |------|-------|
-| Steering a running turn (spec 3.8 C9) | Designed; not built |
-| Programmatic tool calling (spec 3.8 C11) | Designed; not built |
+| Budget tree and turn journal in agent, graph and team runs | `BudgetLedger` is called by your own code, and `TurnJournal` serves `DecisionTurn::with_journal`; no run uses either |
+| Steering a model response while it streams | Designed; not built. `Runner::steer` delivers a message after a tool step, before the run's next model call |
+| Programmatic tool calling | Designed; not built |
 | `Runner::builder().end_user_identity(..)` | `EndUserIdentity` ships in `adk-core`; the runner does not apply it yet |
 | Recovery on the Gemini Live Interactions transport | The transport reports `requiresReconnection`; `RecoverySupervisor` does not act on it yet |

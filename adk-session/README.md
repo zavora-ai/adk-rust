@@ -375,9 +375,9 @@ Each backend detects pre-existing tables (baseline detection) and registers them
 | Neo4j | `neo4j` | `Neo4jSpendLedger` | `Neo4jActionLedger` | `Neo4jApprovalStore` |
 | Firestore | `firestore` | `FirestoreSpendLedger` | `FirestoreActionLedger` | `FirestoreApprovalStore` |
 
-`SqliteBudgetLedger` (`sqlite`) and `PostgresBudgetLedger` (`postgres`) hold an `adk_core::BudgetLedger` across processes: worst-case holds checked against every ceiling on a programme → batch → slot path, create-only claims, uncertain charges held until `reconcile` settles them against a provider statement.
+`SqliteBudgetLedger` (`sqlite`) and `PostgresBudgetLedger` (`postgres`) hold an `adk_core::BudgetLedger` across processes: worst-case holds checked against every ceiling on a programme → batch → slot path, create-only claims, uncertain charges held until `reconcile` settles them against a provider statement. Your code reserves and charges; a runner does not.
 
-`SqliteTurnJournal` (`sqlite`) and `PostgresTurnJournal` (`postgres`) hold the `adk_core::TurnJournal` behind `DecisionTurn::with_journal`: one create-only row per scope and turn, so a model turn is made at most once across restarts and processes.
+`SqliteTurnJournal` (`sqlite`) and `PostgresTurnJournal` (`postgres`) hold the `adk_core::TurnJournal` behind `DecisionTurn::with_journal`: one create-only row per scope and turn, so a decision turn is made at most once across restarts and processes. Agent runs are not journaled.
 
 `SqliteAuditLogStore` (`sqlite`), `PostgresAuditLogStore` (`postgres`), `RedisAuditLogStore`
 (`redis`), `MongoAuditLogStore` (`mongodb`), `Neo4jAuditLogStore` (`neo4j`), and

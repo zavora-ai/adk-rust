@@ -2185,7 +2185,7 @@ fn build(provider: &str, api_key: &str) -> anyhow::Result<LlmAgent> {
 `adk_rust::provider_from_env()` returns the first compiled provider the environment
 configures: Gemini on Vertex AI when `GOOGLE_GENAI_USE_ENTERPRISE` or
 `GOOGLE_GENAI_USE_VERTEXAI` is `1` or `true` (needs `gemini-vertex`), then
-`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `GOOGLE_API_KEY`.
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `GOOGLE_API_KEY` or `GEMINI_API_KEY`.
 
 To move to another provider when one fails at run time, wrap the models in a `FallbackLlm`
 ([Model fallback](./fallback.md)).
