@@ -964,10 +964,11 @@ impl Driver {
                 tracing::warn!("openai webrtc connection lost, waiting for it to recover");
                 self.disconnected_at.get_or_insert_with(Instant::now);
             }
-            Event::IceConnectionStateChange(state) if state.is_connected() => {
-                if self.disconnected_at.take().is_some() {
-                    tracing::info!("openai webrtc connection recovered");
-                }
+            Event::IceConnectionStateChange(state)
+                if state.is_connected() && self.disconnected_at.is_some() =>
+            {
+                self.disconnected_at = None;
+                tracing::info!("openai webrtc connection recovered");
             }
             Event::ChannelClose(id) if id == self.data_channel_id => return Ok(false),
             _ => {}

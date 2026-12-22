@@ -1172,7 +1172,7 @@ impl Agent for RealtimeAgent {
 
                 let next = if ending.is_some() {
                     match running_tools.next().await {
-                        Some(finished) => Next::Tool(finished),
+                        Some(finished) => Next::Tool(Box::new(finished)),
                         None => break,
                     }
                 } else if running_tools.is_empty() {
@@ -1180,14 +1180,15 @@ impl Agent for RealtimeAgent {
                 } else {
                     tokio::select! {
                         biased;
-                        Some(finished) = running_tools.next() => Next::Tool(finished),
+                        Some(finished) = running_tools.next() => Next::Tool(Box::new(finished)),
                         event = session.next_event() => Next::Provider(event),
                     }
                 };
 
                 let event = match next {
                     Next::Provider(event) => event,
-                    Next::Tool(FinishedCall { call_id, name, outcome }) => {
+                    Next::Tool(finished) => {
+                        let FinishedCall { call_id, name, outcome } = *finished;
                         follow_up.tool_finished();
                         let mut outcome = match outcome {
                             Ok(outcome) => outcome,
@@ -1910,7 +1911,7 @@ enum Next {
     /// The provider's next event; `None` once the session ended.
     Provider(Option<crate::error::Result<ServerEvent>>),
     /// A tool call that finished.
-    Tool(FinishedCall),
+    Tool(Box<FinishedCall>),
 }
 
 /// Why the run stopped reading the provider.

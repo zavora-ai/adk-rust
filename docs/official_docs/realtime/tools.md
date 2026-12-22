@@ -522,6 +522,8 @@ These properties follow:
   automatically, the model is owed a single `create_response`. It is issued once both the
   dispatching response has closed and every dispatched tool has reported — in either
   order, since a response can close while tools are still running.
+- **A repeated call waits for the first.** A call ID the provider delivers again while its
+  tool runs is taken up after that run, so an action ledger answers it from the record.
 - **An interruption does not cancel a tool.** A tool that is running when the user interrupts
   continues, and its result is sent under its call ID. No response is requested while the user
   has the floor.

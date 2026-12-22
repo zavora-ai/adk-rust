@@ -4,4 +4,5 @@
   in. No request is made while a response is active or the caller is speaking, and one the
   provider refuses is repeated after the active response. A tool that is running when the
   session ends finishes and is recorded, and `RealtimeRunner::run` reports the disconnect
-  instead of the failed send.
+  instead of the failed send. A call the provider delivers again while its tool runs waits for
+  that run, so the action ledger answers it instead of reporting an unknown outcome.
