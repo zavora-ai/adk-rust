@@ -5,9 +5,11 @@ request options and three new realtime transports, and moves every default to a
 current-generation model. This page lists what 3.1 adds, by area, with the feature that turns
 it on and the guide that covers it.
 
-> **Note:** 3.1.0 is a minor release: every public change is additive and a 3.0 project
-> compiles unchanged. [Changed defaults](#changed-defaults) lists the behaviour that differs
-> without a code change; the [changelog](../../CHANGELOG.md) has an entry for every change.
+> **Note:** 3.1.0 is a minor release: every public change to a Stable crate is additive, and a
+> 3.0 project compiles unchanged unless it uses `adk_kernel::drivers::EffectClass` (Beta), whose
+> `ALL` is now a slice and whose parse error is a new type. [Changed defaults](#changed-defaults)
+> lists the behaviour that differs without a code change; the [changelog](../../CHANGELOG.md) has
+> an entry for every change.
 
 | Area | Crates | Feature | Start with |
 |------|--------|---------|------------|

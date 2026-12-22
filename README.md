@@ -16,7 +16,7 @@ orchestration.
 > **v3.1.0 Released!** This minor release adds decision models, a receipt for every metered
 > model call, provider-neutral request options, and GPT-Live, Muse Realtime Voice and Gemini
 > Live Interactions in `adk-realtime`, and moves every default to a current-generation model;
-> a 3.0 project compiles unchanged. See [What's new in
+> every change to a Stable crate is additive. See [What's new in
 > 3.1](docs/official_docs/whats-new-3.1.md) and the [CHANGELOG](CHANGELOG.md). All 51 crates
 > are available on [crates.io](https://crates.io/crates/adk-rust/3.1.0).
 >
