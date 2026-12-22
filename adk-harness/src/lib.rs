@@ -87,6 +87,7 @@ pub mod encrypted;
 mod facts;
 mod fsutil;
 mod goal;
+mod goal_stall;
 #[cfg(feature = "runner")]
 mod harness;
 #[cfg(feature = "auth")]

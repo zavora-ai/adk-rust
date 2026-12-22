@@ -30,9 +30,9 @@ use adk_core::{
 };
 use adk_kernel::proc::{Activity, LateLedgerSink, LedgerAuditTap, LedgerSink};
 use adk_kernel::{
-    AgendaHandle, AgendaItem, AgendaOrigin, ApprovalWakeSource, GoalProgress, KernelBuilder,
-    KernelConfig, PartitionId, PartitionMode, PlanRef, ProcessHandle, ProgressSource,
-    ProposalOutcome, RuleAge, StandingRuleSource, Wake,
+    AgendaHandle, AgendaItem, AgendaOrigin, ApprovalWakeSource, GoalOutcome, GoalProgress,
+    KernelBuilder, KernelConfig, PartitionId, PartitionMode, PlanRef, ProcessHandle,
+    ProgressSource, ProposalOutcome, RuleAge, StandingRuleSource, Wake,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 
 use crate::approvals::{OriginPin, StandingRuleStore};
 use crate::builder::HarnessAgentBuilder;
-use crate::goal::{GoalBook, GoalParker, GoalStore};
+use crate::goal::{GoalBook, GoalParker, GoalStatus, GoalStore};
 use crate::harness::Harness;
 use crate::mode::{HarnessMode, ModeRecord, ModeSource, ModeStore};
 use crate::policy::{OriginClasses, ToolKind, has_harness_layer};
@@ -312,6 +312,9 @@ impl Harness {
     }
 }
 
+/// How far the clock of a run store's database may lag this computer's.
+const STORE_CLOCK_SKEW: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
+
 /// What the harness tells the kernel about the processes it runs (spec 3.2 §7.3, §10 HK3).
 pub(crate) struct HarnessProgress {
     goals: Arc<dyn GoalStore>,
@@ -357,6 +360,22 @@ impl ProgressSource for HarnessProgress {
             let tail = track.and_then(|track| track.last_tail).unwrap_or_default();
             progress = progress.with_last_check(exit, tail);
         }
+        if let Some(spent) = &record.state.spent {
+            progress = progress.with_spend(spent.cost_micro_usd);
+        }
+        if let Some(max) = record.spec.budget.and_then(|budget| budget.max_cost_micro_usd) {
+            progress = progress.with_max_cost(max);
+        }
+        // A goal that changed after the run ended was resumed or replaced by another run.
+        let moved_on =
+            run.state.is_terminal() && record.state.updated_at > run.updated_at + STORE_CLOCK_SKEW;
+        progress = match record.state.status {
+            GoalStatus::Running => progress,
+            _ if moved_on => progress,
+            GoalStatus::Done => progress.with_outcome(GoalOutcome::Met),
+            GoalStatus::Exhausted => progress.with_outcome(GoalOutcome::Exhausted),
+            GoalStatus::Cancelled => progress.with_outcome(GoalOutcome::Cancelled),
+        };
         Ok(Some(progress))
     }
 
