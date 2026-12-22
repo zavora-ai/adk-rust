@@ -239,6 +239,11 @@ impl<'a> PregelExecutor<'a> {
     ///
     /// If no checkpoint is found, returns `false` so the caller can proceed with
     /// fresh-start logic.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GraphError::PendingNodesNotFound`] when the checkpoint still has to run
+    /// a node, or fire a join, that the graph no longer has.
     async fn try_resume_from_checkpoint(&mut self, input: &State) -> Result<bool> {
         let checkpoint = if let Some(checkpoint_id) = &self.config.resume_from {
             // Resume from a specific checkpoint by ID
@@ -311,6 +316,24 @@ impl<'a> PregelExecutor<'a> {
                     self.pending_deferred = restored.trackers;
                     self.deferred_start_times = restored.started;
                     self.abandoned_arrivals = restored.abandoned;
+                }
+                // A node renamed or removed since would drop out of the frontier, and the
+                // thread would finish as if it had run.
+                let mut missing: Vec<String> = self
+                    .pending_nodes
+                    .iter()
+                    .chain(self.pending_deferred.keys())
+                    .filter(|node| !self.graph.nodes.contains_key(*node))
+                    .cloned()
+                    .collect();
+                if !missing.is_empty() {
+                    missing.sort();
+                    missing.dedup();
+                    return Err(GraphError::PendingNodesNotFound {
+                        thread_id: checkpoint.thread_id,
+                        checkpoint_id: checkpoint.checkpoint_id,
+                        nodes: missing,
+                    });
                 }
                 if let Some(paused) = checkpoint.metadata.get(PAUSED_NODES_METADATA_KEY) {
                     self.paused_nodes = serde_json::from_value(paused.clone())?;
@@ -817,6 +840,9 @@ impl<'a> PregelExecutor<'a> {
                                     }
                                 }
                             }
+                        } else {
+                            yield Err(GraphError::NodeNotFound(node_name.clone()));
+                            return;
                         }
                     }
 
@@ -1095,6 +1121,10 @@ impl<'a> PregelExecutor<'a> {
 
         for candidate in candidates {
             if !self.graph.deferred_configs.contains_key(&candidate) {
+                // The graph changed since the checkpoint, and this was a waiting join: the
+                // arrivals it kept must not run it a second time.
+                self.pending_deferred.remove(&candidate);
+                self.deferred_start_times.remove(&candidate);
                 ready_nodes.push(candidate);
                 continue;
             }
@@ -1465,8 +1495,11 @@ impl<'a> PregelExecutor<'a> {
         // Execute all pending nodes in parallel
         let nodes: Vec<_> = pending_for_execution
             .iter()
-            .filter_map(|name| self.graph.nodes.get(name).map(|n| (name.clone(), n.clone())))
-            .collect();
+            .map(|name| match self.graph.nodes.get(name) {
+                Some(node) => Ok((name.clone(), node.clone())),
+                None => Err(GraphError::NodeNotFound(name.clone())),
+            })
+            .collect::<Result<_>>()?;
 
         // Look up timeout and retry policies for each node before spawning futures
         let timeout_policies: Vec<_> =

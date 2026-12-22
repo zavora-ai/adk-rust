@@ -30,11 +30,13 @@ reference for implementing one, wrapping one, and taking steering messages in a 
 | `close()` | Closes each sub-agent | The agent owns toolsets, plugins or connections; close them, then the sub-agents. `Runner::close` calls it on the root |
 | `prewarm()` | Prewarms each sub-agent | The agent owns a model or toolsets to ready before the first turn. `Runner::prewarm` calls it on the root |
 | `screen_user_input(content)` | Screens with each sub-agent in order | The agent has input guardrails, or wraps an agent it does not list in `sub_agents()` |
+| `screen_late_tool_result(tool, args, result)` | Refuses with `agent.deliver_tool_result.not_screened` | The agent makes long-running calls: screen the result `Runner::deliver_tool_result` brings, or return it when no guardrail applies. A wrapper forwards it |
 
 An agent that wraps another without listing it in `sub_agents()` forwards `screen_user_input`,
-`close`, `prewarm`, `profile`, `interaction_mode` and `cancel_remote_task` to it: the defaults of
-the first three reach only listed sub-agents, so the wrapped agent's guardrails, connections and
-warm-up are skipped otherwise.
+`screen_late_tool_result`, `close`, `prewarm`, `profile`, `interaction_mode` and
+`cancel_remote_task` to it: the defaults of `screen_user_input`, `close` and `prewarm` reach only
+listed sub-agents, so the wrapped agent's guardrails, connections and warm-up are skipped
+otherwise.
 
 ### Taking steering messages in a custom agent
 

@@ -152,6 +152,25 @@ impl GraphAgent {
     }
 }
 
+/// The agents the nodes of `graph` run, its subgraphs' included, each once and in node-name
+/// order.
+fn node_agents(graph: &CompiledGraph) -> Vec<Arc<dyn Agent>> {
+    let mut names: Vec<&String> = graph.nodes.keys().collect();
+    names.sort();
+    let mut agents: Vec<Arc<dyn Agent>> = Vec::new();
+    for node in names.into_iter().filter_map(|name| graph.nodes.get(name)) {
+        let inner = node.subgraph().map(node_agents).unwrap_or_default();
+        for agent in node.agent().cloned().into_iter().chain(inner) {
+            if !agents.iter().any(|known| Arc::ptr_eq(known, &agent)) {
+                agents.push(agent);
+            }
+        }
+    }
+    agents
+}
+
+// The agents of the nodes are not sub-agents: the runner cannot resume one outside its graph.
+// So the defaults that walk the sub-agents would miss them.
 #[async_trait]
 impl Agent for GraphAgent {
     fn name(&self) -> &str {
@@ -235,6 +254,23 @@ impl Agent for GraphAgent {
             members,
             relationships,
         })
+    }
+
+    async fn screen_user_input(&self, content: &Content) -> adk_core::Result<Option<Content>> {
+        adk_core::screen_user_input_with(&node_agents(&self.graph), content).await
+    }
+
+    async fn prewarm(&self) -> adk_core::Result<()> {
+        for agent in node_agents(&self.graph) {
+            agent.prewarm().await?;
+        }
+        Ok(())
+    }
+
+    async fn close(&self) {
+        for agent in node_agents(&self.graph) {
+            agent.close().await;
+        }
     }
 
     async fn run(&self, ctx: Arc<dyn InvocationContext>) -> adk_core::Result<EventStream> {
