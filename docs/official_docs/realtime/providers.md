@@ -26,7 +26,13 @@ fn openai_model() -> anyhow::Result<BoxedModel> {
   from the `RealtimeConfig`, exchanges SDP with `POST /v1/realtime/calls`, and carries audio
   as Opus over UDP from the interface that routes to OpenAI; events use the `oai-events`
   data channel.
-- **Audio**: 24 kHz PCM16 in and out.
+- **Audio**: 24 kHz PCM16 in and out, or G.711 μ-law or A-law at 8 kHz over WebSocket and SIP,
+  set with `RealtimeConfig::input_audio_format` and `output_audio_format`. The WebRTC transport
+  carries Opus and refuses G.711.
+- **Turn detection**: server VAD with `with_server_vad()`, semantic VAD with
+  `VadConfig::semantic_vad()`, and none with `without_vad()`: `commit_audio` then ends the
+  user's turn and `create_response` asks for the answer. With `with_interrupt(false)` a reply
+  goes on while the user speaks.
 - **Voices**: `marin`, `alloy`, and the other OpenAI voices; set with
   `RealtimeConfig::with_voice("marin")`.
 - **Auth**: `OPENAI_API_KEY`. The key stays on your server.
@@ -463,7 +469,8 @@ closes the socket with 1007 on a blocking declaration.
   arrives as `ServerEvent::SessionUpdated` with `{"resumeToken": handle}`; `RealtimeRunner`
   keeps the latest and sends it as `sessionResumption.handle` when it reconnects. The older
   field name `resumptionToken` is read too.
-- **Audio**: 16 kHz PCM16 in, 24 kHz PCM16 out.
+- **Audio**: mono PCM16 in, natively 16 kHz, and 24 kHz PCM16 out. `send_audio` declares the
+  `AudioChunk`'s own rate, which Gemini resamples; `send_audio_base64` declares 16 kHz.
 - **Voices**: `Kore` and the other Gemini voices; `with_voice("Kore")`.
 - **Language**: `with_language("en-US")` pins the spoken language
   (`speechConfig.languageCode`), so transcription does not switch languages on short or

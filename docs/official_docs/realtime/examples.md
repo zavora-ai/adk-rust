@@ -102,7 +102,7 @@ requires:
 | `livekit_gemini_bridge` | `cargo run -p adk-realtime --features livekit,gemini --example livekit_gemini_bridge` | The same bridge to Gemini Live, resampling the room's 24 kHz audio to 16 kHz | `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `GEMINI_API_KEY` |
 | `debug_livekit_auth` | `cargo run -p adk-realtime --features livekit --example debug_livekit_auth` | A LiveKit access token and a room connection | `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` |
 | `openai_webrtc` | `cargo run -p adk-realtime --features openai-webrtc --example openai_webrtc` | OpenAI Realtime over WebRTC instead of WebSocket (needs `cmake`) | `OPENAI_API_KEY` |
-| `heygen_avatar` | `cargo run -p adk-realtime --features heygen-avatar --example heygen_avatar` | A HeyGen LiveAvatar configuration and how it attaches to a `RealtimeAgent`; it prints the configuration and opens no session | `HEYGEN_API_KEY` (optional) |
+| `heygen_avatar` | `cargo run -p adk-realtime --features heygen-avatar --example heygen_avatar` | The refusal the HeyGen provider returns, now that HeyGen has retired its streaming avatar API | Nothing |
 | `did_avatar` | `cargo run -p adk-realtime --features did-avatar --example did_avatar` | A D-ID Realtime Agents avatar configuration, whose own model and voice answer; it prints the configuration and opens no session | `DID_API_KEY`, `DID_AGENT_ID` (both optional) |
 
 ---

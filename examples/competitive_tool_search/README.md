@@ -1,11 +1,11 @@
 # Tool Search and Interruption Detection Example
 
-Validation example for `ToolSearchConfig` filtering and realtime interruption modes.
+Validation example for `ToolSearchConfig` filtering and the `InterruptionDetection` type.
 
 ## What This Shows
 
 - **`ToolSearchConfig`** — regex-based tool filtering for the Anthropic provider
-- **`InterruptionDetection`** — `Manual` versus `Automatic` VAD-based interruption
+- **`InterruptionDetection`** — the default, equality and serialized form of its two values. No session reads the setting yet; turn detection (`VadConfig`) decides an interruption
 
 ## Prerequisites
 

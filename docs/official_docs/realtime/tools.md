@@ -7,11 +7,12 @@ and credentials stay off the client.
 ## How a tool turn flows
 
 1. The model decides it needs a tool and emits `FunctionCallDone { name, arguments, call_id }`.
-2. `RealtimeRunner` looks up the handler for `name`, checks the call against the
-   [governed path](#the-governed-path), and runs it.
-3. The handler's JSON result is sent back to the model as the tool output.
-4. The runner triggers **one** follow-up response; the model speaks the answer,
-   grounded in the result.
+2. The runner looks up the handler for `name`, checks the call against the
+   [governed path](#the-governed-path), and runs it beside the event stream: audio,
+   transcripts and interruptions go on while it works.
+3. The handler's JSON result is sent back to the model as the output of its `call_id`.
+4. Once every tool of the turn has answered, the runner triggers **one** follow-up response;
+   the model speaks the answer, grounded in the results.
 
 The runner handles the round-trip when `auto_respond_tools` is on (the default), so no
 `create_response()` call is needed.
@@ -79,8 +80,8 @@ The handler's `serde_json::Value` is what the model sees, so include a human-rea
 `message` the agent can paraphrase. Two tools registered under one name fail `build` with a
 configuration error.
 
-> Handlers share the runner's task: a handler that blocks the thread stalls the session
-> (see [Tool concurrency](#tool-concurrency)).
+> A handler that awaits does not hold up the session. One that blocks the thread does on
+> `RealtimeRunner` (see [Tool concurrency](#tool-concurrency)).
 
 ## Waiting for a result: `ToolBehavior`
 
@@ -151,7 +152,9 @@ need `adk-tool`'s `graph-memory-tools` feature.
 
 A model can request several tools in one response (for example, "what's the weather and
 the time in London?"). The runner sends each tool's output as it completes, then issues one
-`response.create` once the dispatch response has finished. A response per tool would fail
+`response.create` once every tool has answered and the dispatch response has finished. While
+the user is speaking it waits: the response to what they say answers the results too. A
+response per tool would fail
 on OpenAI with "conversation already has an active response in progress", so sending tool
 output (`send_tool_output`) and triggering the response (`respond_after_tools`) are separate
 steps. When reading events, a tool turn spans two responses (see
@@ -484,9 +487,22 @@ A tool bridged through `IntegratedRealtimeRunner` runs with a `RealtimeToolConte
 
 ## Tool concurrency
 
-`RunnerConfig::max_concurrent_tools` (default 4) bounds how many tool handlers run at
-once. When a response dispatches several calls, the runner queues each on its event loop
-and admits it to execution as a permit frees:
+Tools run beside the event stream on every runner. Which of them run beside each other
+depends on the tool:
+
+| Call | Runs |
+|------|------|
+| An `adk_core::Tool` that is read-only (`is_read_only`), concurrency-safe (`is_concurrency_safe`) and in no batch (`batch_group`) — the rule `LlmAgent` uses, `adk_core::tool_may_overlap` | Beside other such calls, up to `max_concurrent_tools` (default 4) |
+| Any other `adk_core::Tool` | Alone, in the order the model made the calls. A tool declares nothing by default, so it runs alone |
+| A tool that names a `resource_lane` | Once it has the lane, which it takes after its approval and before its timeout starts |
+| A native handler on `RealtimeRunner` | Beside other calls, up to `max_concurrent_tools`. Set it to 1 when handlers must not overlap |
+| A native handler on `IntegratedRealtimeRunner` | Alone |
+
+| Runtime | Bound set with | Where a tool runs |
+|---------|----------------|-------------------|
+| `RealtimeAgent` | `max_concurrent_tools(n)` on the builder | On the agent's event loop |
+| `RealtimeRunner` | `RunnerConfig::max_concurrent_tools` | On the runner's event loop |
+| `IntegratedRealtimeRunner` | `RunnerConfig::max_concurrent_tools` | On a task of its own; `concurrent_tool_dispatch(false)` runs it inside `next_event`, which then returns no event until it ends |
 
 ```rust
 use adk_realtime::RealtimeRunner;
@@ -505,7 +521,7 @@ fn build(model: BoxedModel) -> adk_realtime::Result<RealtimeRunner> {
 }
 ```
 
-Two properties follow:
+These properties follow:
 
 - **Event intake continues during tool execution.** Audio deltas, transcripts, and
   interruptions are handled while tools run, so a handler that waits on something arriving
@@ -514,10 +530,25 @@ Two properties follow:
   automatically, the model is owed a single `create_response`. It is issued once both the
   dispatching response has closed and every dispatched tool has reported — in either
   order, since a response can close while tools are still running.
+- **A repeated call waits for the first.** A call ID the provider delivers again while its
+  tool runs is taken up after that run, so an action ledger answers it from the record.
+- **An interruption does not cancel a tool.** A tool that is running when the user interrupts
+  continues, and its result is sent under its call ID. No response is requested while the user
+  has the floor.
+- **A panic is an answer.** A tool that panics is answered with an error, and the session goes
+  on. A non-idempotent one is recorded as an unknown outcome, as one that times out is.
+- **A tool outlives its session's end.** One that is running when the session closes finishes
+  and is recorded; its result is not sent, as nothing is there to take it. The same holds when
+  the run fails, on a provider error, a guardrail block or a spend refusal: the error is
+  reported after the running tools are recorded, and a call that has not started does not
+  start. The wait is bounded by the tool timeout.
+- **A result survives a reconnect.** With [session recovery](recovery.md), a result that
+  arrives while the session reconnects is delivered to the session that takes over.
 
-> **Important:** the bound governs concurrency, not parallelism. Handlers share the
-> runner's task, so a handler that blocks the thread — synchronous file or network I/O,
-> heavy computation — still stalls the loop. Use `tokio::task::spawn_blocking` for those.
+> **Important:** the bound governs concurrency, not parallelism. On `RealtimeAgent` and
+> `RealtimeRunner` handlers share the event loop's task, so a handler that blocks the thread —
+> synchronous file or network I/O, heavy computation — still stalls the loop. Use
+> `tokio::task::spawn_blocking` for those.
 
 ## Disconnect policy
 
