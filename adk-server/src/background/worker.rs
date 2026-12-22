@@ -1087,10 +1087,11 @@ impl DurableWorker {
             () = self.heartbeat(&run_id, epoch, &lease, &cancel) => Err(Stop::LeaseLost),
             () = lease.lost.notified() => Err(Stop::LeaseLost),
         };
-        // A cancellation requested since the last heartbeat wins over a suspension or a
-        // freeze park, so `request_cancel` still finishes the run `Cancelled`; a server
-        // freeze without a delegate asks for both at once.
-        if matches!(result, Ok(Ok(Attempt::Suspended | Attempt::Frozen)))
+        // A cancellation requested since the last heartbeat wins over a park, so
+        // `request_cancel` still finishes the run `Cancelled` and an approved call it was
+        // about to wait for is not made; a server freeze without a delegate asks for both at
+        // once.
+        if matches!(result, Ok(Ok(Attempt::Parked(_) | Attempt::Suspended | Attempt::Frozen)))
             && !lease.cancel_requested.load(Ordering::SeqCst)
         {
             match self.runs.heartbeat(&run_id, epoch, self.config.lease_ttl).await {

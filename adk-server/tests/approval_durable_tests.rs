@@ -183,22 +183,46 @@ async fn a_quorum_decision_wakes_the_parked_run_and_the_call_executes_once() {
 }
 
 /// Approves the open request of a held call the moment the run says it holds it, which is
-/// before the worker parks the run.
+/// before the worker parks the run, and then cancels the run when `cancel_on` has its store.
 struct DecideBeforePark {
     service: Arc<StoreApprovalService>,
     armed: AtomicBool,
+    cancel_on: Option<Arc<dyn DurableRunStore>>,
 }
 
 #[async_trait]
 impl WorkerHooks for DecideBeforePark {
-    async fn on_event(&self, _run: &RunRecord, event: &Event) {
+    async fn on_event(&self, run: &RunRecord, event: &Event) {
         if event.actions.tool_confirmation.is_none() || !self.armed.load(Ordering::SeqCst) {
             return;
         }
         let inbox = self.service.inbox(InboxQuery::for_group("finance")).await.unwrap();
         let request = inbox.items.first().expect("the held call has an open request");
         self.service.decide(&request.id, request.version, finance("ana")).await.unwrap();
+        if let Some(runs) = &self.cancel_on {
+            runs.request_cancel(&run.run_id).await.unwrap();
+        }
     }
+}
+
+/// The agent `ops`, whose `transfer` needs an approval `service` files.
+fn ops(service: Arc<StoreApprovalService>, executions: &Arc<AtomicUsize>) -> Arc<Runner> {
+    let agent = LlmAgentBuilder::new("ops")
+        .model(Arc::new(TransferModel) as Arc<dyn Llm>)
+        .tool(Arc::new(TransferTool { executions: Arc::clone(executions) }))
+        .require_tool_confirmation("transfer")
+        .build()
+        .unwrap();
+    Arc::new(
+        Runner::builder()
+            .app_name("ops")
+            .agent(Arc::new(agent))
+            .session_service(Arc::new(InMemorySessionService::new()) as Arc<dyn SessionService>)
+            .run_config(RunConfig::builder().approval_service(service).build())
+            .action_ledger(Arc::new(InMemoryActionLedger::new()))
+            .build()
+            .unwrap(),
+    )
 }
 
 /// A run that holds a call again while the request of an earlier, cancelled run is open gets
@@ -213,26 +237,13 @@ async fn a_decision_made_before_a_later_run_parks_on_the_call_resumes_it() {
             .with_router(ApprovalPolicy::new([ApproverSelector::group("finance")])),
     );
     let executions = Arc::new(AtomicUsize::new(0));
-    let agent = LlmAgentBuilder::new("ops")
-        .model(Arc::new(TransferModel) as Arc<dyn Llm>)
-        .tool(Arc::new(TransferTool { executions: Arc::clone(&executions) }))
-        .require_tool_confirmation("transfer")
-        .build()
-        .unwrap();
-    let runner = Arc::new(
-        Runner::builder()
-            .app_name("ops")
-            .agent(Arc::new(agent))
-            .session_service(Arc::new(InMemorySessionService::new()) as Arc<dyn SessionService>)
-            .run_config(RunConfig::builder().approval_service(service.clone()).build())
-            .action_ledger(Arc::new(InMemoryActionLedger::new()))
-            .build()
-            .unwrap(),
-    );
-    let hooks =
-        Arc::new(DecideBeforePark { service: service.clone(), armed: AtomicBool::new(false) });
+    let hooks = Arc::new(DecideBeforePark {
+        service: service.clone(),
+        armed: AtomicBool::new(false),
+        cancel_on: None,
+    });
     let worker = DurableWorker::new(Arc::clone(&runs))
-        .with_agent("ops", runner)
+        .with_agent("ops", ops(service.clone(), &executions))
         .with_hooks(hooks.clone())
         .with_config(
             DurableWorkerConfig::default()
@@ -261,4 +272,57 @@ async fn a_decision_made_before_a_later_run_parks_on_the_call_resumes_it() {
     assert_eq!(executions.load(Ordering::SeqCst), 1, "the approved call executes once");
     let decided = service.inbox(InboxQuery::for_group("finance")).await.unwrap();
     assert!(decided.items.is_empty(), "no second request was opened: {decided:?}");
+}
+
+/// The state of a run cancelled between the approval of its call and its park, and how often
+/// it made the call; a run that holds the call of an earlier, cancelled run with `later`.
+async fn cancelled_before_it_parks(later: bool) -> (RunState, usize) {
+    let runs: Arc<dyn DurableRunStore> = Arc::new(InMemoryRunStore::new());
+    let service = Arc::new(
+        StoreApprovalService::new(Arc::new(InMemoryApprovalStore::new()))
+            .with_run_store(Arc::clone(&runs))
+            .with_router(ApprovalPolicy::new([ApproverSelector::group("finance")])),
+    );
+    let executions = Arc::new(AtomicUsize::new(0));
+    let hooks = Arc::new(DecideBeforePark {
+        service: service.clone(),
+        armed: AtomicBool::new(!later),
+        cancel_on: Some(Arc::clone(&runs)),
+    });
+    let worker = DurableWorker::new(Arc::clone(&runs))
+        .with_agent("ops", ops(service, &executions))
+        .with_hooks(hooks.clone())
+        .with_config(
+            DurableWorkerConfig::default()
+                .with_worker_id("w")
+                .with_poll_interval(Duration::from_millis(20)),
+        )
+        .spawn();
+    let enqueue = |text: &str| {
+        let run = NewRun::new("default", "ops", "alice", "ops", json!(text));
+        let runs = Arc::clone(&runs);
+        async move {
+            let enqueued = runs.enqueue(run.with_session_id("pay-3")).await.unwrap();
+            enqueued.record().unwrap().run_id.clone()
+        }
+    };
+    let mut run = enqueue("send 50 USD").await;
+    if later {
+        wait_for_run(&runs, &run, |run| run.state == RunState::Waiting).await;
+        runs.request_cancel(&run).await.unwrap();
+        hooks.armed.store(true, Ordering::SeqCst);
+        run = enqueue("send it now").await;
+    }
+    let finished = wait_for_run(&runs, &run, |run| run.state.is_terminal()).await;
+    worker.shutdown().await;
+    (finished.state, executions.load(Ordering::SeqCst))
+}
+
+/// A run cancelled after its call was approved and before it parked on it is cancelled, and
+/// the approved call is not made.
+#[tokio::test]
+async fn a_run_cancelled_before_it_parks_on_an_approved_call_does_not_make_it() {
+    let named = cancelled_before_it_parks(false).await;
+    let later = cancelled_before_it_parks(true).await;
+    assert_eq!([named, later], [(RunState::Cancelled, 0); 2]);
 }
