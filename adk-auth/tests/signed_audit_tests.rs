@@ -631,3 +631,41 @@ async fn erasing_a_subject_redacts_its_records_and_the_log_still_verifies() {
     assert!(report.is_valid(), "{report}");
     assert_eq!(report.pruned, 3, "only the subject's bodies are gone");
 }
+
+/// Builds an export of `records` records with a checkpoint after each one.
+async fn checkpointed_every_record(records: u64) -> (AuditExport, NoteVerifier) {
+    let store = Arc::new(InMemoryAuditLogStore::new());
+    let signer = signer("example.com/audit", 7);
+    let log = AuditLog::builder(store.clone(), LOG_ID, signer.clone())
+        .origin("example.com/adk-audit/replica-1")
+        .clock(Arc::new(clock()))
+        .checkpoint_every(1)
+        .open()
+        .await
+        .unwrap();
+    for n in 0..records {
+        log.append(draft(n)).await.unwrap();
+    }
+    (AuditExport::from_store(store.as_ref(), LOG_ID).await.unwrap(), trusted(&signer))
+}
+
+#[tokio::test]
+async fn each_checkpoint_is_checked_against_its_own_prefix_of_the_log() {
+    let (mut export, key) = checkpointed_every_record(100).await;
+    let report = export.verify(std::slice::from_ref(&key));
+    assert!(report.is_valid(), "{report:?}");
+    assert_eq!((report.checkpoints_verified, report.verified_size), (100, 100));
+
+    // Changing record 40 breaks every checkpoint that covers it and none before it.
+    let text = export.entries[40].record.as_mut().unwrap();
+    *text = text.replace("call 40", "call 41");
+    let report = export.verify(&[key]);
+    let broken: Vec<Option<u64>> = report
+        .failures
+        .iter()
+        .filter(|failure| failure.kind == VerifyFailureKind::RootMismatch)
+        .map(|failure| failure.checkpoint_size)
+        .collect();
+    assert_eq!(broken, (41..=100).map(Some).collect::<Vec<_>>());
+    assert_eq!((report.checkpoints_verified, report.verified_size), (40, 40));
+}

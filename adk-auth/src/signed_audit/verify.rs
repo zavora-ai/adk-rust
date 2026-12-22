@@ -10,7 +10,7 @@ use adk_core::audit_log::{
 use serde::{Deserialize, Serialize};
 
 use super::jcs::canonicalize;
-use super::merkle::{leaf_hash, root};
+use super::merkle::{Frontier, leaf_hash};
 use super::note::{CheckpointBody, Note, NoteVerifier};
 
 /// Why a log failed verification.
@@ -304,6 +304,8 @@ pub fn verify(
     ordered.sort_by_key(|checkpoint| checkpoint.size);
     let mut roots_by_size: BTreeMap<u64, AuditHash> = BTreeMap::new();
     let mut rotations = rotations.into_iter().peekable();
+    // Checkpoints are visited in size order, so one pass over the leaves yields every root.
+    let mut frontier = Frontier::default();
 
     for checkpoint in ordered {
         let size = Some(checkpoint.size);
@@ -404,7 +406,10 @@ pub fn verify(
             );
             continue;
         }
-        if root(&leaves[..body.size as usize]) != body.root_hash {
+        for leaf in &leaves[frontier.size as usize..body.size as usize] {
+            frontier.push(*leaf);
+        }
+        if frontier.root() != body.root_hash {
             report.fail(
                 Kind::RootMismatch,
                 None,
