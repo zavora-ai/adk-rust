@@ -107,6 +107,16 @@ impl FollowUp {
         self.running > 0
     }
 
+    /// Whether the turn is over: nothing runs, nothing is owed and no response is active.
+    pub(crate) fn is_settled(&self) -> bool {
+        !self.is_running() && !self.owed && !self.active
+    }
+
+    /// Another session took over, which knows nothing of this one's calls.
+    pub(crate) fn session_replaced(&mut self) {
+        *self = Self { running: self.running, ..Self::default() };
+    }
+
     /// Whether to request the owed response now. `true` is returned once per request.
     pub(crate) fn take_request(&mut self) -> bool {
         let request = self.owed && !self.is_running() && !self.active && !self.caller_speaking;

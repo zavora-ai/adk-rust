@@ -743,6 +743,7 @@ impl IntegratedRealtimeRunner {
                                 "tool dispatch failed (non-fatal)"
                             );
                         }
+                        task_inner.runner.check_resumption_queue().await;
                     });
                 } else if let Err(e) = inner.dispatch_with_policy(call_id, name, arguments).await {
                     tracing::warn!(
@@ -758,10 +759,11 @@ impl IntegratedRealtimeRunner {
             // response so the model speaks its answer using the tool results. This
             // mirrors what `RealtimeRunner::run` does in `handle_event`; the
             // pull-based path must do it explicitly.
-            if let ServerEvent::ResponseDone { .. } = server_event
-                && let Err(e) = inner.runner.respond_after_tools().await
-            {
-                tracing::warn!(error = %e, "post-tool response trigger failed (non-fatal)");
+            if let ServerEvent::ResponseDone { .. } = server_event {
+                if let Err(e) = inner.runner.respond_after_tools().await {
+                    tracing::warn!(error = %e, "post-tool response trigger failed (non-fatal)");
+                }
+                inner.runner.check_resumption_queue().await;
             }
         }
 

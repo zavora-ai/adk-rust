@@ -13,11 +13,17 @@ use crate::session::ContextMutationOutcome;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::RwLock;
 
 /// How long a realtime tool may run before its call is answered with a timeout error.
 pub const DEFAULT_REALTIME_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How often a session update that needs a new connection is attempted before it is dropped.
+const MAX_RESUMPTION_ATTEMPTS: u8 = 3;
+
+/// The wait before a failed reconnection is attempted again, times the failures so far.
+const RESUMPTION_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The agent a realtime runner governs and meters its tool calls under unless
 /// [`RealtimeRunnerBuilder::agent_name`] names another; `IntegratedRealtimeRunner` also
@@ -727,6 +733,8 @@ impl RealtimeRunnerBuilder {
             event_handler: self.event_handler.unwrap_or_else(|| Arc::new(NoOpEventHandler)),
             session: Arc::new(RwLock::new(None)),
             state: Arc::new(RwLock::new(RunnerState::Idle)),
+            swap: tokio::sync::Mutex::new(()),
+            closed: AtomicBool::new(false),
             follow_up: parking_lot::Mutex::new(FollowUp::default()),
             dispatches: AtomicUsize::new(0),
             dispatch_settled: tokio::sync::Notify::new(),
@@ -790,6 +798,11 @@ pub struct RealtimeRunner {
     event_handler: Arc<dyn EventHandler>,
     session: Arc<RwLock<Option<Arc<dyn crate::session::RealtimeSession>>>>,
     state: Arc<RwLock<RunnerState>>,
+    /// Held from the moment a swap takes the old session out until the new one is in, so a
+    /// reader that finds no session waits for it.
+    swap: tokio::sync::Mutex<()>,
+    /// Set by [`close`](Self::close), so a reconnection under way does not outlive it.
+    closed: AtomicBool,
     /// Decides when the single response owed after tool results may be requested.
     follow_up: parking_lot::Mutex<FollowUp>,
     /// Calls dispatched whose result, and the response it owes, are not both sent.
@@ -879,9 +892,38 @@ impl RealtimeRunner {
     pub async fn connect(&self) -> Result<()> {
         let config = self.config.read().await.clone();
         let session = self.connect_scope().within(self.model.connect(config)).await?;
-        let mut guard = self.session.write().await;
-        *guard = Some(session.into());
+        self.closed.store(false, Ordering::Release);
+        self.install(session).await;
+        // The connection carries every update made so far.
+        *self.state.write().await = RunnerState::Idle;
         Ok(())
+    }
+
+    /// Makes `session` the current one, with a conversation in which nothing is owed yet.
+    async fn install(&self, session: crate::session::BoxedSession) {
+        *self.session.write().await = Some(session.into());
+        self.follow_up.lock().session_replaced();
+    }
+
+    /// The session to read next. Waits for a swap under way, and retries one that failed until
+    /// it connects or its attempts are used up. `None` when there is no session to go on with.
+    async fn current_session(&self) -> Option<Arc<dyn crate::session::RealtimeSession>> {
+        loop {
+            drop(self.swap.lock().await);
+            if let Ok(session) = self.session_handle().await {
+                return Some(session);
+            }
+            let failures = match &*self.state.read().await {
+                RunnerState::PendingResumption { attempts, .. }
+                    if !self.closed.load(Ordering::Acquire) =>
+                {
+                    *attempts
+                }
+                _ => return None,
+            };
+            tokio::time::sleep(RESUMPTION_BACKOFF * u32::from(failures)).await;
+            self.run_pending_resumption().await;
+        }
     }
 
     /// The scope a model metered by duration, such as GPT-Live, meters its session in.
@@ -991,6 +1033,17 @@ impl RealtimeRunner {
     /// a resumption is already pending, the previous pending resumption is replaced. This is
     /// intentional: pending session updates represent desired end state, not an ordered command queue.
     /// The policy is last write wins.
+    ///
+    /// [`run`](Self::run) and [`next_event`](Self::next_event) wait while the session is
+    /// swapped and go on with the new one. A tool result belongs to the session that made the
+    /// call, so a swap waits for the running tools and for the answer to their results. A
+    /// reconnection that fails is attempted three times in all while the events are read;
+    /// after that the event stream ends as a disconnect.
+    ///
+    /// # Errors
+    ///
+    /// Returns the provider's error when the update, or the first attempt to reconnect, fails.
+    /// The update itself is kept for the next connection.
     pub async fn update_session_with_bridge(
         &self,
         config: SessionUpdateConfig,
@@ -1029,104 +1082,119 @@ impl RealtimeRunner {
 
             // PATH B: Rigid Initialization (e.g., Gemini)
             // The provider requires us to tear down the WebSocket and establish a new one (Phantom Reconnect).
-            ContextMutationOutcome::RequiresResumption(new_config) => {
-                drop(session); // CRITICAL: Drop the cloned handle before attempting state mutation.
+            ContextMutationOutcome::RequiresResumption(config) => {
+                drop(session);
 
-                // 4. Check the Runner's internal state machine to ensure it is safe to tear down the socket.
-                let mut state_guard = self.state.write().await;
-
-                if *state_guard == RunnerState::Idle {
-                    // Safe to reconnect: The model is neither generating audio nor executing a tool.
-                    drop(state_guard); // Free state lock before the heavy async network operation.
-                    tracing::info!("Runner is idle. Executing resumption immediately.");
-
-                    if let Err(e) =
-                        self.execute_resumption((*new_config).clone(), bridge_message.clone()).await
-                    {
-                        tracing::error!("Immediate resumption failed: {}. Queueing for retry.", e);
-                        // If the reconnect fails (e.g., transient network issue), we must not lose the mutation intent.
-                        // We push it back into the queue for the background loop to retry.
-                        let mut fallback_state = self.state.write().await;
-                        *fallback_state = RunnerState::PendingResumption {
-                            config: Box::new(*new_config),
-                            bridge_message,
-                            attempts: 1,
-                        };
-                        return Err(e);
-                    }
-                } else {
-                    // Unsafe to reconnect: Tearing down the socket now would corrupt the in-flight context.
-                    // We must queue the mutation. The event loop will execute it once it returns to Idle.
-                    if let RunnerState::PendingResumption { .. } = *state_guard {
+                let resumable = {
+                    let mut state = self.state.write().await;
+                    if let RunnerState::PendingResumption { .. } = *state {
                         tracing::warn!(
                             "Runner already had a pending resumption. Overwriting with last-write-wins policy."
                         );
-                    } else {
-                        tracing::info!("Runner is busy ({:?}). Queueing resumption.", *state_guard);
                     }
-
-                    // Queue the intent using a last-write-wins policy.
-                    *state_guard = RunnerState::PendingResumption {
-                        config: new_config,
-                        bridge_message,
-                        attempts: 0,
-                    };
-                }
-                Ok(())
+                    // Tearing the socket down during a response or a tool call would lose it;
+                    // the event loop runs the resumption once the turn is over.
+                    let resumable =
+                        *state == RunnerState::Idle && !self.follow_up.lock().is_running();
+                    *state = RunnerState::PendingResumption { config, bridge_message, attempts: 0 };
+                    resumable
+                };
+                if resumable { self.resume_pending().await } else { Ok(()) }
             }
         }
     }
 
-    /// Internal helper to execute a transport resumption (teardown and rebuild).
-    async fn execute_resumption(
-        &self,
-        new_config: crate::config::RealtimeConfig,
-        bridge_message: Option<String>,
-    ) -> Result<()> {
-        tracing::warn!("Executing transport resumption with new configuration.");
+    /// Swaps the session for one with the pending resumption's configuration, and again while
+    /// a newer update arrives meanwhile. The resumption stays pending until it succeeds or its
+    /// attempts are used up, so a caller that drops this future loses no update.
+    async fn resume_pending(&self) -> Result<()> {
+        let _swap = self.swap.lock().await;
+        loop {
+            let pending = self.state.read().await.clone();
+            let RunnerState::PendingResumption { config, bridge_message, attempts } = &pending
+            else {
+                return Ok(());
+            };
+            if self.closed.load(Ordering::Acquire) {
+                return Err(RealtimeError::SessionClosed);
+            }
+            tracing::info!(attempt = attempts + 1, "reconnecting with the new configuration");
 
-        // 1. Extract the old session safely under the write lock.
-        let old_session = {
-            let mut write_guard = self.session.write().await;
-            write_guard.take()
-        };
+            // Taken out first and closed without the lock, so nothing is sent on a session
+            // that is going away.
+            let old_session = self.session.write().await.take();
+            if let Some(session) = old_session
+                && let Err(e) = session.close().await
+            {
+                tracing::warn!(error.kind = e.kind(), "the old session did not close cleanly");
+            }
 
-        // 2. Explicitly tear down the old WebSocket connection to release upstream resources.
-        // Do this WITHOUT holding the lock across `.await`.
-        if let Some(session) = old_session
-            && let Err(e) = session.close().await
-        {
-            tracing::warn!("Failed to cleanly close old session during resumption: {}", e);
+            // On a provider that resumes sessions (Gemini Live) the configuration carries the
+            // cached `resumeToken`.
+            let connected =
+                self.connect_scope().within(self.model.connect((**config).clone())).await;
+            let new_session = match connected {
+                Ok(session) => session,
+                Err(error) => {
+                    let mut state = self.state.write().await;
+                    if *state == pending {
+                        *state = if attempts + 1 >= MAX_RESUMPTION_ATTEMPTS {
+                            tracing::error!("the session could not be reconnected; giving up");
+                            RunnerState::Idle
+                        } else {
+                            RunnerState::PendingResumption {
+                                config: config.clone(),
+                                bridge_message: bridge_message.clone(),
+                                attempts: attempts + 1,
+                            }
+                        };
+                    }
+                    return Err(error);
+                }
+            };
+            if self.closed.load(Ordering::Acquire) {
+                let _ = new_session.close().await;
+                return Err(RealtimeError::SessionClosed);
+            }
+            self.install(new_session).await;
+            let superseded = {
+                let mut state = self.state.write().await;
+                let superseded = *state != pending;
+                if !superseded {
+                    *state = RunnerState::Idle;
+                }
+                superseded
+            };
+            if superseded {
+                continue;
+            }
+            tracing::info!("reconnected with the new configuration");
+
+            // Explains the change to the model, such as a new persona.
+            if let Some(message) = bridge_message.clone() {
+                self.inject_bridge_message(message).await?;
+            }
+            return Ok(());
         }
+    }
 
-        // 3. Establish a brand new connection using the provider-agnostic factory interface.
-        // If the provider supports resumption natively (like Gemini), the `new_config`
-        // payload already contains the cached `resumeToken`.
-        let new_session = self.connect_scope().within(self.model.connect(new_config)).await?;
-
-        // 4. Overwrite the active session pointer with the newly connected transport.
-        {
-            let mut write_guard = self.session.write().await;
-            *write_guard = Some(new_session.into());
+    /// Runs the pending resumption for the event loop, which reports a failure to the handler
+    /// and goes on: the next read retries it or ends the stream.
+    async fn run_pending_resumption(&self) {
+        if let Err(error) = self.resume_pending().await {
+            tracing::error!(error.kind = error.kind(), "reconnecting the session failed");
+            if let Err(error) = self.event_handler.on_error(&error).await {
+                tracing::warn!(error.kind = error.kind(), "the error handler failed");
+            }
         }
-
-        // 5. If the orchestrator provided a bridge message (e.g. to explain the domain shift),
-        // safely inject it into the new connection's context window.
-        if let Some(msg) = bridge_message {
-            self.inject_bridge_message(msg).await?;
-        }
-
-        tracing::info!("Resumption complete. New transport established.");
-        Ok(())
     }
 
     /// Internal helper to safely inject a bridge message directly into the active session.
     ///
     /// This intentionally bypasses the `send_client_event` router to avoid `E0733`
     /// (un-Boxed async recursion) where `send_client_event` -> `update_session` ->
-    /// `execute_resumption` -> `send_client_event` creates an infinite compiler loop.
+    /// `resume_pending` -> `send_client_event` creates an infinite compiler loop.
     async fn inject_bridge_message(&self, msg: String) -> Result<()> {
-        tracing::info!("Injecting bridge message post-resumption.");
         let event = crate::events::ClientEvent::Message {
             role: "user".to_string(),
             parts: vec![adk_core::types::Part::Text { text: msg }],
@@ -1224,28 +1292,37 @@ impl RealtimeRunner {
     /// ```
     pub async fn next_event(&self) -> Option<Result<ServerEvent>> {
         let event = self.read_event().await?;
-        if let Ok(event) = &event
-            && let Err(error) = self.observe_event(event).await
-        {
-            return Some(Err(error));
+        if let Ok(event) = &event {
+            if let Err(error) = self.observe_event(event).await {
+                return Some(Err(error));
+            }
+            if let ServerEvent::ResponseDone { .. } = event {
+                self.check_resumption_queue().await;
+            }
         }
         Some(event)
     }
 
     /// Reads the session's next event without observing it, so a caller may drop the read for
-    /// another branch of a `select!` and lose nothing.
+    /// another branch of a `select!` and lose nothing. Goes on with the new session when this
+    /// one is swapped.
     pub(crate) async fn read_event(&self) -> Option<Result<ServerEvent>> {
-        let session = match self.session_handle().await {
-            Ok(session) => session,
-            Err(_) => {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                return None;
-            }
+        let Some(mut session) = self.current_session().await else {
+            // A caller that polls without a session does not spin.
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            return None;
         };
-
-        // Some sessions might yield inside next_event, but just in case, yield here too
-        tokio::task::yield_now().await;
-        session.next_event().await
+        loop {
+            // Some sessions might yield inside next_event, but just in case, yield here too
+            tokio::task::yield_now().await;
+            if let Some(event) = session.next_event().await {
+                return Some(event);
+            }
+            match self.current_session().await {
+                Some(next) if !Arc::ptr_eq(&next, &session) => session = next,
+                _ => return None,
+            }
+        }
     }
 
     /// Follows the conversation's state through `event`, and meters it when it starts or
@@ -1263,6 +1340,30 @@ impl RealtimeRunner {
         event: &ServerEvent,
     ) -> Result<Option<adk_core::UsageMetadata>> {
         self.follow_up.lock().observe(event);
+        match event {
+            ServerEvent::ResponseCreated { .. } => {
+                let mut state = self.state.write().await;
+                if let RunnerState::Idle = *state {
+                    *state = RunnerState::Generating;
+                }
+            }
+            ServerEvent::FunctionCallDone { .. } => {
+                let mut state = self.state.write().await;
+                if let RunnerState::Generating | RunnerState::Idle = *state {
+                    *state = RunnerState::ExecutingTool;
+                }
+            }
+            // Gemini's resumption handle, for the next connection.
+            ServerEvent::SessionUpdated { session, .. } => {
+                if let Some(token) = session.get("resumeToken").and_then(|token| token.as_str()) {
+                    let mut config = self.config.write().await;
+                    let mut extra = config.extra.take().unwrap_or_else(|| serde_json::json!({}));
+                    extra["resumeToken"] = serde_json::Value::String(token.to_string());
+                    config.extra = Some(extra);
+                }
+            }
+            _ => {}
+        }
         let Some(meter) = &self.meter else {
             return Ok(None);
         };
@@ -1426,10 +1527,18 @@ impl RealtimeRunner {
         // provider event never waits for a tool. `max_concurrent_tools` bounds how many
         // are past their permit acquisition at once.
         let mut running_tools = FuturesUnordered::new();
+        let mut started = false;
 
         loop {
-            let session = self.session_handle().await?;
-            let old_session_id = session.session_id().to_string();
+            let session = match self.current_session().await {
+                Some(session) => session,
+                None if started => {
+                    self.disconnected(running_tools).await?;
+                    break;
+                }
+                None => return Err(RealtimeError::connection("Not connected")),
+            };
+            started = true;
 
             // With no tools in flight there is nothing to drain, and polling an empty
             // `FuturesUnordered` in a `select!` would spin.
@@ -1440,6 +1549,7 @@ impl RealtimeRunner {
                     biased;
                     Some(finished) = running_tools.next() => {
                         tool_delivered(finished)?;
+                        self.check_resumption_queue().await;
                         continue;
                     }
                     event = session.next_event() => event,
@@ -1465,22 +1575,12 @@ impl RealtimeRunner {
                     return Err(e);
                 }
                 None => {
-                    // Session closed or swapped out. Check if a new session was installed (e.g., during reconnect).
-                    let current_session_id = self.session_id().await;
-                    if let Some(id) = current_session_id
-                        && id != old_session_id
+                    if let Some(next) = self.current_session().await
+                        && !Arc::ptr_eq(&next, &session)
                     {
-                        // A new session handle was installed concurrently. Continue polling.
                         continue;
                     }
-                    // A real disconnect. Dispatched tools finish rather than being dropped
-                    // mid-flight, where the outcome of their effects would be unknown.
-                    while let Some(finished) = running_tools.next().await {
-                        tool_delivered(finished)?;
-                    }
-                    // Surfaced distinctly: `run` returning `Ok(())` alone cannot be told
-                    // apart from a graceful `close`.
-                    self.event_handler.on_disconnect().await?;
+                    self.disconnected(running_tools).await?;
                     break;
                 }
             }
@@ -1488,25 +1588,24 @@ impl RealtimeRunner {
         Ok(())
     }
 
+    /// Ends the loop on a disconnect. Dispatched tools finish rather than being dropped
+    /// mid-flight, where the outcome of their effects would be unknown.
+    async fn disconnected(
+        &self,
+        mut running_tools: impl futures::Stream<Item = Result<()>> + Unpin,
+    ) -> Result<()> {
+        use futures::StreamExt;
+
+        while let Some(finished) = running_tools.next().await {
+            tool_delivered(finished)?;
+        }
+        // Surfaced distinctly: `run` returning `Ok(())` alone cannot be told apart from a
+        // graceful `close`.
+        self.event_handler.on_disconnect().await
+    }
+
     /// Process a single event.
     async fn handle_event(&self, event: ServerEvent) -> Result<Option<PendingToolCall>> {
-        // Track state transitions before forwarding the event
-        match &event {
-            ServerEvent::ResponseCreated { .. } => {
-                let mut state = self.state.write().await;
-                if let RunnerState::Idle = *state {
-                    *state = RunnerState::Generating;
-                }
-            }
-            ServerEvent::FunctionCallDone { .. } => {
-                let mut state = self.state.write().await;
-                if let RunnerState::Generating | RunnerState::Idle = *state {
-                    *state = RunnerState::ExecutingTool;
-                }
-            }
-            _ => {}
-        }
-
         match event {
             ServerEvent::AudioDelta { delta, item_id, .. } => {
                 self.event_handler.on_audio(&delta, &item_id).await?;
@@ -1528,7 +1627,7 @@ impl RealtimeRunner {
                 // If this response dispatched tool call(s), send the one owed
                 // follow-up response now that it's closed.
                 self.respond_after_tools().await?;
-                self.check_resumption_queue().await?;
+                self.check_resumption_queue().await;
             }
             ServerEvent::FunctionCallDone { call_id, name, arguments, .. }
                 if self.runner_config.auto_execute_tools =>
@@ -1536,18 +1635,6 @@ impl RealtimeRunner {
                 // Returned rather than awaited: the run loop dispatches it so event
                 // intake — audio deltas included — continues while the tool runs.
                 return Ok(Some(PendingToolCall { call_id, name, arguments }));
-            }
-            ServerEvent::SessionUpdated { session, .. } => {
-                // Check if the generic session update contains a resumption token
-                if let Some(token) = session.get("resumeToken").and_then(|t| t.as_str()) {
-                    tracing::info!(
-                        "Received Gemini sessionResumption token, saving for future reconnects."
-                    );
-                    let mut config = self.config.write().await;
-                    let mut extra = config.extra.clone().unwrap_or_else(|| serde_json::json!({}));
-                    extra["resumeToken"] = serde_json::Value::String(token.to_string());
-                    config.extra = Some(extra);
-                }
             }
             ServerEvent::Error { error, .. } => {
                 let err = RealtimeError::server(error.code.unwrap_or_default(), error.message);
@@ -1560,64 +1647,25 @@ impl RealtimeRunner {
         Ok(None)
     }
 
-    /// Safely transitions the runner back to Idle and executes any queued resumptions.
-    async fn check_resumption_queue(&self) -> Result<()> {
-        // 1. Acquire the state lock to inspect the queue.
-        let mut state = self.state.write().await;
-
-        // 2. Extract the pending configuration and attempt count if one exists.
-        let pending =
-            if let RunnerState::PendingResumption { config, bridge_message, attempts } = &*state {
-                Some((config.clone(), bridge_message.clone(), *attempts))
-            } else {
-                None
-            };
-
-        if let Some((config, bridge_message, attempts)) = pending {
-            tracing::info!(
-                "Executing queued resumption after turn completion. (Attempt {})",
-                attempts + 1
-            );
-
-            // 3. Mark the state as Idle so the background loop is unblocked.
-            *state = RunnerState::Idle;
-
-            // 4. Release the state lock *before* performing the heavy async socket connection.
-            drop(state);
-
-            // 5. Attempt the actual transport teardown/rebuild.
-            if let Err(e) = self.execute_resumption((*config).clone(), bridge_message.clone()).await
-            {
-                tracing::error!("Resumption failed: {}.", e);
-
-                // 6. If the reconnect fails (e.g., transient network error), re-acquire the lock
-                // to safely handle the retry logic without crashing the event loop.
-                let mut fallback_state = self.state.write().await;
-
-                // 7. Enforce a maximum retry budget to prevent infinite "hot-looping"
-                if attempts + 1 >= 3 {
-                    tracing::error!(
-                        "Maximum resumption attempts reached (3). Dropping queued mutation to prevent infinite loop."
-                    );
-                    *fallback_state = RunnerState::Idle;
-                } else {
-                    tracing::info!("Restoring pending queue state for retry.");
-                    *fallback_state = RunnerState::PendingResumption {
-                        config,
-                        bridge_message,
-                        attempts: attempts + 1,
-                    };
-                }
-
-                // 8. Do not return Err(e) here, as that would permanently kill the `run()` loop.
-                // Instead, report the error to the downstream handler and allow the event loop to continue spinning.
-                let _ = self.event_handler.on_error(&e).await;
-            }
-        } else {
-            // No resumptions were queued; simply mark as Idle.
-            *state = RunnerState::Idle;
+    /// Marks the runner idle and runs a queued resumption, once the turn is over: no response
+    /// is active, no tool is running and every result is answered.
+    pub(crate) async fn check_resumption_queue(&self) {
+        // Bound first: the guard must not live across an await.
+        let settled = self.follow_up.lock().is_settled();
+        if !settled {
+            return;
         }
-        Ok(())
+        let pending = {
+            let mut state = self.state.write().await;
+            let pending = matches!(*state, RunnerState::PendingResumption { .. });
+            if !pending {
+                *state = RunnerState::Idle;
+            }
+            pending
+        };
+        if pending {
+            self.run_pending_resumption().await;
+        }
     }
 
     /// Runs one call through the governed path: the
@@ -1830,8 +1878,10 @@ impl RealtimeRunner {
         self.request_follow_up().await
     }
 
-    /// Close the session.
+    /// Close the session. A reconnection under way is abandoned: its session is closed as soon
+    /// as it connects.
     pub async fn close(&self) -> Result<()> {
+        self.closed.store(true, Ordering::Release);
         if let Some(meter) = &self.meter {
             meter.abandon().await;
         }
