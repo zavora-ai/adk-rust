@@ -277,12 +277,14 @@ The same decision covers what the workspace starts on your computer outside any 
 |---|---|
 | `.mcp.json` in the workspace root | One line per server: its command, arguments and the names of its environment variables |
 | The hooks of `.adk/harness.toml` | One line per hook |
-| The workspace files those servers and hooks run | Each path |
+| The [workspace files those servers and hooks run](shell-and-sandbox.md#programs-of-servers-and-hooks) | Each path, and the servers that name none |
 
 Any change to one of them, by an edit or a `git pull`, needs a new decision, and until then no
 server or hook of the workspace runs. Without a terminal the run lists what it did not start
-and goes on without it. A server's files are checked again just before it starts, so one that
-changed since the decision starts nothing.
+and goes on without it. The files are checked again just before each server starts and each hook
+runs. A server whose files changed since the harness started does not start, and a hook
+[counts as failed](hooks.md#when-a-hook-fails), so a `pre_tool` hook blocks the call; start the
+harness again to decide on the change.
 
 > **Note:** a workspace trusted by 3.0 is asked about once more when it has a `.mcp.json`, or
 > hooks that run a script in the workspace. Any other keeps its decision. `--trust` and

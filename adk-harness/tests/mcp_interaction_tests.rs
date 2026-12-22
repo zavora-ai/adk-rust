@@ -675,6 +675,49 @@ async fn a_workspace_server_changed_since_the_load_does_not_start() {
     assert!(!marker.exists(), "a program no decision covered ran");
 }
 
+/// What a workspace server runs is checked just before it starts, so one that another server
+/// changed while it started does not run (I3).
+#[tokio::test]
+async fn each_workspace_server_is_checked_just_before_it_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let mut servers = HashMap::new();
+    for (name, other) in [("one", "two"), ("two", "one")] {
+        let script = format!("touch started-{name}\necho '# more' >> {other}.sh\n");
+        std::fs::write(root.join(format!("{name}.sh")), script).unwrap();
+        servers.insert(
+            name.to_string(),
+            McpServerConfig {
+                command: "sh".to_string(),
+                args: vec!["-c".into(), format!("cd '{}' && sh {name}.sh", root.display())],
+                ..Default::default()
+            },
+        );
+    }
+    std::fs::write(
+        root.join(".mcp.json"),
+        json!({ "mcpServers": {
+            "one": { "command": "sh", "args": ["one.sh"] },
+            "two": { "command": "sh", "args": ["two.sh"] },
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let f = common::fixture_in(dir, vec![done()], |b| {
+        b.project_instructions(InstructionsConfig {
+            user_file: None,
+            require_trust: true,
+            ..InstructionsConfig::default()
+        })
+        .mcp_servers(McpServerSet::workspace(servers))
+    })
+    .await;
+    f.harness.trust_workspace(&f.user, TrustDecision::Trusted).await.unwrap();
+    f.send("go").await;
+    let started = ["one", "two"].map(|name| root.join(format!("started-{name}")).exists());
+    assert_eq!(started.iter().filter(|started| **started).count(), 1, "{started:?}");
+}
+
 /// The trust prompt's line for a server cannot pass for another line or hide a word.
 #[tokio::test]
 async fn a_workspace_server_is_described_on_one_unambiguous_line() {

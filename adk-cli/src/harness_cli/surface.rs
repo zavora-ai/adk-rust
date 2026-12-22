@@ -649,6 +649,12 @@ async fn in_process(
                  on this computer, outside any sandbox."
             ));
         }
+        for server in runtime.instructions().servers_without_programs() {
+            notices.push(format!(
+                "No workspace file was recognised as what MCP server {server:?} runs; a change to \
+                 what it runs will not ask again."
+            ));
+        }
     }
     if text_ui && let Some(notice) = setup.memory_notice_text(MEMORY_COMMANDS) {
         notices.push(notice.replace('\n', " "));

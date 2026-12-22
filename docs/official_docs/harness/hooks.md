@@ -40,8 +40,8 @@ including `{"decision": "allow"}`, plain text or no output, is `continue`.
 ### When a hook fails
 
 A hook fails when it exits non-zero, crashes (ends on a signal), times out, cannot be
-launched — a `host` hook refused in Auto, for one — or its `harness.hook.ran` record cannot be
-written. Its standard output is then ignored and its `on_failure` applies; the counterpart of
+launched — a `host` hook refused in Auto, or a workspace hook whose files changed since the
+harness started — or its `harness.hook.ran` record cannot be written. Its standard output is then ignored and its `on_failure` applies; the counterpart of
 the Claude Agent SDK's `on_failure`:
 
 | Event | Default | `on_failure = "block"` | `on_failure = "continue"` |
