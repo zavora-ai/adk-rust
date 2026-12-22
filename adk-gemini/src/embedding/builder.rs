@@ -10,6 +10,10 @@ use crate::{
     client::{Error as ClientError, GeminiClient},
 };
 
+/// Most contents one `batchEmbedContents` request takes, the limit the API reference gives for
+/// a synchronous embedding batch. The reference states no limit on a batch's total size.
+const MAX_BATCH_CONTENTS: usize = 100;
+
 /// Builder for embed generation requests
 pub struct EmbedBuilder {
     client: Arc<GeminiClient>,
@@ -85,7 +89,16 @@ impl EmbedBuilder {
         self.client.embed_content(request).await
     }
 
-    /// Execute the request
+    /// Embeds every content and returns the embeddings in the order the contents were added.
+    ///
+    /// The contents are sent 100 at a time, the most one `batchEmbedContents` request takes,
+    /// one request after another. On Vertex AI, whose Gemini embedding models take one content
+    /// per request, each content is a request of its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the first request that fails; the embeddings received before it are
+    /// dropped.
     #[instrument(skip_all, fields(
         batch.size = self.contents.len(),
         task.type = self.task_type.as_ref().map(AsRef::<str>::as_ref),
@@ -93,19 +106,24 @@ impl EmbedBuilder {
         output.dimensionality = self.output_dimensionality
     ))]
     pub async fn execute_batch(self) -> Result<BatchContentEmbeddingResponse, ClientError> {
-        let mut batch_request = BatchEmbedContentsRequest { requests: Vec::new() };
-
-        for content in self.contents {
-            let request = EmbedContentRequest {
-                model: self.client.model.clone(),
-                content: content.clone(),
-                task_type: self.task_type.clone(),
-                title: self.title.clone(),
-                output_dimensionality: self.output_dimensionality,
-            };
-            batch_request.requests.push(request);
+        let mut embeddings = Vec::with_capacity(self.contents.len());
+        let mut contents = self.contents.into_iter().peekable();
+        while contents.peek().is_some() {
+            let requests = contents
+                .by_ref()
+                .take(MAX_BATCH_CONTENTS)
+                .map(|content| EmbedContentRequest {
+                    model: self.client.model.clone(),
+                    content,
+                    task_type: self.task_type.clone(),
+                    title: self.title.clone(),
+                    output_dimensionality: self.output_dimensionality,
+                })
+                .collect();
+            let response =
+                self.client.embed_content_batch(BatchEmbedContentsRequest { requests }).await?;
+            embeddings.extend(response.embeddings);
         }
-
-        self.client.embed_content_batch(batch_request).await
+        Ok(BatchContentEmbeddingResponse { embeddings })
     }
 }
