@@ -255,6 +255,18 @@ pub async fn wallet_store_conformance(store: &dyn WalletStore) {
             .is_empty(),
         "a payment moved by a compare-and-set leaves its old state's listing"
     );
+    let mut uncertain = settled_after.clone();
+    uncertain.state = PaymentState::Uncertain;
+    store.update(&uncertain).await.expect("update");
+    assert_eq!(
+        store.list(&PaymentQuery::new(&decided).state(PaymentState::Uncertain)).await.unwrap(),
+        vec![uncertain.clone()],
+        "a payment with an unknown outcome is listed by its state"
+    );
+    assert!(
+        store.update_if(&settled_after, PaymentState::Uncertain).await.unwrap(),
+        "a compare-and-set settles a payment with an unknown outcome"
+    );
 
     let old = record(&wallet, "key-2", SpendCategory::Advertising, now - Duration::days(40));
     store.insert(old.clone()).await.expect("insert");

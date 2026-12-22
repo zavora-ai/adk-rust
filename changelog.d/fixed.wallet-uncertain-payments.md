@@ -1,0 +1,25 @@
+- **A payment that may have gone through is no longer recorded as failed** (`adk-payments`,
+  `wallet`, Experimental): a rail that timed out after the money moved left the payment `failed`,
+  its debit voided and its budget released, with a message asking for a new key. It is now
+  `PaymentState::Uncertain`: the debit and the budget are kept and the owner gets a P2 alarm. The
+  rail's statement settles it in `Wallet::reconcile`, or an owner does with
+  `Wallet::resolve_uncertain`. A rail or provider error means so unless its category refuses the
+  payment or its code is `wallet.not_sent`; `Unavailable` is among them.
+- **The same payment is not made twice while one has no outcome** (`adk-payments`, `wallet`): the
+  same amount to the same payee with the same rail data, asked for under another key, from another
+  process or by an approval, is refused with `wallet.payment_in_progress` while the first is being
+  made and with `wallet.payment_uncertain` while it is uncertain. One that differs only in its rail
+  data is held for the owner (`HoldReason::MayRepeat`). A second purchase goes through once the
+  first has settled, so parallel payments of one amount to one payee need their own rail data.
+- **Payments a caller or a stopped process gave up on are recovered** (`adk-payments`, `wallet`):
+  they stayed `executing` for good, and every retry was told to wait. They become uncertain at once
+  when the caller gives up, and after `WalletBuilder::interrupted_after` (15 minutes) when the
+  process stopped.
+- **The wallet keeps track of money when a store or provider fails** (`adk-payments`, `wallet`): a
+  settled payment the store did not record is recorded once the store answers and is spent once,
+  and `Wallet::reconcile` asks again for the debit of a failed payment that was not returned.
+- **`wallet_status` lists uncertain payments** (`adk-payments`, `wallet`), and the website shows
+  them with the held ones (`adk-website`).
+  **Upgrade note:** upgrade every process that shares a wallet store together. 3.0 cannot read an
+  `uncertain` row or a `may_repeat` hold, so one that is still on it fails to list the wallet's
+  payments, and it does not compare its payments with those of the others.

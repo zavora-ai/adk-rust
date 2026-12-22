@@ -39,12 +39,13 @@ const BACKEND: &str = "redis";
 const LAYOUT: i64 = 1;
 
 /// Every state, in the order the scripts take their index keys.
-const STATES: [PaymentState; 5] = [
+const STATES: [PaymentState; 6] = [
     PaymentState::Held,
     PaymentState::Executing,
     PaymentState::Settled,
     PaymentState::Rejected,
     PaymentState::Failed,
+    PaymentState::Uncertain,
 ];
 
 /// KEYS: layout. ARGV: this release's layout version.
@@ -56,7 +57,7 @@ if stored < mine then redis.call('SET', KEYS[1], ARGV[1]) end
 return mine
 ";
 
-/// KEYS: payments, keys, seq, order, at, then the five state indexes. ARGV: id, key, record,
+/// KEYS: payments, keys, seq, order, at, then the six state indexes. ARGV: id, key, record,
 /// instant, the state's position among the indexes. Returns `{1}` when inserted, else
 /// `{0, the stored record}`.
 const INSERT_SCRIPT: &str = r"
@@ -71,19 +72,19 @@ redis.call('ZADD', KEYS[5 + tonumber(ARGV[5])], seq, ARGV[1])
 return {1}
 ";
 
-/// KEYS: payments, order, at, then the five state indexes. ARGV: id, record, instant, the
+/// KEYS: payments, order, at, then the six state indexes. ARGV: id, record, instant, the
 /// state's position among the indexes. Returns 0 when the payment is not stored.
 const UPDATE_SCRIPT: &str = r"
 if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then return 0 end
 local seq = redis.call('ZSCORE', KEYS[2], ARGV[1]) or '0'
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 redis.call('ZADD', KEYS[3], ARGV[3], ARGV[1])
-for i = 4, 8 do redis.call('ZREM', KEYS[i], ARGV[1]) end
+for i = 4, 9 do redis.call('ZREM', KEYS[i], ARGV[1]) end
 redis.call('ZADD', KEYS[3 + tonumber(ARGV[4])], seq, ARGV[1])
 return 1
 ";
 
-/// KEYS: payments, order, at, then the five state indexes. ARGV: id, record, instant, the
+/// KEYS: payments, order, at, then the six state indexes. ARGV: id, record, instant, the
 /// new state's position among the indexes, the expected state's position. Returns 0 when the
 /// payment is not stored, -1 when it is in another state than expected, else 1.
 const UPDATE_IF_SCRIPT: &str = r"
@@ -92,7 +93,7 @@ if not redis.call('ZSCORE', KEYS[3 + tonumber(ARGV[5])], ARGV[1]) then return -1
 local seq = redis.call('ZSCORE', KEYS[2], ARGV[1]) or '0'
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 redis.call('ZADD', KEYS[3], ARGV[3], ARGV[1])
-for i = 4, 8 do redis.call('ZREM', KEYS[i], ARGV[1]) end
+for i = 4, 9 do redis.call('ZREM', KEYS[i], ARGV[1]) end
 redis.call('ZADD', KEYS[3 + tonumber(ARGV[4])], seq, ARGV[1])
 return 1
 ";
@@ -241,7 +242,7 @@ impl RedisWalletStore {
         format!("{}:{{{encoded}}}:{suffix}", self.namespace_segment())
     }
 
-    /// The five state indexes of `wallet`, in [`STATES`] order.
+    /// The six state indexes of `wallet`, in [`STATES`] order.
     fn state_keys(&self, wallet: &str) -> Vec<String> {
         STATES
             .iter()
@@ -367,9 +368,12 @@ impl WalletStore for RedisWalletStore {
 
     async fn list(&self, query: &PaymentQuery) -> Result<Vec<PaymentRecord>> {
         let wallet = &query.wallet;
-        // Few payments wait or execute at once, so their state index is the narrowest read;
+        // Few payments wait or are open at once, so their state index is the narrowest read;
         // otherwise a window narrows by instant, rounded so it is never narrower than asked.
-        let few = matches!(query.state, Some(PaymentState::Held | PaymentState::Executing));
+        let few = matches!(
+            query.state,
+            Some(PaymentState::Held | PaymentState::Executing | PaymentState::Uncertain)
+        );
         let (index, args) = match (query.state, query.from.or(query.to)) {
             (Some(state), _) if few => {
                 (self.key(wallet, &format!("state:{}", state_name(state))), vec!["all".into()])
