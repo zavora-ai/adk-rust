@@ -16,6 +16,33 @@ pub enum ContextMutationOutcome {
     RequiresResumption(Box<crate::config::RealtimeConfig>),
 }
 
+/// Why a provider closed the stream, when it said.
+///
+/// A closed transport and a provider that deliberately hung up both reach a
+/// polling caller as `next_event() -> None`, so without this they produce the
+/// same terminal record. Distinguishing them matters: "the provider aborted an
+/// idle session" and "the network dropped" call for different responses, and
+/// an application that records the first as a generic stream failure sends an
+/// operator looking for a defect that is not there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisconnectReason {
+    /// The WebSocket close code, if the peer sent a close frame.
+    pub code: Option<u16>,
+    /// The peer's stated reason. Provider text, so treat it as data.
+    pub reason: String,
+}
+
+impl std::fmt::Display for DisconnectReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.code {
+            Some(code) if !self.reason.is_empty() => write!(f, "{code}:{}", self.reason),
+            Some(code) => write!(f, "{code}"),
+            None if !self.reason.is_empty() => write!(f, "{}", self.reason),
+            None => write!(f, "unknown"),
+        }
+    }
+}
+
 /// A real-time bidirectional streaming session.
 ///
 /// This trait provides a unified interface for real-time voice/audio sessions
@@ -45,33 +72,6 @@ pub enum ContextMutationOutcome {
 ///     Ok(())
 /// }
 /// ```
-/// Why a provider closed the stream, when it said.
-///
-/// A closed transport and a provider that deliberately hung up both reach a
-/// polling caller as `next_event() -> None`, so without this they produce the
-/// same terminal record. Distinguishing them matters: "the provider aborted an
-/// idle session" and "the network dropped" call for different responses, and
-/// an application that records the first as a generic stream failure sends an
-/// operator looking for a defect that is not there.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DisconnectReason {
-    /// The WebSocket close code, if the peer sent a close frame.
-    pub code: Option<u16>,
-    /// The peer's stated reason. Provider text, so treat it as data.
-    pub reason: String,
-}
-
-impl std::fmt::Display for DisconnectReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.code {
-            Some(code) if !self.reason.is_empty() => write!(f, "{code}:{}", self.reason),
-            Some(code) => write!(f, "{code}"),
-            None if !self.reason.is_empty() => write!(f, "{}", self.reason),
-            None => write!(f, "unknown"),
-        }
-    }
-}
-
 #[async_trait]
 pub trait RealtimeSession: Send + Sync {
     /// Get the session ID.
@@ -136,6 +136,20 @@ pub trait RealtimeSession: Send + Sync {
 
     /// Interrupt/cancel the current response.
     async fn interrupt(&self) -> Result<()>;
+
+    /// Tells the provider that the user heard only the first `heard` of the speech of
+    /// `item_id`, so the conversation does not hold words they missed.
+    ///
+    /// The runners call this when the user interrupts. The default does nothing, for a
+    /// provider that tracks its own playback or has no such message.
+    async fn truncate_audio(
+        &self,
+        _item_id: &str,
+        _content_index: u32,
+        _heard: std::time::Duration,
+    ) -> Result<()> {
+        Ok(())
+    }
 
     /// Send a raw client event.
     async fn send_event(&self, event: ClientEvent) -> Result<()>;

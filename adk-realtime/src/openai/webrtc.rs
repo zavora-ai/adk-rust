@@ -750,6 +750,10 @@ impl OpenAITransportLink for OpenAIWebRTCSession {
         }
     }
 
+    fn provider_plays_audio(&self) -> bool {
+        true
+    }
+
     async fn configure_session(&self, config: RealtimeConfig) -> Result<()> {
         refuse_g711(&config)?;
         let session = crate::openai::protocol::convert_config_to_openai(&config);

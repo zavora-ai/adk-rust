@@ -113,6 +113,7 @@ pub mod error;
 pub mod events;
 mod follow_up;
 pub mod model;
+mod playback;
 pub mod runner;
 pub mod session;
 

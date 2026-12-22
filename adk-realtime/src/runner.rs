@@ -9,6 +9,7 @@ use crate::events::{ServerEvent, ToolCall, ToolResponse};
 use crate::follow_up::FollowUp;
 use crate::metering::{RealtimePricing, ResponseMeter};
 use crate::model::BoxedModel;
+use crate::playback::{Cut, Playback};
 use crate::session::ContextMutationOutcome;
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -725,6 +726,8 @@ impl RealtimeRunnerBuilder {
             self.pricing,
         );
 
+        let playback = parking_lot::Mutex::new(Playback::new(config.output_audio_format));
+
         Ok(RealtimeRunner {
             model,
             config: Arc::new(RwLock::new(config)),
@@ -736,6 +739,7 @@ impl RealtimeRunnerBuilder {
             swap: tokio::sync::Mutex::new(()),
             closed: AtomicBool::new(false),
             follow_up: parking_lot::Mutex::new(FollowUp::default()),
+            playback,
             dispatches: AtomicUsize::new(0),
             dispatch_settled: tokio::sync::Notify::new(),
             tool_permits: Arc::new(tokio::sync::Semaphore::new(max_concurrent_tools)),
@@ -805,6 +809,8 @@ pub struct RealtimeRunner {
     closed: AtomicBool,
     /// Decides when the single response owed after tool results may be requested.
     follow_up: parking_lot::Mutex<FollowUp>,
+    /// What the user has heard of the model's speech.
+    playback: parking_lot::Mutex<Playback>,
     /// Calls dispatched whose result, and the response it owes, are not both sent.
     dispatches: AtomicUsize,
     /// Signalled when a dispatch settles.
@@ -903,6 +909,7 @@ impl RealtimeRunner {
     async fn install(&self, session: crate::session::BoxedSession) {
         *self.session.write().await = Some(session.into());
         self.follow_up.lock().session_replaced();
+        self.playback.lock().clear();
     }
 
     /// The session to read next. Waits for a swap under way, and retries one that failed until
@@ -1255,10 +1262,58 @@ impl RealtimeRunner {
     /// Tools that are running continue, and their results are still sent under their call
     /// IDs. The runner requests no response for them: the next one the application requests,
     /// or the provider starts, answers them.
+    ///
+    /// Stop your own playback too. The provider is told how much of the reply the user heard,
+    /// as it is when the user interrupts by speaking; see
+    /// [`report_playback`](Self::report_playback).
     pub async fn interrupt(&self) -> Result<()> {
         let session = self.session_handle().await?;
         self.follow_up.lock().interrupted();
-        session.interrupt().await
+        session.interrupt().await?;
+        self.truncate_unheard().await;
+        Ok(())
+    }
+
+    /// Reports that `played` of the speech of `item_id` has been played to the user.
+    ///
+    /// When the user interrupts, the provider is told what they heard, so the model does not
+    /// take the rest as said (OpenAI over a WebSocket; other transports track it themselves).
+    /// The runner estimates the position as if audio plays as soon as it arrives. An
+    /// application whose player starts late, or pauses, reports the real position here,
+    /// before the interruption: the estimate goes on from the last report.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::time::Duration;
+    ///
+    /// use adk_realtime::RealtimeRunner;
+    ///
+    /// /// Called by the player, which knows how many samples it has output.
+    /// fn on_progress(runner: &RealtimeRunner, item_id: &str, samples: u64) {
+    ///     runner.report_playback(item_id, Duration::from_millis(samples / 24));
+    /// }
+    /// ```
+    pub fn report_playback(&self, item_id: &str, played: std::time::Duration) {
+        self.playback.lock().reported(item_id, played, tokio::time::Instant::now());
+    }
+
+    /// Tells the provider where the user stopped hearing the model.
+    async fn truncate_unheard(&self) {
+        let cuts = self.playback.lock().cut(tokio::time::Instant::now());
+        if cuts.is_empty() {
+            return;
+        }
+        let Ok(session) = self.session_handle().await else { return };
+        for Cut { item_id, content_index, heard } in cuts {
+            if let Err(error) = session.truncate_audio(&item_id, content_index, heard).await {
+                tracing::warn!(
+                    error.kind = error.kind(),
+                    item.id = %item_id,
+                    "the interrupted reply was not truncated"
+                );
+            }
+        }
     }
 
     /// Why the provider ended the stream, once [`Self::next_event`] has returned
@@ -1351,6 +1406,20 @@ impl RealtimeRunner {
                 let mut state = self.state.write().await;
                 if let RunnerState::Generating | RunnerState::Idle = *state {
                     *state = RunnerState::ExecutingTool;
+                }
+            }
+            ServerEvent::AudioDelta { item_id, content_index, delta, .. } => {
+                let now = tokio::time::Instant::now();
+                self.playback.lock().received(item_id, *content_index, delta.len(), now);
+            }
+            ServerEvent::SpeechStarted { .. } => {
+                let interrupts = {
+                    let config = self.config.read().await;
+                    let vad = config.turn_detection.as_ref();
+                    vad.and_then(|vad| vad.interrupt_response) != Some(false)
+                };
+                if interrupts {
+                    self.truncate_unheard().await;
                 }
             }
             // Gemini's resumption handle, for the next connection.

@@ -1399,6 +1399,12 @@ impl RealtimeSession for GeminiRealtimeSession {
                 );
                 Ok(())
             }
+            ClientEvent::ConversationItemTruncate { .. } | ClientEvent::OutputAudioBufferClear => {
+                tracing::warn!(
+                    "Gemini Live tracks an interrupted reply by itself and has no truncate or output clear event. Dropping event."
+                );
+                Ok(())
+            }
             ClientEvent::ConversationItemCreate { .. } => {
                 tracing::warn!(
                     "Raw ConversationItemCreate is an OpenAI construct. Use ClientEvent::Message instead for Gemini. Dropping event."

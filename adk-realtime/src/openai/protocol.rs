@@ -42,6 +42,13 @@ pub trait OpenAITransportLink: Send + Sync {
         self.send_raw(&event).await
     }
 
+    /// Whether OpenAI plays the model's audio out itself, over WebRTC or a SIP call. It then
+    /// knows what the user heard and truncates an interrupted reply on its own, and an
+    /// interruption by the client also clears its output buffer.
+    fn provider_plays_audio(&self) -> bool {
+        false
+    }
+
     /// Trigger a specific native configuration logic payload if needed by the transport
     /// Note: mostly WebRTC uses configure_session dynamically over the data channel
     async fn configure_session(&self, config: crate::config::RealtimeConfig) -> Result<()> {
@@ -322,7 +329,29 @@ impl<T: OpenAITransportLink> RealtimeSession for OpenAIProtocolHandler<T> {
     }
 
     async fn interrupt(&self) -> Result<()> {
-        let event = json!({ "type": "response.cancel" });
+        self.transport.send_raw(&json!({ "type": "response.cancel" })).await?;
+        if self.transport.provider_plays_audio() {
+            self.transport.send_raw(&json!({ "type": "output_audio_buffer.clear" })).await?;
+        }
+        Ok(())
+    }
+
+    async fn truncate_audio(
+        &self,
+        item_id: &str,
+        content_index: u32,
+        heard: std::time::Duration,
+    ) -> Result<()> {
+        if self.transport.provider_plays_audio() {
+            return Ok(());
+        }
+        let event = json!({
+            "type": "conversation.item.truncate",
+            "item_id": item_id,
+            "content_index": content_index,
+            // Rounded down: more than the item holds is refused.
+            "audio_end_ms": heard.as_millis() as u64
+        });
         self.transport.send_raw(&event).await
     }
 

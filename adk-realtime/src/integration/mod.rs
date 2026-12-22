@@ -569,6 +569,19 @@ impl IntegratedRealtimeRunner {
         self.inner.runner.interrupt().await
     }
 
+    /// Reports that `played` of the speech of `item_id` has been played to the user.
+    ///
+    /// Delegates to [`RealtimeRunner::report_playback`].
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// runner.report_playback(&item_id, std::time::Duration::from_millis(1_500));
+    /// ```
+    pub fn report_playback(&self, item_id: &str, played: std::time::Duration) {
+        self.inner.runner.report_playback(item_id, played);
+    }
+
     /// The system instruction the provider session was created with.
     ///
     /// Includes any prior-history and recalled-memory context carried in by

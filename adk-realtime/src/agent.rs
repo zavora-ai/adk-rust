@@ -1331,9 +1331,11 @@ impl Agent for RealtimeAgent {
                                     }
                                 }
 
-                                // Yield audio event (delta is already raw bytes)
+                                // Yield audio event (delta is already raw bytes). Partial:
+                                // the session stores the whole reply, once.
                                 let mut audio_event = Event::new(&invocation_id);
                                 audio_event.author = agent_name.clone();
+                                audio_event.llm_response.partial = true;
                                 audio_event.provider_metadata.insert(
                                     "adk.realtime.audio_stream".to_string(),
                                     "pcm16-24000-mono".to_string(),
@@ -1356,22 +1358,7 @@ impl Agent for RealtimeAgent {
                                     && let Some(pcm) = audio_buffers.remove(&item_id)
                                     && !pcm.is_empty()
                                 {
-                                    let mut audio_event = Event::new(&invocation_id);
-                                    audio_event.author = agent_name.clone();
-                                    audio_event.provider_metadata.insert(
-                                        "adk.realtime.audio_playback".to_string(),
-                                        "wav-24000-mono".to_string(),
-                                    );
-                                    audio_event.llm_response.content = Some(Content {
-                                        role: "model".to_string(),
-                                        parts: vec![Part::InlineData {
-                                            mime_type: "audio/wav".to_string(),
-                                            data: pcm16_mono_wav(&pcm, 24_000),
-                                            uri: None,
-                                            annotations: None,
-                                        }],
-                                    });
-                                    yield Ok(audio_event);
+                                    yield Ok(spoken_reply(&invocation_id, &agent_name, &pcm));
                                 }
                             }
 
@@ -1625,6 +1612,11 @@ impl Agent for RealtimeAgent {
                                     }
                                 }
                                 reply_item = None;
+                                // Gemini Live sends no `AudioDone` either.
+                                oversized_audio.clear();
+                                for (_, pcm) in audio_buffers.drain().filter(|(_, pcm)| !pcm.is_empty()) {
+                                    yield Ok(spoken_reply(&invocation_id, &agent_name, &pcm));
+                                }
 
                                 // The response's usage, metered in the run's spend ledger and
                                 // reported on an event so cost per run is visible.
@@ -1823,6 +1815,25 @@ fn user_turn(invocation_id: &str, text: String) -> Event {
     event.author = "user".to_string();
     event.provider_metadata.insert("adk.realtime.transcript".to_string(), "input".to_string());
     event.llm_response.content = Some(Content::new("user").with_text(text));
+    event
+}
+
+/// The event that stores a whole spoken reply, as a playable WAV.
+fn spoken_reply(invocation_id: &str, agent_name: &str, pcm: &[u8]) -> Event {
+    let mut event = Event::new(invocation_id);
+    event.author = agent_name.to_string();
+    event
+        .provider_metadata
+        .insert("adk.realtime.audio_playback".to_string(), "wav-24000-mono".to_string());
+    event.llm_response.content = Some(Content {
+        role: "model".to_string(),
+        parts: vec![Part::InlineData {
+            mime_type: "audio/wav".to_string(),
+            data: pcm16_mono_wav(pcm, 24_000),
+            uri: None,
+            annotations: None,
+        }],
+    });
     event
 }
 
