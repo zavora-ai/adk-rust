@@ -664,8 +664,14 @@ tracker from the latest record.
   executes when tool calls are left, as it would have within one attempt.
 - **A changed limit applies at the next attempt**: a worker restarted with a lower limit stops
   a parked run that has already passed it; one restarted with a higher limit lets it go on.
-- **After a crash**, a model call that was in flight is not counted, because nothing reported
-  what it used. `max_attempts` bounds how often that can happen.
+- **After a crash**, what the run spent since its last persisted event is not counted: a model
+  call in flight, and every model call of a delegate or an `AgentTool` that was running.
+  `max_attempts` bounds how often that can happen.
+- **A team's own budget starts again**: a `TeamBudget` limits one attempt, so a team in a run
+  with approvals can use it once per attempt. The run's `RunBudget` counts the team's calls and
+  holds across all of them; set it when a team runs on a durable worker.
+- **Upgrading from 3.0**: a 3.0 worker records no spend, so an attempt it runs during a rolling
+  upgrade is not counted. Stop the 3.0 workers before starting 3.1 ones over the same store.
 - **Hosts that run their own worker** read the record with `RunSpend::of_run` and build the
   tracker with `BudgetTracker::resume_spend`.
 
