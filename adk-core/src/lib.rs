@@ -211,6 +211,7 @@ pub mod grounding;
 pub mod history;
 /// Typed identity primitives for app, user, session, and invocation.
 pub mod identity;
+mod input_digest;
 /// Template-based instruction injection with session state interpolation.
 pub mod instruction_template;
 /// Auto-compaction during a run: its threshold, the token estimate, and the agents' hook.

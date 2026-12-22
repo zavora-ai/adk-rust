@@ -345,7 +345,7 @@ a spend ledger or a receipt sink, and stores it in each `ReceiptSink` the scope 
 | `costMicroUsd` | `UsageMetadata::cost` in micro-USD; absent when the provider reported none |
 | `requestId` | The provider's echo (`ProviderEcho::request_id`) |
 | `cacheDiagnostics` | The provider's echo (`ProviderEcho::cache_diagnostics`): the prompt-cache diagnostics `CachePolicy::diagnostics` asked for, when the provider reports them; absent otherwise, and on receipts stored before the field existed |
-| `inputDigest` | `Receipt::digest_request`: SHA-256 over the canonical request body, media included |
+| `inputDigest` | `Receipt::digest_request`: SHA-256 over the canonical request, media included ([Input digest](#input-digest)). Absent when the scope has neither a receipt sink nor a `DecisionTurn` reading the receipt |
 | `actingAgent` | The run's acting agent (`ModelCallScope::for_run`) |
 | `at` | When the receipt was made |
 
@@ -407,6 +407,45 @@ for receipt in receipts.receipts().await {
     println!("{} served {:?} for {:?} micro-USD", receipt.requested_model, receipt.served_model, receipt.cost_micro_usd);
 }
 ```
+
+### Input digest
+
+The input digest identifies what a call was asked. Receipts carry it, and a `TurnJournal`
+stores it to recognise a turn's input after a restart. It reads the whole request, so a run
+with only a budget or a spend ledger computes none; add a receipt sink to have it.
+
+A digest is `v1:sha256:` (`Receipt::DIGEST_PREFIX`) followed by 64 lowercase hex digits. The
+`v1` format does not change: another format takes another prefix, so digests of both can be
+stored side by side.
+
+The hash is SHA-256 over lines of canonical JSON in UTF-8, each ended by one `\n`:
+
+1. The head: `config` when the request has one, `model`, and `tools` when it declares any, as an
+   array of `{"declaration":…,"name":…}` in declaration order.
+2. One line per content, in order: `{"parts":[…],"role":…}`.
+3. `{"previousResponseId":…}`, only when the request has one.
+
+| Element | Canonical form |
+|---------|----------------|
+| Object | Members sorted by key in code point order, no whitespace |
+| Field of a request, config, content or part | Its serialized name; left out while unset — `None`, an empty `stop_sequences`, `extensions`, `inline_data` or `file_data`, or `null` in an optional JSON field |
+| Inline bytes (`data` of inline data and of a blob resource) | The string `sha256:<hex>` of the bytes |
+| String | `"` and `\` escaped with `\`; U+0008, U+0009, U+000A, U+000C and U+000D as `\b`, `\t`, `\n`, `\f`, `\r`; other characters below U+0020 as `\u00xx` in lowercase hex; everything else as it is |
+| Number with an integral value from -2^63 to 2^64 - 1 | The integer in decimal: `1`, `1.0` and `1e0` are one number |
+| Any other number | `0x` and the 16 lowercase hex digits of its IEEE 754 double; a number that is not finite is `null` |
+
+Test vectors, for a reader in another language:
+
+| Hashed text | Digest |
+|-------------|--------|
+| `{"model":"gemini-4-hydrogen"}⏎{"parts":[{"text":"hello"}],"role":"user"}⏎` | `v1:sha256:7c6c1d6b59e56c63e7a40b0a7ca3ac1b868b8fa75e088cff98d1f2d6e806f86e` |
+| `{"a":1,"b":[true,null],"c":0xc029000000000000,"é":0}⏎`, from `{"b":[true,null],"a":1.0,"é":-0.0,"c":-12.5}` | `v1:sha256:00a021e35257b584093269a80d701133275e28553dc2f3ed194ed86355cc7b3f` |
+
+`⏎` stands for one `\n`. `adk-core/tests/input_digest_property_tests.rs` holds a third vector
+with every part kind. `Receipt::digest_json` digests one line: decision requests and
+threshold fingerprints use it.
+
+### Reading and storing receipts
 
 `Receipt::of_response` reads the receipt an event carries:
 

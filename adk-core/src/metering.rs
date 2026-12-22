@@ -50,7 +50,9 @@
 //! Every call a scope meters produces one [`Receipt`]: the model requested and served, the
 //! tier served, usage by modality with cache reads and writes, the cost, the provider's
 //! request id, a digest of the input and the acting agent ([`crate::receipt`] lists where each
-//! comes from). A scope meters when it has a budget, a spend ledger or a [`ReceiptSink`].
+//! comes from). A scope meters when it has a budget, a spend ledger or a [`ReceiptSink`]. The
+//! input is digested only for a sink, or a [`DecisionTurn`](crate::DecisionTurn): the digest
+//! reads the whole request, and counting a budget needs none.
 //!
 //! | Call | Receipt built from | Delivered |
 //! |------|--------------------|-----------|
@@ -522,6 +524,9 @@ pub struct ModelCallScope {
     governance: Vec<GovernanceControl>,
     receipt_sinks: Vec<Arc<dyn ReceiptSink>>,
     acting_agent: Option<AgentId>,
+    /// Whether the caller reads the receipts off the responses, so they carry an input digest
+    /// even without a sink.
+    reads_receipts: bool,
 }
 
 impl fmt::Debug for ModelCallScope {
@@ -572,6 +577,7 @@ impl ModelCallScope {
             governance: config.governance.clone(),
             receipt_sinks: config.receipt_sinks(),
             acting_agent: Some(acting_agent),
+            reads_receipts: false,
         }
     }
 
@@ -672,6 +678,13 @@ impl ModelCallScope {
     /// [`for_run`](Self::for_run) sets the agent the run's agent acts as.
     pub fn with_acting_agent(mut self, agent: AgentId) -> Self {
         self.acting_agent = Some(agent);
+        self
+    }
+
+    /// Digests the input of every call the scope meters, sink or not, for a caller that reads
+    /// the receipts its responses carry.
+    pub(crate) fn reading_receipts(mut self) -> Self {
+        self.reads_receipts = true;
         self
     }
 
@@ -862,7 +875,8 @@ impl ModelCallScope {
     ///
     /// The call's [`Receipt`] is attached to the turn-complete response at
     /// `provider_metadata["adk"]["receipt"]` and stored in the scope's sinks before the
-    /// response is yielded; see [`crate::receipt`].
+    /// response is yielded; see [`crate::receipt`]. It carries an input digest when the scope
+    /// has a sink; a budget or spend ledger alone needs none, so none is computed.
     ///
     /// This is what [`Llm::generate_content_metered`] does unless a model overrides it.
     ///
@@ -882,10 +896,17 @@ impl ModelCallScope {
         }
         let requested_model =
             if request.model.is_empty() { model.name().to_string() } else { request.model.clone() };
-        // Digested before the request moves into the call.
+        // Digested before the request moves into the call, and only for a reader: the digest
+        // covers the whole history, so a long run that only counts a budget must not pay for it
+        // at every call.
+        let input_digest = if self.reads_receipts || !self.receipt_sinks.is_empty() {
+            Receipt::digest_request(&request)
+        } else {
+            String::new()
+        };
         let mut receipt = ReceiptDraft::new(
             requested_model,
-            Receipt::digest_request(&request),
+            input_digest,
             self.acting_agent.clone(),
             self.receipt_sinks.clone(),
         );
@@ -2262,6 +2283,34 @@ mod tests {
         // The ledger and the budget count the cost the receipt records.
         assert_eq!(ledger.spent(&SpendKey::org("studio"), SpendPeriod::Day).await.unwrap(), 12_500);
         assert_eq!(tracker.usage().cost_micro_usd, 12_500);
+    }
+
+    /// The digest covers the whole history, so a run that only counts a budget or a spend
+    /// ledger must not compute one at every call.
+    #[tokio::test]
+    async fn a_scope_without_a_receipt_reader_digests_no_input() {
+        let tracker = Arc::new(BudgetTracker::new(RunBudget::new().max_cost_usd(1.0)));
+        let budgeted = ModelCallScope::new().with_budget(tracker.clone());
+        for (scope, digested) in [
+            (budgeted.clone(), false),
+            (budgeted.clone().reading_receipts(), true),
+            (budgeted.with_receipt_sink(Arc::new(crate::InMemoryReceiptSink::new())), true),
+        ] {
+            let responses = drain(
+                scope.generate(&Streaming::complete(), painting_request(), true).await.unwrap(),
+            )
+            .await;
+
+            let receipt = Receipt::of_response(responses[1].provider_metadata.as_ref()).unwrap();
+            let expected =
+                if digested { Receipt::digest_request(&painting_request()) } else { String::new() };
+            assert_eq!(receipt.input_digest, expected);
+            assert_eq!(
+                serde_json::to_value(&receipt).unwrap().get("inputDigest").is_some(),
+                digested
+            );
+        }
+        assert!(tracker.usage().cost_micro_usd > 0);
     }
 
     #[tokio::test]

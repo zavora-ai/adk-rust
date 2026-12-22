@@ -13,7 +13,7 @@
 //! | `cost_micro_usd` | `UsageMetadata::cost`, in micro-USD; `None` when the response reports none |
 //! | `request_id` | the provider's echo ([`ProviderEcho::request_id`]) |
 //! | `cache_diagnostics` | the provider's echo ([`ProviderEcho::cache_diagnostics`]), when the request asked for them ([`CachePolicy::diagnostics`](crate::CachePolicy::diagnostics)) and the provider reported them |
-//! | `input_digest` | [`Receipt::digest_request`], computed before the request is sent |
+//! | `input_digest` | [`Receipt::digest_request`], computed before the request is sent when the scope has a [`ReceiptSink`] or a [`DecisionTurn`](crate::DecisionTurn) reads the receipt; empty otherwise |
 //! | `acting_agent` | the agent the call was made for ([`ModelCallScope::for_run`](crate::ModelCallScope::for_run)) |
 //!
 //! The scope builds the receipt from the call's last response that reports each value, then
@@ -35,6 +35,51 @@
 //! A call billed in units ([`ModelCallScope::meter`](crate::ModelCallScope::meter)) stores the
 //! receipt its client attached to the [`MeteredUsage`](crate::MeteredUsage), or one the scope
 //! builds from the call, in the same sinks.
+//!
+//! # Input digest
+//!
+//! An input digest identifies what a call was asked: receipts carry it, and a
+//! [`TurnJournal`](crate::TurnJournal) keeps it to recognise a turn's input after a restart.
+//! It reads the whole request, so a scope with only a budget or a spend ledger computes none.
+//!
+//! A digest is [`Receipt::DIGEST_PREFIX`] (`v1:sha256:`) and 64 lowercase hex digits. `v1` names
+//! the format below, which does not change: another format takes another prefix, so digests of
+//! both can be stored side by side and never compare equal by accident.
+//!
+//! The hash is SHA-256 over lines of canonical JSON in UTF-8, each ended by one `\n`:
+//!
+//! 1. The head: `config` when the request has one, `model`, and `tools` when it declares any —
+//!    an array of `{"declaration":…,"name":…}` in declaration order.
+//! 2. One line per content, in order: `{"parts":[…],"role":…}`.
+//! 3. `{"previousResponseId":…}`, only when the request has one.
+//!
+//! | Element | Canonical form |
+//! |---------|----------------|
+//! | Object | Members sorted by key in code point order, no whitespace |
+//! | Field of a request, config, content or part | Its serialized name; left out while unset — `None`, an empty `stop_sequences`, `extensions`, `inline_data` or `file_data`, or `null` in an optional JSON field |
+//! | Inline bytes (`data` of inline data and of a blob resource) | The string `sha256:<hex>` of the bytes |
+//! | String | `"` and `\` escaped with `\`; U+0008, U+0009, U+000A, U+000C and U+000D as `\b`, `\t`, `\n`, `\f`, `\r`; other characters below U+0020 as `\u00xx` in lowercase hex; everything else as it is |
+//! | Number with an integral value from -2^63 to 2^64 - 1 | The integer in decimal: `1`, `1.0` and `1e0` are one number |
+//! | Any other number | `0x` and the 16 lowercase hex digits of its IEEE 754 double; a number that is not finite is `null` |
+//!
+//! [`Receipt::digest_json`] hashes one such line. The digest of the two lines
+//!
+//! ```text
+//! {"model":"gemini-4-hydrogen"}
+//! {"parts":[{"text":"hello"}],"role":"user"}
+//! ```
+//!
+//! is the one below, and `shasum -a 256` of a file holding them gives the same hex:
+//!
+//! ```
+//! use adk_core::{Content, LlmRequest, Receipt};
+//!
+//! let request = LlmRequest::new("gemini-4-hydrogen", vec![Content::new("user").with_text("hello")]);
+//! assert_eq!(
+//!     Receipt::digest_request(&request),
+//!     "v1:sha256:7c6c1d6b59e56c63e7a40b0a7ca3ac1b868b8fa75e088cff98d1f2d6e806f86e",
+//! );
+//! ```
 //!
 //! # Example
 //!
@@ -105,7 +150,7 @@ use tokio::sync::RwLock;
 
 use crate::{
     AdkError, AgentId, EmbeddedResource, InvocationHooks, LlmRequest, LlmResponse, Part, Result,
-    UsageMetadata, usd_to_micro_usd,
+    UsageMetadata, input_digest::sha256_digest, usd_to_micro_usd,
 };
 
 /// One metered model call: the model asked for and the one served, the tier served, usage by
@@ -175,9 +220,11 @@ pub struct Receipt {
     /// field loads with `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_diagnostics: Option<Value>,
-    /// `sha256:<hex>` over the canonical request body, media included
-    /// ([`Receipt::digest_request`]). Empty only on a receipt the scope built for a call billed
-    /// in units whose client attached none, since the scope never sees that call's input.
+    /// The digest of the call's input, media included ([`Receipt::digest_request`]). Empty, and
+    /// absent from the serialized receipt, when nothing asked for it: on a call metered for a
+    /// budget or spend ledger alone, and on a receipt the scope built for a call billed in
+    /// units whose client attached none, since the scope never sees that call's input.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub input_digest: String,
     /// The agent the call was made for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,6 +240,9 @@ impl Receipt {
 
     /// Key of the receipt inside [`METADATA_NAMESPACE`](Self::METADATA_NAMESPACE).
     pub const METADATA_KEY: &'static str = "receipt";
+
+    /// What every input digest starts with: the version of its format, then the hash.
+    pub const DIGEST_PREFIX: &'static str = "v1:sha256:";
 
     /// A receipt for a call to `requested_model` whose input digests to `input_digest`, made
     /// now, with nothing served, used or charged yet.
@@ -341,13 +391,11 @@ impl Receipt {
         }
     }
 
-    /// The input digest of `request`: `sha256:<hex>` over its canonical body.
+    /// The input digest of `request`, in the [format](crate::receipt#input-digest) the module describes.
     ///
-    /// The body is the request's model, contents, generation config, tool declarations (in
-    /// declaration order) and previous response id as JSON with object keys sorted at every
-    /// level, each part as [`canonical_part`](Self::canonical_part) gives it. Two requests
-    /// digest alike exactly when they ask the same model the same thing with the same media,
-    /// in every process and release.
+    /// Two requests digest alike exactly when they ask the same model the same thing with the
+    /// same media, in every process and on every platform, whatever order their JSON objects
+    /// hold their keys in. The request is hashed as it is read; no copy of it is built.
     ///
     /// # Example
     ///
@@ -361,38 +409,16 @@ impl Receipt {
     ///     )
     /// };
     /// let digest = Receipt::digest_request(&picture(vec![1, 2, 3]));
-    /// assert!(digest.starts_with("sha256:"));
+    /// assert!(digest.starts_with(Receipt::DIGEST_PREFIX));
     /// assert_eq!(digest, Receipt::digest_request(&picture(vec![1, 2, 3])));
     /// assert_ne!(digest, Receipt::digest_request(&picture(vec![1, 2, 4])));
     /// ```
     pub fn digest_request(request: &LlmRequest) -> String {
-        let contents: Vec<Value> = request
-            .contents
-            .iter()
-            .map(|content| {
-                serde_json::json!({
-                    "role": content.role,
-                    "parts": content.parts.iter().map(Self::canonical_part).collect::<Vec<_>>(),
-                })
-            })
-            .collect();
-        let tools: Vec<Value> = request
-            .tools
-            .iter()
-            .map(|(name, declaration)| serde_json::json!({ "name": name, "declaration": declaration }))
-            .collect();
-        let body = serde_json::json!({
-            "model": request.model,
-            "contents": contents,
-            "config": to_json(&request.config),
-            "tools": tools,
-            "previousResponseId": request.previous_response_id,
-        });
-        Self::digest_json(&body)
+        crate::input_digest::digest_request(request)
     }
 
-    /// `sha256:<hex>` over the canonical form of `body`: JSON with object keys sorted at every
-    /// level.
+    /// The input digest of `body`: one line of canonical JSON in the
+    /// [format](crate::receipt#input-digest) the module describes.
     ///
     /// Use it, with [`canonical_part`](Self::canonical_part) for any parts, to digest the input
     /// of a call that is not an [`LlmRequest`].
@@ -405,18 +431,16 @@ impl Receipt {
     ///
     /// assert_eq!(
     ///     Receipt::digest_json(&json!({ "a": 1, "b": [true, null] })),
-    ///     Receipt::digest_json(&json!({ "b": [true, null], "a": 1 })),
+    ///     Receipt::digest_json(&json!({ "b": [true, null], "a": 1.0 })),
     /// );
     /// ```
     pub fn digest_json(body: &Value) -> String {
-        let mut canonical = String::new();
-        crate::context::write_canonical(body, &mut canonical);
-        sha256_digest(canonical.as_bytes())
+        crate::input_digest::digest_json(body)
     }
 
-    /// The JSON `part` contributes to an input digest: its serialized form, with each inline
-    /// byte payload — `InlineData`, a function response's inline data, a blob resource —
-    /// replaced by `sha256:<hex>` of the bytes.
+    /// The JSON `part` contributes to an input digest: its serialized form without unset
+    /// fields, with each inline byte payload — `InlineData`, a function response's inline data,
+    /// a blob resource — replaced by `sha256:<hex>` of the bytes.
     ///
     /// The media counts in full while the body stays small.
     ///
@@ -442,7 +466,7 @@ impl Receipt {
                     mime_type: mime_type.clone(),
                     data: Vec::new(),
                     uri: uri.clone(),
-                    annotations: annotations.clone(),
+                    annotations: set(annotations),
                 });
                 replace_bytes(&mut body, data);
                 body
@@ -453,10 +477,17 @@ impl Receipt {
                         name: function_response.name.clone(),
                         response: function_response.response.clone(),
                         inline_data: Vec::new(),
-                        file_data: function_response.file_data.clone(),
+                        file_data: function_response
+                            .file_data
+                            .iter()
+                            .map(|file| crate::FileDataPart {
+                                annotations: set(&file.annotations),
+                                ..file.clone()
+                            })
+                            .collect(),
                     },
                     id: id.clone(),
-                    annotations: annotations.clone(),
+                    annotations: set(annotations),
                 });
                 if !function_response.inline_data.is_empty()
                     && let Some(response) =
@@ -470,7 +501,7 @@ impl Receipt {
                                 mime_type: inline.mime_type.clone(),
                                 data: Vec::new(),
                                 uri: inline.uri.clone(),
-                                annotations: inline.annotations.clone(),
+                                annotations: set(&inline.annotations),
                             });
                             replace_bytes(&mut item, &inline.data);
                             item
@@ -480,6 +511,11 @@ impl Receipt {
                 }
                 body
             }
+            Part::FileData { mime_type, file_uri, annotations } => to_json(&Part::FileData {
+                mime_type: mime_type.clone(),
+                file_uri: file_uri.clone(),
+                annotations: set(annotations),
+            }),
             Part::EmbeddedResource { resource: EmbeddedResource::Blob(blob) } => {
                 let mut body = to_json(&Part::EmbeddedResource {
                     resource: EmbeddedResource::Blob(crate::BlobResourceContents {
@@ -495,13 +531,17 @@ impl Receipt {
             }
             Part::Thinking { .. }
             | Part::Text { .. }
-            | Part::FileData { .. }
             | Part::FunctionCall { .. }
             | Part::ServerToolCall { .. }
             | Part::ServerToolResponse { .. }
             | Part::EmbeddedResource { resource: EmbeddedResource::Text(_) } => to_json(part),
         }
     }
+}
+
+/// An optional JSON field, with `null` read as unset.
+fn set(value: &Option<Value>) -> Option<Value> {
+    value.clone().filter(|value| !value.is_null())
 }
 
 /// Serializes `value`, or `null` with a warning when it does not serialize.
@@ -517,18 +557,6 @@ fn replace_bytes(body: &mut Value, bytes: &[u8]) {
     if let Some(object) = body.as_object_mut() {
         object.insert("data".to_string(), Value::String(sha256_digest(bytes)));
     }
-}
-
-fn sha256_digest(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write as _;
-
-    let mut digest = String::with_capacity(7 + 64);
-    digest.push_str("sha256:");
-    for byte in Sha256::digest(bytes) {
-        let _ = write!(digest, "{byte:02x}");
-    }
-    digest
 }
 
 /// Inserts `value` at `provider_metadata["adk"][key]`, creating the objects when absent.
@@ -1177,7 +1205,7 @@ mod tests {
             request
         };
         let digest = Receipt::digest_request(&base());
-        assert!(digest.starts_with("sha256:") && digest.len() == 7 + 64);
+        assert!(digest.starts_with(Receipt::DIGEST_PREFIX) && digest.len() == 10 + 64);
         assert_eq!(digest, Receipt::digest_request(&base()));
 
         let mut reordered = base();

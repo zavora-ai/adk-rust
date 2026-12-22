@@ -16,8 +16,8 @@
 //!
 //! | Rule | Behaviour |
 //! |---|---|
-//! | Question fingerprint | `sha256:<hex>` over the canonical question: its name, text and kind, object keys sorted |
-//! | Batch fingerprint | `sha256:<hex>` over the ordered list of the request's question fingerprints, so a threshold tuned on one batch shape never applies to another — Gemini Decision 2 answers depend on the batch |
+//! | Question fingerprint | The digest ([`Receipt::digest_json`]) of the question: its name, text and kind |
+//! | Batch fingerprint | The digest of the ordered list of the request's question fingerprints, so a threshold tuned on one batch shape never applies to another — Gemini Decision 2 answers depend on the batch |
 //! | Model version | The served model the receipt reports, otherwise the requested model |
 //! | Provider | The receipt's provider; empty when it reports none |
 //! | No threshold | An answer whose key has no stored threshold stays [`AnswerStatus::Answered`], never [`AnswerStatus::Unsure`] |
@@ -162,13 +162,13 @@ impl ThresholdKey {
             .collect()
     }
 
-    /// `sha256:<hex>` over the canonical form of `question`: its name, text and kind, with
-    /// object keys sorted at every level.
+    /// The digest of `question` ([`Receipt::digest_json`]): its name, text and kind.
     pub fn question_fingerprint(question: &NamedQuestion) -> String {
         Receipt::digest_json(&serde_json::to_value(question).unwrap_or(Value::Null))
     }
 
-    /// `sha256:<hex>` over the ordered list of the question fingerprints of `questions`.
+    /// The digest of the ordered list of the question fingerprints of `questions`
+    /// ([`Receipt::digest_json`]).
     ///
     /// # Example
     ///
@@ -591,7 +591,7 @@ mod tests {
     fn fingerprints_cover_name_text_and_kind_and_the_key_takes_the_served_model() {
         let base = question("a");
         let fingerprint = ThresholdKey::question_fingerprint(&base);
-        assert!(fingerprint.starts_with("sha256:"));
+        assert!(fingerprint.starts_with(Receipt::DIGEST_PREFIX));
         assert_eq!(fingerprint, ThresholdKey::question_fingerprint(&question("a")));
         let changed = [
             NamedQuestion::new("b", "Is a true?", QuestionKind::binary()),
