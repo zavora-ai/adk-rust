@@ -36,6 +36,7 @@ use tokio::sync::RwLock;
 use tracing::Instrument;
 
 use crate::audit::{HARNESS_AUDIT_KIND, HarnessAudit};
+use crate::goal_stall::{self, CheckResult};
 use crate::mode::HarnessMode;
 use crate::run_context::{InvocationToolContext, ScopedContext};
 
@@ -93,10 +94,11 @@ const CHECK_OUTPUT_TAIL: usize = 4 * 1024;
 /// ```
 pub const GOAL_STALL_WINDOW: u32 = 3;
 
-/// The `harness.goal.stalled` reason of a check that repeated the last
-/// [`GOAL_STALL_WINDOW`] results.
+/// The `harness.goal.stalled` reason of a check that found what the last
+/// [`GOAL_STALL_WINDOW`] did ([`goal_stall`]).
 pub(crate) const STALL_SAME_CHECK: &str = "same_check";
-/// The `harness.goal.stalled` reason of an iteration that made no tool call.
+/// The `harness.goal.stalled` reason of an iteration that made no tool call before a failing
+/// `until` command; a graded iteration may answer in text.
 pub(crate) const STALL_NO_TOOL_CALL: &str = "no_tool_call";
 
 /// Parks a stalled goal's run at its next model-call boundary: the kernel glue's handle on
@@ -115,7 +117,7 @@ pub(crate) struct GoalTrack {
     #[cfg_attr(not(feature = "kernel"), allow(dead_code))]
     pub(crate) started_at: DateTime<Utc>,
     pub(crate) last_tail: Option<String>,
-    digests: VecDeque<String>,
+    checks: VecDeque<CheckResult>,
 }
 
 /// The goals this harness runs, by [`GoalRecord::run_id`], and the parker a kernel attached
@@ -143,7 +145,7 @@ impl GoalBook {
         goals.entry(run_id.to_string()).or_insert_with(|| GoalTrack {
             started_at: Utc::now(),
             last_tail: None,
-            digests: VecDeque::new(),
+            checks: VecDeque::new(),
         });
     }
 
@@ -163,15 +165,16 @@ impl GoalBook {
         self.parker.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Records a check of goal `run_id` and returns the stall reason when, with a parker
-    /// attached and the goal still running, the iteration made no tool call or the last
-    /// [`GOAL_STALL_WINDOW`] checks gave the same result. A stall restarts the window.
+    /// Records a check of goal `run_id` that found `check` and printed `output`, and returns
+    /// the stall reason when, with a parker attached and the goal still running, an
+    /// iteration the check needed work from made no tool call (`idle`) or the last
+    /// [`GOAL_STALL_WINDOW`] checks found the same. A stall restarts the window.
     fn record_check(
         &self,
         run_id: &str,
-        exit_code: Option<i32>,
+        check: CheckResult,
         output: &str,
-        tool_calls: Option<usize>,
+        idle: bool,
         running: bool,
     ) -> Option<&'static str> {
         let watching = self.parker().is_some();
@@ -179,19 +182,19 @@ impl GoalBook {
         let track = goals.entry(run_id.to_string()).or_insert_with(|| GoalTrack {
             started_at: Utc::now(),
             last_tail: None,
-            digests: VecDeque::new(),
+            checks: VecDeque::new(),
         });
         track.last_tail = Some(tail(output, CHECK_OUTPUT_TAIL).to_string());
-        track.digests.push_back(crate::fsutil::sha256_hex(&format!("{exit_code:?}\n{output}")));
-        while track.digests.len() > GOAL_STALL_WINDOW as usize {
-            track.digests.pop_front();
+        track.checks.push_back(check);
+        while track.checks.len() > GOAL_STALL_WINDOW as usize {
+            track.checks.pop_front();
         }
         if !(watching && running) {
             return None;
         }
-        let same = track.digests.len() == GOAL_STALL_WINDOW as usize
-            && track.digests.iter().all(|digest| *digest == track.digests[0]);
-        let reason = if tool_calls == Some(0) {
+        let same = track.checks.len() == GOAL_STALL_WINDOW as usize
+            && goal_stall::unchanged(&track.checks);
+        let reason = if idle {
             Some(STALL_NO_TOOL_CALL)
         } else if same {
             Some(STALL_SAME_CHECK)
@@ -199,7 +202,7 @@ impl GoalBook {
             None
         };
         if reason.is_some() {
-            track.digests.clear();
+            track.checks.clear();
         }
         reason
     }
@@ -1238,7 +1241,8 @@ impl UntilCheckAgent {
     }
 
     /// Grades the iteration's deliverable against `rubric` in a context of its own, metered
-    /// against the run's budget and spend ledger, and records the round.
+    /// against the run's budget and spend ledger, and records the round. Returns the grade and
+    /// what the next round is compared with.
     async fn grade(
         &self,
         ctx: &Arc<dyn InvocationContext>,
@@ -1246,7 +1250,7 @@ impl UntilCheckAgent {
         rubric: &GoalRubric,
         final_message: Option<String>,
         audit: Option<&HarnessAudit>,
-    ) -> Result<adk_eval::OutcomeGrade> {
+    ) -> Result<(adk_eval::OutcomeGrade, CheckResult)> {
         let grader = self.grader.clone().ok_or_else(|| {
             AdkError::new(
                 ErrorComponent::Agent,
@@ -1264,6 +1268,9 @@ impl UntilCheckAgent {
             Some(text) => deliverable.push_str(tail(text, FINAL_MESSAGE_MAX_BYTES)),
             None => deliverable.push_str("(none)"),
         }
+        // The final message is worded anew each time, so it counts as a revision only when it
+        // is the deliverable.
+        let files_from = if rubric.deliverables.is_empty() { 0 } else { deliverable.len() };
         for path in &rubric.deliverables {
             deliverable.push_str(&format!("\n\nFile `{path}`:\n"));
             match self.workspace.read_for_review(path).await {
@@ -1326,7 +1333,8 @@ impl UntilCheckAgent {
                 )
                 .await?;
         }
-        Ok(grade)
+        let check = CheckResult::graded(&failed, &deliverable[files_from..]);
+        Ok((grade, check))
     }
 
     /// Runs the checks of `record`'s current iteration and records them.
@@ -1348,12 +1356,14 @@ impl UntilCheckAgent {
         let command_passed = command.as_ref().is_none_or(|check| check.exit_code == Some(0));
         // The grader runs only once the command passes, so a failing command costs no
         // model call.
-        let grade = match record.spec.rubric.clone() {
+        let (grade, graded) = match record.spec.rubric.clone() {
             Some(rubric) if command_passed => {
                 record.state.evaluations += 1;
-                Some(self.grade(&ctx, &record, &rubric, final_message, audit.as_ref()).await?)
+                self.grade(&ctx, &record, &rubric, final_message, audit.as_ref())
+                    .await
+                    .map(|(grade, check)| (Some(grade), Some(check)))?
             }
-            _ => None,
+            _ => (None, None),
         };
         let exit_code = command.as_ref().and_then(|check| check.exit_code);
         let graded_out = record
@@ -1401,17 +1411,19 @@ impl UntilCheckAgent {
             check.exit_code = ?exit_code,
             "goal check finished"
         );
-        // A rubric goal's progress is its grade, so a repeated verdict counts as a stall.
         let observed = match (&command, &grade) {
             (_, Some(grade)) => grade.feedback(),
             (Some(check), None) => check.output.clone(),
             (None, None) => String::new(),
         };
+        // An answer is work when a grader reads it; for a command, only a tool changes what
+        // the next check finds.
+        let idle = tool_calls == Some(0) && grade.is_none();
         let stalled = self.book.record_check(
             &record.run_id,
-            exit_code,
+            graded.unwrap_or_else(|| CheckResult::command(exit_code, &observed)),
             &observed,
-            tool_calls,
+            idle,
             record.state.status == GoalStatus::Running,
         );
         let mut summary = check_summary(&record, command.as_ref(), grade.as_ref());
