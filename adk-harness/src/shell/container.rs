@@ -518,6 +518,7 @@ impl ContainerPool {
         &self,
         config: &ContainerConfig,
     ) -> std::result::Result<Arc<Container>, String> {
+        let protected = WorkspaceScan::default().find(&self.workspace)?.present;
         let (client, reap): (Arc<dyn SandboxClient>, bool) = match &config.client {
             Some(client) => (client.clone(), false),
             None => (Arc::new(self.docker_client(config).await?), true),
@@ -533,7 +534,6 @@ impl ContainerPool {
                 return Err(format!("the session container could not be started: {error}"));
             }
         };
-        let protected = WorkspaceScan::default().find(&self.workspace).present;
         let targets: Vec<String> = protected
             .iter()
             .filter_map(|path| {
@@ -582,8 +582,11 @@ impl ContainerPool {
                 .ok_or_else(|| format!("protected path {} is not valid UTF-8", path.display()))?;
             Ok::<_, String>(format!("{CONTAINER_WORKSPACE}/{}", relative.replace('\\', "/")))
         };
-        let found = WorkspaceScan::default().find(&self.workspace);
-        for path in &found.present {
+        let found = WorkspaceScan::default().find(&self.workspace)?;
+        // One that is covered, or lies under a cover, is not mounted beneath it.
+        let covered =
+            |path: &&PathBuf| found.unreadable.iter().any(|secret| path.starts_with(&secret.path));
+        for path in found.present.iter().filter(|path| !covered(path)) {
             client = client.with_bind_mount(path, target(path)?, true);
         }
         for secret in &found.unreadable {

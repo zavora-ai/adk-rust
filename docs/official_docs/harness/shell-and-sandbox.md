@@ -77,7 +77,7 @@ empty standard input, new session and process-group kill.
 | | Ask, Auto (read-write) | Plan, ReadOnly (read-only) |
 |---|---|---|
 | Workspace root | read-write | read-only |
-| Protected paths that exist (`.git`, `.adk`, `.skills`, `.claude`, `.cargo`, `AGENTS.md`, `AGENT.md`, `CLAUDE.md`, `MEMORY.md`, `.mcp.json`, `.envrc`, `lefthook.yml`, `lefthook.yaml`, the other [startup files](#files-the-next-start-runs), and the same names up to eight levels below the root) | read-only | read-only |
+| Protected paths that exist (`.git`, `.adk`, `.skills`, `.claude`, `.cargo`, `AGENTS.md`, `AGENT.md`, `CLAUDE.md`, `MEMORY.md`, `.mcp.json`, `.envrc`, `lefthook.yml`, `lefthook.yaml`, the other [startup files](#files-the-next-start-runs), and the same names at any depth below the root, outside `target` and `node_modules`) | read-only | read-only |
 | Secret files the workspace excludes (`.env`, `*.pem`, `*.key`, …) | see [Secret files](#secret-files) | the same |
 | Root-level protected paths that do not exist or are symbolic links | Seatbelt: cannot be created or replaced. bubblewrap: not guarded (see [`auto_allow_sandboxed`](#auto_allow_sandboxed)) | read-only |
 | Per-session scratch directory (`HOME`, `TMPDIR`) | read-write | read-write |
@@ -96,14 +96,27 @@ What keeps a command from reading them depends on where it runs:
 | `bash` runs in | Reading an excluded file | Values that look like secrets in the output |
 |---|---|---|
 | macOS, Seatbelt | Refused by pattern: at any depth, under another name through a link, and after its directory is moved. The command cannot move, remove or hard-link one. It can write one, list it and see its size | Redacted |
-| Linux, bubblewrap | Refused for each one that exists when the command starts, up to eight levels below the root and 20,000 entries, outside `target` and `node_modules`. One created later, or beyond those limits, is readable | Redacted |
-| A container the harness builds | Covered by an empty file or directory for each one that exists when the container starts, within the same limits. A container from a `client` of your own covers nothing | Redacted |
+| Linux, bubblewrap | Refused for each one that exists when the command starts, at any depth, outside `target` and `node_modules`. The command cannot move or remove it or a directory above it. One created later is readable until the next command | Redacted |
+| A container the harness builds | Covered by an empty file or directory for each one that exists when the container starts, outside `target` and `node_modules`. A container from a `client` of your own covers nothing | Redacted |
 | A remote sandbox | The workspace is not in it; what its manifest copies in is readable | Redacted |
 | Windows, restricted token | **Not refused** | Redacted |
 | The host, an unsandboxed retry included | **Not refused** | Redacted |
 
 `.env.example`, `.env.sample`, `.env.template` and `cacert.pem`, the bundle of public
 certificates HTTP clients read, stay readable.
+
+Before each sandboxed command the harness searches the workspace for these files and for the
+protected paths. The search has no limit on depth or size, and where it cannot do its work the
+command gets less, never more:
+
+| The search meets | Effect |
+|---|---|
+| A directory it cannot list or enter | Commands can neither read nor write anything in it |
+| A workspace root it cannot list or enter | No command runs; the refusal names `chmod u+rwx` |
+| Under bubblewrap, more files than its command line takes (about 1,000) | The directories holding the most of them are covered, or read-only, whole. If the root itself holds that many, no command runs, and the refusal names `sandbox_reads` |
+
+A directory is read again only when its change time says it changed, so the search costs one
+look at each directory after the first command.
 
 Redaction replaces a value with `[redacted: secret-pattern]` before the result, the progress
 events, the kept output and the session store receive it. It recognizes key formats of common
@@ -585,7 +598,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Git runs code from places the sandbox leaves writable: a `core.hooksPath` inside the workspace (Husky's `.husky`), or a repository a command creates and registers as a submodule through the writable index, whose own `config` git honours when it recurses into it | Documented; the sandbox protects the gitdirs that exist when the command starts |
 | A protected name created inside the container after it started is not mounted read-only | The container's protected mounts are fixed when it starts; root-level names must exist for `auto_allow_sandboxed`, and the next container mounts new ones |
 | A container from a `client` of your own keeps a background process a command leaves, since the harness cannot tell that its sessions are isolated from the host | Containers the harness builds end them after each command; stop them in your client's `exec_command` |
-| A command can read the workspace's secret files (`.env`) on the host and under the Windows restricted token, and one that bubblewrap or a container could not cover | Seatbelt refuses them by pattern, bubblewrap and a container cover those that exist; output is redacted everywhere ([Secret files](#secret-files)) |
+| A command can read the workspace's secret files (`.env`) on the host and under the Windows restricted token, and one created under bubblewrap or in a container while a command runs | Seatbelt refuses them by pattern, bubblewrap and a container cover those that exist; output is redacted everywhere ([Secret files](#secret-files)) |
 | Redaction passes a secret with no recognizable shape, or one a command encodes | Documented; the sandbox's refusal is the control, redaction the second line |
 | A startup file below the root, or a hook manager's or tool manager's file, that does not exist can be created under bubblewrap or in a container | A new or changed root `.mcp.json` or startup program needs a new trust decision before anything it names runs |
 | A program a trusted server or hook loads in turn (a module it imports, a package `npx` resolves), `package.json`, `Makefile` and `build.rs` are not protected | Review what an agent changed before you run it outside the sandbox |

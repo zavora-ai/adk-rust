@@ -1,9 +1,10 @@
 - **Sandboxed commands cannot read the workspace's secret files** (`adk-harness`,
   `adk-devtools`, `adk-cli`): Seatbelt refuses reads of what `read_file` refuses (`.env`,
   `*.pem`, `*.key` and the other excluded patterns), and bubblewrap and the harness's containers
-  cover those that exist. Commands on the host and under the Windows restricted token can still
-  read them. A build that needs one names it in `sandbox_reads` of the user config or with
-  `Workspace::allow_bash_reads`.
+  cover those that exist, at any depth. A directory the harness cannot search is covered whole,
+  and no command runs while the workspace root cannot be searched. Commands on the host and
+  under the Windows restricted token can still read them. A build that needs one names it in
+  `sandbox_reads` of the user config or with `Workspace::allow_bash_reads`.
 - **`bash` output is redacted** (`adk-devtools`, `adk-harness`): values that look like secrets
   become `[redacted: secret-pattern]` before the model, the progress events, the kept output or
   the session store receive them; source code, paths and placeholders stay as they are.

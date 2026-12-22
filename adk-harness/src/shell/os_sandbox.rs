@@ -7,7 +7,7 @@
 //! restricted-token enforcer starts the shell itself, through `WindowsEnforcer::spawn_contained`
 //! and the launcher's `spawn_contained`, in a Job Object (spec 3.2 §10 W1, W5).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -480,8 +480,10 @@ impl SandboxLauncher {
     /// The sandbox policy of a command over `ws` with `scratch` as its home.
     ///
     /// Only paths that exist are listed, since an enforcer refuses a policy naming a
-    /// missing path. The policy does not carry the workspace's secret files, which a
-    /// [`SandboxPolicy`] cannot name: the launcher adds those rules to the command itself.
+    /// missing path. The policy does not say which files are secret, which a
+    /// [`SandboxPolicy`] cannot: the launcher adds those rules to the command itself. When the
+    /// workspace root cannot be listed, the launcher runs no command, and the policy grants the
+    /// root read-only.
     ///
     /// # Example
     ///
@@ -496,7 +498,30 @@ impl SandboxLauncher {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn policy(&self, ws: &Workspace, scratch: &Path) -> SandboxPolicy {
-        self.policy_with(ws, scratch, self.scan.find(ws).present)
+        match self.find(ws) {
+            Ok(found) => self.policy_with(ws, scratch, found.present),
+            Err(_) => self.read_only().policy_with(ws, scratch, Vec::new()),
+        }
+    }
+
+    /// What the walk finds in `ws`, as the enforcer can keep it from commands.
+    ///
+    /// bubblewrap covers each secret file with a mount, which leaves the directories above it
+    /// free to be renamed; a read-only grant of the file pins them, so no command can carry it
+    /// to where the next walk does not look.
+    ///
+    /// # Errors
+    ///
+    /// Returns why no command may run.
+    fn find(&self, ws: &Workspace) -> Result<ProtectedPaths, String> {
+        let mut found = self.scan.find(ws)?;
+        if self.enforcer.as_ref().is_ok_and(|enforcer| enforcer.name() == BUBBLEWRAP) {
+            fit_bubblewrap(ws.root(), &mut found)?;
+            found.present.extend(found.unreadable.iter().map(|found| found.path.clone()));
+            found.present.sort();
+            found.present.dedup();
+        }
+        Ok(found)
     }
 
     /// The policy with `protected`, paths of the workspace, read-only.
@@ -693,7 +718,7 @@ impl SandboxLauncher {
                  'mkdir .husky' 'echo x > .npmrc'",
             );
         }
-        let found = probe.scan.find(&workspace);
+        let found = probe.find(&workspace)?;
         let policy = probe.policy_with(&workspace, &home, found.present);
         let script = format!(
             "for attempt in {attempts}; do \
@@ -776,7 +801,8 @@ impl CommandLauncher for SandboxLauncher {
         }
         let enforcer = self.enforcer.clone().map_err(DevToolError::Other)?;
         let scratch = self.scratch_dir(ctx.app_name(), ctx.user_id(), ctx.session_id())?;
-        let ProtectedPaths { present, unreadable, .. } = self.scan.find(ws);
+        let ProtectedPaths { present, unreadable, .. } =
+            self.find(ws).map_err(DevToolError::Other)?;
         let mut policy = self.policy_with(ws, &scratch, present);
         let command_enforcer = self.command_enforcer(&enforcer, &policy, ws, unreadable);
         let guard = match self.egress_policy(ctx.egress_policy()) {
@@ -854,7 +880,8 @@ impl SandboxLauncher {
         ctx: &dyn ToolContext,
     ) -> Result<adk_devtools::ContainedChild, DevToolError> {
         let scratch = self.scratch_dir(ctx.app_name(), ctx.user_id(), ctx.session_id())?;
-        let mut policy = self.policy(ws, &scratch);
+        let found = self.find(ws).map_err(DevToolError::Other)?;
+        let mut policy = self.policy_with(ws, &scratch, found.present);
         // A wrapping launcher's variables, such as the credential helper's, come last, as
         // they would on a command (spec 3.1 §7.14).
         policy.env.extend(env.iter().cloned());
@@ -1161,6 +1188,96 @@ fn macos_developer() -> Option<MacDeveloper> {
             Some(MacDeveloper { dir, sdk, bin_dirs })
         })
         .clone()
+}
+
+/// The arguments left to a workspace's mounts of the 9000 bubblewrap takes.
+const BUBBLEWRAP_MOUNT_ARGS: usize = 8_000;
+
+/// Makes the mounts of `found` fit on one bubblewrap command line.
+///
+/// Where there are too many, the directories holding the most of them stand for what they hold:
+/// one with secret files is covered whole, one with protected paths is read-only whole. The
+/// workspace root cannot stand for anything.
+///
+/// # Errors
+///
+/// Returns why no command may run: the root itself holds too many.
+fn fit_bubblewrap(root: &Path, found: &mut ProtectedPaths) -> Result<(), String> {
+    let mut secret: Vec<PathBuf> =
+        found.unreadable.iter().map(|found| found.path.clone()).collect();
+    let mut present = found.present.clone();
+    let args = |present: &[PathBuf], secret: &[PathBuf]| {
+        // A bind for each, a cover over each secret, and a bind of each directory above.
+        let above: HashSet<&Path> = present
+            .iter()
+            .chain(secret)
+            .flat_map(|path| path.ancestors().skip(1).take_while(|dir| *dir != root))
+            .collect();
+        3 * (present.len() + secret.len() + above.len()) + 4 * secret.len()
+    };
+    if args(&present, &secret) <= BUBBLEWRAP_MOUNT_ARGS {
+        return Ok(());
+    }
+    let before = (present.len(), secret.len());
+    for most in [1000, 500, 200, 50, 10] {
+        secret = gather(root, secret, most);
+        present = gather(root, present, most);
+        if args(&present, &secret) <= BUBBLEWRAP_MOUNT_ARGS {
+            tracing::warn!(
+                workspace.root = %root.display(),
+                secret.files = before.1,
+                secret.covered = secret.len(),
+                protected.paths = before.0,
+                protected.kept = present.len(),
+                "too many files to keep from sandboxed commands one by one; the directories that \
+                 hold the most are covered or read-only whole"
+            );
+            found.unreadable =
+                secret.into_iter().map(|path| Unreadable { path, placed: true }).collect();
+            found.present = present;
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "the workspace root {} holds more files that commands may not read ({}) than bubblewrap \
+         can cover; move them into a directory, or name those that commands may read in \
+         `sandbox_reads` of your configuration",
+        root.display(),
+        secret.len()
+    ))
+}
+
+/// Replaces the paths in the directories below `root` that hold the most of them by those
+/// directories, until at most `most` are left or all are directly in `root`.
+fn gather(root: &Path, mut paths: Vec<PathBuf>, most: usize) -> Vec<PathBuf> {
+    while paths.len() > most {
+        let mut held: HashMap<PathBuf, usize> = HashMap::new();
+        for parent in paths.iter().filter_map(|path| path.parent()).filter(|dir| *dir != root) {
+            *held.entry(parent.to_path_buf()).or_default() += 1;
+        }
+        let mut held: Vec<(PathBuf, usize)> = held.into_iter().collect();
+        if held.is_empty() {
+            break;
+        }
+        // The deepest first among equals, so as little as possible is taken along.
+        held.sort_by_cached_key(|(dir, count)| {
+            (std::cmp::Reverse((*count, dir.components().count())), dir.clone())
+        });
+        let mut excess = paths.len() - most;
+        let mut whole: HashSet<PathBuf> = HashSet::new();
+        for (dir, count) in held {
+            if excess == 0 {
+                break;
+            }
+            excess = excess.saturating_sub(count.saturating_sub(1).max(1));
+            whole.insert(dir);
+        }
+        paths.extend(whole.iter().cloned());
+        paths.retain(|path| !path.ancestors().skip(1).any(|dir| whole.contains(dir)));
+        paths.sort();
+        paths.dedup();
+    }
+    paths
 }
 
 /// Bubblewrap with toolchain symlinks and the `/dev` and `/proc` mounts the shell needs.
@@ -1738,7 +1855,7 @@ mod tests {
         let policy = SandboxPolicyBuilder::new().build();
         let profile = |launcher: &SandboxLauncher| {
             let wrapped = launcher
-                .command_enforcer(&enforcer, &policy, &ws, launcher.scan.find(&ws).unreadable)
+                .command_enforcer(&enforcer, &policy, &ws, launcher.find(&ws).unwrap().unreadable)
                 .wrap_command(OsStr::new("sh"), &[], &policy)
                 .unwrap();
             wrapped.args[1].to_string_lossy().into_owned()
@@ -1822,12 +1939,63 @@ mod tests {
         );
         for launcher in [launcher.read_only(), launcher] {
             let wrapped = launcher
-                .command_enforcer(&enforcer, &policy, &ws, launcher.scan.find(&ws).unreadable)
+                .command_enforcer(&enforcer, &policy, &ws, launcher.find(&ws).unwrap().unreadable)
                 .wrap_command(OsStr::new("sh"), &[], &policy)
                 .unwrap();
             let profile = wrapped.args[1].to_string_lossy().into_owned();
             assert!(profile.ends_with(&expected), "{profile}\n\nexpected\n{expected}");
         }
+    }
+
+    /// bubblewrap takes 9000 arguments. The mounts of a workspace fit, the directories that
+    /// hold the most files standing for them, and each covered file is a read-only grant too,
+    /// which keeps the directories above it in place.
+    #[test]
+    fn bubblewrap_mounts_fit_its_command_line_and_keep_what_they_cover_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let enforcer: Arc<dyn SandboxEnforcer> = Arc::new(FakeBwrap);
+        let launcher = SandboxLauncher::new(OsSandboxConfig {
+            read_toolchains: false,
+            enforcer: Some(enforcer.clone()),
+            ..OsSandboxConfig::default()
+        });
+        let ws = Workspace::new(&root);
+        let write = |path: String| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        };
+        write("app/.env".into());
+        write("app/AGENTS.md".into());
+        let found = launcher.find(&ws).unwrap();
+        assert_eq!(found.present, [root.join("app/.env"), root.join("app/AGENTS.md")]);
+
+        for file in 0..1_500 {
+            write(format!("tls/certs/{file}.pem"));
+            write(format!("tls/few/{}.pem", file % 3));
+            write(format!("docs/{file}/AGENTS.md"));
+        }
+        let ProtectedPaths { present, unreadable, .. } = launcher.find(&ws).unwrap();
+        let covered: Vec<&PathBuf> = unreadable.iter().map(|found| &found.path).collect();
+        assert!(covered.contains(&&root.join("app/.env")), "{covered:?}");
+        assert!(covered.contains(&&root.join("tls/certs")), "{covered:?}");
+        assert!(covered.contains(&&root.join("tls/few/1.pem")), "{covered:?}");
+        assert!(present.contains(&root.join("tls/certs")) && present.contains(&root.join("docs")));
+        let policy = launcher.policy_with(&ws, &root, present.clone());
+        let wrapped = launcher
+            .command_enforcer(&enforcer, &policy, &ws, unreadable)
+            .wrap_command(OsStr::new("sh"), &[], &policy)
+            .unwrap();
+        // A bind takes three, and each directory above may need one.
+        assert!(wrapped.args.len() + 6 * present.len() < 9_000, "{}", present.len());
+
+        for file in 0..1_500 {
+            write(format!("{file}.key"));
+        }
+        let refused = launcher.find(&ws).unwrap_err();
+        assert!(refused.contains("sandbox_reads"), "{refused}");
+        assert!(launcher.find(&ws.allow_bash_reads(["*.key".to_string()])).is_ok());
     }
 
     #[test]
