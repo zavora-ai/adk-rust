@@ -138,6 +138,18 @@ impl Llm for InstrumentedLlm {
         self.inner.native_compaction()
     }
 
+    fn native_web_search(&self) -> Option<adk_core::NativeWebSearch> {
+        self.inner.native_web_search()
+    }
+
+    fn uses_interactions_api(&self) -> bool {
+        self.inner.uses_interactions_api()
+    }
+
+    async fn prewarm(&self) -> adk_core::Result<()> {
+        self.inner.prewarm().await
+    }
+
     fn data_locality(&self) -> adk_core::DataLocality {
         self.inner.data_locality()
     }

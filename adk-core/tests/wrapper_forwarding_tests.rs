@@ -29,6 +29,11 @@ const CHECKED: &[Checked] = &[
     Checked { name: "Agent", file: "agent.rs", wraps: &["Agent"] },
     Checked { name: "ReadonlyContext", file: "context.rs", wraps: CONTEXTS },
     Checked { name: "CallbackContext", file: "context.rs", wraps: CONTEXTS },
+    Checked { name: "InvocationContext", file: "context.rs", wraps: CONTEXTS },
+    Checked { name: "ToolContext", file: "tool.rs", wraps: CONTEXTS },
+    Checked { name: "Tool", file: "tool.rs", wraps: &["Tool"] },
+    Checked { name: "Toolset", file: "tool.rs", wraps: &["Toolset"] },
+    Checked { name: "Llm", file: "model.rs", wraps: &["Llm"] },
 ];
 
 /// Methods whose default only combines other methods of the same trait, so a wrapper that
@@ -40,6 +45,7 @@ const DERIVED: &[(&str, &str)] = &[
     ("ReadonlyContext", "try_invocation_id"),
     ("ReadonlyContext", "try_identity"),
     ("ReadonlyContext", "try_execution_identity"),
+    ("ToolContext", "egress_policy"),
 ];
 
 /// Methods a wrapper leaves to the default on purpose.
@@ -112,6 +118,133 @@ const OMISSIONS: &[Omission] = &[
         types: &["AgentToolInvocationContext", "GraphInvocationContext"],
         methods: &["tool_outcome", "tool_name", "tool_input"],
         reason: "a nested agent's callbacks see its own tool calls, not its caller's",
+    },
+    Omission {
+        trait_name: "InvocationContext",
+        types: &["AgentToolInvocationContext", "GraphInvocationContext"],
+        methods: &["authoritative_transfer_targets", "steering_inbox"],
+        reason: "a nested agent runs its own conversation: it takes no steering and its transfers \
+                 stay in its own tree",
+    },
+    Omission {
+        trait_name: "InvocationContext",
+        types: &["AgentToolInvocationContext"],
+        methods: &["requires_tool_confirmation"],
+        reason: "its caller is a tool context, which carries no such rule",
+    },
+    Omission {
+        trait_name: "ToolContext",
+        types: &["CodeToolContext"],
+        methods: &["emit_event", "emit_progress"],
+        reason: "a script's calls report through the script's own result",
+    },
+    Omission {
+        trait_name: "ToolContext",
+        types: &["InvocationToolContext"],
+        methods: &["idempotency_key", "confirmation_source", "agent_tool_names", "emit_progress"],
+        reason: "it makes a call no model asked for, outside an agent's tool loop",
+    },
+    Omission {
+        trait_name: "ToolContext",
+        types: &["RealtimeToolContext"],
+        methods: &[
+            "idempotency_key",
+            "confirmation_source",
+            "agent_tool_names",
+            "emit_event",
+            "emit_progress",
+        ],
+        reason: "the realtime loop has no ledger key, tool list or progress stream to give it",
+    },
+    Omission {
+        trait_name: "Tool",
+        types: &["HarnessBashTool", "ContainerBashTool"],
+        methods: &["*"],
+        reason: "each is its own `bash` tool, and runs the wrapped one for a command on the host",
+    },
+    Omission {
+        trait_name: "Tool",
+        types: &["BypassBuiltinTool"],
+        methods: &[
+            "declaration",
+            "enhanced_description",
+            "is_long_running",
+            "response_schema",
+            "annotations",
+            "origin",
+            "required_scopes",
+            "is_read_only",
+            "effect",
+            "effect_class",
+            "call_intent",
+            "requires_confirmation",
+            "resource_lane",
+            "is_concurrency_safe",
+            "batch_group",
+            "approval_evidence",
+        ],
+        reason: "it declares its own function, and `AgentTool` answers these with the defaults",
+    },
+    Omission {
+        trait_name: "Tool",
+        types: &["BypassBuiltinTool"],
+        methods: &["egress"],
+        reason: "its agent searches or fetches what the model asks for, so an egress policy refuses it",
+    },
+    Omission {
+        trait_name: "Tool",
+        types: &["DriverTool"],
+        methods: &["is_long_running"],
+        reason: "it waits for or parks the driver's call itself, so the call returns no pending answer",
+    },
+    Omission {
+        trait_name: "Tool",
+        types: &["CrossingTool"],
+        methods: &["enhanced_description"],
+        reason: "its description names the partition the call crosses into",
+    },
+    Omission {
+        trait_name: "Tool",
+        types: &["CapabilityProxy"],
+        methods: &["declaration", "is_long_running"],
+        reason: "a capability declares its name, description and schemas, and answers in the call",
+    },
+    Omission {
+        trait_name: "Llm",
+        types: &["MeteredLlm"],
+        methods: &["generate_content_metered"],
+        reason: "it meters each call against its own scope",
+    },
+    Omission {
+        trait_name: "Llm",
+        types: &["InstrumentedLlm"],
+        methods: &["generate_content_metered"],
+        reason: "the benchmark records one entry per call it makes",
+    },
+    Omission {
+        trait_name: "Llm",
+        types: &["MuseClient", "OpenAIClient", "AzureOpenAIClient"],
+        methods: &["*"],
+        reason: "a provider client answers for its own endpoint, not for the client it is built on",
+    },
+    Omission {
+        trait_name: "Llm",
+        types: &["OpenCodeClient"],
+        methods: &[
+            "generate_content_metered",
+            "uses_interactions_api",
+            "max_cost_micro_usd",
+            "native_web_search",
+            "native_compaction",
+        ],
+        reason: "OpenCode bills on its own terms, and its gateway does not document the upstream \
+                 vendor's server-side features",
+    },
+    Omission {
+        trait_name: "Llm",
+        types: &["MistralRsMultiModel"],
+        methods: &["*"],
+        reason: "it picks one of its models per request, so no one of them answers for it",
     },
 ];
 

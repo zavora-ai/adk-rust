@@ -32,8 +32,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use adk_core::{
-    AdkError, Llm, LlmRequest, LlmResponseStream, NativeWebSearch, Result as AdkResult,
-    SchemaAdapter,
+    AdkError, Llm, LlmRequest, LlmResponseStream, ModelCallScope, NativeWebSearch,
+    Result as AdkResult, SchemaAdapter,
 };
 use agent_client_protocol::v1::schema::{DisableProviderRequest, SetProviderRequest};
 pub use agent_client_protocol::v1::schema::{
@@ -253,6 +253,22 @@ impl Llm for SwitchableModel {
         stream: bool,
     ) -> AdkResult<LlmResponseStream> {
         self.require()?.generate_content(req, stream).await
+    }
+
+    async fn generate_content_metered(
+        &self,
+        scope: &ModelCallScope,
+        req: LlmRequest,
+        stream: bool,
+    ) -> AdkResult<LlmResponseStream> {
+        self.require()?.generate_content_metered(scope, req, stream).await
+    }
+
+    async fn prewarm(&self) -> AdkResult<()> {
+        match self.current() {
+            Some(model) => model.prewarm().await,
+            None => Ok(()),
+        }
     }
 
     fn schema_adapter(&self) -> &dyn SchemaAdapter {

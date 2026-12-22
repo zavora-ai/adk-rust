@@ -117,6 +117,31 @@ impl Llm for Preflighted {
         self.inner.generate_content(req, stream).await
     }
 
+    // One estimate bounds the whole call; without one, the inner model meters its own calls.
+    async fn generate_content_metered(
+        &self,
+        scope: &adk_core::ModelCallScope,
+        req: LlmRequest,
+        stream: bool,
+    ) -> adk_core::Result<LlmResponseStream> {
+        match self.bound {
+            Some(_) => scope.generate_one_call(self, req, stream).await,
+            None => self.inner.generate_content_metered(scope, req, stream).await,
+        }
+    }
+
+    async fn prewarm(&self) -> adk_core::Result<()> {
+        self.inner.prewarm().await
+    }
+
+    fn native_web_search(&self) -> Option<adk_core::NativeWebSearch> {
+        self.inner.native_web_search()
+    }
+
+    fn native_compaction(&self) -> Option<adk_core::NativeCompaction> {
+        self.inner.native_compaction()
+    }
+
     fn schema_adapter(&self) -> &dyn SchemaAdapter {
         self.inner.schema_adapter()
     }

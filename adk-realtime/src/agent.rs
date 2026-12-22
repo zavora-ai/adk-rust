@@ -2355,10 +2355,58 @@ impl ToolContext for RealtimeToolContext {
         self.parent_ctx.get_secret(name).await
     }
 
+    async fn get_secret_for_purpose(&self, name: &str, purpose: &str) -> Result<Option<String>> {
+        let request = adk_core::SecretRequest::new(name)
+            .with_identity(
+                self.parent_ctx.app_name(),
+                self.parent_ctx.user_id(),
+                self.parent_ctx.session_id(),
+            )
+            .with_invocation_id(self.parent_ctx.invocation_id())
+            .with_purpose(purpose);
+        self.parent_ctx.get_secret_for(&request).await
+    }
+
     /// The run's configuration, so a tool reads its egress policy and budget as it does in
     /// the standard loop.
     fn run_config(&self) -> Option<&RunConfig> {
         Some(self.parent_ctx.run_config())
+    }
+
+    fn memory(&self) -> Option<Arc<dyn adk_core::Memory>> {
+        self.parent_ctx.memory()
+    }
+
+    fn session(&self) -> Option<&dyn adk_core::Session> {
+        Some(self.parent_ctx.session())
+    }
+
+    fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
+        self.parent_ctx.resource_lanes()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.parent_ctx.is_cancelled()
+    }
+
+    fn request_metadata(&self) -> std::collections::HashMap<String, serde_json::Value> {
+        self.parent_ctx.request_metadata()
+    }
+
+    fn delegation_depth(&self) -> u32 {
+        self.parent_ctx.delegation_depth()
+    }
+
+    fn max_delegation_depth(&self) -> Option<u32> {
+        self.parent_ctx.max_delegation_depth()
+    }
+
+    fn orchestration_root_invocation_id(&self) -> &str {
+        self.parent_ctx.orchestration_root_invocation_id()
+    }
+
+    fn orchestration_edge_id(&self) -> Option<&str> {
+        self.parent_ctx.orchestration_edge_id()
     }
 }
 
