@@ -628,11 +628,12 @@ impl Wallet {
         if let Some(existing) = inner.store.by_key(&inner.id, &request.key).await? {
             return replay(existing, &digest);
         }
-        let mut uncertain = self.uncertain_in(request.category).await?;
+        let mut uncertain = self.uncertain_payments().await?;
         if let Some(open) = uncertain.iter().find(|open| same_payment(open, &record)) {
             drop(gate);
             return Err(self.refuse(&record, caller, may_be_paid(open)).await);
         }
+        uncertain.retain(|open| open.category == request.category);
         if let Some(pause) = self.pause_of(request.category).await? {
             drop(gate);
             let error = refused(
@@ -864,7 +865,7 @@ impl Wallet {
             .await?;
             return Ok(record);
         }
-        let uncertain = self.uncertain_in(record.category).await?;
+        let uncertain = self.uncertain_payments().await?;
         if let Some(open) = uncertain.iter().find(|open| same_payment(open, &record)) {
             return Err(may_be_paid(open));
         }
@@ -915,8 +916,7 @@ impl Wallet {
     /// Returns the store's error.
     pub async fn uncertain(&self) -> Result<Vec<PaymentRecord>> {
         self.recover_interrupted().await?;
-        let query = PaymentQuery::new(&self.inner.id).state(PaymentState::Uncertain);
-        self.inner.store.list(&query).await
+        self.uncertain_payments().await
     }
 
     /// Settles an [uncertain](PaymentState::Uncertain) payment by what the person deciding
@@ -1297,10 +1297,9 @@ impl Wallet {
         }
     }
 
-    /// The uncertain payments of `category`.
-    async fn uncertain_in(&self, category: SpendCategory) -> Result<Vec<PaymentRecord>> {
-        let query =
-            PaymentQuery::new(&self.inner.id).category(category).state(PaymentState::Uncertain);
+    /// The payments the journal has as uncertain, oldest first.
+    async fn uncertain_payments(&self) -> Result<Vec<PaymentRecord>> {
+        let query = PaymentQuery::new(&self.inner.id).state(PaymentState::Uncertain);
         self.inner.store.list(&query).await
     }
 
@@ -1431,7 +1430,10 @@ impl Wallet {
                 }
             }
             self.void_debit(&mut record).await;
-            inner.store.update(&record).await?;
+            // The rail may have answered after all, and its answer stands.
+            if !inner.store.update_if(&record, PaymentState::Failed).await? {
+                return Err(gone);
+            }
         }
         let outcome = if paid { AuditRecordOutcome::Succeeded } else { AuditRecordOutcome::Failed };
         self.audit(
@@ -1878,11 +1880,10 @@ fn rail_payment(record: &PaymentRecord) -> RailPayment {
 }
 
 /// Whether `asked` would pay what `open` may already have paid: the same money to the same
-/// payee with the same rail data. The description is left out, since an agent asking again
-/// words it anew.
+/// payee with the same rail data. The description and the category are left out, since an agent
+/// asking again may word or file it anew.
 fn same_payment(open: &PaymentRecord, asked: &PaymentRecord) -> bool {
-    open.category == asked.category
-        && open.payee.id == asked.payee.id
+    open.payee.id == asked.payee.id
         && open.amount == asked.amount
         && open.currency.eq_ignore_ascii_case(&asked.currency)
         && open.rail_data == asked.rail_data

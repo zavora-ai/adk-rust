@@ -14,10 +14,10 @@ use std::time::Duration;
 use adk_core::audit_log::AuditRecordOutcome;
 use adk_core::{AdkError, ApprovalDecision, ErrorCategory, ErrorComponent, Result, SubjectRef};
 use adk_payments::wallet::{
-    Discrepancy, Mandate, Payee, PayeeRule, PaymentQuery, PaymentRail, PaymentRequest,
-    PaymentState, RailFunding, RailPayment, RailRef, RailSettlement, SpendCategory, StatementEntry,
-    StatementKind, UncertainOutcome, WALLET_NOT_UNCERTAIN_CODE, WALLET_OUTCOME_UNKNOWN_CODE,
-    WALLET_OWNER_DECISION_REQUIRED_CODE, WALLET_PAYMENT_FAILED_CODE,
+    CategoryStatus, Discrepancy, Mandate, Payee, PayeeRule, PaymentQuery, PaymentRail,
+    PaymentRequest, PaymentState, RailFunding, RailPayment, RailRef, RailSettlement, SpendCategory,
+    StatementEntry, StatementKind, UncertainOutcome, WALLET_NOT_UNCERTAIN_CODE,
+    WALLET_OUTCOME_UNKNOWN_CODE, WALLET_OWNER_DECISION_REQUIRED_CODE, WALLET_PAYMENT_FAILED_CODE,
     WALLET_PAYMENT_IN_PROGRESS_CODE, WALLET_PAYMENT_UNCERTAIN_CODE, WalletAlarmKind, WalletPolicy,
 };
 use async_trait::async_trait;
@@ -30,7 +30,7 @@ enum Answer {
     Settle,
     /// Takes the money and never answers.
     TimeOut,
-    /// Never returns.
+    /// Takes the money and returns once told to settle.
     Hang,
     Fail(ErrorCategory, &'static str),
 }
@@ -71,6 +71,12 @@ impl PaymentRail for Bank {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let answer = *self.answer.lock().unwrap();
         let reference = format!("bank-{}", self.calls());
+        let settled = |reference| RailSettlement {
+            reference,
+            amount: payment.amount,
+            settled_at: self.clock.now(),
+            proof: None,
+        };
         if matches!(answer, Answer::Settle | Answer::TimeOut | Answer::Hang) {
             self.paid.lock().unwrap().push(StatementEntry {
                 id: reference.clone(),
@@ -83,14 +89,14 @@ impl PaymentRail for Bank {
             });
         }
         match answer {
-            Answer::Settle => Ok(RailSettlement {
-                reference,
-                amount: payment.amount,
-                settled_at: self.clock.now(),
-                proof: None,
-            }),
+            Answer::Settle => Ok(settled(reference)),
             Answer::TimeOut => Err(failure(ErrorCategory::Timeout, "bank.timeout")),
-            Answer::Hang => std::future::pending().await,
+            Answer::Hang => {
+                while matches!(*self.answer.lock().unwrap(), Answer::Hang) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                Ok(settled(reference))
+            }
             Answer::Fail(category, code) => Err(failure(category, code)),
         }
     }
@@ -113,10 +119,10 @@ fn failure(category: ErrorCategory, code: &'static str) -> AdkError {
 
 /// A wallet that may spend 1,000 a month through `Bank`.
 fn wallet(funding: RailFunding, keeps_statement: bool) -> (Fixture, Bank) {
-    let policy = WalletPolicy::new("USD").with_mandate(
-        SpendCategory::Other,
-        Mandate::new(1_000, 1_000, RailRef::new("bank")).with_payee(PayeeRule::Any),
-    );
+    let mandate = || Mandate::new(1_000, 1_000, RailRef::new("bank")).with_payee(PayeeRule::Any);
+    let policy = WalletPolicy::new("USD")
+        .with_mandate(SpendCategory::Other, mandate())
+        .with_mandate(SpendCategory::Advertising, mandate());
     let bank = Bank {
         answer: Arc::new(Mutex::new(Answer::Settle)),
         paid: Arc::default(),
@@ -138,8 +144,14 @@ fn rent(key: &str) -> PaymentRequest {
         .with_description(format!("rent, asked with {key}"))
 }
 
+/// The state of the category rent is paid from.
+async fn status(f: &Fixture) -> CategoryStatus {
+    let mut categories = f.wallet.status().await.unwrap().into_iter();
+    categories.find(|status| status.category == SpendCategory::Other).unwrap()
+}
+
 async fn remaining(f: &Fixture) -> u64 {
-    f.wallet.status().await.unwrap()[0].remaining
+    status(f).await.remaining
 }
 
 #[tokio::test]
@@ -169,6 +181,11 @@ async fn a_payment_that_times_out_is_uncertain_and_is_not_paid_twice() {
         assert_eq!(error.code, WALLET_PAYMENT_UNCERTAIN_CODE, "{key}");
         assert!(error.message.contains(&open[0].id), "{}", error.message);
     }
+    // Nor does the same rent filed under another category.
+    let moved =
+        PaymentRequest::new("r-3", SpendCategory::Advertising, Payee::new("landlord"), 600, "USD");
+    let error = f.wallet.pay(moved, &finance()).await.unwrap_err();
+    assert_eq!(error.code, WALLET_PAYMENT_UNCERTAIN_CODE);
     assert_eq!(bank.calls(), 1);
 
     // Another payment is another matter, within what is left of the cap.
@@ -219,7 +236,7 @@ async fn an_owner_settles_an_uncertain_payment_as_paid() {
 
     assert_eq!(settled.state, PaymentState::Settled);
     assert_eq!(settled.settlement.unwrap().reference, "receipt-77");
-    let status = &f.wallet.status().await.unwrap()[0];
+    let status = status(&f).await;
     assert_eq!((status.spent, status.remaining), (600, 400), "spent once, held no more");
     assert!(f.wallet.pay(rent("r-1"), &finance()).await.unwrap().is_settled());
     assert_eq!(bank.calls(), 1, "the settled payment is answered, not paid again");
@@ -235,7 +252,7 @@ async fn a_rails_statement_settles_an_uncertain_payment() {
     assert!(report.is_clean(), "{:?}", report.discrepancies);
     assert_eq!((report.matched, report.wallet_total), (1, 600));
     assert!(f.wallet.uncertain().await.unwrap().is_empty());
-    assert_eq!(f.wallet.status().await.unwrap()[0].spent, 600);
+    assert_eq!(status(&f).await.spent, 600);
 }
 
 #[tokio::test]
@@ -331,5 +348,36 @@ async fn a_restarted_wallet_recovers_what_the_stopped_one_was_paying() {
 
     let paid = UncertainOutcome::Paid { reference: "receipt-1".to_string() };
     restarted.wallet.resolve_uncertain(&open[0].id, paid, &owner_approves()).await.unwrap();
-    assert_eq!(restarted.wallet.status().await.unwrap()[0].spent, 600);
+    assert_eq!(status(&restarted).await.spent, 600);
+}
+
+/// A rail that takes longer than `interrupted_after` and then answers has paid, whatever was
+/// assumed or decided meanwhile, and the payment is spent once.
+#[tokio::test]
+async fn a_rail_that_answers_late_records_its_own_outcome() {
+    for decided_not_paid in [false, true] {
+        let (f, bank) = wallet(RailFunding::Wallet, false);
+        bank.answer(Answer::Hang);
+        let pay = tokio::spawn({
+            let wallet = f.wallet.clone();
+            async move { wallet.pay(rent("r-1"), &finance()).await }
+        });
+        while bank.calls() == 0 {
+            tokio::task::yield_now().await;
+        }
+        f.advance_hours(1);
+        let open = f.wallet.uncertain().await.unwrap();
+        assert_eq!((open.len(), remaining(&f).await), (1, 400));
+        if decided_not_paid {
+            let not_paid = UncertainOutcome::NotPaid;
+            f.wallet.resolve_uncertain(&open[0].id, not_paid, &owner_approves()).await.unwrap();
+        }
+
+        bank.answer(Answer::Settle);
+        assert!(pay.await.unwrap().unwrap().is_settled());
+        let stored = f.wallet.payment(&open[0].id).await.unwrap().unwrap();
+        assert_eq!(stored.state, PaymentState::Settled);
+        let status = status(&f).await;
+        assert_eq!((status.spent, status.remaining), (600, 400), "{decided_not_paid}");
+    }
 }

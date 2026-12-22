@@ -91,8 +91,8 @@ failed, keeps its debit and its budget, and raises a P2 alarm:
 | The process stopped, or its caller gave up, while the payment was executing | `uncertain`, once it has been executing for `WalletBuilder::interrupted_after` (15 minutes) |
 
 Until it is settled, asking again with its key, or for the same amount to the same payee with the
-same rail data under another key, is refused with `wallet.payment_uncertain`. The description is
-not compared, since an agent words it anew. A repeated metered call at the same price carries the
+same rail data under another key, is refused with `wallet.payment_uncertain`. The description
+and the category are not compared, since an agent may word or file it anew. A repeated metered call at the same price carries the
 same challenge, so it waits too. The payment is settled in one of three ways:
 
 - **The rail's own statement shows it.** `Wallet::reconcile` settles it at the amount shown. The
