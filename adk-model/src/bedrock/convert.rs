@@ -8,10 +8,10 @@ use crate::part_conversion::ConversionReport;
 use adk_core::{Content, FinishReason, GenerateContentConfig, LlmResponse, Part, UsageMetadata};
 use aws_sdk_bedrockruntime::types::{
     self as bedrock, CachePointBlock, CachePointType, CacheTtl, ContentBlock, ContentBlockDelta,
-    ContentBlockStart, ConversationRole, ConverseOutput, DocumentBlock, DocumentFormat,
-    DocumentSource, ImageBlock, ImageFormat as BedrockImageFormat, ImageSource,
-    InferenceConfiguration, Message, StopReason, SystemContentBlock, Tool, ToolConfiguration,
-    ToolInputSchema, ToolResultBlock, ToolResultContentBlock, ToolSpecification, ToolUseBlock,
+    ConversationRole, ConverseOutput, DocumentBlock, DocumentFormat, DocumentSource, ImageBlock,
+    ImageFormat as BedrockImageFormat, ImageSource, InferenceConfiguration, Message, StopReason,
+    SystemContentBlock, Tool, ToolConfiguration, ToolInputSchema, ToolResultBlock,
+    ToolResultContentBlock, ToolSpecification, ToolUseBlock,
 };
 use aws_smithy_types::Document;
 use serde_json::Value;
@@ -22,6 +22,7 @@ use super::super::attachment;
 ///
 /// System messages are extracted separately since Bedrock's Converse API
 /// takes them as a distinct parameter rather than inline with conversation messages.
+#[derive(Clone)]
 pub(crate) struct BedrockConverseInput {
     /// Conversation messages (user and assistant turns).
     pub messages: Vec<Message>,
@@ -632,45 +633,6 @@ fn bedrock_stop_reason_to_adk(stop_reason: &StopReason) -> FinishReason {
 
 // --- Streaming conversion helpers ---
 
-/// Convert a streaming `ContentBlockStart` event to an ADK `LlmResponse`.
-///
-/// This handles the start of a tool use block, which provides the tool name and ID.
-/// Text blocks don't have a start event with content.
-pub(crate) fn bedrock_stream_content_start_to_adk(
-    start: &ContentBlockStart,
-) -> Option<LlmResponse> {
-    match start {
-        ContentBlockStart::ToolUse(tool_start) => {
-            // Return a partial response with the tool call metadata.
-            // The actual arguments will come in subsequent delta events.
-            Some(LlmResponse {
-                content: Some(Content {
-                    role: "model".to_string(),
-                    parts: vec![Part::FunctionCall {
-                        name: tool_start.name.clone(),
-                        args: Value::Null,
-                        id: Some(tool_start.tool_use_id.clone()),
-                        thought_signature: None,
-                    }],
-                }),
-                usage_metadata: None,
-                finish_reason: None,
-                citation_metadata: None,
-                partial: true,
-                turn_complete: false,
-                interrupted: false,
-                error_code: None,
-                error_message: None,
-                provider_metadata: None,
-                interaction_id: None,
-                model: None,
-                provider: None,
-            })
-        }
-        _ => None,
-    }
-}
-
 /// Convert a streaming `ContentBlockDelta` event to an ADK `LlmResponse`.
 ///
 /// Handles text deltas, tool use input deltas, and reasoning content deltas.
@@ -701,7 +663,7 @@ pub(crate) fn bedrock_stream_delta_to_adk(delta: &ContentBlockDelta) -> Option<L
             }
         }
         // Tool-use deltas are partial JSON arguments. The streaming client
-        // buffers them and emits one complete FunctionCall at ContentBlockStop.
+        // buffers them and emits the complete calls with the response that ends the turn.
         ContentBlockDelta::ToolUse(_) => None,
         ContentBlockDelta::ReasoningContent(reasoning_delta) => {
             if let Ok(text) = reasoning_delta.as_text() {

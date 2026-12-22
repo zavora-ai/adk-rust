@@ -765,6 +765,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 `BedrockClient::new_with_api_key` uses a Bedrock bearer key instead of the credential chain, and
 `BedrockClient::from_client` wraps an `aws_sdk_bedrockruntime::Client` the application built.
 
+Requests with tools stream; a model that takes tools only without streaming is called that way
+after its first refusal. Throttling, service failures and timeouts are retried by
+`with_retry_config` and trigger `FallbackLlm`. See
+[Bedrock errors](../docs/official_docs/models/providers.md#bedrock-errors).
+
 ### Azure AI Inference
 
 The snippet needs the `azure-ai` feature.
