@@ -176,7 +176,11 @@ impl RealtimeSession for ProviderSession {
     async fn next_event(&self) -> Option<RtResult<ServerEvent>> {
         match self.0.incoming.lock().await.recv().await.flatten() {
             Some(event) => Some(Ok(event)),
-            None => self.0.breaks.lock().take().map(Err),
+            None => {
+                // A stream that has ended says so each time it is asked.
+                let _ = self.0.events.send(None);
+                self.0.breaks.lock().take().map(Err)
+            }
         }
     }
     fn disconnect_reason(&self) -> Option<DisconnectReason> {
@@ -1103,7 +1107,8 @@ fn assert_only_the_first_ran(ended: &Ended, error: &str) {
     };
     assert_eq!((first.as_str(), answer), ("c1", &json!({ "from": "slow" })));
     assert_eq!(second, "c2");
-    assert!(not_run["error"].as_str().unwrap().contains("was not run"), "{not_run}");
+    let error = not_run["error"].as_str().unwrap_or_default();
+    assert!(error.contains("was not run"), "{not_run}");
 }
 
 /// The runner drops the agent's stream at the error, so a call that has not started is not
@@ -1488,9 +1493,9 @@ mod integrated {
                     }
                 }
             };
-            tokio::time::timeout(Duration::from_secs(30), stream)
-                .await
-                .expect("the stream never ends");
+            tokio::time::timeout(Duration::from_secs(30), stream).await.unwrap_or_else(|_| {
+                panic!("the stream never ends (beside something else: {beside_something_else})")
+            });
             assert!(approver.asked.notified().now_or_never().is_some());
 
             // The call was dropped, so an approval that comes now starts nothing.
