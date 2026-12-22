@@ -415,6 +415,24 @@ async fn read_file_refuses_a_file_with_more_than_one_hard_link() {
     assert_eq!(fs::read_to_string(f.outside.join("secret.txt")).unwrap(), "host secret");
 }
 
+/// `grep` returns file contents, so it follows the rule of `read_file` and says what it left
+/// out.
+#[tokio::test]
+async fn grep_does_not_search_a_file_with_more_than_one_hard_link() {
+    let f = fixture();
+    fs::hard_link(f.outside.join("secret.txt"), f.root.join("linked.txt")).unwrap();
+    fs::write(f.root.join("own.txt"), "host notes\n").unwrap();
+    let workspace = Workspace::new(&f.root);
+
+    let found = run_tool(&workspace, "grep", json!({"pattern": "host"})).await.unwrap();
+    assert_eq!(found["matches"], json!(["own.txt:1: host notes"]));
+    assert_eq!(found["skipped_hard_linked"], 1);
+
+    fs::remove_file(f.root.join("linked.txt")).unwrap();
+    let found = run_tool(&workspace, "grep", json!({"pattern": "host"})).await.unwrap();
+    assert!(found.get("skipped_hard_linked").is_none(), "{found}");
+}
+
 #[tokio::test]
 async fn write_file_creates_missing_directories_beneath_the_root() {
     let f = fixture();

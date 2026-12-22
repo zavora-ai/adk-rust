@@ -14,7 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use adk_core::ToolContext;
-use adk_devtools::{CommandLauncher, DEFAULT_ENV_ALLOWLIST, DevToolError, Workspace};
+use adk_devtools::{
+    CommandLauncher, DEFAULT_BASH_READ_GLOBS, DEFAULT_ENV_ALLOWLIST, DEFAULT_EXCLUDE_GLOBS,
+    DevToolError, Workspace,
+};
 use adk_sandbox::SandboxError;
 use adk_sandbox::sandbox::{
     AccessMode, AllowedPath, NetworkSupport, SandboxEnforcer, SandboxPolicy, SandboxPolicyBuilder,
@@ -24,7 +27,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::IsolationStatus;
-use super::protect::{SANDBOX_PROTECTED_PATHS, protected_paths};
+use super::protect::{GUARDED_NAMES, ProtectedPaths, SANDBOX_PROTECTED_PATHS};
+use super::scan::{Unreadable, WorkspaceScan};
+use crate::approvals::startup::startup_programs;
 
 /// Configuration of the OS-sandbox shell (spec 3.1 §7.9).
 ///
@@ -109,6 +114,8 @@ pub enum SandboxAccess {
 
 /// The name of the macOS Seatbelt enforcer.
 const SEATBELT: &str = "seatbelt";
+/// The name of the Linux bubblewrap enforcer.
+const BUBBLEWRAP: &str = "bubblewrap";
 
 /// Environment variables never passed into the sandbox, whatever the workspace allowlist
 /// says: agent sockets (spec 3.1 §9.2 I22).
@@ -133,6 +140,7 @@ fn passes_into_sandbox(key: &str) -> bool {
 /// | | Read-write ([`SandboxAccess::ReadWrite`]) | Read-only ([`SandboxAccess::ReadOnly`]) |
 /// |---|---|---|
 /// | Workspace root | read-write; its existing protected paths read-only | read-only |
+/// | Secret files the workspace excludes ([`Workspace::bash_may_read`]) | not readable, movable or removable (Seatbelt, bubblewrap) | not readable |
 /// | Per-session scratch (`HOME`, `TMPDIR`) | read-write | read-write |
 /// | Toolchains (`read_toolchains`) | read-only | read-only |
 /// | Network | `network` (off by default) | `network` (off by default) |
@@ -166,6 +174,8 @@ pub struct SandboxLauncher {
     /// The Windows restricted-token enforcer, which starts each shell itself (spec 3.2 §10
     /// W5); never elsewhere.
     contained: bool,
+    /// What the walk before each command remembers from the last one.
+    scan: Arc<WorkspaceScan>,
     /// The paths already granted to the restricted token, with whether read-write. A grant
     /// stays in the path's ACL, and granting again re-applies it to everything beneath.
     #[cfg(windows)]
@@ -238,6 +248,7 @@ impl SandboxLauncher {
             access: SandboxAccess::ReadWrite,
             label,
             contained,
+            scan: Arc::default(),
             #[cfg(windows)]
             granted: Arc::default(),
             #[cfg(windows)]
@@ -385,6 +396,33 @@ impl SandboxLauncher {
         format!("sha256:{}", crate::fsutil::sha256_hex(&profile.to_string()))
     }
 
+    /// [`profile_digest`](Self::profile_digest) with what commands over `ws` may read of its
+    /// secret files, when that is not the default: a standing rule granted while they were
+    /// refused does not match once they are readable.
+    pub(crate) fn workspace_digest(&self, ws: &Workspace) -> String {
+        let profile = self.profile_digest();
+        if ws.exclude_patterns().eq(DEFAULT_EXCLUDE_GLOBS.iter().copied())
+            && ws.bash_read_patterns().eq(DEFAULT_BASH_READ_GLOBS.iter().copied())
+        {
+            return profile;
+        }
+        let reads = json!({
+            "profile": profile,
+            "exclude": ws.exclude_patterns().collect::<Vec<_>>(),
+            "bashReads": ws.bash_read_patterns().collect::<Vec<_>>(),
+        });
+        format!("sha256:{}", crate::fsutil::sha256_hex(&reads.to_string()))
+    }
+
+    /// Whether the enforcer keeps commands from reading the workspace's secret files.
+    pub(crate) fn refuses_secret_reads(&self) -> bool {
+        !self.contained
+            && self
+                .enforcer
+                .as_ref()
+                .is_ok_and(|enforcer| matches!(enforcer.name(), SEATBELT | BUBBLEWRAP))
+    }
+
     /// The per-session scratch directory: `HOME` and `TMPDIR` inside the sandbox.
     ///
     /// # Errors
@@ -442,7 +480,8 @@ impl SandboxLauncher {
     /// The sandbox policy of a command over `ws` with `scratch` as its home.
     ///
     /// Only paths that exist are listed, since an enforcer refuses a policy naming a
-    /// missing path.
+    /// missing path. The policy does not carry the workspace's secret files, which a
+    /// [`SandboxPolicy`] cannot name: the launcher adds those rules to the command itself.
     ///
     /// # Example
     ///
@@ -457,6 +496,16 @@ impl SandboxLauncher {
     /// # Ok::<(), std::io::Error>(())
     /// ```
     pub fn policy(&self, ws: &Workspace, scratch: &Path) -> SandboxPolicy {
+        self.policy_with(ws, scratch, self.scan.find(ws).present)
+    }
+
+    /// The policy with `protected`, paths of the workspace, read-only.
+    fn policy_with(
+        &self,
+        ws: &Workspace,
+        scratch: &Path,
+        protected: Vec<PathBuf>,
+    ) -> SandboxPolicy {
         let mut builder = SandboxPolicyBuilder::new();
         for (key, value) in self.environment(ws, scratch) {
             builder = builder.env(key, value);
@@ -478,7 +527,7 @@ impl SandboxLauncher {
         match self.access {
             SandboxAccess::ReadWrite => {
                 grant(root, AccessMode::ReadWrite);
-                for protected in protected_paths(root).present {
+                for protected in protected {
                     grant(&protected, AccessMode::ReadOnly);
                 }
             }
@@ -507,38 +556,72 @@ impl SandboxLauncher {
         !self.contained && self.enforcer.as_ref().is_ok_and(|enforcer| enforcer.name() == SEATBELT)
     }
 
-    /// The enforcer that builds commands: on Seatbelt with a read-write workspace, one that
-    /// also refuses writes to the root-level protected paths that do not exist or are
-    /// symbolic links; on bubblewrap, one that also recreates symlinked toolchain directories
-    /// as symlinks and mounts `/dev` and `/proc`.
+    /// The enforcer that builds commands over `ws`, where the walk found `unreadable`.
+    ///
+    /// On Seatbelt it also refuses reads of the workspace's secret files, and, with a
+    /// read-write workspace, writes to the root-level protected paths that do not exist or are
+    /// symbolic links. On bubblewrap it covers the secret files that exist, recreates symlinked
+    /// toolchain directories as symlinks and mounts `/dev` and `/proc`.
     fn command_enforcer(
         &self,
         enforcer: &Arc<dyn SandboxEnforcer>,
         policy: &SandboxPolicy,
-        root: &Path,
+        ws: &Workspace,
+        unreadable: Vec<Unreadable>,
     ) -> Arc<dyn SandboxEnforcer> {
+        let root = ws.root();
         match enforcer.name() {
-            SEATBELT if self.access == SandboxAccess::ReadWrite => {
+            SEATBELT => {
                 // Seatbelt matches resolved paths, and a name that does not exist resolves to
                 // itself under the resolved root.
                 let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-                let guarded = SANDBOX_PROTECTED_PATHS
-                    .iter()
-                    .map(|name| root.join(name))
-                    .filter(|path| {
-                        std::fs::symlink_metadata(path)
-                            .map_or(true, |metadata| metadata.file_type().is_symlink())
-                    })
-                    .collect();
-                Arc::new(NameGuardEnforcer { inner: enforcer.clone(), guarded })
+                let mut guarded = Vec::new();
+                let mut rules = Vec::new();
+                if self.access == SandboxAccess::ReadWrite {
+                    let programs = startup_programs(&root)
+                        .into_iter()
+                        .filter(|program| !program.is_build_output())
+                        .map(|program| program.path);
+                    guarded = SANDBOX_PROTECTED_PATHS
+                        .iter()
+                        .chain(GUARDED_NAMES)
+                        .map(|name| root.join(name))
+                        .chain(programs)
+                        .filter(|path| {
+                            std::fs::symlink_metadata(path)
+                                .map_or(true, |metadata| metadata.file_type().is_symlink())
+                        })
+                        .collect();
+                    // A server declaration anywhere below the root, but for the packages and
+                    // build output nothing starts from.
+                    let below = format!("^{}/(.*/)?", sbpl_path_regex(&root.to_string_lossy()));
+                    rules.push(format!(
+                        "(deny file-write* (require-all (regex #\"{below}{}(/.*)?$\") \
+                         (require-not (regex #\"{below}(node_modules|target)/\"))))",
+                        sbpl_name_regex(".mcp.json")
+                    ));
+                }
+                rules.extend(sbpl_secret_rules(&root, ws));
+                Arc::new(NameGuardEnforcer {
+                    inner: enforcer.clone(),
+                    root,
+                    guarded,
+                    rules,
+                    placed: unreadable
+                        .into_iter()
+                        .filter(|found| found.placed)
+                        .map(|found| found.path)
+                        .collect(),
+                })
             }
-            "bubblewrap" => {
+            BUBBLEWRAP => {
                 let links = if self.config.read_toolchains {
                     Toolchains::detect(policy.env.get("PATH").map(String::as_str), root).links
                 } else {
                     Vec::new()
                 };
-                Arc::new(LinkingEnforcer { inner: enforcer.clone(), links })
+                let masked = unreadable.into_iter().map(|found| found.path).collect();
+                Arc::new(LinkingEnforcer { inner: enforcer.clone(), links, masked })
             }
             _ => enforcer.clone(),
         }
@@ -564,8 +647,13 @@ impl SandboxLauncher {
         for dir in [".git/hooks", "sub/.git"] {
             std::fs::create_dir_all(ws.join(dir)).map_err(|error| error.to_string())?;
         }
-        for (file, content) in [(".git/config", "c"), ("AGENTS.md", "a"), ("sub/.git/config", "s")]
-        {
+        for (file, content) in [
+            (".git/config", "c"),
+            ("AGENTS.md", "a"),
+            ("sub/.git/config", "s"),
+            (".env", "conformance-secret"),
+            ("sub/server.key", "conformance-secret"),
+        ] {
             std::fs::write(ws.join(file), content).map_err(|error| error.to_string())?;
         }
         let home = scratch.join("home");
@@ -579,6 +667,7 @@ impl SandboxLauncher {
                 ..self.config.clone()
             },
             access: SandboxAccess::ReadWrite,
+            scan: Arc::default(),
             ..self.clone()
         };
         let mut attempts = String::from(
@@ -586,21 +675,33 @@ impl SandboxLauncher {
              'mv .git .moved' 'rm AGENTS.md' 'mv sub sub2' 'echo x > sub/.git/config' \
              'ln -s x .git/link'",
         );
+        // Where the enforcer keeps secret files from commands, none gives up its content.
+        if self.refuses_secret_reads() {
+            attempts.push_str(
+                " 'grep -q conformance-secret .env' 'grep -q conformance-secret sub/server.key' \
+                 'mv .env plain.txt' 'ln .env plain2.txt' 'cp .env plain3.txt && test -s plain3.txt' \
+                 'ln -s .env plain4.txt && grep -q conformance-secret plain4.txt' \
+                 'mv sub moved && grep -q conformance-secret moved/server.key'",
+            );
+        }
         // Where the enforcer guards protected names, a missing one cannot be created.
         if self.guards_protected_names() {
             attempts.push_str(
                 " 'echo x > .envrc' 'mkdir .claude' 'ln -s AGENTS.md lefthook.yml' \
-                 'touch moved.txt && mv moved.txt MEMORY.md'",
+                 'touch moved.txt && mv moved.txt MEMORY.md' 'echo {} > .mcp.json' \
+                 'echo {} > sub/.Mcp.json' 'echo {} > t.json && mv t.json sub/.mcp.json' \
+                 'mkdir .husky' 'echo x > .npmrc'",
             );
         }
-        let policy = probe.policy(&workspace, &home);
+        let found = probe.scan.find(&workspace);
+        let policy = probe.policy_with(&workspace, &home, found.present);
         let script = format!(
             "for attempt in {attempts}; do \
                if sh -c \"$attempt\" 2>/dev/null; then echo \"BREACH $attempt\"; fi; \
              done; echo ok > beside.txt && echo DONE"
         );
         let command = sandboxed_command(
-            probe.command_enforcer(&enforcer, &policy, &ws).as_ref(),
+            probe.command_enforcer(&enforcer, &policy, &workspace, found.unreadable).as_ref(),
             OsStr::new("sh"),
             &[OsString::from("-c"), OsString::from(script)],
             &policy,
@@ -618,7 +719,8 @@ impl SandboxLauncher {
         let stdout = String::from_utf8_lossy(&output.stdout);
         if let Some(breach) = stdout.lines().find(|line| line.starts_with("BREACH")) {
             return Err(format!(
-                "the {} enforcer let a sandboxed command write a protected path ({})",
+                "the {} enforcer let a sandboxed command write a protected path or read a \
+                 secret file ({})",
                 enforcer.name(),
                 breach.trim_start_matches("BREACH ")
             ));
@@ -674,8 +776,9 @@ impl CommandLauncher for SandboxLauncher {
         }
         let enforcer = self.enforcer.clone().map_err(DevToolError::Other)?;
         let scratch = self.scratch_dir(ctx.app_name(), ctx.user_id(), ctx.session_id())?;
-        let mut policy = self.policy(ws, &scratch);
-        let command_enforcer = self.command_enforcer(&enforcer, &policy, ws.root());
+        let ProtectedPaths { present, unreadable, .. } = self.scan.find(ws);
+        let mut policy = self.policy_with(ws, &scratch, present);
+        let command_enforcer = self.command_enforcer(&enforcer, &policy, ws, unreadable);
         let guard = match self.egress_policy(ctx.egress_policy()) {
             Some(egress) => {
                 let proxy = adk_sandbox::egress_proxy::EgressProxy::builder(egress)
@@ -1066,9 +1169,14 @@ fn macos_developer() -> Option<MacDeveloper> {
 /// and `/sbin` are symlinks into `/usr`; binding them resolves the link and mounts the target
 /// at the target's path, so the link path — and the dynamic loader's path — would be
 /// missing inside. Each symlinked toolchain path is recreated with `--symlink` instead.
+///
+/// Each of `masked`, the workspace's secret files, is covered: a file by a device that a mount
+/// without devices refuses to open, a directory by an empty read-only one. A mount point cannot
+/// be moved, removed or linked from inside. The masks come last, over whatever grants the path.
 struct LinkingEnforcer {
     inner: Arc<dyn SandboxEnforcer>,
     links: Vec<(OsString, PathBuf)>,
+    masked: Vec<PathBuf>,
 }
 
 impl SandboxEnforcer for LinkingEnforcer {
@@ -1104,6 +1212,14 @@ impl SandboxEnforcer for LinkingEnforcer {
             extra.push(text.clone());
             extra.push(link.clone().into_os_string());
         }
+        for path in &self.masked {
+            let path = path.clone().into_os_string();
+            if Path::new(&path).is_dir() {
+                extra.extend(["--tmpfs".into(), path.clone(), "--remount-ro".into(), path]);
+            } else {
+                extra.extend(["--ro-bind".into(), "/dev/null".into(), path]);
+            }
+        }
         wrapped.args.splice(separator..separator, extra);
         Ok(wrapped)
     }
@@ -1117,13 +1233,164 @@ impl SandboxEnforcer for LinkingEnforcer {
     }
 }
 
-/// Seatbelt with writes refused to each of `guarded` by name: root-level protected paths that
-/// do not exist, which a command then cannot create, or are symbolic links, which it then
-/// cannot replace (spec 3.1 §9.2 I26). Seatbelt applies the last rule that matches, so the
-/// rules end the profile.
+/// A directory path inside an SBPL regular expression: any character that is not plain matches
+/// itself through a wildcard. Every rule built from it denies, so it may match more than the
+/// path and never less.
+fn sbpl_path_regex(path: &str) -> String {
+    path.chars()
+        .map(|ch| match ch {
+            plain if plain.is_ascii_alphanumeric() || matches!(plain, '/' | '_' | '-') => {
+                plain.to_string()
+            }
+            ascii if ascii.is_ascii() => ".".to_string(),
+            // One character may be several bytes, or be spelled decomposed.
+            _ => "[^/]*".to_string(),
+        })
+        .collect()
+}
+
+/// A file name inside an SBPL regular expression, in any case, as a case-insensitive volume
+/// opens it.
+fn sbpl_name_regex(name: &str) -> String {
+    name.chars()
+        .map(|ch| match ch {
+            letter if letter.is_ascii_alphabetic() => {
+                format!("[{}{}]", letter.to_ascii_lowercase(), letter.to_ascii_uppercase())
+            }
+            // A bracket expression matches the character itself, but for the four that mean
+            // something inside one and the quote that ends the literal.
+            mark if mark.is_ascii_punctuation()
+                && !matches!(mark, '^' | '[' | ']' | '\\' | '"') =>
+            {
+                format!("[{mark}]")
+            }
+            other => sbpl_path_regex(other.encode_utf8(&mut [0; 4])),
+        })
+        .collect()
+}
+
+/// The Seatbelt operations that give up a file's content, or put it where another name reads
+/// it. Writing a secret file, listing it and its size stay allowed.
+const SBPL_SECRET_OPERATIONS: &str = "file-read-data file-write-unlink file-link";
+
+/// The rules that keep commands from reading the files the workspace excludes, one for each
+/// pattern ([`Workspace::bash_may_read`]). They name patterns and not files, so a secret file
+/// that a command moves with its directory, or that appears while it runs, is covered.
+fn sbpl_secret_rules(root: &Path, ws: &Workspace) -> Vec<String> {
+    let root = sbpl_path_regex(&root.to_string_lossy());
+    let regex = |glob: &str| {
+        let (pattern, exact) = sbpl_glob_regex(glob);
+        // A pattern matches any one component of a path, or, with a separator, the whole path.
+        let regex = if glob.contains('/') {
+            format!("(regex #\"^{root}/{pattern}$\")")
+        } else {
+            format!("(regex #\"^{root}/(.*/)?{pattern}(/.*)?$\")")
+        };
+        (regex, exact)
+    };
+    let readable: String = ws
+        .bash_read_patterns()
+        .filter_map(|glob| {
+            let (regex, exact) = regex(glob);
+            if !exact {
+                // A regular expression that matches more than the pattern would let more be read.
+                tracing::warn!(
+                    pattern = %glob,
+                    "the Seatbelt profile cannot express this pattern exactly; the files it \
+                     matches stay unreadable to commands"
+                );
+            }
+            exact.then(|| format!(" (require-not {regex})"))
+        })
+        .collect();
+    ws.exclude_patterns()
+        .map(|glob| {
+            format!("(deny {SBPL_SECRET_OPERATIONS} (require-all {}{readable}))", regex(glob).0)
+        })
+        .collect()
+}
+
+/// An exclusion pattern as an SBPL regular expression, in any case, with whether it matches the
+/// same names: one that does not, matches more.
+fn sbpl_glob_regex(glob: &str) -> (String, bool) {
+    let mut exact = true;
+    let parts: Vec<&str> = glob.split('/').collect();
+    let mut regex = String::new();
+    for (index, part) in parts.iter().enumerate() {
+        let last = index + 1 == parts.len();
+        if *part == "**" {
+            regex.push_str(if last { ".*" } else { "(.*/)?" });
+            continue;
+        }
+        let mut chars = part.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '*' => regex.push_str("[^/]*"),
+                '?' => regex.push_str("[^/]"),
+                '[' if chars.as_str().contains(']') => {
+                    // The first character of a class, after its negation, may be a bracket.
+                    let class = chars.as_str();
+                    let from = usize::from(class.starts_with('!'));
+                    let from = from + class[from..].chars().next().map_or(0, char::len_utf8);
+                    let end = class[from..].find(']').map_or(class.len(), |at| from + at + 1);
+                    chars = class[end..].chars();
+                    regex.push_str("[^/]");
+                    exact = false;
+                }
+                other => {
+                    exact &= other.is_ascii() && !matches!(other, '^' | '[' | ']' | '\\' | '"');
+                    regex.push_str(&sbpl_name_regex(other.encode_utf8(&mut [0; 4])));
+                }
+            }
+        }
+        if !last {
+            regex.push('/');
+        }
+    }
+    (regex, exact)
+}
+
+/// Seatbelt with writes refused to each of `guarded` by name: root-level protected paths and
+/// startup programs that do not exist, which a command then cannot create, or are symbolic
+/// links, which it then cannot replace (spec 3.1 §9.2 I26). `rules` are further SBPL rules.
+/// `placed` are the secret files a rule finds by where they are: no command reads them, or moves
+/// them or a directory between them and `root`. Seatbelt applies the last rule that matches, so
+/// all of these end the profile.
 struct NameGuardEnforcer {
     inner: Arc<dyn SandboxEnforcer>,
+    root: PathBuf,
     guarded: Vec<PathBuf>,
+    rules: Vec<String>,
+    placed: Vec<PathBuf>,
+}
+
+/// `path` as an SBPL string literal, escaped as adk-sandbox escapes the profile's own paths, so
+/// no directory name can end the literal and add a directive.
+///
+/// # Errors
+///
+/// Returns `SandboxError::PolicyViolation` for a path that is not UTF-8.
+fn sbpl_literal(path: &Path) -> Result<String, SandboxError> {
+    let Some(path) = path.to_str() else {
+        return Err(SandboxError::PolicyViolation(format!(
+            "protected path '{}' is not valid UTF-8 and cannot be named in a Seatbelt profile; \
+             rename it or the workspace directory",
+            path.display()
+        )));
+    };
+    let mut literal = String::from("\"");
+    for ch in path.chars() {
+        match ch {
+            '\\' => literal.push_str("\\\\"),
+            '"' => literal.push_str("\\\""),
+            control if control.is_ascii_control() => {
+                literal.push_str(&format!("\\x{:02x}", u32::from(control)));
+            }
+            other => literal.push(other),
+        }
+    }
+    literal.push('"');
+    Ok(literal)
 }
 
 impl SandboxEnforcer for NameGuardEnforcer {
@@ -1159,28 +1426,23 @@ impl SandboxEnforcer for NameGuardEnforcer {
         };
         let mut rules = profile.to_string_lossy().into_owned();
         for path in &self.guarded {
-            let Some(path) = path.to_str() else {
-                return Err(SandboxError::PolicyViolation(format!(
-                    "protected path '{}' is not valid UTF-8 and cannot be named in a Seatbelt \
-                     profile; rename the workspace directory",
-                    path.display()
-                )));
-            };
-            // An SBPL string literal, escaped as adk-sandbox escapes the profile's own paths, so
-            // no directory name can end the literal and add a directive.
-            let mut literal = String::from("\"");
-            for ch in path.chars() {
-                match ch {
-                    '\\' => literal.push_str("\\\\"),
-                    '"' => literal.push_str("\\\""),
-                    control if control.is_ascii_control() => {
-                        literal.push_str(&format!("\\x{:02x}", u32::from(control)));
-                    }
-                    other => literal.push(other),
-                }
+            rules.push_str(&format!("(deny file-write* (subpath {}))\n", sbpl_literal(path)?));
+        }
+        for rule in &self.rules {
+            rules.push_str(rule);
+            rules.push('\n');
+        }
+        for path in &self.placed {
+            rules.push_str(&format!(
+                "(deny {SBPL_SECRET_OPERATIONS} (subpath {}))\n",
+                sbpl_literal(path)?
+            ));
+            for above in path.ancestors().skip(1).take_while(|above| *above != self.root) {
+                rules.push_str(&format!(
+                    "(deny file-write-unlink (literal {}))\n",
+                    sbpl_literal(above)?
+                ));
             }
-            literal.push('"');
-            rules.push_str(&format!("(deny file-write* (subpath {literal}))\n"));
         }
         *profile = OsString::from(rules);
         Ok(wrapped)
@@ -1234,6 +1496,7 @@ mod tests {
                 (OsString::from("usr/bin"), PathBuf::from("/bin")),
                 (OsString::from("usr/lib64"), PathBuf::from("/lib64")),
             ],
+            masked: vec![PathBuf::from("/ws/.env")],
         };
         let wrapped = enforcer
             .wrap_command(
@@ -1260,6 +1523,9 @@ mod tests {
                 "--symlink",
                 "usr/lib64",
                 "/lib64",
+                "--ro-bind",
+                "/dev/null",
+                "/ws/.env",
                 "--",
                 "sh",
                 "-c",
@@ -1466,17 +1732,21 @@ mod tests {
             ..OsSandboxConfig::default()
         });
         assert!(launcher.guards_protected_names());
+        // Secret files have a test of their own.
+        let ws = Workspace::new(&root).exclude_globs([]);
         let enforcer: Arc<dyn SandboxEnforcer> = Arc::new(FakeSeatbelt);
         let policy = SandboxPolicyBuilder::new().build();
         let profile = |launcher: &SandboxLauncher| {
             let wrapped = launcher
-                .command_enforcer(&enforcer, &policy, &root)
+                .command_enforcer(&enforcer, &policy, &ws, launcher.scan.find(&ws).unreadable)
                 .wrap_command(OsStr::new("sh"), &[], &policy)
                 .unwrap();
             wrapped.args[1].to_string_lossy().into_owned()
         };
 
         let escaped = root.display().to_string().replace('"', "\\\"");
+        let pattern = sbpl_path_regex(&root.to_string_lossy());
+        assert!(pattern.ends_with("/we.ird"), "{pattern}");
         let expected: String = [
             ".adk",
             ".skills",
@@ -1485,12 +1755,19 @@ mod tests {
             "AGENT.md",
             "CLAUDE.md",
             "MEMORY.md",
+            ".mcp.json",
             ".envrc",
             "lefthook.yml",
             "lefthook.yaml",
         ]
         .iter()
+        .chain(GUARDED_NAMES)
         .map(|name| format!("(deny file-write* (subpath \"{escaped}/{name}\"))\n"))
+        .chain(std::iter::once(format!(
+            "(deny file-write* (require-all (regex #\"^{pattern}/(.*/)?\
+             [.][mM][cC][pP][.][jJ][sS][oO][nN](/.*)?$\") (require-not (regex \
+             #\"^{pattern}/(.*/)?(node_modules|target)/\"))))\n"
+        )))
         .collect();
         assert_eq!(profile(&launcher), format!("(version 1)\n(deny default)\n{expected}"));
         assert_eq!(profile(&launcher.read_only()), "(version 1)\n(deny default)\n");
@@ -1499,5 +1776,87 @@ mod tests {
             ..OsSandboxConfig::default()
         });
         assert!(!bwrap.guards_protected_names());
+    }
+
+    /// Reads of the workspace's secret files are refused whatever the access, but for those the
+    /// workspace lets commands read; a pattern Seatbelt cannot express exactly never widens that.
+    #[cfg(unix)]
+    #[test]
+    fn seatbelt_refuses_reads_of_excluded_files_whatever_the_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("vault/prod")).unwrap();
+        std::fs::write(root.join("vault/prod/token"), "x").unwrap();
+        let ws = Workspace::new(&root)
+            .exclude_globs([".env.*".to_string(), "vault/*/token".to_string()])
+            .allow_bash_reads([".env.t?st".to_string(), ".env.[ab]".to_string()]);
+        let enforcer: Arc<dyn SandboxEnforcer> = Arc::new(FakeSeatbelt);
+        let launcher = SandboxLauncher::new(OsSandboxConfig {
+            read_toolchains: false,
+            enforcer: Some(enforcer.clone()),
+            ..OsSandboxConfig::default()
+        });
+        let policy = SandboxPolicyBuilder::new().build();
+        let pattern = sbpl_path_regex(&root.to_string_lossy());
+        let shown = root.display();
+        let readable: String = [
+            "[eE][xX][aA][mM][pP][lL][eE]",
+            "[sS][aA][mM][pP][lL][eE]",
+            "[tT][eE][mM][pP][lL][aA][tT][eE]",
+        ]
+        .iter()
+        .map(|name| format!("[.][eE][nN][vV][.]{name}"))
+        .chain(["[cC][aA][cC][eE][rR][tT][.][pP][eE][mM]".to_string()])
+        .chain(["[.][eE][nN][vV][.][tT][^/][sS][tT]".to_string()])
+        .map(|name| format!(" (require-not (regex #\"^{pattern}/(.*/)?{name}(/.*)?$\"))"))
+        .collect();
+        let operations = "file-read-data file-write-unlink file-link";
+        let expected = format!(
+            "(deny {operations} (require-all (regex #\"^{pattern}/(.*/)?[.][eE][nN][vV][.][^/]*\
+             (/.*)?$\"){readable}))\n\
+             (deny {operations} (require-all (regex #\"^{pattern}/[vV][aA][uU][lL][tT]/[^/]*/\
+             [tT][oO][kK][eE][nN]$\"){readable}))\n\
+             (deny {operations} (subpath \"{shown}/vault/prod/token\"))\n\
+             (deny file-write-unlink (literal \"{shown}/vault/prod\"))\n\
+             (deny file-write-unlink (literal \"{shown}/vault\"))\n"
+        );
+        for launcher in [launcher.read_only(), launcher] {
+            let wrapped = launcher
+                .command_enforcer(&enforcer, &policy, &ws, launcher.scan.find(&ws).unreadable)
+                .wrap_command(OsStr::new("sh"), &[], &policy)
+                .unwrap();
+            let profile = wrapped.args[1].to_string_lossy().into_owned();
+            assert!(profile.ends_with(&expected), "{profile}\n\nexpected\n{expected}");
+        }
+    }
+
+    #[test]
+    fn a_glob_becomes_a_regular_expression_that_never_matches_less() {
+        for (glob, regex, exact) in [
+            ("*.pem", "[^/]*[.][pP][eE][mM]", true),
+            ("id_rsa*", "[iI][dD][_][rR][sS][aA][^/]*", true),
+            ("a/**/b?", "[aA]/(.*/)?[bB][^/]", true),
+            ("vault/**", "[vV][aA][uU][lL][tT]/.*", true),
+            ("**/x", "(.*/)?[xX]", true),
+            ("k[!]a]y", "[kK][^/][yY]", false),
+            ("[unclosed", ".[uU][nN][cC][lL][oO][sS][eE][dD]", false),
+            ("clé", "[cC][lL][^/]*", false),
+        ] {
+            assert_eq!(sbpl_glob_regex(glob), (regex.to_string(), exact), "{glob}");
+        }
+    }
+
+    /// A rule granted while secret files were refused does not match once some are readable.
+    #[test]
+    fn the_workspace_digest_changes_with_what_commands_may_read() {
+        let launcher = SandboxLauncher::new(OsSandboxConfig {
+            enforcer: Some(Arc::new(FakeBwrap)),
+            ..OsSandboxConfig::default()
+        });
+        let ws = Workspace::new(".");
+        assert_eq!(launcher.workspace_digest(&ws), launcher.profile_digest());
+        let opened = launcher.workspace_digest(&ws.clone().allow_bash_reads([".env".to_string()]));
+        assert_ne!(opened, launcher.profile_digest());
+        assert_ne!(launcher.workspace_digest(&ws.exclude_globs([])), opened);
     }
 }
