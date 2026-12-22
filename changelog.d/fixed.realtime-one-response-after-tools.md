@@ -4,8 +4,10 @@
   in. No request is made while a response is active or the caller is speaking, and one the
   provider refuses is repeated after the active response. A tool that is running when the
   session ends finishes and is recorded, and `RealtimeRunner::run` reports the disconnect
-  instead of the failed send. A call the provider delivers again while its tool runs waits for
-  that run, so the action ledger answers it instead of reporting an unknown outcome.
+  instead of the failed send. That wait is bounded by the tool timeout, so a call nobody
+  approves does not keep a session open. A call the provider delivers again while its tool
+  runs waits for that run, so the action ledger answers it instead of reporting an unknown
+  outcome.
 - **A failing tool or run leaves no call unanswered** (`adk-realtime`): a tool that panics is
   answered with an error on every runner, and the session goes on. `RealtimeAgent` and
   `RealtimeRunner::run` report a provider error, a guardrail block, a spend refusal or a handler

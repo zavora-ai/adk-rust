@@ -643,7 +643,9 @@ impl IntegratedRealtimeRunner {
     /// guardrails block is interrupted, left out of the session, and reported as
     /// [`RealtimeError::OutputBlocked`].
     ///
-    /// Returns `None` when the session is closed or no more events are available.
+    /// Returns `None` when the session is closed or no more events are available. The tools
+    /// that are still running finish first, within the tool timeout; a call that then waits for
+    /// something without one, such as an approver, is dropped.
     ///
     /// # Example
     ///

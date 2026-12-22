@@ -9,7 +9,8 @@ use adk_core::{
     AdkError, ErrorCategory, ErrorComponent, LanePermit, ResourceLanes, RunConfig, Tool,
 };
 use futures::FutureExt;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
 
 use crate::admission::{Admission, Place};
 use crate::follow_up::FollowUp;
@@ -24,6 +25,11 @@ pub(crate) struct Dispatches {
     unsettled: AtomicUsize,
     /// Signalled when a call settles.
     settled: Notify,
+    /// Since when the end of the session has waited for a call to settle. Kept here because an
+    /// application may drop that wait for another branch of a `select!` and repeat it.
+    waiting_since: parking_lot::Mutex<Option<Instant>>,
+    /// Changes when the calls under way are given up.
+    given_up: watch::Sender<()>,
 }
 
 impl Dispatches {
@@ -33,6 +39,8 @@ impl Dispatches {
             admission: Admission::new(max_concurrent),
             unsettled: AtomicUsize::new(0),
             settled: Notify::new(),
+            waiting_since: Default::default(),
+            given_up: watch::Sender::new(()),
         })
     }
 
@@ -42,7 +50,13 @@ impl Dispatches {
         self.unsettled.fetch_add(1, Ordering::AcqRel);
         self.follow_up.lock().tool_started();
         let place = Some(self.admission.enter(call_id, overlaps));
-        Dispatched { dispatches: Arc::clone(self), place }
+        Dispatched { dispatches: Arc::clone(self), place, given_up: self.given_up.subscribe() }
+    }
+
+    /// A new session took over, in which nothing is owed yet.
+    pub(crate) fn session_replaced(&self) {
+        self.follow_up.lock().session_replaced();
+        *self.waiting_since.lock() = None;
     }
 
     /// Records that the result of `call_id` is about to be sent.
@@ -56,14 +70,26 @@ impl Dispatches {
         self.admission.turn_away_waiting();
     }
 
-    /// Waits until one more call has settled. Returns `false` at once when none is left.
+    /// Waits until one more call has settled. Returns `false` when none is left, or when none
+    /// settled within `limit`; those that are left are then given up.
     #[cfg(feature = "integration")]
-    pub(crate) async fn settled(&self) -> bool {
-        if self.unsettled.load(Ordering::Acquire) == 0 {
+    pub(crate) async fn settled(&self, limit: Duration) -> bool {
+        let left = self.unsettled.load(Ordering::Acquire);
+        if left == 0 {
             return false;
         }
-        self.settled.notified().await;
-        true
+        let waited = self.waiting_since.lock().get_or_insert_with(Instant::now).elapsed();
+        let settled =
+            tokio::time::timeout(limit.saturating_sub(waited), self.settled.notified()).await;
+        *self.waiting_since.lock() = None;
+        if settled.is_err() {
+            tracing::warn!(
+                tool.calls = left,
+                "tool calls did not finish after the session ended; they are dropped"
+            );
+            self.given_up.send_replace(());
+        }
+        settled.is_ok()
     }
 }
 
@@ -73,9 +99,19 @@ impl Dispatches {
 pub(crate) struct Dispatched {
     dispatches: Arc<Dispatches>,
     place: Option<Place>,
+    given_up: watch::Receiver<()>,
 }
 
 impl Dispatched {
+    /// Completes when the calls under way are given up, this one among them.
+    pub(crate) fn given_up(&self) -> impl Future<Output = ()> + use<> {
+        let mut given_up = self.given_up.clone();
+        async move {
+            // The sender lives as long as this call does.
+            let _ = given_up.changed().await;
+        }
+    }
+
     /// Waits until the call may run. `false` when it was turned away instead.
     pub(crate) async fn admitted(&self) -> bool {
         match &self.place {

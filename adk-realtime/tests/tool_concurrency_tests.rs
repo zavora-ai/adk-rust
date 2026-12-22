@@ -1178,7 +1178,9 @@ async fn a_failed_run_waits_for_its_tools_for_a_bounded_time() {
 #[cfg(feature = "integration")]
 mod integrated {
     use super::*;
+    use adk_core::{ToolConfirmationDecision, ToolConfirmationHandler, ToolConfirmationRequest};
     use adk_realtime::integration::{IntegratedRealtimeRunner, IntegratedRealtimeRunnerBuilder};
+    use futures::FutureExt;
 
     async fn runner(
         provider: &Arc<Provider>,
@@ -1367,6 +1369,72 @@ mod integrated {
         });
         within("the stream", async { while runner.next_event().await.is_some() {} }).await;
         assert_eq!(*tool.finished.lock(), ["slow"]);
+    }
+
+    /// A call nobody decides does not keep the stream open after the caller hung up, whether
+    /// the application waits for the next event alone or beside something else.
+    #[tokio::test(start_paused = true)]
+    async fn the_stream_ends_although_a_call_is_never_approved() {
+        #[derive(Debug, Default)]
+        struct Approver {
+            asked: Notify,
+            answer: Notify,
+        }
+        #[async_trait]
+        impl ToolConfirmationHandler for Approver {
+            async fn decide(
+                &self,
+                _request: &ToolConfirmationRequest,
+            ) -> adk_core::Result<ToolConfirmationDecision> {
+                self.asked.notify_one();
+                self.answer.notified().await;
+                Ok(ToolConfirmationDecision::Approve)
+            }
+        }
+
+        for beside_something_else in [false, true] {
+            let provider = Provider::new(vec![]);
+            let tool = Arc::new(GatedTool::new("refund"));
+            let approver = Arc::new(Approver::default());
+            let governance =
+                RunConfig::builder().tool_confirmation_handler(approver.clone()).build();
+            let runner = runner(&provider, vec![tool.clone()], |builder| {
+                builder
+                    .tool_governance(governance)
+                    .require_tool_confirmation("refund")
+                    .tool_timeout(Duration::from_secs(20))
+            })
+            .await;
+            provider.emit(created());
+            provider.emit(call("c1", "refund"));
+            provider.hang_up();
+
+            let stream = async {
+                loop {
+                    let next = runner.next_event();
+                    let event = if beside_something_else {
+                        tokio::select! {
+                            event = next => event,
+                            () = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                        }
+                    } else {
+                        next.await
+                    };
+                    if event.is_none() {
+                        break;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), stream)
+                .await
+                .expect("the stream never ends");
+            assert!(approver.asked.notified().now_or_never().is_some());
+
+            // The call was dropped, so an approval that comes now starts nothing.
+            approver.answer.notify_one();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(tool.started.notified().now_or_never().is_none(), "the refund was made");
+        }
     }
 
     /// A call held for approval is surfaced at once, although the provider says nothing more.

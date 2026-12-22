@@ -917,7 +917,7 @@ impl RealtimeRunner {
     /// Makes `session` the current one, with a conversation in which nothing is owed yet.
     async fn install(&self, session: crate::session::BoxedSession) {
         *self.session.write().await = Some(session.into());
-        self.dispatches.follow_up.lock().session_replaced();
+        self.dispatches.session_replaced();
         self.playback.lock().clear();
     }
 
@@ -1483,7 +1483,8 @@ impl RealtimeRunner {
     /// the results waits for it.
     ///
     /// A panic around the tool, in a plugin or a result screen, is answered as an error; a
-    /// panic of the tool itself is answered by the dispatch.
+    /// panic of the tool itself is answered by the dispatch. A call that is given up is dropped
+    /// where it waits.
     pub(crate) async fn run_dispatch(
         &self,
         mut call: Dispatched,
@@ -1493,23 +1494,32 @@ impl RealtimeRunner {
     ) -> Result<()> {
         use futures::FutureExt;
 
-        // Waited for here and not by the caller, so queueing a call never blocks event intake.
-        if !call.admitted().await {
-            tracing::debug!(tool.name = %name, call.id = %call_id, "the run ended before the call started");
-            return Ok(());
-        }
-        let delivered = match std::panic::AssertUnwindSafe(dispatch).catch_unwind().await {
-            Ok(delivered) => delivered,
-            Err(_panic) => {
-                tracing::error!(tool.name = %name, call.id = %call_id, "a realtime tool dispatch panicked");
-                let answer = serde_json::json!({
-                    "error": format!("Tool '{name}' failed: its dispatch panicked")
-                });
-                self.send_tool_result(call_id, answer).await
+        let given_up = call.given_up();
+        let run = async {
+            // Waited for here and not by the caller, so queueing a call never blocks event
+            // intake.
+            if !call.admitted().await {
+                tracing::debug!(tool.name = %name, call.id = %call_id, "the run ended before the call started");
+                return Ok(());
             }
+            let delivered = match std::panic::AssertUnwindSafe(dispatch).catch_unwind().await {
+                Ok(delivered) => delivered,
+                Err(_panic) => {
+                    tracing::error!(tool.name = %name, call.id = %call_id, "a realtime tool dispatch panicked");
+                    let answer = serde_json::json!({
+                        "error": format!("Tool '{name}' failed: its dispatch panicked")
+                    });
+                    self.send_tool_result(call_id, answer).await
+                }
+            };
+            call.finish();
+            delivered.and(self.request_follow_up().await)
         };
-        call.finish();
-        delivered.and(self.request_follow_up().await)
+        tokio::select! {
+            biased;
+            () = given_up => Ok(()),
+            ended = run => ended,
+        }
     }
 
     /// Waits until a queued session update need wait no longer for an answer the provider does
@@ -1536,10 +1546,12 @@ impl RealtimeRunner {
         self.dispatches.start(call_id, overlaps)
     }
 
-    /// Waits until one more dispatch has settled. Returns `false` at once when none is left.
+    /// Waits until one more dispatch has settled. Returns `false` when none is left, or when
+    /// none settled within the bound [`run`](Self::run) waits for its tools, after which the
+    /// rest are dropped.
     #[cfg(feature = "integration")]
     pub(crate) async fn dispatch_settled(&self) -> bool {
-        self.dispatches.settled().await
+        self.dispatches.settled(self.tool_timeout + DRAIN_GRACE).await
     }
 
     /// Whether `event` refuses a response the runner requested and will request again. Asked

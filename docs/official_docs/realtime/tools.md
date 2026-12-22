@@ -541,7 +541,8 @@ These properties follow:
   and is recorded; its result is not sent, as nothing is there to take it. The same holds when
   the run fails, on a provider error, a guardrail block or a spend refusal: the error is
   reported after the running tools are recorded, and a call that has not started does not
-  start. The wait is bounded by the tool timeout.
+  start. The wait is bounded by the tool timeout. A call that still waits for an approval by
+  then is given up, and a later approval starts nothing.
 - **A result survives a reconnect.** With [session recovery](recovery.md), a result that
   arrives while the session reconnects is delivered to the session that takes over.
 
