@@ -147,14 +147,14 @@ const OMISSIONS: &[Omission] = &[
     Omission {
         trait_name: "ToolContext",
         types: &["RealtimeToolContext"],
-        methods: &[
-            "idempotency_key",
-            "confirmation_source",
-            "agent_tool_names",
-            "emit_event",
-            "emit_progress",
-        ],
-        reason: "the realtime loop has no ledger key, tool list or progress stream to give it",
+        methods: &["idempotency_key"],
+        reason: "the default joins the run's identity and the provider's call ID, as the ledger does",
+    },
+    Omission {
+        trait_name: "ToolContext",
+        types: &["RealtimeToolContext"],
+        methods: &["confirmation_source", "emit_event", "emit_progress"],
+        reason: "the realtime loop reports no confirmation source, tool event or progress",
     },
     Omission {
         trait_name: "Tool",

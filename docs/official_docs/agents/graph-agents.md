@@ -787,6 +787,29 @@ Under a `GraphAgent`, the turn fails with that error: a rate-limited model is st
 message. An agent node inside a subgraph is named by its path, such as
 `drafting.writer`.
 
+#### Which guardrails see the user's message
+
+An agent's input guardrails screen the text its node gives it, each time the node runs and
+before its model sees it. A block fails the node, and the turn with it.
+
+When the graph is the runner's root agent, a node that is certain to receive the user's message
+also screens it before the runner saves it. The others may get other text or not run at all, so
+their guardrails do not decide on it:
+
+| Node | Screens the message | What the session holds |
+|------|---------------------|------------------------|
+| An edge from `START` leads to it, alone or in parallel | Before it is saved | What the guardrails let through; nothing when one blocks it |
+| It runs behind a conditional edge or after another node | When it runs | The message as the user wrote it, also when the node then redacts or blocks it |
+| It has `with_input_mapper`, or its agent has sub-agents | When it runs | The message as the user wrote it |
+| It is in a subgraph | As above, when the subgraph shares the `messages` channel; else when it runs | As above |
+| Any node of a graph with a checkpointer or its own `input_mapper` | When it runs | The message as the user wrote it |
+
+A checkpointed graph is in the last row because a message can answer a pause: it goes to the
+paused node, and the entry nodes do not run. Its checkpoints hold the message as written too.
+
+To screen or redact every message before it is saved, whatever route it takes, use a plugin's
+[`on_user_message`](../core/plugins.md) callback on the runner.
+
 #### What the node writes
 
 Without mappers, the node's input is the last `messages` entry, or else the `input`

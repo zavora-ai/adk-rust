@@ -166,3 +166,42 @@ impl Llm for Preflighted {
         self.inner.data_destinations()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use adk_core::{BudgetTracker, ModelCallScope, RunBudget};
+    use adk_model::{FallbackLlm, ScriptedLlm, ScriptedResponse};
+    use futures::StreamExt;
+
+    use super::*;
+
+    /// The model calls one call to a preflighted chain, whose first provider is down, counts.
+    async fn model_calls(bound: Option<u64>) -> u32 {
+        let down = adk_core::AdkError::new(
+            adk_core::ErrorComponent::Model,
+            adk_core::ErrorCategory::Unavailable,
+            "model.test.unavailable",
+            "down",
+        );
+        let first = ScriptedLlm::new("gpt-6.1-sol", [ScriptedResponse::error(down)]);
+        let second = ScriptedLlm::new("claude-haiku-5-5", [ScriptedResponse::text("ok")]);
+        let chain = FallbackLlm::builder(Arc::new(first)).fallback(Arc::new(second)).build();
+        let model = Preflighted::new(Arc::new(chain), bound);
+        let tracker = Arc::new(BudgetTracker::new(RunBudget::new()));
+        let scope = ModelCallScope::new().with_budget(tracker.clone());
+
+        let request = LlmRequest::new("gpt-6.1-sol", Vec::new());
+        let responses: Vec<_> =
+            scope.generate(&model, request, false).await.unwrap().collect().await;
+
+        assert!(responses.iter().all(Result::is_ok), "{responses:?}");
+        tracker.usage().model_calls
+    }
+
+    #[tokio::test]
+    async fn a_chain_without_an_estimate_is_metered_per_provider() {
+        assert_eq!(model_calls(None).await, 2);
+        // The estimate bounds the whole call, so it is held and counted once.
+        assert_eq!(model_calls(Some(10_000)).await, 1);
+    }
+}

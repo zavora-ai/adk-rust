@@ -1,6 +1,6 @@
 - **Loaded skills stay active together** (`adk-skill`, `adk-agent`): loading a skill keeps the
-  tools of the skills loaded before it, in one response or in several, and
-  `SkillToolsetConfig::max_active_skills` counts them. A loaded skill's tools and resources are
+  tools of the skills loaded before it, in one response or in several. One more than
+  `SkillToolsetConfig::max_active_skills` deactivates the oldest, which the result names. A loaded skill's tools and resources are
   available to an agent that a sequential, parallel or loop agent, a team or a blackboard runs,
   and belong to that agent alone.
 - **Tool contexts expose session state** (`adk-core`, `adk-agent`, `adk-tool`, `adk-graph`,

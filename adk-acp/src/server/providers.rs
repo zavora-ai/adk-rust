@@ -530,6 +530,35 @@ mod tests {
         Ok(response.content.expect("content").parts[0].text().unwrap_or_default().to_string())
     }
 
+    /// A switch around a fallback chain is metered as each provider call the chain makes.
+    #[tokio::test]
+    async fn a_chain_behind_the_switch_is_metered_per_provider() {
+        use adk_model::{FallbackLlm, ScriptedLlm, ScriptedResponse};
+
+        let down = AdkError::new(
+            adk_core::ErrorComponent::Model,
+            adk_core::ErrorCategory::Unavailable,
+            "model.test.unavailable",
+            "down",
+        );
+        let chain = FallbackLlm::builder(Arc::new(ScriptedLlm::new(
+            "gpt-6.1-sol",
+            [ScriptedResponse::error(down)],
+        )))
+        .fallback(Arc::new(ScriptedLlm::new("claude-haiku-5-5", [ScriptedResponse::text("ok")])))
+        .build();
+        let model = SwitchableModel::new(Arc::new(chain));
+        let tracker = Arc::new(adk_core::BudgetTracker::new(adk_core::RunBudget::new()));
+        let scope = ModelCallScope::new().with_budget(tracker.clone());
+
+        let request = LlmRequest::new("gpt-6.1-sol", Vec::new());
+        let responses: Vec<_> =
+            scope.generate(&model, request, false).await.unwrap().collect().await;
+
+        assert!(responses.iter().all(Result::is_ok), "{responses:?}");
+        assert_eq!(tracker.usage().model_calls, 2);
+    }
+
     fn providers(main: &SwitchableModel, helper: &SwitchableModel) -> ModelProviders {
         ModelProviders::new()
             .provider(
