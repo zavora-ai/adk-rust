@@ -155,7 +155,11 @@ async fn a_running_cost_over_the_limit_is_paid_once_the_owner_approved_it() {
     let approve = HarnessDecision::Approve;
     harness.decide(&owner, &session, &pending[0].fingerprint, approve).await.unwrap();
     let events = collect(harness.resume(&owner, &session).await.unwrap()).await;
-    assert_eq!(response(&events, "wallet_pay", 0)["status"], "settled");
+    let answer = response(&events, "wallet_pay", 0);
+    assert_eq!(answer["status"], "settled");
+    // The card before the call showed the amount and not the limit, so the answer names it.
+    let limit = format!("{} is over the mandate's limit of {LIMIT} per payment", LIMIT + 5_000);
+    assert_eq!(answer["overLimit"], limit);
     assert_eq!(harness.pending_approvals(&owner, &session).await.unwrap(), []);
     assert_eq!(wallet.held().await.unwrap(), []);
     assert_eq!(account.calls.load(Ordering::SeqCst), 1);

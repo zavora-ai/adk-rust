@@ -223,7 +223,7 @@ policy, as a site does for a job at "Act with approval". What the owner is then 
 | The payment | Approvals |
 |-------------|-----------|
 | Is within its limits | One, before the call |
-| Is over a limit | The same one: a person who approved this payment to this payee is not asked again |
+| Is over the limit per payment or past the category's cap | The same one: a person who approved this payment to this payee is not asked again. The question shows the amount and not the limit, so the tool's answer names the limit as `overLimit` for the agent to report |
 | May repeat another | One before the call, and one for the request with `mayRepeat` |
 
 > **Note:** For a possible repeat, an approval store asks a third time, because the approval

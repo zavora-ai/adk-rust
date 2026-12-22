@@ -62,8 +62,10 @@ fn parse_pay_args(args: Value) -> Result<PayArgs> {
     })
 }
 
+/// What the agent tells of a payment that was made, and of the limit it went over: an owner who
+/// approved the call before it ran saw the amount and not the limit.
 fn settled_response(record: &PaymentRecord) -> Value {
-    json!({
+    let mut response = json!({
         "status": "settled",
         "paymentId": record.id,
         "category": category_name(record.category),
@@ -72,7 +74,14 @@ fn settled_response(record: &PaymentRecord) -> Value {
         "currency": record.currency,
         "ownerApproved": record.owner_approved(),
         "proof": record.settlement.as_ref().and_then(|settlement| settlement.proof.clone()),
-    })
+    });
+    if let Some(
+        limit @ (HoldReason::OverPaymentLimit { .. } | HoldReason::OverCategoryCap { .. }),
+    ) = &record.hold
+    {
+        response["overLimit"] = json!(limit.to_string());
+    }
+    response
 }
 
 fn held_response(record: &PaymentRecord) -> Value {

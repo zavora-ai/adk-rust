@@ -29,7 +29,8 @@
 - **A payment over a limit is made once a person has approved it** (`adk-payments`, `wallet`): where
   every `wallet_pay` is confirmed before it runs and the approvals are kept in a store, as on a site
   whose running costs are at "Act with approval", the approval was used up before the wallet asked,
-  and the payment stayed held however often it was approved.
+  and the payment stayed held however often it was approved. The answer of `wallet_pay` names the
+  limit as `overLimit`.
 - **Payments a caller or a stopped process gave up on are recovered** (`adk-payments`, `wallet`):
   they stayed `executing` for good, and every retry was told to wait. They become uncertain at once
   when the caller gives up, and after `WalletBuilder::interrupted_after` (15 minutes) when the
