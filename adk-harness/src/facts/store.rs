@@ -840,29 +840,34 @@ impl SqliteFactStore {
 #[async_trait]
 impl FactStore for SqliteFactStore {
     async fn put(&self, fact: MemoryFact) -> Result<MemoryFact> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await.map_err(crate::fsutil::db_error)?;
-        let existing: Option<(String, String)> = sqlx::query_as(
-            "SELECT id, record FROM adk_harness_facts WHERE app_name = ? AND user_id = ? \
-             AND project IS ? AND digest = ? AND live = 1 LIMIT 1",
-        )
-        .bind(&fact.scope.app)
-        .bind(&fact.scope.user)
-        .bind(&fact.scope.project)
-        .bind(&fact.digest)
-        .fetch_optional(&mut *tx)
+        let store = self.clone();
+        adk_core::run_on_own_task(async move {
+            let mut tx =
+                store.pool.begin_with(BEGIN_WRITE).await.map_err(crate::fsutil::db_error)?;
+            let existing: Option<(String, String)> = sqlx::query_as(
+                "SELECT id, record FROM adk_harness_facts WHERE app_name = ? AND user_id = ? \
+                 AND project IS ? AND digest = ? AND live = 1 LIMIT 1",
+            )
+            .bind(&fact.scope.app)
+            .bind(&fact.scope.user)
+            .bind(&fact.scope.project)
+            .bind(&fact.digest)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            let stored = match existing {
+                Some((id, record)) => {
+                    let mut existing = store.decode_fact(&id, record)?;
+                    existing.uses = existing.uses.saturating_add(1);
+                    existing
+                }
+                None => fact,
+            };
+            store.write(&mut *tx, &stored).await?;
+            tx.commit().await.map_err(crate::fsutil::db_error)?;
+            Ok(stored)
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        let stored = match existing {
-            Some((id, record)) => {
-                let mut existing = self.decode_fact(&id, record)?;
-                existing.uses = existing.uses.saturating_add(1);
-                existing
-            }
-            None => fact,
-        };
-        self.write(&mut *tx, &stored).await?;
-        tx.commit().await.map_err(crate::fsutil::db_error)?;
-        Ok(stored)
     }
 
     async fn get(&self, id: &str) -> Result<Option<MemoryFact>> {
@@ -898,17 +903,22 @@ impl FactStore for SqliteFactStore {
     }
 
     async fn set_status(&self, id: &str, status: FactStatus, _by: &SubjectRef) -> Result<()> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await.map_err(crate::fsutil::db_error)?;
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT record FROM adk_harness_facts WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(crate::fsutil::db_error)?;
-        let mut fact = self.decode_fact(id, row.ok_or_else(|| not_found(id))?.0)?;
-        apply_status(&mut fact, status)?;
-        self.write(&mut *tx, &fact).await?;
-        tx.commit().await.map_err(crate::fsutil::db_error)
+        let (store, id) = (self.clone(), id.to_string());
+        adk_core::run_on_own_task(async move {
+            let mut tx =
+                store.pool.begin_with(BEGIN_WRITE).await.map_err(crate::fsutil::db_error)?;
+            let row: Option<(String,)> =
+                sqlx::query_as("SELECT record FROM adk_harness_facts WHERE id = ?")
+                    .bind(&id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(crate::fsutil::db_error)?;
+            let mut fact = store.decode_fact(&id, row.ok_or_else(|| not_found(&id))?.0)?;
+            apply_status(&mut fact, status)?;
+            store.write(&mut *tx, &fact).await?;
+            tx.commit().await.map_err(crate::fsutil::db_error)
+        })
+        .await
     }
 
     async fn put_embedding(&self, id: &str, embedding: FactEmbedding) -> Result<()> {
@@ -955,24 +965,28 @@ impl FactStore for SqliteFactStore {
     }
 
     async fn record_recall(&self, ids: &[String], at: DateTime<Utc>) -> Result<()> {
-        for id in ids {
-            let mut tx =
-                self.pool.begin_with(BEGIN_WRITE).await.map_err(crate::fsutil::db_error)?;
-            let row: Option<(String,)> =
-                sqlx::query_as("SELECT record FROM adk_harness_facts WHERE id = ?")
-                    .bind(id)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(crate::fsutil::db_error)?;
-            if let Some((record,)) = row {
-                let mut fact = self.decode_fact(id, record)?;
-                fact.last_recalled = Some(at);
-                fact.uses = fact.uses.saturating_add(1);
-                self.write(&mut *tx, &fact).await?;
+        let (store, ids) = (self.clone(), ids.to_vec());
+        adk_core::run_on_own_task(async move {
+            for id in &ids {
+                let mut tx =
+                    store.pool.begin_with(BEGIN_WRITE).await.map_err(crate::fsutil::db_error)?;
+                let row: Option<(String,)> =
+                    sqlx::query_as("SELECT record FROM adk_harness_facts WHERE id = ?")
+                        .bind(id)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(crate::fsutil::db_error)?;
+                if let Some((record,)) = row {
+                    let mut fact = store.decode_fact(id, record)?;
+                    fact.last_recalled = Some(at);
+                    fact.uses = fact.uses.saturating_add(1);
+                    store.write(&mut *tx, &fact).await?;
+                }
+                tx.commit().await.map_err(crate::fsutil::db_error)?;
             }
-            tx.commit().await.map_err(crate::fsutil::db_error)?;
-        }
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     async fn distilled_sessions(
@@ -1067,17 +1081,22 @@ impl FactStore for SqliteFactStore {
     }
 
     async fn restore_assumed(&self, id: &str, _by: &SubjectRef) -> Result<()> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await.map_err(crate::fsutil::db_error)?;
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT record FROM adk_harness_facts WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(crate::fsutil::db_error)?;
-        let mut fact = self.decode_fact(id, row.ok_or_else(|| not_found(id))?.0)?;
-        apply_restore(&mut fact)?;
-        self.write(&mut *tx, &fact).await?;
-        tx.commit().await.map_err(crate::fsutil::db_error)
+        let (store, id) = (self.clone(), id.to_string());
+        adk_core::run_on_own_task(async move {
+            let mut tx =
+                store.pool.begin_with(BEGIN_WRITE).await.map_err(crate::fsutil::db_error)?;
+            let row: Option<(String,)> =
+                sqlx::query_as("SELECT record FROM adk_harness_facts WHERE id = ?")
+                    .bind(&id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(crate::fsutil::db_error)?;
+            let mut fact = store.decode_fact(&id, row.ok_or_else(|| not_found(&id))?.0)?;
+            apply_restore(&mut fact)?;
+            store.write(&mut *tx, &fact).await?;
+            tx.commit().await.map_err(crate::fsutil::db_error)
+        })
+        .await
     }
 }
 

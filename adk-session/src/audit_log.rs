@@ -127,66 +127,69 @@ macro_rules! sql_audit_log_store {
         #[async_trait]
         impl AuditLogStore for $name {
             async fn append(&self, batch: AuditAppend) -> Result<Range<u64>> {
-                let mut tx = self
-                    .pool
-                    .begin_with($begin)
-                    .await
-                    .map_err(|e| store_error(format!("audit log append failed: {e}")))?;
-                sqlx::query(
-                    "INSERT INTO adk_audit_logs (log_id, size) VALUES ($1, 0) \
-                     ON CONFLICT (log_id) DO NOTHING",
-                )
-                .bind(&batch.log_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| store_error(format!("audit log append failed: {e}")))?;
-                let size: i64 = sqlx::query(concat!(
-                    "SELECT size FROM adk_audit_logs WHERE log_id = $1",
-                    $lock
-                ))
-                .bind(&batch.log_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| store_error(format!("audit log append failed: {e}")))?
-                .try_get("size")
-                .map_err(|e| corrupt("size", e))?;
-                let range = validate_append(&batch, to_u64(size, "size")?)?;
-                for entry in &batch.entries {
+                let pool = self.pool.clone();
+                adk_core::run_on_own_task(async move {
+                    let mut tx = pool
+                        .begin_with($begin)
+                        .await
+                        .map_err(|e| store_error(format!("audit log append failed: {e}")))?;
                     sqlx::query(
-                        "INSERT INTO adk_audit_entries (log_id, seq, leaf_hash, record) \
-                         VALUES ($1, $2, $3, $4)",
+                        "INSERT INTO adk_audit_logs (log_id, size) VALUES ($1, 0) \
+                         ON CONFLICT (log_id) DO NOTHING",
                     )
                     .bind(&batch.log_id)
-                    .bind(to_i64(entry.seq, "seq")?)
-                    .bind(entry.leaf_hash.to_string())
-                    .bind(&entry.record)
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| store_error(format!("audit log append failed: {e}")))?;
-                }
-                for node in &batch.nodes {
-                    sqlx::query(
-                        "INSERT INTO adk_audit_nodes (log_id, level, idx, hash) \
-                         VALUES ($1, $2, $3, $4)",
-                    )
+                    let size: i64 = sqlx::query(concat!(
+                        "SELECT size FROM adk_audit_logs WHERE log_id = $1",
+                        $lock
+                    ))
                     .bind(&batch.log_id)
-                    .bind(i32::from(node.level))
-                    .bind(to_i64(node.index, "node index")?)
-                    .bind(node.hash.to_string())
-                    .execute(&mut *tx)
+                    .fetch_one(&mut *tx)
                     .await
-                    .map_err(|e| store_error(format!("audit log append failed: {e}")))?;
-                }
-                sqlx::query("UPDATE adk_audit_logs SET size = $1 WHERE log_id = $2")
-                    .bind(to_i64(range.end, "size")?)
-                    .bind(&batch.log_id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| store_error(format!("audit log append failed: {e}")))?;
-                tx.commit()
-                    .await
-                    .map_err(|e| store_error(format!("audit log append failed: {e}")))?;
-                Ok(range)
+                    .map_err(|e| store_error(format!("audit log append failed: {e}")))?
+                    .try_get("size")
+                    .map_err(|e| corrupt("size", e))?;
+                    let range = validate_append(&batch, to_u64(size, "size")?)?;
+                    for entry in &batch.entries {
+                        sqlx::query(
+                            "INSERT INTO adk_audit_entries (log_id, seq, leaf_hash, record) \
+                             VALUES ($1, $2, $3, $4)",
+                        )
+                        .bind(&batch.log_id)
+                        .bind(to_i64(entry.seq, "seq")?)
+                        .bind(entry.leaf_hash.to_string())
+                        .bind(&entry.record)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| store_error(format!("audit log append failed: {e}")))?;
+                    }
+                    for node in &batch.nodes {
+                        sqlx::query(
+                            "INSERT INTO adk_audit_nodes (log_id, level, idx, hash) \
+                             VALUES ($1, $2, $3, $4)",
+                        )
+                        .bind(&batch.log_id)
+                        .bind(i32::from(node.level))
+                        .bind(to_i64(node.index, "node index")?)
+                        .bind(node.hash.to_string())
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| store_error(format!("audit log append failed: {e}")))?;
+                    }
+                    sqlx::query("UPDATE adk_audit_logs SET size = $1 WHERE log_id = $2")
+                        .bind(to_i64(range.end, "size")?)
+                        .bind(&batch.log_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| store_error(format!("audit log append failed: {e}")))?;
+                    tx.commit()
+                        .await
+                        .map_err(|e| store_error(format!("audit log append failed: {e}")))?;
+                    Ok(range)
+                })
+                .await
             }
 
             async fn size(&self, log_id: &str) -> Result<u64> {
@@ -269,54 +272,57 @@ macro_rules! sql_audit_log_store {
             }
 
             async fn put_checkpoint(&self, checkpoint: AuditCheckpoint) -> Result<()> {
-                let mut tx = self
-                    .pool
-                    .begin_with($begin)
+                let pool = self.pool.clone();
+                adk_core::run_on_own_task(async move {
+                    let mut tx = pool
+                        .begin_with($begin)
+                        .await
+                        .map_err(|e| store_error(format!("audit checkpoint write failed: {e}")))?;
+                    let size = sqlx::query(concat!(
+                        "SELECT size FROM adk_audit_logs WHERE log_id = $1",
+                        $lock
+                    ))
+                    .bind(&checkpoint.log_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| store_error(format!("audit checkpoint write failed: {e}")))?
+                    .map(|row| row.try_get::<i64, _>("size").map_err(|e| corrupt("size", e)))
+                    .transpose()?
+                    .map_or(Ok(0), |size| to_u64(size, "size"))?;
+                    let existing = sqlx::query(
+                        "SELECT root_hash FROM adk_audit_checkpoints WHERE log_id = $1 AND size = $2",
+                    )
+                    .bind(&checkpoint.log_id)
+                    .bind(to_i64(checkpoint.size, "size")?)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| store_error(format!("audit checkpoint write failed: {e}")))?
+                    .map(|row| {
+                        let root: String =
+                            row.try_get("root_hash").map_err(|e| corrupt("root_hash", e))?;
+                        parse_hash(&root, "root_hash")
+                    })
+                    .transpose()?;
+                    validate_checkpoint(&checkpoint, size, existing)?;
+                    sqlx::query(
+                        "INSERT INTO adk_audit_checkpoints \
+                         (log_id, size, root_hash, note, created_at_us) VALUES ($1, $2, $3, $4, $5) \
+                         ON CONFLICT (log_id, size) DO UPDATE SET note = excluded.note, \
+                         created_at_us = excluded.created_at_us",
+                    )
+                    .bind(&checkpoint.log_id)
+                    .bind(to_i64(checkpoint.size, "size")?)
+                    .bind(checkpoint.root_hash.to_string())
+                    .bind(&checkpoint.note)
+                    .bind(checkpoint.created_at.timestamp_micros())
+                    .execute(&mut *tx)
                     .await
                     .map_err(|e| store_error(format!("audit checkpoint write failed: {e}")))?;
-                let size = sqlx::query(concat!(
-                    "SELECT size FROM adk_audit_logs WHERE log_id = $1",
-                    $lock
-                ))
-                .bind(&checkpoint.log_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| store_error(format!("audit checkpoint write failed: {e}")))?
-                .map(|row| row.try_get::<i64, _>("size").map_err(|e| corrupt("size", e)))
-                .transpose()?
-                .map_or(Ok(0), |size| to_u64(size, "size"))?;
-                let existing = sqlx::query(
-                    "SELECT root_hash FROM adk_audit_checkpoints WHERE log_id = $1 AND size = $2",
-                )
-                .bind(&checkpoint.log_id)
-                .bind(to_i64(checkpoint.size, "size")?)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| store_error(format!("audit checkpoint write failed: {e}")))?
-                .map(|row| {
-                    let root: String =
-                        row.try_get("root_hash").map_err(|e| corrupt("root_hash", e))?;
-                    parse_hash(&root, "root_hash")
+                    tx.commit()
+                        .await
+                        .map_err(|e| store_error(format!("audit checkpoint write failed: {e}")))
                 })
-                .transpose()?;
-                validate_checkpoint(&checkpoint, size, existing)?;
-                sqlx::query(
-                    "INSERT INTO adk_audit_checkpoints \
-                     (log_id, size, root_hash, note, created_at_us) VALUES ($1, $2, $3, $4, $5) \
-                     ON CONFLICT (log_id, size) DO UPDATE SET note = excluded.note, \
-                     created_at_us = excluded.created_at_us",
-                )
-                .bind(&checkpoint.log_id)
-                .bind(to_i64(checkpoint.size, "size")?)
-                .bind(checkpoint.root_hash.to_string())
-                .bind(&checkpoint.note)
-                .bind(checkpoint.created_at.timestamp_micros())
-                .execute(&mut *tx)
                 .await
-                .map_err(|e| store_error(format!("audit checkpoint write failed: {e}")))?;
-                tx.commit()
-                    .await
-                    .map_err(|e| store_error(format!("audit checkpoint write failed: {e}")))
             }
 
             async fn latest_checkpoint(&self, log_id: &str) -> Result<Option<AuditCheckpoint>> {

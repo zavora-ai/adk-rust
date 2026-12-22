@@ -217,7 +217,7 @@ pub(crate) mod sqlite {
 
     use adk_core::{
         BudgetCeilings, BudgetLedger, BudgetWindow, Charge, Clock, DEFAULT_RESERVATION_TTL,
-        ReconcileReport, Statement, SystemClock, reconcile_holds,
+        ReconcileReport, Statement, SystemClock, reconcile_holds, run_on_own_task,
     };
     use async_trait::async_trait;
     use sqlx::Row as _;
@@ -432,9 +432,8 @@ DROP INDEX IF EXISTS idx_adk_budget_holds_path;",
         }
     }
 
-    #[async_trait]
-    impl BudgetLedger for SqliteBudgetLedger {
-        async fn reserve(
+    impl SqliteBudgetLedger {
+        async fn reserve_in_transaction(
             &self,
             path: &BudgetPath,
             claim: &str,
@@ -482,7 +481,7 @@ DROP INDEX IF EXISTS idx_adk_budget_holds_path;",
             Ok(hold)
         }
 
-        async fn charge(&self, hold: BudgetHold, charge: Charge) -> Result<()> {
+        async fn charge_in_transaction(&self, hold: BudgetHold, charge: Charge) -> Result<()> {
             let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(unavailable)?;
             let stored_hold = read_hold(&mut *tx, &hold.claim)
                 .await?
@@ -518,7 +517,7 @@ DROP INDEX IF EXISTS idx_adk_budget_holds_path;",
             tx.commit().await.map_err(unavailable)
         }
 
-        async fn reconcile(&self, statement: &Statement) -> Result<ReconcileReport> {
+        async fn reconcile_in_transaction(&self, statement: &Statement) -> Result<ReconcileReport> {
             let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(unavailable)?;
             let mut claims = BTreeSet::new();
             for line in &statement.lines {
@@ -571,6 +570,32 @@ DROP INDEX IF EXISTS idx_adk_budget_holds_path;",
             tx.commit().await.map_err(unavailable)?;
             Ok(report)
         }
+    }
+
+    #[async_trait]
+    impl BudgetLedger for SqliteBudgetLedger {
+        async fn reserve(
+            &self,
+            path: &BudgetPath,
+            claim: &str,
+            worst_case_micro_usd: u64,
+        ) -> Result<BudgetHold> {
+            let (ledger, path, claim) = (self.clone(), path.clone(), claim.to_string());
+            run_on_own_task(async move {
+                ledger.reserve_in_transaction(&path, &claim, worst_case_micro_usd).await
+            })
+            .await
+        }
+
+        async fn charge(&self, hold: BudgetHold, charge: Charge) -> Result<()> {
+            let ledger = self.clone();
+            run_on_own_task(async move { ledger.charge_in_transaction(hold, charge).await }).await
+        }
+
+        async fn reconcile(&self, statement: &Statement) -> Result<ReconcileReport> {
+            let (ledger, statement) = (self.clone(), statement.clone());
+            run_on_own_task(async move { ledger.reconcile_in_transaction(&statement).await }).await
+        }
 
         async fn hold(&self, claim: &str) -> Result<Option<BudgetHold>> {
             read_hold(&self.pool, claim).await
@@ -593,7 +618,7 @@ pub(crate) mod postgres {
 
     use adk_core::{
         BudgetCeilings, BudgetLedger, BudgetWindow, Charge, Clock, DEFAULT_RESERVATION_TTL,
-        ReconcileReport, Statement, SystemClock, reconcile_holds,
+        ReconcileReport, Statement, SystemClock, reconcile_holds, run_on_own_task,
     };
     use async_trait::async_trait;
     use sqlx::Row as _;
@@ -795,9 +820,8 @@ DROP INDEX IF EXISTS idx_adk_budget_holds_path;",
         }
     }
 
-    #[async_trait]
-    impl BudgetLedger for PostgresBudgetLedger {
-        async fn reserve(
+    impl PostgresBudgetLedger {
+        async fn reserve_in_transaction(
             &self,
             path: &BudgetPath,
             claim: &str,
@@ -860,7 +884,7 @@ DROP INDEX IF EXISTS idx_adk_budget_holds_path;",
             Ok(hold)
         }
 
-        async fn charge(&self, hold: BudgetHold, charge: Charge) -> Result<()> {
+        async fn charge_in_transaction(&self, hold: BudgetHold, charge: Charge) -> Result<()> {
             let mut tx = self.pool.begin().await.map_err(unavailable)?;
             let stored_hold = read_hold(&mut *tx, &hold.claim, true)
                 .await?
@@ -896,7 +920,7 @@ DROP INDEX IF EXISTS idx_adk_budget_holds_path;",
             tx.commit().await.map_err(unavailable)
         }
 
-        async fn reconcile(&self, statement: &Statement) -> Result<ReconcileReport> {
+        async fn reconcile_in_transaction(&self, statement: &Statement) -> Result<ReconcileReport> {
             let mut tx = self.pool.begin().await.map_err(unavailable)?;
             // One reconciliation at a time, so two never settle a hold differently.
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 3810))")
@@ -954,6 +978,32 @@ DROP INDEX IF EXISTS idx_adk_budget_holds_path;",
             }
             tx.commit().await.map_err(unavailable)?;
             Ok(report)
+        }
+    }
+
+    #[async_trait]
+    impl BudgetLedger for PostgresBudgetLedger {
+        async fn reserve(
+            &self,
+            path: &BudgetPath,
+            claim: &str,
+            worst_case_micro_usd: u64,
+        ) -> Result<BudgetHold> {
+            let (ledger, path, claim) = (self.clone(), path.clone(), claim.to_string());
+            run_on_own_task(async move {
+                ledger.reserve_in_transaction(&path, &claim, worst_case_micro_usd).await
+            })
+            .await
+        }
+
+        async fn charge(&self, hold: BudgetHold, charge: Charge) -> Result<()> {
+            let ledger = self.clone();
+            run_on_own_task(async move { ledger.charge_in_transaction(hold, charge).await }).await
+        }
+
+        async fn reconcile(&self, statement: &Statement) -> Result<ReconcileReport> {
+            let (ledger, statement) = (self.clone(), statement.clone());
+            run_on_own_task(async move { ledger.reconcile_in_transaction(&statement).await }).await
         }
 
         async fn hold(&self, claim: &str) -> Result<Option<BudgetHold>> {

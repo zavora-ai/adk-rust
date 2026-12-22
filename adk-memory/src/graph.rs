@@ -273,44 +273,49 @@ CREATE INDEX IF NOT EXISTS idx_kg_epi_expires_at ON kg_episodic(expires_at);",
     ) -> Result<Vec<String>> {
         let now = Utc::now().to_rfc3339();
         let mut touched = Vec::new();
-        let mut tx = self.begin().await?;
+        let (pool, app_name, user_id) =
+            (self.pool.clone(), app_name.to_string(), user_id.to_string());
+        adk_core::run_on_own_task(async move {
+            let mut tx = pool.begin().await.map_err(map_sql)?;
 
-        for input in inputs {
-            sqlx::query(
-                "INSERT INTO kg_entities (app_name, user_id, name, entity_type, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5) \
-                 ON CONFLICT(app_name, user_id, name) \
-                 DO UPDATE SET entity_type = excluded.entity_type, updated_at = excluded.updated_at",
-            )
-            .bind(app_name)
-            .bind(user_id)
-            .bind(&input.name)
-            .bind(&input.entity_type)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sql)?;
-
-            for content in &input.observations {
+            for input in inputs {
                 sqlx::query(
-                    "INSERT INTO kg_observations \
-                     (app_name, user_id, entity_name, content, valid_from, valid_to) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                    "INSERT INTO kg_entities (app_name, user_id, name, entity_type, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5) \
+                     ON CONFLICT(app_name, user_id, name) \
+                     DO UPDATE SET entity_type = excluded.entity_type, updated_at = excluded.updated_at",
                 )
-                .bind(app_name)
-                .bind(user_id)
+                .bind(&app_name)
+                .bind(&user_id)
                 .bind(&input.name)
-                .bind(content)
+                .bind(&input.entity_type)
                 .bind(&now)
                 .execute(&mut *tx)
                 .await
                 .map_err(map_sql)?;
-            }
-            touched.push(input.name);
-        }
 
-        tx.commit().await.map_err(map_sql)?;
-        Ok(touched)
+                for content in &input.observations {
+                    sqlx::query(
+                        "INSERT INTO kg_observations \
+                         (app_name, user_id, entity_name, content, valid_from, valid_to) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                    )
+                    .bind(&app_name)
+                    .bind(&user_id)
+                    .bind(&input.name)
+                    .bind(content)
+                    .bind(&now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sql)?;
+                }
+                touched.push(input.name);
+            }
+
+            tx.commit().await.map_err(map_sql)?;
+            Ok(touched)
+        })
+        .await
     }
 
     /// Add typed relations. Returns the new relation ids.
@@ -322,28 +327,33 @@ CREATE INDEX IF NOT EXISTS idx_kg_epi_expires_at ON kg_episodic(expires_at);",
     ) -> Result<Vec<i64>> {
         let now = Utc::now().to_rfc3339();
         let mut ids = Vec::new();
-        let mut tx = self.begin().await?;
+        let (pool, app_name, user_id) =
+            (self.pool.clone(), app_name.to_string(), user_id.to_string());
+        adk_core::run_on_own_task(async move {
+            let mut tx = pool.begin().await.map_err(map_sql)?;
 
-        for input in inputs {
-            let res = sqlx::query(
-                "INSERT INTO kg_relations \
-                 (app_name, user_id, source, relation_type, target, valid_from, valid_to) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
-            )
-            .bind(app_name)
-            .bind(user_id)
-            .bind(&input.source)
-            .bind(&input.relation_type)
-            .bind(&input.target)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sql)?;
-            ids.push(res.last_insert_rowid());
-        }
+            for input in inputs {
+                let res = sqlx::query(
+                    "INSERT INTO kg_relations \
+                     (app_name, user_id, source, relation_type, target, valid_from, valid_to) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                )
+                .bind(&app_name)
+                .bind(&user_id)
+                .bind(&input.source)
+                .bind(&input.relation_type)
+                .bind(&input.target)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sql)?;
+                ids.push(res.last_insert_rowid());
+            }
 
-        tx.commit().await.map_err(map_sql)?;
-        Ok(ids)
+            tx.commit().await.map_err(map_sql)?;
+            Ok(ids)
+        })
+        .await
     }
 
     /// Append observations to an existing entity. Returns the new observation
@@ -360,25 +370,30 @@ CREATE INDEX IF NOT EXISTS idx_kg_epi_expires_at ON kg_episodic(expires_at);",
         }
         let now = Utc::now().to_rfc3339();
         let mut ids = Vec::new();
-        let mut tx = self.begin().await?;
-        for content in contents {
-            let res = sqlx::query(
-                "INSERT INTO kg_observations \
-                 (app_name, user_id, entity_name, content, valid_from, valid_to) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
-            )
-            .bind(app_name)
-            .bind(user_id)
-            .bind(entity_name)
-            .bind(&content)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sql)?;
-            ids.push(res.last_insert_rowid());
-        }
-        tx.commit().await.map_err(map_sql)?;
-        Ok(ids)
+        let (pool, app_name, user_id, entity_name) =
+            (self.pool.clone(), app_name.to_string(), user_id.to_string(), entity_name.to_string());
+        adk_core::run_on_own_task(async move {
+            let mut tx = pool.begin().await.map_err(map_sql)?;
+            for content in contents {
+                let res = sqlx::query(
+                    "INSERT INTO kg_observations \
+                     (app_name, user_id, entity_name, content, valid_from, valid_to) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                )
+                .bind(&app_name)
+                .bind(&user_id)
+                .bind(&entity_name)
+                .bind(&content)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sql)?;
+                ids.push(res.last_insert_rowid());
+            }
+            tx.commit().await.map_err(map_sql)?;
+            Ok(ids)
+        })
+        .await
     }
 
     // ── Bi-temporal supersession ───────────────────────────────────────────────
@@ -418,41 +433,46 @@ CREATE INDEX IF NOT EXISTS idx_kg_epi_expires_at ON kg_episodic(expires_at);",
         names: Vec<String>,
     ) -> Result<Vec<String>> {
         let mut deleted = Vec::new();
-        let mut tx = self.begin().await?;
-        for name in names {
-            let res =
-                sqlx::query("DELETE FROM kg_entities WHERE app_name=?1 AND user_id=?2 AND name=?3")
-                    .bind(app_name)
-                    .bind(user_id)
-                    .bind(&name)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(map_sql)?;
-            if res.rows_affected() == 0 {
-                continue;
+        let (pool, app_name, user_id) =
+            (self.pool.clone(), app_name.to_string(), user_id.to_string());
+        adk_core::run_on_own_task(async move {
+            let mut tx = pool.begin().await.map_err(map_sql)?;
+            for name in names {
+                let res =
+                    sqlx::query("DELETE FROM kg_entities WHERE app_name=?1 AND user_id=?2 AND name=?3")
+                        .bind(&app_name)
+                        .bind(&user_id)
+                        .bind(&name)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(map_sql)?;
+                if res.rows_affected() == 0 {
+                    continue;
+                }
+                sqlx::query(
+                    "DELETE FROM kg_observations WHERE app_name=?1 AND user_id=?2 AND entity_name=?3",
+                )
+                .bind(&app_name)
+                .bind(&user_id)
+                .bind(&name)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sql)?;
+                sqlx::query(
+                    "DELETE FROM kg_relations WHERE app_name=?1 AND user_id=?2 AND (source=?3 OR target=?3)",
+                )
+                .bind(&app_name)
+                .bind(&user_id)
+                .bind(&name)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sql)?;
+                deleted.push(name);
             }
-            sqlx::query(
-                "DELETE FROM kg_observations WHERE app_name=?1 AND user_id=?2 AND entity_name=?3",
-            )
-            .bind(app_name)
-            .bind(user_id)
-            .bind(&name)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sql)?;
-            sqlx::query(
-                "DELETE FROM kg_relations WHERE app_name=?1 AND user_id=?2 AND (source=?3 OR target=?3)",
-            )
-            .bind(app_name)
-            .bind(user_id)
-            .bind(&name)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sql)?;
-            deleted.push(name);
-        }
-        tx.commit().await.map_err(map_sql)?;
-        Ok(deleted)
+            tx.commit().await.map_err(map_sql)?;
+            Ok(deleted)
+        })
+        .await
     }
 
     // ── Query ─────────────────────────────────────────────────────────────────
@@ -583,10 +603,6 @@ CREATE INDEX IF NOT EXISTS idx_kg_epi_expires_at ON kg_episodic(expires_at);",
     }
 
     // ── Internal helpers ───────────────────────────────────────────────────────
-
-    async fn begin(&self) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>> {
-        self.pool.begin().await.map_err(map_sql)
-    }
 
     async fn entity_exists(&self, app_name: &str, user_id: &str, name: &str) -> Result<bool> {
         let row = sqlx::query(
@@ -837,42 +853,52 @@ impl MemoryService for GraphMemoryService {
         entries: Vec<MemoryEntry>,
     ) -> Result<()> {
         let now = Utc::now();
-        let mut tx = self.begin().await?;
-        for e in entries {
-            let text = content_text(&e.content);
-            let artifacts = crate::text::artifact_references(&e.content);
-            if text.is_empty() && artifacts.is_empty() {
-                continue;
+        let (pool, app_name, user_id, session_id, default_ttl) = (
+            self.pool.clone(),
+            app_name.to_string(),
+            user_id.to_string(),
+            session_id.to_string(),
+            self.default_ttl,
+        );
+        adk_core::run_on_own_task(async move {
+            let mut tx = pool.begin().await.map_err(map_sql)?;
+            for e in entries {
+                let text = content_text(&e.content);
+                let artifacts = crate::text::artifact_references(&e.content);
+                if text.is_empty() && artifacts.is_empty() {
+                    continue;
+                }
+                let artifacts = if artifacts.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::to_string(&artifacts).map_err(|err| {
+                        adk_core::AdkError::memory(format!("artifact references: {err}"))
+                    })?)
+                };
+                let e = crate::expiry::stamp(e, default_ttl, now);
+                sqlx::query(
+                    "INSERT INTO kg_episodic \
+                     (app_name, user_id, session_id, author, text, timestamp, memory_id, expires_at, \
+                      artifacts) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
+                .bind(&app_name)
+                .bind(&user_id)
+                .bind(&session_id)
+                .bind(&e.author)
+                .bind(&text)
+                .bind(e.timestamp.to_rfc3339())
+                .bind(&e.id)
+                .bind(e.expires_at.map(|at| at.timestamp_millis()))
+                .bind(artifacts)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sql)?;
             }
-            let artifacts = if artifacts.is_empty() {
-                None
-            } else {
-                Some(serde_json::to_string(&artifacts).map_err(|err| {
-                    adk_core::AdkError::memory(format!("artifact references: {err}"))
-                })?)
-            };
-            let e = crate::expiry::stamp(e, self.default_ttl, now);
-            sqlx::query(
-                "INSERT INTO kg_episodic \
-                 (app_name, user_id, session_id, author, text, timestamp, memory_id, expires_at, \
-                  artifacts) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )
-            .bind(app_name)
-            .bind(user_id)
-            .bind(session_id)
-            .bind(&e.author)
-            .bind(&text)
-            .bind(e.timestamp.to_rfc3339())
-            .bind(&e.id)
-            .bind(e.expires_at.map(|at| at.timestamp_millis()))
-            .bind(artifacts)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sql)?;
-        }
-        tx.commit().await.map_err(map_sql)?;
-        Ok(())
+            tx.commit().await.map_err(map_sql)?;
+            Ok(())
+        })
+        .await
     }
 
     /// Retrieve relevant context as memory entries.
@@ -985,22 +1011,27 @@ impl MemoryService for GraphMemoryService {
 
     /// Drops the user's entire graph and episodic log.
     async fn delete_user(&self, app_name: &str, user_id: &str) -> Result<()> {
-        let mut tx = self.begin().await?;
-        for delete in [
-            "DELETE FROM kg_entities WHERE app_name=?1 AND user_id=?2",
-            "DELETE FROM kg_observations WHERE app_name=?1 AND user_id=?2",
-            "DELETE FROM kg_relations WHERE app_name=?1 AND user_id=?2",
-            "DELETE FROM kg_episodic WHERE app_name=?1 AND user_id=?2",
-        ] {
-            sqlx::query(delete)
-                .bind(app_name)
-                .bind(user_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(map_sql)?;
-        }
-        tx.commit().await.map_err(map_sql)?;
-        Ok(())
+        let (pool, app_name, user_id) =
+            (self.pool.clone(), app_name.to_string(), user_id.to_string());
+        adk_core::run_on_own_task(async move {
+            let mut tx = pool.begin().await.map_err(map_sql)?;
+            for delete in [
+                "DELETE FROM kg_entities WHERE app_name=?1 AND user_id=?2",
+                "DELETE FROM kg_observations WHERE app_name=?1 AND user_id=?2",
+                "DELETE FROM kg_relations WHERE app_name=?1 AND user_id=?2",
+                "DELETE FROM kg_episodic WHERE app_name=?1 AND user_id=?2",
+            ] {
+                sqlx::query(delete)
+                    .bind(&app_name)
+                    .bind(&user_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sql)?;
+            }
+            tx.commit().await.map_err(map_sql)?;
+            Ok(())
+        })
+        .await
     }
 
     async fn delete_session(&self, app_name: &str, user_id: &str, session_id: &str) -> Result<()> {
