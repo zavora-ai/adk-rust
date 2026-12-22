@@ -369,20 +369,17 @@ crate's tier and lists the features that carry a lower one.
 
 ## Performance
 
-Measured with `cargo adk bench` in June 2026, same model, workload, and prompt for every
-framework.
+The numbers below are ADK-Rust's own. The June 2026 comparison with LangGraph and the Gemini
+Python SDK is withdrawn: its LangGraph overhead included the model's response time, its
+ADK-Rust and Python cold starts were timed from different points, and its overhead columns did
+not count the same work.
 
-| Framework | Cold Start | Agent Loop Overhead (mean) | Agent Loop Overhead (P95) | Peak RSS |
-|-----------|-----------|---------------------------|--------------------------|----------|
-| ADK-Rust | **109 ms** | 568 μs | 615 μs | **~15 MB** |
-| Gemini Python SDK | 501 ms | **253 μs** | **334 μs** | 69.7 MB |
-| LangGraph | 502 ms | 1,228 ms | 1,228 ms | 92.7 MB |
-
-Bold marks the best value in each column. Cold start is process launch to first API call.
-Overhead is turn time minus the LLM round trip, for one tool call on a fresh session. Apple
-M-series, macOS, June 2026. `cargo adk bench` is behind cargo-adk's `bench` feature: install it
-with `cargo install cargo-adk --features bench`, then run `cargo adk bench --dry-run` to see the
-cost estimate first.
+`cargo adk bench` measures the framework's time per model call against a live Gemini model, and
+runs the LangGraph and Gemini SDK harnesses on the same workload. It is behind cargo-adk's
+`bench` feature: install it with `cargo install cargo-adk --features bench`, then run
+`cargo adk bench --dry-run` to see the cost estimate first.
+[Benchmarks](docs/official_docs/evaluation/benchmarks.md) defines each metric and says which ones
+compare across frameworks.
 
 ### Long sessions
 
