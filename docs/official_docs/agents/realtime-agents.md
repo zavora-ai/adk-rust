@@ -116,7 +116,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Provider | Model | Transport | Feature Flag | Audio Format |
 |----------|-------|-----------|--------------|--------------|
-| OpenAI | `gpt-realtime-2.1` | WebSocket | `openai` | PCM16 24kHz |
+| OpenAI | `gpt-realtime-2.1` | WebSocket | `openai` | PCM16 24kHz, G.711 |
 | OpenAI | `gpt-realtime-2.1` | WebRTC | `openai-webrtc` | Opus |
 | Google | `gemini-live-1` (default); `gemini-3.1-flash-live-preview`; `gemini-3.8-live` and `gemini-3.8-live-extended-thinking`, both deprecated | WebSocket | `gemini` | PCM16 16kHz/24kHz |
 | Google | `gemini-live-1` over the Live Interactions API | REST + WebSocket | `gemini-interactions` | PCM16 16kHz/24kHz |
@@ -358,9 +358,12 @@ through `adk_core::authorize_tool_call`, the path `LlmAgent` uses:
 | Format | Sample Rate | Bits | Channels | Use Case |
 |--------|-------------|------|----------|----------|
 | PCM16 | 24000 Hz | 16 | Mono | OpenAI (default) |
-| PCM16 | 16000 Hz | 16 | Mono | Gemini input |
-| G711 u-law | 8000 Hz | 8 | Mono | Telephony |
-| G711 A-law | 8000 Hz | 8 | Mono | Telephony |
+| PCM16 | 16000 Hz | 16 | Mono | Gemini input; another rate is declared to Gemini, which resamples it |
+| G711 u-law | 8000 Hz | 8 | Mono | Telephony, on OpenAI over WebSocket or SIP |
+| G711 A-law | 8000 Hz | 8 | Mono | Telephony, on OpenAI over WebSocket or SIP |
+
+`RealtimeConfig::input_audio_format` and `output_audio_format` set the encoding of an OpenAI
+session.
 
 ```rust
 use adk_realtime::AudioFormat;

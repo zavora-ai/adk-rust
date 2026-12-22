@@ -685,6 +685,11 @@ impl RealtimeSession for GeminiInteractionsSession {
                     None => Ok(()),
                 }
             }
+            ClientEvent::ConversationItemTruncate { .. } | ClientEvent::OutputAudioBufferClear => {
+                Err(RealtimeError::config(
+                    "Gemini Live Interactions has no conversation.item.truncate or output_audio_buffer.clear; stop your own playback instead",
+                ))
+            }
             ClientEvent::SessionUpdate { .. } | ClientEvent::ConversationItemCreate { .. } => {
                 Err(RealtimeError::config(
                     "Gemini Live Interactions has no session.update or conversation.item.create; use update_instruction or send_text",

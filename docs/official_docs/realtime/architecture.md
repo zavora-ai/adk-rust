@@ -172,6 +172,10 @@ direction**:
 | OpenAI `gpt-realtime-2.1` | 24 kHz | 24 kHz |
 | Gemini Live | 16 kHz | 24 kHz |
 
+A telephone line can use G.711 with OpenAI (`RealtimeConfig::input_audio_format` and
+`output_audio_format`). Gemini resamples other input rates when `send_audio` gets an
+`AudioChunk` that states its rate; `send_audio_base64` states 16 kHz.
+
 Because the rates differ, a bridge **negotiates them to the browser** before any
 audio flows (the examples send a `ready` message with `input_rate`/`output_rate`,
 and the browser creates its capture/playback `AudioContext`s at those rates).

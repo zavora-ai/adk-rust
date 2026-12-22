@@ -59,7 +59,24 @@ fn test_client_event_audio_commit_serialization() {
 fn test_client_event_create_response_serialization() {
     let event = ClientEvent::ResponseCreate { config: None };
     let json = serde_json::to_string(&event).unwrap();
-    assert!(json.contains("response.create"));
+    assert_eq!(json, r#"{"type":"response.create"}"#);
+}
+
+/// OpenAI reads the configuration of a response from `response`.
+#[test]
+fn test_client_event_create_response_sends_its_config_as_response() {
+    let config = serde_json::json!({ "instructions": "Answer in one word." });
+    let event = ClientEvent::ResponseCreate { config: Some(config.clone()) };
+    assert_eq!(
+        serde_json::to_value(&event).unwrap(),
+        serde_json::json!({ "type": "response.create", "response": config })
+    );
+    // An event stored under the former name is still read.
+    let stored = serde_json::json!({ "type": "response.create", "config": config });
+    assert!(matches!(
+        serde_json::from_value(stored).unwrap(),
+        ClientEvent::ResponseCreate { config: Some(read) } if read == config
+    ));
 }
 
 #[test]

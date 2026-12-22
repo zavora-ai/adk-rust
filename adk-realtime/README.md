@@ -180,7 +180,9 @@ The Gemini Live, OpenAI Realtime, and LiveKit connects install `aws-lc-rs` as th
 rustls provider through `adk_core::ensure_crypto_provider()`, so an application that also
 compiles `ring` (the `livekit` feature does) needs no setup; a provider the application
 installed first is kept.
-Gemini Live takes 16 kHz mono PCM16 input and returns 24 kHz mono PCM16 output.
+Gemini Live takes mono PCM16 input and returns 24 kHz mono PCM16 output. `send_audio` declares the
+`AudioChunk`'s own sample rate, which Gemini resamples to its native 16 kHz; `send_audio_base64`
+is for 16 kHz audio.
 
 ### Vertex AI Live
 
@@ -473,8 +475,8 @@ provider's reason.
 | Encoding | Sample rate | Provider |
 |----------|-------------|----------|
 | PCM16 mono | 24 kHz | OpenAI input and output, Gemini output |
-| PCM16 mono | 16 kHz | Gemini input |
-| G.711 µ-law, A-law | 8 kHz | OpenAI |
+| PCM16 mono | 16 kHz natively; any rate the `AudioChunk` declares | Gemini input |
+| G.711 µ-law, A-law | 8 kHz | OpenAI over WebSocket or SIP, set with `input_audio_format` and `output_audio_format` |
 | Opus | 24 kHz mono | OpenAI WebRTC |
 
 ## Feature flags
