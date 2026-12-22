@@ -82,6 +82,10 @@ impl ReadonlyContext for ActingAgentContext {
     fn state(&self) -> Option<&dyn adk_core::State> {
         self.inner.state()
     }
+
+    fn acting_agent_name(&self) -> &str {
+        &self.agent_name
+    }
 }
 
 #[async_trait]

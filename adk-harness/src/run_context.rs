@@ -241,6 +241,10 @@ impl ReadonlyContext for ScopedContext {
         }
         ReadonlyContext::state(self.inner.as_ref()).or_else(|| Some(self.inner.session().state()))
     }
+
+    fn acting_agent_name(&self) -> &str {
+        self.agent_name.as_deref().unwrap_or_else(|| self.inner.acting_agent_name())
+    }
 }
 
 #[cfg(any(feature = "team", feature = "graph"))]
@@ -425,6 +429,10 @@ impl ReadonlyContext for InvocationToolContext {
     fn state(&self) -> Option<&dyn State> {
         ReadonlyContext::state(self.inner.as_ref())
     }
+
+    fn acting_agent_name(&self) -> &str {
+        self.inner.acting_agent_name()
+    }
 }
 
 #[async_trait]
@@ -435,6 +443,18 @@ impl CallbackContext for InvocationToolContext {
 
     fn shared_state(&self) -> Option<Arc<SharedState>> {
         self.inner.shared_state()
+    }
+
+    fn tool_outcome(&self) -> Option<adk_core::ToolOutcome> {
+        self.inner.tool_outcome()
+    }
+
+    fn tool_name(&self) -> Option<&str> {
+        self.inner.tool_name()
+    }
+
+    fn tool_input(&self) -> Option<&serde_json::Value> {
+        self.inner.tool_input()
     }
 }
 

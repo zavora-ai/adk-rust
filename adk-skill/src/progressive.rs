@@ -19,10 +19,10 @@ use adk_core::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 #[cfg(feature = "vertex-skill-registry")]
 use crate::registry::{SkillContent, SkillRegistryClient, SkillSearchTool};
@@ -34,6 +34,11 @@ use tokio::sync::RwLock;
 const STATE_KEY_PREFIX: &str = "skill:active:";
 #[cfg(feature = "vertex-skill-registry")]
 const MAX_REMOTE_CACHE_INVOCATIONS: usize = 16;
+
+/// How many model responses' activations are kept while their results are on the way to the
+/// session. Each is dropped by the agent's next model turn; the cap bounds those of runs that
+/// ended first.
+const MAX_PENDING_ACTIVATIONS: usize = 256;
 
 const LIST_SKILLS_TOOL_NAME: &str = "list_skills";
 const LOAD_SKILL_TOOL_NAME: &str = "load_skill";
@@ -292,10 +297,36 @@ pub struct SkillToolset {
     index: Arc<SkillIndex>,
     tool_registry: Arc<dyn ToolRegistry>,
     config: SkillToolsetConfig,
+    pending: Arc<Mutex<VecDeque<PendingActivations>>>,
     #[cfg(feature = "vertex-skill-registry")]
     registry_client: Option<Arc<SkillRegistryClient>>,
     #[cfg(feature = "vertex-skill-registry")]
     remote_cache: SharedRemoteSkillCache,
+}
+
+/// The skills one model response loaded. The session receives a call's activation with its
+/// result, which a later call of the same response cannot read yet.
+struct PendingActivations {
+    run: ActivationScope,
+    skills: Vec<ActivatedSkill>,
+}
+
+/// One agent's activations in one run: its invocation, branch, and state key.
+#[derive(PartialEq, Eq)]
+struct ActivationScope {
+    invocation_id: String,
+    branch: String,
+    state_key: String,
+}
+
+impl ActivationScope {
+    fn of(ctx: &dyn ReadonlyContext) -> Self {
+        Self {
+            invocation_id: ctx.invocation_id().to_string(),
+            branch: ctx.branch().to_string(),
+            state_key: SkillToolset::activation_state_key(ctx.acting_agent_name()),
+        }
+    }
 }
 
 #[cfg(feature = "vertex-skill-registry")]
@@ -378,6 +409,7 @@ impl SkillToolset {
             index,
             tool_registry,
             config,
+            pending: Arc::default(),
             #[cfg(feature = "vertex-skill-registry")]
             registry_client: None,
             #[cfg(feature = "vertex-skill-registry")]
@@ -413,7 +445,9 @@ impl SkillToolset {
     ///
     /// This is public for hosts that need to inspect, migrate, or clear an
     /// activation explicitly. The agent name is part of the key so transferred
-    /// or nested agents do not inherit another agent's selected skills.
+    /// or nested agents do not inherit another agent's selected skills. It is the
+    /// name of the agent that owns the toolset, also when a workflow or a team
+    /// runs that agent.
     pub fn activation_state_key(agent_name: &str) -> String {
         format!("{STATE_KEY_PREFIX}{agent_name}")
     }
@@ -506,7 +540,7 @@ impl SkillToolset {
     }
 
     fn activated_skills(&self, ctx: &dyn ReadonlyContext) -> Vec<ActivatedSkill> {
-        let key = Self::activation_state_key(ctx.agent_name());
+        let key = Self::activation_state_key(ctx.acting_agent_name());
         ctx.state()
             .and_then(|state| state.get(&key).and_then(|value| serde_json::from_value(value).ok()))
             .unwrap_or_default()
@@ -540,6 +574,16 @@ impl SkillToolset {
                 source: Some(skill.locator().to_string()),
             })
             .collect::<Vec<_>>();
+        let scope = ActivationScope::of(ctx);
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let earlier = pending.iter().position(|entry| entry.run == scope);
+        if let Some(earlier) = earlier {
+            for skill in &pending[earlier].skills {
+                if !active.iter().any(|item| item.skill_id == skill.skill_id) {
+                    active.push(skill.clone());
+                }
+            }
+        }
         if !active.iter().any(|item| item.skill_id == document.id) {
             if active.len() >= self.config.max_active_skills {
                 return Err(AdkError::tool(format!(
@@ -557,11 +601,20 @@ impl SkillToolset {
 
         let mut actions = ctx.actions();
         actions.state_delta.insert(
-            Self::activation_state_key(ctx.agent_name()),
-            serde_json::to_value(active)
+            scope.state_key.clone(),
+            serde_json::to_value(&active)
                 .map_err(|error| AdkError::tool(format!("serialize skill activation: {error}")))?,
         );
         ctx.set_actions(actions);
+        match earlier {
+            Some(earlier) => pending[earlier].skills = active,
+            None => {
+                if pending.len() >= MAX_PENDING_ACTIVATIONS {
+                    pending.pop_front();
+                }
+                pending.push_back(PendingActivations { run: scope, skills: active });
+            }
+        }
         Ok(())
     }
 
@@ -669,6 +722,12 @@ impl Toolset for SkillToolset {
     }
 
     async fn tools(&self, ctx: Arc<dyn ReadonlyContext>) -> Result<Vec<Arc<dyn Tool>>> {
+        // The session has the last response's activations when the next turn resolves tools.
+        let scope = ActivationScope::of(ctx.as_ref());
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|entry| entry.run != scope);
         let mut tools = self.core_tools();
         #[cfg(feature = "vertex-skill-registry")]
         if let Some(client) = &self.registry_client {
