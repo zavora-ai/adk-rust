@@ -845,13 +845,20 @@ async fn an_approval_that_may_repeat_a_payment_is_asked_for_again() {
     f.wallet.pay(moved, &finance()).await.unwrap_err();
 
     bank.answer(Answer::Settle);
-    let error = f.wallet.decide(&held.id, &owner_approves()).await.unwrap_err();
-    assert_eq!((error.code, bank.calls()), (WALLET_PAYMENT_UNCERTAIN_CODE, 2));
+    let approved_at = |at| ApprovalDecision { decided_at: at, ..owner_approves() };
+    let early = approved_at(f.clock.now());
+    f.advance_hours(1);
+    // Sent twice, as from a page the owner clicks again.
+    for _ in 0..2 {
+        let error = f.wallet.decide(&held.id, &early).await.unwrap_err();
+        assert_eq!((error.code, bank.calls()), (WALLET_PAYMENT_UNCERTAIN_CODE, 2));
+    }
     let open = f.wallet.uncertain().await.unwrap();
     let waiting = f.wallet.held().await.unwrap();
     assert_eq!((waiting.len(), &waiting[0].decision), (1, &None));
     assert!(waiting[0].hold.as_ref().unwrap().to_string().contains(&open[0].id));
-    let decided = f.wallet.decide(&held.id, &owner_approves()).await.unwrap();
+    let informed = approved_at(f.clock.now());
+    let decided = f.wallet.decide(&held.id, &informed).await.unwrap();
     assert_eq!(decided.state, PaymentState::Settled);
 }
 

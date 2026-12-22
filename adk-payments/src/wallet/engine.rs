@@ -725,7 +725,9 @@ impl Wallet {
                 drop(gate);
                 return Err(self.refuse(&record, caller, error).await);
             }
-            Some(Clash::MayRepeat(open)) => Some(HoldReason::MayRepeat { payment_id: open.id }),
+            Some(Clash::MayRepeat(open)) => {
+                Some(HoldReason::MayRepeat { payment_id: open.id, since: inner.clock.now() })
+            }
             None => None,
         };
         let mut uncertain = unsettled.uncertain;
@@ -962,8 +964,9 @@ impl Wallet {
                 format!("payment {payment_id} is not held; another decision settled it"),
             )
         };
-        if !decision.approved {
-            record.decision = Some(decision);
+        let (approved, decided_at) = (decision.approved, decision.decided_at);
+        record.decision = Some(decision);
+        if !approved {
             record.state = PaymentState::Rejected;
             // Another wallet instance over the store may decide the payment at the same
             // time: only the decision that moves it out of `Held` stands.
@@ -994,7 +997,16 @@ impl Wallet {
                         open.id
                     ),
                 );
-                record.hold = Some(HoldReason::MayRepeat { payment_id: open.id });
+                record.decision = None;
+                let told = matches!(
+                    &record.hold,
+                    Some(HoldReason::MayRepeat { payment_id, .. }) if *payment_id == open.id
+                );
+                // A reason that stands keeps its time, so an approval given since counts.
+                if !told {
+                    let since = inner.clock.now();
+                    record.hold = Some(HoldReason::MayRepeat { payment_id: open.id, since });
+                }
                 if !inner.store.update_if(&record, PaymentState::Held).await? {
                     return Err(not_held());
                 }
@@ -1006,8 +1018,9 @@ impl Wallet {
         }
         // The payment starts now, however long ago it was approved, and `recover_interrupted`
         // counts from here. The audit record keeps when it was approved.
-        let decided_at = Value::String(decision.decided_at.to_rfc3339());
-        record.decision = Some(OwnerDecisionRecord { decided_at: inner.clock.now(), ..decision });
+        if let Some(decision) = &mut record.decision {
+            decision.decided_at = inner.clock.now();
+        }
         let rail = self.rail_for(&record.rail)?;
         let units = inner.policy.to_ledger_units(record.amount).ok_or_else(|| {
             invalid(WALLET_INVALID_AMOUNT_CODE, "the amount does not fit the spend ledger")
@@ -1044,7 +1057,7 @@ impl Wallet {
             self.finish(&mut attempt, &record, Landing::Released).await;
             return Err(error);
         }
-        let approved = [("decidedAt", decided_at)];
+        let approved = [("decidedAt", Value::String(decided_at.to_rfc3339()))];
         if let Err(error) = self
             .audit("wallet.held", &record, caller, Some(AuditDecision::Approved), None, &approved)
             .await
@@ -1509,12 +1522,16 @@ impl Wallet {
                 ),
             )));
         }
-        let known = match &asked.hold {
-            Some(HoldReason::MayRepeat { payment_id }) => Some(payment_id),
-            _ => None,
+        // The owner who approved it knew which payment it may repeat.
+        let approved = |open: &&PaymentRecord| {
+            matches!(
+                (&asked.hold, &asked.decision),
+                (Some(HoldReason::MayRepeat { payment_id, since }), Some(decision))
+                    if *payment_id == open.id && decision.decided_at >= *since
+            )
         };
         uncertain()
-            .find(|open| Some(&open.id) != known)
+            .find(|open| !approved(open))
             .map(|open| Clash::MayRepeat(Box::new(open.clone())))
     }
 

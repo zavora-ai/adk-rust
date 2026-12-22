@@ -93,6 +93,9 @@ pub enum HoldReason {
     MayRepeat {
         /// The [uncertain](PaymentState::Uncertain) payment.
         payment_id: String,
+        /// When the wallet saw that. An approval given before did not take it into account, so
+        /// it does not count.
+        since: DateTime<Utc>,
     },
 }
 
@@ -107,7 +110,7 @@ impl std::fmt::Display for HoldReason {
                 f,
                 "{requested} on top of {spent} spent this period is over the category cap of {cap}"
             ),
-            Self::MayRepeat { payment_id } => write!(
+            Self::MayRepeat { payment_id, .. } => write!(
                 f,
                 "it may repeat payment {payment_id} of the same amount to the same payee, which may \
                  already have been made"
