@@ -270,6 +270,16 @@ impl Node for SubgraphNode {
         Ok(())
     }
 
+    // The agents inside read the last `messages` entry, so the parent's channel must feed it.
+    fn input_agents(&self, parent: &StateSchema) -> Vec<Arc<dyn adk_core::Agent>> {
+        let mapped = self.inputs.iter().rev().find(|(_, child)| child == "messages");
+        let carried = match mapped {
+            Some((source, _)) => source == "messages",
+            None => self.shared_with(parent).iter().any(|name| name == "messages"),
+        };
+        if carried { self.graph.input_agents() } else { Vec::new() }
+    }
+
     async fn execute(&self, ctx: &NodeContext) -> Result<NodeOutput> {
         let parent_schema = ctx.parent_schema().ok_or_else(|| {
             GraphError::InvalidGraph(format!(
