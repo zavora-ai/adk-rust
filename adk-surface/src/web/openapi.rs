@@ -17,8 +17,9 @@ use serde_json::{Map, Value, json};
 
 use super::phone::{
     AgentConfirmOptionsRequest, AnswerRequest, ConfirmOptions, ConfirmOptionsRequest,
-    ConfirmRequest, DeliveriesResponse, PasskeyOptions, PasskeyRegistration, PhoneDevicesResponse,
-    PhoneInfo, PushReceivedRequest, PushSubscriptionRequest, QrRequest, StopRequest,
+    ConfirmRequest, DeliveriesResponse, PairingConfirmOptionsRequest, PasskeyOptions,
+    PasskeyRegistration, PasskeySetupRequest, PhoneDevicesResponse, PhoneInfo, PushReceivedRequest,
+    PushSubscriptionRequest, QrRequest, StopRequest,
 };
 use super::{
     AgentsResponse, CommandRequest, DecisionsResponse, QueuedResponse, SurfaceQuery,
@@ -181,6 +182,8 @@ pub fn openapi() -> Value {
     let push_body = schema_ref::<PushSubscriptionRequest>(&mut input);
     let received_body = schema_ref::<PushReceivedRequest>(&mut input);
     let registration_body = schema_ref::<PasskeyRegistration>(&mut input);
+    let passkey_setup_body = schema_ref::<PasskeySetupRequest>(&mut input);
+    let pairing_confirm_options_body = schema_ref::<PairingConfirmOptionsRequest>(&mut input);
     let qr_body = schema_ref::<QrRequest>(&mut input);
     let voice_request = schema_ref::<VoiceTicketRequest>(&mut input);
     let voice_message = schema_ref::<VoiceClientMessage>(&mut input);
@@ -684,16 +687,15 @@ pub fn openapi() -> Value {
             answer("Deliveries, oldest first", deliveries),
         ),
     );
-    routes.insert(
-        with(paths::PHONE_PASSKEY_OPTIONS),
-        write(
-            "post",
-            "Starts setting up a passkey: a phone within 10 minutes of pairing, or the person at the web home (spec 3.3 §8.2)",
-            json!([]),
-            None,
-            ("200", answer("The options for navigator.credentials.create", passkey_options)),
-        ),
+    let mut passkey_setup = write(
+        "post",
+        "Starts setting up a passkey (spec 3.3 §8.2): a phone within 10 minutes of a pairing that showed the person was there, with no body, or the person at the web home with a terminal's code",
+        json!([]),
+        Some(passkey_setup_body),
+        ("200", answer("The options for navigator.credentials.create", passkey_options)),
     );
+    passkey_setup["post"]["requestBody"]["required"] = json!(false);
+    routes.insert(with(paths::PHONE_PASSKEY_OPTIONS), passkey_setup);
     routes.insert(
         with(paths::PHONE_PASSKEY),
         write(
@@ -733,6 +735,26 @@ pub fn openapi() -> Value {
             "Each paired device's passkey and push, and the caller's computer passkeys, for the operator",
             json!([]),
             answer("The devices", phone_devices),
+        ),
+    );
+    routes.insert(
+        with(paths::PHONE_PAIRING_CONFIRM_OPTIONS),
+        write(
+            "post",
+            "Starts Confirm it's you for one phone's pairing code, so that phone may set up a passkey, for the operator (spec 3.3 §8.2)",
+            json!([]),
+            Some(pairing_confirm_options_body),
+            ("200", answer("The options for navigator.credentials.get", confirm_options)),
+        ),
+    );
+    routes.insert(
+        with(paths::PHONE_PAIRING_CONFIRM),
+        write(
+            "post",
+            "The passkey's assertion for the bound pairing code, for the operator (spec 3.3 §8.2)",
+            json!([]),
+            Some(confirm_body),
+            no_content("Confirmed"),
         ),
     );
     // Voice (spec 3.3 §5.6): its types are in every build's document; the routes are served

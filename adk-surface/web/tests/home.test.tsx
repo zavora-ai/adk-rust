@@ -205,7 +205,8 @@ describe("Where you can say yes from", () => {
       pair: async () => ({ code: "ABCD-2345", url: "https://home.example.ts.net/ui/pair#code=ABCD-2345" }),
       qr,
       canAddPasskey: async () => !computer,
-      addPasskey: async () => {
+      addPasskey: async (code) => {
+        if (code !== "7K2M-QX4D-9HWT") throw new ApiError(403, "the pairing code is wrong, used or expired", "surface.phone.code_refused");
         computer = true;
       },
     };
@@ -217,13 +218,45 @@ describe("Where you can say yes from", () => {
     expect(screen.getByText("https://home.example.ts.net/ui/pair#code=ABCD-2345")).toBeTruthy();
     expect(screen.getByText("ABCD-2345")).toBeTruthy();
 
+    // Set up with the code the kernel's own terminal showed; a wrong one says so and stays.
     await userEvent.click(screen.getByRole("button", { name: "Use your face or fingerprint on this computer" }));
+    const form = screen.getByRole("form", { name: "Use your face or fingerprint on this computer" });
+    expect(within(form).getByText("adk-rust pair --kind computer")).toBeTruthy();
+    const setUp = within(form).getByRole("button", { name: "Set up" }) as HTMLButtonElement;
+    expect(setUp.disabled).toBe(true);
+    const code = within(form).getByRole("textbox", { name: "Code from the terminal" });
+    await userEvent.type(code, "0000-0000-0000");
+    await userEvent.click(setUp);
+    expect((await screen.findByRole("alert")).textContent).toContain("wrong, used or expired");
+    await userEvent.clear(code);
+    await userEvent.type(code, "7K2M-QX4D-9HWT");
+    await userEvent.click(setUp);
     expect(await screen.findByText("Face or fingerprint on this computer")).toBeTruthy();
+    expect(screen.queryByRole("form", { name: "Use your face or fingerprint on this computer" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Use your face or fingerprint on this computer" })).toBeNull();
     const row = screen.getByText("Face or fingerprint on this computer").closest("li")!;
     await userEvent.click(within(row).getByRole("button", { name: "Remove" }));
     expect(await screen.findByRole("button", { name: "Use your face or fingerprint on this computer" })).toBeTruthy();
     expect(screen.queryByText("Face or fingerprint on this computer")).toBeNull();
+  });
+});
+
+describe("Add a phone or app", () => {
+  it("says a phone answers everyday decisions only until its code is confirmed (spec 3.3 §8.2)", async () => {
+    let confirmed: boolean | undefined;
+    const devices: DevicesSeam = {
+      list: async () => [],
+      remove: async () => {},
+      pair: async () => ({ code: "ABCD-2345", confirmed }),
+    };
+    render(<App client={new FixtureClient()} seams={{ devices }} initialSection="memory" />);
+    await userEvent.click(await screen.findByRole("button", { name: "Add a phone or app" }));
+    expect(await screen.findByText(/answers everyday decisions only/)).toBeTruthy();
+    expect(screen.getByText("adk-rust pair --kind phone")).toBeTruthy();
+    confirmed = true;
+    await userEvent.click(screen.getByRole("button", { name: "Add a phone or app" }));
+    await waitFor(() => expect(screen.queryByText(/answers everyday decisions only/)).toBeNull());
+    expect(screen.getByText("ABCD-2345")).toBeTruthy();
   });
 });
 

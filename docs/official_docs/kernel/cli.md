@@ -24,7 +24,8 @@ own (spec 3.2 §8.1, K-I17).
 | `adk-rust goal TEXT --until CMD` | With a kernel running, enqueues the goal on its `background` queue, as you, and follows it |
 | `adk-rust approvals list\|approve ID\|deny ID [--reason R]` | The kernel's approvals inbox, under the `apr_…` ids every surface shows (`ID` or a unique prefix of one); an approval resumes the parked process at once. Calls an in-process session holds in `harness.db` are listed beside them |
 | `adk-rust drivers list\|mount FILE [--yes]\|unmount ID\|restart ID\|reapprove ID` | The kernel's [drivers](drivers.md): MCP servers it supervises under the manifests you mounted |
-| `adk-rust pair [--name NAME] [--scope decide,read,stop] [--days 1-365]` | Issues a code that pairs one phone, tray or terminal ([pairing](pairing.md)) |
+| `adk-rust pair [--name NAME] [--scope decide,read,stop] [--days 1-365] [--kind phone\|terminal\|tray]` | Issues a code that pairs one phone, tray or terminal ([pairing](pairing.md)) |
+| `adk-rust pair --kind computer` | Issues a code that sets up your face or fingerprint in the web home ([setting up a passkey](../surfaces/phone.md#setting-up-a-passkey)); on the kernel's own computer only |
 | `adk-rust pair list\|revoke ID\|accept CODE` | The paired devices and chat accounts, and those waiting; remove one, or dismiss a waiting one; pair the chat account that was sent `CODE` |
 | `adk-rust partitions [list\|add ID\|set-mode P MODE]` | The kernel's [partitions](partitions.md) |
 

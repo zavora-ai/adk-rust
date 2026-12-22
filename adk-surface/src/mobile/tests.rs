@@ -4,18 +4,20 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use adk_core::audit_log::{AuditRecordDraft, AuditTrail, InMemoryAuditRecorder};
+use adk_core::audit_log::{AuditRecordDraft, AuditRecorder, AuditTrail, InMemoryAuditRecorder};
 use adk_core::{
     ApprovalPolicy, ApprovalRequest, ApprovalRisk, ApprovalScope, ApprovalService, ApprovalState,
     ApproverSelector, InMemoryApprovalStore, ManualClock, RequestContext, StoreApprovalService,
     ToolConfirmationRequest,
 };
 use adk_kernel::QuietHours;
+use adk_kernel::agents::Presence;
 use adk_kernel::pairing::{
     DEVICE_ID_METADATA, DEVICE_KIND_METADATA, DEVICE_NAME_METADATA, DEVICE_SCOPES_METADATA,
-    InMemoryDeviceStore, IssueCode, Pairing,
+    DeviceKind, InMemoryDeviceStore, IssueCode, Pairing,
 };
 use adk_session::{CreateRequest, InMemorySessionService, SessionService};
 use axum::body::{Body, to_bytes};
@@ -52,7 +54,29 @@ struct Rig {
     pairing: Pairing,
     clock: Arc<ManualClock>,
     audit: InMemoryAuditRecorder,
+    /// While set, the trail refuses every record.
+    audit_down: Arc<AtomicBool>,
     device: String,
+}
+
+/// An in-memory recorder that refuses every record while `down` is set.
+struct Switchable {
+    records: InMemoryAuditRecorder,
+    down: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl AuditRecorder for Switchable {
+    fn digest(&self, value: &Value) -> String {
+        self.records.digest(value)
+    }
+
+    async fn record(&self, draft: AuditRecordDraft) -> adk_core::Result<()> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(adk_core::AdkError::session("the audit store is down"));
+        }
+        self.records.record(draft).await
+    }
 }
 
 struct Options {
@@ -127,7 +151,11 @@ async fn rig(options: Options) -> Rig {
     }
     let source = source.build().unwrap();
     let audit = InMemoryAuditRecorder::new();
-    let trail = AuditTrail::new(Arc::new(audit.clone()));
+    let audit_down = Arc::new(AtomicBool::new(false));
+    let trail = AuditTrail::new(Arc::new(Switchable {
+        records: audit.clone(),
+        down: Arc::clone(&audit_down),
+    }));
     let engine = SurfaceEngine::builder(Arc::new(source))
         .audit(trail.clone())
         .places([Place::phone()])
@@ -156,16 +184,27 @@ async fn rig(options: Options) -> Rig {
             .with_utc_offset_minutes(0),
         );
     }
-    Rig { phone: builder.build().unwrap(), approvals, pairing, clock, audit, device }
+    Rig { phone: builder.build().unwrap(), approvals, pairing, clock, audit, audit_down, device }
 }
 
-/// A phone paired for the owner, as `adk-rust pair` and a claim make it.
+/// A phone paired for the owner, as `adk-rust pair --kind phone` in the kernel's own terminal
+/// and a claim make it.
 async fn pair(pairing: &Pairing) -> String {
-    let issued = pairing
-        .issue(IssueCode::new(OWNER, ["owner", "operator"]).with_name("Your phone"))
-        .await
-        .unwrap();
-    pairing.claim(&issued.code, None).await.unwrap().device.id
+    let code = issue(pairing, DeviceKind::Phone, Presence::PairedLocal).await;
+    claim(pairing, &code).await
+}
+
+/// A code for `kind`, issued with `presence`: none over HTTP, as the home issues a phone's.
+async fn issue(pairing: &Pairing, kind: DeviceKind, presence: Presence) -> String {
+    let request = IssueCode::new(OWNER, ["owner", "operator"])
+        .with_name("Your phone")
+        .with_kind(kind)
+        .with_presence(presence);
+    pairing.issue(request).await.unwrap().code
+}
+
+async fn claim(pairing: &Pairing, code: &str) -> String {
+    pairing.claim(code, None).await.unwrap().device.id
 }
 
 fn device_context(device: &str, kind: Option<&str>) -> RequestContext {
@@ -256,15 +295,50 @@ fn code(problem: &Value) -> &str {
     problem["error"]["code"].as_str().unwrap_or_default()
 }
 
-/// Sets up `authenticator`'s passkey through the routes.
+/// Sets up `authenticator`'s passkey through the routes, as a phone does: with no body.
 async fn register(app: &axum::Router, authenticator: &mut Authenticator) -> (StatusCode, Value) {
-    let (status, options) = call(app, "POST", "/api/surface/phone/passkey/options", None).await;
+    register_with(app, authenticator, None).await
+}
+
+/// Sets up `authenticator`'s passkey through the routes, sending `setup` first.
+async fn register_with(
+    app: &axum::Router,
+    authenticator: &mut Authenticator,
+    setup: Option<Value>,
+) -> (StatusCode, Value) {
+    let (status, options) = call(app, "POST", "/api/surface/phone/passkey/options", setup).await;
     if status != StatusCode::OK {
         return (status, options);
     }
+    finish(app, authenticator, &options).await
+}
+
+/// Finishes the setup `options` started.
+async fn finish(
+    app: &axum::Router,
+    authenticator: &mut Authenticator,
+    options: &Value,
+) -> (StatusCode, Value) {
     let credential = authenticator.register(&options["publicKey"]);
     let body = json!({ "registrationId": options["registrationId"], "credential": credential });
     call(app, "POST", "/api/surface/phone/passkey", Some(body)).await
+}
+
+/// Sets up `authenticator`'s passkey in the home with a code from the kernel's own terminal.
+async fn register_at_home(
+    phone: &Phone,
+    app: &axum::Router,
+    authenticator: &mut Authenticator,
+) -> (StatusCode, Value) {
+    let code = issue(&phone.inner.pairing, DeviceKind::Computer, Presence::PairedLocal).await;
+    register_with(app, authenticator, Some(json!({ "code": code }))).await
+}
+
+/// The passkeys the home lists for the person, by id.
+async fn computer_passkeys(web: &axum::Router) -> Vec<String> {
+    let (_, listed) = call(web, "GET", "/api/surface/phone/devices", None).await;
+    let passkeys = listed["computerPasskeys"].as_array().unwrap();
+    passkeys.iter().map(|passkey| passkey["id"].as_str().unwrap().to_string()).collect()
 }
 
 async fn confirm_options(app: &axum::Router, id: &str, body: Value) -> (StatusCode, Value) {
@@ -376,7 +450,7 @@ async fn a_confirmation_is_bound_to_its_decision_answer_and_arguments() {
     let mut face_id = authenticator().counting_from(5);
     let mut computer = authenticator();
     assert_eq!(register(&phone, &mut face_id).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(register(&web, &mut computer).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(register_at_home(&rig.phone, &web, &mut computer).await.0, StatusCode::NO_CONTENT);
     let a = hold(&rig, "cargo_publish", ApprovalRisk::High).await;
     let b = hold(&rig, "cargo_yank", ApprovalRisk::High).await;
 
@@ -530,7 +604,7 @@ async fn the_web_home_confirms_with_the_person_s_passkey() {
         "{problem}"
     );
     let mut touch_id = authenticator();
-    assert_eq!(register(&web, &mut touch_id).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(register_at_home(&rig.phone, &web, &mut touch_id).await.0, StatusCode::NO_CONTENT);
     let (_, listed) = call(&web, "GET", "/api/surface/phone/devices", None).await;
     let computer = listed["computerPasskeys"][0]["id"].as_str().unwrap().to_string();
 
@@ -549,6 +623,177 @@ async fn the_web_home_confirms_with_the_person_s_passkey() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, listed) = call(&web, "GET", "/api/surface/phone/devices", None).await;
     assert_eq!(listed["computerPasskeys"], json!([]));
+}
+
+/// The home sets up a passkey only with a code from the kernel's own terminal, whether or not
+/// one is set up already: the credential the home runs with does not show the person is there
+/// (spec 3.3 §7.2, §8.2). The code works once, and the record says how it was shown.
+#[tokio::test]
+async fn a_passkey_in_the_home_needs_a_code_from_the_kernels_own_terminal() {
+    let rig = rig(Options::default()).await;
+    let web = app(&rig.phone, person(&["owner", "operator"]));
+    let computer = issue(&rig.pairing, DeviceKind::Computer, Presence::PairedLocal).await;
+    let over_http = issue(&rig.pairing, DeviceKind::Computer, Presence::None).await;
+    let for_a_phone = issue(&rig.pairing, DeviceKind::Phone, Presence::PairedLocal).await;
+
+    let refusals = [
+        (None, "surface.phone.needs_code"),
+        (Some(json!({})), "surface.phone.needs_code"),
+        (Some(json!({ "code": " " })), "surface.phone.needs_code"),
+        (Some(json!({ "code": "0000-0000-0000" })), "surface.phone.code_refused"),
+        (Some(json!({ "code": over_http })), "surface.phone.code_refused"),
+        (Some(json!({ "code": for_a_phone })), "surface.phone.code_refused"),
+    ];
+    for (setup, expected) in refusals.clone() {
+        let (status, problem) = register_with(&web, &mut authenticator(), setup.clone()).await;
+        assert_eq!((status, code(&problem)), (StatusCode::FORBIDDEN, expected), "{setup:?}");
+        let said = problem["error"]["message"].as_str().unwrap();
+        assert!(said.contains("adk-rust pair --kind computer"), "{said}");
+    }
+    assert!(computer_passkeys(&web).await.is_empty());
+    claim(&rig.pairing, &for_a_phone).await;
+
+    // Two setups started with one code: the first to finish uses it up.
+    let setup = Some(json!({ "code": computer }));
+    let options = "/api/surface/phone/passkey/options";
+    let (_, first) = call(&web, "POST", options, setup.clone()).await;
+    let (_, second) = call(&web, "POST", options, setup.clone()).await;
+    assert_eq!(finish(&web, &mut authenticator(), &first).await.0, StatusCode::NO_CONTENT);
+    let (status, problem) = finish(&web, &mut authenticator(), &second).await;
+    assert_eq!((status, code(&problem)), (StatusCode::FORBIDDEN, "surface.phone.code_refused"));
+    let (status, _) = register_with(&web, &mut authenticator(), setup).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "it works once");
+    let kept = computer_passkeys(&web).await;
+    assert_eq!(kept.len(), 1);
+    let added = records(&rig.audit, SURFACE_AUDIT_PHONE_PASSKEY);
+    let added: Vec<_> =
+        added.iter().filter(|record| record.ext["outcome"] == json!("added")).collect();
+    assert_eq!(added.len(), 1);
+    assert_eq!(
+        (added[0].ext["presence"].clone(), added[0].ext["codeOwner"].clone()),
+        (json!("pairedLocal"), json!(OWNER))
+    );
+
+    // With a passkey, and again with none left, the next one needs a code as the first did.
+    for removed in [None, Some(&kept[0])] {
+        if let Some(id) = removed {
+            let uri = format!("/api/surface/phone/passkey/{id}");
+            assert_eq!(call(&web, "DELETE", &uri, None).await.0, StatusCode::NO_CONTENT);
+        }
+        let (status, problem) = register(&web, &mut authenticator()).await;
+        assert_eq!((status, code(&problem)), (StatusCode::FORBIDDEN, "surface.phone.needs_code"));
+        let another = register_at_home(&rig.phone, &web, &mut authenticator()).await;
+        assert_eq!(another.0, StatusCode::NO_CONTENT, "{}", another.1);
+    }
+
+    let late = issue(&rig.pairing, DeviceKind::Computer, Presence::PairedLocal).await;
+    rig.clock.advance(Duration::from_secs(10 * 60 + 1));
+    let setup = Some(json!({ "code": late }));
+    let (status, problem) = register_with(&web, &mut authenticator(), setup).await;
+    assert_eq!((status, code(&problem)), (StatusCode::FORBIDDEN, "surface.phone.code_refused"));
+}
+
+/// A phone whose code did not show the person was there sets up no passkey; confirming that very
+/// code with the person's own passkey first lets it (spec 3.3 §7.2, §8.2).
+#[tokio::test]
+async fn a_phone_sets_up_a_passkey_only_when_its_code_showed_the_person() {
+    let rig = rig(Options::default()).await;
+    let web = app(&rig.phone, person(&["owner", "operator"]));
+    let mut touch_id = authenticator();
+    let mut stranger = authenticator();
+    assert_eq!(register_at_home(&rig.phone, &web, &mut touch_id).await.0, StatusCode::NO_CONTENT);
+
+    let options = "/api/surface/phone/pairing/confirm/options";
+    let confirm = "/api/surface/phone/pairing/confirm";
+    let assertion = |options: &Value, authenticator: &mut Authenticator| {
+        let credential = authenticator.assert(&options["publicKey"]);
+        json!({ "challengeId": options["challengeId"], "credential": credential })
+    };
+
+    // Issued over HTTP, with nothing confirmed, or confirmed by another passkey.
+    let first = issue(&rig.pairing, DeviceKind::Phone, Presence::None).await;
+    let (_, started) = call(&web, "POST", options, Some(json!({ "code": first }))).await;
+    let (status, problem) =
+        call(&web, "POST", confirm, Some(assertion(&started, &mut stranger))).await;
+    assert_eq!((status, code(&problem)), (StatusCode::FORBIDDEN, "surface.phone.passkey_refused"));
+    let everyday = claim(&rig.pairing, &first).await;
+    let phone = app(&rig.phone, device_context(&everyday, Some("phone")));
+    let (_, info) = call(&phone, "GET", "/api/surface/phone", None).await;
+    assert_eq!(info["canAddPasskey"], false);
+    let (status, problem) = register(&phone, &mut authenticator()).await;
+    assert_eq!((status, code(&problem)), (StatusCode::FORBIDDEN, "surface.phone.not_confirmed"));
+
+    // Confirmed for one code, another gains nothing.
+    let second = issue(&rig.pairing, DeviceKind::Phone, Presence::None).await;
+    let other = issue(&rig.pairing, DeviceKind::Phone, Presence::None).await;
+    let (status, started) = call(&web, "POST", options, Some(json!({ "code": second }))).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let answer = assertion(&started, &mut touch_id);
+    let (status, problem) = call(&web, "POST", confirm, Some(answer.clone())).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{problem}");
+    let (status, problem) = call(&web, "POST", confirm, Some(answer)).await;
+    assert_eq!((status, code(&problem)), (StatusCode::FORBIDDEN, "surface.phone.challenge"));
+    let confirmed = records(&rig.audit, SURFACE_AUDIT_PHONE_PAIRING);
+    assert_eq!(confirmed.len(), 1);
+
+    for (pairing_code, allowed) in [(&second, true), (&other, false)] {
+        let device = claim(&rig.pairing, pairing_code).await;
+        let phone = app(&rig.phone, device_context(&device, Some("phone")));
+        let (_, info) = call(&phone, "GET", "/api/surface/phone", None).await;
+        assert_eq!(info["canAddPasskey"], allowed);
+        let status = register(&phone, &mut authenticator()).await.0;
+        assert_eq!(status == StatusCode::NO_CONTENT, allowed, "{status}");
+    }
+    let added = records(&rig.audit, SURFACE_AUDIT_PHONE_PASSKEY).pop().unwrap();
+    assert_eq!(added.ext["presence"], json!("confirmed"));
+
+    // Only the operator, at the home, confirms a code.
+    let third = json!({ "code": issue(&rig.pairing, DeviceKind::Phone, Presence::None).await });
+    let viewer = app(&rig.phone, person(&["owner"]));
+    let device = app(&rig.phone, device_context(&rig.device, Some("phone")));
+    for (caller, refused) in [(viewer, "surface.operator_only"), (device, "surface.not_here")] {
+        let (status, problem) = call(&caller, "POST", options, Some(third.clone())).await;
+        assert_eq!((status, code(&problem)), (StatusCode::FORBIDDEN, refused));
+    }
+}
+
+/// A change to what can confirm it's you is recorded first: with the audit trail down, no
+/// passkey is set up, removed or lent to a phone's code (spec 3.3 §8.2, §11).
+#[tokio::test]
+async fn a_passkey_change_that_cannot_be_recorded_is_not_made() {
+    let rig = rig(Options::default()).await;
+    let web = app(&rig.phone, person(&["owner", "operator"]));
+    let phone = app(&rig.phone, device_context(&rig.device, Some("phone")));
+    let mut touch_id = authenticator();
+    assert_eq!(register_at_home(&rig.phone, &web, &mut touch_id).await.0, StatusCode::NO_CONTENT);
+    let kept = computer_passkeys(&web).await;
+    let waiting = issue(&rig.pairing, DeviceKind::Phone, Presence::None).await;
+
+    rig.audit_down.store(true, Ordering::SeqCst);
+    assert!(register(&phone, &mut authenticator()).await.0.is_server_error());
+    assert!(
+        register_at_home(&rig.phone, &web, &mut authenticator()).await.0.is_server_error(),
+        "the home's"
+    );
+    let uri = format!("/api/surface/phone/passkey/{}", kept[0]);
+    assert!(call(&web, "DELETE", &uri, None).await.0.is_server_error());
+    let options = "/api/surface/phone/pairing/confirm/options";
+    let (_, started) = call(&web, "POST", options, Some(json!({ "code": waiting }))).await;
+    let credential = touch_id.assert(&started["publicKey"]);
+    let answer = json!({ "challengeId": started["challengeId"], "credential": credential });
+    let confirm = "/api/surface/phone/pairing/confirm";
+    assert!(call(&web, "POST", confirm, Some(answer)).await.0.is_server_error());
+    rig.audit_down.store(false, Ordering::SeqCst);
+
+    assert_eq!(computer_passkeys(&web).await, kept);
+    let (_, info) = call(&phone, "GET", "/api/surface/phone", None).await;
+    assert_eq!(
+        (info["passkey"].clone(), info["canAddPasskey"].clone()),
+        (json!(false), json!(true))
+    );
+    let unproven = claim(&rig.pairing, &waiting).await;
+    let record = rig.pairing.store().get_device(&unproven).await.unwrap().unwrap();
+    assert_eq!(record.presence, Presence::None);
 }
 
 /// Without the home's URL the phone's routes say how to start the server (spec 3.3 §5.4).
@@ -1263,9 +1508,13 @@ fn a_binding_verifies_only_its_own_tuple() {
             let holders = [Holder::Device("d1".into()), Holder::User(OWNER.into())];
             let mut authenticators = [authenticator(), authenticator()];
             for (holder, authenticator) in holders.iter().zip(authenticators.iter_mut()) {
-                let options = passkeys.registration_options(holder.clone(), "ana", now).await.unwrap();
+                let options =
+                    passkeys.registration_options(holder.clone(), "ana", None, now).await.unwrap();
                 let credential = authenticator.register(&options.public_key);
-                passkeys.register(holder, &options.registration_id, &credential, now).await.unwrap();
+                let (passkey, _) = passkeys
+                    .finish_registration(holder, &options.registration_id, &credential, now)
+                    .unwrap();
+                passkeys.keep(holder, &passkey, now).await.unwrap();
             }
             let decisions = ["apr-a", "apr-b", "apr-c"];
             let args = [json!({ "x": 1 }), json!({ "x": 2 }), json!({ "y": 1 })];
@@ -1448,7 +1697,7 @@ async fn the_web_home_adds_a_high_risk_agent_after_confirming_it_s_you() {
         .unwrap();
     let web = app(&phone, person(&["owner", "operator"]));
     let mut touch_id = authenticator();
-    assert_eq!(register(&web, &mut touch_id).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(register_at_home(&phone, &web, &mut touch_id).await.0, StatusCode::NO_CONTENT);
 
     let draft =
         crate::agents::AgentDraft::new("Ops", "default").with_mode(crate::model::Mode::GoAhead);

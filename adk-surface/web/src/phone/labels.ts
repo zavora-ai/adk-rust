@@ -71,4 +71,12 @@ export const phoneLabels = {
   pairingQr: "QR code of the pairing link: scan it with the phone's camera",
   pairingLink: "Or open this link on the phone:",
   pairingCodeToType: "Or type this code in the app:",
+  terminalCodeHint: "Run this in a terminal on the computer your agents run on, then enter the code it shows:",
+  terminalCodeCommand: "adk-rust pair --kind computer",
+  terminalCode: "Code from the terminal",
+  setUp: "Set up",
+  answersEveryday: "This phone answers everyday decisions. Approve high-risk ones in the home on your computer.",
+  phoneNotConfirmed:
+    "With this code the phone answers everyday decisions only. To approve high-risk ones on it too, set up your face or fingerprint on this computer and add the phone again, or run this in a terminal on the computer your agents run on and use its code:",
+  phoneCodeCommand: "adk-rust pair --kind phone",
 } as const;

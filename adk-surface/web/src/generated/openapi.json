@@ -7187,6 +7187,19 @@
         ],
         "type": "object"
       },
+      "PairingConfirmOptionsRequest": {
+        "description": "`POST /surface/phone/pairing/confirm/options` body: the phone's pairing code the operator is\nabout to confirm with their own passkey, bound on the server (spec 3.3 §8.2).",
+        "properties": {
+          "code": {
+            "description": "The code the kernel just issued for the phone.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
       "ParkedView": {
         "description": "A decision whose run stopped waiting for it (spec 3.7 §8.2, board choice A12).",
         "properties": {
@@ -7243,6 +7256,19 @@
           "registrationId",
           "credential"
         ],
+        "type": "object"
+      },
+      "PasskeySetupRequest": {
+        "description": "`POST /surface/phone/passkey/options` body in the web home (spec 3.3 §8.2): the code\n`adk-rust pair --kind computer` showed in a terminal on the computer the agents run on. A\nphone sends no body: its own pairing code said as much.",
+        "properties": {
+          "code": {
+            "description": "The terminal's code, as shown or typed; it works once.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "PhoneDevice": {
@@ -13801,6 +13827,135 @@
         "summary": "Each paired device's passkey and push, and the caller's computer passkeys, for the operator"
       }
     },
+    "/api/surface/phone/pairing/confirm": {
+      "post": {
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Confirmed"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "A problem document with the engine's `surface.*` code, or the source's"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "A problem document with the engine's `surface.*` code, or the source's"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "A problem document with the engine's `surface.*` code, or the source's"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "A problem document with the engine's `surface.*` code, or the source's"
+          }
+        },
+        "summary": "The passkey's assertion for the bound pairing code, for the operator (spec 3.3 §8.2)"
+      }
+    },
+    "/api/surface/phone/pairing/confirm/options": {
+      "post": {
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PairingConfirmOptionsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfirmOptions"
+                }
+              }
+            },
+            "description": "The options for navigator.credentials.get"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "A problem document with the engine's `surface.*` code, or the source's"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "A problem document with the engine's `surface.*` code, or the source's"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "A problem document with the engine's `surface.*` code, or the source's"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "A problem document with the engine's `surface.*` code, or the source's"
+          }
+        },
+        "summary": "Starts Confirm it's you for one phone's pairing code, so that phone may set up a passkey, for the operator (spec 3.3 §8.2)"
+      }
+    },
     "/api/surface/phone/passkey": {
       "post": {
         "parameters": [],
@@ -13865,6 +14020,16 @@
     "/api/surface/phone/passkey/options": {
       "post": {
         "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeySetupRequest"
+              }
+            }
+          },
+          "required": false
+        },
         "responses": {
           "200": {
             "content": {
@@ -13917,7 +14082,7 @@
             "description": "A problem document with the engine's `surface.*` code, or the source's"
           }
         },
-        "summary": "Starts setting up a passkey: a phone within 10 minutes of pairing, or the person at the web home (spec 3.3 §8.2)"
+        "summary": "Starts setting up a passkey (spec 3.3 §8.2): a phone within 10 minutes of a pairing that showed the person was there, with no body, or the person at the web home with a terminal's code"
       }
     },
     "/api/surface/phone/passkey/{id}": {
