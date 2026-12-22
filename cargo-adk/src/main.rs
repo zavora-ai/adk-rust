@@ -1498,13 +1498,22 @@ async fn write_plan(
 
 // ── Bench command ───────────────────────────────────────────────
 
-/// The workload file an external harness reads: the built-in workload `name`, calling the
-/// `model` this run measured in place of the one the workload names.
+/// The workload file an external harness reads: the workload this run measured, calling the
+/// `model` it measured in place of the one the workload names. `requested` is `--workload`,
+/// a file or the name of a built-in workload.
 #[cfg(feature = "bench")]
-fn external_workload(name: &str, model: &str) -> Option<String> {
-    let mut workload = adk_bench::builtin_workloads().into_iter().find(|w| w.name == name)?;
+fn external_workload(name: &str, model: &str, requested: Option<&str>) -> Result<String, String> {
+    let file = requested.map(std::path::Path::new).filter(|path| path.exists());
+    let mut workload = match file {
+        Some(path) => adk_bench::load_workload(path).map_err(|e| e.to_string())?,
+        None => adk_bench::builtin_workloads()
+            .into_iter()
+            .chain([adk_bench::multi_agent_delegation_workload()])
+            .find(|w| w.name == name)
+            .ok_or_else(|| format!("no built-in workload is named '{name}'"))?,
+    };
     workload.model = model.to_string();
-    serde_json::to_string_pretty(&workload).ok()
+    serde_json::to_string_pretty(&workload).map_err(|e| e.to_string())
 }
 
 #[cfg(feature = "bench")]
@@ -1557,6 +1566,7 @@ async fn run_bench(
     let concurrency_sweep = if sweep { Some(vec![1, 2, 4, 8, 16, 32, 64]) } else { None };
 
     // Construct BenchConfig from CLI flags
+    let requested_workload = workload.clone();
     let config = BenchConfig {
         model,
         runs,
@@ -1606,30 +1616,35 @@ async fn run_bench(
 
         // Serialize the first workload to a temp file for external runners
         let workload_file = results.first().and_then(|first_result| {
-            let json = external_workload(&first_result.workload_name, &first_result.model)?;
-            let tmp_path = std::env::temp_dir().join("adk-bench-workload.json");
-            let _ = std::fs::write(&tmp_path, json);
-            Some(tmp_path)
-        });
-
-        let workload_path = workload_file
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| "workload.json".to_string());
-
-        let mut ext_results = Vec::new();
-        for ext_config in &configs {
-            match ext_runner.run(ext_config, &workload_path).await {
-                Ok(metrics) => ext_results.push(metrics),
+            let tmp_path = std::env::temp_dir()
+                .join(format!("adk-bench-workload-{}.json", std::process::id()));
+            let written = external_workload(
+                &first_result.workload_name,
+                &first_result.model,
+                requested_workload.as_deref(),
+            )
+            .and_then(|json| std::fs::write(&tmp_path, json).map_err(|e| e.to_string()));
+            match written {
+                Ok(()) => Some(tmp_path),
                 Err(e) => {
-                    eprintln!("Warning: external framework '{}' failed: {e}", ext_config.name);
+                    eprintln!("Warning: skipping external frameworks, no workload to send: {e}");
+                    None
                 }
             }
-        }
+        });
 
-        // Clean up temp file
-        if let Some(ref tmp) = workload_file {
-            let _ = std::fs::remove_file(tmp);
+        let mut ext_results = Vec::new();
+        if let Some(tmp) = workload_file {
+            let workload_path = tmp.to_string_lossy();
+            for ext_config in &configs {
+                match ext_runner.run(ext_config, &workload_path).await {
+                    Ok(metrics) => ext_results.push(metrics),
+                    Err(e) => {
+                        eprintln!("Warning: external framework '{}' failed: {e}", ext_config.name);
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&tmp);
         }
 
         ext_results
@@ -3081,10 +3096,36 @@ mod tests {
     #[cfg(feature = "bench")]
     #[test]
     fn an_external_harness_calls_the_model_the_run_measured() {
-        let json = external_workload("simple_tool_call", "gemini-4-hydrogen").unwrap();
-        let workload: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(workload["model"], "gemini-4-hydrogen");
-        assert_eq!(external_workload("my-own-workload", "gemini-4-hydrogen"), None);
+        for name in ["simple_tool_call", "multi_agent_delegation"] {
+            let json = external_workload(name, "gemini-4-hydrogen", Some(name)).unwrap();
+            let workload: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                (&workload["name"], &workload["model"]),
+                (&name.into(), &"gemini-4-hydrogen".into())
+            );
+        }
+        assert!(
+            external_workload("unknown", "gemini-4-hydrogen", None)
+                .unwrap_err()
+                .contains("'unknown'")
+        );
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn an_external_harness_runs_the_workload_file_the_run_measured() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mine.json");
+        let mut own = adk_bench::builtin_workloads().remove(0);
+        own.name = "my-own-workload".to_string();
+        std::fs::write(&path, serde_json::to_string(&own).unwrap()).unwrap();
+
+        let json =
+            external_workload("my-own-workload", "gemini-4-hydrogen", path.to_str()).unwrap();
+
+        own.model = "gemini-4-hydrogen".to_string();
+        let sent: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(sent, serde_json::to_value(&own).unwrap());
     }
 
     #[test]
