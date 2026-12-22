@@ -34,6 +34,7 @@ use cargo_adk::codegen::{
     generate_pattern_readme, generate_project_with_registry, generate_readme,
 };
 use cargo_adk::composition::{DryRunFile, DryRunOutput, resolve_composition};
+use cargo_adk::provider::get_provider_config;
 use cargo_adk::registry::TemplateRegistry;
 
 mod eval_cmd;
@@ -42,7 +43,7 @@ mod ledger_gate;
 const ADK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Parser)]
-#[command(name = "cargo-adk", bin_name = "cargo")]
+#[command(name = "cargo-adk", bin_name = "cargo", version)]
 struct Cargo {
     #[command(subcommand)]
     command: CargoSubcommand,
@@ -51,6 +52,7 @@ struct Cargo {
 #[derive(Subcommand)]
 enum CargoSubcommand {
     /// ADK-Rust agent scaffolding and deployment
+    #[command(version, display_name = "cargo-adk")]
     Adk(AdkCli),
 }
 
@@ -71,8 +73,9 @@ enum AdkCommand {
         #[arg(short, long, default_value = "basic")]
         template: String,
 
-        /// LLM provider to use (defaults to the template's default provider,
-        /// which is gemini for most templates)
+        /// LLM provider to use, such as gemini, openai or anthropic; an unknown name lists
+        /// every provider (defaults to the template's default provider, which is gemini for
+        /// most templates)
         #[arg(short, long)]
         provider: Option<String>,
 
@@ -1495,6 +1498,15 @@ async fn write_plan(
 
 // ── Bench command ───────────────────────────────────────────────
 
+/// The workload file an external harness reads: the built-in workload `name`, calling the
+/// `model` this run measured in place of the one the workload names.
+#[cfg(feature = "bench")]
+fn external_workload(name: &str, model: &str) -> Option<String> {
+    let mut workload = adk_bench::builtin_workloads().into_iter().find(|w| w.name == name)?;
+    workload.model = model.to_string();
+    serde_json::to_string_pretty(&workload).ok()
+}
+
 #[cfg(feature = "bench")]
 #[allow(clippy::too_many_arguments)]
 async fn run_bench(
@@ -1593,24 +1605,12 @@ async fn run_bench(
         };
 
         // Serialize the first workload to a temp file for external runners
-        let workload_file = if let Some(first_result) = results.first() {
-            // Find the matching workload to serialize
-            let workloads = adk_bench::builtin_workloads();
-            let wl = workloads.iter().find(|w| w.name == first_result.workload_name);
-            if let Some(wl) = wl {
-                let tmp_path = std::env::temp_dir().join("adk-bench-workload.json");
-                if let Ok(json) = serde_json::to_string_pretty(wl) {
-                    let _ = std::fs::write(&tmp_path, json);
-                    Some(tmp_path)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let workload_file = results.first().and_then(|first_result| {
+            let json = external_workload(&first_result.workload_name, &first_result.model)?;
+            let tmp_path = std::env::temp_dir().join("adk-bench-workload.json");
+            let _ = std::fs::write(&tmp_path, json);
+            Some(tmp_path)
+        });
 
         let workload_path = workload_file
             .as_ref()
@@ -1924,6 +1924,43 @@ fn default_provider_for(template: &str, template_dir: Option<&Path>) -> String {
     "gemini".to_string()
 }
 
+/// Rejects a name `cargo` would refuse in the generated `Cargo.toml`, before any file is
+/// written: the same rules as `cargo new`.
+fn check_project_name(name: &str) -> Result<(), String> {
+    // Keywords of the 2024 edition, reserved ones included, and the built-in `test` crate.
+    const RESERVED: &[&str] = &[
+        "Self", "abstract", "as", "async", "await", "become", "box", "break", "const", "continue",
+        "crate", "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if",
+        "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv",
+        "pub", "ref", "return", "self", "static", "struct", "super", "test", "trait", "true",
+        "try", "type", "typeof", "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
+        "_",
+    ];
+    // Directories cargo writes under `target/`, which the project's binary would collide with.
+    const BUILD_DIRECTORIES: &[&str] = &["build", "deps", "examples", "incremental"];
+
+    let problem = if name.is_empty() {
+        "it is empty".to_string()
+    } else if name.starts_with(|c: char| c.is_ascii_digit()) {
+        "it starts with a digit".to_string()
+    } else if let Some(c) = name.chars().find(|c| !(c.is_alphanumeric() || matches!(c, '-' | '_')))
+    {
+        format!("it contains {c:?}")
+    } else if name.starts_with('-') {
+        "it starts with '-'".to_string()
+    } else if RESERVED.contains(&name) {
+        "it is a reserved word in Rust".to_string()
+    } else if BUILD_DIRECTORIES.contains(&name) {
+        "it is one of cargo's build directory names".to_string()
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "invalid project name '{name}': {problem}. Use letters, digits, '-' and '_', starting with \
+         a letter, such as `my-agent`; --output-dir sets the directory the project goes in"
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_project(
     name: &str,
@@ -1937,6 +1974,9 @@ fn create_project(
     template_dir: Option<&Path>,
     dry_run: bool,
 ) -> Result<(), String> {
+    check_project_name(name)?;
+    get_provider_config(provider)?;
+
     if should_use_composable(template, addons) {
         return create_project_composable(
             name,
@@ -2980,6 +3020,84 @@ mod tests {
     }
 
     #[test]
+    fn version_is_printed_as_a_cargo_subcommand_and_as_the_binary() {
+        for argv in [&["cargo", "adk", "--version"][..], &["cargo-adk", "--version"]] {
+            let shown = Cargo::try_parse_from(argv).map(|_| ()).unwrap_err();
+            assert_eq!(shown.kind(), clap::error::ErrorKind::DisplayVersion, "{argv:?}");
+            assert_eq!(shown.to_string(), format!("cargo-adk {ADK_VERSION}\n"), "{argv:?}");
+        }
+    }
+
+    /// `cargo adk new <name> --provider <provider>` in a fresh directory: the error, and
+    /// whether anything was written.
+    fn refused(name: &str, template: &str, provider: &str, dry_run: bool) -> (String, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let out = Some(dir.path());
+        let error = create_project(
+            name,
+            template,
+            provider,
+            None,
+            out,
+            false,
+            false,
+            &[],
+            None,
+            dry_run,
+        )
+        .unwrap_err();
+        (error, fs::read_dir(dir.path()).unwrap().next().is_some())
+    }
+
+    #[test]
+    fn a_name_cargo_refuses_is_refused_before_anything_is_written() {
+        for (name, problem) in [
+            ("", "it is empty"),
+            ("1agent", "it starts with a digit"),
+            ("my agent", "it contains ' '"),
+            ("my.agent", "it contains '.'"),
+            ("../escape", "it contains '.'"),
+            ("a/b", "it contains '/'"),
+            ("-agent", "it starts with '-'"),
+            ("fn", "it is a reserved word in Rust"),
+            ("test", "it is a reserved word in Rust"),
+            ("deps", "it is one of cargo's build directory names"),
+        ] {
+            for template in ["basic", "managed-agents"] {
+                for dry_run in [false, true] {
+                    let provider = default_provider_for(template, None);
+                    let (error, wrote) = refused(name, template, &provider, dry_run);
+                    let expected = format!("invalid project name '{name}': {problem}. ");
+                    assert!(error.starts_with(&expected), "{name:?}, {template}: {error}");
+                    assert!(!wrote, "{name:?} wrote files");
+                }
+            }
+        }
+        for name in ["my-agent", "my_agent", "_agent", "agent2", "Agent", "a", "tests"] {
+            assert_eq!(check_project_name(name), Ok(()), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_provider_is_named_as_one_with_the_supported_ones() {
+        for template in ["basic", "managed-agents"] {
+            let (error, wrote) = refused("my-agent", template, "claude", false);
+            let expected = "unknown provider 'claude'. Supported: gemini, openai, anthropic, ";
+            assert!(error.starts_with(expected), "{template}: {error}");
+            assert!(!wrote);
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn an_external_harness_calls_the_model_the_run_measured() {
+        let json = external_workload("simple_tool_call", "gemini-4-hydrogen").unwrap();
+        let workload: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(workload["model"], "gemini-4-hydrogen");
+        assert_eq!(external_workload("my-own-workload", "gemini-4-hydrogen"), None);
+    }
+
+    #[test]
     fn create_project_with_output_dir() {
         let tmp = std::env::temp_dir().join("cargo-adk-test-output-dir");
         let _ = fs::remove_dir_all(&tmp);
@@ -3216,6 +3334,7 @@ mod tests {
         fn arb_project_name() -> impl Strategy<Value = String> {
             "[a-z][a-z0-9-]{0,63}"
                 .prop_filter("must not end with hyphen", |s| !s.ends_with('-') && !s.contains("--"))
+                .prop_filter("must not be reserved", |s| check_project_name(s).is_ok())
         }
 
         /// Generate a supported provider.
