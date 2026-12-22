@@ -214,6 +214,9 @@ pub(crate) struct Inner {
     /// Runner-level events `next_event` returns before polling the provider again: a hold
     /// a dispatch surfaced.
     pub(crate) pending_events: std::sync::Mutex<VecDeque<ServerEvent>>,
+    /// Signalled when a dispatch queues a hold, so `next_event` returns it while the provider
+    /// is silent.
+    pub(crate) hold_surfaced: tokio::sync::Notify,
     /// Call IDs the current provider session issued, so a resumed call's result goes back
     /// as a tool output when the provider still knows the call and as text otherwise.
     pub(crate) connected_calls: std::sync::Mutex<HashSet<String>>,
@@ -611,11 +614,17 @@ impl IntegratedRealtimeRunner {
     /// When a turn completes, persists the aggregated event to session/memory.
     /// The raw event is always forwarded to the caller.
     ///
+    /// Tools run beside this call unless
+    /// [`concurrent_tool_dispatch`](IntegratedRealtimeRunnerBuilder::concurrent_tool_dispatch)
+    /// is off: a [`ServerEvent::FunctionCallDone`] is returned while its tool runs, and so are
+    /// the audio, transcripts and interruptions behind it. Every result is sent under its call
+    /// ID, and one response is requested once all of them are in. A tool that is running when
+    /// the caller interrupts continues; one that is running when the session ends finishes
+    /// before this returns `None`, and its result is recorded but not sent.
+    ///
     /// A hold a tool dispatch surfaced is returned as
-    /// [`ServerEvent::ToolConfirmationRequested`] ahead of the provider's next event. With
-    /// concurrent tool dispatch, a hold recorded while this call already waits on the provider
-    /// is returned by the next call, after the provider's next event; the hold is in the
-    /// session and the approval store as soon as it is recorded.
+    /// [`ServerEvent::ToolConfirmationRequested`] as soon as it is recorded, ahead of the
+    /// provider's next event.
     /// The run's spend ledger meters each response; a refused reservation returns
     /// [`RealtimeError::SpendRefused`]. With output guardrails, a completed turn the
     /// guardrails block is interrupted, left out of the session, and reported as
@@ -637,15 +646,46 @@ impl IntegratedRealtimeRunner {
     /// ```
     pub async fn next_event(&self) -> Option<Result<ServerEvent>> {
         let inner = &self.inner;
-        if let Some(event) =
-            inner.pending_events.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
-        {
-            return Some(Ok(event));
-        }
-
-        let event = inner.runner.next_event().await?;
+        // Set once the session has ended, after which it is not read again.
+        let mut ended = false;
+        let event = loop {
+            if let Some(event) =
+                inner.pending_events.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+            {
+                return Some(Ok(event));
+            }
+            let read = if ended {
+                None
+            } else {
+                tokio::select! {
+                    biased;
+                    () = inner.hold_surfaced.notified() => continue,
+                    read = inner.runner.read_event() => read,
+                }
+            };
+            match read {
+                Some(event) => break event,
+                // The tools still running are recorded before the stream ends, and a hold one
+                // of them surfaces is returned.
+                None => {
+                    let settled = tokio::select! {
+                        biased;
+                        () = inner.hold_surfaced.notified() => true,
+                        settled = inner.runner.dispatch_settled() => settled,
+                    };
+                    if !settled {
+                        return None;
+                    }
+                    ended = !inner.runner.is_connected().await;
+                }
+            }
+        };
 
         if let Ok(server_event) = &event {
+            if let Err(error) = inner.runner.observe_event(server_event).await {
+                return Some(Err(error));
+            }
+
             // Feed to transcript aggregator
             let aggregated = {
                 let mut aggregator = inner.aggregator.write().await;
@@ -690,24 +730,17 @@ impl IntegratedRealtimeRunner {
                     let task_inner = Arc::clone(inner);
                     let (call_id, name, arguments) =
                         (call_id.clone(), name.clone(), arguments.clone());
-                    task_inner.runner.begin_dispatch();
+                    // Counted here, so a `ResponseDone` read before the task first runs
+                    // knows about the call.
+                    task_inner.runner.tool_started();
                     tokio::spawn(async move {
-                        if let Err(e) =
-                            task_inner.dispatch_with_policy(&call_id, &name, &arguments).await
-                        {
+                        let dispatch = task_inner.dispatch_with_policy(&call_id, &name, &arguments);
+                        if let Err(e) = task_inner.runner.run_dispatch(dispatch).await {
                             tracing::warn!(
                                 tool = %name,
                                 call_id = %call_id,
                                 error = %e,
                                 "tool dispatch failed (non-fatal)"
-                            );
-                        }
-                        if task_inner.runner.end_dispatch()
-                            && let Err(e) = task_inner.runner.respond_after_tools().await
-                        {
-                            tracing::warn!(
-                                error = %e,
-                                "post-tool response trigger failed (non-fatal)"
                             );
                         }
                     });
@@ -1498,6 +1531,7 @@ impl Inner {
         self.pending_events.lock().unwrap_or_else(|e| e.into_inner()).push_back(
             ServerEvent::ToolConfirmationRequested { call_id: call_id.to_string(), request },
         );
+        self.hold_surfaced.notify_one();
     }
 
     /// Saves a resumed call's answer authored by the runner's agent, which clears its hold.
@@ -1541,7 +1575,7 @@ impl Inner {
             self.connected_calls.lock().unwrap_or_else(|e| e.into_inner()).contains(call_id);
         if known {
             self.runner.send_tool_result(call_id, result.clone()).await?;
-            return self.runner.respond_after_tools().await;
+            return self.runner.request_follow_up().await;
         }
         let rendered = bounded(&result.to_string(), RESUMED_RESULT_MAX_CHARS);
         self.runner
@@ -1998,6 +2032,7 @@ mod session_persistence_tests {
             adk_tools: HashMap::new(),
             request_context: None,
             pending_events: Default::default(),
+            hold_surfaced: Default::default(),
             connected_calls: Default::default(),
             concurrent_dispatch: false,
             #[cfg(feature = "guardrails")]
@@ -2145,6 +2180,7 @@ mod session_persistence_tests {
             adk_tools: HashMap::new(),
             request_context: None,
             pending_events: Default::default(),
+            hold_surfaced: Default::default(),
             connected_calls: Default::default(),
             concurrent_dispatch: false,
             #[cfg(feature = "guardrails")]
@@ -2441,6 +2477,7 @@ mod graceful_degradation_tests {
                     adk_tools: HashMap::new(),
                     request_context: None,
                     pending_events: Default::default(),
+                    hold_surfaced: Default::default(),
                     connected_calls: Default::default(),
                     concurrent_dispatch: false,
                     #[cfg(feature = "guardrails")]
@@ -2499,6 +2536,7 @@ mod graceful_degradation_tests {
             adk_tools: HashMap::new(),
             request_context: None,
             pending_events: Default::default(),
+            hold_surfaced: Default::default(),
             connected_calls: Default::default(),
             concurrent_dispatch: false,
             #[cfg(feature = "guardrails")]

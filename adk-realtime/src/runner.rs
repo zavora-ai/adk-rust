@@ -6,13 +6,14 @@
 use crate::config::{RealtimeConfig, SessionUpdateConfig, ToolDefinition};
 use crate::error::{RealtimeError, Result};
 use crate::events::{ServerEvent, ToolCall, ToolResponse};
+use crate::follow_up::FollowUp;
 use crate::metering::{RealtimePricing, ResponseMeter};
 use crate::model::BoxedModel;
 use crate::session::ContextMutationOutcome;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::RwLock;
 
 /// How long a realtime tool may run before its call is answered with a timeout error.
@@ -238,7 +239,6 @@ pub trait EventHandler: Send + Sync {
         Ok(())
     }
 
-    /// Called on any error.
     /// Called when the provider transport ends and [`RealtimeRunner::run`] is returning.
     ///
     /// The runner does **not** reconnect automatically. Reconnection is deliberate: it
@@ -261,6 +261,7 @@ pub trait EventHandler: Send + Sync {
         Ok(())
     }
 
+    /// Called on any error.
     async fn on_error(&self, _error: &RealtimeError) -> Result<()> {
         Ok(())
     }
@@ -272,6 +273,28 @@ pub struct NoOpEventHandler;
 
 #[async_trait]
 impl EventHandler for NoOpEventHandler {}
+
+/// Whether `error` says the transport is gone. A tool result it could not carry is no failure
+/// of its own: the event stream reports how the session ended.
+pub(crate) fn transport_lost(error: &RealtimeError) -> bool {
+    matches!(
+        error,
+        RealtimeError::ConnectionError(_)
+            | RealtimeError::NotConnected
+            | RealtimeError::SessionClosed
+    )
+}
+
+/// The outcome of a finished dispatch for the run loop.
+fn tool_delivered(finished: Result<()>) -> Result<()> {
+    match finished {
+        Err(error) if transport_lost(&error) => {
+            tracing::warn!(error.kind = error.kind(), "a tool result could not be delivered");
+            Ok(())
+        }
+        finished => finished,
+    }
+}
 
 /// A tool call the run loop still has to dispatch.
 #[derive(Debug, Clone)]
@@ -704,10 +727,10 @@ impl RealtimeRunnerBuilder {
             event_handler: self.event_handler.unwrap_or_else(|| Arc::new(NoOpEventHandler)),
             session: Arc::new(RwLock::new(None)),
             state: Arc::new(RwLock::new(RunnerState::Idle)),
-            pending_tool_response: AtomicBool::new(false),
+            follow_up: parking_lot::Mutex::new(FollowUp::default()),
+            dispatches: AtomicUsize::new(0),
+            dispatch_settled: tokio::sync::Notify::new(),
             tool_permits: Arc::new(tokio::sync::Semaphore::new(max_concurrent_tools)),
-            outstanding_tools: Arc::new(AtomicUsize::new(0)),
-            response_closed_awaiting_tools: Arc::new(AtomicBool::new(false)),
             governance,
             control,
             confirmation: self.confirmation,
@@ -767,17 +790,15 @@ pub struct RealtimeRunner {
     event_handler: Arc<dyn EventHandler>,
     session: Arc<RwLock<Option<Arc<dyn crate::session::RealtimeSession>>>>,
     state: Arc<RwLock<RunnerState>>,
-    /// Set when tool output(s) have been sent for the in-flight response and a
-    /// single follow-up `create_response` is owed once that response finishes.
-    pending_tool_response: AtomicBool,
+    /// Decides when the single response owed after tool results may be requested.
+    follow_up: parking_lot::Mutex<FollowUp>,
+    /// Calls dispatched whose result, and the response it owes, are not both sent.
+    dispatches: AtomicUsize,
+    /// Signalled when a dispatch settles.
+    dispatch_settled: tokio::sync::Notify,
     /// Bounds how many tool handlers run at once, from
     /// [`RunnerConfig::max_concurrent_tools`].
     tool_permits: Arc<tokio::sync::Semaphore>,
-    /// Tool calls dispatched for the current response and not yet finished.
-    outstanding_tools: Arc<AtomicUsize>,
-    /// Set when the dispatching response closed while tool calls were still running, so
-    /// the follow-up `create_response` is owed by whichever tool finishes last.
-    response_closed_awaiting_tools: Arc<AtomicBool>,
     /// Policy, kill switches, and confirmation applied to every dispatched call.
     governance: ToolGovernance,
     /// The runner's own kill switch, also among `governance.config.governance`.
@@ -1162,9 +1183,25 @@ impl RealtimeRunner {
     }
 
     /// Interrupt the current response.
+    ///
+    /// Tools that are running continue, and their results are still sent under their call
+    /// IDs. The runner requests no response for them: the next one the application requests,
+    /// or the provider starts, answers them.
     pub async fn interrupt(&self) -> Result<()> {
         let session = self.session_handle().await?;
+        self.follow_up.lock().interrupted();
         session.interrupt().await
+    }
+
+    /// Why the provider ended the stream, once [`Self::next_event`] has returned
+    /// `None`.
+    ///
+    /// Callers that poll `next_event` never see the runner's `on_disconnect`
+    /// dispatch, so without this a provider that deliberately closed an idle
+    /// session is indistinguishable from a dropped socket — and both get
+    /// recorded as the same generic stream failure.
+    pub async fn disconnect_reason(&self) -> Option<crate::session::DisconnectReason> {
+        self.session_handle().await.ok().and_then(|session| session.disconnect_reason())
     }
 
     /// Get the next raw event from the session.
@@ -1185,18 +1222,19 @@ impl RealtimeRunner {
     ///     }
     /// }
     /// ```
-    /// Why the provider ended the stream, once [`Self::next_event`] has returned
-    /// `None`.
-    ///
-    /// Callers that poll `next_event` never see the runner's `on_disconnect`
-    /// dispatch, so without this a provider that deliberately closed an idle
-    /// session is indistinguishable from a dropped socket — and both get
-    /// recorded as the same generic stream failure.
-    pub async fn disconnect_reason(&self) -> Option<crate::session::DisconnectReason> {
-        self.session_handle().await.ok().and_then(|session| session.disconnect_reason())
+    pub async fn next_event(&self) -> Option<Result<ServerEvent>> {
+        let event = self.read_event().await?;
+        if let Ok(event) = &event
+            && let Err(error) = self.observe_event(event).await
+        {
+            return Some(Err(error));
+        }
+        Some(event)
     }
 
-    pub async fn next_event(&self) -> Option<Result<ServerEvent>> {
+    /// Reads the session's next event without observing it, so a caller may drop the read for
+    /// another branch of a `select!` and lose nothing.
+    pub(crate) async fn read_event(&self) -> Option<Result<ServerEvent>> {
         let session = match self.session_handle().await {
             Ok(session) => session,
             Err(_) => {
@@ -1207,16 +1245,11 @@ impl RealtimeRunner {
 
         // Some sessions might yield inside next_event, but just in case, yield here too
         tokio::task::yield_now().await;
-        let event = session.next_event().await?;
-        if let Ok(event) = &event
-            && let Err(error) = self.observe_event(event).await
-        {
-            return Some(Err(error));
-        }
-        Some(event)
+        session.next_event().await
     }
 
-    /// Meters `event` when it starts or ends a response.
+    /// Follows the conversation's state through `event`, and meters it when it starts or
+    /// ends a response.
     ///
     /// Returns the usage a `ResponseDone` reported, priced with
     /// [`realtime_pricing`](RealtimeRunnerBuilder::realtime_pricing).
@@ -1229,6 +1262,7 @@ impl RealtimeRunner {
         &self,
         event: &ServerEvent,
     ) -> Result<Option<adk_core::UsageMetadata>> {
+        self.follow_up.lock().observe(event);
         let Some(meter) = &self.meter else {
             return Ok(None);
         };
@@ -1254,20 +1288,53 @@ impl RealtimeRunner {
         &self.governance.scope
     }
 
-    /// Counts a tool dispatch the caller runs outside [`run`](Self::run), so the follow-up
-    /// response waits for it; pair with [`end_dispatch`](Self::end_dispatch).
-    #[cfg(feature = "integration")]
-    pub(crate) fn begin_dispatch(&self) {
-        self.outstanding_tools.fetch_add(1, Ordering::AcqRel);
+    /// Runs `dispatch` as one of the runner's tool calls, outside [`run`](Self::run): it waits
+    /// for a permit under [`RunnerConfig::max_concurrent_tools`], and the response owed after
+    /// the results waits for it. Count it with [`tool_started`](Self::tool_started) first.
+    pub(crate) async fn run_dispatch(
+        &self,
+        dispatch: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<()> {
+        // Acquired here and not at admission, so queueing a call never blocks event intake.
+        let permit = Arc::clone(&self.tool_permits).acquire_owned().await;
+        let dispatched = dispatch.await;
+        drop(permit);
+        self.follow_up.lock().tool_finished();
+        let requested = self.request_follow_up().await;
+        self.dispatches.fetch_sub(1, Ordering::AcqRel);
+        self.dispatch_settled.notify_one();
+        dispatched.and(requested)
     }
 
-    /// Marks a dispatch counted by [`begin_dispatch`](Self::begin_dispatch) as finished.
-    /// Returns `true` when the dispatching response closed meanwhile, so the caller owes
-    /// the follow-up response ([`respond_after_tools`](Self::respond_after_tools)).
+    /// Counts a call as dispatched, before its future is first polled.
+    pub(crate) fn tool_started(&self) {
+        self.dispatches.fetch_add(1, Ordering::AcqRel);
+        self.follow_up.lock().tool_started();
+    }
+
+    /// Waits until one more dispatch has settled. Returns `false` at once when none is left.
     #[cfg(feature = "integration")]
-    pub(crate) fn end_dispatch(&self) -> bool {
-        self.outstanding_tools.fetch_sub(1, Ordering::AcqRel) == 1
-            && self.response_closed_awaiting_tools.swap(false, Ordering::AcqRel)
+    pub(crate) async fn dispatch_settled(&self) -> bool {
+        if self.dispatches.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.dispatch_settled.notified().await;
+        true
+    }
+
+    /// Requests the response owed after tool results, unless a tool is running, a response is
+    /// active or the caller is speaking; each of those ends with an event or a result that
+    /// asks again.
+    pub(crate) async fn request_follow_up(&self) -> Result<()> {
+        // Bound first: the guard must not live across the await.
+        let request = self.follow_up.lock().take_request();
+        if request
+            && let Ok(session) = self.session_handle().await
+            && session.is_connected()
+        {
+            session.create_response().await?;
+        }
+        Ok(())
     }
 
     /// Send a tool response to the session.
@@ -1313,7 +1380,8 @@ impl RealtimeRunner {
     /// Used by the integration layer, which runs ADK tools through its own policy pipeline and
     /// then needs the result delivered exactly as `execute_tool_call` would deliver it: the
     /// output is sent now, and the single follow-up `create_response` is deferred until the
-    /// dispatching response closes, so several parallel calls produce one response.
+    /// dispatching response closes, so several parallel calls produce one response. A result
+    /// that arrives after the session ended is dropped.
     ///
     /// # Example
     ///
@@ -1327,13 +1395,30 @@ impl RealtimeRunner {
         }
 
         if let Ok(session) = self.session_handle().await {
+            if !session.is_connected() {
+                tracing::debug!(
+                    call.id = %call_id,
+                    "the session ended before the tool finished; its result is not sent"
+                );
+                return Ok(());
+            }
             session.send_tool_output(ToolResponse { call_id: call_id.to_string(), output }).await?;
-            self.pending_tool_response.store(true, Ordering::Release);
+            self.follow_up.lock().result_sent(call_id);
         }
         Ok(())
     }
 
     /// Run the event loop, processing events until disconnected.
+    ///
+    /// Tools run beside the loop, up to [`RunnerConfig::max_concurrent_tools`] at once, so
+    /// audio, transcripts and interruptions are handled while they run. Every result is sent
+    /// under its call ID, and one response is requested once all of them are in.
+    ///
+    /// | While a tool runs | What happens to it |
+    /// |---|---|
+    /// | The caller speaks | It continues and its result is sent. The provider's answer to the caller covers it, or one response is requested after that answer |
+    /// | [`interrupt`](Self::interrupt) | It continues and its result is sent; the application's next response answers it |
+    /// | The session ends or is [closed](Self::close) | It finishes, within the tool timeout, before `run` returns; its result is not sent |
     pub async fn run(&self) -> Result<()> {
         use futures::stream::{FuturesUnordered, StreamExt};
 
@@ -1354,7 +1439,7 @@ impl RealtimeRunner {
                 tokio::select! {
                     biased;
                     Some(finished) = running_tools.next() => {
-                        let () = finished?;
+                        tool_delivered(finished)?;
                         continue;
                     }
                     event = session.next_event() => event,
@@ -1369,8 +1454,10 @@ impl RealtimeRunner {
                         return Err(error);
                     }
                     if let Some(call) = self.handle_event(event).await? {
-                        self.outstanding_tools.fetch_add(1, Ordering::AcqRel);
-                        running_tools.push(self.run_tool_call(call));
+                        self.tool_started();
+                        running_tools.push(self.run_dispatch(async move {
+                            self.execute_tool_call(&call.call_id, &call.name, &call.arguments).await
+                        }));
                     }
                 }
                 Some(Err(e)) => {
@@ -1386,10 +1473,10 @@ impl RealtimeRunner {
                         // A new session handle was installed concurrently. Continue polling.
                         continue;
                     }
-                    // A real disconnect. Let dispatched tools finish so their output and
-                    // the follow-up response are not dropped mid-flight.
+                    // A real disconnect. Dispatched tools finish rather than being dropped
+                    // mid-flight, where the outcome of their effects would be unknown.
                     while let Some(finished) = running_tools.next().await {
-                        finished?;
+                        tool_delivered(finished)?;
                     }
                     // Surfaced distinctly: `run` returning `Ok(())` alone cannot be told
                     // apart from a graceful `close`.
@@ -1399,27 +1486,6 @@ impl RealtimeRunner {
             }
         }
         Ok(())
-    }
-
-    /// Run one dispatched tool call under the configured concurrency bound.
-    ///
-    /// The permit is acquired inside the future so queueing a call never blocks the event
-    /// loop; the bound applies to execution, not to admission.
-    async fn run_tool_call(&self, call: PendingToolCall) -> Result<()> {
-        let permit = Arc::clone(&self.tool_permits).acquire_owned().await;
-        let result = self.execute_tool_call(&call.call_id, &call.name, &call.arguments).await;
-        drop(permit);
-
-        // The follow-up response is owed once *every* dispatched tool is in and the
-        // dispatching response has closed, whichever happens last. Before tools ran
-        // concurrently, ordering was implicit: `ResponseDone` could not arrive until the
-        // inline await returned. It can now, so the last tool to finish issues it.
-        if self.outstanding_tools.fetch_sub(1, Ordering::AcqRel) == 1
-            && self.response_closed_awaiting_tools.swap(false, Ordering::AcqRel)
-        {
-            self.respond_after_tools().await?;
-        }
-        result
     }
 
     /// Process a single event.
@@ -1712,21 +1778,7 @@ impl RealtimeRunner {
             }
         };
 
-        if self.runner_config.auto_respond_tools {
-            let response = ToolResponse { call_id: call_id.to_string(), output: result };
-
-            if let Ok(session) = self.session_handle().await {
-                // Send the output now, but defer the response trigger: several
-                // parallel tool calls in one response must produce a *single*
-                // `create_response`, issued once the dispatch response finishes
-                // (see `respond_after_tools`). Firing one per output collides
-                // with the still-active response on OpenAI.
-                session.send_tool_output(response).await?;
-                self.pending_tool_response.store(true, Ordering::Release);
-            }
-        }
-
-        Ok(())
+        self.send_tool_result(call_id, result).await
     }
 
     /// The system instruction the next connection will use.
@@ -1769,22 +1821,13 @@ impl RealtimeRunner {
     /// dispatch response is closed and every parallel tool output is in, rather
     /// than once per tool call. Gemini's `create_response` is a no-op, so this is
     /// safely uniform across providers. No-op when nothing is pending.
+    ///
+    /// While a dispatched tool is still running, the last one to finish makes the request.
+    /// While the caller is speaking no request is made: the provider answers the caller with
+    /// the results in the conversation.
     pub async fn respond_after_tools(&self) -> Result<()> {
-        // Tools run concurrently with event intake, so this can be reached before their
-        // output is in. Defer to the last tool to finish rather than firing a response the
-        // model cannot yet answer — or, worse, dropping it because
-        // `pending_tool_response` is not set yet.
-        if self.outstanding_tools.load(Ordering::Acquire) > 0 {
-            self.response_closed_awaiting_tools.store(true, Ordering::Release);
-            return Ok(());
-        }
-
-        if self.pending_tool_response.swap(false, Ordering::AcqRel)
-            && let Ok(session) = self.session_handle().await
-        {
-            session.create_response().await?;
-        }
-        Ok(())
+        self.follow_up.lock().response_done();
+        self.request_follow_up().await
     }
 
     /// Close the session.
@@ -2748,7 +2791,7 @@ mod runner_tests {
 
         // `ResponseDone` arrives while the tool is still running — impossible before
         // dispatch was concurrent, and the case that would silently drop the follow-up
-        // response, since `pending_tool_response` is only set once output is sent.
+        // response, since a response is only owed once output is sent.
         let scripted = Arc::new(ScriptedSession::new(
             Arc::clone(&counts),
             vec![function_call("c1", "slow"), response_done(), audio_delta()],

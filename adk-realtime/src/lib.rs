@@ -111,6 +111,7 @@ pub mod audio;
 pub mod config;
 pub mod error;
 pub mod events;
+mod follow_up;
 pub mod model;
 pub mod runner;
 pub mod session;

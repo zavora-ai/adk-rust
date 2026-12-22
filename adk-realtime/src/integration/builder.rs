@@ -126,7 +126,7 @@ impl IntegratedRealtimeRunnerBuilder {
             #[cfg(feature = "guardrails")]
             output_guardrails: None,
             pricing: None,
-            concurrent_tool_dispatch: false,
+            concurrent_tool_dispatch: true,
             agent_name: crate::runner::DEFAULT_REALTIME_AGENT_NAME.to_string(),
         }
     }
@@ -456,12 +456,17 @@ impl IntegratedRealtimeRunnerBuilder {
         self
     }
 
-    /// Runs each tool dispatch on its own task, so
-    /// [`next_event`](super::IntegratedRealtimeRunner::next_event) keeps reading provider
-    /// events — the user's transcript included — while a tool runs or waits for a
-    /// confirmation handler. The follow-up response is sent once the dispatching response
-    /// has closed and every tool is in, as [`RealtimeRunner::run`] does. Off by default:
-    /// `next_event` then dispatches inline and returns after the result is sent.
+    /// Whether each tool dispatch runs on its own task, up to
+    /// [`RunnerConfig::max_concurrent_tools`] at once. On by default:
+    /// [`next_event`](super::IntegratedRealtimeRunner::next_event) keeps returning provider
+    /// events — audio, the user's transcript and interruptions included — while a tool runs or
+    /// waits for a confirmation handler. The follow-up response is requested once the
+    /// dispatching response has closed and every tool is in, as [`RealtimeRunner::run`] does.
+    ///
+    /// Pass `false` to dispatch inline: `next_event` then returns a call only after its result
+    /// is sent, and nothing else is read from the provider until then.
+    ///
+    /// [`RealtimeRunner::run`]: crate::runner::RealtimeRunner::run
     pub fn concurrent_tool_dispatch(mut self, concurrent: bool) -> Self {
         self.concurrent_tool_dispatch = concurrent;
         self
@@ -620,6 +625,7 @@ impl IntegratedRealtimeRunnerBuilder {
                 adk_tools: adk_tools_by_name,
                 request_context: self.request_context,
                 pending_events: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                hold_surfaced: tokio::sync::Notify::new(),
                 connected_calls: std::sync::Mutex::new(std::collections::HashSet::new()),
                 concurrent_dispatch: self.concurrent_tool_dispatch,
                 #[cfg(feature = "guardrails")]

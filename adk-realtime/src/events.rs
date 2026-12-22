@@ -257,7 +257,9 @@ pub enum ServerEvent {
     },
 
     /// Conversation item was created.
-    #[serde(rename = "conversation.item.created")]
+    ///
+    /// OpenAI's GA API names the event `conversation.item.added`.
+    #[serde(rename = "conversation.item.created", alias = "conversation.item.added")]
     ItemCreated {
         /// Unique event ID.
         event_id: String,
