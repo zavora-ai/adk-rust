@@ -704,6 +704,88 @@ async fn a_drop_during_a_tool_is_reported_as_a_disconnect() {
     assert_eq!(provider.wire(), Vec::<String>::new());
 }
 
+/// Counts how many of its calls run at once.
+#[derive(Clone, Default)]
+struct Crowd {
+    /// Those running now, and the most there were.
+    running: Arc<Mutex<(usize, usize)>>,
+}
+
+impl Crowd {
+    async fn call(&self) -> Value {
+        {
+            let mut running = self.running.lock();
+            running.0 += 1;
+            running.1 = running.1.max(running.0);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        self.running.lock().0 -= 1;
+        json!({})
+    }
+
+    fn most(&self) -> usize {
+        self.running.lock().1
+    }
+}
+
+#[async_trait]
+impl Tool for Crowd {
+    fn name(&self) -> &str {
+        "crowd"
+    }
+    fn description(&self) -> &str {
+        "counts itself"
+    }
+    async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> adk_core::Result<Value> {
+        Ok(self.call().await)
+    }
+}
+
+#[async_trait]
+impl ToolHandler for Crowd {
+    async fn execute(&self, _call: &ToolCall) -> RtResult<Value> {
+        Ok(self.call().await)
+    }
+}
+
+/// One call delivered twice, beside another one.
+fn redelivered() -> [ServerEvent; 3] {
+    [call("c1", "crowd"), call("c1", "crowd"), call("c2", "crowd")]
+}
+
+/// A call the provider delivers again while its tool runs waits for that run, so the action
+/// ledger can answer it. Another call runs beside it.
+#[tokio::test]
+async fn a_redelivered_call_waits_for_the_first_on_the_agent() {
+    let provider = Provider::new(vec![redelivered().into(), vec![said("done")]]);
+    let crowd = Crowd::default();
+    let agent = RealtimeAgent::builder("voice")
+        .model(Arc::new(ProviderModel(provider.clone())))
+        .tool(Arc::new(crowd.clone()))
+        .build()
+        .unwrap();
+    let events = within("the run", agent_events(agent).await.collect::<Vec<_>>()).await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+    assert_eq!(crowd.most(), 2, "c1 and c2, but never c1 twice");
+}
+
+#[tokio::test]
+async fn a_redelivered_call_waits_for_the_first_on_the_runner() {
+    let provider = Provider::new(vec![vec![said("done")]]);
+    let crowd = Crowd::default();
+    let runner = RealtimeRunner::builder()
+        .model(Arc::new(ProviderModel(provider.clone())))
+        .tool(ToolDefinition::new("crowd"), crowd.clone())
+        .build()
+        .unwrap();
+    runner.connect().await.unwrap();
+    provider.emit(created());
+    redelivered().into_iter().for_each(|event| provider.emit(event));
+    provider.emit(done());
+    within("the run", runner.run()).await.unwrap();
+    assert_eq!(crowd.most(), 2, "c1 and c2, but never c1 twice");
+}
+
 #[cfg(feature = "integration")]
 mod integrated {
     use super::*;
@@ -752,41 +834,12 @@ mod integrated {
         assert_eq!(provider.wire(), ["output:c1", "response.create"]);
     }
 
-    /// Counts how many of its calls run at once.
-    struct Crowd {
-        running: Arc<Mutex<(usize, usize)>>,
-    }
-
-    #[async_trait]
-    impl Tool for Crowd {
-        fn name(&self) -> &str {
-            "crowd"
-        }
-        fn description(&self) -> &str {
-            "counts itself"
-        }
-        async fn execute(
-            &self,
-            _ctx: Arc<dyn ToolContext>,
-            _args: Value,
-        ) -> adk_core::Result<Value> {
-            {
-                let mut running = self.running.lock();
-                running.0 += 1;
-                running.1 = running.1.max(running.0);
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            self.running.lock().0 -= 1;
-            Ok(json!({}))
-        }
-    }
-
     /// `max_concurrent_tools` bounds the integrated runner's dispatches too.
     #[tokio::test]
     async fn dispatches_respect_the_configured_bound() {
         let provider = Provider::new(vec![vec![said("done")]]);
-        let running = Arc::new(Mutex::new((0, 0)));
-        let runner = runner(&provider, vec![Arc::new(Crowd { running: running.clone() })], |b| {
+        let crowd = Crowd::default();
+        let runner = runner(&provider, vec![Arc::new(crowd.clone())], |b| {
             b.runner_config(RunnerConfig { max_concurrent_tools: 2, ..Default::default() })
         })
         .await;
@@ -796,9 +849,21 @@ mod integrated {
         }
         provider.emit(done());
         within("the calls", async { while runner.next_event().await.is_some() {} }).await;
-        assert_eq!(running.lock().1, 2);
+        assert_eq!(crowd.most(), 2);
         assert_eq!(provider.outputs.lock().len(), 6);
         assert_eq!(provider.responses_requested(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_redelivered_call_waits_for_the_first() {
+        let provider = Provider::new(vec![vec![said("done")]]);
+        let crowd = Crowd::default();
+        let runner = runner(&provider, vec![Arc::new(crowd.clone())], |builder| builder).await;
+        provider.emit(created());
+        redelivered().into_iter().for_each(|event| provider.emit(event));
+        provider.emit(done());
+        within("the calls", async { while runner.next_event().await.is_some() {} }).await;
+        assert_eq!(crowd.most(), 2, "c1 and c2, but never c1 twice");
     }
 
     /// The stream ends only once the tools it dispatched are in, so an application that stops

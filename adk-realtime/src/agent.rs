@@ -52,6 +52,7 @@
 //! runner.run(session, user_content).await?;
 //! ```
 
+use crate::admission::Admission;
 use crate::config::{RealtimeConfig, ToolDefinition, VadConfig, VadMode};
 use crate::events::{ServerEvent, ToolResponse};
 use crate::follow_up::{FollowUp, refuses_a_second_response};
@@ -845,7 +846,7 @@ impl Agent for RealtimeAgent {
         let before_tool_callbacks = self.before_tool_callbacks.clone();
         let after_tool_callbacks = self.after_tool_callbacks.clone();
         let tool_results = self.tool_results.clone();
-        let tool_permits = tokio::sync::Semaphore::new(self.max_concurrent_tools);
+        let admission = Admission::new(self.max_concurrent_tools);
         #[cfg(feature = "guardrails")]
         let output_guardrails = self.output_guardrails.clone();
         let pricing = self.pricing;
@@ -1571,7 +1572,7 @@ impl Agent for RealtimeAgent {
                                 running_tools.push(run_call(
                                     &ctx,
                                     resolved_tools.iter().find(|t| t.name() == name),
-                                    &tool_permits,
+                                    &admission,
                                     &hooks,
                                     call_id,
                                     name,
@@ -1929,12 +1930,12 @@ struct FinishedCall {
     outcome: Result<ToolDispatch>,
 }
 
-/// Runs one call beside the event loop, once `permits` admits it. A call to a name no tool
+/// Runs one call beside the event loop, once `admission` lets it. A call to a name no tool
 /// has is answered as not found.
 async fn run_call(
     ctx: &Arc<dyn InvocationContext>,
     tool: Option<&Arc<dyn Tool>>,
-    permits: &tokio::sync::Semaphore,
+    admission: &Admission,
     hooks: &DispatchHooks<'_>,
     call_id: String,
     name: String,
@@ -1942,8 +1943,7 @@ async fn run_call(
 ) -> FinishedCall {
     let outcome = match tool {
         Some(tool) => {
-            // Never closed, so acquiring fails only if it were.
-            let _permit = permits.acquire().await.ok();
+            let _admitted = admission.admit(&call_id).await;
             dispatch_tool(ctx, tool, &call_id, &arguments, hooks, None).await
         }
         None => Ok(ToolDispatch::answer(

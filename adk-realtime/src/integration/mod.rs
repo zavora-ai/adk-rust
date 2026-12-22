@@ -748,7 +748,9 @@ impl IntegratedRealtimeRunner {
                     task_inner.runner.tool_started();
                     tokio::spawn(async move {
                         let dispatch = task_inner.dispatch_with_policy(&call_id, &name, &arguments);
-                        if let Err(e) = task_inner.runner.run_dispatch(dispatch).await {
+                        if let Err(e) =
+                            task_inner.runner.run_dispatch(call_id.clone(), dispatch).await
+                        {
                             tracing::warn!(
                                 tool = %name,
                                 call_id = %call_id,

@@ -3,6 +3,7 @@
 //! This module provides the bridge between realtime audio sessions and
 //! the ADK agent framework, handling tool execution and event routing.
 
+use crate::admission::Admission;
 use crate::config::{RealtimeConfig, SessionUpdateConfig, ToolDefinition};
 use crate::error::{RealtimeError, Result};
 use crate::events::{ServerEvent, ToolCall, ToolResponse};
@@ -742,7 +743,7 @@ impl RealtimeRunnerBuilder {
             playback,
             dispatches: AtomicUsize::new(0),
             dispatch_settled: tokio::sync::Notify::new(),
-            tool_permits: Arc::new(tokio::sync::Semaphore::new(max_concurrent_tools)),
+            admission: Admission::new(max_concurrent_tools),
             governance,
             control,
             confirmation: self.confirmation,
@@ -816,8 +817,8 @@ pub struct RealtimeRunner {
     /// Signalled when a dispatch settles.
     dispatch_settled: tokio::sync::Notify,
     /// Bounds how many tool handlers run at once, from
-    /// [`RunnerConfig::max_concurrent_tools`].
-    tool_permits: Arc<tokio::sync::Semaphore>,
+    /// [`RunnerConfig::max_concurrent_tools`], and orders repeated deliveries of a call.
+    admission: Admission,
     /// Policy, kill switches, and confirmation applied to every dispatched call.
     governance: ToolGovernance,
     /// The runner's own kill switch, also among `governance.config.governance`.
@@ -1459,17 +1460,19 @@ impl RealtimeRunner {
         &self.governance.scope
     }
 
-    /// Runs `dispatch` as one of the runner's tool calls, outside [`run`](Self::run): it waits
-    /// for a permit under [`RunnerConfig::max_concurrent_tools`], and the response owed after
-    /// the results waits for it. Count it with [`tool_started`](Self::tool_started) first.
+    /// Runs `dispatch` as the runner's call `call_id`: it waits for an earlier delivery of the
+    /// same call and for a place under [`RunnerConfig::max_concurrent_tools`], and the
+    /// response owed after the results waits for it. Count it with
+    /// [`tool_started`](Self::tool_started) first.
     pub(crate) async fn run_dispatch(
         &self,
+        call_id: String,
         dispatch: impl std::future::Future<Output = Result<()>>,
     ) -> Result<()> {
-        // Acquired here and not at admission, so queueing a call never blocks event intake.
-        let permit = Arc::clone(&self.tool_permits).acquire_owned().await;
+        // Waited for here and not by the caller, so queueing a call never blocks event intake.
+        let admitted = self.admission.admit(&call_id).await;
         let dispatched = dispatch.await;
-        drop(permit);
+        drop(admitted);
         self.follow_up.lock().tool_finished();
         let requested = self.request_follow_up().await;
         self.dispatches.fetch_sub(1, Ordering::AcqRel);
@@ -1635,7 +1638,7 @@ impl RealtimeRunner {
                     }
                     if let Some(call) = self.handle_event(event).await? {
                         self.tool_started();
-                        running_tools.push(self.run_dispatch(async move {
+                        running_tools.push(self.run_dispatch(call.call_id.clone(), async move {
                             self.execute_tool_call(&call.call_id, &call.name, &call.arguments).await
                         }));
                     }

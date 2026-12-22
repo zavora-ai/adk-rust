@@ -5,10 +5,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use adk_audio::pipeline::presets::ivr_pipeline;
 use adk_audio::{
     AudioFrame, AudioPipelineBuilder, AudioProcessor, AudioResult, FxChain, PipelineHandle,
     PipelineInput, PipelineOutput, SpeechSegment, SttOptions, SttProvider, Transcript, TtsProvider,
-    TtsRequest, VadProcessor, Voice, ivr_pipeline,
+    TtsRequest, VadProcessor, Voice,
 };
 use adk_core::identity::{SessionId, UserId};
 use adk_core::{AdkError, Agent, Content, Event, EventStream, InvocationContext, Part};

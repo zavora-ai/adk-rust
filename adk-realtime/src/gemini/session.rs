@@ -2932,20 +2932,28 @@ mod tests {
         let (results, saved) = run_agent(agent).await;
 
         assert!(results.iter().all(std::result::Result::is_ok), "{results:?}");
-        let audio: Vec<u8> = saved
-            .iter()
-            .filter(|event| event.author == "voice")
-            .filter_map(|event| event.llm_response.content.as_ref())
-            .flat_map(|content| &content.parts)
-            .filter_map(|part| match part {
-                Part::InlineData { mime_type, data, .. } if mime_type == "audio/pcm" => {
-                    Some(data.clone())
-                }
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        assert_eq!(audio, vec![0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0]);
+        let audio = |events: &[adk_core::Event], kind: &str| -> Vec<Vec<u8>> {
+            events
+                .iter()
+                .filter(|event| event.author == "voice")
+                .filter_map(|event| event.llm_response.content.as_ref())
+                .flat_map(|content| &content.parts)
+                .filter_map(|part| match part {
+                    Part::InlineData { mime_type, data, .. } if mime_type == kind => {
+                        Some(data.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let yielded: Vec<_> = results.into_iter().map(std::result::Result::unwrap).collect();
+        let samples = [0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0];
+        assert_eq!(audio(&yielded, "audio/pcm").concat(), samples);
+        // The session keeps the reply once, as a WAV, and none of its chunks.
+        assert_eq!(audio(&saved, "audio/pcm"), Vec::<Vec<u8>>::new());
+        let stored = audio(&saved, "audio/wav");
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].ends_with(&samples), "{stored:?}");
     }
 
     /// A setup Gemini Live refuses closes the socket with 1007; the run ends with that error

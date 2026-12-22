@@ -107,6 +107,7 @@
 
 #![allow(clippy::result_large_err)]
 
+mod admission;
 pub mod agent;
 pub mod audio;
 pub mod config;
