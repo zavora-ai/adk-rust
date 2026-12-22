@@ -154,6 +154,7 @@ push subscription, a passkey, the claim that sends one wake-up once across repli
 |---|---|
 | `put_attachment` | Keeps an attachment, replacing the one with its holder, kind and key |
 | `put_attachment_if_absent` | Keeps it unless one exists; of concurrent puts from any replica, exactly one writes |
+| `put_attachment_if_present` | Replaces the one with its holder, kind and key, and writes nothing when there is none, so a removed attachment stays removed |
 | `attachments(holder, kind)` | The holder's attachments of a kind, in key order |
 | `remove_attachment(holder, kind, key)` | Removes one |
 | `remove_attachments(holder)` | Removes every attachment of a holder |

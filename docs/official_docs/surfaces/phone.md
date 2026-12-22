@@ -157,12 +157,12 @@ credential a browser or a client signs in to the home with is not enough:
 | Every passkey is lost | Remove them in the home, then set one up as the first. A terminal code is enough on its own, so a lost passkey locks nobody out |
 
 Removing a passkey asks for no confirmation: it takes away a way to approve and adds none, and
-with none left the next one needs a code as the first did. Setting one up writes
-`surface.phone.passkey` with `outcome: added`, the credential's id and `presence`: `pairedLocal`
-for a terminal's code, with `codeOwner` naming who ran the command, or `confirmed` for a phone
-the person confirmed in the home. Removing one writes `outcome: removed`, and confirming a
-phone's code writes `surface.phone.pairing`. Each is recorded first: a change that cannot be
-recorded is not made.
+with none left the next one needs a code as the first did. A removed passkey stays removed, and
+confirms nothing. Setting one up writes `surface.phone.passkey` with `outcome: added`, the
+credential's id and `presence`: `pairedLocal` for a terminal's code, with `codeOwner` naming who
+ran the command, or `confirmed` for a phone the person confirmed in the home. Removing one
+writes `outcome: removed`, and confirming a phone's code writes `surface.phone.pairing`. Each is
+recorded first: a change that cannot be recorded is not made.
 
 A phone paired before 3.1 keeps the passkey it has.
 
