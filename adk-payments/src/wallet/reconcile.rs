@@ -44,7 +44,7 @@ pub enum Discrepancy {
         /// The source's net amount.
         statement_amount: i128,
     },
-    /// A failed payment whose debit the provider did not return.
+    /// A failed payment whose debit the provider has not returned.
     OutstandingDebit {
         /// The wallet's payment id.
         payment_id: String,

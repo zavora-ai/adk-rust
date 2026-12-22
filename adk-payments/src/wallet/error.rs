@@ -24,7 +24,8 @@ pub const WALLET_OWNER_DECISION_REQUIRED_CODE: &str = "wallet.owner_decision_req
 pub const WALLET_NOT_HELD_CODE: &str = "wallet.not_held";
 /// No payment has this id in the wallet.
 pub const WALLET_PAYMENT_NOT_FOUND_CODE: &str = "wallet.payment_not_found";
-/// The payment with this key is already executing in another call.
+/// The payment asked for is being made in another call: with this key, or with another key to
+/// the same payee for the same amount. A second one can be asked for once it settles.
 pub const WALLET_PAYMENT_IN_PROGRESS_CODE: &str = "wallet.payment_in_progress";
 /// The owner refused the payment asked for with this key.
 pub const WALLET_PAYMENT_REJECTED_CODE: &str = "wallet.payment_rejected";
@@ -32,6 +33,10 @@ pub const WALLET_PAYMENT_REJECTED_CODE: &str = "wallet.payment_rejected";
 /// payment as [`PaymentState::Uncertain`](super::PaymentState::Uncertain) whatever the
 /// error's category.
 pub const WALLET_OUTCOME_UNKNOWN_CODE: &str = "wallet.outcome_unknown";
+/// A rail or provider that failed before it sent anything says so with this code. The wallet
+/// records the payment as [`PaymentState::Failed`](super::PaymentState::Failed) whatever the
+/// error's category.
+pub const WALLET_NOT_SENT_CODE: &str = "wallet.not_sent";
 /// The payment asked for may already have been made: with this key, or with another key to the
 /// same payee for the same amount. It must be settled before it is paid again.
 pub const WALLET_PAYMENT_UNCERTAIN_CODE: &str = "wallet.payment_uncertain";
@@ -66,15 +71,30 @@ pub(crate) fn refused(code: &'static str, message: impl Into<String>) -> AdkErro
         .with_details(details)
 }
 
-/// Whether `error`, from a rail or provider asked to move money, leaves open that it did: no
-/// answer came, or none the adapter could read. A refusal and a payee that is down moved
-/// nothing.
+/// Whether `error`, from a rail or provider asked to move money, leaves open that it did. Only
+/// an answer that refuses the payment, or [`WALLET_NOT_SENT_CODE`], says that nothing moved: a
+/// connection lost after the request was sent looks like a payee that is down.
 pub(crate) fn outcome_unknown(error: &AdkError) -> bool {
-    error.code == WALLET_OUTCOME_UNKNOWN_CODE
-        || matches!(
-            error.category,
-            ErrorCategory::Timeout | ErrorCategory::Cancelled | ErrorCategory::Internal
-        )
+    match error.code {
+        WALLET_OUTCOME_UNKNOWN_CODE => return true,
+        WALLET_NOT_SENT_CODE => return false,
+        _ => {}
+    }
+    match error.category {
+        ErrorCategory::Timeout
+        | ErrorCategory::Unavailable
+        | ErrorCategory::Cancelled
+        | ErrorCategory::Internal
+        // A payment refused as a duplicate was made before.
+        | ErrorCategory::Conflict => true,
+        ErrorCategory::InvalidInput
+        | ErrorCategory::Unauthorized
+        | ErrorCategory::Forbidden
+        | ErrorCategory::NotFound
+        | ErrorCategory::RateLimited
+        | ErrorCategory::Unsupported
+        | ErrorCategory::ResourceExhausted => false,
+    }
 }
 
 /// A malformed request or policy.
