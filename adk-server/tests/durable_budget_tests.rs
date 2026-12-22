@@ -2,10 +2,13 @@
 //! another worker recovers after a crash, continues from what it has already used.
 //!
 //! Each limit is driven past a park, and a run already at its limit stops with the
-//! `budget.*` outcome without another model call.
+//! `budget.*` outcome without another model call. One test kills its worker processes with
+//! `SIGKILL`.
 
 #![cfg(feature = "background")]
 
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,7 +23,10 @@ use adk_core::{
 };
 use adk_runner::Runner;
 use adk_server::background::{DurableWorker, DurableWorkerConfig, WorkerHandle};
-use adk_session::{InMemorySessionService, SessionService, SqliteSessionService};
+use adk_session::{
+    InMemorySessionService, SessionService, SqliteActionLedger, SqliteRunStore,
+    SqliteSessionService,
+};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
@@ -45,28 +51,32 @@ impl Llm for Restless {
 
     async fn generate_content(&self, _req: LlmRequest, _stream: bool) -> Result<LlmResponseStream> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-        let content = Content {
-            role: "model".to_string(),
-            parts: vec![Part::FunctionCall {
-                name: "act".to_string(),
-                args: json!({ "step": call }),
-                id: Some(format!("call-{call}")),
-                thought_signature: None,
-            }],
-        };
-        let response = LlmResponse {
-            content: Some(content),
-            turn_complete: true,
-            usage_metadata: Some(UsageMetadata {
-                prompt_token_count: 60,
-                candidates_token_count: 40,
-                total_token_count: TOKENS_PER_CALL as i32,
-                cost: Some(COST_PER_CALL as f64 / 1_000_000.0),
-                ..Default::default()
-            }),
+        Ok(Box::pin(futures::stream::iter([Ok(asks_to_act(call))])))
+    }
+}
+
+/// The answer to model call number `call`: a call of `act` with an argument of its own.
+fn asks_to_act(call: u64) -> LlmResponse {
+    let content = Content {
+        role: "model".to_string(),
+        parts: vec![Part::FunctionCall {
+            name: "act".to_string(),
+            args: json!({ "step": call }),
+            id: Some(format!("call-{call}")),
+            thought_signature: None,
+        }],
+    };
+    LlmResponse {
+        content: Some(content),
+        turn_complete: true,
+        usage_metadata: Some(UsageMetadata {
+            prompt_token_count: 60,
+            candidates_token_count: 40,
+            total_token_count: TOKENS_PER_CALL as i32,
+            cost: Some(COST_PER_CALL as f64 / 1_000_000.0),
             ..Default::default()
-        };
-        Ok(Box::pin(futures::stream::iter([Ok(response)])))
+        }),
+        ..Default::default()
     }
 }
 
@@ -484,4 +494,174 @@ async fn a_restarted_process_reads_the_spend_from_its_session_store() {
         parked = Some(run);
     }
     panic!("four processes made {} model calls", world.model_calls());
+}
+
+const KILL_DIR: &str = "ADK_BUDGET_KILL_DIR";
+const KILL_STALL_AT: &str = "ADK_BUDGET_KILL_STALL_AT";
+const KILL_LIMIT: u64 = 5;
+
+/// What the run's processes did, one line each, on disk before the next step begins.
+struct Journal(PathBuf);
+
+impl Journal {
+    fn of(dir: &Path) -> Self {
+        Self(dir.join("journal.log"))
+    }
+
+    fn write(&self, line: &str) {
+        let mut file = std::fs::File::options().create(true).append(true).open(&self.0).unwrap();
+        writeln!(file, "{line}").unwrap();
+        file.sync_all().unwrap();
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(&self.0).unwrap_or_default();
+        text.lines().map(str::to_string).collect()
+    }
+
+    fn model_calls(&self) -> u64 {
+        self.lines().iter().filter(|line| line.starts_with("model")).count() as u64
+    }
+}
+
+/// [`Restless`], numbering its calls across the processes that share its journal.
+struct JournaledModel(Journal);
+
+#[async_trait]
+impl Llm for JournaledModel {
+    fn name(&self) -> &str {
+        "restless"
+    }
+
+    async fn generate_content(&self, _req: LlmRequest, _stream: bool) -> Result<LlmResponseStream> {
+        let call = self.0.model_calls() + 1;
+        self.0.write(&format!("model {call}"));
+        Ok(Box::pin(futures::stream::iter([Ok(asks_to_act(call))])))
+    }
+}
+
+/// Journals each call as it starts; the call of step `stall_at` never returns.
+struct JournaledAct {
+    journal: Journal,
+    stall_at: u64,
+}
+
+#[async_trait]
+impl Tool for JournaledAct {
+    fn name(&self) -> &str {
+        "act"
+    }
+
+    fn description(&self) -> &str {
+        "acts once"
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::NonIdempotent
+    }
+
+    async fn execute(&self, _ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value> {
+        let step = args["step"].as_u64().unwrap_or_default();
+        self.journal.write(&format!("act {step}"));
+        if step == self.stall_at {
+            // The parent kills this process here.
+            std::future::pending::<()>().await;
+        }
+        Ok(json!({ "status": "acted" }))
+    }
+}
+
+async fn run_store(dir: &Path) -> Arc<dyn DurableRunStore> {
+    let store = SqliteRunStore::new(&database(dir, "runs")).await.unwrap();
+    store.migrate().await.unwrap();
+    Arc::new(store)
+}
+
+fn database(dir: &Path, name: &str) -> String {
+    format!("sqlite://{}?mode=rwc", dir.join(format!("{name}.db")).display())
+}
+
+/// Serves the run in `ADK_BUDGET_KILL_DIR` from its database files until the run ends.
+#[tokio::test]
+#[ignore = "the worker process of a_killed_worker_process_does_not_reset_the_budget; does nothing alone"]
+async fn worker_process() {
+    let Ok(dir) = std::env::var(KILL_DIR) else { return };
+    let dir = PathBuf::from(dir);
+    let stall_at = std::env::var(KILL_STALL_AT).unwrap().parse().unwrap();
+    let sessions = SqliteSessionService::new(&database(&dir, "sessions")).await.unwrap();
+    sessions.migrate().await.unwrap();
+    let ledger = SqliteActionLedger::new(&database(&dir, "ledger")).await.unwrap();
+    ledger.migrate().await.unwrap();
+    let agent = LlmAgentBuilder::new("ops")
+        .model(Arc::new(JournaledModel(Journal::of(&dir))))
+        .tool(Arc::new(JournaledAct { journal: Journal::of(&dir), stall_at }))
+        .build()
+        .unwrap();
+    let runner = Runner::builder()
+        .app_name("ops")
+        .agent(Arc::new(agent) as Arc<dyn Agent>)
+        .session_service(Arc::new(sessions) as Arc<dyn SessionService>)
+        .action_ledger(Arc::new(ledger) as Arc<dyn adk_core::ActionLedger>)
+        .budget(RunBudget::new().max_model_calls(KILL_LIMIT))
+        .build()
+        .unwrap();
+    let runs = run_store(&dir).await;
+    let worker = DurableWorker::new(Arc::clone(&runs))
+        .with_agent("ops", Arc::new(runner))
+        .with_config(
+            DurableWorkerConfig::default()
+                .with_worker_id(format!("process-{}", std::process::id()))
+                .with_lease_ttl(Duration::from_secs(1))
+                .with_poll_interval(Duration::from_millis(20)),
+        )
+        .spawn();
+    while !runs.list(Default::default()).await.unwrap().iter().all(|run| run.state.is_terminal()) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    worker.shutdown().await;
+}
+
+/// Starts this test binary as a worker process over `dir`.
+fn start_worker_process(dir: &Path, stall_at: u64) -> tokio::process::Child {
+    tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["worker_process", "--exact", "--ignored", "--nocapture"])
+        .env(KILL_DIR, dir)
+        .env(KILL_STALL_AT, stall_at.to_string())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+/// Two worker processes die by `SIGKILL` while a tool runs, with no chance to write anything
+/// down, and a third finishes the run within what the first two left of its limit.
+#[tokio::test]
+async fn a_killed_worker_process_does_not_reset_the_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = run_store(dir.path()).await;
+    let run = NewRun::new("default", "ops", "ana", "ops", json!("go")).with_session_id("s-1");
+    let run = runs.enqueue(run).await.unwrap().record().cloned().unwrap();
+    let journal = Journal::of(dir.path());
+    let patience = Duration::from_secs(60);
+
+    for stall_at in [2, 4] {
+        let mut process = start_worker_process(dir.path(), stall_at);
+        let stalled = format!("act {stall_at}");
+        let started = tokio::time::Instant::now();
+        while !journal.lines().contains(&stalled) {
+            assert!(started.elapsed() < patience, "no '{stalled}' in {:?}", journal.lines());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        process.kill().await.unwrap();
+        let killed = runs.get(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(killed.state, RunState::Running, "no outcome written: {killed:?}");
+    }
+    let mut process = start_worker_process(dir.path(), u64::MAX);
+    let status = tokio::time::timeout(patience, process.wait()).await.unwrap().unwrap();
+    assert!(status.success(), "{status}");
+
+    assert_eq!(journal.model_calls(), KILL_LIMIT, "{:?}", journal.lines());
+    let ended = runs.get(&run.run_id).await.unwrap().unwrap();
+    assert_eq!((ended.state, ended.attempt), (RunState::Failed, 3), "{ended:?}");
+    assert!(ended.error.as_deref().unwrap_or_default().contains("5 of 5 model calls used"));
 }
