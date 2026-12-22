@@ -7,7 +7,7 @@ use std::time::Duration;
 use adk_realtime::audio::{AudioChunk, AudioFormat};
 use adk_realtime::config::VadConfig;
 use adk_realtime::events::{ClientEvent, ToolResponse};
-use adk_realtime::session::BoxedSession;
+use adk_realtime::session::{BoxedSession, ContextMutationOutcome};
 use adk_realtime::{
     RealtimeConfig, RealtimeModel, RealtimeRunner, RealtimeSession, Result as RtResult, ServerEvent,
 };
@@ -80,6 +80,9 @@ impl RealtimeSession for Provider {
     }
     async fn close(&self) -> RtResult<()> {
         Ok(())
+    }
+    async fn mutate_context(&self, _config: RealtimeConfig) -> RtResult<ContextMutationOutcome> {
+        Ok(ContextMutationOutcome::Applied)
     }
 }
 

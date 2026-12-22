@@ -209,6 +209,9 @@ own with `runner.report_playback(item_id, played)`.
 Gemini Live has no such message: its history keeps all it had sent the client before the
 interruption, heard or not.
 
+The LiveKit bridge does not cut a reply short: `LiveKitEventHandler` waits for the room to play
+the speech it was given, so the runner reaches the interruption after it.
+
 ### Text input
 
 For **text input** (a chat box), there's no VAD trigger, so you must call
