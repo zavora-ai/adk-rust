@@ -123,7 +123,7 @@ pub fn to_llm_response(interaction: &Interaction) -> LlmResponse {
             Step::FunctionCall { id, name, arguments, signature } => {
                 parts.push(Part::FunctionCall {
                     name: name.clone(),
-                    args: arguments.clone(),
+                    args: tool_call_arguments("gemini", name, Some(arguments)),
                     id: Some(id.clone()),
                     thought_signature: signature.clone(),
                 });
@@ -1101,8 +1101,8 @@ fn complete_chunk(interaction: Interaction, acc: &mut SseAccumulator) -> LlmResp
 ///
 /// Calls are flushed in step-index order so the produced parts are deterministic. The
 /// concatenated `arguments_delta` fragments are parsed into a [`Value`]; with no fragments,
-/// the arguments the `step.start` carried are used, and an empty or unparseable string falls
-/// back to an empty object so the tool loop always receives a structured arguments value.
+/// the arguments the `step.start` carried are used. Arguments that are not a JSON object mark
+/// the call instead of running it with substituted ones ([`adk_core::invalid_tool_arguments`]).
 fn flush_function_calls(acc: &mut SseAccumulator) -> Vec<Part> {
     let mut entries: Vec<(i64, FunctionCallBuilder)> = acc.function_calls.drain().collect();
     entries.sort_by_key(|(index, _)| *index);
@@ -1111,26 +1111,13 @@ fn flush_function_calls(acc: &mut SseAccumulator) -> Vec<Part> {
         .filter_map(|(_, call)| {
             let name = call.name?;
             let args = if call.arguments.trim().is_empty() {
-                call.start_arguments
-                    .filter(Value::is_object)
-                    .unwrap_or_else(|| Value::Object(serde_json::Map::new()))
+                tool_call_arguments("gemini", &name, call.start_arguments.as_ref())
             } else {
-                parse_arguments(&call.arguments)
+                streamed_tool_arguments("gemini", &name, &call.arguments)
             };
             Some(Part::FunctionCall { name, args, id: call.id, thought_signature: call.signature })
         })
         .collect()
-}
-
-/// Parses an accumulated function-call arguments string into a [`Value`].
-///
-/// Returns an empty JSON object when the string is empty or fails to parse, so
-/// the tool loop always receives a well-formed arguments value.
-fn parse_arguments(raw: &str) -> Value {
-    if raw.trim().is_empty() {
-        return Value::Object(serde_json::Map::new());
-    }
-    serde_json::from_str(raw).unwrap_or_else(|_| Value::Object(serde_json::Map::new()))
 }
 
 /// Maps a streamed [`InteractionStreamError`] to an [`AdkError`].
@@ -2260,24 +2247,62 @@ mod tests {
         assert_eq!(chunk.interaction_id.as_deref(), Some("v1_fn"));
     }
 
+    /// Arguments that are not a JSON object mark the call, so the agent answers it with an error
+    /// and the tool never runs with arguments the model did not send.
     #[test]
-    fn sse_function_call_with_unparseable_args_falls_back_to_empty_object() {
-        let mut acc = SseAccumulator::new();
-        sse_event_to_chunk(function_call_start_event(0, "do_thing", "call-9"), &mut acc);
-        sse_event_to_chunk(arguments_delta_event(0, "not json"), &mut acc);
-
-        let chunk = sse_event_to_chunk(completed_event("v1_bad_args"), &mut acc)
-            .expect("completed event should emit a chunk")
-            .expect("completed chunk should be Ok");
-
-        let content = chunk.content.expect("should carry the function call");
-        match &content.parts[0] {
-            Part::FunctionCall { name, args, .. } => {
-                assert_eq!(name, "do_thing");
-                assert_eq!(args, &serde_json::json!({}));
+    fn a_function_call_with_undecodable_arguments_is_marked_not_run_with_none() {
+        let not_json = "arguments are not valid JSON";
+        let not_object = "arguments must";
+        for (fragment, start, reason) in [
+            // The stream ended inside the arguments.
+            (Some(r#"{"path": "/tmp/repo", "recursi"#), serde_json::json!({}), not_json),
+            (Some("not json"), serde_json::json!({}), not_json),
+            (Some(r#"["pwd"]"#), serde_json::json!({}), not_object),
+            (None, serde_json::json!(["pwd"]), not_object),
+        ] {
+            let mut acc = SseAccumulator::new();
+            let step = |arguments| Step::FunctionCall {
+                id: "call-9".to_string(),
+                name: "delete".to_string(),
+                arguments,
+                signature: None,
+            };
+            let event =
+                InteractionSseEvent::StepStart { index: 0, step: step(start), event_id: None };
+            sse_event_to_chunk(event, &mut acc);
+            if let Some(fragment) = fragment {
+                sse_event_to_chunk(arguments_delta_event(0, fragment), &mut acc);
             }
-            other => panic!("expected Part::FunctionCall, got {other:?}"),
+            let chunk = sse_event_to_chunk(completed_event("v1_bad_args"), &mut acc)
+                .expect("completed event should emit a chunk")
+                .expect("completed chunk should be Ok");
+
+            let content = chunk.content.expect("should carry the function call");
+            let [Part::FunctionCall { name, args, id, .. }] = &content.parts[..] else {
+                panic!("expected one function call, got {:?}", content.parts);
+            };
+            assert_eq!((name.as_str(), id.as_deref()), ("delete", Some("call-9")));
+            let found = adk_core::invalid_tool_arguments_reason(args)
+                .unwrap_or_else(|| panic!("{fragment:?} ran with {args}"));
+            assert!(found.starts_with(reason), "{fragment:?}: {found}");
         }
+
+        // The same call in a response that is not streamed.
+        let interaction = interaction_with(
+            "v1_whole",
+            InteractionStatus::Completed,
+            vec![Step::FunctionCall {
+                id: "call-9".to_string(),
+                name: "delete".to_string(),
+                arguments: serde_json::json!(["pwd"]),
+                signature: None,
+            }],
+        );
+        let content = to_llm_response(&interaction).content.expect("the function call");
+        let [Part::FunctionCall { args, .. }] = &content.parts[..] else {
+            panic!("expected one function call, got {:?}", content.parts);
+        };
+        assert!(adk_core::invalid_tool_arguments_reason(args).is_some(), "{args}");
     }
 
     #[test]
