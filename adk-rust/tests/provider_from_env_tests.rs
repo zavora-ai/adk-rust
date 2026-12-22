@@ -1,6 +1,6 @@
-//! Precedence tests for `provider_from_env` — the Vertex opt-in flags
+//! Precedence tests for `provider_from_env` and `run` — the Vertex opt-in flags
 //! (`GOOGLE_GENAI_USE_ENTERPRISE` / `GOOGLE_GENAI_USE_VERTEXAI`) come before
-//! API-key sniffing.
+//! API-key sniffing — and the advice they give when nothing matches.
 //!
 //! Environment variables are process-global, so every test takes `ENV_LOCK`
 //! through [`EnvGuard`], which clears the relevant variables, applies the
@@ -70,6 +70,84 @@ fn no_flags_google_api_key_selects_gemini() {
     let _guard = EnvGuard::new(&[("GOOGLE_API_KEY", "test-key")]);
     let model = provider_from_env().expect("expected the gemini studio provider");
     assert_eq!(model.name(), GEMINI_DEFAULT);
+}
+
+/// The message `provider_from_env` fails with under `vars`; `run` fails with the same one.
+#[cfg(all(feature = "agents", feature = "sessions", feature = "runner"))]
+fn detection_error(vars: &[(&str, &str)]) -> adk_rust::AdkError {
+    let _guard = EnvGuard::new(vars);
+    let error = provider_from_env().err().expect("no provider is detected");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let run_error = runtime.block_on(adk_rust::run("Be brief.", "Hi")).unwrap_err();
+    assert_eq!((run_error.code, &run_error.message), (error.code, &error.message));
+    error
+}
+
+#[test]
+fn gemini_api_key_selects_gemini_as_the_gemini_client_does() {
+    let _guard = EnvGuard::new(&[("GEMINI_API_KEY", "test-key")]);
+    let model = provider_from_env().expect("expected the gemini studio provider");
+    assert_eq!(model.name(), GEMINI_DEFAULT);
+}
+
+#[test]
+fn an_empty_key_counts_as_unset() {
+    let _guard = EnvGuard::new(&[
+        ("ANTHROPIC_API_KEY", ""),
+        ("OPENAI_API_KEY", " "),
+        ("GOOGLE_API_KEY", ""),
+        ("GEMINI_API_KEY", "test-key"),
+    ]);
+    let model = provider_from_env().expect("expected the gemini studio provider");
+    assert_eq!(model.name(), GEMINI_DEFAULT);
+}
+
+#[cfg(all(feature = "agents", feature = "sessions", feature = "runner"))]
+mod advice {
+    use super::*;
+
+    #[cfg(not(any(feature = "anthropic", feature = "openai")))]
+    #[test]
+    fn a_key_for_a_provider_left_out_of_the_build_names_the_feature() {
+        for (key, feature) in [("ANTHROPIC_API_KEY", "anthropic"), ("OPENAI_API_KEY", "openai")] {
+            let error = detection_error(&[(key, "test-key")]);
+            assert!(error.message.starts_with(&format!("{key} is set, but")), "{}", error.message);
+            assert!(
+                error.message.ends_with(&format!("`cargo add adk-rust --features {feature}`")),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    #[cfg(not(any(feature = "anthropic", feature = "openai")))]
+    #[test]
+    fn no_key_lists_the_keys_and_the_features_that_read_them() {
+        assert_eq!(
+            detection_error(&[]).message,
+            "No LLM provider detected. Set one of: \
+             ANTHROPIC_API_KEY (needs the `anthropic` feature), \
+             OPENAI_API_KEY (needs the `openai` feature), \
+             GOOGLE_API_KEY or GEMINI_API_KEY"
+        );
+    }
+
+    #[cfg(feature = "gemini-vertex")]
+    #[test]
+    fn run_honours_the_vertex_flag_over_an_api_key() {
+        let error = detection_error(&[
+            ("GOOGLE_GENAI_USE_ENTERPRISE", "true"),
+            ("GOOGLE_API_KEY", "test-key"),
+        ]);
+        assert_eq!(error.code, "model.gemini.vertex_env_incomplete");
+    }
+
+    #[cfg(not(feature = "gemini-vertex"))]
+    #[test]
+    fn a_vertex_flag_without_the_feature_names_it() {
+        let error = detection_error(&[("GOOGLE_GENAI_USE_ENTERPRISE", "true")]);
+        assert!(error.message.contains("--features gemini-vertex"), "{}", error.message);
+    }
 }
 
 #[cfg(feature = "gemini-vertex")]

@@ -135,7 +135,7 @@ async fn main() -> AnyhowResult<()> {
 }
 ```
 
-`run()` checks `ANTHROPIC_API_KEY` → `OPENAI_API_KEY` → `GOOGLE_API_KEY` and builds the agent on the catalog default model of the first provider whose feature is compiled. `provider_from_env()` returns that model on its own, and first honors the Vertex opt-in flags `GOOGLE_GENAI_USE_ENTERPRISE` / `GOOGLE_GENAI_USE_VERTEXAI` (with `gemini-vertex`). The default `minimal` tier compiles only Gemini; add `openai` or `anthropic` to widen detection.
+`run()` checks the Vertex opt-in flags `GOOGLE_GENAI_USE_ENTERPRISE` / `GOOGLE_GENAI_USE_VERTEXAI` (with `gemini-vertex`), then `ANTHROPIC_API_KEY` → `OPENAI_API_KEY` → `GOOGLE_API_KEY` or `GEMINI_API_KEY`, and builds the agent on the catalog default model of the first provider whose feature is compiled. `provider_from_env()` returns that model on its own. The default `minimal` tier compiles only Gemini; add `openai` or `anthropic` to widen detection. When only the key of a provider left out of the build is set, both fail with the feature to enable.
 
 ## Adding Tools
 

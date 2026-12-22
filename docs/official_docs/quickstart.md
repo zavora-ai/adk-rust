@@ -134,14 +134,14 @@ use adk_rust::run;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
-    // Minimal default: set GOOGLE_API_KEY. Add provider features for OpenAI/Anthropic.
+    // Default features: set GOOGLE_API_KEY. Add the `openai` or `anthropic` feature for their keys.
     let response = run("You are a helpful assistant.", "Explain Rust in one sentence.").await?;
     println!("{response}");
     Ok(())
 }
 ```
 
-This handles provider detection for compiled providers, session creation, agent building, and execution in a single call. It checks `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY`, then `GOOGLE_API_KEY`, using each provider's default model, and skips providers whose feature is not compiled; with the default features only `GOOGLE_API_KEY` applies. With the `gemini-vertex` feature, `GOOGLE_GENAI_USE_ENTERPRISE` or `GOOGLE_GENAI_USE_VERTEXAI` set to `1` or `true` selects Gemini on Vertex AI first, using `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`.
+This handles provider detection for compiled providers, session creation, agent building, and execution in a single call. It checks `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY`, then `GOOGLE_API_KEY` or `GEMINI_API_KEY`, using each provider's default model, and skips providers whose feature is not compiled; with the default features only the Gemini keys apply, and a run with only another provider's key fails with the feature to enable. With the `gemini-vertex` feature, `GOOGLE_GENAI_USE_ENTERPRISE` or `GOOGLE_GENAI_USE_VERTEXAI` set to `1` or `true` selects Gemini on Vertex AI first, using `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`.
 
 ---
 
