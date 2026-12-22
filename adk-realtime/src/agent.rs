@@ -1176,8 +1176,11 @@ impl Agent for RealtimeAgent {
             // stream at its first error, so the running tools are recorded before it.
             let mut reported: Option<AdkError> = None;
             'events: loop {
-                // A failed run starts nothing more.
-                if matches!(ending, Some(RunEnd::Failed(_))) {
+                // A run that fails starts nothing more, whichever way it reports the failure.
+                if reported.is_some()
+                    || failed_close.is_some()
+                    || matches!(ending, Some(RunEnd::Failed(_) | RunEnd::Session(Some(_))))
+                {
                     admission.turn_away_waiting();
                 }
                 if ending.is_none()

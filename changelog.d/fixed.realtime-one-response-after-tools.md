@@ -11,7 +11,8 @@
 - **A failing tool or run leaves no call unanswered** (`adk-realtime`): a tool that panics is
   answered with an error on every runner, and the session goes on. `RealtimeAgent` and
   `RealtimeRunner::run` report a provider error, a guardrail block, a spend refusal or a handler
-  error only once the running tools have finished and are recorded. With session recovery, a
-  result that arrives while the session reconnects is delivered to the session that takes over.
+  error only once the running tools have finished and are recorded, and start no call that was
+  still waiting. With session recovery, a result that arrives while the session reconnects is
+  delivered to the session that takes over.
 - **Tools on the realtime runners take their resource lane** (`adk-realtime`):
   `Tool::resource_lane` was read by `LlmAgent` alone.

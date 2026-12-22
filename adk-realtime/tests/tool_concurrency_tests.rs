@@ -16,7 +16,7 @@ use adk_realtime::audio::{AudioChunk, AudioFormat};
 use adk_realtime::config::ToolDefinition;
 use adk_realtime::events::{ClientEvent, ErrorInfo, ToolCall, ToolResponse};
 use adk_realtime::runner::{EventHandler, RunnerConfig, ToolHandler};
-use adk_realtime::session::{BoxedSession, ContextMutationOutcome};
+use adk_realtime::session::{BoxedSession, ContextMutationOutcome, DisconnectReason};
 use adk_realtime::{
     RealtimeAgent, RealtimeConfig, RealtimeModel, RealtimeRunner, RealtimeSession,
     Result as RtResult, ServerEvent,
@@ -44,6 +44,10 @@ struct Provider {
     events: mpsc::UnboundedSender<Option<ServerEvent>>,
     incoming: tokio::sync::Mutex<mpsc::UnboundedReceiver<Option<ServerEvent>>>,
     connected: Mutex<bool>,
+    /// The error the stream ends with, instead of ending quietly.
+    breaks: Mutex<Option<adk_realtime::RealtimeError>>,
+    /// Why the provider closed the session, when it says so.
+    closed: Mutex<Option<DisconnectReason>>,
     /// Whether an output is acknowledged with `conversation.item.created`.
     acknowledges: bool,
 }
@@ -63,6 +67,8 @@ impl Provider {
             events,
             incoming: tokio::sync::Mutex::new(incoming),
             connected: Mutex::new(true),
+            breaks: Mutex::default(),
+            closed: Mutex::default(),
             acknowledges,
         })
     }
@@ -168,7 +174,13 @@ impl RealtimeSession for ProviderSession {
         Ok(())
     }
     async fn next_event(&self) -> Option<RtResult<ServerEvent>> {
-        self.0.incoming.lock().await.recv().await.flatten().map(Ok)
+        match self.0.incoming.lock().await.recv().await.flatten() {
+            Some(event) => Some(Ok(event)),
+            None => self.0.breaks.lock().take().map(Err),
+        }
+    }
+    fn disconnect_reason(&self) -> Option<DisconnectReason> {
+        self.0.closed.lock().clone()
     }
     fn events(&self) -> Pin<Box<dyn Stream<Item = RtResult<ServerEvent>> + Send + '_>> {
         Box::pin(futures::stream::empty())
@@ -1043,7 +1055,7 @@ struct Ended {
 }
 
 /// Runs an agent whose provider makes the calls `c1` and `c2` of a tool that runs alone, and
-/// then says `last`. The tool is released a moment after each call starts.
+/// then says `last`.
 async fn run_that_fails(
     last: Vec<ServerEvent>,
     config: RunConfig,
@@ -1051,6 +1063,15 @@ async fn run_that_fails(
 ) -> Ended {
     let calls = [call("c1", "slow"), call("c2", "slow")];
     let provider = Provider::new(vec![calls.into_iter().chain(last).collect(), vec![]]);
+    run_that_fails_on(provider, config, configure).await
+}
+
+/// Runs an agent on `provider`, whose tool `slow` is released a moment after each call starts.
+async fn run_that_fails_on(
+    provider: Arc<Provider>,
+    config: RunConfig,
+    configure: impl FnOnce(adk_realtime::RealtimeAgentBuilder) -> adk_realtime::RealtimeAgentBuilder,
+) -> Ended {
     let tool = Arc::new(GatedTool::new("slow"));
     let agent =
         RealtimeAgent::builder("voice").model(Arc::new(ProviderModel(provider))).tool(tool.clone());
@@ -1085,13 +1106,29 @@ fn assert_only_the_first_ran(ended: &Ended, error: &str) {
     assert!(not_run["error"].as_str().unwrap().contains("was not run"), "{not_run}");
 }
 
-/// A provider error does not end the session, so both calls run before it is reported.
+/// The runner drops the agent's stream at the error, so a call that has not started is not
+/// started for it, although the session goes on.
 #[tokio::test]
 async fn running_tools_are_recorded_before_a_provider_error() {
     let ended = run_that_fails(vec![provider_error()], RunConfig::default(), |agent| agent).await;
-    assert!(ended.error.contains("try again"), "{}", ended.error);
-    let answer = json!({ "from": "slow" });
-    assert_eq!(ended.recorded, [("c1".to_string(), answer.clone()), ("c2".to_string(), answer)]);
+    assert_only_the_first_ran(&ended, "try again");
+}
+
+/// The stream breaks, or the provider closes it with a code that reports a failure.
+#[tokio::test]
+async fn running_tools_are_recorded_before_a_failed_session() {
+    let provider = || Provider::new(vec![vec![call("c1", "slow"), call("c2", "slow")]]);
+
+    let broken = provider();
+    *broken.breaks.lock() = Some(adk_realtime::RealtimeError::connection("reset by peer"));
+    let ended = run_that_fails_on(broken, RunConfig::default(), |agent| agent).await;
+    assert_only_the_first_ran(&ended, "reset by peer");
+
+    let closed = provider();
+    *closed.closed.lock() =
+        Some(DisconnectReason { code: Some(1011), reason: "internal error".to_string() });
+    let ended = run_that_fails_on(closed, RunConfig::default(), |agent| agent).await;
+    assert_only_the_first_ran(&ended, "internal error");
 }
 
 /// The spend ledger refuses the next response where it starts, and where a provider that
