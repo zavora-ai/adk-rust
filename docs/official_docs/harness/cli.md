@@ -538,7 +538,7 @@ harness goal store, mirrored to the session as `harness:goal`.
 | `--resume` before the call is decided | Nothing runs; the command lists the held call and exits `3` again |
 | The iterations run out | Exit `1`; `--resume --max-iters N`, with `N` above the iterations used, continues the goal. `--resume` without `--max-iters` keeps the goal's own cap |
 | `--max-cost` or `--max-calls` is reached | Exit `1`, the goal `exhausted`; `--resume` with a higher limit continues it from what it spent |
-| The agent makes the same calls `--loop-limit` times in a row | Exit `1` and the session tightened to read-only ([loop guard](observability.md#loop-guard)); `--resume --mode ask` or `auto` continues the goal |
+| The agent makes the same calls, with the same results, `--loop-limit` times in a row | Exit `1` and the session tightened to read-only ([loop guard](observability.md#loop-guard)); `--resume --mode ask` or `auto` continues the goal |
 | A turn fails, such as on a model error | Exit `1` with the error as the last line; `--resume` continues the goal |
 | Ctrl-C, or the process stops | Exit `130` on Ctrl-C; `--resume` continues the goal in its session, reclaiming the stopped process's run once its 10-second lease lapses |
 
@@ -550,7 +550,7 @@ tools and sub-agents, the grading rounds, and every `--resume`:
 | `--max-iters N` | 8 | Iterations toward the goal |
 | `--max-cost USD` | none | Stops the goal once its model calls have cost this much, such as `0.50`. A model without a known price is refused; use `--max-calls` for one |
 | `--max-calls N` | none | Stops the goal after this many model calls |
-| `--loop-limit N` | 5 | Stops the agent once it makes the same tool calls `N` times in a row; `0` never does |
+| `--loop-limit N` | 5 | Stops the agent once it makes the same call, or the same sequence of up to four calls, `N` times in a row with the same results ([loop guard](observability.md#loop-guard)); `0` never does |
 | `--home DIR` | the config directory's `adk-rust` | The home the goal is kept in, and whose kernel runs it when one answers there ([goals on the kernel](../kernel/cli.md#adk-rust-goal-on-a-running-kernel)) |
 
 `--resume` continues the latest unfinished goal in this workspace, in its session and with

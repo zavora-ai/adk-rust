@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use adk_core::audit_log::{AuditActor, AuditTrail};
 use adk_core::{
     AdkError, BudgetTracker, BudgetUsage, ErrorCategory, ErrorComponent, EventStream,
-    InvocationContext, LlmRequest, Part, ReadonlyContext, ReservationId, Result, RunBudget,
-    SpendKey, SpendLedger, SpendPeriod, SubjectRef,
+    FunctionResponseData, InvocationContext, LlmRequest, Part, ReadonlyContext, ReservationId,
+    Result, RunBudget, SpendKey, SpendLedger, SpendPeriod, SubjectRef,
 };
 use adk_eval::{ToolCallRecord, TraceAnalyzer, TracePattern};
 use async_trait::async_trait;
@@ -974,8 +974,8 @@ impl RunTrails {
 // ── Loop guard ─────────────────────────────────────────────────────────────────────
 
 impl Default for LoopGuard {
-    /// The last 20 tool calls; a loop is 3 identical calls in a row, or 6 calls the trace
-    /// analyzer counts as redundant.
+    /// The last 20 tool calls; a loop is the same call, or the same sequence of calls, 3 times
+    /// in a row, or 6 calls the trace analyzer counts as redundant.
     fn default() -> Self {
         Self { window: 20, max_identical_calls: 3, max_redundant: 6 }
     }
@@ -984,29 +984,53 @@ impl Default for LoopGuard {
 /// What the loop guard found in a window of calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LoopFinding {
+    /// The most times in a row the same call, or the same sequence of calls, was made.
     pub(crate) identical: usize,
     pub(crate) redundant: usize,
 }
 
+/// A tool call of a model request, with what it returned.
+#[derive(Clone, Copy)]
+pub(crate) struct ObservedCall<'a> {
+    name: &'a str,
+    args: &'a Value,
+    id: Option<&'a str>,
+    result: Option<&'a FunctionResponseData>,
+}
+
 impl LoopGuard {
     /// Analyzes the last `window` of `calls` with `adk-eval`'s `TraceAnalyzer`, each call
-    /// named by its tool and canonical arguments, so a repeated pattern means repeated
-    /// identical calls, not merely the same tools.
-    pub(crate) fn analyze(&self, calls: &[(String, Value)]) -> LoopFinding {
-        let start = calls.len().saturating_sub(self.window.max(1));
-        let records: Vec<ToolCallRecord> = calls[start..]
+    /// named by its tool, canonical arguments and result, so a repeated pattern means calls
+    /// that found out nothing new, not merely the same tools: a poll that returns new output
+    /// is progress.
+    pub(crate) fn analyze(&self, calls: &[ObservedCall<'_>]) -> LoopFinding {
+        let window = &calls[calls.len().saturating_sub(self.window.max(1))..];
+        let names: Vec<String> = window
             .iter()
-            .map(|(name, args)| ToolCallRecord {
-                name: adk_core::tool_call_fingerprint(name, args),
-                args: args.clone(),
+            .map(|call| adk_core::tool_call_fingerprint(call.name, call.args))
+            .collect();
+        let records: Vec<ToolCallRecord> = window
+            .iter()
+            .zip(&names)
+            .map(|(call, name)| {
+                // A result tells apart only calls that are otherwise equal, and may be long.
+                let repeated = names.iter().filter(|other| *other == name).count() > 1;
+                let result = call.result.filter(|_| repeated).map(result_key).unwrap_or_default();
+                ToolCallRecord { name: format!("{name}\u{1f}{result:x}"), args: call.args.clone() }
             })
             .collect();
         let analysis = analyzer().analyze_tool_calls(&records);
         let identical = analysis
             .diagnostics
             .iter()
-            .filter(|diagnostic| matches!(diagnostic.pattern_type, TracePattern::RedundantCall))
-            .map(|diagnostic| diagnostic.occurrence_count + 1)
+            .map(|diagnostic| match diagnostic.pattern_type {
+                TracePattern::RedundantCall => diagnostic.occurrence_count + 1,
+                // Counted in calls: every repeat but the first, times the sequence's length.
+                TracePattern::ExecutionLoop => {
+                    diagnostic.occurrence_count / diagnostic.tool_names.len().max(1) + 1
+                }
+                TracePattern::ExcessiveRetries => 1,
+            })
             .max()
             .unwrap_or(usize::from(!records.is_empty()));
         let redundant = analysis.total_tool_calls.saturating_sub(analysis.useful_tool_calls);
@@ -1020,22 +1044,67 @@ impl LoopGuard {
     }
 }
 
+/// What equal calls are compared by: the result without what differs between two runs of an
+/// unchanged command.
+fn result_key(result: &FunctionResponseData) -> u64 {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
+    let mut hasher = DefaultHasher::new();
+    adk_core::tool_call_fingerprint(&result.name, &settled(&result.response)).hash(&mut hasher);
+    for part in &result.inline_data {
+        part.data.hash(&mut hasher);
+    }
+    for part in &result.file_data {
+        part.file_uri.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// `value` with the times, durations and ids in its text replaced, as a goal's checks are
+/// compared, and without the id a long output is kept under. Its numbers stay: a running
+/// command's `duration_ms` tells two polls of it apart.
+fn settled(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(crate::goal_stall::normalize(text).0),
+        Value::Array(items) => items.iter().map(settled).collect(),
+        Value::Object(fields) => fields
+            .iter()
+            .filter(|(key, _)| *key != "output_id")
+            .map(|(key, value)| (key.clone(), settled(value)))
+            .collect(),
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+    }
+}
+
 fn analyzer() -> &'static TraceAnalyzer {
     static ANALYZER: OnceLock<TraceAnalyzer> = OnceLock::new();
     ANALYZER.get_or_init(TraceAnalyzer::new)
 }
 
-/// The function calls in a model request, in order.
-fn function_calls(request: &LlmRequest) -> Vec<(String, Value)> {
-    request
-        .contents
-        .iter()
-        .flat_map(|content| content.parts.iter())
-        .filter_map(|part| match part {
-            Part::FunctionCall { name, args, .. } => Some((name.clone(), args.clone())),
-            _ => None,
-        })
-        .collect()
+/// The function calls in a model request, in order, each with its result: the first after it
+/// that names its id, or its tool where the provider gives no ids.
+fn function_calls(request: &LlmRequest) -> Vec<ObservedCall<'_>> {
+    let mut calls: Vec<ObservedCall<'_>> = Vec::new();
+    let mut unanswered: Vec<usize> = Vec::new();
+    for part in request.contents.iter().flat_map(|content| content.parts.iter()) {
+        match part {
+            Part::FunctionCall { name, args, id, .. } => {
+                unanswered.push(calls.len());
+                calls.push(ObservedCall { name, args, id: id.as_deref(), result: None });
+            }
+            Part::FunctionResponse { function_response, id, .. } => {
+                let answers = |&call: &usize| match id.as_deref() {
+                    Some(id) => calls[call].id == Some(id),
+                    None => calls[call].name == function_response.name,
+                };
+                if let Some(at) = unanswered.iter().position(answers) {
+                    calls[unanswered.remove(at)].result = Some(function_response);
+                }
+            }
+            _ => {}
+        }
+    }
+    calls
 }
 
 #[derive(Clone, Copy)]
@@ -1074,7 +1143,7 @@ impl RequestObserver for LoopGuardObserver {
         request: &mut LlmRequest,
     ) -> Result<()> {
         let calls = function_calls(request);
-        let window = {
+        let calls = {
             let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
             if seen.len() > 4096 {
                 seen.clear();
@@ -1090,29 +1159,28 @@ impl RequestObserver for LoopGuardObserver {
                 return Ok(());
             }
             entry.checked = calls.len();
-            calls[entry.start..].to_vec()
+            &calls[entry.start..]
         };
-        let finding = self.guard.analyze(&window);
+        let finding = self.guard.analyze(calls);
         let looping = self.guard.is_loop(finding);
+        let examined = calls.len().min(self.guard.window);
         self.trails.set_verdict(
             session_key(ctx.app_name(), ctx.user_id(), ctx.session_id()),
             format!(
-                "{}: {} identical, {} redundant in the last {}",
+                "{}: {} identical, {} redundant in the last {examined}",
                 if looping { "loop" } else { "ok" },
                 finding.identical,
                 finding.redundant,
-                window.len().min(self.guard.window)
             ),
         );
         if !looping {
             return Ok(());
         }
         let reason = format!(
-            "the loop guard stopped the turn: {} identical tool calls in a row and {} redundant \
-             calls in the last {}; the session is now read-only until a person changes the mode",
-            finding.identical,
-            finding.redundant,
-            window.len().min(self.guard.window)
+            "the loop guard stopped the turn: the same tool calls with the same results {} times \
+             in a row, and {} redundant calls in the last {examined}; the session is now read-only \
+             until a person changes the mode",
+            finding.identical, finding.redundant,
         );
         tracing::warn!(
             harness.loop.identical = finding.identical,
@@ -1174,15 +1242,33 @@ pub(crate) async fn run_mode(
 mod tests {
     use super::*;
 
-    fn calls(names: &[(&str, Value)]) -> Vec<(String, Value)> {
-        names.iter().map(|(name, args)| ((*name).to_string(), args.clone())).collect()
+    /// What `guard` finds in `calls`: each a tool, its arguments and what it returned.
+    fn found(guard: LoopGuard, calls: &[(&str, Value, Value)]) -> LoopFinding {
+        let mut request = LlmRequest::new("scripted", Vec::new());
+        for (name, args, response) in calls {
+            let mut call = adk_core::Content::new("model");
+            call.parts.push(Part::FunctionCall {
+                name: (*name).to_string(),
+                args: args.clone(),
+                id: None,
+                thought_signature: None,
+            });
+            let mut answer = adk_core::Content::new("function");
+            answer.parts.push(Part::FunctionResponse {
+                function_response: FunctionResponseData::new(*name, response.clone()),
+                id: None,
+                annotations: None,
+            });
+            request.contents.extend([call, answer]);
+        }
+        guard.analyze(&function_calls(&request))
     }
 
     #[test]
     fn identical_calls_in_a_row_are_a_loop() {
         let guard = LoopGuard::default();
-        let read = ("read_file", json!({ "path": "a.rs" }));
-        let finding = guard.analyze(&calls(&[read.clone(), read.clone(), read]));
+        let read = ("read_file", json!({ "path": "a.rs" }), json!({ "content": "x" }));
+        let finding = found(guard, &[read.clone(), read.clone(), read]);
         assert_eq!(finding.identical, 3);
         assert!(guard.is_loop(finding));
     }
@@ -1190,23 +1276,92 @@ mod tests {
     #[test]
     fn an_edit_and_test_cycle_with_new_edits_is_not_a_loop() {
         let guard = LoopGuard::default();
+        let failed = json!({ "exit_code": 101, "stdout": "1 test failed" });
         let mut cycle = Vec::new();
         for i in 0..5 {
-            cycle.push(("edit_file", json!({ "path": "a.rs", "new": format!("v{i}") })));
-            cycle.push(("bash", json!({ "command": "cargo test" })));
+            let edit = json!({ "path": "a.rs", "new": format!("v{i}") });
+            cycle.push(("edit_file", edit, json!({ "replacements": 1 })));
+            cycle.push(("bash", json!({ "command": "cargo test" }), failed.clone()));
         }
-        let finding = guard.analyze(&calls(&cycle));
+        let finding = found(guard, &cycle);
         assert!(!guard.is_loop(finding), "{finding:?}");
     }
 
     #[test]
     fn a_repeated_sequence_of_identical_calls_is_redundant() {
         let guard = LoopGuard { window: 20, max_identical_calls: 10, max_redundant: 4 };
-        let a = ("read_file", json!({ "path": "a" }));
-        let b = ("grep", json!({ "pattern": "x" }));
-        let finding = guard.analyze(&calls(&[a.clone(), b.clone(), a.clone(), b.clone(), a, b]));
+        let a = ("read_file", json!({ "path": "a" }), json!({ "content": "x" }));
+        let b = ("grep", json!({ "pattern": "x" }), json!({ "matches": [] }));
+        let finding = found(guard, &[a.clone(), b.clone(), a.clone(), b.clone(), a, b]);
         assert_eq!(finding.redundant, 4);
         assert!(guard.is_loop(finding));
+    }
+
+    /// A background command is polled with one and the same call.
+    #[test]
+    fn a_poll_is_a_repeat_only_once_the_command_ended() {
+        let guard = LoopGuard::default();
+        let poll = |status: &str, duration_ms: u64, output: &str| {
+            let result = json!({ "status": status, "duration_ms": duration_ms, "output": output });
+            ("shell_output", json!({ "shell_id": "1" }), result)
+        };
+        let printing = [1, 2, 3, 4].map(|n| poll("running", 900, &format!("Compiling {n} of 9")));
+        assert_eq!(found(guard, &printing).identical, 1);
+        let silent = [1_000, 2_000, 3_000, 4_000].map(|elapsed| poll("running", elapsed, ""));
+        assert_eq!(found(guard, &silent).identical, 1);
+        let ended = [(); 4].map(|()| poll("exited", 4_100, "Finished"));
+        assert_eq!(found(guard, &ended).identical, 4);
+    }
+
+    /// A command that fails the same way prints other times, and a long output another id.
+    #[test]
+    fn times_and_output_ids_do_not_hide_a_repeated_call() {
+        let run = |n: u32| {
+            let output = format!(
+                "1 test failed; finished in 0.{n}s\n…[9 bytes left out; shell_output \
+                 {{\"shell_id\": \"{n}\"}} reads the whole output]\n"
+            );
+            let result = json!({ "exit_code": 101, "stdout": output, "output_id": n.to_string() });
+            ("bash", json!({ "command": "cargo test" }), result)
+        };
+        assert_eq!(found(LoopGuard::default(), &[run(7), run(8), run(12)]).identical, 3);
+    }
+
+    /// A sequence of any length counts by how often it was made, as one call does.
+    #[test]
+    fn a_repeated_sequence_counts_its_repeats() {
+        let step = |n: usize| ("read_file", json!({ "path": n }), json!({ "content": n }));
+        for length in 1..=4 {
+            for repeats in 3..=5 {
+                let calls: Vec<_> = (0..length * repeats).map(|n| step(n % length)).collect();
+                let guard = LoopGuard { max_redundant: usize::MAX, ..LoopGuard::default() };
+                assert_eq!(found(guard, &calls).identical, repeats, "{length} calls");
+            }
+        }
+    }
+
+    /// Calls made side by side are matched with their own results by id.
+    #[test]
+    fn results_are_matched_by_id() {
+        let call = |id: &str| Part::FunctionCall {
+            name: "read_file".into(),
+            args: json!({}),
+            id: Some(id.into()),
+            thought_signature: None,
+        };
+        let answer = |id: &str, response: Value| Part::FunctionResponse {
+            function_response: FunctionResponseData::new("read_file", response),
+            id: Some(id.into()),
+            annotations: None,
+        };
+        let mut content = adk_core::Content::new("model");
+        content.parts = vec![call("a"), call("b"), answer("b", json!(2)), answer("a", json!(1))];
+        let request = LlmRequest::new("scripted", vec![content]);
+        let results: Vec<_> = function_calls(&request)
+            .iter()
+            .map(|call| call.result.map(|result| result.response.clone()))
+            .collect();
+        assert_eq!(results, [Some(json!(1)), Some(json!(2))]);
     }
 
     #[test]

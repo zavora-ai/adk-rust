@@ -1,5 +1,7 @@
-- **`adk-rust goal` and `up` stop an agent that repeats itself** (`adk-cli`): after 5 identical
-  calls in a row, or `--loop-limit N`.
+- **`adk-rust goal` and `up` stop an agent that repeats itself** (`adk-cli`): when it
+  makes the same call, or the same sequence of up to four calls, 5 times in a row with the same
+  results, or `--loop-limit N` times. A poll that returns something new does not count, also in a
+  harness built with `loop_guard`.
 - **Stalled goals are recognised by what their checks find** (`adk-harness`): a repeated failure
   that prints a new duration, time or process id parks the goal, and a rubric goal answered in
   text no longer does.

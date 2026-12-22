@@ -289,7 +289,7 @@ access. The binary has no flag for more hosts or origins; a custom binary lists 
 | `--auth-token` | `$ADK_SERVE_TOKEN` | Bearer token HTTP callers present |
 | `--store` | `harness.db` | `postgres://…` or `redis://…`: every store, the kernel's included, shared by replicas |
 | `--max-cost`, `--max-calls` | none | USD and model calls one run may spend, across approvals and restarts |
-| `--loop-limit` | 5 | Stops an agent after this many identical tool calls in a row; `0` never does |
+| `--loop-limit` | 5 | Stops an agent that makes the same call, or the same sequence of up to four calls, this many times in a row with the same results; `0` never does |
 
 The drivers `[kernel] drivers` lists in `harness.toml` — manifest files, directories of them,
 or inline manifests — mount when the kernel starts, each once you approve it at the terminal;

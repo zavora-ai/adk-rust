@@ -62,6 +62,10 @@ pub enum Pack {
 
 /// Loop detection over the invocation's tool calls (spec 3.1 §7.13, feature `observe`).
 ///
+/// Two calls are the same when their tool, arguments and result are: a call that returns
+/// something new is progress. Times, durations and process ids in a result's text are not
+/// compared. A single call repeats from its second time on, a sequence from its third.
+///
 /// # Example
 ///
 /// ```rust
@@ -73,9 +77,10 @@ pub enum Pack {
 pub struct LoopGuard {
     /// Tool calls examined.
     pub window: usize,
-    /// Identical calls that count as a loop.
+    /// Times in a row the same call, or the same sequence of calls, that count as a loop.
     pub max_identical_calls: usize,
-    /// Redundant calls that count as a loop.
+    /// Redundant calls within the window, in a row or not, that count as a loop;
+    /// `usize::MAX` for none.
     pub max_redundant: usize,
 }
 

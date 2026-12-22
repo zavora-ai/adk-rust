@@ -93,7 +93,7 @@ succeeds only when control commands reach the kernel too.
 | `--auth-token T` | `$ADK_SERVE_TOKEN` | Bearer token HTTP callers present |
 | `--store URL` | `harness.db` | `postgres://…` or `redis://…`: every store, the kernel's included, shared by replicas |
 | `--max-cost USD`, `--max-calls N` | none | What one run — a turn, a goal, scheduled work — may spend; approvals and restarts continue the count ([run budgets](../core/runner.md#budgets-of-durable-runs)) |
-| `--loop-limit N` | 5 | Stops an agent that makes the same tool calls `N` times in a row; `0` never does ([loop guard](../harness/observability.md#loop-guard)) |
+| `--loop-limit N` | 5 | Stops an agent that makes the same call, or the same sequence of up to four calls, `N` times in a row with the same results; `0` never does ([loop guard](../harness/observability.md#loop-guard)) |
 | `--no-memory`, `--no-consolidation` | memory and the tick on | Long-term memory stays on under `up`; the consolidation tick runs in ask and auto mode ([Long-term memory](../harness/memory.md#consolidation)) |
 | `--install` | — | Installs the kernel as a service with the other flags, as you; refuses `--api-key`, `--auth-token`, a non-loopback `--bind` and a `--store` URL with a password ([service installation](service.md)) |
 | `--print` | — | With `--install`: prints the service definition instead of installing it |

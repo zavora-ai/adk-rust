@@ -458,7 +458,8 @@ pub enum Commands {
         #[arg(long, value_name = "DIR", conflicts_with = "ephemeral")]
         home: Option<std::path::PathBuf>,
 
-        /// Stop the agent once it makes the same tool calls N times in a row; 0 never does
+        /// Stop the agent once it makes the same call, or the same sequence of up to four
+        /// calls, N times in a row with the same results; 0 never does
         #[cfg(feature = "harness")]
         #[arg(long, value_name = "N", default_value_t = adk_cli::harness::DEFAULT_LOOP_LIMIT)]
         loop_limit: usize,
@@ -1020,7 +1021,8 @@ pub struct UpArgs {
     /// Stop a run after this many model calls
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     pub max_calls: Option<u64>,
-    /// Stop an agent once it makes the same tool calls N times in a row; 0 never does
+    /// Stop an agent once it makes the same call, or the same sequence of up to four calls, N
+    /// times in a row with the same results; 0 never does
     #[arg(long, value_name = "N", default_value_t = adk_cli::harness::DEFAULT_LOOP_LIMIT)]
     pub loop_limit: usize,
     /// The https address people open the home at, such as https://home.example.ts.net behind

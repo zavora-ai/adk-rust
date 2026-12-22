@@ -195,8 +195,8 @@ impl GoalLimitArgs {
     }
 }
 
-/// The `--loop-limit` of `adk-rust goal` and `adk-rust up`: identical tool calls in a row
-/// before the agent is stopped.
+/// The `--loop-limit` of `adk-rust goal` and `adk-rust up`: how often in a row the agent makes
+/// the same tool calls, with the same results, before it is stopped.
 ///
 /// # Example
 ///
@@ -205,9 +205,9 @@ impl GoalLimitArgs {
 /// ```
 pub const DEFAULT_LOOP_LIMIT: usize = 5;
 
-/// The loop guard of `--loop-limit`: the same call, or the same short sequence of calls,
-/// `limit` times in a row within the last 20 calls is a loop. `None` for 0, which turns the
-/// guard off.
+/// The loop guard of `--loop-limit`: the same call, or the same sequence of up to four calls,
+/// `limit` times in a row with the same results is a loop. `None` for 0, which turns the guard
+/// off.
 ///
 /// # Example
 ///
@@ -218,12 +218,11 @@ pub const DEFAULT_LOOP_LIMIT: usize = 5;
 /// assert!(loop_guard(0).is_none());
 /// ```
 pub fn loop_guard(limit: usize) -> Option<adk_harness::LoopGuard> {
-    // The trace analyzer counts a repeated call as redundant and as a loop, so a run of
-    // `limit` equal calls is `2 * (limit - 1)` redundant ones.
     (limit > 0).then(|| adk_harness::LoopGuard {
-        window: 20.max(2 * limit),
+        window: limit.saturating_mul(4).max(20),
         max_identical_calls: limit,
-        max_redundant: (2 * limit.saturating_sub(1)).max(1),
+        // Repeats that are not in a row would stop the agent before the limit it was given.
+        max_redundant: usize::MAX,
     })
 }
 

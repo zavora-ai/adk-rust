@@ -1281,7 +1281,8 @@ pub struct GoalArgs {
     pub limits: GoalLimitArgs,
     /// `--home`: the kernel home whose kernel and harness.db the goal uses.
     pub home: Option<PathBuf>,
-    /// `--loop-limit`: identical tool calls in a row that stop the agent; 0 for none.
+    /// `--loop-limit`: how often in a row the same tool calls, with the same results, stop the
+    /// agent; 0 for never.
     pub loop_limit: usize,
     /// The kernel answering at the home, which runs a goal that is not resumed.
     #[cfg(feature = "persist")]

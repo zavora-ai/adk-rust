@@ -72,7 +72,7 @@ pub(crate) fn unchanged<'a>(window: impl IntoIterator<Item = &'a CheckResult>) -
 
 /// `output` with what differs between two runs of an unchanged check replaced, and the
 /// durations it named in seconds.
-fn normalize(output: &str) -> (String, Vec<f64>) {
+pub(crate) fn normalize(output: &str) -> (String, Vec<f64>) {
     static VOLATILE: OnceLock<Regex> = OnceLock::new();
     static DURATION: OnceLock<Regex> = OnceLock::new();
     static BARE: OnceLock<Regex> = OnceLock::new();
@@ -87,6 +87,8 @@ fn normalize(output: &str) -> (String, Vec<f64>) {
             // `thread 'main' (123456) panicked`, `pid 4242`, `seed: 99`.
             r"|(?P<thread>\bthread\x20'[^'\n]*'\x20)\(\d+\)",
             r"|(?P<label>(?i:\b(?:pid|tid|seed|(?:process|thread)\x20id))[\x20:=\#]{1,3})\d+\b",
+            // The id a cut output is kept under, in the note that names it.
+            r#"|(?P<kept>"shell_id":\x20")\d+"#,
             // `/tmp/.tmpAb12Cd`, `tmp.Ab12Cd`, `tmpab12cd34`.
             r"|(?P<temp>[/\\.]tmp[.\-_]?)[A-Za-z0-9_]{6,}",
         ))
@@ -115,7 +117,7 @@ fn normalize(output: &str) -> (String, Vec<f64>) {
             .unwrap_or_default()
     };
     let text = volatile.replace_all(output, |found: &Captures<'_>| {
-        let kept = ["thread", "label", "temp"].iter().find_map(|name| found.name(name));
+        let kept = ["thread", "label", "kept", "temp"].iter().find_map(|name| found.name(name));
         format!("{}<volatile>", kept.map_or("", |kept| kept.as_str()))
     });
     let mut durations = Vec::new();

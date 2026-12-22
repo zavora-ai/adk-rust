@@ -143,6 +143,45 @@ fn a_goal_that_repeats_one_call_is_stopped() {
     }
 }
 
+/// A sequence of calls stops the agent at the same count as one call.
+#[test]
+fn a_goal_that_repeats_a_sequence_is_stopped_at_the_same_count() {
+    let place = Place::new();
+    for file in ["a.txt", "b.txt"] {
+        std::fs::write(place.ws.path().join(file), "text\n").unwrap();
+    }
+    let round = r#"
+        {"call": {"name": "read_file", "args": {"path": "README.md"}}},
+        {"call": {"name": "read_file", "args": {"path": "a.txt"}}},
+        {"call": {"name": "read_file", "args": {"path": "b.txt"}}},
+        {"call": {"name": "bash", "args": {"command": "echo x >> count.txt"}}}
+    "#;
+    let script = format!("[{}, {{\"text\": \"Gave up.\"}}]", vec![round; 7].join(","));
+    let output = place.goal(UNTIL, Some(&script), &["--max-iters", "1"]);
+    let shown = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{shown}");
+    assert_eq!(place.lines("count.txt"), 5, "{shown}");
+    assert!(shown.contains("loop"), "{shown}");
+}
+
+/// The same call with a new result is progress: an agent that polls a command in the
+/// background, silent or not, is not stopped.
+#[test]
+fn a_goal_that_polls_a_background_command_is_not_stopped() {
+    let place = Place::new();
+    let start =
+        r#"{"call": {"name": "bash", "args": {"command": "sleep 60", "run_in_background": true}}}"#;
+    let poll = r#"{"call": {"name": "shell_output", "args": {"shell_id": "1"}}}"#;
+    let count = r#"{"call": {"name": "bash", "args": {"command": "echo x >> count.txt; wc -l < count.txt"}}}"#;
+    let calls = [vec![start], vec![poll; 7], vec![count; 7]].concat().join(",");
+    let script = format!("[{calls}, {{\"text\": \"Watched the build.\"}}]");
+    let output = place.goal(UNTIL, Some(&script), &["--max-iters", "1"]);
+    let shown = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{shown}");
+    assert_eq!(place.lines("count.txt"), 7, "{shown}");
+    assert!(shown.contains("Watched the build.") && !shown.contains("loop"), "{shown}");
+}
+
 /// `adk-rust up` as a child process, killed when dropped.
 struct Up(Child);
 
