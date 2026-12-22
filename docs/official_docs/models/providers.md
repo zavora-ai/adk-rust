@@ -773,6 +773,7 @@ async fn main() -> anyhow::Result<()> {
 | Task budget | None, except at `Effort::XHigh` and `Effort::Max`, where the client sends half of `max_tokens` as `output_config.task_budget` (beta `task-budgets-2026-03-13`) on Opus 4.7 and later Opus models, Sonnet 5.5, Haiku 5.5, and Fable and Mythos 5 | `AnthropicConfig::with_task_budget`, `without_automatic_task_budget` |
 | Request timeout | 10 minutes for a whole non-streaming request, such as an agent called through `AgentTool`, and for the response headers of a stream; connecting is capped at 60 seconds | `AnthropicConfig::with_request_timeout` |
 | Streamed body | Fails after 10 minutes without data, so a model that thinks before it answers is not cut off | `AnthropicClient::with_timeouts` |
+| Largest stream event | 8 MiB: a server tool's result, such as a fetched page, arrives whole in one event. A larger one fails the turn | `AnthropicClient::with_max_stream_event_bytes` |
 
 Thinking counts toward `max_tokens`, and Claude 5 models think on every turn, so a small cap
 ends turns with `max_tokens` before the answer.

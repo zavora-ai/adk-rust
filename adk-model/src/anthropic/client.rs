@@ -606,6 +606,27 @@ impl AnthropicClient {
         Ok(self)
     }
 
+    /// Sets the largest event a streamed response may hold, 8 MiB by default.
+    ///
+    /// A server tool's result, such as a fetched page, arrives whole in one event; a larger
+    /// one fails the turn. See [`adk_anthropic::Anthropic::with_max_stream_event_bytes`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_model::anthropic::{AnthropicClient, AnthropicConfig};
+    ///
+    /// let client = AnthropicClient::new(AnthropicConfig::new("test-key", "claude-sonnet-5-5"))?
+    ///     .with_max_stream_event_bytes(32 * 1024 * 1024);
+    /// # let _ = client;
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// ```
+    #[must_use]
+    pub fn with_max_stream_event_bytes(mut self, bytes: usize) -> Self {
+        self.client = self.client.with_max_stream_event_bytes(bytes);
+        self
+    }
+
     /// Access the current Anthropic configuration.
     pub fn anthropic_config(&self) -> &AnthropicConfig {
         &self.config
