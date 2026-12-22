@@ -13,8 +13,10 @@ use std::time::Duration;
 
 use adk_core::audit_log::AuditRecordOutcome;
 use adk_core::{
-    AdkError, ApprovalDecision, Clock as _, ErrorCategory, ErrorComponent, Result, SpendLedger,
-    SubjectRef,
+    AdkError, ApprovalDecision, Artifacts, CallbackContext, Clock as _, Content, ErrorCategory,
+    ErrorComponent, EventActions, MemoryEntry, ReadonlyContext, Result, RunConfig, SpendLedger,
+    SubjectRef, Tool as _, ToolApproval, ToolConfirmationDecision, ToolConfirmationHandler,
+    ToolConfirmationRequest, ToolContext,
 };
 use adk_payments::wallet::{
     CategoryPause, CategoryStatus, Debit, DebitRequest, Discrepancy, Funding,
@@ -24,11 +26,11 @@ use adk_payments::wallet::{
     UncertainOutcome, WALLET_NOT_UNCERTAIN_CODE, WALLET_OUTCOME_UNKNOWN_CODE,
     WALLET_OWNER_DECISION_REQUIRED_CODE, WALLET_PAYMENT_FAILED_CODE,
     WALLET_PAYMENT_IN_PROGRESS_CODE, WALLET_PAYMENT_UNCERTAIN_CODE, Wallet, WalletAlarmKind,
-    WalletPolicy, WalletProvider, WalletStore,
+    WalletPolicy, WalletProvider, WalletStore, wallet_pay_tool, wallet_status_tool,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use serde_json::json;
+use serde_json::{Value, json};
 use wallet_support::{Fixture, SITE, at, finance, owner_approves};
 
 /// What the bank does with the next payment.
@@ -819,4 +821,122 @@ async fn an_approval_that_may_repeat_a_payment_is_asked_for_again() {
     assert!(waiting[0].hold.as_ref().unwrap().to_string().contains(&open[0].id));
     let decided = f.wallet.decide(&held.id, &owner_approves()).await.unwrap();
     assert_eq!(decided.state, PaymentState::Settled);
+}
+
+/// The context of a `wallet_pay` or `wallet_status` call, whose approver answers as told.
+struct Call {
+    id: &'static str,
+    run_config: RunConfig,
+    actions: Mutex<EventActions>,
+    content: Content,
+}
+
+impl Call {
+    fn new(id: &'static str, approver: Option<Approver>) -> Arc<Self> {
+        let run_config = RunConfig {
+            tool_confirmation_handler: approver.map(|approver| Arc::new(approver) as _),
+            ..RunConfig::default()
+        };
+        Arc::new(Self { id, run_config, actions: Mutex::default(), content: Content::new("user") })
+    }
+}
+
+#[async_trait]
+impl ReadonlyContext for Call {
+    fn invocation_id(&self) -> &str {
+        "inv-1"
+    }
+    fn agent_name(&self) -> &str {
+        "finance"
+    }
+    fn user_id(&self) -> &str {
+        wallet_support::OWNER
+    }
+    fn app_name(&self) -> &str {
+        SITE
+    }
+    fn session_id(&self) -> &str {
+        "session-1"
+    }
+    fn branch(&self) -> &str {
+        ""
+    }
+    fn user_content(&self) -> &Content {
+        &self.content
+    }
+}
+
+#[async_trait]
+impl CallbackContext for Call {
+    fn artifacts(&self) -> Option<Arc<dyn Artifacts>> {
+        None
+    }
+}
+
+#[async_trait]
+impl ToolContext for Call {
+    fn function_call_id(&self) -> &str {
+        self.id
+    }
+    fn actions(&self) -> EventActions {
+        self.actions.lock().unwrap().clone()
+    }
+    fn set_actions(&self, actions: EventActions) {
+        *self.actions.lock().unwrap() = actions;
+    }
+    async fn search_memory(&self, _query: &str) -> Result<Vec<MemoryEntry>> {
+        Ok(Vec::new())
+    }
+    fn run_config(&self) -> Option<&RunConfig> {
+        Some(&self.run_config)
+    }
+}
+
+/// Approves every call with these arguments instead.
+#[derive(Debug)]
+struct Approver(Value);
+
+#[async_trait]
+impl ToolConfirmationHandler for Approver {
+    async fn decide(&self, _request: &ToolConfirmationRequest) -> Result<ToolConfirmationDecision> {
+        Ok(ToolConfirmationDecision::Approve)
+    }
+    async fn decide_approval(&self, _request: &ToolConfirmationRequest) -> Result<ToolApproval> {
+        Ok(ToolApproval::approve().with_edited_args(self.0.clone()))
+    }
+}
+
+/// The agent reads which payments are uncertain, and an approver whose own amount turns out to
+/// repeat one is not taken to have agreed to that.
+#[tokio::test]
+async fn the_wallet_tools_say_what_is_uncertain() {
+    let (f, bank) = wallet(RailFunding::Wallet, false);
+    let pay = wallet_pay_tool(f.wallet.clone());
+    let rent = |amount: u64, cart: &str| {
+        json!({
+            "category": "other", "payee": { "id": "landlord" }, "amount": amount,
+            "currency": "USD", "description": "rent", "railData": { "cart": cart }
+        })
+    };
+    bank.answer(Answer::TimeOut);
+    pay.execute(Call::new("call-1", None), rent(600, "cart-1")).await.unwrap_err();
+    let open = f.wallet.uncertain().await.unwrap()[0].id.clone();
+
+    let status =
+        wallet_status_tool(f.wallet.clone()).execute(Call::new("call-2", None), json!({})).await;
+    assert_eq!(
+        status.unwrap()["uncertain"],
+        json!([{
+            "paymentId": open, "category": "other", "payee": "landlord", "amount": 600,
+            "reason": "the bank did not answer"
+        }])
+    );
+
+    bank.answer(Answer::Settle);
+    let lowered = Approver(rent(600, "cart-2"));
+    let answer = pay.execute(Call::new("call-3", Some(lowered)), rent(2_000, "cart-2")).await;
+    let answer = answer.unwrap();
+    assert_eq!(answer["status"], "held", "{answer}");
+    assert!(answer["reason"].as_str().unwrap().contains(&open), "{answer}");
+    assert_eq!(bank.calls(), 1);
 }

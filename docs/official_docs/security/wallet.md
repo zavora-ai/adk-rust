@@ -58,7 +58,8 @@ payee rules allows no payee; `PayeeRule::Any`, `PayeeRule::Id` and `PayeeRule::D
 | The wallet's currency and an amount above zero | Refused |
 | A payee rule allows the payee | Refused, `wallet.payee_outside_mandate` |
 | The mandate's rail is held and its data describes this payment | Refused |
-| The same payment is not [uncertain](#uncertain-payments) under another key | Refused, `wallet.payment_uncertain` |
+| The same payment is not [being made](#the-same-payment-asked-for-again) under another key | Refused, `wallet.payment_in_progress` |
+| The same payment is not [uncertain](#uncertain-payments) under another key | Refused, `wallet.payment_uncertain`; held for the owner when only the rail data differs |
 | The category is not paused | Refused, `wallet.category_paused` |
 | The amount is within `max_per_payment` | Held for the owner |
 | The category stays within `cap_per_period` | Held for the owner |
@@ -79,6 +80,38 @@ calls do.
 A payment key makes each payment exactly once: a repeated key returns the first outcome,
 and the same key for another payment is refused with `wallet.key_reused`.
 
+## The same payment, asked for again
+
+An agent that got no answer asks again under a new key. The wallet therefore compares every
+payment, one the owner approves included, with those that have no outcome yet. Two payments are the same
+when they pay the same amount to the same payee with the same rail data; the description and the
+category are not compared, since an agent may word or file it anew.
+
+| The earlier payment | The same payment | The same amount and payee, other rail data |
+|---------------------|------------------|--------------------------------------------|
+| Is being made by this process | Refused, `wallet.payment_in_progress` | Paid: another purchase |
+| Is being made by another process, or by one that stopped | Refused, `wallet.payment_in_progress` | Refused, `wallet.payment_in_progress` |
+| Is [uncertain](#uncertain-payments) | Refused, `wallet.payment_uncertain` | Held for the owner, since a payee that issues a cart or a challenge anew gives it another id |
+| Settled after this one was asked for | Refused, `wallet.payment_in_progress` | Paid |
+| Settled before, failed or was rejected | Paid | Paid |
+
+A refused payment does not use up its key, unless two processes were asked at the same moment: then
+it is recorded as failed, and a new attempt needs a new key. A second purchase at the same price goes through once
+the first has settled, so calls to a metered resource with a fixed price are paid one after the
+other; give payments that belong together, such as two invoices of one amount, their own rail data.
+
+Two processes that share a store are covered too. Each stores its payment as `executing` and then
+reads the open payments again, before any money moves, so of two that are asked at the same moment
+at least one sees the other and pays nothing; both may, and then neither pays. This needs a store in
+which a stored payment is visible to every later read:
+
+| Store | Why it holds |
+|-------|--------------|
+| `SqliteWalletStore` | One writer at a time on one file, and every read starts from the last commit |
+| `PostgresWalletStore` | The insert commits before the read starts, and `READ COMMITTED` sees every earlier commit. Connect to the primary: a replica lags behind it |
+| `RedisWalletStore` | Each step is one script and Redis runs one script at a time. Read from the primary, and note that a failover can lose the last writes |
+| `InMemoryWalletStore` | One lock, in one process |
+
 ## Uncertain payments
 
 A rail that times out may have paid. The wallet records such a payment as `uncertain`, not as
@@ -86,14 +119,16 @@ failed, keeps its debit and its budget, and raises a P2 alarm:
 
 | What happened | State |
 |---------------|-------|
-| The rail or the provider returned `Timeout`, `Cancelled` or `Internal`, or code `wallet.outcome_unknown` | `uncertain` |
-| The rail or the provider returned any other error: a refusal, or a payee that is down | `failed` |
-| The process stopped, or its caller gave up, while the payment was executing | `uncertain`, once it has been executing for `WalletBuilder::interrupted_after` (15 minutes) |
+| The rail or the provider returned `Timeout`, `Unavailable`, `Cancelled`, `Internal` or `Conflict`, or code `wallet.outcome_unknown` | `uncertain` |
+| The rail or the provider refused: `InvalidInput`, `Unauthorized`, `Forbidden`, `NotFound`, `RateLimited`, `Unsupported` or `ResourceExhausted` | `failed` |
+| The rail or the provider sent nothing, as when no connection could be opened, and says so with code `wallet.not_sent` in any category | `failed` |
+| The caller gave up while the payment was executing, as when a tool call times out | `uncertain`, at once |
+| The process stopped while the payment was executing | `uncertain`, once it has been executing for `WalletBuilder::interrupted_after` (15 minutes) |
 
-Until it is settled, asking again with its key, or for the same amount to the same payee with the
-same rail data under another key, is refused with `wallet.payment_uncertain`. The description
-and the category are not compared, since an agent may word or file it anew. A repeated metered call at the same price carries the
-same challenge, so it waits too. The payment is settled in one of three ways:
+`interrupted_after` sets how long the owner's alarm waits, not when a payment can be repeated: the
+same payment is refused from the moment the first one starts. Asking again with the key of an
+uncertain payment is refused with `wallet.payment_uncertain`. The payment is settled in one of
+three ways:
 
 - **The rail's own statement shows it.** `Wallet::reconcile` settles it at the amount shown. The
   provider's statement does not: it shows the debit taken before the rail was asked to pay. A
@@ -103,6 +138,14 @@ same challenge, so it waits too. The payment is settled in one of three ways:
   debit returned and its budget freed, and can be asked for again with a new key.
 - **The rail answers after all.** A payment that outlives `interrupted_after` still records its
   own outcome.
+
+`wallet_status` lists uncertain payments beside held ones. No tool settles one, since that takes a
+person's decision: a host that shows them to the owner calls `resolve_uncertain` with the answer.
+
+A payment whose outcome the store could not take is returned to its caller as it came out. It stays
+in flight, and the wallet records it on its next call; a process that stops before that leaves it
+to be found as interrupted. A debit the provider does not return stays on the failed payment as
+`debit_outstanding`, and `Wallet::reconcile` asks for it again.
 
 ```rust
 use adk_core::{ApprovalDecision, Result, SubjectRef};
@@ -124,7 +167,9 @@ async fn settle(wallet: &Wallet, payment_id: &str, receipt: Option<String>) -> R
 A held payment waits in the journal (`Wallet::held`). Only a person decides it:
 `Wallet::decide` takes an `ApprovalDecision` whose approver is a human — not an agent, not
 a service — and, when the wallet names owners (`WalletBuilder::owner`), one of them. An
-approved payment is paid beyond the mandate as the owner's act: it is recorded in the
+approved payment is paid beyond the mandate as the owner's act, unless it
+[may repeat another](#the-same-payment-asked-for-again): then it stays held, with that as its
+reason when it was held for another one. It is recorded in the
 category's owner-approved scope, counts toward the category's spend for the period, and
 leaves the cap unchanged. `Wallet::resume_category` lifts an anomaly pause the same way.
 
