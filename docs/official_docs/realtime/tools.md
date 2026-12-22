@@ -487,11 +487,19 @@ A tool bridged through `IntegratedRealtimeRunner` runs with a `RealtimeToolConte
 
 ## Tool concurrency
 
-Tools run beside the event stream on every runner. `max_concurrent_tools` (default 4) bounds
-how many run at once, and a further call waits for a free place:
+Tools run beside the event stream on every runner. Which of them run beside each other
+depends on the tool:
 
-| Runtime | Set with | Where a tool runs |
-|---------|----------|-------------------|
+| Call | Runs |
+|------|------|
+| An `adk_core::Tool` that is read-only (`is_read_only`), concurrency-safe (`is_concurrency_safe`) and in no batch (`batch_group`) — the rule `LlmAgent` uses, `adk_core::tool_may_overlap` | Beside other such calls, up to `max_concurrent_tools` (default 4) |
+| Any other `adk_core::Tool` | Alone, in the order the model made the calls. A tool declares nothing by default, so it runs alone |
+| A tool that names a `resource_lane` | Once it has the lane, which it takes after its approval and before its timeout starts |
+| A native handler on `RealtimeRunner` | Beside other calls, up to `max_concurrent_tools`. Set it to 1 when handlers must not overlap |
+| A native handler on `IntegratedRealtimeRunner` | Alone |
+
+| Runtime | Bound set with | Where a tool runs |
+|---------|----------------|-------------------|
 | `RealtimeAgent` | `max_concurrent_tools(n)` on the builder | On the agent's event loop |
 | `RealtimeRunner` | `RunnerConfig::max_concurrent_tools` | On the runner's event loop |
 | `IntegratedRealtimeRunner` | `RunnerConfig::max_concurrent_tools` | On a task of its own; `concurrent_tool_dispatch(false)` runs it inside `next_event`, which then returns no event until it ends |
@@ -527,8 +535,15 @@ These properties follow:
 - **An interruption does not cancel a tool.** A tool that is running when the user interrupts
   continues, and its result is sent under its call ID. No response is requested while the user
   has the floor.
+- **A panic is an answer.** A tool that panics is answered with an error, and the session goes
+  on. A non-idempotent one is recorded as an unknown outcome, as one that times out is.
 - **A tool outlives its session's end.** One that is running when the session closes finishes
-  and is recorded; its result is not sent, as nothing is there to take it.
+  and is recorded; its result is not sent, as nothing is there to take it. The same holds when
+  the run fails, on a provider error, a guardrail block or a spend refusal: the error is
+  reported after the running tools are recorded, and a call that has not started does not
+  start. The wait is bounded by the tool timeout.
+- **A result survives a reconnect.** With [session recovery](recovery.md), a result that
+  arrives while the session reconnects is delivered to the session that takes over.
 
 > **Important:** the bound governs concurrency, not parallelism. On `RealtimeAgent` and
 > `RealtimeRunner` handlers share the event loop's task, so a handler that blocks the thread —

@@ -456,12 +456,15 @@ impl IntegratedRealtimeRunnerBuilder {
         self
     }
 
-    /// Whether each tool dispatch runs on its own task, up to
-    /// [`RunnerConfig::max_concurrent_tools`] at once. On by default:
+    /// Whether each tool dispatch runs on its own task. On by default:
     /// [`next_event`](super::IntegratedRealtimeRunner::next_event) keeps returning provider
     /// events — audio, the user's transcript and interruptions included — while a tool runs or
     /// waits for a confirmation handler. The follow-up response is requested once the
     /// dispatching response has closed and every tool is in, as [`RealtimeRunner::run`] does.
+    ///
+    /// Calls run beside each other, up to [`RunnerConfig::max_concurrent_tools`], only where
+    /// their tool allows it ([`adk_core::tool_may_overlap`]); any other call runs alone, in the
+    /// order the model made it. Native handlers run alone.
     ///
     /// Pass `false` to dispatch inline: `next_event` then returns a call only after its result
     /// is sent, and nothing else is read from the provider until then.

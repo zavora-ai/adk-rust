@@ -328,7 +328,10 @@ pub struct RunnerConfig {
     pub auto_execute_tools: bool,
     /// Whether to automatically send tool responses.
     pub auto_respond_tools: bool,
-    /// Maximum concurrent tool executions.
+    /// Maximum concurrent tool executions. Native handlers on [`RealtimeRunner`] declare no
+    /// flags and run beside each other up to this bound, so set it to 1 when they must not.
+    /// An ADK tool on `IntegratedRealtimeRunner` runs beside others only where
+    /// [`adk_core::tool_may_overlap`] allows it; every other call there runs alone.
     pub max_concurrent_tools: usize,
 }
 
