@@ -434,7 +434,7 @@ every turn, through `Guardrail::validate_thinking`, before the rest of the turn:
   and lose the text a guardrail did not let through.
 - **What each guardrail checks.** `PiiRedactor` and `ModelArmor` screen thinking as they screen
   text. `ContentFilter` applies its blocked keywords; its lengths and required topics describe
-  the answer. `SchemaValidator` and `GroundedCitations` pass it. A guardrail of your own runs its
+  the answer. `SchemaValidator` and `CitationRequired` pass it. A guardrail of your own runs its
   `validate_preamble`, which defaults to `validate`.
 
 ### When a guardrail blocks
