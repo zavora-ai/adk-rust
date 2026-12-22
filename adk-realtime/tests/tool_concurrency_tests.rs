@@ -13,7 +13,7 @@ use adk_core::{Content, Event, Part, Tool, ToolContext};
 use adk_realtime::audio::{AudioChunk, AudioFormat};
 use adk_realtime::config::ToolDefinition;
 use adk_realtime::events::{ClientEvent, ErrorInfo, ToolCall, ToolResponse};
-use adk_realtime::runner::{EventHandler, RunnerConfig, ToolHandler};
+use adk_realtime::runner::{EventHandler, ToolHandler};
 use adk_realtime::session::{BoxedSession, ContextMutationOutcome};
 use adk_realtime::{
     RealtimeAgent, RealtimeConfig, RealtimeModel, RealtimeRunner, RealtimeSession,
@@ -790,6 +790,7 @@ async fn a_redelivered_call_waits_for_the_first_on_the_runner() {
 mod integrated {
     use super::*;
     use adk_realtime::integration::{IntegratedRealtimeRunner, IntegratedRealtimeRunnerBuilder};
+    use adk_realtime::runner::RunnerConfig;
 
     async fn runner(
         provider: &Arc<Provider>,
