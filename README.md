@@ -20,6 +20,12 @@ orchestration.
 > 3.1](docs/official_docs/whats-new-3.1.md) and the [CHANGELOG](CHANGELOG.md). All 51 crates
 > are available on [crates.io](https://crates.io/crates/adk-rust/3.1.0).
 >
+> **Thank you** to the contributors to 3.1: [@mengjunwei](https://github.com/mengjunwei) for the Anthropic stream fix
+> (#1571, #1572), [@juusirantala](https://github.com/juusirantala) for two OpenRouter tool-call reports (#1573, #1583),
+> [@mikefaille](https://github.com/mikefaille) for the Gemini Live Interactions transport and session recovery
+> proposals (#1622, #1623), and [@Suresh-cqu](https://github.com/Suresh-cqu) for the event metadata test coverage
+> report (#1594). [CONTRIBUTORS.md](CONTRIBUTORS.md) lists everyone.
+>
 > **Milestone:** ADK-Rust crossed **1M total crates.io downloads** across the workspace
 > crates on November 26, 2026.
 >
