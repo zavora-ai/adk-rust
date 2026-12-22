@@ -34,7 +34,8 @@
 //! | `vertex-live` | Vertex AI Live API with Application Default Credentials |
 //! | `livekit` | LiveKit WebRTC bridge |
 //! | `muse-voice` | Meta Muse Realtime Voice over WebSocket (the `muse` module); Experimental |
-//! | `heygen-avatar`, `did-avatar` | Video avatar providers |
+//! | `did-avatar` | D-ID video avatar, which speaks with its own model and voice |
+//! | `heygen-avatar` | HeyGen video avatar; HeyGen has retired its API, so it opens no session |
 //! | `integration` | `IntegratedRealtimeRunner` with sessions, memory, and plugins |
 //!
 //! | Feature | Enables |
@@ -106,12 +107,16 @@
 
 #![allow(clippy::result_large_err)]
 
+mod admission;
 pub mod agent;
 pub mod audio;
 pub mod config;
+mod dispatch;
 pub mod error;
 pub mod events;
+mod follow_up;
 pub mod model;
+mod playback;
 pub mod runner;
 pub mod session;
 

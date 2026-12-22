@@ -13,7 +13,7 @@ Build low-latency bidirectional audio flows with explicit session/event handling
 2. Validate session configuration and VAD settings.
 3. Handle client/server events with explicit match branches.
 4. Verify tool call lifecycle in realtime paths.
-5. Configure interruption detection (Manual or Automatic).
+5. Decide whether speech interrupts the model with `VadConfig::with_interrupt`; `InterruptionDetection` is not read yet.
 6. Use SessionUpdateConfig for mid-session context mutation (swap instructions/tools without dropping the call).
 
 ## Guardrails

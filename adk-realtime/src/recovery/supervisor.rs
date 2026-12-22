@@ -104,6 +104,7 @@ enum MediaWrite<'a> {
     Commit,
     Clear,
     Interrupt,
+    Truncate { item_id: &'a str, content_index: u32, heard: Duration },
     Event(ClientEvent),
 }
 
@@ -116,6 +117,9 @@ impl MediaWrite<'_> {
             Self::Commit => session.commit_audio().await,
             Self::Clear => session.clear_audio().await,
             Self::Interrupt => session.interrupt().await,
+            Self::Truncate { item_id, content_index, heard } => {
+                session.truncate_audio(item_id, content_index, heard).await
+            }
             Self::Event(event) => session.send_event(event).await,
         }
     }
@@ -129,6 +133,8 @@ fn is_media_event(event: &ClientEvent) -> bool {
             | ClientEvent::InputAudioBufferCommit
             | ClientEvent::InputAudioBufferClear
             | ClientEvent::ResponseCancel
+            | ClientEvent::ConversationItemTruncate { .. }
+            | ClientEvent::OutputAudioBufferClear
     )
 }
 
@@ -1003,6 +1009,15 @@ impl RealtimeSession for RecoverySupervisor {
 
     async fn interrupt(&self) -> Result<()> {
         self.shared.media(MediaWrite::Interrupt).await
+    }
+
+    async fn truncate_audio(
+        &self,
+        item_id: &str,
+        content_index: u32,
+        heard: Duration,
+    ) -> Result<()> {
+        self.shared.media(MediaWrite::Truncate { item_id, content_index, heard }).await
     }
 
     async fn send_event(&self, event: ClientEvent) -> Result<()> {

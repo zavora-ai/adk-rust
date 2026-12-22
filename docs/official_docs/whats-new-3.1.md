@@ -115,6 +115,12 @@ Guides: [Tool authorization](security/tool-authorization.md),
 `gemini-live-1` is the Gemini Live default. `RealtimeAgent` and the realtime runners host all
 three transports and meter sessions billed by duration.
 
+Tools run beside the event stream on `RealtimeAgent` and both runners, so a slow tool no
+longer holds back audio, transcripts or an interruption. Tools that are read-only and
+concurrency-safe run beside each other, and any other runs alone, as on `LlmAgent`. One
+response is requested once every result is in; see
+[Tool concurrency](realtime/tools.md#tool-concurrency).
+
 Guides: [Realtime providers](realtime/providers.md), [Recovery](realtime/recovery.md),
 [Telephony](realtime/telephony.md).
 

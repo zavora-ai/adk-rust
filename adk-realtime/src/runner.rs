@@ -4,19 +4,36 @@
 //! the ADK agent framework, handling tool execution and event routing.
 
 use crate::config::{RealtimeConfig, SessionUpdateConfig, ToolDefinition};
+use crate::dispatch::{Dispatched, Dispatches};
 use crate::error::{RealtimeError, Result};
 use crate::events::{ServerEvent, ToolCall, ToolResponse};
+use crate::follow_up::FollowUp;
 use crate::metering::{RealtimePricing, ResponseMeter};
 use crate::model::BoxedModel;
+use crate::playback::{Cut, Playback};
 use crate::session::ContextMutationOutcome;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::RwLock;
 
 /// How long a realtime tool may run before its call is answered with a timeout error.
 pub const DEFAULT_REALTIME_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How often a session update that needs a new connection is attempted before it is dropped.
+const MAX_RESUMPTION_ATTEMPTS: u8 = 3;
+
+/// The wait before a failed reconnection is attempted again, times the failures so far.
+const RESUMPTION_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// What a tool call may take besides the tool itself once nothing reads the provider any more:
+/// its ledger record, its callbacks and its screen.
+pub(crate) const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The tool calls [`RealtimeRunner::run`] has under way.
+type RunningTools<'a> =
+    futures::stream::FuturesUnordered<futures::future::BoxFuture<'a, Result<()>>>;
 
 /// The agent a realtime runner governs and meters its tool calls under unless
 /// [`RealtimeRunnerBuilder::agent_name`] names another; `IntegratedRealtimeRunner` also
@@ -238,7 +255,6 @@ pub trait EventHandler: Send + Sync {
         Ok(())
     }
 
-    /// Called on any error.
     /// Called when the provider transport ends and [`RealtimeRunner::run`] is returning.
     ///
     /// The runner does **not** reconnect automatically. Reconnection is deliberate: it
@@ -261,6 +277,7 @@ pub trait EventHandler: Send + Sync {
         Ok(())
     }
 
+    /// Called on any error.
     async fn on_error(&self, _error: &RealtimeError) -> Result<()> {
         Ok(())
     }
@@ -272,6 +289,29 @@ pub struct NoOpEventHandler;
 
 #[async_trait]
 impl EventHandler for NoOpEventHandler {}
+
+/// Whether `error` says the transport is gone. A tool result it could not carry is no failure
+/// of its own: the event stream reports how the session ended.
+pub(crate) fn transport_lost(error: &RealtimeError) -> bool {
+    matches!(
+        error,
+        RealtimeError::ConnectionError(_)
+            | RealtimeError::NotConnected
+            | RealtimeError::SessionClosed
+    )
+}
+
+/// The outcome of sending a tool result or asking for its answer: a session that is gone is no
+/// failure of the call, and the event stream reports how it ended.
+fn delivered(sent: Result<()>) -> Result<()> {
+    match sent {
+        Err(error) if transport_lost(&error) => {
+            tracing::warn!(error.kind = error.kind(), "a tool result could not be delivered");
+            Ok(())
+        }
+        sent => sent,
+    }
+}
 
 /// A tool call the run loop still has to dispatch.
 #[derive(Debug, Clone)]
@@ -288,7 +328,10 @@ pub struct RunnerConfig {
     pub auto_execute_tools: bool,
     /// Whether to automatically send tool responses.
     pub auto_respond_tools: bool,
-    /// Maximum concurrent tool executions.
+    /// Maximum concurrent tool executions. Native handlers on [`RealtimeRunner`] declare no
+    /// flags and run beside each other up to this bound, so set it to 1 when they must not.
+    /// An ADK tool on `IntegratedRealtimeRunner` runs beside others only where
+    /// [`adk_core::tool_may_overlap`] allows it; every other call there runs alone.
     pub max_concurrent_tools: usize,
 }
 
@@ -696,6 +739,9 @@ impl RealtimeRunnerBuilder {
             self.pricing,
         );
 
+        let playback = parking_lot::Mutex::new(Playback::new(config.output_audio_format));
+        let follow_up = FollowUp::new(!model.answers_on_its_own());
+
         Ok(RealtimeRunner {
             model,
             config: Arc::new(RwLock::new(config)),
@@ -704,10 +750,11 @@ impl RealtimeRunnerBuilder {
             event_handler: self.event_handler.unwrap_or_else(|| Arc::new(NoOpEventHandler)),
             session: Arc::new(RwLock::new(None)),
             state: Arc::new(RwLock::new(RunnerState::Idle)),
-            pending_tool_response: AtomicBool::new(false),
-            tool_permits: Arc::new(tokio::sync::Semaphore::new(max_concurrent_tools)),
-            outstanding_tools: Arc::new(AtomicUsize::new(0)),
-            response_closed_awaiting_tools: Arc::new(AtomicBool::new(false)),
+            swap: tokio::sync::Mutex::new(()),
+            closed: AtomicBool::new(false),
+            dispatches: Dispatches::new(max_concurrent_tools, follow_up),
+            answer_awaited: tokio::sync::Notify::new(),
+            playback,
             governance,
             control,
             confirmation: self.confirmation,
@@ -767,17 +814,19 @@ pub struct RealtimeRunner {
     event_handler: Arc<dyn EventHandler>,
     session: Arc<RwLock<Option<Arc<dyn crate::session::RealtimeSession>>>>,
     state: Arc<RwLock<RunnerState>>,
-    /// Set when tool output(s) have been sent for the in-flight response and a
-    /// single follow-up `create_response` is owed once that response finishes.
-    pending_tool_response: AtomicBool,
-    /// Bounds how many tool handlers run at once, from
-    /// [`RunnerConfig::max_concurrent_tools`].
-    tool_permits: Arc<tokio::sync::Semaphore>,
-    /// Tool calls dispatched for the current response and not yet finished.
-    outstanding_tools: Arc<AtomicUsize>,
-    /// Set when the dispatching response closed while tool calls were still running, so
-    /// the follow-up `create_response` is owed by whichever tool finishes last.
-    response_closed_awaiting_tools: Arc<AtomicBool>,
+    /// Held from the moment a swap takes the old session out until the new one is in, so a
+    /// reader that finds no session waits for it.
+    swap: tokio::sync::Mutex<()>,
+    /// Set by [`close`](Self::close), so a reconnection under way does not outlive it.
+    closed: AtomicBool,
+    /// The tool calls under way, up to [`RunnerConfig::max_concurrent_tools`] at once, and the
+    /// response their results owe.
+    dispatches: Arc<Dispatches>,
+    /// Signalled when a session update is queued or an answer is awaited; see
+    /// [`answer_overdue`](Self::answer_overdue).
+    answer_awaited: tokio::sync::Notify,
+    /// What the user has heard of the model's speech.
+    playback: parking_lot::Mutex<Playback>,
     /// Policy, kill switches, and confirmation applied to every dispatched call.
     governance: ToolGovernance,
     /// The runner's own kill switch, also among `governance.config.governance`.
@@ -858,9 +907,39 @@ impl RealtimeRunner {
     pub async fn connect(&self) -> Result<()> {
         let config = self.config.read().await.clone();
         let session = self.connect_scope().within(self.model.connect(config)).await?;
-        let mut guard = self.session.write().await;
-        *guard = Some(session.into());
+        self.closed.store(false, Ordering::Release);
+        self.install(session).await;
+        // The connection carries every update made so far.
+        *self.state.write().await = RunnerState::Idle;
         Ok(())
+    }
+
+    /// Makes `session` the current one, with a conversation in which nothing is owed yet.
+    async fn install(&self, session: crate::session::BoxedSession) {
+        *self.session.write().await = Some(session.into());
+        self.dispatches.follow_up.lock().session_replaced();
+        self.playback.lock().clear();
+    }
+
+    /// The session to read next. Waits for a swap under way, and retries one that failed until
+    /// it connects or its attempts are used up. `None` when there is no session to go on with.
+    async fn current_session(&self) -> Option<Arc<dyn crate::session::RealtimeSession>> {
+        loop {
+            drop(self.swap.lock().await);
+            if let Ok(session) = self.session_handle().await {
+                return Some(session);
+            }
+            let failures = match &*self.state.read().await {
+                RunnerState::PendingResumption { attempts, .. }
+                    if !self.closed.load(Ordering::Acquire) =>
+                {
+                    *attempts
+                }
+                _ => return None,
+            };
+            tokio::time::sleep(RESUMPTION_BACKOFF * u32::from(failures)).await;
+            self.run_pending_resumption().await;
+        }
     }
 
     /// The scope a model metered by duration, such as GPT-Live, meters its session in.
@@ -970,6 +1049,17 @@ impl RealtimeRunner {
     /// a resumption is already pending, the previous pending resumption is replaced. This is
     /// intentional: pending session updates represent desired end state, not an ordered command queue.
     /// The policy is last write wins.
+    ///
+    /// [`run`](Self::run) and [`next_event`](Self::next_event) wait while the session is
+    /// swapped and go on with the new one. A tool result belongs to the session that made the
+    /// call, so a swap waits for the running tools and for the answer to their results. A
+    /// reconnection that fails is attempted three times in all while the events are read;
+    /// after that the event stream ends as a disconnect.
+    ///
+    /// # Errors
+    ///
+    /// Returns the provider's error when the update, or the first attempt to reconnect, fails.
+    /// The update itself is kept for the next connection.
     pub async fn update_session_with_bridge(
         &self,
         config: SessionUpdateConfig,
@@ -1008,104 +1098,121 @@ impl RealtimeRunner {
 
             // PATH B: Rigid Initialization (e.g., Gemini)
             // The provider requires us to tear down the WebSocket and establish a new one (Phantom Reconnect).
-            ContextMutationOutcome::RequiresResumption(new_config) => {
-                drop(session); // CRITICAL: Drop the cloned handle before attempting state mutation.
+            ContextMutationOutcome::RequiresResumption(config) => {
+                drop(session);
 
-                // 4. Check the Runner's internal state machine to ensure it is safe to tear down the socket.
-                let mut state_guard = self.state.write().await;
-
-                if *state_guard == RunnerState::Idle {
-                    // Safe to reconnect: The model is neither generating audio nor executing a tool.
-                    drop(state_guard); // Free state lock before the heavy async network operation.
-                    tracing::info!("Runner is idle. Executing resumption immediately.");
-
-                    if let Err(e) =
-                        self.execute_resumption((*new_config).clone(), bridge_message.clone()).await
-                    {
-                        tracing::error!("Immediate resumption failed: {}. Queueing for retry.", e);
-                        // If the reconnect fails (e.g., transient network issue), we must not lose the mutation intent.
-                        // We push it back into the queue for the background loop to retry.
-                        let mut fallback_state = self.state.write().await;
-                        *fallback_state = RunnerState::PendingResumption {
-                            config: Box::new(*new_config),
-                            bridge_message,
-                            attempts: 1,
-                        };
-                        return Err(e);
-                    }
-                } else {
-                    // Unsafe to reconnect: Tearing down the socket now would corrupt the in-flight context.
-                    // We must queue the mutation. The event loop will execute it once it returns to Idle.
-                    if let RunnerState::PendingResumption { .. } = *state_guard {
+                let resumable = {
+                    let mut state = self.state.write().await;
+                    if let RunnerState::PendingResumption { .. } = *state {
                         tracing::warn!(
                             "Runner already had a pending resumption. Overwriting with last-write-wins policy."
                         );
-                    } else {
-                        tracing::info!("Runner is busy ({:?}). Queueing resumption.", *state_guard);
                     }
-
-                    // Queue the intent using a last-write-wins policy.
-                    *state_guard = RunnerState::PendingResumption {
-                        config: new_config,
-                        bridge_message,
-                        attempts: 0,
-                    };
-                }
-                Ok(())
+                    // Tearing the socket down during a response or a tool call would lose it;
+                    // the event loop runs the resumption once the turn is over. Asked of the
+                    // follow-up and not of `state`, which learns of a response only where the
+                    // provider announces it.
+                    let resumable = self.dispatches.follow_up.lock().is_settled();
+                    *state = RunnerState::PendingResumption { config, bridge_message, attempts: 0 };
+                    resumable
+                };
+                self.answer_awaited.notify_one();
+                if resumable { self.resume_pending().await } else { Ok(()) }
             }
         }
     }
 
-    /// Internal helper to execute a transport resumption (teardown and rebuild).
-    async fn execute_resumption(
-        &self,
-        new_config: crate::config::RealtimeConfig,
-        bridge_message: Option<String>,
-    ) -> Result<()> {
-        tracing::warn!("Executing transport resumption with new configuration.");
+    /// Swaps the session for one with the pending resumption's configuration, and again while
+    /// a newer update arrives meanwhile. The resumption stays pending until it succeeds or its
+    /// attempts are used up, so a caller that drops this future loses no update.
+    async fn resume_pending(&self) -> Result<()> {
+        let _swap = self.swap.lock().await;
+        loop {
+            let pending = self.state.read().await.clone();
+            let RunnerState::PendingResumption { config, bridge_message, attempts } = &pending
+            else {
+                return Ok(());
+            };
+            if self.closed.load(Ordering::Acquire) {
+                return Err(RealtimeError::SessionClosed);
+            }
+            tracing::info!(attempt = attempts + 1, "reconnecting with the new configuration");
 
-        // 1. Extract the old session safely under the write lock.
-        let old_session = {
-            let mut write_guard = self.session.write().await;
-            write_guard.take()
-        };
+            // Taken out first and closed without the lock, so nothing is sent on a session
+            // that is going away.
+            let old_session = self.session.write().await.take();
+            if let Some(session) = old_session
+                && let Err(e) = session.close().await
+            {
+                tracing::warn!(error.kind = e.kind(), "the old session did not close cleanly");
+            }
 
-        // 2. Explicitly tear down the old WebSocket connection to release upstream resources.
-        // Do this WITHOUT holding the lock across `.await`.
-        if let Some(session) = old_session
-            && let Err(e) = session.close().await
-        {
-            tracing::warn!("Failed to cleanly close old session during resumption: {}", e);
+            // On a provider that resumes sessions (Gemini Live) the configuration carries the
+            // cached `resumeToken`.
+            let connected =
+                self.connect_scope().within(self.model.connect((**config).clone())).await;
+            let new_session = match connected {
+                Ok(session) => session,
+                Err(error) => {
+                    let mut state = self.state.write().await;
+                    if *state == pending {
+                        *state = if attempts + 1 >= MAX_RESUMPTION_ATTEMPTS {
+                            tracing::error!("the session could not be reconnected; giving up");
+                            RunnerState::Idle
+                        } else {
+                            RunnerState::PendingResumption {
+                                config: config.clone(),
+                                bridge_message: bridge_message.clone(),
+                                attempts: attempts + 1,
+                            }
+                        };
+                    }
+                    return Err(error);
+                }
+            };
+            if self.closed.load(Ordering::Acquire) {
+                let _ = new_session.close().await;
+                return Err(RealtimeError::SessionClosed);
+            }
+            self.install(new_session).await;
+            let superseded = {
+                let mut state = self.state.write().await;
+                let superseded = *state != pending;
+                if !superseded {
+                    *state = RunnerState::Idle;
+                }
+                superseded
+            };
+            if superseded {
+                continue;
+            }
+            tracing::info!("reconnected with the new configuration");
+
+            // Explains the change to the model, such as a new persona.
+            if let Some(message) = bridge_message.clone() {
+                self.inject_bridge_message(message).await?;
+            }
+            return Ok(());
         }
+    }
 
-        // 3. Establish a brand new connection using the provider-agnostic factory interface.
-        // If the provider supports resumption natively (like Gemini), the `new_config`
-        // payload already contains the cached `resumeToken`.
-        let new_session = self.connect_scope().within(self.model.connect(new_config)).await?;
-
-        // 4. Overwrite the active session pointer with the newly connected transport.
-        {
-            let mut write_guard = self.session.write().await;
-            *write_guard = Some(new_session.into());
+    /// Runs the pending resumption for the event loop, which reports a failure to the handler
+    /// and goes on: the next read retries it or ends the stream.
+    async fn run_pending_resumption(&self) {
+        if let Err(error) = self.resume_pending().await {
+            tracing::error!(error.kind = error.kind(), "reconnecting the session failed");
+            if let Err(error) = self.event_handler.on_error(&error).await {
+                tracing::warn!(error.kind = error.kind(), "the error handler failed");
+            }
         }
-
-        // 5. If the orchestrator provided a bridge message (e.g. to explain the domain shift),
-        // safely inject it into the new connection's context window.
-        if let Some(msg) = bridge_message {
-            self.inject_bridge_message(msg).await?;
-        }
-
-        tracing::info!("Resumption complete. New transport established.");
-        Ok(())
     }
 
     /// Internal helper to safely inject a bridge message directly into the active session.
     ///
     /// This intentionally bypasses the `send_client_event` router to avoid `E0733`
     /// (un-Boxed async recursion) where `send_client_event` -> `update_session` ->
-    /// `execute_resumption` -> `send_client_event` creates an infinite compiler loop.
+    /// `resume_pending` -> `send_client_event` creates an infinite compiler loop.
     async fn inject_bridge_message(&self, msg: String) -> Result<()> {
-        tracing::info!("Injecting bridge message post-resumption.");
         let event = crate::events::ClientEvent::Message {
             role: "user".to_string(),
             parts: vec![adk_core::types::Part::Text { text: msg }],
@@ -1162,9 +1269,74 @@ impl RealtimeRunner {
     }
 
     /// Interrupt the current response.
+    ///
+    /// Tools that are running continue, and their results are still sent under their call
+    /// IDs. The runner requests no response for them: the next one the application requests,
+    /// or the provider starts, answers them.
+    ///
+    /// Stop your own playback too. The provider is told how much of the reply the user heard,
+    /// as it is when the user interrupts by speaking; see
+    /// [`report_playback`](Self::report_playback).
     pub async fn interrupt(&self) -> Result<()> {
         let session = self.session_handle().await?;
-        session.interrupt().await
+        self.dispatches.follow_up.lock().interrupted();
+        session.interrupt().await?;
+        self.truncate_unheard().await;
+        Ok(())
+    }
+
+    /// Reports that `played` of the speech of `item_id` has been played to the user.
+    ///
+    /// When the user interrupts, the provider is told what they heard, so the model does not
+    /// take the rest as said. OpenAI takes this over a WebSocket; over WebRTC and SIP it plays
+    /// the audio and knows by itself, and Gemini Live has no such message.
+    /// The runner estimates the position as if audio plays as soon as it arrives. An
+    /// application whose player starts late, or pauses, reports the real position here,
+    /// before the interruption: the estimate goes on from the last report.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::time::Duration;
+    ///
+    /// use adk_realtime::RealtimeRunner;
+    ///
+    /// /// Called by the player, which knows how many samples it has output.
+    /// fn on_progress(runner: &RealtimeRunner, item_id: &str, samples: u64) {
+    ///     runner.report_playback(item_id, Duration::from_millis(samples / 24));
+    /// }
+    /// ```
+    pub fn report_playback(&self, item_id: &str, played: std::time::Duration) {
+        self.playback.lock().reported(item_id, played, tokio::time::Instant::now());
+    }
+
+    /// Tells the provider where the user stopped hearing the model.
+    async fn truncate_unheard(&self) {
+        let cuts = self.playback.lock().cut(tokio::time::Instant::now());
+        if cuts.is_empty() {
+            return;
+        }
+        let Ok(session) = self.session_handle().await else { return };
+        for Cut { item_id, content_index, heard } in cuts {
+            if let Err(error) = session.truncate_audio(&item_id, content_index, heard).await {
+                tracing::warn!(
+                    error.kind = error.kind(),
+                    item.id = %item_id,
+                    "the interrupted reply was not truncated"
+                );
+            }
+        }
+    }
+
+    /// Why the provider ended the stream, once [`Self::next_event`] has returned
+    /// `None`.
+    ///
+    /// Callers that poll `next_event` never see the runner's `on_disconnect`
+    /// dispatch, so without this a provider that deliberately closed an idle
+    /// session is indistinguishable from a dropped socket — and both get
+    /// recorded as the same generic stream failure.
+    pub async fn disconnect_reason(&self) -> Option<crate::session::DisconnectReason> {
+        self.session_handle().await.ok().and_then(|session| session.disconnect_reason())
     }
 
     /// Get the next raw event from the session.
@@ -1185,38 +1357,52 @@ impl RealtimeRunner {
     ///     }
     /// }
     /// ```
-    /// Why the provider ended the stream, once [`Self::next_event`] has returned
-    /// `None`.
-    ///
-    /// Callers that poll `next_event` never see the runner's `on_disconnect`
-    /// dispatch, so without this a provider that deliberately closed an idle
-    /// session is indistinguishable from a dropped socket — and both get
-    /// recorded as the same generic stream failure.
-    pub async fn disconnect_reason(&self) -> Option<crate::session::DisconnectReason> {
-        self.session_handle().await.ok().and_then(|session| session.disconnect_reason())
-    }
-
     pub async fn next_event(&self) -> Option<Result<ServerEvent>> {
-        let session = match self.session_handle().await {
-            Ok(session) => session,
-            Err(_) => {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                return None;
+        let event = self.read_event().await?;
+        if let Ok(event) = &event {
+            if let Err(error) = self.observe_event(event).await {
+                return Some(Err(error));
             }
-        };
-
-        // Some sessions might yield inside next_event, but just in case, yield here too
-        tokio::task::yield_now().await;
-        let event = session.next_event().await?;
-        if let Ok(event) = &event
-            && let Err(error) = self.observe_event(event).await
-        {
-            return Some(Err(error));
+            if let ServerEvent::ResponseDone { .. } = event {
+                self.check_resumption_queue().await;
+            }
         }
         Some(event)
     }
 
-    /// Meters `event` when it starts or ends a response.
+    /// Reads the session's next event without observing it, so a caller may drop the read for
+    /// another branch of a `select!` and lose nothing. Goes on with the new session when this
+    /// one is swapped.
+    pub(crate) async fn read_event(&self) -> Option<Result<ServerEvent>> {
+        let Some(mut session) = self.current_session().await else {
+            // A caller that polls without a session does not spin.
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            return None;
+        };
+        loop {
+            // Some sessions might yield inside next_event, but just in case, yield here too
+            tokio::task::yield_now().await;
+            let event = tokio::select! {
+                biased;
+                event = session.next_event() => event,
+                () = self.answer_overdue() => {
+                    self.check_resumption_queue().await;
+                    session = self.current_session().await?;
+                    continue;
+                }
+            };
+            if let Some(event) = event {
+                return Some(event);
+            }
+            match self.current_session().await {
+                Some(next) if !Arc::ptr_eq(&next, &session) => session = next,
+                _ => return None,
+            }
+        }
+    }
+
+    /// Follows the conversation's state through `event`, and meters it when it starts or
+    /// ends a response.
     ///
     /// Returns the usage a `ResponseDone` reported, priced with
     /// [`realtime_pricing`](RealtimeRunnerBuilder::realtime_pricing).
@@ -1229,6 +1415,45 @@ impl RealtimeRunner {
         &self,
         event: &ServerEvent,
     ) -> Result<Option<adk_core::UsageMetadata>> {
+        self.dispatches.follow_up.lock().observe(event);
+        match event {
+            ServerEvent::ResponseCreated { .. } => {
+                let mut state = self.state.write().await;
+                if let RunnerState::Idle = *state {
+                    *state = RunnerState::Generating;
+                }
+            }
+            ServerEvent::FunctionCallDone { .. } => {
+                let mut state = self.state.write().await;
+                if let RunnerState::Generating | RunnerState::Idle = *state {
+                    *state = RunnerState::ExecutingTool;
+                }
+            }
+            ServerEvent::AudioDelta { item_id, content_index, delta, .. } => {
+                let now = tokio::time::Instant::now();
+                self.playback.lock().received(item_id, *content_index, delta.len(), now);
+            }
+            ServerEvent::SpeechStarted { .. } => {
+                let interrupts = {
+                    let config = self.config.read().await;
+                    let vad = config.turn_detection.as_ref();
+                    vad.and_then(|vad| vad.interrupt_response) != Some(false)
+                };
+                if interrupts {
+                    self.truncate_unheard().await;
+                }
+            }
+            // Gemini's resumption handle, for the next connection.
+            ServerEvent::SessionUpdated { session, .. } => {
+                if let Some(token) = session.get("resumeToken").and_then(|token| token.as_str()) {
+                    let mut config = self.config.write().await;
+                    let mut extra = config.extra.take().unwrap_or_else(|| serde_json::json!({}));
+                    extra["resumeToken"] = serde_json::Value::String(token.to_string());
+                    config.extra = Some(extra);
+                }
+            }
+            _ => {}
+        }
         let Some(meter) = &self.meter else {
             return Ok(None);
         };
@@ -1254,20 +1479,88 @@ impl RealtimeRunner {
         &self.governance.scope
     }
 
-    /// Counts a tool dispatch the caller runs outside [`run`](Self::run), so the follow-up
-    /// response waits for it; pair with [`end_dispatch`](Self::end_dispatch).
-    #[cfg(feature = "integration")]
-    pub(crate) fn begin_dispatch(&self) {
-        self.outstanding_tools.fetch_add(1, Ordering::AcqRel);
+    /// Runs `dispatch`, the call `call` counts, once its turn has come. The response owed after
+    /// the results waits for it.
+    ///
+    /// A panic around the tool, in a plugin or a result screen, is answered as an error; a
+    /// panic of the tool itself is answered by the dispatch.
+    pub(crate) async fn run_dispatch(
+        &self,
+        mut call: Dispatched,
+        call_id: &str,
+        name: &str,
+        dispatch: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<()> {
+        use futures::FutureExt;
+
+        // Waited for here and not by the caller, so queueing a call never blocks event intake.
+        if !call.admitted().await {
+            tracing::debug!(tool.name = %name, call.id = %call_id, "the run ended before the call started");
+            return Ok(());
+        }
+        let delivered = match std::panic::AssertUnwindSafe(dispatch).catch_unwind().await {
+            Ok(delivered) => delivered,
+            Err(_panic) => {
+                tracing::error!(tool.name = %name, call.id = %call_id, "a realtime tool dispatch panicked");
+                let answer = serde_json::json!({
+                    "error": format!("Tool '{name}' failed: its dispatch panicked")
+                });
+                self.send_tool_result(call_id, answer).await
+            }
+        };
+        call.finish();
+        delivered.and(self.request_follow_up().await)
     }
 
-    /// Marks a dispatch counted by [`begin_dispatch`](Self::begin_dispatch) as finished.
-    /// Returns `true` when the dispatching response closed meanwhile, so the caller owes
-    /// the follow-up response ([`respond_after_tools`](Self::respond_after_tools)).
+    /// Waits until a queued session update need wait no longer for an answer the provider does
+    /// not announce. Pending for as long as there is no such update or no such answer.
+    async fn answer_overdue(&self) {
+        loop {
+            // Both bound first: neither guard may live across a wait.
+            let due = self.dispatches.follow_up.lock().answer_due();
+            let queued = matches!(*self.state.read().await, RunnerState::PendingResumption { .. });
+            match due.filter(|_| queued) {
+                Some(due) => {
+                    tokio::time::sleep_until(due).await;
+                    self.dispatches.follow_up.lock().answer_overdue();
+                    return;
+                }
+                None => self.answer_awaited.notified().await,
+            }
+        }
+    }
+
+    /// Counts a call as dispatched and takes its place in line, before its future is first
+    /// polled. `overlaps` says whether it may run beside other calls.
+    pub(crate) fn dispatch_started(&self, call_id: &str, overlaps: bool) -> Dispatched {
+        self.dispatches.start(call_id, overlaps)
+    }
+
+    /// Waits until one more dispatch has settled. Returns `false` at once when none is left.
     #[cfg(feature = "integration")]
-    pub(crate) fn end_dispatch(&self) -> bool {
-        self.outstanding_tools.fetch_sub(1, Ordering::AcqRel) == 1
-            && self.response_closed_awaiting_tools.swap(false, Ordering::AcqRel)
+    pub(crate) async fn dispatch_settled(&self) -> bool {
+        self.dispatches.settled().await
+    }
+
+    /// Whether `event` refuses a response the runner requested and will request again. Asked
+    /// before [`observe_event`](Self::observe_event).
+    pub(crate) fn repeats_request(&self, event: &ServerEvent) -> bool {
+        self.dispatches.follow_up.lock().repeats(event)
+    }
+
+    /// Requests the response owed after tool results, unless a tool is running, a response is
+    /// active or the caller is speaking; each of those ends with an event or a result that
+    /// asks again.
+    pub(crate) async fn request_follow_up(&self) -> Result<()> {
+        // Bound first: the guard must not live across the await.
+        let request = self.dispatches.follow_up.lock().take_request();
+        if request {
+            self.answer_awaited.notify_one();
+            if let Ok(session) = self.session_handle().await {
+                delivered(session.create_response().await)?;
+            }
+        }
+        Ok(())
     }
 
     /// Send a tool response to the session.
@@ -1313,7 +1606,10 @@ impl RealtimeRunner {
     /// Used by the integration layer, which runs ADK tools through its own policy pipeline and
     /// then needs the result delivered exactly as `execute_tool_call` would deliver it: the
     /// output is sent now, and the single follow-up `create_response` is deferred until the
-    /// dispatching response closes, so several parallel calls produce one response.
+    /// dispatching response closes, so several parallel calls produce one response. A result
+    /// that arrives after the session ended is dropped; one that arrives while
+    /// [recovery](RealtimeRunnerBuilder::recovery) reconnects goes to the session that takes
+    /// over.
     ///
     /// # Example
     ///
@@ -1326,51 +1622,119 @@ impl RealtimeRunner {
             return Ok(());
         }
 
+        // Whether the session still takes it is the session's to say: one that is being
+        // recovered is not connected, and holds the result for the session that takes over.
         if let Ok(session) = self.session_handle().await {
-            session.send_tool_output(ToolResponse { call_id: call_id.to_string(), output }).await?;
-            self.pending_tool_response.store(true, Ordering::Release);
+            let response = ToolResponse { call_id: call_id.to_string(), output };
+            let sending = self.dispatches.sending(call_id);
+            let sent = session.send_tool_output(response).await;
+            sending.finish(sent.is_ok());
+            delivered(sent)?;
         }
         Ok(())
     }
 
     /// Run the event loop, processing events until disconnected.
+    ///
+    /// Tools run beside the loop, up to [`RunnerConfig::max_concurrent_tools`] at once, so
+    /// audio, transcripts and interruptions are handled while they run. Every result is sent
+    /// under its call ID, and one response is requested once all of them are in.
+    ///
+    /// | While a tool runs | What happens to it |
+    /// |---|---|
+    /// | The caller speaks | It continues and its result is sent. The provider's answer to the caller covers it, or one response is requested after that answer |
+    /// | [`interrupt`](Self::interrupt) | It continues and its result is sent; the application's next response answers it |
+    /// | The session ends, is [closed](Self::close), or `run` fails | It finishes, within the tool timeout, before `run` returns; its result is not sent. After a failure a call that has not started does not |
+    /// | It panics | The call is answered with an error and the loop goes on |
+    ///
+    /// Native handlers declare no concurrency flags, so they run beside each other up to the
+    /// bound.
     pub async fn run(&self) -> Result<()> {
-        use futures::stream::{FuturesUnordered, StreamExt};
+        use futures::StreamExt;
 
         // Tool handlers run as futures on this set rather than inline, so reading the next
-        // provider event never waits for a tool. `max_concurrent_tools` bounds how many
-        // are past their permit acquisition at once.
-        let mut running_tools = FuturesUnordered::new();
+        // provider event never waits for a tool.
+        let mut running_tools = RunningTools::new();
+        let ended = self.process_events(&mut running_tools).await;
+        if ended.is_err() {
+            self.dispatches.turn_away_waiting();
+            // Nobody would hear the answer to what the running tools still deliver.
+            self.dispatches.follow_up.lock().interrupted();
+        }
 
+        // However the loop ended, dispatched tools finish rather than being dropped mid-flight,
+        // where the outcome of their effects would be unknown. A tool ends within its timeout;
+        // a call that waits for something without one, such as an approver, is given up.
+        let mut drained = Ok(());
         loop {
-            let session = self.session_handle().await?;
-            let old_session_id = session.session_id().to_string();
+            match tokio::time::timeout(self.tool_timeout + DRAIN_GRACE, running_tools.next()).await
+            {
+                Ok(Some(finished)) => drained = drained.and(finished),
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::warn!(
+                        tool.calls = running_tools.len(),
+                        "tool calls did not finish after the session ended; they are dropped"
+                    );
+                    break;
+                }
+            }
+        }
+        ended?;
+        drained?;
+        // Surfaced distinctly: `run` returning `Ok(())` alone cannot be told apart from a
+        // graceful `close`.
+        self.event_handler.on_disconnect().await
+    }
 
-            // With no tools in flight there is nothing to drain, and polling an empty
-            // `FuturesUnordered` in a `select!` would spin.
-            let event = if running_tools.is_empty() {
-                session.next_event().await
-            } else {
-                tokio::select! {
-                    biased;
-                    Some(finished) = running_tools.next() => {
-                        let () = finished?;
-                        continue;
-                    }
-                    event = session.next_event() => event,
+    /// Reads and handles events until the session ends, adding the calls it dispatches to
+    /// `running_tools`.
+    async fn process_events<'a>(&'a self, running_tools: &mut RunningTools<'a>) -> Result<()> {
+        use futures::StreamExt;
+
+        let mut started = false;
+        loop {
+            let session = match self.current_session().await {
+                Some(session) => session,
+                None if started => return Ok(()),
+                None => return Err(RealtimeError::connection("Not connected")),
+            };
+            started = true;
+
+            let event = tokio::select! {
+                biased;
+                // The pattern does not match with no tools in flight, which leaves the others.
+                Some(finished) = running_tools.next() => {
+                    finished?;
+                    self.check_resumption_queue().await;
+                    continue;
+                }
+                event = session.next_event() => event,
+                () = self.answer_overdue() => {
+                    self.check_resumption_queue().await;
+                    continue;
                 }
             };
 
             match event {
                 Some(Ok(event)) => {
+                    let repeats = self.repeats_request(&event);
                     if let Err(error) = self.observe_event(&event).await {
                         self.event_handler.on_error(&error).await?;
                         let _ = self.close().await;
                         return Err(error);
                     }
+                    if repeats {
+                        tracing::debug!("a response is active; the request is repeated after it");
+                        continue;
+                    }
                     if let Some(call) = self.handle_event(event).await? {
-                        self.outstanding_tools.fetch_add(1, Ordering::AcqRel);
-                        running_tools.push(self.run_tool_call(call));
+                        let dispatched = self.dispatch_started(&call.call_id, true);
+                        running_tools.push(Box::pin(async move {
+                            let PendingToolCall { call_id, name, arguments } = &call;
+                            let dispatch = self.execute_tool_call(call_id, name, arguments);
+                            self.run_dispatch(dispatched, call_id, name, dispatch).await
+                        }));
                     }
                 }
                 Some(Err(e)) => {
@@ -1378,69 +1742,19 @@ impl RealtimeRunner {
                     return Err(e);
                 }
                 None => {
-                    // Session closed or swapped out. Check if a new session was installed (e.g., during reconnect).
-                    let current_session_id = self.session_id().await;
-                    if let Some(id) = current_session_id
-                        && id != old_session_id
+                    if let Some(next) = self.current_session().await
+                        && !Arc::ptr_eq(&next, &session)
                     {
-                        // A new session handle was installed concurrently. Continue polling.
                         continue;
                     }
-                    // A real disconnect. Let dispatched tools finish so their output and
-                    // the follow-up response are not dropped mid-flight.
-                    while let Some(finished) = running_tools.next().await {
-                        finished?;
-                    }
-                    // Surfaced distinctly: `run` returning `Ok(())` alone cannot be told
-                    // apart from a graceful `close`.
-                    self.event_handler.on_disconnect().await?;
-                    break;
+                    return Ok(());
                 }
             }
         }
-        Ok(())
-    }
-
-    /// Run one dispatched tool call under the configured concurrency bound.
-    ///
-    /// The permit is acquired inside the future so queueing a call never blocks the event
-    /// loop; the bound applies to execution, not to admission.
-    async fn run_tool_call(&self, call: PendingToolCall) -> Result<()> {
-        let permit = Arc::clone(&self.tool_permits).acquire_owned().await;
-        let result = self.execute_tool_call(&call.call_id, &call.name, &call.arguments).await;
-        drop(permit);
-
-        // The follow-up response is owed once *every* dispatched tool is in and the
-        // dispatching response has closed, whichever happens last. Before tools ran
-        // concurrently, ordering was implicit: `ResponseDone` could not arrive until the
-        // inline await returned. It can now, so the last tool to finish issues it.
-        if self.outstanding_tools.fetch_sub(1, Ordering::AcqRel) == 1
-            && self.response_closed_awaiting_tools.swap(false, Ordering::AcqRel)
-        {
-            self.respond_after_tools().await?;
-        }
-        result
     }
 
     /// Process a single event.
     async fn handle_event(&self, event: ServerEvent) -> Result<Option<PendingToolCall>> {
-        // Track state transitions before forwarding the event
-        match &event {
-            ServerEvent::ResponseCreated { .. } => {
-                let mut state = self.state.write().await;
-                if let RunnerState::Idle = *state {
-                    *state = RunnerState::Generating;
-                }
-            }
-            ServerEvent::FunctionCallDone { .. } => {
-                let mut state = self.state.write().await;
-                if let RunnerState::Generating | RunnerState::Idle = *state {
-                    *state = RunnerState::ExecutingTool;
-                }
-            }
-            _ => {}
-        }
-
         match event {
             ServerEvent::AudioDelta { delta, item_id, .. } => {
                 self.event_handler.on_audio(&delta, &item_id).await?;
@@ -1457,12 +1771,14 @@ impl RealtimeRunner {
             ServerEvent::SpeechStopped { audio_end_ms, .. } => {
                 self.event_handler.on_speech_stopped(audio_end_ms).await?;
             }
+            // A recovered session is asked for the answer the lost one owed.
+            ServerEvent::SessionCreated { .. } => self.request_follow_up().await?,
             ServerEvent::ResponseDone { .. } => {
                 self.event_handler.on_response_done().await?;
                 // If this response dispatched tool call(s), send the one owed
                 // follow-up response now that it's closed.
                 self.respond_after_tools().await?;
-                self.check_resumption_queue().await?;
+                self.check_resumption_queue().await;
             }
             ServerEvent::FunctionCallDone { call_id, name, arguments, .. }
                 if self.runner_config.auto_execute_tools =>
@@ -1470,18 +1786,6 @@ impl RealtimeRunner {
                 // Returned rather than awaited: the run loop dispatches it so event
                 // intake — audio deltas included — continues while the tool runs.
                 return Ok(Some(PendingToolCall { call_id, name, arguments }));
-            }
-            ServerEvent::SessionUpdated { session, .. } => {
-                // Check if the generic session update contains a resumption token
-                if let Some(token) = session.get("resumeToken").and_then(|t| t.as_str()) {
-                    tracing::info!(
-                        "Received Gemini sessionResumption token, saving for future reconnects."
-                    );
-                    let mut config = self.config.write().await;
-                    let mut extra = config.extra.clone().unwrap_or_else(|| serde_json::json!({}));
-                    extra["resumeToken"] = serde_json::Value::String(token.to_string());
-                    config.extra = Some(extra);
-                }
             }
             ServerEvent::Error { error, .. } => {
                 let err = RealtimeError::server(error.code.unwrap_or_default(), error.message);
@@ -1494,64 +1798,25 @@ impl RealtimeRunner {
         Ok(None)
     }
 
-    /// Safely transitions the runner back to Idle and executes any queued resumptions.
-    async fn check_resumption_queue(&self) -> Result<()> {
-        // 1. Acquire the state lock to inspect the queue.
-        let mut state = self.state.write().await;
-
-        // 2. Extract the pending configuration and attempt count if one exists.
-        let pending =
-            if let RunnerState::PendingResumption { config, bridge_message, attempts } = &*state {
-                Some((config.clone(), bridge_message.clone(), *attempts))
-            } else {
-                None
-            };
-
-        if let Some((config, bridge_message, attempts)) = pending {
-            tracing::info!(
-                "Executing queued resumption after turn completion. (Attempt {})",
-                attempts + 1
-            );
-
-            // 3. Mark the state as Idle so the background loop is unblocked.
-            *state = RunnerState::Idle;
-
-            // 4. Release the state lock *before* performing the heavy async socket connection.
-            drop(state);
-
-            // 5. Attempt the actual transport teardown/rebuild.
-            if let Err(e) = self.execute_resumption((*config).clone(), bridge_message.clone()).await
-            {
-                tracing::error!("Resumption failed: {}.", e);
-
-                // 6. If the reconnect fails (e.g., transient network error), re-acquire the lock
-                // to safely handle the retry logic without crashing the event loop.
-                let mut fallback_state = self.state.write().await;
-
-                // 7. Enforce a maximum retry budget to prevent infinite "hot-looping"
-                if attempts + 1 >= 3 {
-                    tracing::error!(
-                        "Maximum resumption attempts reached (3). Dropping queued mutation to prevent infinite loop."
-                    );
-                    *fallback_state = RunnerState::Idle;
-                } else {
-                    tracing::info!("Restoring pending queue state for retry.");
-                    *fallback_state = RunnerState::PendingResumption {
-                        config,
-                        bridge_message,
-                        attempts: attempts + 1,
-                    };
-                }
-
-                // 8. Do not return Err(e) here, as that would permanently kill the `run()` loop.
-                // Instead, report the error to the downstream handler and allow the event loop to continue spinning.
-                let _ = self.event_handler.on_error(&e).await;
-            }
-        } else {
-            // No resumptions were queued; simply mark as Idle.
-            *state = RunnerState::Idle;
+    /// Marks the runner idle and runs a queued resumption, once the turn is over: no response
+    /// is active, no tool is running and every result is answered.
+    pub(crate) async fn check_resumption_queue(&self) {
+        // Bound first: the guard must not live across an await.
+        let settled = self.dispatches.follow_up.lock().is_settled();
+        if !settled {
+            return;
         }
-        Ok(())
+        let pending = {
+            let mut state = self.state.write().await;
+            let pending = matches!(*state, RunnerState::PendingResumption { .. });
+            if !pending {
+                *state = RunnerState::Idle;
+            }
+            pending
+        };
+        if pending {
+            self.run_pending_resumption().await;
+        }
     }
 
     /// Runs one call through the governed path: the
@@ -1658,7 +1923,9 @@ impl RealtimeRunner {
                             name: name.to_string(),
                             arguments: args,
                         };
-                        match tokio::time::timeout(self.tool_timeout, handler.execute(&call)).await
+                        let execution = handler.execute(&call);
+                        match crate::dispatch::execute(name, self.tool_timeout, None, execution)
+                            .await
                         {
                             Ok(Ok(value)) => value,
                             Ok(Err(e)) => {
@@ -1683,12 +1950,9 @@ impl RealtimeRunner {
                                     serde_json::json!({ "error": format!("tool '{name}' failed") })
                                 }
                             }
-                            Err(_) => serde_json::json!({
-                                "error": format!(
-                                    "Tool '{name}' timed out after {:?}",
-                                    self.tool_timeout
-                                )
-                            }),
+                            Err(unanswered) => {
+                                serde_json::json!({ "error": unanswered.message })
+                            }
                         }
                     }
                     adk_core::ToolAuthorization::Refuse { reason, .. } => {
@@ -1712,21 +1976,7 @@ impl RealtimeRunner {
             }
         };
 
-        if self.runner_config.auto_respond_tools {
-            let response = ToolResponse { call_id: call_id.to_string(), output: result };
-
-            if let Ok(session) = self.session_handle().await {
-                // Send the output now, but defer the response trigger: several
-                // parallel tool calls in one response must produce a *single*
-                // `create_response`, issued once the dispatch response finishes
-                // (see `respond_after_tools`). Firing one per output collides
-                // with the still-active response on OpenAI.
-                session.send_tool_output(response).await?;
-                self.pending_tool_response.store(true, Ordering::Release);
-            }
-        }
-
-        Ok(())
+        self.send_tool_result(call_id, result).await
     }
 
     /// The system instruction the next connection will use.
@@ -1769,26 +2019,18 @@ impl RealtimeRunner {
     /// dispatch response is closed and every parallel tool output is in, rather
     /// than once per tool call. Gemini's `create_response` is a no-op, so this is
     /// safely uniform across providers. No-op when nothing is pending.
+    ///
+    /// While a dispatched tool is still running, the last one to finish makes the request.
+    /// While the caller is speaking no request is made: the provider answers the caller with
+    /// the results in the conversation.
     pub async fn respond_after_tools(&self) -> Result<()> {
-        // Tools run concurrently with event intake, so this can be reached before their
-        // output is in. Defer to the last tool to finish rather than firing a response the
-        // model cannot yet answer — or, worse, dropping it because
-        // `pending_tool_response` is not set yet.
-        if self.outstanding_tools.load(Ordering::Acquire) > 0 {
-            self.response_closed_awaiting_tools.store(true, Ordering::Release);
-            return Ok(());
-        }
-
-        if self.pending_tool_response.swap(false, Ordering::AcqRel)
-            && let Ok(session) = self.session_handle().await
-        {
-            session.create_response().await?;
-        }
-        Ok(())
+        self.request_follow_up().await
     }
 
-    /// Close the session.
+    /// Close the session. A reconnection under way is abandoned: its session is closed as soon
+    /// as it connects.
     pub async fn close(&self) -> Result<()> {
+        self.closed.store(true, Ordering::Release);
         if let Some(meter) = &self.meter {
             meter.abandon().await;
         }
@@ -2748,7 +2990,7 @@ mod runner_tests {
 
         // `ResponseDone` arrives while the tool is still running — impossible before
         // dispatch was concurrent, and the case that would silently drop the follow-up
-        // response, since `pending_tool_response` is only set once output is sent.
+        // response, since a response is only owed once output is sent.
         let scripted = Arc::new(ScriptedSession::new(
             Arc::clone(&counts),
             vec![function_call("c1", "slow"), response_done(), audio_delta()],
