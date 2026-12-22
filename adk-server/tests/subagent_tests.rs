@@ -13,9 +13,10 @@ use adk_agent::LlmAgentBuilder;
 use adk_agent::subagents::SubagentTools;
 use adk_core::subagent::{SubagentParent, SubagentScope, SubagentStart, SubagentTarget};
 use adk_core::{
-    Content, DurableRunStore, Event, FollowUp, InMemoryRunStore, Llm, LlmRequest, LlmResponse,
-    LlmResponseStream, NewRun, Part, Result, RunBudget, RunConfig, RunFilter, RunRecord, RunState,
-    SubagentHost, SubagentMode, SubagentRequest, SubagentStatus, Tool, ToolContext, ToolEffect,
+    ApprovalScope, ApprovalStore, Content, DurableRunStore, Event, FollowUp, InMemoryApprovalStore,
+    InMemoryRunStore, Llm, LlmRequest, LlmResponse, LlmResponseStream, NewRun, Part, Result,
+    RunBudget, RunCheckpointRef, RunConfig, RunFilter, RunRecord, RunState, SubagentHost,
+    SubagentMode, SubagentRequest, SubagentStatus, Tool, ToolApproval, ToolContext, ToolEffect,
 };
 use adk_runner::Runner;
 use adk_server::background::{
@@ -146,6 +147,7 @@ impl Tool for Probe {
 struct World {
     runs: Arc<dyn DurableRunStore>,
     sessions: Arc<InMemorySessionService>,
+    approvals: Arc<InMemoryApprovalStore>,
     host: DurableSubagents,
     lead_model: Arc<FnModel>,
     researcher_model: Arc<FnModel>,
@@ -182,6 +184,7 @@ impl World {
     fn new(options: Options) -> Self {
         let runs: Arc<dyn DurableRunStore> = Arc::new(InMemoryRunStore::new());
         let sessions = Arc::new(InMemorySessionService::new());
+        let approvals = Arc::new(InMemoryApprovalStore::new());
         let backend = RunStoreBackend::new(Arc::clone(&runs));
         let host = DurableSubagents::new(
             Arc::clone(&runs),
@@ -229,6 +232,7 @@ impl World {
                 .app_name(APP)
                 .agent(Arc::new(researcher.build().unwrap()))
                 .session_service(Arc::clone(&sessions) as Arc<dyn SessionService>)
+                .approval_store(Arc::clone(&approvals) as Arc<dyn ApprovalStore>)
                 .build()
                 .unwrap(),
         );
@@ -237,6 +241,7 @@ impl World {
         Self {
             runs,
             sessions,
+            approvals,
             host,
             lead_model,
             researcher_model: options.researcher,
@@ -401,6 +406,49 @@ async fn the_slice_is_carved_from_the_parent_and_bounds_every_run_of_the_sub_age
     })
     .await;
     assert_eq!(world.researcher_model.calls(), 3, "the follow-up made no model call");
+    worker.shutdown().await;
+}
+
+/// A held call is not one until it is resumed, so an approval does not use the slice twice.
+#[tokio::test]
+async fn an_approved_call_counts_once_against_the_slice() {
+    let researcher = FnModel::new(|req| match responded(req, "probe") {
+        Some(_) => text("probed".to_string()),
+        None => call("probe", json!({}), "call-probe-1"),
+    });
+    let world = World::new(Options {
+        researcher,
+        confirm_probe: true,
+        lead_budget: Some(RunBudget::new().max_tool_calls(2)),
+        ..Options::default()
+    });
+    let worker = world.worker(true);
+    world.parent_turn("start researcher probe it").await;
+    let started = only_subagent(&world).await;
+    assert_eq!(started.budget.max_tool_calls, Some(1), "the start call was the parent's first");
+    let scope = world.scope();
+    let run_id = started.run_id.clone();
+    let held = eventually("the call is held", async || {
+        let run = world.runs.get(&run_id).await.unwrap()?;
+        match (run.state, run.checkpoint) {
+            (RunState::Waiting, Some(RunCheckpointRef::AwaitingApproval { fingerprints, .. })) => {
+                Some(fingerprints)
+            }
+            _ => None,
+        }
+    })
+    .await;
+    let session = ApprovalScope::new(APP, USER, started.session_id.as_str());
+    for fingerprint in &held {
+        world.approvals.decide(&session, fingerprint, ToolApproval::approve()).await.unwrap();
+    }
+    world.runs.wake(&run_id).await.unwrap();
+    let done = eventually("the sub-agent finished", async || {
+        world.host.get(&scope, &started.id).await.unwrap().filter(|r| r.status.is_terminal())
+    })
+    .await;
+    assert_eq!(done.status, SubagentStatus::Completed, "{done:?}");
+    assert_eq!(world.probe_runs.load(Ordering::SeqCst), 1);
     worker.shutdown().await;
 }
 

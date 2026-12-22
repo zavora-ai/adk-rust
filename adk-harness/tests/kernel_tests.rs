@@ -13,7 +13,7 @@ use std::time::Duration;
 use adk_core::{
     ApprovalDecision, ApprovalDelegation, ApprovalPolicy, ApprovalRequest, ApprovalRequestQuery,
     ApprovalScope, ApprovalService, ApprovalStore, ApproverSelector, DurableRunStore,
-    InMemoryApprovalStore, InMemoryRunStore, NewRun, PendingApproval, RunState,
+    InMemoryApprovalStore, InMemoryRunStore, NewRun, PendingApproval, RunCheckpointRef, RunState,
     StoreApprovalService, SubjectRef, ToolApproval, ToolConfirmationDecision,
     ToolConfirmationRequest,
 };
@@ -23,7 +23,7 @@ use adk_harness::{
 use adk_kernel::control::ControlPlaneConfig;
 use adk_kernel::{
     InMemoryProcessStore, Kernel, KernelConfig, ProcessFilter, ProcessKind, ProcessSpec,
-    ProcessStore, QueueClass, Suspension, Wake, WakeSet,
+    ProcessStore, QueueClass, SpendScope, Suspension, Wake, WakeSet,
 };
 use adk_model::ScriptedResponse;
 use adk_server::background::DurableWorkerConfig;
@@ -197,6 +197,47 @@ async fn a_goal_that_repeats_its_check_result_parks_suspended_with_a_record() {
     assert_eq!(progress.iteration, GOAL_STALL_WINDOW);
     assert_eq!(progress.last_check_exit, Some(1));
     kernel.stop().await.unwrap();
+}
+
+/// A resumed run's budget continues from what it had used; the kernel attributes that usage
+/// to the process once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_runs_earlier_usage_is_attributed_once() {
+    let approvals = Arc::new(InMemoryApprovalStore::new());
+    let store = approvals.clone();
+    let f = fixture(vec![write("a.txt"), write("b.txt"), text("done")], move |b| {
+        b.mode(HarnessMode::Ask).without_default_members().approval_store(store)
+    })
+    .await;
+    let runs: Arc<dyn DurableRunStore> = Arc::new(InMemoryRunStore::new());
+    let (kernel, f, processes) = kernel(f, &runs);
+    kernel.start().await.unwrap();
+
+    let run = NewRun::new("interactive", APP, f.user.as_ref(), APP, json!({ "text": "write" }))
+        .with_session_id(f.session.as_ref());
+    let spec = ProcessSpec::new(ProcessKind::Interactive);
+    let pid = kernel.processes().spawn(run, spec).await.unwrap().meta.pid;
+    let scope = ApprovalScope::new(APP, f.user.as_ref(), f.session.as_ref());
+    for held in ["a.txt", "b.txt"] {
+        let fingerprint = eventually(&format!("{held} to be held"), || async {
+            match runs.get(&pid).await.ok().flatten()?.checkpoint? {
+                RunCheckpointRef::AwaitingApproval { fingerprints, .. } => {
+                    fingerprints.into_iter().find(|fingerprint| fingerprint.contains(held))
+                }
+                _ => None,
+            }
+        })
+        .await;
+        in_state(&runs, &pid, RunState::Waiting).await;
+        approvals.decide(&scope, &fingerprint, ToolApproval::approve()).await.unwrap();
+        runs.wake(&pid).await.unwrap();
+    }
+    in_state(&runs, &pid, RunState::Completed).await;
+    kernel.stop().await.unwrap();
+    assert_eq!(f.model.requests().len(), 3);
+    let (scope, today) = (SpendScope::Process(pid), chrono::Utc::now().date_naive());
+    let used = processes.usage(&scope, today - chrono::Days::new(1), today).await.unwrap();
+    assert_eq!(used.model_calls, 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

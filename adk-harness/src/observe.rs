@@ -622,17 +622,20 @@ pub(crate) fn observe_run(
             }
         }
 
-        /// Counts the run into the spend accounts, once, and returns its usage.
+        /// Counts the run into the spend accounts, once, and returns what it added to its
+        /// tracker, which can also count earlier attempts and rounds of the same durable run.
         fn settle(&mut self) -> BudgetUsage {
-            let usage = self.tracker.as_ref().map(|tracker| tracker.usage()).unwrap_or_default();
-            if !self.settled {
-                self.settled = true;
-                let units =
-                    self.tracker.as_ref().map(|tracker| tracker.units()).unwrap_or_default();
-                self.trails.usage_settle(&self.session_key, &usage, &units);
-                self.trails.clear(&self.session_key);
-                self.accounts.finish_run(self.subject.clone(), &usage, self.tokens);
+            if self.settled {
+                return BudgetUsage::default();
             }
+            self.settled = true;
+            let usage = self
+                .tracker
+                .as_ref()
+                .map(|tracker| self.trails.usage_settle(&self.session_key, tracker))
+                .unwrap_or_default();
+            self.trails.clear(&self.session_key);
+            self.accounts.finish_run(self.subject.clone(), &usage, self.tokens);
             usage
         }
 
@@ -643,11 +646,12 @@ pub(crate) fn observe_run(
             };
             let remaining = self.tracker.as_ref().map(|tracker| {
                 let budget = tracker.budget();
+                let used = tracker.usage();
                 json!({
-                    "modelCalls": budget.max_model_calls.map(|max| max.saturating_sub(usage.model_calls)),
-                    "totalTokens": budget.max_total_tokens.map(|max| max.saturating_sub(usage.total_tokens)),
-                    "costMicroUsd": budget.max_cost_micro_usd.map(|max| max.saturating_sub(usage.cost_micro_usd)),
-                    "toolCalls": budget.max_tool_calls.map(|max| max.saturating_sub(usage.tool_calls)),
+                    "modelCalls": budget.max_model_calls.map(|max| max.saturating_sub(used.model_calls)),
+                    "totalTokens": budget.max_total_tokens.map(|max| max.saturating_sub(used.total_tokens)),
+                    "costMicroUsd": budget.max_cost_micro_usd.map(|max| max.saturating_sub(used.cost_micro_usd)),
+                    "toolCalls": budget.max_tool_calls.map(|max| max.saturating_sub(used.tool_calls)),
                 })
             });
             audit
@@ -734,7 +738,7 @@ pub(crate) fn observe_run(
     ))
 }
 
-/// A session's usage: what its finished harness runs used, and its run in flight (spec 3.2
+/// A session's usage: what its settled harness runs used, and its runs in flight (spec 3.2
 /// §7.3, §7.10).
 #[derive(Default)]
 struct SessionUsage {
@@ -743,7 +747,62 @@ struct SessionUsage {
     cost_micro_usd: u64,
     total_tokens: u64,
     units: adk_core::UsageVector,
-    live: Option<Arc<BudgetTracker>>,
+    trackers: Vec<CountedTracker>,
+}
+
+/// A run's tracker and how much of its usage the session's total already holds.
+///
+/// The usage a durable run resumes from was counted when it was spent. A finished run's
+/// tracker stays until another run starts, since work around the run — a goal's grader —
+/// can still count against it.
+struct CountedTracker {
+    tracker: Arc<BudgetTracker>,
+    counted: BudgetUsage,
+    counted_units: adk_core::UsageVector,
+    running: bool,
+}
+
+impl CountedTracker {
+    fn new(tracker: Arc<BudgetTracker>) -> Self {
+        let resumed = tracker.resumed();
+        let (counted, counted_units) = (resumed.usage(), resumed.units.clone());
+        Self { tracker, counted, counted_units, running: true }
+    }
+
+    /// What the tracker counted that the session's total does not hold yet.
+    fn uncounted(&self) -> (BudgetUsage, adk_core::UsageVector) {
+        let used = self.tracker.usage();
+        let usage = BudgetUsage {
+            model_calls: used.model_calls.saturating_sub(self.counted.model_calls),
+            total_tokens: used.total_tokens.saturating_sub(self.counted.total_tokens),
+            cost_micro_usd: used.cost_micro_usd.saturating_sub(self.counted.cost_micro_usd),
+            tool_calls: used.tool_calls.saturating_sub(self.counted.tool_calls),
+            elapsed: used.elapsed.saturating_sub(self.counted.elapsed),
+        };
+        let units = self
+            .tracker
+            .units()
+            .iter()
+            .map(|(unit, amount)| (unit, amount.saturating_sub(self.counted_units.get(unit))))
+            .collect();
+        (usage, units)
+    }
+}
+
+impl SessionUsage {
+    /// Moves what `tracker` counted since it was last settled into the total.
+    fn settle(&mut self, index: usize) -> BudgetUsage {
+        let entry = &mut self.trackers[index];
+        let (usage, units) = entry.uncounted();
+        entry.counted = entry.tracker.usage();
+        entry.counted_units = entry.tracker.units();
+        self.model_calls += usage.model_calls;
+        self.tool_calls += usage.tool_calls;
+        self.cost_micro_usd = self.cost_micro_usd.saturating_add(usage.cost_micro_usd);
+        self.total_tokens = self.total_tokens.saturating_add(usage.total_tokens);
+        self.units.merge(&units);
+        usage
+    }
 }
 
 /// The audit trail of each session's running harness run, so the loop guard, which sees
@@ -803,24 +862,42 @@ impl RunTrails {
         if usage.len() > 4096 {
             usage.clear();
         }
-        usage.entry(key.clone()).or_default().live = Some(tracker);
+        let entry = usage.entry(key.clone()).or_default();
+        let mut index = 0;
+        while index < entry.trackers.len() {
+            if entry.trackers[index].running
+                || Arc::ptr_eq(&entry.trackers[index].tracker, &tracker)
+            {
+                index += 1;
+            } else {
+                entry.settle(index);
+                entry.trackers.remove(index);
+            }
+        }
+        match entry.trackers.iter_mut().find(|known| Arc::ptr_eq(&known.tracker, &tracker)) {
+            Some(known) => known.running = true,
+            None => entry.trackers.push(CountedTracker::new(tracker)),
+        }
     }
 
-    /// Adds a finished run's `usage` and `units` to the session's total.
+    /// Adds what a finished run used to the session's total and returns it.
     fn usage_settle(
         &self,
         key: &(String, String, String),
-        run: &BudgetUsage,
-        units: &adk_core::UsageVector,
-    ) {
+        tracker: &Arc<BudgetTracker>,
+    ) -> BudgetUsage {
         let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
         let entry = usage.entry(key.clone()).or_default();
-        entry.model_calls += run.model_calls;
-        entry.tool_calls += run.tool_calls;
-        entry.cost_micro_usd = entry.cost_micro_usd.saturating_add(run.cost_micro_usd);
-        entry.total_tokens = entry.total_tokens.saturating_add(run.total_tokens);
-        entry.units.merge(units);
-        entry.live = None;
+        let index =
+            match entry.trackers.iter().position(|known| Arc::ptr_eq(&known.tracker, tracker)) {
+                Some(index) => index,
+                None => {
+                    entry.trackers.push(CountedTracker::new(tracker.clone()));
+                    entry.trackers.len() - 1
+                }
+            };
+        entry.trackers[index].running = false;
+        entry.settle(index)
     }
 
     /// The session's model calls, tool calls, cost in micro-USD, tokens and units since the
@@ -834,19 +911,26 @@ impl RunTrails {
     ) -> Option<adk_kernel::RunUsage> {
         let usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
         let entry = usage.get(&session_key(app, user, session))?;
-        let live = entry.live.as_ref().map(|tracker| tracker.usage()).unwrap_or_default();
+        let mut total = BudgetUsage {
+            model_calls: entry.model_calls,
+            total_tokens: entry.total_tokens,
+            cost_micro_usd: entry.cost_micro_usd,
+            tool_calls: entry.tool_calls,
+            ..BudgetUsage::default()
+        };
         let mut units = entry.units.clone();
-        if let Some(tracker) = &entry.live {
-            units.merge(&tracker.units());
+        for tracker in &entry.trackers {
+            let (live, live_units) = tracker.uncounted();
+            total.model_calls += live.model_calls;
+            total.tool_calls += live.tool_calls;
+            total.cost_micro_usd = total.cost_micro_usd.saturating_add(live.cost_micro_usd);
+            total.total_tokens = total.total_tokens.saturating_add(live.total_tokens);
+            units.merge(&live_units);
         }
         Some(
-            adk_kernel::RunUsage::new(
-                entry.model_calls + live.model_calls,
-                entry.tool_calls + live.tool_calls,
-                entry.cost_micro_usd.saturating_add(live.cost_micro_usd),
-            )
-            .with_total_tokens(entry.total_tokens.saturating_add(live.total_tokens))
-            .with_units(units),
+            adk_kernel::RunUsage::new(total.model_calls, total.tool_calls, total.cost_micro_usd)
+                .with_total_tokens(total.total_tokens)
+                .with_units(units),
         )
     }
 

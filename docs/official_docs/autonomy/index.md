@@ -346,7 +346,7 @@ A webhook wakes the agent the same way: a `Trigger` on `Wake::Webhook { hook }` 
 
 | Limit | Set in | What happens |
 |---|---|---|
-| Per run | `HarnessAgentBuilder::budget(RunBudget::new().max_model_calls(40).max_cost_usd(0.50))` | Once a limit is reached the run makes no further model call and ends `ResourceExhausted` with a `budget.*` code ([run budgets](../core/runner.md)) |
+| Per run | `HarnessAgentBuilder::budget(RunBudget::new().max_model_calls(40).max_cost_usd(0.50))` | Once a limit is reached the run makes no further model call and ends `ResourceExhausted` with a `budget.*` code. The limit is the run's across every approval, freeze and crash; time spent parked is not counted ([run budgets](../core/runner.md#budgets-of-durable-runs)) |
 | Per day | `Quotas::new().with_daily_spend_cap(2_000_000)` (micro-USD) | A background or scheduled process sleeps with the label `kernel.admission: budget` until the next UTC day ([scheduling](../kernel/scheduling.md)) |
 | Everything, now | `adk-rust freeze --home .adk --reason "…"` | Every process parks at its next checkpoint and nothing new starts, on every replica, until `adk-rust unfreeze --home .adk` |
 
