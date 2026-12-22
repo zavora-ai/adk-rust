@@ -127,7 +127,7 @@ crate's own source is licensed under Apache-2.0 (`LICENSE`).
 | `unist-util-visit-parents` | 6.0.2 | MIT | dependency |
 | `vfile` | 6.0.3 | MIT | dependency |
 | `vfile-message` | 4.0.3 | MIT | dependency |
-| `vite` | 6.4.5 | MIT | module-preload polyfill and preload helper |
+| `vite` | 6.4.6 | MIT | module-preload polyfill and preload helper |
 | `zwitch` | 2.0.4 | MIT | dependency |
 
 ## License Texts
@@ -435,7 +435,7 @@ unified 11.0.5
   Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com>
 vfile 6.0.3
   Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com>
-vite 6.4.5
+vite 6.4.6
   Copyright (c) 2019-present, VoidZero Inc. and Vite contributors
 ```
 

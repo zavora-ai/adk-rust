@@ -1,15 +1,15 @@
 //! Decision routing: [`RoutedLlm`] sends each request to one of several models, chosen by a
-//! [`DecisionModel`] or named per request, and escalates to the next model when the choice is
+//! [`DecisionModel`](adk_core::DecisionModel) or named per request, and escalates to the next model when the choice is
 //! unsure or the chosen model fails.
 //!
 //! Routes are ordered, usually from the cheapest model to the most capable. For each request:
 //!
 //! | Step | What happens |
 //! |------|--------------|
-//! | [`RequestOptions::model`] names a route (by route name, else by the model of exactly one route) | That route serves the call alone, and no decision is asked ([`RouteReason::Override`]) |
+//! | [`RequestOptions::model`](adk_core::RequestOptions::model) names a route (by route name, else by the model of exactly one route) | That route serves the call alone, and no decision is asked ([`RouteReason::Override`]) |
 //! | Otherwise, with a [`DecisionRouter`] | The router asks its decision model one choice question about the latest user text: which route fits. The same question about the same text reuses the last choice, so the steps of a tool loop take one route and pay for one decision |
 //! | The answer is confident | The most likely route serves the call ([`RouteReason::Decided`]) |
-//! | The answer is [`AnswerStatus::Unsure`], or below the router's minimum confidence | The route after the most likely one serves it ([`RouteReason::Escalated`]) |
+//! | The answer is [`AnswerStatus::Unsure`](adk_core::AnswerStatus::Unsure), or below the router's minimum confidence | The route after the most likely one serves it ([`RouteReason::Escalated`]) |
 //! | No answer: refused, unavailable, blocked, a failed decision call, an answer that is not a choice over every route, or no user text | The no-answer route serves it, the last and most capable by default ([`RouteReason::NoAnswer`]) |
 //! | No router | The default route serves it ([`RouteReason::Default`]) |
 //! | The serving route fails on an escalation trigger before its first response | The next route up serves it, as in [`FallbackLlm`] |
@@ -18,11 +18,11 @@
 //! route than an unsure answer would.
 //!
 //! A decision only picks a model; it never authorizes anything. A provider's policy stop
-//! ([`AdkError::is_policy_stop`]) is final: it matches no escalation trigger, so the request
+//! ([`AdkError::is_policy_stop`](adk_core::AdkError::is_policy_stop)) is final: it matches no escalation trigger, so the request
 //! never goes to another route after one, and a policy stop from the decision model fails the
 //! call before any route is asked.
 //!
-//! Under a [`ModelCallScope`] the decision call and every model attempt are metered on their
+//! Under a [`ModelCallScope`](adk_core::ModelCallScope) the decision call and every model attempt are metered on their
 //! own, with their own receipts.
 
 use std::collections::VecDeque;

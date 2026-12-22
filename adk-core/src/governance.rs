@@ -2619,7 +2619,7 @@ impl<'a> ToolGate<'a> {
 
     /// Reads the time from `clock` instead of the system clock: when a standing approval
     /// ([`RunConfig::tool_approvals`]) lapses and when a policy's approval window
-    /// ([`PolicyVerdict::RequireApproval`](crate::PolicyVerdict::RequireApproval)'s
+    /// ([`PolicyVerdict::RequireApproval`]'s
     /// `expires_at`) closes. Tests pass a [`ManualClock`](crate::ManualClock).
     ///
     /// # Example
@@ -2742,7 +2742,7 @@ impl ConfirmationSource {
 }
 
 /// What [`authorize_tool_call_outcome`] concluded for one call: a [`ToolAuthorization`] and
-/// the outcomes a [`PolicyVerdict`](crate::PolicyVerdict) adds (spec 3.8 §7.11).
+/// the outcomes a [`PolicyVerdict`] adds (spec 3.8 §7.11).
 ///
 /// | Outcome | The agent |
 /// |---------|-----------|
@@ -2914,16 +2914,16 @@ pub async fn authorize_tool_call(
 }
 
 /// How many times [`authorize_tool_call_outcome`] asks again about a call its policy answered
-/// [`PolicyVerdict::NotNow`](crate::PolicyVerdict::NotNow), before it answers the call not made.
+/// [`PolicyVerdict::NotNow`], before it answers the call not made.
 pub const NOT_NOW_RETRIES: u32 = 3;
 
 /// The longest [`authorize_tool_call_outcome`] waits before asking again about a call its
-/// policy answered [`PolicyVerdict::NotNow`](crate::PolicyVerdict::NotNow), whatever
+/// policy answered [`PolicyVerdict::NotNow`], whatever
 /// `retry_after` the policy gave.
 pub const NOT_NOW_WAIT_LIMIT: Duration = Duration::from_secs(60);
 
 /// Runs one tool call through the governed path, with the call's [`CallFacts`], and returns
-/// every outcome a [`PolicyVerdict`](crate::PolicyVerdict) can lead to (spec 3.8 §7.11).
+/// every outcome a [`PolicyVerdict`] can lead to (spec 3.8 §7.11).
 ///
 /// The checks and their order are [`authorize_tool_call`]'s, which calls this with no facts;
 /// `facts` adds:
