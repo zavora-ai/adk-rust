@@ -1513,6 +1513,13 @@ fn unknown_programs(instructions: &adk_harness::ProjectInstructions) -> String {
     )
 }
 
+/// What a person who trusts a workspace's commands has to know: the decision covers less than
+/// what runs, and nothing asks again before the next start.
+const UNCHECKED_PROGRAMS: &str = "\
+Files these programs load in turn are not checked. adk-rust runs the programs again at every
+start, so look at what changed in the workspace before you start it.
+";
+
 /// Seals the harness's audit log once its server has stopped, so the last records verify.
 async fn seal_audit(audit: Option<Arc<dyn adk_core::audit_log::AuditRecorder>>) {
     if let Some(audit) = audit
@@ -2132,6 +2139,7 @@ impl Shared {
                     self.console.print(&format!("  {}\n", one_line(command)));
                 }
                 self.console.print(&unknown_programs(instructions));
+                self.console.print(UNCHECKED_PROGRAMS);
             }
             return Ok(());
         }
@@ -2179,6 +2187,9 @@ impl Shared {
             text.extend(instructions.startup_programs().iter().map(listed));
         }
         text.push_str(&unknown_programs(instructions));
+        if !hooks.is_empty() || !servers.is_empty() {
+            text.push_str(UNCHECKED_PROGRAMS);
+        }
         self.console.print(&text);
         let decision = match self.console.read_line("Trust them? [y/N] > ").await {
             ConsoleInput::Line(answer) if matches!(answer.trim(), "y" | "yes") => {

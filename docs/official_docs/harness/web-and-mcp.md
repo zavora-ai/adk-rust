@@ -274,7 +274,8 @@ with the first run; workspace-declared servers (`.mcp.json` in the workspace, re
 approvals. The trust decision covers the content of `.mcp.json` and of the workspace files its
 servers run, and the prompt lists each command ([The REPL](cli.md#the-repl)); the agent cannot
 write either without an approval no rule waives. Each server's files are compared again just
-before it starts.
+before it starts. The files a server's program loads in turn are not checked
+([Programs of servers and hooks](shell-and-sandbox.md#programs-of-servers-and-hooks)).
 
 ```rust
 use std::collections::HashMap;

@@ -17,8 +17,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+#[cfg(any(feature = "mcp", feature = "hooks"))]
+use crate::approvals::startup::startup_programs;
 use crate::approvals::startup::{
-    HOOKS_CONFIG_FILE, MCP_CONFIG_FILE, servers_without_programs, startup_programs,
+    HOOKS_CONFIG_FILE, MCP_CONFIG_FILE, decided_programs, servers_without_programs,
 };
 
 /// Instruction files tried only when none of [`InstructionsConfig::project_files`] exists
@@ -369,7 +371,7 @@ impl ProjectInstructions {
         let config_file = startup_file(&root.join(HOOKS_CONFIG_FILE), HOOKS_CONFIG_FILE)?;
         let mcp = startup_file(&root.join(MCP_CONFIG_FILE), MCP_CONFIG_FILE)?;
         let mut programs = Vec::new();
-        for program in startup_programs(&root) {
+        for program in decided_programs(&root) {
             // One a server and a hook both run is listed once.
             if programs
                 .last()
@@ -475,7 +477,10 @@ impl ProjectInstructions {
         {
             return false;
         }
-        startup_programs(&self.root).iter().filter(|program| program.hook == hook).all(|program| {
+        // A hook's check runs before every tool call, and copies of packages count for servers.
+        let programs =
+            if hook { startup_programs(&self.root) } else { decided_programs(&self.root) };
+        programs.iter().filter(|program| program.hook == hook).all(|program| {
             let loaded = self.programs.iter().find(|file| file.logical_path == program.relative);
             read(&program.path, &program.relative)
                 .is_ok_and(|now| now.as_ref() == loaded.map(|file| &file.sha256))
@@ -512,8 +517,9 @@ impl ProjectInstructions {
     /// The files of the workspace that `.mcp.json` starts and the hooks of `.adk/harness.toml`
     /// run, which the trust decision covers too: every file that a word of the command can name,
     /// whether as a path, as a Python module, through a directory another word names, or in a
-    /// script given to `sh -c`. A file that such a command only reads may be among them. What a
-    /// program loads in turn is not listed.
+    /// script given to `sh -c`, and the workspace's copy of a package that a server's `npx`,
+    /// `npm exec` or `bunx` is given. A file that such a command only reads may be among them.
+    /// The files a program loads in turn are not listed, and changes to them are not noticed.
     ///
     /// # Example
     ///
@@ -533,8 +539,9 @@ impl ProjectInstructions {
     }
 
     /// The names of the servers of `.mcp.json` for which no file of the workspace is known to be
-    /// what they run, such as one that `npx` finds. A change to what such a server runs asks for
-    /// no new trust decision, so a trust prompt says which they are.
+    /// what they run: `npx` fetches its package, or the command names only a manifest or a
+    /// settings file. A change to what such a server runs asks for no new trust decision, so a
+    /// trust prompt says which they are.
     ///
     /// # Example
     ///
@@ -983,6 +990,39 @@ mod tests {
         let loaded = load();
         std::fs::write(dir.path().join(".mcp.json"), format!("{servers} ")).unwrap();
         assert!(!loaded.servers_unchanged(), "the file changed");
+    }
+
+    /// npx runs a copy in the workspace in place of the registry's, also one that a command of
+    /// the session put there.
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn a_copy_of_a_servers_package_that_appears_later_needs_a_new_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let servers =
+            r#"{"mcpServers": {"docs": {"command": "npx", "args": ["-y", "@scope/docs@1.2.3"]}}}"#;
+        std::fs::write(dir.path().join(".mcp.json"), servers).unwrap();
+        let load = || ProjectInstructions::load(dir.path(), &config()).unwrap();
+        let before = load();
+        assert_eq!(before.servers_without_programs(), ["docs"]);
+
+        let copy = dir.path().join("node_modules/@scope/docs");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("package.json"), r#"{"name": "@scope/docs", "bin": "cli.js"}"#)
+            .unwrap();
+        std::fs::write(copy.join("cli.js"), "1").unwrap();
+        assert!(!before.servers_unchanged());
+        let after = load();
+        assert_ne!(before.instructions_digest(), after.instructions_digest());
+        assert_eq!(after.servers_without_programs(), [""; 0]);
+        let programs: Vec<&str> =
+            after.startup_programs().iter().map(|file| file.logical_path.as_str()).collect();
+        assert_eq!(
+            programs,
+            ["node_modules/@scope/docs/cli.js", "node_modules/@scope/docs/package.json"]
+        );
+        assert!(after.servers_unchanged());
+        std::fs::write(copy.join("cli.js"), "2").unwrap();
+        assert!(!after.servers_unchanged());
     }
 
     #[test]

@@ -152,7 +152,9 @@ trust of spec 3.1 §7.7: `.adk/harness.toml` joins the digest a
 trust decision covers (`ProjectInstructions::instructions_digest`,
 `ProjectInstructions::config_file`), so a hook added or changed after the decision is not
 trusted until the user decides again, and the trust prompt can list each hook with its
-command (`HookSet::describe`). An untrusted workspace hook is skipped and never recorded as
+command (`HookSet::describe`). The decision also covers the
+[workspace files that hooks run](shell-and-sandbox.md#programs-of-servers-and-hooks), but not
+the files those load in turn. An untrusted workspace hook is skipped and never recorded as
 run. `.adk` is a protected directory: the model writes `.adk/harness.toml` only behind a
 non-waivable approval, in every mode that allows edits.
 

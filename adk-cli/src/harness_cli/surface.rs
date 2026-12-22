@@ -643,7 +643,8 @@ async fn in_process(
             );
         }
         // Each server is named with the command a trusted start would run (spec 3.1 §9.2 I3).
-        for server in runtime.mcp().map(|mcp| mcp.workspace_commands()).unwrap_or_default() {
+        let servers = runtime.mcp().map(|mcp| mcp.workspace_commands()).unwrap_or_default();
+        for server in servers {
             notices.push(format!(
                 "Not started, the workspace is not trusted: MCP server {server}. --trust runs it \
                  on this computer, outside any sandbox."
@@ -654,6 +655,14 @@ async fn in_process(
                 "No workspace file was recognised as what MCP server {server:?} runs; a change to \
                  what it runs will not ask again."
             ));
+        }
+        if !servers.is_empty() {
+            notices.push(
+                "Files an MCP server's program loads in turn are not checked. adk-rust runs the \
+                 program again at every start, so look at what changed in the workspace before you \
+                 start it."
+                    .to_string(),
+            );
         }
     }
     if text_ui && let Some(notice) = setup.memory_notice_text(MEMORY_COMMANDS) {
