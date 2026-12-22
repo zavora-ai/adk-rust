@@ -18,13 +18,13 @@ use adk_core::{
     ToolConfirmationRequest,
 };
 use adk_harness::{
-    GOAL_STALL_WINDOW, GOAL_TARGET, GoalRecord, GoalRubric, GoalSpec, GoalStatus,
-    HarnessDecision, HarnessMode,
+    GOAL_STALL_WINDOW, GOAL_TARGET, GoalRecord, GoalRubric, GoalSpec, GoalStatus, HarnessDecision,
+    HarnessMode,
 };
 use adk_kernel::control::ControlPlaneConfig;
 use adk_kernel::{
-    GoalOutcome, InMemoryProcessStore, Kernel, KernelConfig, ProcessFilter, ProcessKind, ProcessSpec,
-    ProcessStore, QueueClass, SpendScope, Suspension, Wake, WakeSet,
+    GoalOutcome, InMemoryProcessStore, Kernel, KernelConfig, ProcessFilter, ProcessKind,
+    ProcessSpec, ProcessStore, QueueClass, SpendScope, Suspension, Wake, WakeSet,
 };
 use adk_model::ScriptedResponse;
 use adk_server::background::DurableWorkerConfig;
@@ -274,7 +274,8 @@ async fn an_exhausted_goal_says_so_in_its_process_view() {
     kernel.start().await.unwrap();
     let pid = start(&f, goal("false", 1)).await;
     in_state(&runs, &pid, RunState::Completed).await;
-    let shown = || async { kernel.processes().get(&pid).await.unwrap().unwrap().view.goal.unwrap() };
+    let shown =
+        || async { kernel.processes().get(&pid).await.unwrap().unwrap().view.goal.unwrap() };
     assert_eq!(shown().await.outcome, Some(GoalOutcome::Exhausted));
 
     let goals = f.harness.agent().runtime().goal_store().clone();

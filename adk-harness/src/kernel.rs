@@ -367,8 +367,8 @@ impl ProgressSource for HarnessProgress {
             progress = progress.with_max_cost(max);
         }
         // A goal that changed after the run ended was resumed or replaced by another run.
-        let moved_on = run.state.is_terminal()
-            && record.state.updated_at > run.updated_at + STORE_CLOCK_SKEW;
+        let moved_on =
+            run.state.is_terminal() && record.state.updated_at > run.updated_at + STORE_CLOCK_SKEW;
         progress = match record.state.status {
             GoalStatus::Running => progress,
             _ if moved_on => progress,

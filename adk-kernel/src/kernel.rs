@@ -1939,9 +1939,9 @@ struct Ticks {
 
 /// Every scheduler tick: expires wake sets and fires time wakes, claims wake runs enqueued
 /// from outside the kernel, attributes spend, holds the processes whose daily limit it
-/// reached, applies the agenda's decisions, makes the
-/// daily review, runs the admission sweep (preempted processes whose preemptor finished,
-/// processes waiting for a slot, budgets replenished), and measures the store.
+/// reached, applies the agenda's decisions, makes the daily review, runs the admission sweep
+/// (preempted processes whose preemptor finished, processes waiting for a slot, budgets
+/// replenished), and measures the store.
 fn spawn_maintenance(
     sup: Arc<Supervision>,
     router: WakeRouter,

@@ -11,8 +11,8 @@ use adk_core::{
     RunState,
 };
 use adk_harness::{
-    DEFAULT_GOAL_ITERATIONS, GOAL_QUEUE, GOAL_STATE_KEY, GOAL_TARGET, GoalRubric, GoalSpec, GoalState, GoalStatus,
-    HarnessMode, IsolationStatus,
+    DEFAULT_GOAL_ITERATIONS, GOAL_QUEUE, GOAL_STATE_KEY, GOAL_TARGET, GoalRubric, GoalSpec,
+    GoalState, GoalStatus, HarnessMode, IsolationStatus,
 };
 use adk_kernel::control::ControlClient;
 use adk_kernel::control::api::{ApprovalItem, AttachRequest, ProcessesQuery};

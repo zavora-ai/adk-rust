@@ -23,8 +23,8 @@ use adk_core::{
 };
 use adk_devtools::Workspace;
 use adk_harness::{
-    ApprovalPrompter, FileWorkspaceTrustStore, GOAL_STATE_KEY, GoalSpec, GoalState, GoalStatus,
-    HarnessAgent, HarnessMode, ShellIsolation,
+    ApprovalPrompter, DEFAULT_GOAL_ITERATIONS, FileWorkspaceTrustStore, GOAL_STATE_KEY, GoalSpec,
+    GoalState, GoalStatus, HarnessAgent, HarnessMode, ShellIsolation,
 };
 use adk_session::{InMemorySessionService, SessionService};
 use anyhow::{Context, Result, bail};

@@ -24,8 +24,7 @@ struct Place {
 
 impl Place {
     fn new() -> Self {
-        let place =
-            Self { home: tempfile::tempdir().unwrap(), ws: tempfile::tempdir().unwrap() };
+        let place = Self { home: tempfile::tempdir().unwrap(), ws: tempfile::tempdir().unwrap() };
         std::fs::write(place.ws.path().join("README.md"), "a project\n").unwrap();
         place
     }
@@ -42,8 +41,7 @@ impl Place {
 
     /// `adk-rust goal "create done.txt" --until UNTIL` with `script` as its model, if any.
     fn goal(&self, until: &str, script: Option<&str>, flags: &[&str]) -> Output {
-        let mut args =
-            vec!["goal", "create done.txt", "--until", until, "--mode", "auto", "--yes"];
+        let mut args = vec!["goal", "create done.txt", "--until", until, "--mode", "auto", "--yes"];
         if let Some(script) = script {
             args.extend(["--model-script", script]);
         }
