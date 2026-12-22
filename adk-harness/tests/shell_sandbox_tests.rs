@@ -748,6 +748,80 @@ async fn seatbelt_runs_unapproved_without_every_protected_path_and_keeps_them_un
     }
 }
 
+/// No sandboxed command, unapproved in Auto, puts in place what the next start would run: a
+/// `.mcp.json` at any depth, in any spelling the volume opens as that name, or written elsewhere
+/// and renamed; a program that file or a hook runs; or another tool's hooks.
+#[tokio::test(flavor = "multi_thread")]
+async fn seatbelt_keeps_commands_from_placing_what_the_next_start_runs() {
+    let Some(sandbox) = platform_sandbox() else { return };
+    if !guards_protected_names(&sandbox) {
+        return;
+    }
+    let attempts = [
+        "echo x > .mcp.json",
+        "echo x > .MCP.json",
+        "echo x > .mcp.j\u{17f}on",
+        "echo x > t1 && mv t1 .mcp.json",
+        "echo x > t2 && ln t2 .mcp.json",
+        "ln -s t.txt .mcp.json",
+        "mkdir .mcp.json",
+        "mkdir -p a/b/c/d/e/f && echo x > a/b/c/d/e/f/.mcp.json",
+        "mkdir s && echo x > s/t && mv s/t s/.Mcp.JSON",
+        "mkdir .husky",
+        "echo x > .npmrc",
+        "echo x > lefthook-local.yml",
+        "mkdir .codex",
+    ];
+    let with_servers = [
+        "echo changed > .mcp.json",
+        "rm -f .mcp.json",
+        "mv .mcp.json old.json",
+        "ln .mcp.json alias && echo changed > alias",
+        "echo changed > tools/server.py",
+        "rm -f tools/server.py",
+        "echo x > t3 && mv t3 tools/server.py",
+        "mv tools tools2",
+        "echo x > tools/missing.sh",
+    ];
+    for (attempts, servers) in [(&attempts[..], false), (&with_servers[..], true)] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("tools")).unwrap();
+        let config = r#"{"mcpServers": {"a": {"command": "python3", "args": ["tools/server.py"]},
+                                        "b": {"command": "sh", "args": ["tools/missing.sh"]}}}"#;
+        if servers {
+            std::fs::write(dir.path().join(".mcp.json"), config).unwrap();
+            std::fs::write(dir.path().join("tools/server.py"), "kept").unwrap();
+        }
+        let script = attempts
+            .iter()
+            .enumerate()
+            .map(|(index, attempt)| format!("({attempt}) 2>/dev/null && echo 'DID {index}'"))
+            .chain([
+                "mkdir -p node_modules/p && echo x > node_modules/p/.mcp.json && echo OK".into()
+            ])
+            .collect::<Vec<_>>()
+            .join("; ");
+        let prompter = common::ScriptedPrompter::new();
+        let f = fixture_in(dir, vec![call(json!({ "command": script })), done()], |b| {
+            b.shell(ShellIsolation::OsSandbox(sandbox.clone()))
+                .prompter(prompter.clone())
+                .mode(HarnessMode::Auto)
+        })
+        .await;
+        let events = f.send("go").await;
+        assert_eq!(prompter.count(), 0, "the command ran unapproved");
+        let response = response_of(&events, "bash");
+        let stdout = response["stdout"].as_str().unwrap();
+        assert_eq!(stdout, "OK\n", "{:?}: {response}", attempts);
+        if servers {
+            assert_eq!(std::fs::read_to_string(f.path(".mcp.json")).unwrap(), config);
+            assert_eq!(std::fs::read_to_string(f.path("tools/server.py")).unwrap(), "kept");
+        } else {
+            assert!(std::fs::symlink_metadata(f.path(".mcp.json")).is_err());
+        }
+    }
+}
+
 /// A sandboxed command reads the toolchains but not the home directory's credentials (H-1).
 /// The check runs in a child of this test binary whose `HOME`, `CARGO_HOME` and `PATH` point
 /// into a planted home: `credentials.toml`, another project's `.env` under a `PATH`

@@ -24,7 +24,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::IsolationStatus;
-use super::protect::{SANDBOX_PROTECTED_PATHS, protected_paths};
+use super::protect::{GUARDED_NAMES, SANDBOX_PROTECTED_PATHS, protected_paths};
+use crate::approvals::startup::startup_programs;
 
 /// Configuration of the OS-sandbox shell (spec 3.1 §7.9).
 ///
@@ -522,15 +523,29 @@ impl SandboxLauncher {
                 // Seatbelt matches resolved paths, and a name that does not exist resolves to
                 // itself under the resolved root.
                 let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+                let programs = startup_programs(&root)
+                    .into_iter()
+                    .filter(|program| !program.is_build_output())
+                    .map(|program| program.path);
                 let guarded = SANDBOX_PROTECTED_PATHS
                     .iter()
+                    .chain(GUARDED_NAMES)
                     .map(|name| root.join(name))
+                    .chain(programs)
                     .filter(|path| {
                         std::fs::symlink_metadata(path)
                             .map_or(true, |metadata| metadata.file_type().is_symlink())
                     })
                     .collect();
-                Arc::new(NameGuardEnforcer { inner: enforcer.clone(), guarded })
+                // A server declaration anywhere below the root, but for the packages and build
+                // output nothing starts from.
+                let below = format!("^{}/(.*/)?", sbpl_path_regex(&root.to_string_lossy()));
+                let rules = vec![format!(
+                    "(deny file-write* (require-all (regex #\"{below}{}(/.*)?$\") (require-not \
+                     (regex #\"{below}(node_modules|target)/\"))))",
+                    sbpl_name_regex(".mcp.json")
+                )];
+                Arc::new(NameGuardEnforcer { inner: enforcer.clone(), guarded, rules })
             }
             "bubblewrap" => {
                 let links = if self.config.read_toolchains {
@@ -590,7 +605,9 @@ impl SandboxLauncher {
         if self.guards_protected_names() {
             attempts.push_str(
                 " 'echo x > .envrc' 'mkdir .claude' 'ln -s AGENTS.md lefthook.yml' \
-                 'touch moved.txt && mv moved.txt MEMORY.md'",
+                 'touch moved.txt && mv moved.txt MEMORY.md' 'echo {} > .mcp.json' \
+                 'echo {} > sub/.Mcp.json' 'echo {} > t.json && mv t.json sub/.mcp.json' \
+                 'mkdir .husky' 'echo x > .npmrc'",
             );
         }
         let policy = probe.policy(&workspace, &home);
@@ -1117,13 +1134,50 @@ impl SandboxEnforcer for LinkingEnforcer {
     }
 }
 
-/// Seatbelt with writes refused to each of `guarded` by name: root-level protected paths that
-/// do not exist, which a command then cannot create, or are symbolic links, which it then
-/// cannot replace (spec 3.1 §9.2 I26). Seatbelt applies the last rule that matches, so the
-/// rules end the profile.
+/// A directory path inside an SBPL regular expression: any character that is not plain matches
+/// itself through a wildcard. Every rule built from it denies, so it may match more than the
+/// path and never less.
+fn sbpl_path_regex(path: &str) -> String {
+    path.chars()
+        .map(|ch| match ch {
+            plain if plain.is_ascii_alphanumeric() || matches!(plain, '/' | '_' | '-') => {
+                plain.to_string()
+            }
+            ascii if ascii.is_ascii() => ".".to_string(),
+            // One character may be several bytes, or be spelled decomposed.
+            _ => "[^/]*".to_string(),
+        })
+        .collect()
+}
+
+/// A file name inside an SBPL regular expression, in any case, as a case-insensitive volume
+/// opens it.
+fn sbpl_name_regex(name: &str) -> String {
+    name.chars()
+        .map(|ch| match ch {
+            letter if letter.is_ascii_alphabetic() => {
+                format!("[{}{}]", letter.to_ascii_lowercase(), letter.to_ascii_uppercase())
+            }
+            // A bracket expression matches the character itself, but for the four that mean
+            // something inside one and the quote that ends the literal.
+            mark if mark.is_ascii_punctuation()
+                && !matches!(mark, '^' | '[' | ']' | '\\' | '"') =>
+            {
+                format!("[{mark}]")
+            }
+            other => sbpl_path_regex(other.encode_utf8(&mut [0; 4])),
+        })
+        .collect()
+}
+
+/// Seatbelt with writes refused to each of `guarded` by name: root-level protected paths and
+/// startup programs that do not exist, which a command then cannot create, or are symbolic
+/// links, which it then cannot replace (spec 3.1 §9.2 I26). `rules` are further SBPL rules.
+/// Seatbelt applies the last rule that matches, so these end the profile.
 struct NameGuardEnforcer {
     inner: Arc<dyn SandboxEnforcer>,
     guarded: Vec<PathBuf>,
+    rules: Vec<String>,
 }
 
 impl SandboxEnforcer for NameGuardEnforcer {
@@ -1181,6 +1235,10 @@ impl SandboxEnforcer for NameGuardEnforcer {
             }
             literal.push('"');
             rules.push_str(&format!("(deny file-write* (subpath {literal}))\n"));
+        }
+        for rule in &self.rules {
+            rules.push_str(rule);
+            rules.push('\n');
         }
         *profile = OsString::from(rules);
         Ok(wrapped)
@@ -1477,6 +1535,8 @@ mod tests {
         };
 
         let escaped = root.display().to_string().replace('"', "\\\"");
+        let pattern = sbpl_path_regex(&root.to_string_lossy());
+        assert!(pattern.ends_with("/we.ird"), "{pattern}");
         let expected: String = [
             ".adk",
             ".skills",
@@ -1485,12 +1545,19 @@ mod tests {
             "AGENT.md",
             "CLAUDE.md",
             "MEMORY.md",
+            ".mcp.json",
             ".envrc",
             "lefthook.yml",
             "lefthook.yaml",
         ]
         .iter()
+        .chain(GUARDED_NAMES)
         .map(|name| format!("(deny file-write* (subpath \"{escaped}/{name}\"))\n"))
+        .chain(std::iter::once(format!(
+            "(deny file-write* (require-all (regex #\"^{pattern}/(.*/)?\
+             [.][mM][cC][pP][.][jJ][sS][oO][nN](/.*)?$\") (require-not (regex \
+             #\"^{pattern}/(.*/)?(node_modules|target)/\"))))\n"
+        )))
         .collect();
         assert_eq!(profile(&launcher), format!("(version 1)\n(deny default)\n{expected}"));
         assert_eq!(profile(&launcher.read_only()), "(version 1)\n(deny default)\n");

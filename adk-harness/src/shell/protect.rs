@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::approvals::matcher::is_protected_path;
+use crate::approvals::startup::startup_programs;
 
 /// Paths at the workspace root that a read-write sandbox keeps read-only
 /// (spec 3.1 §9.1 "Shell", §9.2 I26).
@@ -37,9 +38,53 @@ pub const SANDBOX_PROTECTED_PATHS: &[&str] = &[
     "AGENT.md",
     "CLAUDE.md",
     "MEMORY.md",
+    ".mcp.json",
     ".envrc",
     "lefthook.yml",
     "lefthook.yaml",
+];
+
+/// Names a program the workspace launches runs or takes its programs from, beyond
+/// [`SANDBOX_PROTECTED_PATHS`]: other hook managers' files, tool managers' files, and the
+/// configuration of the coding agents that can be members.
+///
+/// One that exists is kept read-only like any protected path. Seatbelt also refuses to create
+/// one at the root; bubblewrap and a container cannot, and `auto_allow_sandboxed` does not ask
+/// for them to exist.
+#[cfg(feature = "sandbox")]
+pub(crate) const GUARDED_NAMES: &[&str] = &[
+    ".codex",
+    ".cursor",
+    ".gemini",
+    ".kiro",
+    ".husky",
+    "lefthook.toml",
+    "lefthook.json",
+    ".lefthook.yml",
+    ".lefthook.yaml",
+    ".lefthook.toml",
+    ".lefthook.json",
+    "lefthook-local.yml",
+    "lefthook-local.yaml",
+    "lefthook-local.toml",
+    "lefthook-local.json",
+    ".lefthook-local.yml",
+    ".lefthook-local.yaml",
+    ".lefthook-local.toml",
+    ".lefthook-local.json",
+    ".pre-commit-config.yaml",
+    ".pre-commit-config.yml",
+    "mise.toml",
+    ".mise.toml",
+    "mise.local.toml",
+    ".mise.local.toml",
+    ".mise",
+    ".tool-versions",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
 ];
 
 /// How deep below the root nested protected paths are looked for; the depth of the
@@ -83,7 +128,9 @@ impl ProtectedPaths {
 /// protected paths are found up to four levels deep, skipping `target` and `node_modules`.
 /// A `.git` directory, at the root or below it, contributes what [`push_gitdir`] finds.
 /// A symlinked protected path protects its target only when the target is inside the
-/// root, and is reported unprotectable, since the link itself can be replaced.
+/// root, and is reported unprotectable, since the link itself can be replaced. The programs
+/// that `.mcp.json` and the workspace's hooks run are kept read-only too, except a server's
+/// program in a build directory, which a build has to replace.
 pub(crate) fn protected_paths(root: &Path) -> ProtectedPaths {
     let mut found = ProtectedPaths::default();
     for name in SANDBOX_PROTECTED_PATHS {
@@ -103,6 +150,17 @@ pub(crate) fn protected_paths(root: &Path) -> ProtectedPaths {
             push_gitdir(&path, &mut found.present);
         } else {
             found.present.push(path);
+        }
+    }
+    for program in startup_programs(root) {
+        if program.is_build_output() {
+            continue;
+        }
+        if let Ok(resolved) = std::fs::canonicalize(&program.path)
+            && resolved.starts_with(root)
+            && !found.present.iter().any(|path| resolved.starts_with(path))
+        {
+            found.present.push(resolved);
         }
     }
     let mut visited = 0;
@@ -294,6 +352,50 @@ mod tests {
         expected.sort();
         assert_eq!(git, expected);
         assert!(found.unprotectable.iter().all(|(name, _)| name != ".git"));
+    }
+
+    #[test]
+    fn mcp_files_and_the_programs_they_start_are_kept_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for sub in ["tools", "dist", "a/b/c"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        assert!(
+            protected_paths(&root)
+                .unprotectable
+                .contains(&(".mcp.json".to_string(), "does not exist"))
+        );
+        std::fs::write(
+            root.join(".mcp.json"),
+            r#"{"mcpServers": {"a": {"command": "python3", "args": ["tools/server.py"]},
+                               "b": {"command": "node", "args": ["dist/index.js"]}}}"#,
+        )
+        .unwrap();
+        for file in ["tools/server.py", "tools/other.py", "dist/index.js", "a/b/c/.mcp.json"] {
+            std::fs::write(root.join(file), "x").unwrap();
+        }
+
+        let found = protected_paths(&root);
+
+        let mut present: Vec<&Path> =
+            found.present.iter().map(|path| path.strip_prefix(&root).unwrap()).collect();
+        present.sort();
+        let expected = [".mcp.json", "a/b/c/.mcp.json", "tools/server.py"].map(Path::new);
+        assert_eq!(present, expected);
+        assert!(found.unprotectable.iter().all(|(name, _)| name != ".mcp.json"));
+    }
+
+    #[cfg(feature = "sandbox")]
+    #[test]
+    fn every_guarded_name_needs_approval_too() {
+        for name in GUARDED_NAMES.iter().filter(|name| **name != ".mise") {
+            assert!(is_protected_path(name), "{name}");
+        }
+        assert!(is_protected_path(".mise/config.toml"));
+        for name in SANDBOX_PROTECTED_PATHS.iter().filter(|name| **name != ".cargo") {
+            assert!(is_protected_path(name), "{name}");
+        }
     }
 
     #[test]
