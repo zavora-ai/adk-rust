@@ -49,6 +49,7 @@ mod goto_tests;
 mod governed_node_tests;
 mod governed_replay_property_tests;
 mod graph_agent_events_tests;
+mod graph_agent_lifecycle_tests;
 mod graph_agent_turn_tests;
 mod graph_shape_tests;
 mod graph_tests;

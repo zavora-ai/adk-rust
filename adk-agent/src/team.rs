@@ -1425,6 +1425,16 @@ impl Agent for CompiledTeam {
         Ok(adk_core::AgentTransferDecision::Allow)
     }
 
+    // A wrapper with the coordinator's name, such as a harness, delegates its late results here.
+    async fn screen_late_tool_result(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        result: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.coordinator.screen_late_tool_result(tool_name, args, result).await
+    }
+
     async fn run(&self, ctx: Arc<dyn InvocationContext>) -> Result<EventStream> {
         // A call a person asked for needs an agent that holds it for their decision itself
         // (spec 3.3 §7.4 rule 5).
@@ -1735,6 +1745,35 @@ impl Agent for TeamMemberAgent {
                 })));
             }
         }
+    }
+
+    async fn screen_late_tool_result(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        result: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.agent.screen_late_tool_result(tool_name, args, result).await
+    }
+
+    fn interaction_mode(&self) -> adk_core::AgentInteractionMode {
+        self.agent.interaction_mode()
+    }
+
+    async fn cancel_remote_task(
+        &self,
+        task_id: &str,
+        acting: &adk_core::ActingContext,
+    ) -> Result<()> {
+        self.agent.cancel_remote_task(task_id, acting).await
+    }
+
+    fn allows_transfer_to_parent(&self) -> bool {
+        self.agent.allows_transfer_to_parent()
+    }
+
+    fn allows_transfer_to_peers(&self) -> bool {
+        self.agent.allows_transfer_to_peers()
     }
 
     async fn run(&self, ctx: Arc<dyn InvocationContext>) -> Result<EventStream> {

@@ -70,4 +70,6 @@ proptest = "1.5"
 # Derives the response schemas of `DecisionTurn` tests and examples.
 schemars = "1.0"
 serde_json = { workspace = true }
+# Reads the workspace's sources in the wrapper forwarding test.
+syn = { version = "2", features = ["full", "visit"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "test-util", "net", "io-util"] }

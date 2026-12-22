@@ -4358,7 +4358,7 @@ impl Agent for LlmAgent {
         tool_name: &str,
         args: &serde_json::Value,
         result: serde_json::Value,
-    ) -> serde_json::Value {
+    ) -> Result<serde_json::Value> {
         let content = Content {
             role: "function".to_string(),
             parts: vec![Part::FunctionResponse {
@@ -4372,10 +4372,10 @@ impl Agent for LlmAgent {
         if !withheld.is_empty() {
             tracing::info!(tool.name = %tool_name, "late tool result withheld by a tool guardrail");
         }
-        match content.parts.into_iter().next() {
+        Ok(match content.parts.into_iter().next() {
             Some(Part::FunctionResponse { function_response, .. }) => function_response.response,
             _ => adk_core::result_blocked_response(tool_name, "the result could not be screened"),
-        }
+        })
     }
 
     async fn screen_user_input(&self, content: &Content) -> Result<Option<Content>> {

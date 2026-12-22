@@ -44,6 +44,7 @@ impl Runner {
     /// | [`DELIVER_NOT_PENDING_CODE`] | The session's latest answer to `call_id` is not pending: no such call, or its result was already delivered |
     /// | [`DELIVER_SESSION_BUSY_CODE`] | A turn runs on the session — the run that made the call, another delivery, or any other run; deliver once it ends |
     /// | [`DELIVER_NO_AGENT_CODE`] | The agent that made the call is not in the runner's agent tree |
+    /// | [`LATE_RESULT_NOT_SCREENED_CODE`](adk_core::LATE_RESULT_NOT_SCREENED_CODE) | The agent does not implement [`Agent::screen_late_tool_result`](adk_core::Agent::screen_late_tool_result), such as a wrapper that does not delegate it; nothing is saved and the call stays pending |
     /// | The session's or the run's code | The session cannot be read, or the run cannot start |
     ///
     /// # Example
@@ -148,7 +149,7 @@ impl Runner {
                 _ => None,
             })
             .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-        let result = agent.screen_late_tool_result(&pending.name, &args, result).await;
+        let result = agent.screen_late_tool_result(&pending.name, &args, result).await?;
         tracing::info!(
             session.id = %session_id,
             tool.name = %pending.name,
