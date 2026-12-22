@@ -519,8 +519,20 @@ impl ToolContext for InvocationToolContext {
         self.inner.user_scopes()
     }
 
+    fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
+        self.inner.resource_lanes()
+    }
+
     async fn get_secret(&self, name: &str) -> Result<Option<String>> {
         self.inner.get_secret(name).await
+    }
+
+    async fn get_secret_for_purpose(&self, name: &str, purpose: &str) -> Result<Option<String>> {
+        let request = adk_core::SecretRequest::new(name)
+            .with_identity(self.inner.app_name(), self.inner.user_id(), self.inner.session_id())
+            .with_invocation_id(self.inner.invocation_id())
+            .with_purpose(purpose);
+        self.inner.get_secret_for(&request).await
     }
 
     async fn emit_event(&self, event: Event) {

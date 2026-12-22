@@ -212,3 +212,84 @@ async fn composed_toolsets_close_every_member_once() {
         counters.iter().map(|counter| counter.load(std::sync::atomic::Ordering::SeqCst)).collect();
     assert_eq!(closed, vec![1, 1, 1]);
 }
+
+/// Describes its one tool in every model request.
+struct GuidedToolset(&'static str);
+
+#[async_trait]
+impl Toolset for GuidedToolset {
+    fn name(&self) -> &str {
+        self.0
+    }
+
+    async fn tools(&self, _ctx: Arc<dyn ReadonlyContext>) -> adk_core::Result<Vec<Arc<dyn Tool>>> {
+        Ok(Vec::new())
+    }
+
+    async fn process_llm_request(
+        &self,
+        _ctx: Arc<dyn ReadonlyContext>,
+        request: &mut adk_core::LlmRequest,
+    ) -> adk_core::Result<()> {
+        request.contents.insert(0, Content::new("user").with_text(format!("use {}", self.0)));
+        Ok(())
+    }
+}
+
+/// The texts `toolset` puts before the user's message.
+async fn guidance(toolset: &dyn Toolset) -> Vec<String> {
+    let ctx = Arc::new(MockContext::new()) as Arc<dyn ReadonlyContext>;
+    let message = Content::new("user").with_text("hello");
+    let mut request = adk_core::LlmRequest::new("model", vec![message]);
+    toolset.process_llm_request(ctx, &mut request).await.unwrap();
+    let mut texts: Vec<String> = request
+        .contents
+        .iter()
+        .flat_map(|content| content.parts.iter().filter_map(|part| part.text()))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(texts.pop().as_deref(), Some("hello"));
+    texts
+}
+
+#[tokio::test]
+async fn composed_toolsets_keep_the_guidance_of_their_members() {
+    let filtered = adk_tool::FilteredToolset::new(
+        Arc::new(GuidedToolset("search")),
+        string_predicate(vec!["find".to_string()]),
+    );
+    assert_eq!(guidance(&filtered).await, ["use search"]);
+
+    let merged = adk_tool::MergedToolset::new(
+        "all",
+        vec![
+            Arc::new(GuidedToolset("search")) as Arc<dyn Toolset>,
+            Arc::new(GuidedToolset("skills")),
+        ],
+    );
+    assert_eq!(guidance(&merged).await, ["use skills", "use search"]);
+
+    let prefixed = adk_tool::PrefixedToolset::new(Arc::new(GuidedToolset("skills")), "team");
+    let texts = guidance(&prefixed).await;
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[0].contains("`team_`"), "the prefix is explained: {texts:?}");
+    assert_eq!(texts[1], "use skills");
+
+    // A toolset without guidance gets no note about its names.
+    let silent = BasicToolset::new("plain", Vec::new());
+    assert!(guidance(&adk_tool::PrefixedToolset::new(Arc::new(silent), "team")).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_prefixed_built_in_tool_keeps_its_provider_declaration() {
+    let search: Arc<dyn Tool> = Arc::new(GoogleSearchTool::new());
+    let toolset = BasicToolset::new("search", vec![search.clone()]);
+    let prefixed = adk_tool::PrefixedToolset::new(Arc::new(toolset), "web");
+
+    let tools = prefixed.tools(Arc::new(MockContext::new())).await.unwrap();
+
+    let mut expected = search.declaration();
+    expected["name"] = serde_json::json!("web_google_search");
+    assert_eq!(tools[0].declaration(), expected);
+    assert!(tools[0].is_builtin());
+}

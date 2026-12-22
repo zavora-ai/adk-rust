@@ -258,6 +258,10 @@ impl Tool for AuditedLoadSkill {
         self.inner.is_agent_delegation()
     }
 
+    fn batch_group(&self) -> Option<adk_core::BatchGroup> {
+        self.inner.batch_group()
+    }
+
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value> {
         let loaded = self.inner.execute(ctx.clone(), args).await?;
         if let Some(audit) = crate::audit::HarnessAudit::for_tool(ctx.as_ref()) {

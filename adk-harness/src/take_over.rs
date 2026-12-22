@@ -1261,6 +1261,15 @@ impl ToolContext for ScopedContext {
     fn run_config(&self) -> Option<&RunConfig> {
         self.inner.run_config()
     }
+    fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
+        self.inner.resource_lanes()
+    }
+    fn confirmation_source(&self) -> Option<adk_core::ConfirmationSource> {
+        self.inner.confirmation_source()
+    }
+    fn agent_tool_names(&self) -> Option<Vec<String>> {
+        self.inner.agent_tool_names()
+    }
     fn is_cancelled(&self) -> bool {
         self.inner.is_cancelled()
     }

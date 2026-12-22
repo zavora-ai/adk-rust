@@ -699,6 +699,10 @@ impl Tool for GovernedBrowserTool {
         false
     }
 
+    fn egress(&self, args: &Value) -> adk_core::egress::ToolEgress {
+        self.inner.egress(args)
+    }
+
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value> {
         match self.role {
             Role::Read => {

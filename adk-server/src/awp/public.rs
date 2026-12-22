@@ -773,6 +773,50 @@ impl Tool for CapabilityProxy {
         self.capability.is_read_only()
     }
 
+    fn enhanced_description(&self) -> String {
+        self.capability.enhanced_description()
+    }
+
+    fn is_builtin(&self) -> bool {
+        self.capability.is_builtin()
+    }
+
+    fn response_schema(&self) -> Option<Value> {
+        self.capability.response_schema()
+    }
+
+    fn required_scopes(&self) -> &[&str] {
+        self.capability.required_scopes()
+    }
+
+    fn call_intent(&self, args: &Value) -> adk_core::CallIntent {
+        self.capability.call_intent(args)
+    }
+
+    fn requires_confirmation(&self, args: &Value) -> bool {
+        self.capability.requires_confirmation(args)
+    }
+
+    fn resource_lane(&self) -> Option<&str> {
+        self.capability.resource_lane()
+    }
+
+    fn timeout_override(&self) -> Option<Option<std::time::Duration>> {
+        self.capability.timeout_override()
+    }
+
+    fn is_concurrency_safe(&self) -> bool {
+        self.capability.is_concurrency_safe()
+    }
+
+    fn batch_group(&self) -> Option<adk_core::BatchGroup> {
+        self.capability.batch_group()
+    }
+
+    fn is_agent_delegation(&self) -> bool {
+        self.capability.is_agent_delegation()
+    }
+
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value> {
         let meta = |key| metadata(ctx.as_ref(), key);
         let tier = meta(META_TIER)

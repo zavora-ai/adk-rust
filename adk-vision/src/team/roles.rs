@@ -201,6 +201,38 @@ impl Tool for LocalOnlyTool {
         self.inner.approval_evidence(args)
     }
 
+    fn is_long_running(&self) -> bool {
+        self.inner.is_long_running()
+    }
+
+    fn annotations(&self) -> Option<&Value> {
+        self.inner.annotations()
+    }
+
+    fn enhanced_description(&self) -> String {
+        self.inner.enhanced_description()
+    }
+
+    fn is_builtin(&self) -> bool {
+        self.inner.is_builtin()
+    }
+
+    fn required_scopes(&self) -> &[&str] {
+        self.inner.required_scopes()
+    }
+
+    fn batch_group(&self) -> Option<adk_core::BatchGroup> {
+        self.inner.batch_group()
+    }
+
+    fn timeout_override(&self) -> Option<Option<std::time::Duration>> {
+        self.inner.timeout_override()
+    }
+
+    fn is_agent_delegation(&self) -> bool {
+        self.inner.is_agent_delegation()
+    }
+
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> adk_core::Result<Value> {
         match self.inner.egress(&args) {
             ToolEgress::None => self.inner.execute(ctx, args).await,
