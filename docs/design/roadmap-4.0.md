@@ -95,6 +95,7 @@ more reliable than absolute times.
 | UI-1 | One live event channel for every surface: text, reasoning, tool progress and partial drawings, with replay after a disconnect | `adk-surface` | Planned |
 | UI-2 | Expiry, receipts, effect class and unknown outcomes on the approval card | `adk-surface` | Planned |
 | UI-3 | Drawings stay out of the model's history; the model reads them on request | `adk-surface` | Planned |
+| UI-7 | An owner settles an uncertain or held payment from the website and the terminal | `adk-website`, `adk-payments` | Planned |
 | RTC-1 | One realtime runner behind every transport, with one governed tool path | `adk-realtime` | Planned |
 | RTC-2 | End-of-turn prediction by default; no fixed waits in the media path | `adk-realtime` | Planned |
 | RTC-6 | `RealtimeAgent` takes microphone input and replays session history on connect | `adk-realtime` | Planned |
