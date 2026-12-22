@@ -1,6 +1,7 @@
 //! `grep` — regex content search across workspace files.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use adk_core::{Result, Tool, ToolContext};
 use async_trait::async_trait;
@@ -11,6 +12,7 @@ use walkdir::WalkDir;
 use crate::error::DevToolError;
 use crate::tools::bound::{self, LINE_BYTES};
 use crate::tools::read::require_str;
+use crate::tools::search::off_runtime;
 use crate::workspace::Workspace;
 
 const MAX_MATCHES: usize = 500;
@@ -19,7 +21,9 @@ const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv", "dist", 
 
 /// Searches file contents for a regular expression, returning `path:line: text`
 /// matches. Skips common build/VCS directories, binary/oversized files and files
-/// matching the workspace's exclusion patterns ([`Workspace::exclude_globs`]).
+/// matching the workspace's exclusion patterns ([`Workspace::exclude_globs`]). A file with more
+/// than one hard link is not searched, as `read_file` does not read it, since another link to
+/// it can lie outside the workspace; `skipped_hard_linked` says how many there were.
 ///
 /// The result carries at most 500 matches and [`INLINE_RESULT_BYTES`](crate::INLINE_RESULT_BYTES)
 /// bytes as JSON, or [`Workspace::max_output_bytes`] when that is smaller. A cut result keeps
@@ -95,18 +99,28 @@ impl Tool for GrepTool {
         };
 
         let max_bytes = bound::result_limit(&self.workspace);
-        let Found { matches, total } =
-            search(&base, &re, name_glob.as_ref(), &self.workspace, max_bytes);
+        let ws = self.workspace.clone();
+        let Found { matches, total, linked } =
+            off_runtime(move |stop| search(&base, &re, name_glob.as_ref(), &ws, max_bytes, stop))
+                .await?;
+        // The result says how many files were left out, so no match does not read as absence.
+        let max_bytes = if linked > 0 { max_bytes.saturating_sub(64) } else { max_bytes };
+        let with_skipped = |mut result: Value| {
+            if linked > 0 {
+                result["skipped_hard_linked"] = json!(linked);
+            }
+            result
+        };
 
         if total == matches.len() && matches.iter().all(|found| found.text.len() == found.len) {
             let whole: Vec<String> =
                 matches.iter().map(|found| format!("{}{}", found.location, found.text)).collect();
-            let result = json!({
+            let result = with_skipped(json!({
                 "pattern": pattern,
                 "matches": whole,
                 "count": whole.len(),
                 "truncated": false,
-            });
+            }));
             if bound::json_len(&result) <= max_bytes {
                 return Ok(result);
             }
@@ -129,14 +143,14 @@ impl Tool for GrepTool {
                 )
             })
             .collect();
-        Ok(bound::cut_list(&pattern, clipped, total, max_bytes, |shown| {
+        Ok(with_skipped(bound::cut_list(&pattern, clipped, total, max_bytes, |shown| {
             format!(
                 "Showing {shown} of {total} matching lines: a grep result holds at most \
                  {MAX_MATCHES} lines and {max_bytes} bytes, and a cut result shows the first \
                  {LINE_BYTES} bytes of each line. Narrow the pattern, or pass `path` or `glob` \
                  to search fewer files."
             )
-        }))
+        })))
     }
 }
 
@@ -155,6 +169,8 @@ struct Match {
 struct Found {
     matches: Vec<Match>,
     total: usize,
+    /// How many files were left out for having more than one hard link.
+    linked: usize,
 }
 
 fn search(
@@ -163,9 +179,11 @@ fn search(
     name_glob: Option<&glob::Pattern>,
     ws: &Workspace,
     max_bytes: usize,
+    stop: &AtomicBool,
 ) -> Found {
     let mut matches = Vec::new();
     let mut total = 0;
+    let mut linked = 0;
     // Once the matches kept whole outgrow `max_bytes` the result is cut, so later lines are
     // kept only as far as a cut result shows them.
     let mut kept_bytes = 0;
@@ -175,6 +193,9 @@ fn search(
     });
 
     for entry in walker.filter_map(std::result::Result::ok) {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -188,7 +209,15 @@ fn search(
         if entry.metadata().map(|m| m.len() > MAX_FILE_BYTES).unwrap_or(true) {
             continue;
         }
-        let Ok(contents) = std::fs::read_to_string(path) else {
+        let contents = match ws.read_unless_linked(path) {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_links)) => {
+                linked += 1;
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let Ok(contents) = String::from_utf8(contents) else {
             continue; // skip binary / non-utf8
         };
         let display = ws.display(path);
@@ -213,5 +242,5 @@ fn search(
             matches.push(Match { location, text: line[..end].to_string(), len: line.len() });
         }
     }
-    Found { matches, total }
+    Found { matches, total, linked }
 }

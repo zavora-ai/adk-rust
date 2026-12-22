@@ -306,16 +306,17 @@ impl HarnessBashTool {
     fn declare(&mut self) {
         let host = self.status.behaves_as_host();
         #[cfg(feature = "sandbox")]
-        let (profile_digest, network, protects) = match &self.sandbox {
+        let (profile_digest, network, protects, hides) = match &self.sandbox {
             Some(sandbox) => (
-                Value::String(sandbox.launcher.profile_digest()),
+                Value::String(sandbox.launcher.workspace_digest(&self.workspace)),
                 !sandbox.launcher.denies_network(),
                 sandbox.launcher.keeps_read_only(),
+                sandbox.launcher.refuses_secret_reads(),
             ),
-            None => (Value::Null, host, true),
+            None => (Value::Null, host, true, false),
         };
         #[cfg(not(feature = "sandbox"))]
-        let (profile_digest, network, protects) = (Value::Null, host, true);
+        let (profile_digest, network, protects, hides) = (Value::Null, host, true, false);
         // Reads join the declaration beside the network, so a rule granted under one profile
         // never matches a weaker one (spec 3.1 §9.2 I9, spec 3.2 §10 W5).
         self.annotations = json!({
@@ -361,9 +362,14 @@ impl HarnessBashTool {
                 "The workspace is writable, including .git and AGENTS.md; nothing outside it is \
                  writable, and HOME is a scratch directory."
             };
+            let secrets = if hides {
+                " Secret files such as .env and private keys cannot be read."
+            } else {
+                ""
+            };
             format!(
                 "Run a shell command in the workspace root inside an OS sandbox ({}) with {network}. \
-                 {paths}{retry} Output over 30,000 characters keeps its start and end; \
+                 {paths}{secrets}{retry} Output over 30,000 characters keeps its start and end; \
                  shell_output reads the rest.{background}",
                 self.status.enforcer()
             )
@@ -782,8 +788,8 @@ impl Tool for HarnessBashTool {
                 "an MSYS2 program that a program outside MSYS2 starts itself, such as a hook's \
                  `sh` that git starts, cannot start in the sandbox"
             } else {
-                "writes outside the workspace or to protected paths, and network access, are \
-                 denied"
+                "writes outside the workspace or to protected paths, reads of secret files such \
+                 as .env, and network access are denied"
             };
             let hint = match (suspected, self.allow_unsandboxed_retry) {
                 (true, true) => format!(

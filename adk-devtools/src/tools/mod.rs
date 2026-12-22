@@ -8,6 +8,7 @@ pub mod glob;
 pub mod grep;
 pub mod output;
 pub mod read;
+mod search;
 pub mod write;
 
 pub use apply_patch::ApplyPatchTool;

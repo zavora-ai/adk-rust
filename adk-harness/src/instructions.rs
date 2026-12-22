@@ -3,7 +3,9 @@
 //! Instruction files load verbatim, from explicitly located paths only: the user-global
 //! file, then the project files from the git root down to the workspace root, outermost
 //! first. Files below the root are listed, never inlined. Every file is hashed, wrapped
-//! in a delimited block marked as untrusted, and audited (spec 3.1 §9.2 I31, I32).
+//! in a delimited block marked as untrusted, and audited (spec 3.1 §9.2 I31, I32). The trust
+//! decision also covers what a start runs: hooks, MCP servers and the workspace's programs
+//! they name.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -14,6 +16,8 @@ use adk_core::{AdkError, ErrorCategory, ErrorComponent, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::approvals::startup::{HOOKS_CONFIG_FILE, MCP_CONFIG_FILE, startup_programs};
 
 /// Instruction files tried only when none of [`InstructionsConfig::project_files`] exists
 /// (spec 3.1 §7.7).
@@ -137,8 +141,44 @@ pub struct ProjectInstructions {
     user: Option<InstructionFile>,
     project: Vec<InstructionFile>,
     config: Option<InstructionFile>,
+    mcp: Option<InstructionFile>,
+    programs: Vec<InstructionFile>,
     nested: Vec<String>,
     git_branch: Option<String>,
+}
+
+/// A workspace file that carries configuration or a program: hashed for the trust decision and
+/// never rendered as instruction text.
+fn startup_file(path: &Path, logical_path: &str) -> Result<Option<InstructionFile>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    // A directory or a device is nothing a start reads, and opening a pipe would wait.
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let mut hasher = Sha256::new();
+    let mut bytes = 0;
+    let mut chunk = vec![0; 64 * 1024];
+    let mut file = std::fs::File::open(path).map_err(|error| io_error(path, &error))?;
+    loop {
+        match file.read(&mut chunk).map_err(|error| io_error(path, &error))? {
+            0 => break,
+            read => {
+                hasher.update(&chunk[..read]);
+                bytes += read as u64;
+            }
+        }
+    }
+    Ok(Some(InstructionFile {
+        logical_path: logical_path.to_string(),
+        sha256: hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect(),
+        bytes,
+        scope: InstructionScope::Project,
+        truncated: false,
+        readable: true,
+        content: String::new(),
+    }))
 }
 
 fn io_error(path: &Path, error: &std::io::Error) -> AdkError {
@@ -320,23 +360,21 @@ impl ProjectInstructions {
             }
         }
 
-        // `.adk/harness.toml` carries hooks (spec 3.1 §7.22), so it joins the digest a trust
-        // decision covers (spec 3.1 §9.2 I54); it is never rendered as instruction text.
-        let config_path = root.join(".adk").join("harness.toml");
-        let config_file = match std::fs::read(&config_path) {
-            Ok(bytes) if config_path.is_file() => Some(InstructionFile {
-                logical_path: ".adk/harness.toml".to_string(),
-                sha256: crate::fsutil::hex_digest(&bytes),
-                bytes: bytes.len() as u64,
-                scope: InstructionScope::Project,
-                truncated: false,
-                readable: true,
-                content: String::new(),
-            }),
-            Ok(_) => None,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(io_error(&config_path, &error)),
-        };
+        // `.adk/harness.toml` carries hooks (spec 3.1 §7.22) and `.mcp.json` the servers a start
+        // runs (spec 3.1 §7.21), so both join the digest a trust decision covers (spec 3.1 §9.2
+        // I3, I54), with the workspace's own programs they run.
+        let config_file = startup_file(&root.join(HOOKS_CONFIG_FILE), HOOKS_CONFIG_FILE)?;
+        let mcp = startup_file(&root.join(MCP_CONFIG_FILE), MCP_CONFIG_FILE)?;
+        let mut programs = Vec::new();
+        for program in startup_programs(&root) {
+            // One a server and a hook both run is listed once.
+            if programs
+                .last()
+                .is_none_or(|last: &InstructionFile| last.logical_path != program.relative)
+            {
+                programs.extend(startup_file(&program.path, &program.relative)?);
+            }
+        }
 
         let mut nested = Vec::new();
         if config.nested_index {
@@ -344,7 +382,17 @@ impl ProjectInstructions {
             names.extend(FALLBACK_INSTRUCTION_FILES.iter().map(|n| (*n).to_string()));
             collect_nested(&root, &root, 0, &names, &mut nested);
         }
-        Ok(Self { root, root_digest, user, project, config: config_file, nested, git_branch })
+        Ok(Self {
+            root,
+            root_digest,
+            user,
+            project,
+            config: config_file,
+            mcp,
+            programs,
+            nested,
+            git_branch,
+        })
     }
 
     /// The canonical workspace root.
@@ -357,9 +405,13 @@ impl ProjectInstructions {
         &self.root_digest
     }
 
-    /// Hex SHA-256 over the project files' logical paths and content digests, in load
-    /// order: what a trust decision covers, so a file added, removed or edited after the
-    /// decision is not trusted (spec 3.4 §10 P2).
+    /// Hex SHA-256 over the logical paths and content digests of everything a trust decision
+    /// covers, so a file added, removed or edited after the decision is not trusted (spec 3.4
+    /// §10 P2): the project files in load order, `.adk/harness.toml`, `.mcp.json`, and the
+    /// [startup programs](Self::startup_programs) those two run.
+    ///
+    /// A workspace with neither a `.mcp.json` nor a hook that runs one of its own files has the
+    /// digest 3.0 gave it, so its decision stands.
     ///
     /// # Example
     ///
@@ -376,19 +428,88 @@ impl ProjectInstructions {
     /// ```
     pub fn instructions_digest(&self) -> String {
         let mut listing = String::new();
-        for file in &self.project {
+        for file in self.project.iter().chain(&self.config).chain(&self.mcp) {
             listing.push_str(&format!("{}\u{1f}{}\n", file.logical_path, file.sha256));
         }
-        if let Some(config) = &self.config {
-            listing.push_str(&format!("{}\u{1f}{}\n", config.logical_path, config.sha256));
+        // Marked, so a program never stands for an instruction file of the same path.
+        for file in &self.programs {
+            listing.push_str(&format!("run\u{1f}{}\u{1f}{}\n", file.logical_path, file.sha256));
         }
         crate::fsutil::sha256_hex(&listing)
+    }
+
+    /// Whether what the next server start would run is still what was loaded: `.mcp.json` and
+    /// the workspace's own programs it names (spec 3.1 §9.2 I3). A server that failed to start
+    /// is tried again on a later run, and by then a command may have changed its program.
+    ///
+    /// A file that can no longer be read counts as changed.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn servers_unchanged(&self) -> bool {
+        let read = |path: &Path, logical: &str| {
+            startup_file(path, logical).map(|file| file.map(|file| file.sha256))
+        };
+        let Some(mcp) = &self.mcp else {
+            return !self.root.join(MCP_CONFIG_FILE).exists();
+        };
+        if !read(&self.root.join(MCP_CONFIG_FILE), MCP_CONFIG_FILE)
+            .is_ok_and(|now| now.as_ref() == Some(&mcp.sha256))
+        {
+            return false;
+        }
+        startup_programs(&self.root).iter().all(|program| {
+            let loaded = self.programs.iter().find(|file| file.logical_path == program.relative);
+            read(&program.path, &program.relative)
+                .is_ok_and(|now| now.as_ref() == loaded.map(|file| &file.sha256))
+        })
     }
 
     /// The workspace's `.adk/harness.toml`, when it has one: its hooks run only under the
     /// trust decision this file's digest is part of (spec 3.1 §7.22, §9.2 I54).
     pub fn config_file(&self) -> Option<&InstructionFile> {
         self.config.as_ref()
+    }
+
+    /// The workspace's `.mcp.json`, when it has one: the servers it declares start only under
+    /// the trust decision this file's digest is part of (spec 3.1 §7.21, §9.2 I3).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_harness::{InstructionsConfig, ProjectInstructions};
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let config = InstructionsConfig { user_file: None, ..InstructionsConfig::default() };
+    /// let before = ProjectInstructions::load(dir.path(), &config).unwrap();
+    /// assert!(before.mcp_file().is_none());
+    /// std::fs::write(dir.path().join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+    /// let after = ProjectInstructions::load(dir.path(), &config).unwrap();
+    /// assert!(after.mcp_file().is_some());
+    /// assert_ne!(before.instructions_digest(), after.instructions_digest());
+    /// ```
+    pub fn mcp_file(&self) -> Option<&InstructionFile> {
+        self.mcp.as_ref()
+    }
+
+    /// The files of the workspace that `.mcp.json` starts and the hooks of `.adk/harness.toml`
+    /// run, which the trust decision covers too: a server's `command` when it is a path, and
+    /// the scripts and executable files its arguments, its environment or a hook's command
+    /// name. What such a program loads in turn is not listed.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_harness::{InstructionsConfig, ProjectInstructions};
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// std::fs::write(dir.path().join("server.py"), "print()").unwrap();
+    /// let servers = r#"{"mcpServers":{"docs":{"command":"python3","args":["server.py"]}}}"#;
+    /// std::fs::write(dir.path().join(".mcp.json"), servers).unwrap();
+    /// let config = InstructionsConfig { user_file: None, ..InstructionsConfig::default() };
+    /// let instructions = ProjectInstructions::load(dir.path(), &config).unwrap();
+    /// assert_eq!(instructions.startup_programs()[0].logical_path, "server.py");
+    /// ```
+    pub fn startup_programs(&self) -> &[InstructionFile] {
+        &self.programs
     }
 
     /// The branch `.git/HEAD` names.
@@ -422,6 +543,14 @@ impl ProjectInstructions {
         }
         if let Some(config) = &self.config {
             files.push(json!({ "logicalPath": config.logical_path, "sha256": config.sha256, "bytes": config.bytes, "scope": config.scope, "kind": "config", "trusted": trusted }));
+        }
+        for (kind, file) in self
+            .mcp
+            .iter()
+            .map(|file| ("mcp", file))
+            .chain(self.programs.iter().map(|file| ("program", file)))
+        {
+            files.push(json!({ "logicalPath": file.logical_path, "sha256": file.sha256, "bytes": file.bytes, "scope": file.scope, "kind": kind, "trusted": trusted }));
         }
         Value::Array(files)
     }
@@ -719,6 +848,101 @@ mod tests {
         let both = ProjectInstructions::load(dir.path(), &config()).unwrap();
         assert_eq!(both.project_files().len(), 1);
         assert_eq!(both.project_files()[0].logical_path, "AGENTS.md");
+    }
+
+    /// A decision recorded by 3.0 stands for a workspace that starts nothing of its own, and
+    /// covers no `.mcp.json`, which 3.0 left out.
+    #[test]
+    fn a_decision_made_by_3_0_stands_only_without_an_mcp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "rules").unwrap();
+        std::fs::create_dir(dir.path().join(".adk")).unwrap();
+        let hooks = "[[hooks]]\nevent = \"on_stop\"\ncommand = \"cargo fmt\"\n";
+        std::fs::write(dir.path().join(".adk/harness.toml"), hooks).unwrap();
+        let of_3_0 = crate::fsutil::sha256_hex(&format!(
+            "AGENTS.md\u{1f}{}\n.adk/harness.toml\u{1f}{}\n",
+            crate::fsutil::sha256_hex("rules"),
+            crate::fsutil::sha256_hex(hooks)
+        ));
+        let earlier = WorkspaceTrust::new("root", TrustDecision::Trusted, "ana")
+            .with_instructions_digest(of_3_0);
+        let digest =
+            || ProjectInstructions::load(dir.path(), &config()).unwrap().instructions_digest();
+        assert!(earlier.covers(&digest()));
+
+        std::fs::write(dir.path().join(".mcp.json"), r#"{"mcpServers": {}}"#).unwrap();
+        assert!(!earlier.covers(&digest()), "a server file needs its own decision");
+    }
+
+    #[test]
+    fn a_change_to_what_a_start_runs_changes_the_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("tools/other.py", "1");
+        write(".adk/harness.toml", "[[hooks]]\nevent = \"on_stop\"\ncommand = \"sh tools/h.sh\"\n");
+        let load = || ProjectInstructions::load(dir.path(), &config()).unwrap();
+        let mut seen = vec![load().instructions_digest()];
+        for (path, text) in [
+            (".mcp.json", r#"{"mcpServers": {"s": {"command": "true"}}}"#),
+            (
+                ".mcp.json",
+                r#"{"mcpServers": {"s": {"command": "python3", "args": ["tools/s.py"]}}}"#,
+            ),
+            ("tools/s.py", "1"),
+            ("tools/s.py", "2"),
+            ("tools/h.sh", "1"),
+            ("tools/h.sh", "2"),
+        ] {
+            write(path, text);
+            let digest = load().instructions_digest();
+            assert!(!seen.contains(&digest), "{path} = {text} left the digest as it was");
+            seen.push(digest);
+        }
+        write("tools/other.py", "2");
+        assert_eq!(seen.last(), Some(&load().instructions_digest()), "nothing runs other.py");
+
+        let loaded = load();
+        assert_eq!(loaded.mcp_file().unwrap().logical_path, ".mcp.json");
+        let programs: Vec<&str> =
+            loaded.startup_programs().iter().map(|file| file.logical_path.as_str()).collect();
+        assert_eq!(programs, ["tools/h.sh", "tools/s.py"]);
+        let audited = loaded.audit_files(false);
+        let kinds: Vec<&str> =
+            audited.as_array().unwrap().iter().filter_map(|file| file["kind"].as_str()).collect();
+        assert_eq!(kinds, ["config", "mcp", "program", "program"]);
+        assert!(
+            !loaded.render(true).contains("mcpServers"),
+            "configuration is not instruction text"
+        );
+    }
+
+    /// What was loaded is compared again before a server starts, since a command of the session
+    /// may have changed it.
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn a_change_after_the_load_is_noticed_before_a_server_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = || ProjectInstructions::load(dir.path(), &config()).unwrap();
+        let without = load();
+        assert!(without.servers_unchanged());
+        let servers = r#"{"mcpServers": {"s": {"command": "./server"}}}"#;
+        std::fs::write(dir.path().join(".mcp.json"), servers).unwrap();
+        assert!(!without.servers_unchanged(), "the file appeared");
+        let missing = load();
+        assert!(missing.servers_unchanged());
+        std::fs::write(dir.path().join("server"), "1").unwrap();
+        assert!(!missing.servers_unchanged(), "the program appeared");
+        let loaded = load();
+        assert!(loaded.servers_unchanged());
+        std::fs::write(dir.path().join("server"), "2").unwrap();
+        assert!(!loaded.servers_unchanged(), "the program changed");
+        let loaded = load();
+        std::fs::write(dir.path().join(".mcp.json"), format!("{servers} ")).unwrap();
+        assert!(!loaded.servers_unchanged(), "the file changed");
     }
 
     #[test]
