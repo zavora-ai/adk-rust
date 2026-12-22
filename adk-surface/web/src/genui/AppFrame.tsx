@@ -21,12 +21,12 @@ type Shown = Extract<AppOpen, { state: "shown" }>;
  * below, a message waits for Send it, a link for Open. Where it cannot be framed (no apps
  * origin, another device, the phone), it is the tool's text result.
  */
-export function AppFrame({
-  app,
-  seam,
-  session,
-  below,
-}: {
+export function AppFrame(props: AppFrameProps) {
+  // One app's frame, height and prompts never stand under the next one's name.
+  return <OneApp key={`${props.session ?? ""}/${props.app.callId}`} {...props} />;
+}
+
+interface AppFrameProps {
   app: AppView;
   /** The home's app routes; absent where the server was built without `genui-apps`. */
   seam?: AppsSeam;
@@ -34,7 +34,14 @@ export function AppFrame({
   session?: string;
   /** What follows the app: the decisions of the calls it asked for. */
   below?: ReactNode;
-}) {
+}
+
+function OneApp({
+  app,
+  seam,
+  session,
+  below,
+}: AppFrameProps) {
   const elsewhere: AppOpen = useMemo(
     () => ({ state: "elsewhere", text: app.elsewhereText, resultText: app.resultText }),
     [app.elsewhereText, app.resultText],

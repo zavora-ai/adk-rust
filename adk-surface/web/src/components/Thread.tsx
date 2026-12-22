@@ -111,6 +111,9 @@ export function lines(entries: FeedEntry[]): Line[] {
   const claimed = new Set([...sends.values()].map((one) => one.callId));
   const decisions = new Set(sent.flatMap((one) => (one.decisionId ? [one.decisionId] : [])));
   const folded = new Map<string, DrawnSurface[]>();
+  // The latest version takes the key of the first it folded, so a form the person is typing in
+  // stays the same form, with their place in it, as the agent changes it.
+  const place = new Map<string, string>();
   for (const entry of entries) {
     entry.items.forEach((item, index) => {
       const key = `${entry.seq}:${index}`;
@@ -158,11 +161,12 @@ export function lines(entries: FeedEntry[]): Line[] {
           // rest fold into the latest version as one "earlier versions" control.
           if (superseded && !sent) {
             folded.set(surfaceId, [...(folded.get(surfaceId) ?? []), item.surface]);
+            if (!place.has(surfaceId)) place.set(surfaceId, key);
             break;
           }
           out.push({
             kind: "drawn",
-            key,
+            key: place.get(surfaceId) ?? key,
             surface: item.surface,
             superseded,
             changed: (first.get(surfaceId) ?? version) < version,
@@ -170,6 +174,7 @@ export function lines(entries: FeedEntry[]): Line[] {
             sent,
             result: sent ? results.get(sent.callId) : undefined,
           });
+          place.delete(surfaceId);
           break;
         }
         case "drawnRefused":
@@ -479,6 +484,7 @@ export function CanvasPane({
           <div className="canvas-body" role="tabpanel">
             {tab === "drawing" && (
               <DrawnLine
+                key={`${session ?? ""}/${pinned}`}
                 line={{ ...line, earlier: undefined }}
                 open={open}
                 client={client}
@@ -529,9 +535,12 @@ function DrawnLine({
 }) {
   const id = line.sent?.decisionId ?? undefined;
   const card = id ? open.find((candidate) => candidate.id === id) : undefined;
-  const [decided, setDecided] = useState<Card>();
+  const [answered, setDecided] = useState<Card>();
+  const decided = answered?.id === id ? answered : undefined;
   const shownCard = card ?? decided;
   const state = useFormState(client, session ?? shownCard?.sessionId, line.sent, shownCard, !!line.result);
+  // A surface id is one drawing's only within its session.
+  const draftKey = `${session ?? ""}/${line.surface.surfaceId}`;
   const onSend = session
     ? async (actionId: string, values: Record<string, unknown>) => {
         await send(
@@ -551,6 +560,7 @@ function DrawnLine({
   return (
     <DrawnView
       surface={line.surface}
+      draftKey={draftKey}
       superseded={line.superseded}
       changed={line.changed}
       earlier={line.earlier}

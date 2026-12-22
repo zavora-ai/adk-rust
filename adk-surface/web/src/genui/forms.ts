@@ -24,7 +24,7 @@ export function useFormState(
   card: DecisionCard | undefined,
   resultSeen: boolean,
 ): FormState | undefined {
-  const [read, setRead] = useState<FormState>();
+  const [read, setRead] = useState<{ key: string; state: FormState }>();
   const key = sent ? `${sent.surfaceId}@${sent.version}:${sent.callId}` : "";
   useEffect(() => {
     if (!sent || !sent.held || !session) return;
@@ -32,7 +32,7 @@ export function useFormState(
     probe(() => client.get<FormsResponse>(formsPath(session)))
       .then((page) => {
         const state = page?.forms.find((form) => form.surfaceId === sent.surfaceId && form.version === sent.version);
-        if (live && state) setRead(state);
+        if (live && state) setRead({ key, state });
       })
       .catch(() => undefined);
     return () => {
@@ -57,5 +57,6 @@ export function useFormState(
     };
   }, [sent?.surfaceId, sent?.version, sent?.callId, sent?.held, sent?.text, sent?.decisionId]);
   if (!sent) return undefined;
-  return sent.held ? (read ?? sentState) : sentState;
+  // What was read for another send says nothing about this one.
+  return sent.held && read?.key === key ? read.state : sentState;
 }
