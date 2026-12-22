@@ -167,8 +167,8 @@ These behave differently without a code change:
 | Area | 3.0 | 3.1 |
 |------|-----|-----|
 | Durable runs | A budget starts again after an approval, a freeze or a crash | One budget covers every attempt |
-| `adk-rust goal` and `adk-rust up` | An agent may repeat a call without limit | They stop after 5 identical calls in a row; `--loop-limit` changes it |
-| Kernel daily caps | Hold new processes | Also park a running background process until the budget replenishes |
+| `adk-rust goal` and `adk-rust up` | An agent may repeat a call without limit | They stop once the same call, or the same sequence of up to four calls, gives the same results 5 times in a row; `--loop-limit` changes it |
+| Kernel daily caps | Hold new processes | Also park a running background process until the budget replenishes; one that has started continues while anything is left of the cap |
 | Keyword memory search | An entry holds every word of the query | An entry holds any significant word, best match first; `min_score` asks for more |
 | Preloaded memories | Part of the system instruction | Marked data in the user's message |
 | Output guardrails | Screen the answer | Also screen the model's thinking |
