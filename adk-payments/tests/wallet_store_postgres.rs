@@ -113,6 +113,14 @@ async fn a_key_pays_once_across_two_instances() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs PostgreSQL: DATABASE_URL"]
+async fn the_same_payment_is_made_once_across_two_instances() {
+    let scratch = Scratch::new();
+    wallet_stores::the_same_payment_is_made_once_across_instances(&scratch, 50).await;
+    scratch.drop_schema().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PostgreSQL: DATABASE_URL"]
 async fn a_held_payment_is_decided_once_across_two_instances() {
     let scratch = Scratch::new();
     wallet_stores::a_held_payment_is_decided_once_across_instances(&scratch).await;
