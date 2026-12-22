@@ -63,6 +63,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   48.0.12 also fixes three advisories published on 2026-12-17. Rebuild a deployment
   whose lockfile resolves `wasmtime` below 48.0.12.
 
+- **The deploy token file is readable by its owner only** (`adk-deploy`): on Unix
+  `DeployClientConfig::save` writes it with mode `0600` and narrows an existing file.
+
+- **Erasing a visitor deletes its leads** (`adk-website`): `SiteSubjectData::erase` removed the
+  contact and kept the lead with the form's other answers, such as a phone number.
+
+- **`JwksCache` refreshes when its interval passes** (`adk-auth`, `sso` feature): a cached key
+  was served forever, so a key its issuer withdrew kept passing. A new key is now fetched
+  after 30 seconds instead of half the interval, and an issuer outage keeps the cached keys.
+
 ### Added
 
 - **Post-condition checks on governed actions** (`adk-core`, `adk-agent`): a tool states what a
@@ -1493,6 +1503,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was mapped elsewhere than Git's own, and every program of the installation a restricted-token
   shell started — `ls`, `sleep`, `cat` — exited with status 127 at once. The private copy is now
   relocated to the address where the installation's runtime is mapped, with ASLR off.
+
+- **Verifying a signed audit log takes time in proportion to its length** (`adk-auth`):
+  `signed_audit::verify` rebuilt the Merkle tree for every checkpoint, so a log with a
+  checkpoint per record took four times as long each time it doubled. One pass over the
+  records now yields every checkpoint's root. The checks and their results are unchanged.
 
 ### Contributors
 
