@@ -137,8 +137,10 @@ section, and is never carried into another form or another session.
 |---|---|
 | Leaves the field alone | What the person typed, with their place in it |
 | Changes the field | The agent's value, "Finance changed this after you edited it. You had: 7777", and **Put mine back** |
-| Takes the field out | "Finance took out Amount after you edited it. You had: 7777" |
-| Follows a version that was sent | The agent's values |
+| Asks something else in the field (another label, or another title over a field without one) | The agent's value, the same notice and **Put mine back**: an answer is never carried to another question |
+| Takes the field out, or changes what it takes | "Finance took out Amount after you edited it. You had: 7777"; a long text is under **Show all of it** |
+| Follows a version that was sent | The agent's values; what a refused send held returns at once |
+| Follows `delete_surface` | The agent's values: what was typed in the deleted drawing goes with it |
 
 **Live updates.** `patch_surface`'s result says what changed (`"changed": {"components": [...],
 "data": ["/total"]}`), so the agent can tell a real change from an empty one. A surface takes at
