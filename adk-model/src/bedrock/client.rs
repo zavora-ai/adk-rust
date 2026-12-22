@@ -6,14 +6,16 @@
 
 use super::config::BedrockConfig;
 use super::convert::{
-    adk_request_to_bedrock, bedrock_response_to_adk, bedrock_stream_content_start_to_adk,
+    BedrockConverseInput, adk_request_to_bedrock, bedrock_response_to_adk,
     bedrock_stream_delta_to_adk, bedrock_stream_stop_to_adk,
 };
-use crate::retry::RetryConfig;
+use super::error::{Target, refuses_streamed_tools};
+use crate::retry::{RetryConfig, execute_with_retry, is_retryable_model_error};
 use adk_core::{AdkError, Llm, LlmRequest, LlmResponse, LlmResponseStream};
 use async_stream::try_stream;
 use async_trait::async_trait;
-use aws_sdk_bedrockruntime::types::ConverseStreamOutput;
+use aws_sdk_bedrockruntime::types::{ContentBlockStart, ConverseStreamOutput};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{debug, info, instrument};
 
 /// Amazon Bedrock client backed by the AWS SDK Converse API.
@@ -21,6 +23,10 @@ use tracing::{debug, info, instrument};
 /// Supports both streaming (`converse_stream`) and non-streaming (`converse`)
 /// inference. AWS credentials are loaded from the standard credential chain
 /// (environment variables, `~/.aws/credentials`, IMDS, etc.).
+///
+/// A request with tools streams too. A model that supports tools in `converse` only refuses
+/// the first such request; the client then sends that request, and every later one with
+/// tools, to `converse`.
 ///
 /// # Example
 ///
@@ -43,6 +49,8 @@ pub struct BedrockClient {
     prompt_caching: Option<super::config::BedrockCacheConfig>,
     /// Bound on each wait for the next stream event.
     stream_idle: std::time::Duration,
+    /// Set once the model has refused tools in a streamed request.
+    tools_without_streaming: AtomicBool,
 }
 
 impl BedrockClient {
@@ -69,7 +77,11 @@ impl BedrockClient {
         }
 
         let sdk_config = sdk_config_loader.load().await;
-        let client = aws_sdk_bedrockruntime::Client::new(&sdk_config);
+        let client = aws_sdk_bedrockruntime::Client::from_conf(
+            aws_sdk_bedrockruntime::config::Builder::from(&sdk_config)
+                .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
+                .build(),
+        );
 
         info!("bedrock client created for region={region}, model={model_id}");
 
@@ -81,6 +93,7 @@ impl BedrockClient {
             retry_config: RetryConfig::default(),
             prompt_caching,
             stream_idle: crate::HttpTimeouts::default().idle,
+            tools_without_streaming: AtomicBool::new(false),
         })
     }
 
@@ -108,13 +121,15 @@ impl BedrockClient {
         if let Some(endpoint) = &config.endpoint_url {
             sdk = sdk.endpoint_url(endpoint);
         }
-        Ok(Self::from_client(config, aws_sdk_bedrockruntime::Client::from_conf(sdk.build())))
+        Ok(Self::from_client(config, aws_sdk_bedrockruntime::Client::from_conf(sdk.build()))
+            .with_retry_config(RetryConfig::default()))
     }
 
     /// Supply a configured SDK client, preserving its identity and transport ownership.
     ///
     /// ADK retries are disabled because the supplied client carries its own retry
-    /// configuration. The client keeps its own connect and read timeouts; the default idle
+    /// configuration; [`with_retry_config`](Self::with_retry_config) with retries enabled
+    /// replaces it. The client keeps its own connect and read timeouts; the default idle
     /// timeout bounds each stream event, and `with_timeouts` sets all three.
     ///
     /// # Example
@@ -138,6 +153,7 @@ impl BedrockClient {
             retry_config: RetryConfig::disabled(),
             prompt_caching: config.prompt_caching,
             stream_idle: crate::HttpTimeouts::default().idle,
+            tools_without_streaming: AtomicBool::new(false),
         }
     }
 
@@ -176,14 +192,42 @@ impl BedrockClient {
     }
 
     /// Set the retry configuration, consuming and returning `self`.
+    ///
+    /// The client retries a throttled, unavailable or timed-out call up to
+    /// [`RetryConfig::max_retries`] times. The AWS SDK's own retries are off while these are
+    /// on, so the attempts do not multiply. A stream that fails after it opened is not sent
+    /// again.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_model::RetryConfig;
+    /// use adk_model::bedrock::{BedrockClient, BedrockConfig};
+    ///
+    /// let config = BedrockConfig::new("us-east-1", "us.anthropic.claude-sonnet-5-5");
+    /// let client = BedrockClient::new_with_api_key(config, "bedrock-api-key")?
+    ///     .with_retry_config(RetryConfig::default().with_max_retries(1));
+    /// assert_eq!(client.retry_config().max_retries, 1);
+    /// # Ok::<(), adk_core::AdkError>(())
+    /// ```
     #[must_use]
     pub fn with_retry_config(mut self, retry_config: RetryConfig) -> Self {
-        self.retry_config = retry_config;
+        self.set_retry_config(retry_config);
         self
     }
 
-    /// Set the retry configuration by mutable reference.
+    /// Set the retry configuration by mutable reference; see
+    /// [`with_retry_config`](Self::with_retry_config).
     pub fn set_retry_config(&mut self, retry_config: RetryConfig) {
+        if retry_config.enabled {
+            self.client = aws_sdk_bedrockruntime::Client::from_conf(
+                self.client
+                    .config()
+                    .to_builder()
+                    .retry_config(aws_smithy_types::retry::RetryConfig::disabled())
+                    .build(),
+            );
+        }
         self.retry_config = retry_config;
     }
 
@@ -266,23 +310,29 @@ impl Llm for BedrockClient {
             ))
         })?;
 
-        if stream && request.tools.is_empty() {
-            let result = self.generate_streaming(bedrock_input).await?;
-            Ok(crate::usage_tracking::with_priced_usage_tracking(
-                result,
-                usage_span,
-                "bedrock",
-                &self.model_id,
-            ))
+        let has_tools = bedrock_input.tool_config.is_some();
+        let stream = stream && !(has_tools && self.tools_without_streaming.load(Ordering::Relaxed));
+        let result = if stream {
+            match self.generate_streaming(&bedrock_input).await {
+                Err(error) if has_tools && refuses_streamed_tools(&error) => {
+                    tracing::warn!(
+                        model.name = %self.model_id,
+                        "the model takes no tools in a streamed request; requests with tools are answered whole"
+                    );
+                    self.tools_without_streaming.store(true, Ordering::Relaxed);
+                    self.generate_non_streaming(&bedrock_input).await?
+                }
+                result => result?,
+            }
         } else {
-            let result = self.generate_non_streaming(bedrock_input).await?;
-            Ok(crate::usage_tracking::with_priced_usage_tracking(
-                result,
-                usage_span,
-                "bedrock",
-                &self.model_id,
-            ))
-        }
+            self.generate_non_streaming(&bedrock_input).await?
+        };
+        Ok(crate::usage_tracking::with_priced_usage_tracking(
+            result,
+            usage_span,
+            "bedrock",
+            &self.model_id,
+        ))
     }
 }
 
@@ -303,52 +353,31 @@ fn timeout_config(timeouts: crate::HttpTimeouts) -> aws_smithy_types::timeout::T
         .build()
 }
 
-/// A failed Converse call, as `Timeout` when the connect or read timeout expired.
-fn send_error<E, R>(
-    error: &aws_sdk_bedrockruntime::error::SdkError<E, R>,
-    region: &str,
-    model_id: &str,
-) -> AdkError
-where
-    aws_sdk_bedrockruntime::error::SdkError<E, R>: std::fmt::Display,
-{
-    use aws_sdk_bedrockruntime::error::SdkError;
-
-    let message = format!("Bedrock API error for region={region}, model={model_id}: {error}");
-    let timed_out = matches!(error, SdkError::TimeoutError(_))
-        || matches!(error, SdkError::DispatchFailure(failure) if failure.is_timeout());
-    if timed_out {
-        AdkError::new(
-            adk_core::ErrorComponent::Model,
-            adk_core::ErrorCategory::Timeout,
-            "model.bedrock.timeout",
-            message,
-        )
-        .with_provider("bedrock")
-    } else {
-        AdkError::model(message)
-    }
-}
-
 impl BedrockClient {
+    fn target(&self) -> Target<'_> {
+        Target { region: &self.region, model_id: &self.model_id }
+    }
+
     /// Non-streaming: call `converse` and wrap the single response in a stream.
     async fn generate_non_streaming(
         &self,
-        input: super::convert::BedrockConverseInput,
+        input: &BedrockConverseInput,
     ) -> Result<LlmResponseStream, AdkError> {
         debug!("bedrock non-streaming converse for model={}", self.model_id);
 
-        let response = self
-            .client
-            .converse()
-            .model_id(&self.model_id)
-            .set_messages(Some(input.messages))
-            .set_system(Some(input.system))
-            .set_inference_config(input.inference_config)
-            .set_tool_config(input.tool_config)
-            .send()
-            .await
-            .map_err(|e| send_error(&e, &self.region, &self.model_id))?;
+        let response = execute_with_retry(&self.retry_config, is_retryable_model_error, || async {
+            self.client
+                .converse()
+                .model_id(&self.model_id)
+                .set_messages(Some(input.messages.clone()))
+                .set_system(Some(input.system.clone()))
+                .set_inference_config(input.inference_config.clone())
+                .set_tool_config(input.tool_config.clone())
+                .send()
+                .await
+                .map_err(|error| self.target().send_error(&error))
+        })
+        .await?;
 
         let output = response.output.ok_or_else(|| {
             AdkError::model(format!("Bedrock response missing output for model={}", self.model_id))
@@ -367,21 +396,24 @@ impl BedrockClient {
     /// Streaming: call `converse_stream` and convert each event to an `LlmResponse`.
     async fn generate_streaming(
         &self,
-        input: super::convert::BedrockConverseInput,
+        input: &BedrockConverseInput,
     ) -> Result<LlmResponseStream, AdkError> {
         debug!("bedrock streaming converse for model={}", self.model_id);
 
-        let mut stream_output = self
-            .client
-            .converse_stream()
-            .model_id(&self.model_id)
-            .set_messages(Some(input.messages))
-            .set_system(Some(input.system))
-            .set_inference_config(input.inference_config)
-            .set_tool_config(input.tool_config)
-            .send()
-            .await
-            .map_err(|e| send_error(&e, &self.region, &self.model_id))?;
+        let mut stream_output =
+            execute_with_retry(&self.retry_config, is_retryable_model_error, || async {
+                self.client
+                    .converse_stream()
+                    .model_id(&self.model_id)
+                    .set_messages(Some(input.messages.clone()))
+                    .set_system(Some(input.system.clone()))
+                    .set_inference_config(input.inference_config.clone())
+                    .set_tool_config(input.tool_config.clone())
+                    .send()
+                    .await
+                    .map_err(|error| self.target().send_error(&error))
+            })
+            .await?;
 
         let model_id = self.model_id.clone();
         let region = self.region.clone();
@@ -394,6 +426,8 @@ impl BedrockClient {
             let mut tool_args_buf = String::new();
             // Track reasoning signature for the current reasoning content block.
             let mut reasoning_signature: Option<String> = None;
+            // Complete calls, emitted with the response that ends the turn.
+            let mut calls: Vec<adk_core::Part> = Vec::new();
             // Buffer the stop response and usage metadata so they can be merged.
             // Bedrock sends Metadata after MessageStop, so we defer emitting
             // the final chunk until the stream ends.
@@ -414,29 +448,18 @@ impl BedrockClient {
                     .with_provider("bedrock"))?;
                     break;
                 };
-                let Some(event) = next.map_err(|e| {
-                    AdkError::model(format!(
-                        "Bedrock stream error for region={region}, model={model_id}: {e}"
-                    ))
+                let Some(event) = next.map_err(|error| {
+                    Target { region: &region, model_id: &model_id }.stream_error(&error)
                 })? else {
                     break;
                 };
                 match event {
                     ConverseStreamOutput::ContentBlockStart(start_event) => {
-                        if let Some(start) = &start_event.start {
-                            // If starting a tool use block, track the name and ID.
-                            if let aws_sdk_bedrockruntime::types::ContentBlockStart::ToolUse(
-                                tool_start,
-                            ) = start
-                            {
-                                tool_name = Some(tool_start.name.clone());
-                                tool_id = Some(tool_start.tool_use_id.clone());
-                                tool_args_buf.clear();
-                            }
-
-                            if let Some(response) = bedrock_stream_content_start_to_adk(start) {
-                                yield response;
-                            }
+                        // The call is emitted whole: one without its arguments would run.
+                        if let Some(ContentBlockStart::ToolUse(tool_start)) = &start_event.start {
+                            tool_name = Some(tool_start.name.clone());
+                            tool_id = Some(tool_start.tool_use_id.clone());
+                            tool_args_buf.clear();
                         }
                     }
                     ConverseStreamOutput::ContentBlockDelta(delta_event) => {
@@ -463,7 +486,6 @@ impl BedrockClient {
                         }
                     }
                     ConverseStreamOutput::ContentBlockStop(_) => {
-                        // If we were accumulating tool arguments, emit the complete FunctionCall.
                         if let (Some(name), Some(id)) = (tool_name.take(), tool_id.take()) {
                             // A zero-argument tool streams no input, which decodes to `{}`.
                             let args = crate::tool_args::streamed_tool_arguments(
@@ -472,30 +494,12 @@ impl BedrockClient {
                                 &tool_args_buf,
                             );
                             tool_args_buf.clear();
-
-                            yield LlmResponse {
-                                content: Some(adk_core::Content {
-                                    role: "model".to_string(),
-                                    parts: vec![adk_core::Part::FunctionCall {
-                                        name,
-                                        args,
-                                        id: Some(id),
-                                        thought_signature: None,
-                                    }],
-                                }),
-                                usage_metadata: None,
-                                finish_reason: None,
-                                citation_metadata: None,
-                                partial: false,
-                                turn_complete: false,
-                                interrupted: false,
-                                error_code: None,
-                                error_message: None,
-                                provider_metadata: None,
-                                interaction_id: None,
-                                model: None,
-                                provider: None,
-                            };
+                            calls.push(adk_core::Part::FunctionCall {
+                                name,
+                                args,
+                                id: Some(id),
+                                thought_signature: None,
+                            });
                         }
 
                         // If we accumulated a reasoning signature, emit it as a
@@ -562,9 +566,14 @@ impl BedrockClient {
             // Emit the final stop chunk with usage metadata merged in.
             if let Some(mut stop) = pending_stop {
                 stop.usage_metadata = pending_usage.take();
+                if !calls.is_empty() {
+                    stop.turn_complete = false;
+                    stop.content =
+                        Some(adk_core::Content { role: "model".to_string(), parts: calls });
+                }
                 yield stop;
             } else {
-                Err(AdkError::model("incomplete Bedrock event stream"))?;
+                Err(Target { region: &region, model_id: &model_id }.incomplete_stream())?;
             }
         };
 

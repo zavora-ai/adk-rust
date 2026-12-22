@@ -73,6 +73,7 @@ pub struct Screening {
 enum Check<'a> {
     Validate,
     Preamble,
+    Thinking,
     Output(&'a OutputEvidence<'a>),
 }
 
@@ -131,6 +132,34 @@ impl GuardrailExecutor {
     ) -> Result<Screening> {
         let check = if preamble { Check::Preamble } else { Check::Validate };
         Self::enforce_with(guardrails, content, phase, check).await
+    }
+
+    /// Screens a model's thinking as [`enforce`](Self::enforce) does in the output phase,
+    /// through every guardrail's [`validate_thinking`](Guardrail::validate_thinking). `content`
+    /// holds each thinking text as a text part.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardrailError::Blocked`] with every failure when a failure is above `Low`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::Content;
+    /// use adk_guardrail::{GuardrailExecutor, GuardrailSet, PiiRedactor};
+    ///
+    /// # futures::executor::block_on(async {
+    /// let set = GuardrailSet::new().with(PiiRedactor::new());
+    /// let thinking = Content::new("model").with_text("They wrote from ana@example.com.");
+    /// let screened = GuardrailExecutor::enforce_thinking(&set, &thinking).await.unwrap();
+    /// assert_eq!(screened.content.parts[0].text(), Some("They wrote from [EMAIL REDACTED]."));
+    /// # });
+    /// ```
+    pub async fn enforce_thinking(
+        guardrails: &GuardrailSet,
+        content: &Content,
+    ) -> Result<Screening> {
+        Self::enforce_with(guardrails, content, GuardrailPhase::Output, Check::Thinking).await
     }
 
     /// Screens an agent's final answer as [`enforce`](Self::enforce) does in the output
@@ -297,6 +326,7 @@ impl GuardrailExecutor {
         match check {
             Check::Validate => guardrail.validate(content).await,
             Check::Preamble => guardrail.validate_preamble(content).await,
+            Check::Thinking => guardrail.validate_thinking(content).await,
             Check::Output(evidence) => guardrail.validate_output(content, evidence).await,
         }
     }

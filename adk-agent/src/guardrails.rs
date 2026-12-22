@@ -76,11 +76,30 @@ pub(crate) struct Grounding<'a> {
 pub(crate) struct Screened {
     pub(crate) content: Content,
     pub(crate) warnings: Warnings,
+    /// The reasoning texts the guardrails let through unchanged.
+    #[cfg(feature = "guardrails")]
+    shown_reasoning: Vec<String>,
 }
 
 impl Screened {
     pub(crate) fn unscreened(content: Content) -> Self {
-        Self { content, warnings: Warnings::default() }
+        Self {
+            content,
+            warnings: Warnings::default(),
+            #[cfg(feature = "guardrails")]
+            shown_reasoning: Vec::new(),
+        }
+    }
+
+    /// Removes from a response's provider metadata the reasoning text the guardrails did not
+    /// let through: providers keep a second copy of it there, for replay.
+    pub(crate) fn clean_metadata(&self, metadata: Option<&mut serde_json::Value>) {
+        #[cfg(feature = "guardrails")]
+        if let Some(metadata) = metadata {
+            withhold_reasoning(metadata, &self.shown_reasoning);
+        }
+        #[cfg(not(feature = "guardrails"))]
+        let _ = metadata;
     }
 }
 
@@ -128,7 +147,11 @@ pub(crate) async fn enforce_guardrails(
         return Ok(Screened::unscreened(content.clone()));
     }
     let screening = GuardrailExecutor::enforce(guardrails, content, phase.into(), false).await?;
-    Ok(Screened { content: screening.content, warnings: Warnings { failures: screening.warnings } })
+    Ok(Screened {
+        content: screening.content,
+        warnings: Warnings { failures: screening.warnings },
+        shown_reasoning: Vec::new(),
+    })
 }
 
 /// Runs output `guardrails` over an agent's final answer with `grounding` as the evidence,
@@ -144,7 +167,11 @@ pub(crate) async fn enforce_final_output(
     }
     let evidence = OutputEvidence::new(grounding.retrieved, grounding.citations);
     let screening = GuardrailExecutor::enforce_output(guardrails, content, &evidence).await?;
-    Ok(Screened { content: screening.content, warnings: Warnings { failures: screening.warnings } })
+    Ok(Screened {
+        content: screening.content,
+        warnings: Warnings { failures: screening.warnings },
+        shown_reasoning: Vec::new(),
+    })
 }
 
 #[cfg(all(not(feature = "guardrails"), feature = "codeact"))]
@@ -200,7 +227,172 @@ fn native_message_texts(payload: &serde_json::Value) -> Vec<(usize, String)> {
         .unwrap_or_default()
 }
 
+/// A provider-native reasoning item `part` carries for replay, such as an OpenAI Responses
+/// `reasoning` item.
+#[cfg(feature = "guardrails")]
+fn native_reasoning(part: &mut Part) -> Option<&mut serde_json::Value> {
+    let Part::ServerToolCall { server_tool_call: payload } = part else { return None };
+    let marker = adk_core::OpaqueItem::MARKER;
+    let item = if payload.get(marker).is_some() {
+        payload.get_mut(marker)?.get_mut("payload")?
+    } else {
+        payload
+    };
+    (item.get("type").and_then(serde_json::Value::as_str) == Some("reasoning")).then_some(item)
+}
+
+/// The texts a native reasoning item shows: its summary and its raw reasoning.
+#[cfg(feature = "guardrails")]
+fn reasoning_texts(item: &serde_json::Value) -> impl Iterator<Item = &str> {
+    ["summary", "content"]
+        .into_iter()
+        .filter_map(|field| item.get(field)?.as_array())
+        .flatten()
+        .filter_map(|entry| entry.get("text")?.as_str())
+}
+
+/// Leaves a native reasoning item only its encrypted reasoning, which the provider reads back
+/// and nobody else can. An item without a summary is what a provider returns when none is
+/// asked for.
+#[cfg(feature = "guardrails")]
+fn clear_reasoning_text(item: &mut serde_json::Value) {
+    if let Some(item) = item.as_object_mut() {
+        item.insert("summary".to_string(), serde_json::json!([]));
+        item.remove("content");
+    }
+}
+
+/// Removes from provider metadata the reasoning text that is not in `shown`, wherever the
+/// provider keeps it.
+#[cfg(feature = "guardrails")]
+fn withhold_reasoning(metadata: &mut serde_json::Value, shown: &[String]) {
+    use serde_json::Value;
+    let withheld =
+        |text: &str| !text.trim().is_empty() && !shown.iter().any(|shown| shown.contains(text));
+    match metadata {
+        Value::Array(items) => items.iter_mut().for_each(|item| withhold_reasoning(item, shown)),
+        Value::Object(fields) => {
+            // OpenRouter takes these back only as the unmodified sequence it sent.
+            let details = fields.get("reasoning_details").and_then(Value::as_array);
+            if details.into_iter().flatten().any(|detail| {
+                ["text", "summary"]
+                    .into_iter()
+                    .filter_map(|field| detail.get(field)?.as_str())
+                    .any(withheld)
+            }) {
+                fields.remove("reasoning_details");
+            }
+            if fields.get("type").and_then(Value::as_str) == Some("reasoning") {
+                if reasoning_texts(metadata).any(withheld) {
+                    clear_reasoning_text(metadata);
+                }
+                return;
+            }
+            fields.values_mut().for_each(|value| withhold_reasoning(value, shown));
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+/// Screens the thinking of a model turn, in place, and returns the reasoning texts that went
+/// through unchanged: all of them, or none.
+///
+/// A failure withholds the turn's thinking and is recorded as a warning: the answer is screened
+/// on its own, and thinking often restates what the user asked. A provider refuses a signed
+/// block that was edited, or left out of the blocks beside it, so a change removes the
+/// signature of every thought of the turn: the thoughts stay readable, and none is sent back
+/// as the block the provider signed.
+#[cfg(feature = "guardrails")]
+async fn screen_thinking(
+    guardrails: &GuardrailSet,
+    content: &mut Content,
+    warnings: &mut Warnings,
+) -> Result<Vec<String>> {
+    let mut texts: Vec<String> = Vec::new();
+    let mut thoughts: Vec<usize> = Vec::new();
+    for (index, part) in content.parts.iter().enumerate() {
+        if let Part::Thinking { thinking, .. } = part
+            && !thinking.trim().is_empty()
+        {
+            thoughts.push(index);
+            texts.push(thinking.clone());
+        }
+    }
+    // Reasoning a native item holds and no thought shows.
+    for item in content.parts.iter_mut().filter_map(native_reasoning) {
+        for text in reasoning_texts(item) {
+            if !text.trim().is_empty() && !texts.iter().any(|shown| shown.contains(text)) {
+                texts.push(text.to_string());
+            }
+        }
+    }
+    if texts.is_empty() {
+        return Ok(texts);
+    }
+
+    let shown = Content {
+        role: content.role.clone(),
+        parts: texts.iter().map(|text| Part::Text { text: text.clone() }).collect(),
+    };
+    let screened: Vec<String> = match GuardrailExecutor::enforce_thinking(guardrails, &shown).await
+    {
+        Ok(screening) => {
+            warnings.failures.extend(screening.warnings);
+            screening
+                .content
+                .parts
+                .iter()
+                .map(|part| part.text().unwrap_or_default().to_string())
+                .collect()
+        }
+        Err(GuardrailError::Blocked { failures, .. }) => {
+            for mut failure in failures {
+                tracing::warn!(
+                    guardrail.name = %failure.guardrail,
+                    guardrail.severity = ?failure.severity,
+                    "guardrail withheld the model's thinking"
+                );
+                failure.reason = format!("thinking withheld: {}", failure.reason);
+                warnings.failures.push(failure);
+            }
+            Vec::new()
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if screened == texts {
+        return Ok(texts);
+    }
+
+    // A guardrail that returned another number of parts merged them: its text takes the first
+    // thought and the others are emptied, so no unscreened text survives.
+    let mut screened = if screened.len() == texts.len() {
+        screened.into_iter()
+    } else {
+        vec![screened.concat()].into_iter()
+    };
+    for index in thoughts {
+        if let Part::Thinking { thinking, .. } = &mut content.parts[index] {
+            *thinking = screened.next().unwrap_or_default();
+        }
+    }
+    unsign_thinking(content);
+    content.parts.iter_mut().filter_map(native_reasoning).for_each(clear_reasoning_text);
+    Ok(Vec::new())
+}
+
+/// Removes the signature of every thought, and the thoughts with nothing else to show.
+#[cfg(feature = "guardrails")]
+fn unsign_thinking(content: &mut Content) {
+    content.parts.retain_mut(|part| {
+        let Part::Thinking { thinking, signature } = part else { return true };
+        *signature = None;
+        !thinking.trim().is_empty()
+    });
+}
+
 /// Screens a model turn with output guardrails before it reaches the client or the session.
+///
+/// Its thinking is screened first, whatever the turn is; see [`screen_thinking`].
 ///
 /// A final turn is shown to the guardrails whole and `validate_output` decides, with
 /// `grounding` as the evidence. A `preamble` turn —
@@ -219,6 +411,22 @@ pub(crate) async fn screen_model_output(
     if guardrails.is_empty() {
         return Ok(Screened::unscreened(content));
     }
+    // The provider's own copy of the turn holds what a guardrail may rewrite below, so a
+    // rewritten turn is replayed from its parts instead.
+    let native_copy = content.parts.iter().any(adk_core::history::is_replay_only);
+    let original = native_copy.then(|| content.clone());
+    let mut warnings = Warnings::default();
+    let shown_reasoning = screen_thinking(guardrails, &mut content, &mut warnings).await?;
+    let without_copy = |mut content: Content| {
+        if original.as_ref().is_some_and(|original| *original != content) {
+            content.parts.retain(|part| !adk_core::history::is_replay_only(part));
+            // The copy may hold thoughts no part shows, without which the signed ones beside
+            // them are refused.
+            unsign_thinking(&mut content);
+        }
+        content
+    };
+
     let mut slots = Vec::new();
     let mut view = Vec::new();
     for (index, part) in content.parts.iter().enumerate() {
@@ -240,7 +448,7 @@ pub(crate) async fn screen_model_output(
         }
     }
     if preamble && view.is_empty() {
-        return Ok(Screened::unscreened(content));
+        return Ok(Screened { content: without_copy(content), warnings, shown_reasoning });
     }
 
     let shown = Content { role: content.role.clone(), parts: view };
@@ -307,7 +515,8 @@ pub(crate) async fn screen_model_output(
             keep
         });
     }
-    Ok(Screened { content, warnings: Warnings { failures: screening.warnings } })
+    warnings.failures.extend(screening.warnings);
+    Ok(Screened { content: without_copy(content), warnings, shown_reasoning })
 }
 
 #[cfg(not(feature = "guardrails"))]

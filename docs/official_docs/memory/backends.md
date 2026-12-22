@@ -35,15 +35,32 @@ let memory = InMemoryMemoryService::new();
 Perfect for development and the test suite; swap it for a durable backend with a
 one-line change because the trait is identical.
 
-Search is keyword-based, and `RedisMemoryService` searches the same way:
+### Keyword search
+
+`InMemoryMemoryService`, `SqliteMemoryService`, `RedisMemoryService`, and `PostgresMemoryService`
+without an embedding provider search by the same rule, so a question asked in ordinary words
+finds what answers it:
 
 | Step | Behaviour |
 |------|-----------|
 | **Words** | A word is a run of Unicode letters and digits, lowercased, so punctuation never sticks to it: `Hometown: Nairobi.` matches `hometown` and `nairobi`. CJK text also yields character unigrams and bigrams. |
-| **Match** | An entry matches when it shares at least one word with the query. |
-| **Score** | The share of the query's words the entry contains, from 0.0 to 1.0. `SearchRequest::min_score` filters on it. |
+| **Significant words** | English function words, such as `what`, `does`, `my` and `the`, are left out of the query: `What does my dog eat?` looks for `dog` and `eat`. A query of function words alone looks for all of them. A query looks for at most 128 different words. |
+| **Match** | An entry matches when it contains any significant word of the query. |
+| **Score** | The share of the query's significant words the entry contains, from 0.0 to 1.0. `SearchRequest::min_score` filters on it. |
 | **Order** | Highest score first, then newest; `limit` (default 10) keeps the best. |
+| **Plain text** | The query is never read as a query language: FTS5, `tsquery` and Lucene operators, quotes and wildcards in it have no effect. |
 | **Entries without words** | Entries with no text, such as an image, are stored and returned by `list_recent`, and never match a query. |
+
+MongoDB's text search and Neo4j's full-text index look for the same words and order what they
+find by the server's own relevance score, which `min_score` then applies to.
+
+Two differences come from how a server splits stored text. PostgreSQL indexes an email address,
+a URL or a path as one word, so `ana@example.com` is found by the address, not by `example`.
+SQLite and PostgreSQL index a run of CJK text without spaces as one word, where the in-memory and
+Redis backends also match its characters.
+
+Deleting by query is stricter on SQLite and PostgreSQL: `delete_entries` removes only entries
+that contain every word of the query.
 
 ## SQLite — a file
 

@@ -66,7 +66,8 @@ fn extract_content_text(value: &serde_json::Value) -> String {
     }
 }
 
-/// Converts free text into an FTS5 query matching entries that contain every word.
+/// Converts free text into an FTS5 query matching entries that contain every word, for a
+/// deletion, which must not reach an entry that shares only some of them.
 ///
 /// Each whitespace-separated token becomes a quoted phrase, so FTS5 syntax
 /// characters (`"`, `'`, `*`, `^`, `:`, `?`, parentheses) are matched as text
@@ -112,9 +113,11 @@ pub(crate) async fn connect(database_url: &str, pool: SqlitePoolOptions) -> Resu
 /// Stores memory entries in a SQLite database with an FTS5 virtual table
 /// for efficient keyword search. No embedding provider is needed.
 ///
-/// Search and query-based deletion treat the query as plain text: an entry
-/// matches when it contains every word of the query, and FTS5 operators in the
-/// query are matched literally rather than interpreted.
+/// Search takes an ordinary question, as [`InMemoryMemoryService`](crate::InMemoryMemoryService)
+/// does: an entry matches when it contains any of the query's significant words, common English
+/// function words aside, and ranks by the share it contains, then by age. Query-based deletion
+/// removes the entries that contain every word of the query. Both treat the query as plain
+/// text: FTS5 operators are never interpreted.
 ///
 /// # Example
 ///
@@ -380,63 +383,49 @@ impl MemoryService for SqliteMemoryService {
 
     #[instrument(skip_all, fields(app_name = %req.app_name, user_id = %req.user_id))]
     async fn search(&self, req: SearchRequest) -> Result<SearchResponse> {
-        let pool = self.pool.clone();
-        let limit = req.limit.unwrap_or(10) as i64;
-        let Some(match_query) = fts5_match_query(&req.query) else {
+        let words = crate::text::search_words(&req.query);
+        if words.is_empty() {
             return Ok(SearchResponse { memories: Vec::new() });
-        };
+        }
+        // A word is letters and digits only, so it is a whole FTS5 phrase once quoted.
+        let phrases: Vec<String> = words.iter().map(|word| format!("\"{word}\"")).collect();
+        let phrases = serde_json::to_string(&phrases)
+            .map_err(|e| adk_core::AdkError::memory(format!("serialization failed: {e}")))?;
 
         // Mirrors `expiry::is_expired`: an entry is live while `expires_at > now`.
-        let now = Utc::now().timestamp_millis();
-        let rows = if let Some(ref project_id) = req.project_id {
-            sqlx::query(
-                r#"
-                SELECT m.memory_id, m.content, m.author, m.timestamp, m.expires_at, f.rank
-                FROM memory_entries_fts f
-                JOIN memory_entries m ON m.id = f.rowid
-                WHERE memory_entries_fts MATCH ?
-                  AND m.app_name = ? AND m.user_id = ?
-                  AND (m.project_id IS NULL OR m.project_id = ?)
-                  AND (m.expires_at IS NULL OR m.expires_at > ?)
-                ORDER BY f.rank
-                LIMIT ?
-                "#,
-            )
-            .bind(&match_query)
-            .bind(&req.app_name)
-            .bind(&req.user_id)
-            .bind(project_id)
-            .bind(now)
-            .bind(limit)
-            .fetch_all(&pool)
-            .await
-            .map_err(|e| adk_core::AdkError::memory(format!("search failed: {e}")))?
-        } else {
-            sqlx::query(
-                r#"
-                SELECT m.memory_id, m.content, m.author, m.timestamp, m.expires_at, f.rank
-                FROM memory_entries_fts f
-                JOIN memory_entries m ON m.id = f.rowid
-                WHERE memory_entries_fts MATCH ?
-                  AND m.app_name = ? AND m.user_id = ?
-                  AND m.project_id IS NULL
-                  AND (m.expires_at IS NULL OR m.expires_at > ?)
-                ORDER BY f.rank
-                LIMIT ?
-                "#,
-            )
-            .bind(&match_query)
-            .bind(&req.app_name)
-            .bind(&req.user_id)
-            .bind(now)
-            .bind(limit)
-            .fetch_all(&pool)
-            .await
-            .map_err(|e| adk_core::AdkError::memory(format!("search failed: {e}")))?
-        };
+        // `CROSS JOIN` keeps the words outermost: FTS5 is looked up once per word.
+        let rows = sqlx::query(
+            r#"
+            SELECT m.memory_id, m.content, m.author, m.timestamp, m.expires_at, hits.matched
+            FROM (
+                SELECT f.rowid AS id, count(*) AS matched
+                FROM json_each(?1) word
+                CROSS JOIN memory_entries_fts f
+                WHERE memory_entries_fts MATCH word.value
+                GROUP BY f.rowid
+            ) hits
+            JOIN memory_entries m ON m.id = hits.id
+            WHERE m.app_name = ?2 AND m.user_id = ?3
+              AND (m.project_id IS NULL OR m.project_id = ?4)
+              AND (m.expires_at IS NULL OR m.expires_at > ?5)
+            ORDER BY hits.matched DESC, m.timestamp DESC
+            LIMIT ?6
+            "#,
+        )
+        .bind(&phrases)
+        .bind(&req.app_name)
+        .bind(&req.user_id)
+        .bind(&req.project_id)
+        .bind(Utc::now().timestamp_millis())
+        .bind(req.limit.unwrap_or(10) as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| adk_core::AdkError::memory(format!("search failed: {e}")))?;
+        let min_score = req.min_score.unwrap_or(0.0);
 
         let memories = rows
             .iter()
+            .filter(|row| row.get::<i64, _>("matched") as f32 / words.len() as f32 >= min_score)
             .map(|row| {
                 let content_str: String = row.get("content");
                 let content: adk_core::Content =
@@ -761,7 +750,7 @@ mod tests {
         );
         assert_eq!(
             search_texts(&service, "Alice's colour?").await,
-            ["Alice's favourite colour is blue"]
+            ["Alice's favourite colour is blue", "what's my name? It is Alice"]
         );
         assert_eq!(
             search_texts(&service, "rust AND programming").await,

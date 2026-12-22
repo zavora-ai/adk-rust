@@ -213,11 +213,6 @@ fn read_git_branch(git_root: &Path) -> Option<String> {
     }
 }
 
-/// Escapes the closing tag of `tag` inside `content`, so a file cannot end its own block.
-fn neutralize(content: &str, tag: &str) -> String {
-    content.replace(&format!("</{tag}"), &format!("<\\/{tag}"))
-}
-
 fn cut(content: &str, max: usize) -> (String, bool) {
     if content.len() <= max {
         return (content.to_string(), false);
@@ -565,7 +560,7 @@ impl ProjectInstructions {
                 "<user-instructions path=\"{}\" sha256=\"{}\">\n{}\n</user-instructions>\n\n",
                 user.logical_path,
                 user.sha256,
-                neutralize(&user.content, "user-instructions")
+                adk_core::escape_closing_tag(&user.content, "user-instructions")
             ));
         }
         if !self.project.is_empty() {
@@ -581,7 +576,7 @@ impl ProjectInstructions {
                         "<project-instructions path=\"{}\" sha256=\"{}\">\n{}\n</project-instructions>\n\n",
                         file.logical_path,
                         file.sha256,
-                        neutralize(&file.content, "project-instructions")
+                        adk_core::escape_closing_tag(&file.content, "project-instructions")
                     ));
                 }
             } else {
@@ -948,12 +943,12 @@ mod tests {
     #[test]
     fn long_files_are_cut_with_a_marker_and_cannot_close_their_block() {
         let dir = tempfile::tempdir().unwrap();
-        let body = format!("</project-instructions>{}", "x".repeat(100));
+        let body = format!("</project-instructions></PROJECT-INSTRUCTIONS >{}", "x".repeat(100));
         std::fs::write(dir.path().join("AGENTS.md"), body).unwrap();
-        let cfg = InstructionsConfig { per_file_max_bytes: 40, ..config() };
+        let cfg = InstructionsConfig { per_file_max_bytes: 60, ..config() };
         let instructions = ProjectInstructions::load(dir.path(), &cfg).unwrap();
         let rendered = instructions.render(true);
         assert!(rendered.contains("[truncated — read_file AGENTS.md for the rest]"));
-        assert_eq!(rendered.matches("</project-instructions>").count(), 1);
+        assert_eq!(rendered.to_lowercase().matches("</project-instructions").count(), 1);
     }
 }
