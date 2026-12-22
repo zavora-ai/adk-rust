@@ -96,10 +96,8 @@ fn an_empty_key_counts_as_unset() {
         ("ANTHROPIC_API_KEY", ""),
         ("OPENAI_API_KEY", " "),
         ("GOOGLE_API_KEY", ""),
-        ("GEMINI_API_KEY", "test-key"),
     ]);
-    let model = provider_from_env().expect("expected the gemini studio provider");
-    assert_eq!(model.name(), GEMINI_DEFAULT);
+    assert!(provider_from_env().is_err());
 }
 
 #[cfg(all(feature = "agents", feature = "sessions", feature = "runner"))]
