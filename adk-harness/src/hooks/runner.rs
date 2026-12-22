@@ -1107,8 +1107,10 @@ impl ToolContext for HookScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::hooks::{HookEvent, HookFailure, HookSpec, PRE_TOOL_HOOK_TIMEOUT};
 
+    #[cfg(unix)]
     fn workspace() -> Workspace {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
@@ -1117,6 +1119,7 @@ mod tests {
         Workspace::new(root).allow_bash(true)
     }
 
+    #[cfg(unix)]
     fn runner(hooks: Vec<HookSpec>) -> HookRunner {
         let mut set = HookSet::new();
         for hook in hooks {
@@ -1125,6 +1128,7 @@ mod tests {
         HookRunner::new(set, workspace(), IsolationStatus::Host).with_workspace_trust(|| true)
     }
 
+    #[cfg(unix)]
     fn call<'a>(tool: &'a str, args: &'a Value) -> HookCall<'a> {
         HookCall { tool, args, class: "shell_host", acting: None, function_call_id: Some("c1") }
     }
