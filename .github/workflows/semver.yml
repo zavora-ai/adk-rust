@@ -120,14 +120,14 @@ jobs:
       with:
         enable-cache: 'false'
 
-    # protoc and the ALSA and udev headers the feature sets above build against, as in the
-    # feature-coverage shards.
+    # protoc and the ALSA, udev and glib headers the feature sets above build against, as in
+    # the feature-coverage shards; glib is for `adk-realtime` `livekit-sip` (webrtc-sys).
     - name: Install system dependencies
       if: env.SEMVER_RELEASE_TYPE != 'major'
       timeout-minutes: 10
       uses: ./.github/actions/apt-install
       with:
-        packages: protobuf-compiler libasound2-dev libudev-dev
+        packages: protobuf-compiler libasound2-dev libudev-dev libglib2.0-dev
 
     - name: Install cargo-semver-checks
       if: env.SEMVER_RELEASE_TYPE != 'major'
