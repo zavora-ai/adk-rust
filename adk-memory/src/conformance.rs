@@ -314,18 +314,15 @@ pub async fn ordinary_questions_find_their_answers<H: MemoryServiceHarness + ?Si
     let service = harness.open(None).await;
     let (app, user) = (unique("questions"), unique("user"));
     let day = |ago: i64| Utc::now() - chrono::Duration::days(ago);
-    for (id, text, ago) in [
+    let memories = [
         ("diet", "The dog eats grain-free kibble twice a day.", 9),
         ("vet", "The dog sees the vet in Westlands every March.", 1),
         ("home", "Hometown: Nairobi.", 5),
         ("passport", "Ana's passport expires on 4 May 2031; renew at ana@example.com.", 3),
         ("build", "Builds run with --release on the C++ runner.", 2),
-    ] {
-        service
-            .add_entry(&app, &user, entry(text).with_id(id).with_timestamp(day(ago)))
-            .await
-            .expect("add");
-    }
+    ]
+    .map(|(id, text, ago)| entry(text).with_id(id).with_timestamp(day(ago)));
+    service.add_session(&app, &user, "s1", memories.to_vec()).await.expect("add_session");
     let ask = async |query: &str, limit: usize| {
         let found = service
             .search(SearchRequest {
@@ -366,9 +363,9 @@ pub async fn keyword_scores_are_shares_of_the_question<H: MemoryServiceHarness +
 ) {
     let service = harness.open(None).await;
     let (app, user) = (unique("scores"), unique("user"));
-    for (id, text) in [("two", "The dog sees the vet."), ("one", "The dog eats kibble.")] {
-        service.add_entry(&app, &user, entry(text).with_id(id)).await.expect("add");
-    }
+    let memories = [("two", "The dog sees the vet."), ("one", "The dog eats kibble.")]
+        .map(|(id, text)| entry(text).with_id(id));
+    service.add_session(&app, &user, "s1", memories.to_vec()).await.expect("add_session");
     for (min_score, expected) in [(0.3, &["two", "one"][..]), (0.6, &["two"]), (0.7, &[])] {
         let found = service
             .search(SearchRequest {
