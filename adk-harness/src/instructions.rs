@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use adk_core::{AdkError, ErrorCategory, ErrorComponent, Result};
+use adk_devtools::Workspace;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -116,6 +117,9 @@ pub struct InstructionFile {
     pub scope: InstructionScope,
     /// Whether the budget cut it.
     pub truncated: bool,
+    /// Where the file is when the logical path is a symbolic link, shown the same way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<String>,
     /// Whether `read_file` can reach it.
     #[serde(skip)]
     readable: bool,
@@ -181,6 +185,7 @@ fn startup_file(path: &Path, logical_path: &str) -> Result<Option<InstructionFil
         bytes,
         scope: InstructionScope::Project,
         truncated: false,
+        link_target: None,
         readable: true,
         content: String::new(),
     }))
@@ -263,12 +268,19 @@ fn collect_nested(dir: &Path, root: &Path, depth: usize, names: &[String], out: 
 impl ProjectInstructions {
     /// Locates and reads the instruction files of the workspace at `workspace_root`.
     ///
+    /// A project file that is a symbolic link loads only when it leads to a file inside the git
+    /// root, or the workspace root without one, that [`Workspace::is_excluded`] does not name.
+    ///
     /// # Errors
     ///
     /// Returns `harness.instructions.io` when a located file exists but cannot be read.
     pub fn load(workspace_root: &Path, config: &InstructionsConfig) -> Result<Self> {
-        let root =
-            std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+        Self::load_in(&Workspace::new(workspace_root), config)
+    }
+
+    /// Loads the instruction files of `workspace`, whose exclusion patterns a link must respect.
+    pub(crate) fn load_in(workspace: &Workspace, config: &InstructionsConfig) -> Result<Self> {
+        let root = workspace.root().to_path_buf();
         let root_digest = crate::fsutil::sha256_hex(&root.to_string_lossy());
         let git = git_root(&root);
         let git_branch = git.as_deref().and_then(read_git_branch);
@@ -325,6 +337,7 @@ impl ProjectInstructions {
                 bytes: bytes.len() as u64,
                 scope,
                 truncated,
+                link_target: None,
                 readable,
                 content,
             }))
@@ -337,6 +350,24 @@ impl ProjectInstructions {
             _ => None,
         };
 
+        // What a link brings goes to the model, so it has to be a file of this repository that
+        // `read_file` would show.
+        let boundary = git.as_deref().unwrap_or(&root);
+        let resolve = |path: &Path| -> Option<PathBuf> {
+            let target = std::fs::canonicalize(path).ok()?;
+            let allowed = target == path
+                || target.strip_prefix(boundary).is_ok_and(|relative| {
+                    !workspace.is_excluded(&target) && !workspace.is_excluded(relative)
+                });
+            if !allowed {
+                tracing::warn!(
+                    path = %path.display(),
+                    "an instruction file is not loaded: it is a link that leads outside the \
+                     repository or to an excluded file"
+                );
+            }
+            allowed.then_some(target)
+        };
         let mut located = Vec::new();
         for names in [
             config.project_files.clone(),
@@ -345,8 +376,10 @@ impl ProjectInstructions {
             for dir in &dirs {
                 for name in &names {
                     let path = dir.join(name);
-                    if path.is_file() {
-                        located.push(path);
+                    if path.is_file()
+                        && let Some(target) = resolve(&path)
+                    {
+                        located.push((path, target));
                     }
                 }
             }
@@ -355,13 +388,12 @@ impl ProjectInstructions {
             }
         }
         let mut project = Vec::new();
-        for path in located {
-            let logical = path.strip_prefix(&base).map_or_else(
-                |_| path.to_string_lossy().into_owned(),
-                |relative| relative.to_string_lossy().into_owned(),
-            );
-            if let Some(file) = read_file(&path, logical, InstructionScope::Project)? {
-                project.push(file);
+        let shown =
+            |path: &Path| path.strip_prefix(&base).unwrap_or(path).to_string_lossy().into_owned();
+        for (path, target) in located {
+            if let Some(file) = read_file(&target, shown(&path), InstructionScope::Project)? {
+                let link_target = (target != path).then(|| shown(&target));
+                project.push(InstructionFile { link_target, ..file });
             }
         }
 
@@ -1023,6 +1055,57 @@ mod tests {
         assert!(after.servers_unchanged());
         std::fs::write(copy.join("cli.js"), "2").unwrap();
         assert!(!after.servers_unchanged());
+    }
+
+    /// What a link brings goes to the model, so it has to be a file of the repository that
+    /// `read_file` would show.
+    #[cfg(unix)]
+    #[test]
+    fn an_instruction_file_that_links_elsewhere_or_to_a_secret_is_not_loaded() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let app = repo.join("app");
+        for path in [repo.join(".git"), app.join("private"), app.join("docs")] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        for (path, text) in [
+            (dir.path().join("notes"), "outside"),
+            (repo.join(".env"), "secret"),
+            (app.join("private/notes.md"), "private"),
+            (app.join("docs/agents.md"), "rules"),
+            (repo.join("SHARED.md"), "shared"),
+        ] {
+            std::fs::write(path, text).unwrap();
+        }
+        let ws = Workspace::new(&app).exclude_globs([".env".to_string(), "private/**".to_string()]);
+        let load = |target: &str| {
+            let link = app.join("AGENTS.md");
+            let _ = std::fs::remove_file(&link);
+            symlink(target, &link).unwrap();
+            let loaded = ProjectInstructions::load_in(&ws, &config()).unwrap();
+            let files: Vec<(String, Option<String>)> = loaded
+                .project_files()
+                .iter()
+                .map(|file| (file.logical_path.clone(), file.link_target.clone()))
+                .collect();
+            (files, loaded.render(true))
+        };
+        for target in ["../../notes", "../.env", "private/notes.md"] {
+            let (files, text) = load(target);
+            assert_eq!(files, [], "{target}");
+            for content in ["outside", "secret", "private"] {
+                assert!(!text.contains(content), "{target}: {text}");
+            }
+        }
+        for (target, shown, content) in [
+            ("docs/agents.md", "app/docs/agents.md", "rules"),
+            ("../SHARED.md", "SHARED.md", "shared"),
+        ] {
+            let (files, text) = load(target);
+            assert_eq!(files, [("app/AGENTS.md".to_string(), Some(shown.to_string()))]);
+            assert!(text.contains(content), "{text}");
+        }
     }
 
     #[test]

@@ -2149,9 +2149,12 @@ impl Shared {
             text.push_str("What this workspace brings changed since you last trusted it.\n");
         }
         let listed = |file: &adk_harness::InstructionFile| {
+            let link =
+                file.link_target.as_deref().map(|target| format!(" -> {}", one_line(target)));
             format!(
-                "  {}  {} bytes  sha256 {}\n",
+                "  {}{}  {} bytes  sha256 {}\n",
                 one_line(&file.logical_path),
+                link.unwrap_or_default(),
                 file.bytes,
                 &file.sha256[..file.sha256.len().min(12)]
             )

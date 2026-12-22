@@ -1953,7 +1953,7 @@ impl HarnessAgentBuilder {
         let status = shell.status.clone();
 
         // 2. Instructions and the class registry.
-        let instructions = ProjectInstructions::load(workspace.root(), &self.instructions)?;
+        let instructions = ProjectInstructions::load_in(&workspace, &self.instructions)?;
         let instruction_state = Arc::new(InstructionState {
             instructions,
             trust_store: self

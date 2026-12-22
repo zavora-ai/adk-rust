@@ -267,7 +267,9 @@ apply where the mode would ask.
 The banner shows the workspace, mode, shell isolation, team members and session id. The
 first time a workspace has instruction files (`AGENTS.md`, or a fallback name without one), the
 REPL lists them with their sizes and hashes and asks whether to trust them; untrusted files
-are listed to the model but not loaded. A trust decision covers the files' exact content:
+are listed to the model but not loaded. A file that is a symbolic link is listed with its target,
+and is never loaded when it leads outside the git repository or to an
+[excluded file](shell-and-sandbox.md#secret-files) such as `.env`. A trust decision covers the files' exact content:
 after an instruction file is edited, added or removed, the files are not loaded and the REPL
 asks again.
 
