@@ -36,6 +36,11 @@ adk-surface = { version = "3.1.0", features = ["web"] }
 `LocalSource` keeps one only over a kernel with a ledger. Without one, `Briefing::recorded` is
 `false`, and a surface says nothing is recorded rather than that nothing happened.
 
+A card shows as soon as its request is stored, before the run that holds the call has recorded
+it in the session. When that run is not a durable one, `LocalSource` resumes a call answered in
+between once the session holds it, which is after the calls beside it have finished; messages
+sent meanwhile stay queued behind the resumed turn.
+
 Both sources read decisions one session at a time where a surface shows one session
 (`InboxQuery::with_session_id`, `GET /api/approvals?session=`; spec 3.3 §10 C1), and
 `SurfaceEngine::session_decisions` returns that session's cards.

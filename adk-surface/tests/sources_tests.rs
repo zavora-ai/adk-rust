@@ -20,7 +20,7 @@ use adk_kernel::control::{
 };
 use adk_model::{ScriptedLlm, ScriptedResponse};
 use adk_surface::{
-    Answer, AnswerLog, Caller, Command, CommandOutcome, ControlSource, FeedFrame,
+    Answer, AnswerLog, Caller, Command, CommandOutcome, ControlSource, DecisionCard, FeedFrame,
     InMemoryAnswerLog, Mode, Origin, Risk, Served, Source, Speaker, SurfaceEngine, SurfaceKind,
     ThreadItem,
 };
@@ -491,6 +491,132 @@ async fn always_allow_from_a_surface_says_what_it_covers_and_is_on_record() {
         std::fs::read_to_string(s.path.join("notes.txt")).ok()
     })
     .await;
+}
+
+/// The cards waiting for the owner once there are `count` of them.
+async fn cards(s: &Scenario, count: usize) -> Vec<DecisionCard> {
+    eventually("the held calls' cards", WITHIN, || async {
+        let cards = s.engine.decisions(&web()).await.unwrap();
+        (cards.len() == count).then_some(cards)
+    })
+    .await
+}
+
+/// A card shows once its request is stored, and the run records the held call in the session
+/// a moment later — after the calls beside it, however long they take. Calls allowed in
+/// between run once the session holds them, each once, in one turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_allowed_before_the_session_holds_them_still_run() {
+    let model = Arc::new(ScriptedLlm::new(
+        "scripted",
+        vec![
+            ScriptedResponse::function_calls([
+                ("write_file", json!({ "path": "a.txt", "content": "A" })),
+                ("write_file", json!({ "path": "b.txt", "content": "B" })),
+            ]),
+            ScriptedResponse::text("Written."),
+        ],
+    ));
+    let (s, gate) = scenario_slow_to_record_holds(model.clone(), false).await;
+    s.engine
+        .execute(
+            &web(),
+            Command::Send { session_id: "e1".into(), text: "write both".into(), images: vec![] },
+        )
+        .await
+        .unwrap();
+    for card in cards(&s, 2).await {
+        // Answered at once: the answer does not wait for the run.
+        let caller = web();
+        let answered = s.engine.execute(&caller, decide(&card.id, card.version));
+        let outcome = tokio::time::timeout(Duration::from_secs(2), answered).await.unwrap();
+        assert!(matches!(outcome, Ok(CommandOutcome::Answered { .. })), "{outcome:?}");
+    }
+    // Longer than a finished run's calls may take to appear: this run is still in flight.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(model.requests().len(), 1, "a turn started before the session held the calls");
+    gate.open();
+    for (file, content) in [("a.txt", "A"), ("b.txt", "B")] {
+        let written = eventually("the allowed call to write its file", WITHIN, || async {
+            std::fs::read_to_string(s.path.join(file)).ok()
+        })
+        .await;
+        assert_eq!(written, content);
+    }
+    eventually("the resumed turn to end", WITHIN, || async {
+        let busy = s.engine.source().busy(OWNER, "e1").await.unwrap();
+        (!busy).then_some(())
+    })
+    .await;
+    assert_eq!(model.requests().len(), 2, "one turn resumed both calls");
+    assert!(s.engine.decisions(&web()).await.unwrap().is_empty(), "no call was held again");
+}
+
+/// A decided call its session never comes to hold — its run failed before it recorded it —
+/// starts a turn all the same, and input sent meanwhile waits behind that turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decided_call_that_never_reaches_the_session_starts_a_turn() {
+    let model = Arc::new(ScriptedLlm::new("scripted", vec![ScriptedResponse::text("Go on.")]));
+    let s =
+        scenario_with(model.clone(), ControlPlaneConfig::default().without_socket(), false).await;
+    s.sessions
+        .create(adk_session::CreateRequest {
+            app_name: APP.into(),
+            user_id: OWNER.into(),
+            session_id: Some("n1".into()),
+            state: HashMap::new(),
+        })
+        .await
+        .unwrap();
+    let call = adk_core::ToolConfirmationRequest {
+        tool_name: "write_file".into(),
+        function_call_id: Some("c-lost".into()),
+        args: json!({ "path": "lost.txt" }),
+        origin: None,
+        acting: None,
+        evidence: Vec::new(),
+    };
+    let request = adk_core::ApprovalRequest::new(
+        "apr-lost",
+        adk_core::ApprovalScope::new(APP, OWNER, "n1"),
+        &call,
+        adk_core::ApprovalPolicy::new([adk_core::ApproverSelector::group("owner")])
+            .allow_self_approval(),
+    );
+    s.service.submit(request).await.unwrap();
+    let card = cards(&s, 1).await.remove(0);
+    s.engine.execute(&web(), decide(&card.id, card.version)).await.unwrap();
+    assert!(s.engine.source().busy(OWNER, "n1").await.unwrap(), "input waits behind the turn");
+    assert!(model.requests().is_empty());
+    eventually("the turn of the decided call", WITHIN, || async {
+        let busy = s.engine.source().busy(OWNER, "n1").await.unwrap();
+        (!busy && model.requests().len() == 1).then_some(())
+    })
+    .await;
+}
+
+/// A decision made before a durable run has parked on its call is kept: the run store holds
+/// the wake of a run that is still running, and the run resumes as soon as it parks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_durable_run_decided_before_it_parks_still_resumes() {
+    let (s, gate) = scenario_slow_to_record_holds(scripted("early.txt"), true).await;
+    s.engine
+        .execute(
+            &web(),
+            Command::Send { session_id: "d1".into(), text: "write it".into(), images: vec![] },
+        )
+        .await
+        .unwrap();
+    let card = cards(&s, 1).await.remove(0);
+    s.engine.execute(&web(), decide(&card.id, card.version)).await.unwrap();
+    let run = s.runs.list(adk_core::RunFilter::default()).await.unwrap().remove(0);
+    assert_eq!((run.state, run.wake_pending), (RunState::Running, true), "decided before the park");
+    gate.open();
+    eventually("the woken run to write the file", WITHIN, || async {
+        std::fs::read_to_string(s.path.join("early.txt")).ok()
+    })
+    .await;
+    s.kernel.stop().await.unwrap();
 }
 
 /// A kernel's command host as `adk-rust up` gives it, its modes in a map: `/mode` sets the

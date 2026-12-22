@@ -37,6 +37,13 @@ use crate::words;
 /// How many inbox entries one page reads.
 const INBOX_PAGE: usize = 200;
 
+/// How long after the last run of a session a decided call may take to appear in it.
+const HOLD_RECORDED_WITHIN: Duration = Duration::from_secs(5);
+
+/// The first and the longest wait between two looks for a decided call in its session.
+const HOLD_POLL: Duration = Duration::from_millis(20);
+const HOLD_POLL_MAX: Duration = Duration::from_millis(500);
+
 /// The action a call held again names as how the person asked for it.
 const HELD_AGAIN_ACTION: &str = "held-again";
 
@@ -90,7 +97,13 @@ pub struct LocalSource {
     prepared: Arc<PreparedRules>,
     /// The turns a harness or runner ran here that ended in an error; a kernel keeps its own.
     failed: Arc<FailedTurnLog>,
+    /// The fingerprints of decided calls their session does not hold yet, by user and
+    /// session; one task per session resumes them.
+    unrecorded: Arc<std::sync::Mutex<UnrecordedCalls>>,
 }
+
+/// Fingerprints of decided calls, by user and session.
+type UnrecordedCalls = BTreeMap<(String, String), Vec<String>>;
 
 impl fmt::Debug for LocalSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -315,6 +328,7 @@ impl LocalSourceBuilder {
             eval_fixtures: self.eval_fixtures,
             prepared,
             failed: Arc::default(),
+            unrecorded: Arc::default(),
         })
     }
 }
@@ -1504,7 +1518,9 @@ impl Source for LocalSource {
                     && matches!(process.run.state, RunState::Running | RunState::Queued)
             }));
         }
-        Ok(self.active_sessions(user).iter().any(|active| active == session))
+        // A decided call that waits to be resumed goes before queued input, as its turn does.
+        Ok(self.active_sessions(user).iter().any(|active| active == session)
+            || self.unrecorded().contains_key(&(user.to_string(), session.to_string())))
     }
 
     /// A kernel's failed processes of the session, each with the error its run recorded;
@@ -2203,6 +2219,11 @@ impl LocalSource {
     /// Resumes the session of a decided `request` (spec 3.3 §7.3): a durable run parked on the
     /// call is woken by the approval service; a call held in a plain run resumes with an
     /// empty turn, as `Harness::resume` does, as the person who answered when it is theirs.
+    ///
+    /// A card shows once its request is stored; the run records the held call in the session
+    /// only after the calls beside it have finished. A turn started before that finds nothing
+    /// to resume, so a call decided that early is resumed in the background once the session
+    /// holds it.
     async fn resume_decided(
         &self,
         request: &ApprovalRequest,
@@ -2214,7 +2235,94 @@ impl LocalSource {
         if self.harness.is_none() && self.runner.is_none() {
             return Ok(());
         }
-        self.run_turn(&request.scope.user_id, &request.scope.session_id, "", caller).await
+        let (user, session) = (&request.scope.user_id, &request.scope.session_id);
+        if self.holds(user, session, std::slice::from_ref(&request.fingerprint)).await {
+            return self.run_turn(user, session, "", caller).await;
+        }
+        {
+            let mut unrecorded = self.unrecorded();
+            let decided = unrecorded.entry((user.clone(), session.clone())).or_default();
+            decided.push(request.fingerprint.clone());
+            if decided.len() > 1 {
+                // The task of the first one resumes them together.
+                return Ok(());
+            }
+        }
+        let (source, user, session, caller) =
+            (self.clone(), user.clone(), session.clone(), caller.cloned());
+        tokio::spawn(async move {
+            source.resume_once_held(&user, &session, caller.as_ref()).await;
+        });
+        Ok(())
+    }
+
+    /// Resumes the session's `unrecorded` decided calls once it holds
+    /// them: waits while a run of the session is in flight, then for [`HOLD_RECORDED_WITHIN`].
+    async fn resume_once_held(&self, user: &str, session: &str, caller: Option<&Caller>) {
+        let key = (user.to_string(), session.to_string());
+        let mut poll = HOLD_POLL;
+        let mut last_run = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep(poll).await;
+            poll = (poll * 2).min(HOLD_POLL_MAX);
+            // Read before the session: a run that has ended has recorded what it held.
+            if self.active_sessions(user).iter().any(|active| active == session) {
+                last_run = tokio::time::Instant::now();
+            }
+            let decided = self.unrecorded().get(&key).cloned().unwrap_or_default();
+            if !self.holds(user, session, &decided).await {
+                if last_run.elapsed() < HOLD_RECORDED_WITHIN {
+                    continue;
+                }
+                tracing::warn!(session.id = %session, "a decided call did not appear in its session; starting a turn without it");
+            }
+            if let Err(error) = self.run_turn(user, session, "", caller).await {
+                tracing::warn!(error = %error, session.id = %session, "the decided call could not be resumed");
+            }
+            // Removed once the turn is registered as running, so `busy` has no gap. A call
+            // decided since the session was read waits for the next turn.
+            let mut unrecorded = self.unrecorded();
+            let Some(left) = unrecorded.get_mut(&key) else { return };
+            left.drain(..decided.len());
+            if left.is_empty() {
+                unrecorded.remove(&key);
+                return;
+            }
+            poll = HOLD_POLL;
+            last_run = tokio::time::Instant::now();
+        }
+    }
+
+    /// Whether the session holds every call of `fingerprints` for a decision, read as the
+    /// agent that resumes them reads it; `false` when the session cannot be read.
+    async fn holds(&self, user: &str, session: &str, fingerprints: &[String]) -> bool {
+        let events = match self.transcript(user, session).await {
+            Ok(events) => events.unwrap_or_default(),
+            Err(error) => {
+                tracing::debug!(error = %error, session.id = %session, "the session of a decided call could not be read");
+                return false;
+            }
+        };
+        fingerprints.iter().all(|fingerprint| {
+            events
+                .iter()
+                .rfind(|event| {
+                    event
+                        .actions
+                        .tool_confirmation
+                        .as_ref()
+                        .is_some_and(|request| request.fingerprint() == *fingerprint)
+                })
+                .is_some_and(|hold| {
+                    adk_core::held_tool_calls(&events, &hold.author, &hold.branch)
+                        .iter()
+                        .any(|call| call.request.fingerprint() == *fingerprint)
+                })
+        })
+    }
+
+    fn unrecorded(&self) -> std::sync::MutexGuard<'_, UnrecordedCalls> {
+        self.unrecorded.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The sessions of `user` in this application with a run in flight, oldest first.
