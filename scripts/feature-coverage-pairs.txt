@@ -353,6 +353,9 @@
 4 adk-agent ambient
 # Skills are not in adk-agent's or adk-runner's default features.
 4 adk-agent skills
+# The `SkillToolset` runner tests, which no other pair compiles.
+4 adk-agent skills-progressive-disclosure
+4 adk-skill progressive-disclosure
 4 adk-runner skills
 # The workspace build gives adk-model only gemini, openai and anthropic, so no required check
 # ran the Ollama, Groq, DeepSeek, Bedrock or Azure AI tests: a stale Ollama usage test sat

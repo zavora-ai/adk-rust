@@ -724,6 +724,21 @@ pub trait Node: Send + Sync {
         None
     }
 
+    /// The agent this node runs, when it runs one, so the graph's agent screens user input
+    /// with it, prewarms it and closes it. The default is `None`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_graph::node::{FunctionNode, Node, NodeOutput};
+    ///
+    /// let node = FunctionNode::new("receipt", |_ctx| async { Ok(NodeOutput::new()) });
+    /// assert!(node.agent().is_none());
+    /// ```
+    fn agent(&self) -> Option<&Arc<dyn adk_core::Agent>> {
+        None
+    }
+
     /// Runs exactly `args`: an approver's edit of [`Node::call_args`] (spec 3.3 §7.1, §7.5).
     ///
     /// Called instead of [`Node::execute`] when an approver edited a governed node's call.
@@ -1080,6 +1095,10 @@ impl Node for AgentNode {
         self.agent.capabilities()
     }
 
+    fn agent(&self) -> Option<&Arc<dyn adk_core::Agent>> {
+        Some(&self.agent)
+    }
+
     fn kind(&self) -> crate::shape::NodeKind {
         crate::shape::NodeKind::ModelStep
     }
@@ -1392,6 +1411,14 @@ impl adk_core::ReadonlyContext for GraphInvocationContext {
 
     fn is_authenticated(&self) -> bool {
         self.parent.as_ref().is_some_and(|parent| parent.is_authenticated())
+    }
+
+    fn acting_agent_name(&self) -> &str {
+        self.agent.name()
+    }
+
+    fn state(&self) -> Option<&dyn adk_core::State> {
+        Some(adk_core::Session::state(self.session.as_ref()))
     }
 }
 

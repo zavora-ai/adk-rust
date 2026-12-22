@@ -351,6 +351,13 @@ The toolset adds its own protocol to each model request, so the agent's instruct
 describe it. A resource is readable only once its skill is loaded, and paths that leave the skill
 directory are refused.
 
+Loaded skills stay active together for the rest of the session, up to
+`SkillToolsetConfig::max_active_skills` (8 by default); loading one more fails. An activation
+belongs to the agent that loaded the skill, also when a workflow or a team runs that agent: its
+siblings do not get the skill's tools. It is saved in session state under
+`SkillToolset::activation_state_key(agent_name)` with the skill's content hash, so an edited skill
+is loaded again before its tools return.
+
 ```rust
 use adk_rust::prelude::*;
 use adk_rust::skill::{SkillToolset, SkillToolsetConfig, load_skill_index};

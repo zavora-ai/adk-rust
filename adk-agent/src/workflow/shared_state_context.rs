@@ -60,6 +60,14 @@ impl ReadonlyContext for SharedStateContext {
     fn is_authenticated(&self) -> bool {
         self.inner.is_authenticated()
     }
+
+    fn acting_agent_name(&self) -> &str {
+        self.inner.acting_agent_name()
+    }
+
+    fn state(&self) -> Option<&dyn adk_core::State> {
+        self.inner.state()
+    }
 }
 
 #[async_trait]
