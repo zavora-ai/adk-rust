@@ -8,5 +8,6 @@
   `Cancelled` or `Internal`, or with code `wallet.outcome_unknown`.
 - **Payments a stopped process was making are recovered** (`adk-payments`, `wallet`): they stayed
   `executing` for good, and every retry was told to wait. After 15 minutes
-  (`WalletBuilder::interrupted_after`) they become uncertain. Upgrade every process that shares a
-  wallet store together, since 3.0 cannot read the new state.
+  (`WalletBuilder::interrupted_after`) they become uncertain.
+  **Upgrade note:** upgrade every process that shares a wallet store together. 3.0 cannot read an
+  `uncertain` row, so one that is still on it fails to list the wallet's payments.
