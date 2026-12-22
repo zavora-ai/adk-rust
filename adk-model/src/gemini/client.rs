@@ -10,6 +10,8 @@ use adk_gemini::schema_adapter::GeminiSchemaAdapter;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use futures::TryStreamExt;
+#[cfg(feature = "gemini-interactions")]
+use std::sync::Arc;
 
 #[cfg(feature = "gemini-interactions")]
 use super::interactions_target::InteractionTarget;
@@ -170,6 +172,9 @@ pub struct GeminiModel {
     /// Faithful-to-API options for the Interactions transport.
     #[cfg(feature = "gemini-interactions")]
     interaction_options: InteractionOptions,
+    /// What each interaction this client created holds, so a continuation sends the rest.
+    #[cfg(feature = "gemini-interactions")]
+    held_interactions: Arc<super::interactions_held::HeldInteractions>,
     /// Server-side RAG grounding declaration attached to every request.
     /// Vertex AI backend only; see [`GeminiModel::with_vertex_rag_store`].
     #[cfg(feature = "gemini-vertex")]
@@ -802,6 +807,8 @@ impl GeminiModel {
             interaction_target: None,
             #[cfg(feature = "gemini-interactions")]
             interaction_options: InteractionOptions::default(),
+            #[cfg(feature = "gemini-interactions")]
+            held_interactions: Arc::default(),
             #[cfg(feature = "gemini-vertex")]
             vertex_rag_store: None,
             #[cfg(feature = "gemini-vertex")]
@@ -2297,11 +2304,8 @@ impl GeminiModel {
     ///   the interaction is polled via
     ///   [`get_interaction`](adk_gemini::Gemini::get_interaction) every
     ///   `poll_interval` until it reaches a terminal or `requires_action` state.
-    /// - **Stale continuation fallback (Requirement 4.4).** If the initial send
-    ///   fails with a `NotFound` error *and* the request carried a
-    ///   `previous_response_id`, the request is transparently rebuilt without
-    ///   stateful continuation (full transcript, no `previous_interaction_id`)
-    ///   and re-sent once. The original `NotFound` is not surfaced.
+    /// - **Continuation (Requirement 4.4).** The request goes out through
+    ///   [`send_continuing`](Self::send_continuing).
     /// - **Terminal failure (Requirements 7.7 / 9.2).** A final `failed` /
     ///   `budget_exceeded` status becomes an [`adk_core::AdkError`].
     ///
@@ -2311,6 +2315,46 @@ impl GeminiModel {
     async fn generate_interactions_once(&self, req: LlmRequest) -> Result<LlmResponse> {
         use super::interactions_convert;
 
+        let background = self.resolve_background();
+        let interaction = self
+            .send_continuing(&req, background, |request| self.client.send_interaction(request))
+            .await?;
+
+        // Background completion: poll until terminal or awaiting a tool result.
+        let final_interaction = if background {
+            self.poll_interaction_to_completion(interaction).await?
+        } else {
+            interaction
+        };
+
+        // Requirements 7.7 / 9.2: surface terminal failure statuses as errors.
+        interaction_status_to_result(final_interaction.status)?;
+
+        let response = interactions_convert::to_llm_response(&final_interaction);
+        self.record_interaction(
+            &req,
+            response.interaction_id.as_deref(),
+            response.content.as_ref().map_or(&[], |content| &content.parts),
+        );
+        Ok(response)
+    }
+
+    /// Builds the interaction request for `req` and sends it with `send`.
+    ///
+    /// The request continues the interaction `previous_response_id` names with every turn the
+    /// server does not hold yet, tool results included. A server that no longer has that
+    /// interaction (retention expiry) answers `NotFound`: the full transcript is then sent
+    /// once without the ID, and the error is not surfaced.
+    #[cfg(feature = "gemini-interactions")]
+    async fn send_continuing<T, Fut>(
+        &self,
+        req: &LlmRequest,
+        background: bool,
+        send: impl Fn(adk_gemini::interactions::CreateInteractionRequest) -> Fut,
+    ) -> Result<T>
+    where
+        Fut: Future<Output = std::result::Result<T, adk_gemini::ClientError>>,
+    {
         // The Interactions target is always populated when the transport is
         // active (set by `use_interactions_api`); guard defensively.
         let target = self.interaction_target.as_ref().ok_or_else(|| {
@@ -2325,56 +2369,46 @@ impl GeminiModel {
 
         // Resolve the thinking level (Gemini 3 level-based reasoning). Budget-only
         // configs (Gemini 2.5) carry no level, so this stays `None` for them.
-        let thinking_level = self.request_thinking_config(&req).and_then(|c| c.thinking_level);
+        let thinking_level = self.request_thinking_config(req).and_then(|c| c.thinking_level);
+        let held =
+            req.previous_response_id.as_deref().and_then(|id| self.held_interactions.get(id));
+        let build = |stateful| -> Result<_> {
+            let mut request = super::interactions_convert::build_request_after(
+                req,
+                target,
+                thinking_level,
+                stateful,
+                self.interaction_options.store,
+                held,
+            )?;
+            request.background = Some(background);
+            Ok(request)
+        };
 
-        let stateful = self.interaction_options.stateful;
-        let store = self.interaction_options.store;
-        let background = self.resolve_background();
-
-        // Build the request and stamp the background flag.
-        let mut request =
-            interactions_convert::build_request(&req, target, thinking_level, stateful, store)?;
-        request.background = Some(background);
-
-        // Send, with a transparent transcript fallback for a stale continuation id.
-        let interaction = match self.client.send_interaction(request.clone()).await {
-            Ok(interaction) => interaction,
-            Err(error) => {
-                let mapped = gemini_error_to_adk(&error);
-                // Requirement 4.4: a rejected `previous_interaction_id` (retention
-                // expiry) maps to NotFound. Rebuild statelessly (full transcript,
-                // no continuation id) and retry once, without surfacing the error.
-                if mapped.category == ErrorCategory::NotFound && req.previous_response_id.is_some()
-                {
-                    let mut fallback = interactions_convert::build_request(
-                        &req,
-                        target,
-                        thinking_level,
-                        /* stateful */ false,
-                        store,
-                    )?;
-                    fallback.background = Some(background);
-                    self.client
-                        .send_interaction(fallback)
-                        .await
-                        .map_err(|e| gemini_error_to_adk(&e))?
-                } else {
-                    return Err(mapped);
-                }
+        let request = build(self.interaction_options.stateful)?;
+        let continues = request.previous_interaction_id.is_some();
+        match send(request).await.map_err(|error| gemini_error_to_adk(&error)) {
+            Err(error) if continues && error.category == ErrorCategory::NotFound => {
+                tracing::debug!(
+                    model.name = %self.model_name,
+                    "the previous interaction is gone; sending the full transcript"
+                );
+                send(build(false)?).await.map_err(|error| gemini_error_to_adk(&error))
             }
-        };
+            result => result,
+        }
+    }
 
-        // Background completion: poll until terminal or awaiting a tool result.
-        let final_interaction = if background {
-            self.poll_interaction_to_completion(interaction).await?
-        } else {
-            interaction
-        };
-
-        // Requirements 7.7 / 9.2: surface terminal failure statuses as errors.
-        interaction_status_to_result(final_interaction.status)?;
-
-        Ok(interactions_convert::to_llm_response(&final_interaction))
+    /// Remembers that the interaction `id` answered `req` with `reply`, when the next request
+    /// can continue it.
+    #[cfg(feature = "gemini-interactions")]
+    fn record_interaction(&self, req: &LlmRequest, id: Option<&str>, reply: &[Part]) {
+        if let Some(id) = id
+            && self.interaction_options.store
+            && self.interaction_options.stateful
+        {
+            self.held_interactions.record(id, &req.contents, reply);
+        }
     }
 
     /// Polls a background interaction until it reaches a terminal or
@@ -2466,47 +2500,28 @@ impl GeminiModel {
     /// `interaction.completed`, and when the interaction reaches `failed` or
     /// `budget_exceeded`.
     ///
-    /// The stale-continuation fallback used by the non-streaming path is not
-    /// applied here: a `NotFound` on stream setup surfaces as a normal error
-    /// (the streaming path is opt-in and lower-level; callers that need
-    /// transparent retention fallback use the default non-streaming path).
+    /// The request goes out through [`send_continuing`](Self::send_continuing), as on the
+    /// non-streaming path.
     #[cfg(feature = "gemini-interactions")]
     async fn generate_interactions_stream(&self, req: LlmRequest) -> Result<LlmResponseStream> {
-        use super::interactions_convert::{self, SseAccumulator, sse_event_to_chunk};
+        use super::interactions_convert::{SseAccumulator, sse_event_to_chunk};
 
-        let target = self.interaction_target.as_ref().ok_or_else(|| {
-            adk_core::AdkError::new(
-                ErrorComponent::Model,
-                ErrorCategory::InvalidInput,
-                "model.gemini.interactions.missing_target",
-                "the Interactions transport is active but no validated target is configured",
-            )
-            .with_provider("gemini")
-        })?;
-
-        let thinking_level = self.request_thinking_config(&req).and_then(|c| c.thinking_level);
-        let stateful = self.interaction_options.stateful;
-        let store = self.interaction_options.store;
-
-        let mut request =
-            interactions_convert::build_request(&req, target, thinking_level, stateful, store)?;
         // Streaming uses SSE for incremental completion, not background polling;
         // the two are distinct completion modes (Requirement 7.4 vs 7.5). Force
         // foreground so the server streams the turn rather than returning a
         // background handle.
-        request.background = Some(false);
-
         let sse_stream = self
-            .client
-            .send_interaction_stream(request)
-            .await
-            .map_err(|e| gemini_error_to_adk(&e))?;
+            .send_continuing(&req, false, |request| self.client.send_interaction_stream(request))
+            .await?;
+        let held = (self.interaction_options.store && self.interaction_options.stateful)
+            .then(|| Arc::clone(&self.held_interactions));
 
         let mapped = async_stream::stream! {
             use adk_gemini::interactions::{InteractionSseEvent, InteractionStatus};
 
             let mut sse_stream = sse_stream;
             let mut acc = SseAccumulator::new();
+            let mut reply: Vec<Part> = Vec::new();
             while let Some(result) = sse_stream.try_next().await.transpose() {
                 match result {
                     Ok(event) => {
@@ -2533,7 +2548,16 @@ impl GeminiModel {
                                 yield Err(error);
                                 return;
                             }
-                            Some(Ok(chunk)) => yield Ok(chunk),
+                            Some(Ok(chunk)) => {
+                                if let Some(held) = &held {
+                                    let parts = chunk.content.iter().flat_map(|c| &c.parts);
+                                    reply.extend(parts.cloned());
+                                    if let (true, Some(id)) = (completed, &chunk.interaction_id) {
+                                        held.record(id, &req.contents, &reply);
+                                    }
+                                }
+                                yield Ok(chunk);
+                            }
                             None => {}
                         }
                         if completed {

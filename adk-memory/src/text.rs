@@ -125,7 +125,12 @@ fn is_cjk_char(c: char) -> bool {
 /// contains CJK characters also yields its character unigrams and bigrams, which lets a
 /// query match part of a longer run of CJK text.
 pub fn extract_words(text: &str) -> HashSet<String> {
-    let mut words = HashSet::new();
+    words_in_order(text).into_iter().collect()
+}
+
+/// The words [`extract_words`] finds in `text`, in the order they start, with repeats.
+fn words_in_order(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
     let lower = text.to_lowercase();
 
     for word in lower.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()) {
@@ -134,23 +139,200 @@ pub fn extract_words(text: &str) -> HashSet<String> {
             let chars: Vec<char> = word.chars().collect();
             for c in &chars {
                 if is_cjk_char(*c) {
-                    words.insert(c.to_string());
+                    words.push(c.to_string());
                 }
             }
             for window in chars.windows(2) {
                 if window.iter().any(|c| is_cjk_char(*c)) {
-                    words.insert(window.iter().collect());
+                    words.push(window.iter().collect());
                 }
             }
         }
-        words.insert(word.to_string());
+        words.push(word.to_string());
     }
 
     words
 }
 
+/// English words that hold a question together without saying what it is about, with the
+/// pieces an apostrophe leaves (`don't` is `don` and `t`).
+const FUNCTION_WORDS: &[&str] = &[
+    "a",
+    "about",
+    "above",
+    "after",
+    "again",
+    "against",
+    "ain",
+    "all",
+    "am",
+    "an",
+    "and",
+    "any",
+    "are",
+    "aren",
+    "as",
+    "at",
+    "be",
+    "because",
+    "been",
+    "before",
+    "being",
+    "below",
+    "between",
+    "both",
+    "but",
+    "by",
+    "can",
+    "could",
+    "couldn",
+    "d",
+    "did",
+    "didn",
+    "do",
+    "does",
+    "doesn",
+    "doing",
+    "don",
+    "down",
+    "during",
+    "each",
+    "few",
+    "for",
+    "from",
+    "further",
+    "had",
+    "hadn",
+    "has",
+    "hasn",
+    "have",
+    "haven",
+    "having",
+    "he",
+    "her",
+    "here",
+    "hers",
+    "herself",
+    "him",
+    "himself",
+    "his",
+    "how",
+    "i",
+    "if",
+    "in",
+    "into",
+    "is",
+    "isn",
+    "it",
+    "its",
+    "itself",
+    "just",
+    "ll",
+    "m",
+    "me",
+    "more",
+    "most",
+    "mustn",
+    "my",
+    "myself",
+    "needn",
+    "no",
+    "nor",
+    "not",
+    "now",
+    "of",
+    "off",
+    "on",
+    "once",
+    "only",
+    "or",
+    "other",
+    "our",
+    "ours",
+    "ourselves",
+    "out",
+    "over",
+    "own",
+    "re",
+    "s",
+    "same",
+    "she",
+    "should",
+    "shouldn",
+    "so",
+    "some",
+    "such",
+    "t",
+    "than",
+    "that",
+    "the",
+    "their",
+    "theirs",
+    "them",
+    "themselves",
+    "then",
+    "there",
+    "these",
+    "they",
+    "this",
+    "those",
+    "through",
+    "to",
+    "too",
+    "under",
+    "until",
+    "up",
+    "ve",
+    "very",
+    "was",
+    "wasn",
+    "we",
+    "were",
+    "weren",
+    "what",
+    "when",
+    "where",
+    "which",
+    "while",
+    "who",
+    "whom",
+    "why",
+    "will",
+    "with",
+    "won",
+    "would",
+    "wouldn",
+    "you",
+    "your",
+    "yours",
+    "yourself",
+    "yourselves",
+];
+
+/// Most words of one query a search looks for, so a pasted document stays a bounded query.
+const MAX_SEARCH_WORDS: usize = 128;
+
+/// The words of `query` a keyword search looks for, on every keyword backend: its first
+/// [`MAX_SEARCH_WORDS`] different words that are not [`FUNCTION_WORDS`]. A query of function
+/// words alone is searched for all of them.
+///
+/// An entry matches when it contains any of them, and ranks by how many it contains, then by
+/// age ([`rank_matches`]).
+pub(crate) fn search_words(query: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let words: Vec<String> =
+        words_in_order(query).into_iter().filter(|word| seen.insert(word.clone())).collect();
+    let (function_words, mut significant): (Vec<_>, Vec<_>) =
+        words.into_iter().partition(|word| FUNCTION_WORDS.contains(&word.as_str()));
+    if significant.is_empty() {
+        significant = function_words;
+    }
+    significant.truncate(MAX_SEARCH_WORDS);
+    significant
+}
+
 /// The share of `query_words` that `entry_words` contains, from 0.0 (none) to 1.0 (all).
-pub(crate) fn match_score(query_words: &HashSet<String>, entry_words: &HashSet<String>) -> f32 {
+pub(crate) fn match_score(query_words: &[String], entry_words: &HashSet<String>) -> f32 {
     if query_words.is_empty() {
         return 0.0;
     }
@@ -290,11 +472,11 @@ mod tests {
 
     #[test]
     fn test_match_score_counts_matched_query_words() {
-        let query = extract_words("rust ownership borrowing");
+        let query = search_words("rust ownership borrowing");
         assert_eq!(match_score(&query, &extract_words("Rust ownership and borrowing.")), 1.0);
         assert!((match_score(&query, &extract_words("Rust note.")) - 1.0 / 3.0).abs() < 1e-6);
         assert_eq!(match_score(&query, &extract_words("unrelated")), 0.0);
-        assert_eq!(match_score(&HashSet::new(), &extract_words("rust")), 0.0);
+        assert_eq!(match_score(&[], &extract_words("rust")), 0.0);
     }
 
     #[test]
@@ -304,5 +486,25 @@ mod tests {
 
         let matches: HashSet<_> = stored.intersection(&query).collect();
         assert!(!matches.is_empty(), "Japanese bigram should match");
+    }
+
+    #[test]
+    fn a_query_is_searched_for_the_words_that_say_what_it_is_about() {
+        for (query, words) in [
+            ("What does my dog eat?", &["dog", "eat"][..]),
+            ("Where's Ana's passport, and when does it expire?", &["ana", "passport", "expire"]),
+            ("rust AND rust OR (borrowing)", &["rust", "borrowing"]),
+            ("Who am I?", &["who", "am", "i"]),
+            ("?! *", &[]),
+        ] {
+            assert_eq!(search_words(query), words, "{query}");
+        }
+        let pasted: String = (0..1_000).map(|word| format!("w{word} ")).collect();
+        assert_eq!(search_words(&pasted).len(), MAX_SEARCH_WORDS);
+    }
+
+    #[test]
+    fn function_words_are_sorted_and_single() {
+        assert!(FUNCTION_WORDS.is_sorted_by(|left, right| left < right));
     }
 }

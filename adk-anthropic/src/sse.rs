@@ -17,11 +17,11 @@ use crate::{
     Error, MessageDeltaEvent, MessageStartEvent, MessageStopEvent, MessageStreamEvent, Result,
 };
 
-/// Maximum buffer size to prevent DoS attacks (1MB)
-const MAX_BUFFER_SIZE: usize = 1024 * 1024;
-
-/// Maximum event size (64KB)
-const MAX_EVENT_SIZE: usize = 64 * 1024;
+/// Largest event a stream accepts by default (8 MiB).
+///
+/// A web search, web fetch or code execution result arrives whole in one event, so the bound
+/// is on what a server tool returns, not on a text delta.
+pub(crate) const DEFAULT_MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Longest wait for the next chunk from the server before the stream fails (10 minutes).
 ///
@@ -33,9 +33,68 @@ const CHUNK_TIMEOUT: Duration = Duration::from_secs(600);
 #[path = "sse/unicode.rs"]
 mod unicode;
 
+/// The bounds one stream is read with.
+#[derive(Clone, Copy)]
+pub(crate) struct SseLimits {
+    /// Longest wait for the next chunk.
+    pub(crate) idle: Duration,
+    /// Largest event, and so the most text held for an event that has not ended.
+    pub(crate) event_bytes: usize,
+}
+
+impl SseLimits {
+    pub(crate) fn new(idle: Option<Duration>, event_bytes: usize) -> Self {
+        Self { idle: idle.unwrap_or(CHUNK_TIMEOUT), event_bytes }
+    }
+}
+
+/// Received text that has not been read as events yet.
+///
+/// Reading is linear in the bytes received: the search for the end of an event resumes where
+/// it stopped, and read events are dropped in bulk instead of moving the rest after each one.
+#[derive(Default)]
+struct EventBuffer {
+    text: String,
+    /// Where the next event starts.
+    start: usize,
+    /// Up to where the end of the next event has been looked for.
+    searched: usize,
+}
+
+impl EventBuffer {
+    fn push_str(&mut self, text: &str) {
+        // Moving at most as much as is dropped keeps the total work linear.
+        if self.start > self.unread() {
+            self.text.drain(..self.start);
+            self.searched -= self.start;
+            self.start = 0;
+        }
+        self.text.push_str(text);
+    }
+
+    /// Bytes received that belong to no complete event read so far.
+    fn unread(&self) -> usize {
+        self.text.len() - self.start
+    }
+
+    /// Takes the next complete event, without the empty line that ends it.
+    fn next_event(&mut self) -> Option<&str> {
+        let Some(offset) = self.text[self.searched..].find("\n\n") else {
+            // The last newline may be the first half of an empty line.
+            let half = usize::from(self.unread() > 0 && self.text.ends_with('\n'));
+            self.searched = self.text.len() - half;
+            return None;
+        };
+        let event = self.start..self.searched + offset;
+        self.start = event.end + 2;
+        self.searched = self.start;
+        Some(&self.text[event])
+    }
+}
+
 /// State for SSE processing with production hardening
 struct SseState {
-    buffer: String,
+    buffer: EventBuffer,
     /// Trailing bytes of a UTF-8 character split across network chunks.
     pending: Vec<u8>,
     total_bytes_processed: usize,
@@ -53,8 +112,8 @@ struct SseState {
 /// buffering, error conditions, DoS protection, and timeouts.
 ///
 /// Production features:
-/// - Buffer size limits to prevent memory exhaustion
-/// - Event size validation
+/// - Bounded memory: an event may be up to `DEFAULT_MAX_EVENT_BYTES` (8 MiB), or the limit
+///   the client was given, and one that grows past it without ending fails the stream
 /// - Inactivity timeout: when the server sends nothing for 10 minutes the
 ///   stream yields an `Error::Timeout` and then ends. Time the consumer spends
 ///   between polls does not count towards it.
@@ -69,34 +128,34 @@ pub fn process_sse<S>(byte_stream: S) -> impl Stream<Item = Result<MessageStream
 where
     S: Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Unpin + 'static,
 {
-    process_sse_with_timeout(byte_stream, None)
+    process_sse_with_limits(byte_stream, SseLimits::new(None, DEFAULT_MAX_EVENT_BYTES))
 }
 
-pub(crate) fn process_sse_with_timeout<S>(
+pub(crate) fn process_sse_with_limits<S>(
     byte_stream: S,
-    timeout: Option<Duration>,
+    limits: SseLimits,
 ) -> impl Stream<Item = Result<MessageStreamEvent>>
 where
     S: Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Unpin + 'static,
 {
-    process_sse_with(byte_stream, parse_standard_event, timeout.unwrap_or(CHUNK_TIMEOUT))
+    process_sse_with(byte_stream, parse_standard_event, limits)
 }
 
 pub(crate) fn process_json_sse<S, T>(
     byte_stream: S,
-    timeout: Option<Duration>,
+    limits: SseLimits,
 ) -> impl Stream<Item = Result<T>>
 where
     S: Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Unpin + 'static,
     T: DeserializeOwned + 'static,
 {
-    process_sse_with(byte_stream, parse_json_event::<T>, timeout.unwrap_or(CHUNK_TIMEOUT))
+    process_sse_with(byte_stream, parse_json_event::<T>, limits)
 }
 
 fn process_sse_with<S, T, P>(
     byte_stream: S,
     parser: P,
-    chunk_timeout: Duration,
+    limits: SseLimits,
 ) -> impl Stream<Item = Result<T>>
 where
     S: Stream<Item = std::result::Result<Bytes, reqwest::Error>> + Unpin + 'static,
@@ -116,7 +175,7 @@ where
 
     // Initialize state with production hardening
     let state = SseState {
-        buffer: String::new(),
+        buffer: EventBuffer::default(),
         pending: Vec::new(),
         total_bytes_processed: 0,
         start: Instant::now(),
@@ -129,40 +188,27 @@ where
             return None;
         }
         loop {
-            // Comment-only keepalives have no event to deliver.
-            if let Some(end) = state.buffer.find("\n\n")
-                && end <= MAX_EVENT_SIZE
-                && state.buffer[..end].lines().any(|line| line.starts_with(':'))
-                && state.buffer[..end].lines().all(|line| line.is_empty() || line.starts_with(':'))
-            {
-                state.buffer.drain(..end + 2);
-                continue;
-            }
-            // Check if we have a complete event in the buffer
-            match extract_event(&state.buffer, parser) {
-                Ok(Some((event, remaining))) => {
-                    state.buffer = remaining;
-                    match &event {
-                        Ok(_) => STREAM_EVENTS.click(),
-                        Err(_) => STREAM_ERRORS.click(),
-                    }
-                    return Some((event, (stream, state)));
+            if let Some(event) = state.buffer.next_event() {
+                // Comment-only keepalives have no event to deliver.
+                let Some(event) = read_event(event, limits.event_bytes, parser) else {
+                    continue;
+                };
+                match &event {
+                    Ok(_) => STREAM_EVENTS.click(),
+                    Err(_) => STREAM_ERRORS.click(),
                 }
-                Ok(None) => {
-                    // No complete event yet, continue reading
-                }
-                Err(e) => {
-                    STREAM_ERRORS.click();
-                    return Some((Err(e), (stream, state)));
-                }
+                return Some((event, (stream, state)));
             }
 
-            // Check buffer size limit
-            if state.buffer.len() > MAX_BUFFER_SIZE {
+            if state.buffer.unread() > limits.event_bytes {
+                STREAM_ERRORS.click();
                 state.finished = true;
                 return Some((
                     Err(Error::streaming(
-                        format!("SSE buffer size exceeded maximum limit: {MAX_BUFFER_SIZE} bytes"),
+                        format!(
+                            "SSE buffer size exceeded maximum limit: {} bytes. {RAISE_THE_LIMIT}",
+                            limits.event_bytes
+                        ),
                         None,
                     )),
                     (stream, state),
@@ -171,16 +217,16 @@ where
 
             // Only the wait on the server is timed, so a consumer that pauses
             // between polls never trips the inactivity timeout.
-            let Ok(next) = tokio::time::timeout(chunk_timeout, stream.next()).await else {
+            let Ok(next) = tokio::time::timeout(limits.idle, stream.next()).await else {
                 STREAM_ERRORS.click();
                 state.finished = true;
                 return Some((
                     Err(Error::timeout(
                         format!(
                             "SSE stream timeout: no data received for {} seconds",
-                            chunk_timeout.as_secs_f64()
+                            limits.idle.as_secs_f64()
                         ),
-                        Some(chunk_timeout.as_secs_f64()),
+                        Some(limits.idle.as_secs_f64()),
                     )),
                     (stream, state),
                 ));
@@ -240,16 +286,6 @@ where
                             (stream, state),
                         ));
                     }
-                    // End of stream - try to process any remaining buffered events
-                    if !state.buffer.is_empty()
-                        && let Ok(Some((event, _))) = extract_event(&state.buffer, parser)
-                    {
-                        match &event {
-                            Ok(_) => STREAM_EVENTS.click(),
-                            Err(_) => STREAM_ERRORS.click(),
-                        }
-                        return Some((event, (stream, state)));
-                    }
                     STREAM_DURATION.add(state.start.elapsed().as_secs_f64());
                     return None;
                 }
@@ -258,70 +294,48 @@ where
     })
 }
 
-/// Extract a complete SSE event from a buffer string with size validation.
-///
-/// Parses SSE format where events are delimited by double newlines and
-/// each event has an event type line followed by a data line.
-/// Includes production safety checks for event size limits.
-fn extract_event<T, P>(buffer: &str, parser: P) -> Result<Option<(Result<T>, String)>>
+const RAISE_THE_LIMIT: &str =
+    "Raise the limit with `Anthropic::with_max_stream_event_bytes` if the event is expected.";
+
+/// Reads one event: an event type line followed by its data lines. `None` for one that holds
+/// only comments.
+fn read_event<T, P>(event_text: &str, max_bytes: usize, parser: P) -> Option<Result<T>>
 where
     P: Fn(&str, &str) -> Result<T>,
 {
-    // Find event boundary
-    let Some(event_end) = buffer.find("\n\n") else {
-        return Ok(None);
-    };
-
-    let event_text = &buffer[..event_end];
-    let rest = buffer[event_end + 2..].to_string();
-
-    // Validate event size
-    if event_text.len() > MAX_EVENT_SIZE {
-        return Ok(Some((
-            Err(Error::streaming(
-                format!(
-                    "SSE event size {} exceeds maximum limit of {} bytes",
-                    event_text.len(),
-                    MAX_EVENT_SIZE
-                ),
-                None,
-            )),
-            rest,
+    if event_text.len() > max_bytes {
+        return Some(Err(Error::streaming(
+            format!(
+                "SSE event size {} exceeds maximum limit of {max_bytes} bytes. {RAISE_THE_LIMIT}",
+                event_text.len()
+            ),
+            None,
         )));
     }
 
-    let without_comments =
-        event_text.lines().filter(|line| !line.starts_with(':')).collect::<Vec<_>>().join("\n");
-    let event_text = without_comments.as_str();
-
-    // Handle empty events (ping-like keepalives)
-    if event_text.trim().is_empty() {
-        return Ok(Some((parser("event: ping", "{}"), rest)));
+    let lines: Vec<&str> = event_text.lines().filter(|line| !line.starts_with(':')).collect();
+    if lines.iter().all(|line| line.trim().is_empty()) {
+        // An event of comments alone is a keepalive of the connection, not of the API.
+        let commented = event_text.lines().any(|line| line.starts_with(':'));
+        return (!commented).then(|| parser("event: ping", "{}"));
     }
 
-    // Parse event type and data with better error handling
-    let Some((event_type, _event_data)) = event_text.split_once('\n') else {
-        return Ok(Some((
-            Err(Error::serialization(
-                "Malformed SSE event: missing newline separator in event".to_string(),
-                None,
-            )),
-            rest,
+    let [event_type, data @ ..] = lines.as_slice() else { return None };
+    if data.is_empty() {
+        return Some(Err(Error::serialization(
+            "Malformed SSE event: missing newline separator in event".to_string(),
+            None,
         )));
-    };
+    }
 
     // Handle multiple data lines (SSE spec allows this)
-    let data_lines: Vec<&str> = event_text
-        .lines()
-        .skip(1)
-        .filter_map(|line| line.strip_prefix("data:"))
-        .map(str::trim)
-        .collect();
+    let data_lines: Vec<&str> =
+        data.iter().filter_map(|line| line.strip_prefix("data:")).map(str::trim).collect();
 
     if data_lines.is_empty() {
-        return Ok(Some((
-            Err(Error::serialization("Malformed SSE event: missing data lines".to_string(), None)),
-            rest,
+        return Some(Err(Error::serialization(
+            "Malformed SSE event: missing data lines".to_string(),
+            None,
         )));
     }
 
@@ -335,7 +349,7 @@ where
         _ => event_type.to_string(),
     };
 
-    Ok(Some((parser(&event_type, &event_data), rest)))
+    Some(parser(&event_type, &event_data))
 }
 
 fn parse_standard_event(event_type: &str, event_data: &str) -> Result<MessageStreamEvent> {
@@ -639,7 +653,7 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
         let stream = Box::pin(stream::once(async { Ok(Bytes::from_static(data.as_bytes())) }));
 
         let events: Vec<_> =
-            Box::pin(process_json_sse::<_, serde_json::Value>(stream, None)).collect().await;
+            Box::pin(process_json_sse::<_, serde_json::Value>(stream, limits())).collect().await;
 
         assert_eq!(
             events.into_iter().collect::<Result<Vec<_>>>().unwrap(),
@@ -657,8 +671,7 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     async fn stalled_server_times_out_and_ends_the_stream() {
         let stream = Box::pin(stream::pending::<std::result::Result<Bytes, reqwest::Error>>());
 
-        let mut sse_stream =
-            Box::pin(process_sse_with(stream, parse_standard_event, Duration::from_millis(50)));
+        let mut sse_stream = Box::pin(process_sse_with(stream, parse_standard_event, impatient()));
 
         let error = sse_stream.next().await.unwrap().unwrap_err();
         assert!(error.is_timeout(), "expected a timeout error, got {error:?}");
@@ -672,8 +685,7 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             Ok(Bytes::from_static(b"event: ping\ndata: {}\n\n")),
         ]));
 
-        let mut sse_stream =
-            Box::pin(process_sse_with(stream, parse_standard_event, Duration::from_millis(50)));
+        let mut sse_stream = Box::pin(process_sse_with(stream, parse_standard_event, impatient()));
 
         assert!(matches!(sse_stream.next().await, Some(Ok(MessageStreamEvent::Ping))));
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -684,7 +696,7 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     #[tokio::test]
     async fn handle_buffer_size_limit() {
         // Create multiple chunks that will exceed buffer limit when combined
-        let chunk_size = MAX_BUFFER_SIZE / 2;
+        let chunk_size = DEFAULT_MAX_EVENT_BYTES / 2;
         let chunk1 = "a".repeat(chunk_size);
         let chunk2 = "b".repeat(chunk_size + 1000); // This will push over the limit
 
@@ -702,7 +714,7 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     #[tokio::test]
     async fn handle_event_size_limit() {
         // Create an event that exceeds the single event size limit
-        let large_event_data = "b".repeat(MAX_EVENT_SIZE + 100);
+        let large_event_data = "b".repeat(DEFAULT_MAX_EVENT_BYTES + 100);
         let data = format!("event: ping\ndata: {large_event_data}\n\n");
 
         let stream = Box::pin(stream::once(async move { Ok(Bytes::from(data)) }));
@@ -790,5 +802,101 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             }
             other => panic!("Expected StreamError variant, got {other:?}"),
         }
+    }
+
+    fn limits() -> SseLimits {
+        SseLimits::new(None, DEFAULT_MAX_EVENT_BYTES)
+    }
+
+    fn impatient() -> SseLimits {
+        SseLimits { idle: Duration::from_millis(50), ..limits() }
+    }
+
+    /// A `web_fetch` result arrives in one `content_block_start`, whatever the page's length.
+    #[tokio::test]
+    async fn a_server_tool_result_of_a_megabyte_is_one_event() {
+        let page = "long page. ".repeat(100_000);
+        let block = serde_json::json!({
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "web_fetch_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": {
+                    "type": "web_fetch_result",
+                    "url": "https://example.com/long",
+                    "retrieved_at": "2026-12-22T00:00:00Z",
+                    "content": {
+                        "type": "document",
+                        "source": { "type": "text", "media_type": "text/plain", "data": page },
+                    },
+                },
+            },
+        });
+        let body = format!(
+            "event: content_block_start\ndata: {block}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+        );
+        let chunks: Vec<_> = body
+            .as_bytes()
+            .chunks(16 * 1024)
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+            .collect();
+
+        let events: Vec<_> = process_sse(stream::iter(chunks)).collect().await;
+        let events = events.into_iter().collect::<Result<Vec<_>>>().unwrap();
+        let [MessageStreamEvent::ContentBlockStart(start), MessageStreamEvent::MessageStop(_)] =
+            events.as_slice()
+        else {
+            panic!("the result and the end of the message, got {} events", events.len());
+        };
+        assert!(serde_json::to_string(start).unwrap().contains(&page));
+    }
+
+    #[tokio::test]
+    async fn the_event_limit_is_the_clients() {
+        let limits = SseLimits { event_bytes: 64, ..limits() };
+        let read = |body: String| async move {
+            process_sse_with(
+                stream::iter(vec![Ok(Bytes::from(body))]),
+                parse_standard_event,
+                limits,
+            )
+            .collect::<Vec<_>>()
+            .await
+        };
+
+        let long = "x".repeat(65);
+        let complete =
+            read(format!("event: ping\ndata: {long}\n\nevent: ping\ndata: {{}}\n\n")).await;
+        assert!(complete[0].as_ref().unwrap_err().to_string().contains("event size"));
+        assert!(matches!(complete[1], Ok(MessageStreamEvent::Ping)), "the next event is read");
+
+        let endless = read(format!("event: ping\ndata: {long}")).await;
+        assert_eq!(endless.len(), 1, "nothing is read after the bound");
+        assert!(endless[0].as_ref().unwrap_err().to_string().contains("buffer size exceeded"));
+    }
+
+    /// Each byte is searched once and an event is read in place, so a long event in many
+    /// chunks, or many events in one chunk, costs time in proportion to its bytes.
+    #[test]
+    fn the_buffer_neither_searches_nor_moves_a_byte_per_event() {
+        let mut buffer = EventBuffer::default();
+        for chunk in ["event: ping\nda", "ta: ", "{}\n"] {
+            buffer.push_str(chunk);
+            assert_eq!(buffer.next_event(), None);
+        }
+        assert_eq!(buffer.searched, buffer.text.len() - 1, "only the open line end is left");
+        buffer.push_str("\nsecond\n\nthird\n\nfour");
+        let received = buffer.text.len();
+        assert_eq!(buffer.next_event(), Some("event: ping\ndata: {}"));
+        assert_eq!(buffer.next_event(), Some("second"));
+        assert_eq!(buffer.next_event(), Some("third"));
+        assert_eq!(buffer.next_event(), None);
+        assert_eq!(buffer.text.len(), received, "reading an event moves nothing");
+        assert_eq!(buffer.unread(), "four".len());
+
+        buffer.push_str("th\n\n");
+        assert_eq!(buffer.text, "fourth\n\n", "read events are dropped with the next chunk");
+        assert_eq!(buffer.next_event(), Some("fourth"));
     }
 }

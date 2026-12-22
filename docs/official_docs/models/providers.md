@@ -773,6 +773,7 @@ async fn main() -> anyhow::Result<()> {
 | Task budget | None, except at `Effort::XHigh` and `Effort::Max`, where the client sends half of `max_tokens` as `output_config.task_budget` (beta `task-budgets-2026-03-13`) on Opus 4.7 and later Opus models, Sonnet 5.5, Haiku 5.5, and Fable and Mythos 5 | `AnthropicConfig::with_task_budget`, `without_automatic_task_budget` |
 | Request timeout | 10 minutes for a whole non-streaming request, such as an agent called through `AgentTool`, and for the response headers of a stream; connecting is capped at 60 seconds | `AnthropicConfig::with_request_timeout` |
 | Streamed body | Fails after 10 minutes without data, so a model that thinks before it answers is not cut off | `AnthropicClient::with_timeouts` |
+| Largest stream event | 8 MiB: a server tool's result, such as a fetched page, arrives whole in one event. A larger one fails the turn | `AnthropicClient::with_max_stream_event_bytes` |
 
 Thinking counts toward `max_tokens`, and Claude 5 models think on every turn, so a small cap
 ends turns with `max_tokens` before the answer.
@@ -2021,6 +2022,13 @@ state is not written, and no tool from the turn runs.
   `UNEXPECTED_TOOL_CALL`, or `malformed_tool_use` with `FinishReason::MalformedToolCall`. A chat
   `refusal` or a Responses `refusal` content part is the response's text and finishes with
   `FinishReason::Refusal`.
+- **Bedrock** streams requests that declare tools as it streams any other: text and thinking
+  arrive as partial deltas, and the tool calls arrive once, complete, with the finish reason. A
+  stream that ends without a stop reason fails with `model.bedrock.incomplete_stream`, and an
+  exception event with `model.bedrock.api_error` in the category of the table under
+  [Bedrock errors](#bedrock-errors). Some models take tools only when the reply is not streamed;
+  the first refusal makes the client send that request, and later ones with tools, without
+  streaming.
 - **Bedrock stop reasons**: `malformed_tool_use` finishes with `FinishReason::MalformedToolCall`,
   `model_context_window_exceeded` with `FinishReason::MaxTokens`, `content_filtered` and
   `guardrail_intervened` with `FinishReason::Safety`, and `malformed_model_output` with
@@ -2076,6 +2084,28 @@ async fn stream_text(client: &GroqClient, request: LlmRequest) -> Result<String,
     Ok(text)
 }
 ```
+
+### Bedrock errors
+
+`BedrockClient` reports a failure under `model.bedrock.api_error`, with the AWS exception and its
+message, the HTTP status, and any `x-amz-retry-after` or `retry-after` delay. The category
+decides whether the client retries and whether `FallbackLlm` moves to the next model:
+
+| AWS exception | Category | Retried |
+|---------------|----------|---------|
+| `ThrottlingException` | `RateLimited` | Yes |
+| `ServiceUnavailableException`, `InternalServerException`, `ModelNotReadyException`, `ModelErrorException`, `ModelStreamErrorException` | `Unavailable` | Yes |
+| `ModelTimeoutException` | `Timeout` | Yes |
+| `ServiceQuotaExceededException` | `ResourceExhausted` | No |
+| `ValidationException` | `InvalidInput` | No |
+| `AccessDeniedException` | `Forbidden` | No |
+| `ResourceNotFoundException` | `NotFound` | No |
+| A missing, malformed or expired credential, such as `ExpiredTokenException` | `Unauthorized` | No |
+
+A connection that fails is `Unavailable` under `model.bedrock.request`. Retries follow
+`BedrockClient::with_retry_config`; the AWS SDK's own retries are off while they are on, so the
+attempts do not multiply. A client passed to `BedrockClient::from_client` keeps the SDK's retries
+until `with_retry_config` sets a policy with retries.
 
 ### Timeouts
 

@@ -30,6 +30,9 @@ pub trait EmbeddingProvider: Send + Sync {
     /// The default implementation calls [`embed`](EmbeddingProvider::embed)
     /// sequentially for each input. Override this method if the backend
     /// supports native batch embedding for better throughput.
+    ///
+    /// `texts` can be every chunk of a long document, so an implementation splits it by the
+    /// limits of its backend and returns one vector per text, in the order of `texts`.
     async fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         let mut results = Vec::with_capacity(texts.len());
         for text in texts {
