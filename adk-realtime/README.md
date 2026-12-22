@@ -32,7 +32,7 @@ runner.
   verified webhooks, accept, reject, transfer and hang up over OpenAI Realtime SIP, inbound and
   outbound calls over LiveKit SIP for any realtime provider, and governed `transfer_call`, `end_call`, `send_dtmf` and `place_call` tools; a kill-switch
   freeze hangs up the call
-- **Video avatars** — HeyGen and D-ID providers (`heygen-avatar`, `did-avatar`)
+- **Video avatars** — the `AvatarProvider` trait and a D-ID provider (`video-avatar`, `did-avatar`)
 - **Opt-in dependencies** — no provider or transport is compiled by default
 
 ## Architecture
@@ -495,8 +495,8 @@ provider's reason.
 | `openai-sip` | OpenAI Realtime SIP: webhook verification, accept, reject, refer, hang up, and a session attached to a call (implies `openai`, `telephony`) | an OpenAI SIP trunk |
 | `livekit-sip` | LiveKit SIP over the server API: trunks, dispatch rules, `participant_joined` webhooks, outbound calls, transfer, hang up (implies `telephony`; no WebRTC stack) | a LiveKit server with SIP |
 | `video-avatar` | Avatar configuration and the `AvatarProvider` trait | |
-| `heygen-avatar` | HeyGen LiveAvatar provider (implies `video-avatar`, `livekit`) | |
-| `did-avatar` | D-ID Realtime Agents provider (implies `video-avatar`) | |
+| `heygen-avatar` | HeyGen's streaming avatar. HeyGen has retired its API, so the provider refuses every session; its successor, [LiveAvatar](https://docs.liveavatar.com/docs/interactive-avatar-migration-guide), is not implemented (implies `video-avatar`, `livekit`) | |
+| `did-avatar` | D-ID Realtime Agents provider: the avatar answers with D-ID's own model and voice and never speaks the agent's words (implies `video-avatar`) | |
 | `integration` | `IntegratedRealtimeRunner`: sessions, memory, and plugins around `RealtimeRunner` | |
 | `guardrails` | Output guardrails on the model's text and transcripts (`adk-guardrail`) | |
 | `scripted` | `ScriptedRealtimeModel`: a provider-free model that answers each client action from a script, for tests | |
