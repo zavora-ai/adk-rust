@@ -342,9 +342,9 @@ async fn a_payment_whose_caller_gave_up_is_uncertain_at_once() {
 
     bank.answer(Answer::Settle);
     for (key, category) in [
-        ("call-1", SpendCategory::Other),
         ("call-2", SpendCategory::Other),
         ("call-3", SpendCategory::Advertising),
+        ("call-1", SpendCategory::Other),
     ] {
         let again = f.wallet.pay(small(key, category), &caller).await;
         assert_eq!(bank.calls(), 1, "the same payment was made twice, asked with {key}");
@@ -646,7 +646,7 @@ impl WalletProvider for Treasury {
 /// provider refuses the void or the process stops before it.
 #[tokio::test]
 async fn a_debit_that_is_not_returned_stays_on_record() {
-    for refund in [Refund::Refuse, Refund::Hang] {
+    for refund in [Refund::Hang, Refund::Refuse] {
         let (f, bank) = wallet(RailFunding::Wallet, false);
         let treasury =
             Treasury { funds: f.provider.clone(), refund: Arc::new(Mutex::new(Refund::Return)) };
@@ -780,7 +780,10 @@ async fn a_settled_payment_the_store_did_not_record_is_spent_once() {
 #[tokio::test]
 async fn a_reissued_cart_waits_for_the_owner() {
     let (f, bank) = wallet(RailFunding::Wallet, false);
-    let cart = |key: &str, cart: &str| rent(key).with_rail_data(json!({ "cart": cart }));
+    let cart = |key: &str, cart: &str| {
+        PaymentRequest::new(key, SpendCategory::Other, Payee::new("shop"), 300, "USD")
+            .with_rail_data(json!({ "cart": cart }))
+    };
     bank.answer(Answer::TimeOut);
     f.wallet.pay(cart("r-1", "cart-1"), &finance()).await.unwrap_err();
     let first = f.wallet.uncertain().await.unwrap()[0].id.clone();
