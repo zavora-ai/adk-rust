@@ -38,8 +38,10 @@ adk-surface = { version = "3.1.0", features = ["web"] }
 
 A card shows as soon as its request is stored, before the run that holds the call has recorded
 it in the session. When that run is not a durable one, `LocalSource` resumes a call answered in
-between once the session holds it, which is after the calls beside it have finished; messages
-sent meanwhile stay queued behind the resumed turn.
+between once the session holds it, which is after the calls beside it have finished. Calls
+answered meanwhile are resumed in the same turn, and messages sent meanwhile stay queued behind
+it. Stopping the turn, **Stop all** and deleting the session each end the wait, and no turn
+starts.
 
 Both sources read decisions one session at a time where a surface shows one session
 (`InboxQuery::with_session_id`, `GET /api/approvals?session=`; spec 3.3 §10 C1), and
