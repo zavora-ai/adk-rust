@@ -20,7 +20,7 @@ use tokio::sync::Notify;
 
 use crate::error::Result;
 use crate::origin::Caller;
-use crate::source::{AgentState, AlwaysAllowOffer, RuleCommit, Source, SpendToday};
+use crate::source::{AgentState, AlwaysAllowOffer, RuleCommit, Source, SpendToday, Steering};
 
 /// The voice conversations open in this process, by user and session: where a decision on
 /// one of their held calls is sent (spec 3.3 §5.6).
@@ -257,6 +257,14 @@ impl Source for VoiceSource {
         self.inner.start_turn(caller, session, text).await
     }
 
+    async fn stop_turn(&self, caller: &Caller, session: &str) -> Result<bool> {
+        self.inner.stop_turn(caller, session).await
+    }
+
+    async fn steer(&self, caller: &Caller, session: &str, text: &str) -> Result<Option<Steering>> {
+        self.inner.steer(caller, session, text).await
+    }
+
     async fn request_call(
         &self,
         caller: &Caller,
@@ -315,6 +323,7 @@ mod tests {
     use super::*;
     use crate::error::SurfaceError;
     use crate::origin::{Origin, SurfaceKind};
+    use crate::source::Steered;
 
     /// A source that records which sessions it was asked to resume.
     #[derive(Default)]
@@ -359,6 +368,20 @@ mod tests {
             Ok(())
         }
 
+        async fn stop_turn(&self, _caller: &Caller, session: &str) -> Result<bool> {
+            Ok(session == "typed")
+        }
+
+        async fn steer(
+            &self,
+            _caller: &Caller,
+            _session: &str,
+            text: &str,
+        ) -> Result<Option<Steering>> {
+            let event_id = text.to_string();
+            Ok(Some(Box::pin(async move { Ok(Steered::Delivered { event_id }) })))
+        }
+
         /// Rates `pay_invoice` as a mounted driver's `financial` tool.
         fn rates_high(&self, request: &ApprovalRequest) -> bool {
             request.tool_name == "pay_invoice"
@@ -397,6 +420,18 @@ mod tests {
         assert!(source.rates_high(&pay) && source.moves_money(&pay));
         let list = decided("typed");
         assert!(!source.rates_high(&list) && !source.moves_money(&list));
+    }
+
+    /// Stopping a turn and a message for a running turn work with voice on as without it.
+    #[tokio::test]
+    async fn the_wrapped_source_stops_and_steers_its_turns() {
+        let source = VoiceSource::new(Arc::new(Recording::default()));
+        let ana = Caller::human("ana", SurfaceKind::Web, Origin::Pointer);
+        assert!(source.stop_turn(&ana, "typed").await.unwrap());
+        assert!(!source.stop_turn(&ana, "idle").await.unwrap());
+        let steering = source.steer(&ana, "typed", "use metric units").await.unwrap();
+        let steered = steering.expect("the turn takes the message").await.unwrap();
+        assert_eq!(steered, Steered::Delivered { event_id: "use metric units".into() });
     }
 
     /// A decision on a live voice conversation's call wakes that conversation, never the
