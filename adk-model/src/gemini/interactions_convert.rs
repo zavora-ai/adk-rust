@@ -43,6 +43,7 @@ use serde_json::Value;
 
 use super::interactions_held::{Held, transcript, unsent};
 use super::interactions_target::InteractionTarget;
+use crate::tool_args::{streamed_tool_arguments, tool_call_arguments};
 
 /// The declaration key that marks a built-in (server-side) Gemini tool.
 ///
