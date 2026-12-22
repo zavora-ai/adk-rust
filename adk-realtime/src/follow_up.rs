@@ -139,7 +139,7 @@ impl FollowUp {
     }
 
     /// The active response is over.
-    pub(crate) fn response_done(&mut self) {
+    fn response_done(&mut self) {
         self.active = false;
         if std::mem::take(&mut self.awaiting) {
             self.requested.clear();
@@ -189,16 +189,25 @@ impl FollowUp {
     /// Whether the turn is over: nothing runs, nothing is owed, and no response is active or
     /// about to begin.
     pub(crate) fn is_settled(&self) -> bool {
-        self.running == 0
-            && self.sending == 0
-            && self.owed.is_empty()
-            && !self.active
-            && self.answer_due.is_none_or(|due| Instant::now() >= due)
+        self.is_quiet() && self.answer_due.is_none_or(|due| Instant::now() >= due)
     }
 
-    /// Until when an answer the provider does not announce may still begin.
+    fn is_quiet(&self) -> bool {
+        self.running == 0
+            && self.sending == 0
+            && (self.owed.is_empty() || self.covered)
+            && !self.active
+    }
+
+    /// Until when an answer the provider does not announce may still begin, when that is all
+    /// the turn waits for.
     pub(crate) fn answer_due(&self) -> Option<Instant> {
-        self.answer_due
+        self.answer_due.filter(|_| self.is_quiet())
+    }
+
+    /// No answer began in time, so none is expected.
+    pub(crate) fn answer_overdue(&mut self) {
+        self.answer_due = None;
     }
 
     /// Another session of the same provider took over, which knows nothing of this one's calls.
@@ -461,6 +470,7 @@ mod tests {
             assert!(!state.is_settled(), "the answer is still to come");
             state.observe(&spoke());
             state.observe(&done());
+            assert!(state.is_settled(), "spoken: {spoken}");
             // A provider this crate does not know may need the request.
             assert!(state.take_request());
             assert!(state.is_settled(), "spoken: {spoken}");

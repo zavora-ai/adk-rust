@@ -387,6 +387,9 @@
 # The OpenAI realtime session and its WebSocket transport: compiled by the nightly `full`
 # build but never tested anywhere else.
 1 adk-realtime openai
+# OpenAI over WebRTC: the peer connection, data channel and audio tracks against a local peer.
+# Builds libopus with cmake, which the runner image has.
+1 adk-realtime openai-webrtc
 # GPT-Live: the session against a local mock socket, the append guard, delegation and metering.
 1 adk-realtime openai-live
 # Muse Realtime Voice: recorded sessions of both delegation types replayed against a local

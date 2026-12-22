@@ -57,7 +57,7 @@ pub trait OpenAITransportLink: Send + Sync {
             "type": "session.update",
             "session": update_json
         });
-        // The payload holds the instructions, which can be private, so it is not logged.
+        // Without the payload: it holds the instructions, which can be private.
         tracing::debug!("sending session.update to OpenAI");
         self.send_raw(&event).await
     }
@@ -511,5 +511,45 @@ mod tests {
         assert_eq!(content.len(), 2);
         assert_eq!(content[0]["text"], "First");
         assert_eq!(content[1]["text"], "Last");
+    }
+
+    /// The instructions of a session can be private, so configuring one never logs them.
+    #[tokio::test]
+    async fn configuring_a_session_does_not_log_its_instructions() {
+        #[derive(Clone, Default)]
+        struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct Link;
+        #[async_trait]
+        impl OpenAITransportLink for Link {
+            async fn send_raw(&self, payload: &Value) -> Result<()> {
+                assert_eq!(payload["session"]["instructions"], "The vault code is 4711.");
+                Ok(())
+            }
+        }
+
+        let logs = Captured::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        {
+            let _capturing = tracing::subscriber::set_default(subscriber);
+            let config = crate::config::RealtimeConfig::default()
+                .with_instruction("The vault code is 4711.");
+            Link.configure_session(config).await.unwrap();
+        }
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("session.update"), "{logged}");
+        assert!(!logged.contains("4711"), "{logged}");
     }
 }

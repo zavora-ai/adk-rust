@@ -161,6 +161,7 @@ impl RealtimeModel for ExchangeModel {
 struct Heard {
     texts: Mutex<Vec<String>>,
     text: Notify,
+    turn: Notify,
     disconnects: Mutex<usize>,
 }
 
@@ -169,6 +170,10 @@ impl EventHandler for Heard {
     async fn on_text(&self, text: &str, _item_id: &str) -> RtResult<()> {
         self.texts.lock().push(text.to_string());
         self.text.notify_one();
+        Ok(())
+    }
+    async fn on_response_done(&self) -> RtResult<()> {
+        self.turn.notify_one();
         Ok(())
     }
     async fn on_disconnect(&self) -> RtResult<()> {
@@ -239,6 +244,18 @@ fn done() -> ServerEvent {
     ServerEvent::ResponseDone { event_id: "evt".to_string(), response: json!({}) }
 }
 
+fn called() -> ServerEvent {
+    ServerEvent::FunctionCallDone {
+        event_id: "evt".to_string(),
+        response_id: "r".to_string(),
+        item_id: "i".to_string(),
+        output_index: 0,
+        call_id: "c1".to_string(),
+        name: "slow".to_string(),
+        arguments: "{}".to_string(),
+    }
+}
+
 async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
     tokio::time::timeout(STALL, future).await.unwrap_or_else(|_| panic!("stalled: {what}"))
 }
@@ -259,7 +276,8 @@ async fn the_loop_waits_for_the_new_session() {
     .await;
     let running = run(&call.runner);
     first.emit(text("one"));
-    within("the first session", call.heard.text.notified()).await;
+    first.emit(done());
+    within("the end of the turn", call.heard.turn.notified()).await;
 
     let update = tokio::spawn({
         let runner = call.runner.clone();
@@ -386,15 +404,7 @@ async fn a_swap_waits_for_the_tools_of_the_old_session() {
     let call =
         connected(vec![Attempt::Connects(first.clone()), Attempt::Connects(second.clone())]).await;
     let running = run(&call.runner);
-    first.emit(ServerEvent::FunctionCallDone {
-        event_id: "evt".to_string(),
-        response_id: "r".to_string(),
-        item_id: "i".to_string(),
-        output_index: 0,
-        call_id: "c1".to_string(),
-        name: "slow".to_string(),
-        arguments: "{}".to_string(),
-    });
+    first.emit(called());
     first.emit(done());
     first.emit(text("one"));
     within("the tool", call.started.notified()).await;
@@ -417,4 +427,79 @@ async fn a_swap_waits_for_the_tools_of_the_old_session() {
     assert!(second.outputs.lock().is_empty());
     second.hang_up();
     within("the end", running).await.unwrap().unwrap();
+}
+
+/// Gemini Live ends the turn before a non-blocking tool answers, and may give its result no
+/// answer. An update waits a few seconds for one, and then no longer.
+#[tokio::test(start_paused = true)]
+async fn an_update_does_not_wait_for_an_answer_that_never_comes() {
+    for during_the_tool in [true, false] {
+        let (first, second) = (Line::new(), Line::new());
+        let call =
+            connected(vec![Attempt::Connects(first.clone()), Attempt::Connects(second.clone())])
+                .await;
+        let running = run(&call.runner);
+        first.emit(called());
+        first.emit(done());
+        within("the tool", call.started.notified()).await;
+        if during_the_tool {
+            call.runner.update_session(persona("a pirate")).await.unwrap();
+        }
+        call.release.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(*first.outputs.lock(), ["c1"]);
+        if !during_the_tool {
+            call.runner.update_session(persona("a pirate")).await.unwrap();
+        }
+        assert!(first.is_open(), "an answer may still begin");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!first.is_open(), "during the tool: {during_the_tool}");
+        assert_eq!(call.exchange.configs.lock()[1].instruction.as_deref(), Some("a pirate"));
+        second.hang_up();
+        within("the end", running).await.unwrap().unwrap();
+    }
+}
+
+/// The answer to such a result is heard to its end before the session is swapped.
+#[tokio::test(start_paused = true)]
+async fn an_update_waits_for_an_answer_that_begins() {
+    let (first, second) = (Line::new(), Line::new());
+    let call =
+        connected(vec![Attempt::Connects(first.clone()), Attempt::Connects(second.clone())]).await;
+    let running = run(&call.runner);
+    first.emit(called());
+    first.emit(done());
+    within("the tool", call.started.notified()).await;
+    call.runner.update_session(persona("a pirate")).await.unwrap();
+    call.release.notify_one();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    first.emit(text("the answer"));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(first.is_open(), "the model is speaking");
+    first.emit(done());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!first.is_open());
+    second.hang_up();
+    within("the end", running).await.unwrap().unwrap();
+}
+
+/// A caller that pulls events and runs the tool itself has its update applied when the turn
+/// ends.
+#[tokio::test]
+async fn an_update_during_a_pulled_tool_turn_is_applied_when_it_ends() {
+    let (first, second) = (Line::new(), Line::new());
+    let call =
+        connected(vec![Attempt::Connects(first.clone()), Attempt::Connects(second.clone())]).await;
+    first.emit(called());
+    within("the call", call.runner.next_event()).await.unwrap().unwrap();
+    call.runner.update_session(persona("a pirate")).await.unwrap();
+    call.runner.send_tool_result("c1", json!({})).await.unwrap();
+    assert!(first.is_open(), "the answer is still to come");
+    first.emit(text("the answer"));
+    first.emit(done());
+    for _ in 0..2 {
+        within("the answer", call.runner.next_event()).await.unwrap().unwrap();
+    }
+    assert!(!first.is_open());
+    assert!(second.is_open());
 }

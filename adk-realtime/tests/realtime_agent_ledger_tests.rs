@@ -29,7 +29,15 @@ const SESSION: &str = "s1";
 /// A non-idempotent tool that counts its executions and, when `hangs`, never returns.
 struct Refund {
     executions: Arc<AtomicUsize>,
-    hangs: bool,
+    then: Then,
+}
+
+/// What a refund does once it has begun.
+#[derive(Clone, Copy)]
+enum Then {
+    Answers,
+    Hangs,
+    Panics,
 }
 
 #[async_trait]
@@ -45,10 +53,11 @@ impl Tool for Refund {
     }
     async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> adk_core::Result<Value> {
         self.executions.fetch_add(1, Ordering::SeqCst);
-        if self.hangs {
-            std::future::pending::<()>().await;
+        match self.then {
+            Then::Answers => Ok(json!({ "refunded": true })),
+            Then::Hangs => std::future::pending().await,
+            Then::Panics => panic!("the refund panicked"),
         }
-        Ok(json!({ "refunded": true }))
     }
 }
 
@@ -120,7 +129,7 @@ async fn a_repeated_non_idempotent_call_runs_once() {
 
     let events = run(
         script,
-        Refund { executions: executions.clone(), hangs: false },
+        Refund { executions: executions.clone(), then: Then::Answers },
         Duration::from_secs(5),
         Some(ledger.clone() as Arc<dyn ActionLedger>),
         None,
@@ -143,29 +152,30 @@ async fn a_repeated_non_idempotent_call_runs_once() {
     assert!(matches!(record.outcome, Some(ActionOutcome::Succeeded { .. })), "{record:?}");
 }
 
-/// A non-idempotent call that times out may have taken effect: its record stays begun, it is
-/// answered as an unknown outcome, and a redelivery of it does not run again.
+/// A non-idempotent call that times out or panics may have taken effect: its record stays
+/// begun, it is answered as an unknown outcome, and a redelivery of it does not run again.
 #[tokio::test]
-async fn a_timed_out_call_is_not_run_again() {
-    let executions = Arc::new(AtomicUsize::new(0));
-    let ledger = Arc::new(InMemoryActionLedger::new());
-    let mut script = scripted::calls("c1", "refund", json!({}));
-    script.extend(scripted::calls("c1", "refund", json!({})));
+async fn a_call_that_ends_without_an_answer_is_not_run_again() {
+    for then in [Then::Hangs, Then::Panics] {
+        let executions = Arc::new(AtomicUsize::new(0));
+        let ledger = Arc::new(InMemoryActionLedger::new());
+        let mut script = scripted::calls("c1", "refund", json!({}));
+        script.extend(scripted::calls("c1", "refund", json!({})));
 
-    let events = run(
-        script,
-        Refund { executions: executions.clone(), hangs: true },
-        Duration::from_millis(50),
-        Some(ledger.clone() as Arc<dyn ActionLedger>),
-        None,
-    )
-    .await;
+        let events = run(
+            script,
+            Refund { executions: executions.clone(), then },
+            Duration::from_millis(50),
+            Some(ledger.clone() as Arc<dyn ActionLedger>),
+            None,
+        )
+        .await;
 
-    assert_eq!(executions.load(Ordering::SeqCst), 1);
-    let responses = tool_responses(&events);
-    assert_eq!(responses.len(), 2, "{responses:?}");
-    assert!(adk_core::is_outcome_unknown(&responses[0]), "{responses:?}");
-    assert!(adk_core::is_outcome_unknown(&responses[1]), "{responses:?}");
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+        let responses = tool_responses(&events);
+        assert_eq!(responses.len(), 2, "{responses:?}");
+        assert!(responses.iter().all(adk_core::is_outcome_unknown), "{responses:?}");
+    }
 }
 
 /// The run's tool-call budget bounds a voice agent: the call past it is answered as not run
@@ -178,7 +188,7 @@ async fn the_run_budget_bounds_voice_tool_calls() {
 
     let events = run(
         script,
-        Refund { executions: executions.clone(), hangs: false },
+        Refund { executions: executions.clone(), then: Then::Answers },
         Duration::from_secs(5),
         None,
         Some(RunBudget::new().max_tool_calls(1)),

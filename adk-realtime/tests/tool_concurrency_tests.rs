@@ -1,19 +1,21 @@
-//! A running tool never holds back audio, transcripts or an interruption on any runner, and
-//! parallel tool results are answered by one response.
+//! A running tool never holds back audio, transcripts or an interruption on any runner, only
+//! tools that allow it overlap, and parallel tool results are answered by one response. A tool
+//! that panics is answered with an error, and one that runs when the session fails is finished
+//! and recorded.
 //!
 //! The provider here follows OpenAI's rule that a conversation has one active response: it
 //! refuses a second `response.create` with `conversation_already_has_active_response`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use adk_core::{Content, Event, Part, Tool, ToolContext};
+use adk_core::{BatchGroup, Content, Event, Part, RunConfig, Tool, ToolContext};
 use adk_realtime::audio::{AudioChunk, AudioFormat};
 use adk_realtime::config::ToolDefinition;
 use adk_realtime::events::{ClientEvent, ErrorInfo, ToolCall, ToolResponse};
-use adk_realtime::runner::{EventHandler, ToolHandler};
+use adk_realtime::runner::{EventHandler, RunnerConfig, ToolHandler};
 use adk_realtime::session::{BoxedSession, ContextMutationOutcome};
 use adk_realtime::{
     RealtimeAgent, RealtimeConfig, RealtimeModel, RealtimeRunner, RealtimeSession,
@@ -25,7 +27,7 @@ use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Barrier, Notify, mpsc};
 
 /// How long a test waits before it reports a stall.
 const STALL: Duration = Duration::from_secs(5);
@@ -224,6 +226,18 @@ fn refused() -> ServerEvent {
     }
 }
 
+fn provider_error() -> ServerEvent {
+    ServerEvent::Error {
+        event_id: "evt".to_string(),
+        error: ErrorInfo {
+            error_type: "server_error".to_string(),
+            code: Some("server_error".to_string()),
+            message: "try again".to_string(),
+            param: None,
+        },
+    }
+}
+
 fn call(call_id: &str, name: &str) -> ServerEvent {
     ServerEvent::FunctionCallDone {
         event_id: "evt".to_string(),
@@ -266,9 +280,11 @@ fn speech_stopped() -> ServerEvent {
     ServerEvent::SpeechStopped { event_id: "evt".to_string(), audio_end_ms: 900 }
 }
 
-/// A tool that starts, waits until it is released, and answers with its own name.
+/// A tool that starts, waits until it is released, and answers with its own name. It declares
+/// nothing about running beside others.
 struct GatedTool {
     name: &'static str,
+    overlaps: bool,
     started: Arc<Notify>,
     release: Arc<Notify>,
     finished: Arc<Mutex<Vec<&'static str>>>,
@@ -276,7 +292,18 @@ struct GatedTool {
 
 impl GatedTool {
     fn new(name: &'static str) -> Self {
-        Self { name, started: Arc::default(), release: Arc::default(), finished: Arc::default() }
+        Self {
+            name,
+            overlaps: false,
+            started: Arc::default(),
+            release: Arc::default(),
+            finished: Arc::default(),
+        }
+    }
+
+    /// As [`new`](Self::new), and safe beside other tools.
+    fn beside_others(name: &'static str) -> Self {
+        Self { overlaps: true, ..Self::new(name) }
     }
 }
 
@@ -288,6 +315,12 @@ impl Tool for GatedTool {
     fn description(&self) -> &str {
         "waits to be released"
     }
+    fn is_read_only(&self) -> bool {
+        self.overlaps
+    }
+    fn is_concurrency_safe(&self) -> bool {
+        self.overlaps
+    }
     async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> adk_core::Result<Value> {
         self.started.notify_one();
         self.release.notified().await;
@@ -296,10 +329,14 @@ impl Tool for GatedTool {
     }
 }
 
+type AgentEvents = Pin<Box<dyn Stream<Item = adk_core::Result<Event>> + Send>>;
+
 /// Runs `agent` for one user turn and returns its events as a stream.
-async fn agent_events(
-    agent: RealtimeAgent,
-) -> Pin<Box<dyn Stream<Item = adk_core::Result<Event>> + Send>> {
+async fn agent_events(agent: RealtimeAgent) -> AgentEvents {
+    agent_events_with(agent, RunConfig::default()).await
+}
+
+async fn agent_events_with(agent: RealtimeAgent, config: RunConfig) -> AgentEvents {
     let sessions = Arc::new(InMemorySessionService::new());
     sessions
         .create(CreateRequest {
@@ -314,22 +351,30 @@ async fn agent_events(
         .app_name("voice")
         .agent(Arc::new(agent))
         .session_service(sessions as Arc<dyn SessionService>)
+        .run_config(config)
         .build()
         .unwrap();
     Box::pin(runner.run_str("ana", "s1", Content::new("user").with_text("go")).await.unwrap())
 }
 
-fn response_ids(event: &Event) -> Vec<String> {
+/// The answers `event` records, by call ID.
+fn answers(event: &Event) -> Vec<(String, Value)> {
     event
         .llm_response
         .content
         .iter()
         .flat_map(|content| &content.parts)
         .filter_map(|part| match part {
-            Part::FunctionResponse { id, .. } => id.clone(),
+            Part::FunctionResponse { id: Some(id), function_response, .. } => {
+                Some((id.clone(), function_response.response.clone()))
+            }
             _ => None,
         })
         .collect()
+}
+
+fn response_ids(event: &Event) -> Vec<String> {
+    answers(event).into_iter().map(|(call_id, _)| call_id).collect()
 }
 
 fn has_audio(event: &Event) -> bool {
@@ -387,7 +432,8 @@ async fn parallel_calls_on_the_agent_get_one_response() {
         vec![call("c1", "first"), call("c2", "second")],
         vec![said("Both are in.")],
     ]);
-    let (first, second) = (Arc::new(GatedTool::new("first")), Arc::new(GatedTool::new("second")));
+    let first = Arc::new(GatedTool::beside_others("first"));
+    let second = Arc::new(GatedTool::beside_others("second"));
     let agent = RealtimeAgent::builder("voice")
         .model(Arc::new(ProviderModel(provider.clone())))
         .tool(first.clone())
@@ -398,16 +444,19 @@ async fn parallel_calls_on_the_agent_get_one_response() {
     tokio::spawn({
         let (first, second) = (first.clone(), second.clone());
         async move {
-            second.started.notified().await;
+            // Both run at once, or this waits for good.
+            tokio::join!(first.started.notified(), second.started.notified());
             second.release.notify_one();
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            while second.finished.lock().is_empty() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
             first.release.notify_one();
         }
     });
 
     let events: Vec<_> = tokio::time::timeout(STALL, agent_events(agent).await.collect::<Vec<_>>())
         .await
-        .expect("the second call waited for the first");
+        .expect("the calls did not run at once");
     let errors: Vec<_> = events.iter().filter_map(|event| event.as_ref().err()).collect();
     assert!(errors.is_empty(), "{errors:?}");
 
@@ -681,6 +730,8 @@ async fn a_refused_request_is_repeated_after_the_active_response() {
 
     within("the run", run).await.unwrap().unwrap();
     assert_eq!(provider.wire(), ["output:c1", "response.create", "response.create"]);
+    let errors = driven.heard.errors.lock().clone();
+    assert!(errors.is_empty(), "the runner repeats the request by itself: {errors:?}");
 }
 
 /// The provider drops while a tool runs: the loop reports the disconnect, not a failed send.
@@ -704,48 +755,134 @@ async fn a_drop_during_a_tool_is_reported_as_a_disconnect() {
     assert_eq!(provider.wire(), Vec::<String>::new());
 }
 
-/// Counts how many of its calls run at once.
-#[derive(Clone, Default)]
+/// A tool that records which of its calls run at once.
+///
+/// The first calls wait for each other, so an overlap a test expects does not depend on how
+/// fast the machine is; without it the test stalls. After that each call stays for a moment,
+/// in which one that must not run beside it would show.
+#[derive(Clone)]
 struct Crowd {
-    /// Those running now, and the most there were.
-    running: Arc<Mutex<(usize, usize)>>,
+    name: &'static str,
+    read_only: bool,
+    concurrency_safe: bool,
+    batch: bool,
+    lane: Option<&'static str>,
+    /// How many calls wait for each other.
+    expected: usize,
+    meeting: Arc<Barrier>,
+    seen: Arc<Mutex<Seen>>,
+}
+
+#[derive(Default)]
+struct Seen {
+    running: Vec<String>,
+    /// The most calls that ran at once.
+    most: usize,
+    /// The calls in the order they started.
+    started: Vec<String>,
+    /// The calls that were started while they ran already.
+    repeated: HashSet<String>,
 }
 
 impl Crowd {
-    async fn call(&self) -> Value {
-        {
-            let mut running = self.running.lock();
-            running.0 += 1;
-            running.1 = running.1.max(running.0);
+    /// A tool that is safe beside others and whose calls run `expected` at once.
+    fn of(expected: usize) -> Self {
+        Self {
+            name: "crowd",
+            read_only: true,
+            concurrency_safe: true,
+            batch: false,
+            lane: None,
+            expected,
+            meeting: Arc::new(Barrier::new(expected)),
+            seen: Arc::default(),
+        }
+    }
+
+    async fn call(&self, call_id: &str) -> Value {
+        let arrived = {
+            let mut seen = self.seen.lock();
+            if seen.running.iter().any(|running| running == call_id) {
+                seen.repeated.insert(call_id.to_string());
+            }
+            seen.running.push(call_id.to_string());
+            seen.started.push(call_id.to_string());
+            seen.most = seen.most.max(seen.running.len());
+            seen.started.len()
+        };
+        if arrived <= self.expected {
+            self.meeting.wait().await;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
-        self.running.lock().0 -= 1;
+        let mut seen = self.seen.lock();
+        if let Some(index) = seen.running.iter().position(|running| running == call_id) {
+            seen.running.remove(index);
+        }
         json!({})
     }
 
-    fn most(&self) -> usize {
-        self.running.lock().1
+    /// Asserts that `calls` ran in this order, exactly as many at once as expected and none
+    /// beside itself.
+    fn assert_ran(&self, calls: &[&str]) {
+        let seen = self.seen.lock();
+        assert_eq!(seen.started, calls);
+        assert_eq!(seen.most, self.expected, "calls at once");
+        assert_eq!(seen.repeated, HashSet::new());
     }
 }
 
 #[async_trait]
 impl Tool for Crowd {
     fn name(&self) -> &str {
-        "crowd"
+        self.name
     }
     fn description(&self) -> &str {
         "counts itself"
     }
-    async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> adk_core::Result<Value> {
-        Ok(self.call().await)
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+    fn is_concurrency_safe(&self) -> bool {
+        self.concurrency_safe
+    }
+    fn batch_group(&self) -> Option<BatchGroup> {
+        self.batch.then(|| BatchGroup::new("desktop", "Not executed: an earlier action failed."))
+    }
+    fn resource_lane(&self) -> Option<&str> {
+        self.lane
+    }
+    async fn execute(&self, ctx: Arc<dyn ToolContext>, _args: Value) -> adk_core::Result<Value> {
+        Ok(self.call(ctx.function_call_id()).await)
     }
 }
 
 #[async_trait]
 impl ToolHandler for Crowd {
-    async fn execute(&self, _call: &ToolCall) -> RtResult<Value> {
-        Ok(self.call().await)
+    async fn execute(&self, call: &ToolCall) -> RtResult<Value> {
+        Ok(self.call(&call.call_id).await)
     }
+}
+
+/// The tools that may not run beside another call: one that declares nothing, one that only
+/// says it is read-only, one that only says it is safe, and one whose calls are a batch.
+fn tools_that_run_alone() -> [Crowd; 4] {
+    [
+        Crowd { read_only: false, concurrency_safe: false, ..Crowd::of(1) },
+        Crowd { concurrency_safe: false, ..Crowd::of(1) },
+        Crowd { read_only: false, ..Crowd::of(1) },
+        Crowd { batch: true, ..Crowd::of(1) },
+    ]
+}
+
+/// Two tools that may run beside each other but for the lane they share.
+fn tools_on_one_lane(lane: &'static str) -> [Crowd; 2] {
+    let first = Crowd { lane: Some(lane), ..Crowd::of(1) };
+    let second = Crowd { name: "other", ..first.clone() };
+    [first, second]
+}
+
+fn three_calls() -> [ServerEvent; 3] {
+    [call("c1", "crowd"), call("c2", "crowd"), call("c3", "crowd")]
 }
 
 /// One call delivered twice, beside another one.
@@ -753,26 +890,51 @@ fn redelivered() -> [ServerEvent; 3] {
     [call("c1", "crowd"), call("c1", "crowd"), call("c2", "crowd")]
 }
 
+/// Runs an agent with `tools` whose provider makes `calls` in one response.
+async fn run_agent_with(tools: Vec<Arc<dyn Tool>>, calls: Vec<ServerEvent>) -> Arc<Provider> {
+    let provider = Provider::new(vec![calls, vec![said("done")]]);
+    let mut agent =
+        RealtimeAgent::builder("voice").model(Arc::new(ProviderModel(provider.clone())));
+    for tool in tools {
+        agent = agent.tool(tool);
+    }
+    let events = agent_events(agent.build().unwrap()).await.collect::<Vec<_>>();
+    let events = within("the run", events).await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+    provider
+}
+
+/// Calls of a tool that did not say it is safe beside others run one after another, in the
+/// order the model made them.
+#[tokio::test]
+async fn calls_that_may_not_overlap_run_one_at_a_time_on_the_agent() {
+    for tool in tools_that_run_alone() {
+        run_agent_with(vec![Arc::new(tool.clone())], three_calls().into()).await;
+        tool.assert_ran(&["c1", "c2", "c3"]);
+    }
+}
+
+#[tokio::test]
+async fn tools_that_share_a_lane_run_one_at_a_time_on_the_agent() {
+    let [first, second] = tools_on_one_lane("tool-concurrency-tests:agent");
+    let calls = vec![call("c1", "crowd"), call("c2", "other")];
+    run_agent_with(vec![Arc::new(first.clone()), Arc::new(second)], calls).await;
+    first.assert_ran(&["c1", "c2"]);
+}
+
 /// A call the provider delivers again while its tool runs waits for that run, so the action
-/// ledger can answer it. Another call runs beside it.
+/// ledger can answer it. Another call of a tool that allows it runs beside it.
 #[tokio::test]
 async fn a_redelivered_call_waits_for_the_first_on_the_agent() {
-    let provider = Provider::new(vec![redelivered().into(), vec![said("done")]]);
-    let crowd = Crowd::default();
-    let agent = RealtimeAgent::builder("voice")
-        .model(Arc::new(ProviderModel(provider.clone())))
-        .tool(Arc::new(crowd.clone()))
-        .build()
-        .unwrap();
-    let events = within("the run", agent_events(agent).await.collect::<Vec<_>>()).await;
-    assert!(events.iter().all(Result::is_ok), "{events:?}");
-    assert_eq!(crowd.most(), 2, "c1 and c2, but never c1 twice");
+    let crowd = Crowd::of(2);
+    run_agent_with(vec![Arc::new(crowd.clone())], redelivered().into()).await;
+    crowd.assert_ran(&["c1", "c2", "c1"]);
 }
 
 #[tokio::test]
 async fn a_redelivered_call_waits_for_the_first_on_the_runner() {
     let provider = Provider::new(vec![vec![said("done")]]);
-    let crowd = Crowd::default();
+    let crowd = Crowd::of(2);
     let runner = RealtimeRunner::builder()
         .model(Arc::new(ProviderModel(provider.clone())))
         .tool(ToolDefinition::new("crowd"), crowd.clone())
@@ -783,14 +945,234 @@ async fn a_redelivered_call_waits_for_the_first_on_the_runner() {
     redelivered().into_iter().for_each(|event| provider.emit(event));
     provider.emit(done());
     within("the run", runner.run()).await.unwrap();
-    assert_eq!(crowd.most(), 2, "c1 and c2, but never c1 twice");
+    crowd.assert_ran(&["c1", "c2", "c1"]);
+}
+
+/// A tool that panics.
+struct Boom;
+
+#[async_trait]
+impl Tool for Boom {
+    fn name(&self) -> &str {
+        "boom"
+    }
+    fn description(&self) -> &str {
+        "panics"
+    }
+    async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> adk_core::Result<Value> {
+        panic!("the tool panicked")
+    }
+}
+
+#[async_trait]
+impl ToolHandler for Boom {
+    async fn execute(&self, _call: &ToolCall) -> RtResult<Value> {
+        panic!("the tool panicked")
+    }
+}
+
+/// What the model is told about a call to [`Boom`], and how the conversation goes on.
+fn assert_answered_after_the_panic(provider: &Provider) {
+    let sent = provider.wire().into_iter().filter(|sent| sent != "text").collect::<Vec<_>>();
+    assert_eq!(sent[sent.len() - 2..], ["output:c1", "response.create"], "{sent:?}");
+    let answer = provider.outputs.lock()["c1"]["error"].as_str().map(str::to_string);
+    assert_eq!(answer.as_deref(), Some("Tool 'boom' panicked"));
+}
+
+#[tokio::test]
+async fn a_panicking_tool_is_answered_with_an_error_on_the_agent() {
+    let provider = run_agent_with(vec![Arc::new(Boom)], vec![call("c1", "boom")]).await;
+    assert_answered_after_the_panic(&provider);
+}
+
+#[tokio::test]
+async fn a_panicking_tool_is_answered_with_an_error_on_the_runner() {
+    let provider = Provider::new(vec![vec![said("That failed.")]]);
+    let runner = RealtimeRunner::builder()
+        .model(Arc::new(ProviderModel(provider.clone())))
+        .tool(ToolDefinition::new("boom"), Boom)
+        .build()
+        .unwrap();
+    runner.connect().await.unwrap();
+    provider.emit(created());
+    provider.emit(call("c1", "boom"));
+    provider.emit(done());
+    within("the run", runner.run()).await.unwrap();
+    assert_answered_after_the_panic(&provider);
+}
+
+/// A run that fails lets the running tool finish and starts no other.
+#[tokio::test]
+async fn the_running_tool_finishes_when_the_run_fails_on_the_runner() {
+    struct Fails;
+    #[async_trait]
+    impl EventHandler for Fails {
+        async fn on_audio(&self, _audio: &[u8], _item_id: &str) -> RtResult<()> {
+            Err(adk_realtime::RealtimeError::audio("the speaker is gone"))
+        }
+    }
+    let provider = Provider::new(vec![]);
+    let crowd = Crowd::of(1);
+    let runner = RealtimeRunner::builder()
+        .model(Arc::new(ProviderModel(provider.clone())))
+        .event_handler(Fails)
+        .runner_config(RunnerConfig { max_concurrent_tools: 1, ..Default::default() })
+        .tool(ToolDefinition::new("crowd"), crowd.clone())
+        .build()
+        .unwrap();
+    runner.connect().await.unwrap();
+    provider.emit(created());
+    provider.emit(call("c1", "crowd"));
+    provider.emit(call("c2", "crowd"));
+    provider.emit(audio(&[1, 2]));
+    let error = within("the run", runner.run()).await.unwrap_err();
+    assert!(error.to_string().contains("the speaker is gone"), "{error}");
+    crowd.assert_ran(&["c1"]);
+    assert!(crowd.seen.lock().running.is_empty(), "the call was dropped in the middle");
+}
+
+/// How a run ends while its tool is running.
+struct Ended {
+    /// The calls recorded in the session, with their answers.
+    recorded: Vec<(String, Value)>,
+    error: String,
+}
+
+/// Runs an agent whose provider makes the calls `c1` and `c2` of a tool that runs alone, and
+/// then says `last`. The tool is released a moment after each call starts.
+async fn run_that_fails(
+    last: Vec<ServerEvent>,
+    config: RunConfig,
+    configure: impl FnOnce(adk_realtime::RealtimeAgentBuilder) -> adk_realtime::RealtimeAgentBuilder,
+) -> Ended {
+    let calls = [call("c1", "slow"), call("c2", "slow")];
+    let provider = Provider::new(vec![calls.into_iter().chain(last).collect(), vec![]]);
+    let tool = Arc::new(GatedTool::new("slow"));
+    let agent =
+        RealtimeAgent::builder("voice").model(Arc::new(ProviderModel(provider))).tool(tool.clone());
+    let release = tokio::spawn({
+        let tool = tool.clone();
+        async move {
+            loop {
+                tool.started.notified().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                tool.release.notify_one();
+            }
+        }
+    });
+    let events = agent_events_with(configure(agent).build().unwrap(), config).await;
+    let mut events = within("the run", events.collect::<Vec<_>>()).await;
+    release.abort();
+    let error = events.pop().expect("the run has events").expect_err("the error comes last");
+    let recorded = events.iter().flat_map(|event| answers(event.as_ref().unwrap())).collect();
+    Ended { recorded, error: error.to_string() }
+}
+
+/// The running call is recorded with its answer, and the one behind it as not run.
+fn assert_only_the_first_ran(ended: &Ended, error: &str) {
+    assert!(ended.error.contains(error), "{}", ended.error);
+    let [(first, answer), (second, not_run)] = ended.recorded.as_slice() else {
+        panic!("{:?}", ended.recorded);
+    };
+    assert_eq!((first.as_str(), answer), ("c1", &json!({ "from": "slow" })));
+    assert_eq!(second, "c2");
+    assert!(not_run["error"].as_str().unwrap().contains("was not run"), "{not_run}");
+}
+
+/// A provider error does not end the session, so both calls run before it is reported.
+#[tokio::test]
+async fn running_tools_are_recorded_before_a_provider_error() {
+    let ended = run_that_fails(vec![provider_error()], RunConfig::default(), |agent| agent).await;
+    assert!(ended.error.contains("try again"), "{}", ended.error);
+    let answer = json!({ "from": "slow" });
+    assert_eq!(ended.recorded, [("c1".to_string(), answer.clone()), ("c2".to_string(), answer)]);
+}
+
+/// The spend ledger refuses the next response where it starts, and where a provider that
+/// announces none reports its end.
+#[tokio::test]
+async fn running_tools_are_recorded_before_a_spend_refusal() {
+    use adk_core::{InMemorySpendLedger, LlmSpendEstimate, SpendKey, SpendLimits};
+
+    for next_response in [created(), done()] {
+        let limits = SpendLimits::new().limit(SpendKey::org("voice"), 1_000);
+        let config = RunConfig::builder()
+            .spend_ledger(Arc::new(InMemorySpendLedger::new(limits)))
+            .llm_spend_estimate(LlmSpendEstimate::per_call(600))
+            .build();
+        let ended = run_that_fails(vec![done(), next_response], config, |agent| agent).await;
+        assert_only_the_first_ran(&ended, "spend");
+    }
+}
+
+/// An output guardrail blocks the reply in each event that completes one.
+#[cfg(feature = "guardrails")]
+#[tokio::test]
+async fn running_tools_are_recorded_before_a_guardrail_block() {
+    use adk_guardrail::{Guardrail, GuardrailResult, GuardrailSet, Severity};
+
+    struct NoCodename;
+    #[async_trait]
+    impl Guardrail for NoCodename {
+        fn name(&self) -> &str {
+            "no_codename"
+        }
+        async fn validate(&self, _content: &Content) -> GuardrailResult {
+            GuardrailResult::fail("the codename must not be spoken", Severity::High)
+        }
+    }
+
+    let written = ServerEvent::TextDone {
+        event_id: "evt".to_string(),
+        response_id: "r".to_string(),
+        item_id: "text".to_string(),
+        output_index: 0,
+        content_index: 0,
+        text: "Bluebird".to_string(),
+    };
+    let streamed = ServerEvent::TranscriptDelta {
+        event_id: "evt".to_string(),
+        response_id: "r".to_string(),
+        item_id: "speech".to_string(),
+        output_index: 0,
+        content_index: 0,
+        delta: "Bluebird".to_string(),
+    };
+    for reply in [vec![written], vec![said("Bluebird")], vec![streamed, done()]] {
+        let ended = run_that_fails(reply, RunConfig::default(), |agent| {
+            agent.output_guardrails(GuardrailSet::new().with(NoCodename))
+        })
+        .await;
+        assert_only_the_first_ran(&ended, "the codename must not be spoken");
+    }
+}
+
+/// A call that waits for something without a timeout, here a callback, does not keep a failed
+/// run open for good. What became of it is unknown.
+#[tokio::test(start_paused = true)]
+async fn a_failed_run_waits_for_its_tools_for_a_bounded_time() {
+    let provider = Provider::new(vec![vec![call("c1", "slow"), provider_error()], vec![]]);
+    let agent = RealtimeAgent::builder("voice")
+        .model(Arc::new(ProviderModel(provider)))
+        .tool(Arc::new(GatedTool::new("slow")))
+        .tool_timeout(Duration::from_secs(20))
+        .before_tool_callback(Box::new(|_ctx| Box::pin(std::future::pending())))
+        .build()
+        .unwrap();
+    let events = agent_events(agent).await.collect::<Vec<_>>();
+    let events =
+        tokio::time::timeout(Duration::from_secs(30), events).await.expect("the run never ends");
+    let recorded = events.iter().flatten().flat_map(answers).collect::<Vec<_>>();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].0, "c1");
+    assert!(adk_core::is_outcome_unknown(&recorded[0].1), "{recorded:?}");
+    assert!(events.last().unwrap().is_err());
 }
 
 #[cfg(feature = "integration")]
 mod integrated {
     use super::*;
     use adk_realtime::integration::{IntegratedRealtimeRunner, IntegratedRealtimeRunnerBuilder};
-    use adk_realtime::runner::RunnerConfig;
 
     async fn runner(
         provider: &Arc<Provider>,
@@ -839,7 +1221,7 @@ mod integrated {
     #[tokio::test]
     async fn dispatches_respect_the_configured_bound() {
         let provider = Provider::new(vec![vec![said("done")]]);
-        let crowd = Crowd::default();
+        let crowd = Crowd::of(2);
         let runner = runner(&provider, vec![Arc::new(crowd.clone())], |b| {
             b.runner_config(RunnerConfig { max_concurrent_tools: 2, ..Default::default() })
         })
@@ -850,7 +1232,7 @@ mod integrated {
         }
         provider.emit(done());
         within("the calls", async { while runner.next_event().await.is_some() {} }).await;
-        assert_eq!(crowd.most(), 2);
+        assert_eq!(crowd.seen.lock().most, 2);
         assert_eq!(provider.outputs.lock().len(), 6);
         assert_eq!(provider.responses_requested(), 1);
     }
@@ -858,13 +1240,105 @@ mod integrated {
     #[tokio::test]
     async fn a_redelivered_call_waits_for_the_first() {
         let provider = Provider::new(vec![vec![said("done")]]);
-        let crowd = Crowd::default();
+        let crowd = Crowd::of(2);
         let runner = runner(&provider, vec![Arc::new(crowd.clone())], |builder| builder).await;
+        pull(&provider, &runner, redelivered().into()).await;
+        let seen = crowd.seen.lock();
+        assert_eq!((seen.started.len(), seen.most), (3, 2));
+        assert_eq!(seen.repeated, HashSet::new());
+    }
+
+    /// Has the provider make `calls` in one response, and reads the stream to its end.
+    async fn pull(
+        provider: &Provider,
+        runner: &IntegratedRealtimeRunner,
+        calls: Vec<ServerEvent>,
+    ) -> Vec<RtResult<ServerEvent>> {
         provider.emit(created());
-        redelivered().into_iter().for_each(|event| provider.emit(event));
+        calls.into_iter().for_each(|event| provider.emit(event));
         provider.emit(done());
-        within("the calls", async { while runner.next_event().await.is_some() {} }).await;
-        assert_eq!(crowd.most(), 2, "c1 and c2, but never c1 twice");
+        within("the calls", async {
+            let mut events = Vec::new();
+            while let Some(event) = runner.next_event().await {
+                events.push(event);
+            }
+            events
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn calls_that_may_not_overlap_run_one_at_a_time() {
+        for tool in tools_that_run_alone() {
+            let provider = Provider::new(vec![vec![said("done")]]);
+            let runner = runner(&provider, vec![Arc::new(tool.clone())], |builder| builder).await;
+            pull(&provider, &runner, three_calls().into()).await;
+            tool.assert_ran(&["c1", "c2", "c3"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn tools_that_share_a_lane_run_one_at_a_time() {
+        let [first, second] = tools_on_one_lane("tool-concurrency-tests:integrated");
+        let provider = Provider::new(vec![vec![said("done")]]);
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(first.clone()), Arc::new(second)];
+        let runner = runner(&provider, tools, |builder| builder).await;
+        pull(&provider, &runner, vec![call("c1", "crowd"), call("c2", "other")]).await;
+        let seen = first.seen.lock();
+        assert_eq!((seen.started.len(), seen.most), (2, 1));
+    }
+
+    /// The call is answered with an error, beside the event loop and on it, and the stream
+    /// ends when the provider hangs up.
+    #[tokio::test]
+    async fn a_panicking_tool_is_answered_with_an_error() {
+        for concurrent in [true, false] {
+            let provider = Provider::new(vec![vec![said("That failed.")]]);
+            let runner = runner(&provider, vec![Arc::new(Boom)], |builder| {
+                builder.concurrent_tool_dispatch(concurrent)
+            })
+            .await;
+            let events = pull(&provider, &runner, vec![call("c1", "boom")]).await;
+            assert!(events.iter().all(Result::is_ok), "{events:?}");
+            assert_answered_after_the_panic(&provider);
+        }
+    }
+
+    /// The runner makes a refused request again by itself, so the refusal is no error of the
+    /// stream.
+    #[tokio::test]
+    async fn a_refused_request_is_not_returned() {
+        let provider = Provider::new(vec![vec![said("The slow one is in.")]]);
+        let tool = Arc::new(GatedTool::new("slow"));
+        let runner = Arc::new(runner(&provider, vec![tool.clone()], |builder| builder).await);
+        provider.emit(created());
+        provider.emit(call("c1", "slow"));
+        provider.emit(done());
+        let events = tokio::spawn({
+            let runner = runner.clone();
+            async move {
+                let mut events = Vec::new();
+                while let Some(event) = runner.next_event().await {
+                    events.push(event.unwrap());
+                }
+                events
+            }
+        });
+        within("the tool", tool.started.notified()).await;
+        // Active on the provider's side, not yet told to the client.
+        *provider.active.lock() = true;
+        tool.release.notify_one();
+        within("the refused request", async {
+            while provider.responses_requested() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        provider.emit(created());
+        provider.emit(done());
+        let events = within("the stream", events).await.unwrap();
+        assert!(!events.iter().any(|event| matches!(event, ServerEvent::Error { .. })));
+        assert_eq!(provider.wire(), ["output:c1", "response.create", "response.create"]);
     }
 
     /// The stream ends only once the tools it dispatched are in, so an application that stops

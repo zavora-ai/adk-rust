@@ -750,6 +750,7 @@ impl RealtimeRunnerBuilder {
             swap: tokio::sync::Mutex::new(()),
             closed: AtomicBool::new(false),
             dispatches: Dispatches::new(max_concurrent_tools, follow_up),
+            answer_awaited: tokio::sync::Notify::new(),
             playback,
             governance,
             control,
@@ -818,6 +819,9 @@ pub struct RealtimeRunner {
     /// The tool calls under way, up to [`RunnerConfig::max_concurrent_tools`] at once, and the
     /// response their results owe.
     dispatches: Arc<Dispatches>,
+    /// Signalled when a session update is queued or an answer is awaited; see
+    /// [`answer_overdue`](Self::answer_overdue).
+    answer_awaited: tokio::sync::Notify,
     /// What the user has heard of the model's speech.
     playback: parking_lot::Mutex<Playback>,
     /// Policy, kill switches, and confirmation applied to every dispatched call.
@@ -1109,6 +1113,7 @@ impl RealtimeRunner {
                     *state = RunnerState::PendingResumption { config, bridge_message, attempts: 0 };
                     resumable
                 };
+                self.answer_awaited.notify_one();
                 if resumable { self.resume_pending().await } else { Ok(()) }
             }
         }
@@ -1374,7 +1379,16 @@ impl RealtimeRunner {
         loop {
             // Some sessions might yield inside next_event, but just in case, yield here too
             tokio::task::yield_now().await;
-            if let Some(event) = session.next_event().await {
+            let event = tokio::select! {
+                biased;
+                event = session.next_event() => event,
+                () = self.answer_overdue() => {
+                    self.check_resumption_queue().await;
+                    session = self.current_session().await?;
+                    continue;
+                }
+            };
+            if let Some(event) = event {
                 return Some(event);
             }
             match self.current_session().await {
@@ -1492,20 +1506,24 @@ impl RealtimeRunner {
             }
         };
         call.finish();
-        let requested = self.request_follow_up().await;
-        self.await_unannounced_answer().await;
-        delivered.and(requested)
+        delivered.and(self.request_follow_up().await)
     }
 
-    /// While a session update is queued, gives a provider that does not announce its answers
-    /// the time to begin one, after which the caller runs the queue. With an answer under way
-    /// the queue runs when it ends.
-    async fn await_unannounced_answer(&self) {
-        // Both bound first: neither guard may live across the wait.
-        let due = self.dispatches.follow_up.lock().answer_due();
-        let queued = matches!(*self.state.read().await, RunnerState::PendingResumption { .. });
-        if let Some(due) = due.filter(|_| queued) {
-            tokio::time::sleep_until(due).await;
+    /// Waits until a queued session update need wait no longer for an answer the provider does
+    /// not announce. Pending for as long as there is no such update or no such answer.
+    async fn answer_overdue(&self) {
+        loop {
+            // Both bound first: neither guard may live across a wait.
+            let due = self.dispatches.follow_up.lock().answer_due();
+            let queued = matches!(*self.state.read().await, RunnerState::PendingResumption { .. });
+            match due.filter(|_| queued) {
+                Some(due) => {
+                    tokio::time::sleep_until(due).await;
+                    self.dispatches.follow_up.lock().answer_overdue();
+                    return;
+                }
+                None => self.answer_awaited.notified().await,
+            }
         }
     }
 
@@ -1533,8 +1551,11 @@ impl RealtimeRunner {
     pub(crate) async fn request_follow_up(&self) -> Result<()> {
         // Bound first: the guard must not live across the await.
         let request = self.dispatches.follow_up.lock().take_request();
-        if request && let Ok(session) = self.session_handle().await {
-            delivered(session.create_response().await)?;
+        if request {
+            self.answer_awaited.notify_one();
+            if let Ok(session) = self.session_handle().await {
+                delivered(session.create_response().await)?;
+            }
         }
         Ok(())
     }
@@ -1675,19 +1696,18 @@ impl RealtimeRunner {
             };
             started = true;
 
-            // With no tools in flight there is nothing to drain, and polling an empty
-            // `FuturesUnordered` in a `select!` would spin.
-            let event = if running_tools.is_empty() {
-                session.next_event().await
-            } else {
-                tokio::select! {
-                    biased;
-                    Some(finished) = running_tools.next() => {
-                        finished?;
-                        self.check_resumption_queue().await;
-                        continue;
-                    }
-                    event = session.next_event() => event,
+            let event = tokio::select! {
+                biased;
+                // The pattern does not match with no tools in flight, which leaves the others.
+                Some(finished) = running_tools.next() => {
+                    finished?;
+                    self.check_resumption_queue().await;
+                    continue;
+                }
+                event = session.next_event() => event,
+                () = self.answer_overdue() => {
+                    self.check_resumption_queue().await;
+                    continue;
                 }
             };
 
@@ -1999,7 +2019,6 @@ impl RealtimeRunner {
     /// While the caller is speaking no request is made: the provider answers the caller with
     /// the results in the conversation.
     pub async fn respond_after_tools(&self) -> Result<()> {
-        self.dispatches.follow_up.lock().response_done();
         self.request_follow_up().await
     }
 

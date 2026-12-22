@@ -67,7 +67,8 @@ enum Answers {
     WithHistory,
     /// Streamed, with thinking, and closed by an event that repeats the text.
     Streamed,
-    /// With an error for the first run and "Back again." after.
+    /// With a sentence, half of another and an error for the first run, and "Back again."
+    /// after.
     FailsOnce(std::sync::atomic::AtomicBool),
 }
 
@@ -125,7 +126,8 @@ impl Agent for TestAgent {
                 if failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     vec![Ok(says(id, vec![text("Back again.")], false))]
                 } else {
-                    vec![Err(AdkError::agent("the model is away"))]
+                    let begun = says(id, vec![text("One moment. Your order is")], true);
+                    vec![Ok(begun), Err(AdkError::agent("the model is away"))]
                 }
             }
         };
@@ -220,13 +222,15 @@ async fn a_streamed_answer_is_spoken_once_without_its_thinking() {
     handle.shutdown();
 }
 
+/// A sentence that was complete before the failure has been heard; what follows it is not
+/// spoken.
 #[tokio::test]
-async fn a_failed_run_says_nothing_and_the_next_turn_runs() {
+async fn a_failed_run_says_no_more_and_the_next_turn_runs() {
     let agent = TestAgent(Answers::FailsOnce(false.into()));
     let mut handle = builder().agent(Arc::new(agent)).build_voice_agent().unwrap();
     handle.input_tx.send(PipelineInput::Text("hello".into())).await.unwrap();
     handle.input_tx.send(PipelineInput::Text("hello".into())).await.unwrap();
-    assert_eq!(spoken(&mut handle, 1).await, ["Back again."]);
+    assert_eq!(spoken(&mut handle, 2).await, ["One moment.", "Back again."]);
     handle.shutdown();
 }
 
