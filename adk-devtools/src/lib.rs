@@ -42,7 +42,10 @@
 //! [`DEFAULT_ENV_ALLOWLIST`], so provider API keys in the agent process are not
 //! visible to commands. The command reads end of file from standard input, runs in
 //! a new session with no controlling terminal, and its process group is killed when
-//! the shell exits, so nothing it starts outlives the call. For strong isolation,
+//! the shell exits, so nothing it starts outlives the call. Values in its output that look
+//! like secrets are redacted ([`redact_secrets`]), but a host-local command can still read
+//! every file the user can, secret files included: only a sandboxing launcher that honours
+//! [`Workspace::bash_may_read`] refuses those. For strong isolation,
 //! give [`BashTool::with_launcher`] a [`CommandLauncher`] that wraps the script in a
 //! sandbox, or run commands behind a containerized `adk-code` executor (see
 //! `docs/design/coding-agent.md`). The policy vocabulary is aligned with
@@ -53,6 +56,7 @@ mod beneath;
 mod error;
 mod launcher;
 mod read_ledger;
+mod redact;
 mod toolset;
 mod workspace;
 
@@ -66,6 +70,7 @@ pub use adk_sandbox::process_tree::ContainedChild;
 pub use error::DevToolError;
 pub use launcher::{CommandLauncher, HostLauncher, LaunchGuard};
 pub use read_ledger::{InMemoryReadLedger, ReadLedger, ReadScope, sha256_hex};
+pub use redact::{SECRET_REDACTION, redact_secrets};
 pub use tools::{
     ApplyPatchTool, BashTool, BoundedOutput, DEFAULT_MAX_INLINE_BYTES, EditFileTool, GlobTool,
     GrepTool, INLINE_OUTPUT_CHARS, INLINE_RESULT_BYTES, OutputFile, OutputStore, ReadFileTool,
@@ -73,5 +78,6 @@ pub use tools::{
 };
 pub use toolset::DevToolset;
 pub use workspace::{
-    DEFAULT_ENV_ALLOWLIST, DEFAULT_EXCLUDE_GLOBS, DEFAULT_MAX_OUTPUT_BYTES, Workspace,
+    DEFAULT_BASH_READ_GLOBS, DEFAULT_ENV_ALLOWLIST, DEFAULT_EXCLUDE_GLOBS,
+    DEFAULT_MAX_OUTPUT_BYTES, Workspace,
 };

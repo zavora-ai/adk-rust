@@ -433,7 +433,9 @@ impl Setup {
         approval_service: Option<Arc<dyn ApprovalService>>,
         extras: AgentExtras,
     ) -> Result<HarnessAgent> {
-        let workspace = Workspace::new(&self.resolved.workspace).allow_bash(true);
+        let workspace = Workspace::new(&self.resolved.workspace)
+            .allow_bash(true)
+            .allow_bash_reads(ResolvedHarnessArgs::sandbox_reads(user_config().as_deref())?);
         let attended = prompter.is_some() && approval_service.is_none();
         let mut builder = HarnessAgent::builder(name).shell_supervisor(self.shells(attended));
         // An added agent runs on its own model when it names one (spec 3.3 decision 21).
@@ -715,14 +717,29 @@ impl Setup {
         }
         // Servers the workspace declares in `.mcp.json` start once the workspace is trusted
         // (spec 3.1 §7.21, I3).
-        if let Some(servers) =
+        let mut declared = None;
+        if let Some((servers, digest)) =
             workspace_mcp_servers(&self.resolved.workspace)?.filter(|_| extras.added.is_none())
         {
             builder = builder
                 .mcp_servers(adk_harness::McpServerSet::workspace(servers))
                 .mcp_interaction(adk_harness::McpInteractionConfig::default());
+            declared = Some(digest);
         }
-        Ok(builder.build()?)
+        let agent = builder.build()?;
+        // The trust decision covers the file the harness hashed, so the servers must come from
+        // the same bytes (spec 3.1 §9.2 I3).
+        if let Some(declared) = declared
+            && agent
+                .runtime()
+                .instructions()
+                .mcp_file()
+                .map(|file| format!("sha256:{}", file.sha256))
+                != Some(declared)
+        {
+            bail!(".mcp.json changed while the harness was starting; start it again");
+        }
+        Ok(agent)
     }
 
     /// The session `--session`, `--continue` or the goal lookup names, if any.
@@ -2359,10 +2376,11 @@ async fn plan_checkpointer(
 }
 
 /// The servers `.mcp.json` in `workspace` declares (the Kiro `mcpServers` format
-/// `McpServerManager::from_json` reads), or `None` without the file.
+/// `McpServerManager::from_json` reads) with the file's digest, or `None` when there is no file
+/// or an empty one, which only keeps the name from being created inside a sandbox.
 fn workspace_mcp_servers(
     workspace: &Path,
-) -> Result<Option<std::collections::HashMap<String, adk_tool::mcp::McpServerConfig>>> {
+) -> Result<Option<(std::collections::HashMap<String, adk_tool::mcp::McpServerConfig>, String)>> {
     #[derive(serde::Deserialize)]
     struct McpFile {
         #[serde(rename = "mcpServers", default)]
@@ -2374,10 +2392,13 @@ fn workspace_mcp_servers(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => bail!("failed to read {}: {error}", path.display()),
     };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
     let file: McpFile = serde_json::from_str(&text).map_err(|error| {
         anyhow::anyhow!("{} is not valid MCP configuration: {error}", path.display())
     })?;
-    Ok(Some(file.mcp_servers))
+    Ok(Some((file.mcp_servers, sha256(text.as_bytes()))))
 }
 
 /// How often a replica of `serve` reads the kill switch the replicas share.

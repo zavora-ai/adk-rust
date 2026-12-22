@@ -68,7 +68,7 @@ The REPL, `code`, `goal`, `ultracode` and `serve` take the same harness flags.
 | `--fail-if-unavailable` | With `--sandbox`: refuse to start when the sandbox is unavailable instead of running `bash` on the host |
 | `--allow-unsandboxed` | Lets `--yes` approve an unsandboxed retry of a command the sandbox refused |
 | `--auto-review` | In `auto` mode, the session's model reviews each call the mode holds — a host command, an external tool — and approves, denies, or escalates it to you; never a denied or non-waivable call ([Auto review](modes-and-approvals.md#auto-review)). Works under `adk-rust up` too |
-| `--trust` | Trusts the workspace's instruction files without asking |
+| `--trust` | Trusts the workspace's instruction files, `.mcp.json` servers and hooks without asking |
 | `--pack browser\|computer-use\|payments` | Adds a pack: `browser` installs the browser pack over the WebDriver at `ADK_WEBDRIVER_URL` (default `http://localhost:4444`; adk-cli feature `browser`), see [Browser and computer use](packs.md); `computer-use` and `payments` name the library API |
 | `--member NAME=explore\|general` | Adds a team member |
 | `--no-memory` | Turns long-term memory off: nothing is recalled or learned |
@@ -108,6 +108,7 @@ sandbox = true
 fail_if_unavailable = true
 yes = false
 allow_unsandboxed = false
+sandbox_reads = [".env.test"]  # user config only: secret files sandboxed commands may read
 auto_review = false          # user config only
 trust = false
 packs = []
@@ -182,7 +183,7 @@ and the workspace's run only once the workspace is trusted.
 
 A workspace file can only tighten (spec 3.1 §9.2 I3): it may choose a stricter mode than
 your config, turn the sandbox on, or require it. `yes`, `trust`, `allow_unsandboxed`,
-`auto_review`, `packs`, `members` and a looser mode in `.adk/harness.toml` are ignored, and the
+`sandbox_reads`, `auto_review`, `packs`, `members` and a looser mode in `.adk/harness.toml` are ignored, and the
 banner says which. A cloned repository therefore cannot approve its own commands.
 
 ## Approvals at the terminal
@@ -269,6 +270,23 @@ REPL lists them with their sizes and hashes and asks whether to trust them; untr
 are listed to the model but not loaded. A trust decision covers the files' exact content:
 after an instruction file is edited, added or removed, the files are not loaded and the REPL
 asks again.
+
+The same decision covers what the workspace starts on your computer outside any sandbox:
+
+| Part of the decision | Shown when asking |
+|---|---|
+| `.mcp.json` in the workspace root | One line per server: its command, arguments and the names of its environment variables |
+| The hooks of `.adk/harness.toml` | One line per hook |
+| The workspace files those servers and hooks run | Each path |
+
+Any change to one of them, by an edit or a `git pull`, needs a new decision, and until then no
+server or hook of the workspace runs. Without a terminal the run lists what it did not start
+and goes on without it. A server's files are checked again just before it starts, so one that
+changed since the decision starts nothing.
+
+> **Note:** a workspace trusted by 3.0 is asked about once more when it has a `.mcp.json`, or
+> hooks that run a script in the workspace. Any other keeps its decision. `--trust` and
+> `trust = true` accept the content as it is at that start.
 
 | Command | Effect |
 |---|---|

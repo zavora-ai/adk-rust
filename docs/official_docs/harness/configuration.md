@@ -122,7 +122,7 @@ works in, so it may only tighten (spec 3.1 §9.2 I3):
 | `[deploy]` | Not by the harness: deployment tooling reads it |
 | `[ultracode]` | Not by the harness: `adk-rust ultracode` reads it, tighten-only — see below |
 | `[compaction]` | Not by the harness: the CLI reads it — see below; in code, use `intra_compaction` |
-| `yes`, `allow_unsandboxed`, `auto_review`, `trust`, `packs`, `members` | Never: they would loosen what the agent may do. Set them in code |
+| `yes`, `allow_unsandboxed`, `sandbox_reads`, `auto_review`, `trust`, `packs`, `members` | Never: they would loosen what the agent may do. Set them in code |
 
 Ignored keys and a looser mode are logged as warnings and listed in `HarnessConfig::notes`.
 A missing file is the default configuration.

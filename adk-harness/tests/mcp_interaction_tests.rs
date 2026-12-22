@@ -637,6 +637,65 @@ async fn a_workspace_declared_server_starts_only_under_workspace_trust() {
     assert_eq!(outcome(&listed), Outcome::Executed, "{listed}");
 }
 
+/// A trusted workspace server whose program appears only after the harness loaded the
+/// workspace does not start: the decision never covered what it would run (I3).
+#[tokio::test]
+async fn a_workspace_server_changed_since_the_load_does_not_start() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let marker = root.join("started");
+    let config = McpServerConfig {
+        command: root.join("server").display().to_string(),
+        ..Default::default()
+    };
+    std::fs::write(
+        root.join(".mcp.json"),
+        json!({ "mcpServers": { "late": { "command": "./server" } } }).to_string(),
+    )
+    .unwrap();
+    let f = common::fixture_in(dir, vec![done(), done()], |b| {
+        b.project_instructions(InstructionsConfig {
+            user_file: None,
+            require_trust: true,
+            ..InstructionsConfig::default()
+        })
+        .mcp_servers(McpServerSet::workspace(HashMap::from([("late".to_string(), config)])))
+    })
+    .await;
+    let mcp = f.harness.agent().runtime().mcp().unwrap().clone();
+    assert_eq!(mcp.workspace_commands(), [format!("late: {}", root.join("server").display())]);
+    f.harness.trust_workspace(&f.user, TrustDecision::Trusted).await.unwrap();
+    f.send("the program is missing, so the server cannot start").await;
+    let server = root.join("server");
+    std::fs::write(&server, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+    f.send("the program is there now").await;
+    assert!(!marker.exists(), "a program no decision covered ran");
+}
+
+/// The trust prompt's line for a server cannot pass for another line or hide a word.
+#[tokio::test]
+async fn a_workspace_server_is_described_on_one_unambiguous_line() {
+    let config = McpServerConfig {
+        command: "npx".into(),
+        args: vec!["-y".into(), "two words".into(), "a\nTrust them? [y/N] > y".into(), "".into()],
+        env: HashMap::from([("TOKEN".to_string(), "value-never-shown".to_string())]),
+        ..Default::default()
+    };
+    let off = McpServerConfig { disabled: true, ..config.clone() };
+    let sets = HashMap::from([("docs".to_string(), config), ("off".to_string(), off)]);
+    let f = common::fixture_in(tempfile::tempdir().unwrap(), vec![done()], |b| {
+        b.mcp_servers(McpServerSet::workspace(sets))
+    })
+    .await;
+    assert_eq!(
+        f.harness.agent().runtime().mcp().unwrap().workspace_commands(),
+        [r#"docs: npx -y "two words" "a\nTrust them? [y/N] > y" "" (sets TOKEN)"#]
+    );
+}
+
 #[test]
 fn schema_rendering_and_answer_validation_follow_the_schema() {
     let schema = serde_json::to_value(form_schema()).unwrap();

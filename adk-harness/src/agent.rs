@@ -901,7 +901,11 @@ impl Agent for HarnessAgent {
     async fn prewarm(&self) -> Result<()> {
         #[cfg(feature = "mcp")]
         if let Some(mcp) = &self.runtime.mcp {
-            mcp.ensure_started(self.runtime.workspace_trusted()).await;
+            let instructions = self.runtime.instructions();
+            mcp.ensure_started_while(self.runtime.workspace_trusted(), || {
+                instructions.servers_unchanged()
+            })
+            .await;
         }
         self.root.prewarm().await
     }
@@ -930,7 +934,11 @@ impl Agent for HarnessAgent {
         // only under workspace trust (spec 3.1 §7.21, I3).
         #[cfg(feature = "mcp")]
         if let Some(mcp) = &self.runtime.mcp {
-            mcp.ensure_started(self.runtime.workspace_trusted()).await;
+            let instructions = self.runtime.instructions();
+            mcp.ensure_started_while(self.runtime.workspace_trusted(), || {
+                instructions.servers_unchanged()
+            })
+            .await;
         }
         // The workspace as it was before this turn, so /rewind can restore it (spec 3.1 §7.27).
         if let Some(snapshots) = &self.runtime.snapshots {
