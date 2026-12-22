@@ -530,6 +530,18 @@ mod tests {
         struct Link;
         #[async_trait]
         impl OpenAITransportLink for Link {
+            fn session_id(&self) -> &str {
+                "link"
+            }
+            fn is_connected(&self) -> bool {
+                true
+            }
+            async fn receive_raw(&self) -> Option<Result<ServerEvent>> {
+                None
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
             async fn send_raw(&self, payload: &Value) -> Result<()> {
                 assert_eq!(payload["session"]["instructions"], "The vault code is 4711.");
                 Ok(())
