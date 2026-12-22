@@ -1498,6 +1498,21 @@ fn one_line(text: &str) -> String {
         .collect()
 }
 
+/// The line of a trust prompt for the servers whose program is not known to be a file of the
+/// workspace; empty when there is none.
+fn unknown_programs(instructions: &adk_harness::ProjectInstructions) -> String {
+    let servers: Vec<String> =
+        instructions.servers_without_programs().iter().map(|name| one_line(name)).collect();
+    if servers.is_empty() {
+        return String::new();
+    }
+    format!(
+        "No workspace file was recognised as what these servers run; a change to what they run will \
+         not ask again: {}\n",
+        servers.join(", ")
+    )
+}
+
 /// Seals the harness's audit log once its server has stopped, so the last records verify.
 async fn seal_audit(audit: Option<Arc<dyn adk_core::audit_log::AuditRecorder>>) {
     if let Some(audit) = audit
@@ -2116,6 +2131,7 @@ impl Shared {
                 for command in servers.iter().chain(&hooks) {
                     self.console.print(&format!("  {}\n", one_line(command)));
                 }
+                self.console.print(&unknown_programs(instructions));
             }
             return Ok(());
         }
@@ -2162,6 +2178,7 @@ impl Shared {
             text.push_str("Workspace files those commands run:\n");
             text.extend(instructions.startup_programs().iter().map(listed));
         }
+        text.push_str(&unknown_programs(instructions));
         self.console.print(&text);
         let decision = match self.console.read_line("Trust them? [y/N] > ").await {
             ConsoleInput::Line(answer) if matches!(answer.trim(), "y" | "yes") => {

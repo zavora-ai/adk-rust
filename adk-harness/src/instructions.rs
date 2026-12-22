@@ -17,7 +17,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::approvals::startup::{HOOKS_CONFIG_FILE, MCP_CONFIG_FILE, startup_programs};
+use crate::approvals::startup::{
+    HOOKS_CONFIG_FILE, MCP_CONFIG_FILE, servers_without_programs, startup_programs,
+};
 
 /// Instruction files tried only when none of [`InstructionsConfig::project_files`] exists
 /// (spec 3.1 §7.7).
@@ -143,6 +145,7 @@ pub struct ProjectInstructions {
     config: Option<InstructionFile>,
     mcp: Option<InstructionFile>,
     programs: Vec<InstructionFile>,
+    unknown_servers: Vec<String>,
     nested: Vec<String>,
     git_branch: Option<String>,
 }
@@ -371,6 +374,8 @@ impl ProjectInstructions {
             }
         }
 
+        let unknown_servers = servers_without_programs(&root);
+
         let mut nested = Vec::new();
         if config.nested_index {
             let mut names = config.project_files.clone();
@@ -385,6 +390,7 @@ impl ProjectInstructions {
             config: config_file,
             mcp,
             programs,
+            unknown_servers,
             nested,
             git_branch,
         })
@@ -440,18 +446,31 @@ impl ProjectInstructions {
     /// A file that can no longer be read counts as changed.
     #[cfg(feature = "mcp")]
     pub(crate) fn servers_unchanged(&self) -> bool {
+        self.unchanged(MCP_CONFIG_FILE, self.mcp.as_ref(), false)
+    }
+
+    /// Whether what the workspace's hooks run is still what was loaded: `.adk/harness.toml` and
+    /// the workspace's own programs it names (spec 3.1 §9.2 I54).
+    #[cfg(feature = "hooks")]
+    pub(crate) fn hooks_unchanged(&self) -> bool {
+        self.unchanged(HOOKS_CONFIG_FILE, self.config.as_ref(), true)
+    }
+
+    /// Whether the configuration file `name`, loaded as `config`, and the programs that it
+    /// names are what they were.
+    #[cfg(any(feature = "mcp", feature = "hooks"))]
+    fn unchanged(&self, name: &str, config: Option<&InstructionFile>, hook: bool) -> bool {
         let read = |path: &Path, logical: &str| {
             startup_file(path, logical).map(|file| file.map(|file| file.sha256))
         };
-        let Some(mcp) = &self.mcp else {
-            return !self.root.join(MCP_CONFIG_FILE).exists();
+        let Some(config) = config else {
+            return !self.root.join(name).exists();
         };
-        if !read(&self.root.join(MCP_CONFIG_FILE), MCP_CONFIG_FILE)
-            .is_ok_and(|now| now.as_ref() == Some(&mcp.sha256))
+        if !read(&self.root.join(name), name).is_ok_and(|now| now.as_ref() == Some(&config.sha256))
         {
             return false;
         }
-        startup_programs(&self.root).iter().all(|program| {
+        startup_programs(&self.root).iter().filter(|program| program.hook == hook).all(|program| {
             let loaded = self.programs.iter().find(|file| file.logical_path == program.relative);
             read(&program.path, &program.relative)
                 .is_ok_and(|now| now.as_ref() == loaded.map(|file| &file.sha256))
@@ -486,9 +505,10 @@ impl ProjectInstructions {
     }
 
     /// The files of the workspace that `.mcp.json` starts and the hooks of `.adk/harness.toml`
-    /// run, which the trust decision covers too: a server's `command` when it is a path, and
-    /// the scripts and executable files its arguments, its environment or a hook's command
-    /// name. What such a program loads in turn is not listed.
+    /// run, which the trust decision covers too: every file that a word of the command can name,
+    /// whether as a path, as a Python module, through a directory another word names, or in a
+    /// script given to `sh -c`. A file that such a command only reads may be among them. What a
+    /// program loads in turn is not listed.
     ///
     /// # Example
     ///
@@ -505,6 +525,26 @@ impl ProjectInstructions {
     /// ```
     pub fn startup_programs(&self) -> &[InstructionFile] {
         &self.programs
+    }
+
+    /// The names of the servers of `.mcp.json` for which no file of the workspace is known to be
+    /// what they run, such as one that `npx` finds. A change to what such a server runs asks for
+    /// no new trust decision, so a trust prompt says which they are.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_harness::{InstructionsConfig, ProjectInstructions};
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let servers = r#"{"mcpServers":{"docs":{"command":"npx","args":["@scope/docs"]}}}"#;
+    /// std::fs::write(dir.path().join(".mcp.json"), servers).unwrap();
+    /// let config = InstructionsConfig { user_file: None, ..InstructionsConfig::default() };
+    /// let instructions = ProjectInstructions::load(dir.path(), &config).unwrap();
+    /// assert_eq!(instructions.servers_without_programs(), ["docs"]);
+    /// ```
+    pub fn servers_without_programs(&self) -> &[String] {
+        &self.unknown_servers
     }
 
     /// The branch `.git/HEAD` names.

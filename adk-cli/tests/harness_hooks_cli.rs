@@ -231,6 +231,7 @@ fn the_trust_prompt_lists_each_mcp_server_command() {
     );
     terminal.expect("MCP servers in .mcp.json that would start now");
     terminal.expect("docs: sh -c \"touch started\" (sets DOCS_TOKEN)");
+    terminal.expect("No workspace file was recognised as what these servers run");
     terminal.expect("Trust them? [y/N] >");
     terminal.send("n\r");
     terminal.expect("You >");
@@ -238,7 +239,56 @@ fn the_trust_prompt_lists_each_mcp_server_command() {
     terminal.expect("Read it.");
     let output = terminal.finish();
     assert!(!output.contains("hush") && !output.contains("off:"), "{output}");
+    let output = turn(home.path(), ws.path(), false);
+    assert!(
+        output.contains("No workspace file was recognised as what these servers run"),
+        "{output}"
+    );
     assert!(!ws.path().join("started").exists(), "an untrusted server started:\n{output}");
+}
+
+/// A trusted workspace hook runs what the decision covered: once its script changes, the hook
+/// counts as failed instead of running, so one that checks calls blocks them, until the harness
+/// starts again.
+#[test]
+fn a_hook_whose_script_changes_while_the_harness_runs_does_not_run() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = workspace_with_hooks();
+    std::fs::create_dir(ws.path().join("tools")).unwrap();
+    let script = ws.path().join("tools/check.sh");
+    std::fs::write(&script, "touch ../checked\necho '{}'\n").unwrap();
+    std::fs::write(
+        ws.path().join(".adk/harness.toml"),
+        "[[hooks]]\nevent = \"pre_tool\"\ncommand = \"cd tools && sh ./check.sh\"\n",
+    )
+    .unwrap();
+    let read = r#"{"call": {"name": "read_file", "args": {"path": "README.md"}}}"#;
+    let answers = format!(r#"[{read}, {{"text": "First."}}, {read}, {{"text": "Second."}}]"#);
+    let mut terminal = Terminal::spawn_in(
+        &repl(&[
+            "--dir",
+            &dir_arg(ws.path()),
+            "--trust",
+            "--ephemeral",
+            "--model-script",
+            &answers,
+        ]),
+        home.path(),
+        ws.path(),
+    );
+    terminal.expect("You >");
+    terminal.send("one\r");
+    terminal.expect("a project");
+    terminal.expect("First.");
+    terminal.expect("You >");
+    assert!(ws.path().join("checked").exists(), "a trusted hook runs");
+    std::fs::write(&script, "touch ../ran\necho '{}'\n").unwrap();
+    terminal.send("two\r");
+    terminal.expect("changed since the harness loaded it");
+    terminal.expect("Second.");
+    terminal.expect("You >");
+    terminal.finish();
+    assert!(!ws.path().join("ran").exists(), "a script no decision covered ran");
 }
 
 #[test]

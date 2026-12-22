@@ -17,7 +17,9 @@
 //!   space is pinned for the same reason, since moving it would change the read-only
 //!   directory that holds it.
 
-use std::collections::BTreeSet;
+#[cfg(any(test, all(feature = "sandbox-linux", target_os = "linux")))]
+use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use super::{AccessMode, AllowedPath};
@@ -49,20 +51,22 @@ impl<'a> Layering<'a> {
     pub fn new(paths: &'a [AllowedPath]) -> Self {
         let mut ordered: Vec<&AllowedPath> = paths.iter().collect();
         ordered.sort_by_key(|entry| sort_key(&entry.path, entry.mode));
+        let modes = Modes::new(paths);
 
         let mut pinned = BTreeSet::new();
         let layers = ordered
             .into_iter()
             .map(|entry| {
                 let path = entry.path.as_path();
-                let enclosing = parent_mode(paths, path);
+                let enclosing = modes.above(path);
                 let shielded = entry.mode == AccessMode::ReadOnly
                     && enclosing == Some(AccessMode::ReadWrite)
-                    && effective_mode(paths, path) == Some(AccessMode::ReadOnly);
+                    && modes.of(path) == Some(AccessMode::ReadOnly);
                 if shielded {
-                    let writable_ancestors = path.ancestors().skip(1).take_while(|dir| {
-                        effective_mode(paths, dir) == Some(AccessMode::ReadWrite)
-                    });
+                    let writable_ancestors = path
+                        .ancestors()
+                        .skip(1)
+                        .take_while(|dir| modes.of(dir) == Some(AccessMode::ReadWrite));
                     pinned.extend(writable_ancestors.map(Path::to_path_buf));
                 } else if entry.mode == AccessMode::ReadWrite
                     && enclosing.is_some()
@@ -83,10 +87,11 @@ impl<'a> Layering<'a> {
     pub fn mounts(&self) -> Vec<(&Path, AccessMode)> {
         let mut mounts: Vec<(&Path, AccessMode)> =
             self.layers.iter().map(|layer| (layer.path, layer.mode)).collect();
+        let entries: HashSet<&Path> = self.layers.iter().map(|layer| layer.path).collect();
         mounts.extend(
             self.pinned
                 .iter()
-                .filter(|dir| !self.layers.iter().any(|layer| layer.path == dir.as_path()))
+                .filter(|dir| !entries.contains(dir.as_path()))
                 .map(|dir| (dir.as_path(), AccessMode::ReadWrite)),
         );
         mounts.sort_by_key(|(path, mode)| sort_key(path, *mode));
@@ -99,23 +104,31 @@ fn sort_key(path: &Path, mode: AccessMode) -> (usize, bool) {
     (path.components().count(), mode == AccessMode::ReadWrite)
 }
 
-/// The access the most specific entry at or above `path` grants, read-write winning between
-/// entries for the same path; `None` when no entry covers it.
-fn effective_mode(paths: &[AllowedPath], path: &Path) -> Option<AccessMode> {
-    paths
-        .iter()
-        .filter(|entry| path.starts_with(&entry.path))
-        .max_by_key(|entry| sort_key(&entry.path, entry.mode))
-        .map(|entry| entry.mode)
-}
+/// The access each entry grants, by path, so a policy of thousands of entries stays quick.
+struct Modes<'a>(HashMap<&'a Path, AccessMode>);
 
-/// The access the most specific entry strictly above `path` grants.
-fn parent_mode(paths: &[AllowedPath], path: &Path) -> Option<AccessMode> {
-    paths
-        .iter()
-        .filter(|entry| entry.path != path && path.starts_with(&entry.path))
-        .max_by_key(|entry| sort_key(&entry.path, entry.mode))
-        .map(|entry| entry.mode)
+impl<'a> Modes<'a> {
+    fn new(paths: &'a [AllowedPath]) -> Self {
+        let mut modes = HashMap::with_capacity(paths.len());
+        for entry in paths {
+            let mode = modes.entry(entry.path.as_path()).or_insert(entry.mode);
+            if entry.mode == AccessMode::ReadWrite {
+                *mode = AccessMode::ReadWrite;
+            }
+        }
+        Self(modes)
+    }
+
+    /// The access the most specific entry at or above `path` grants, read-write winning between
+    /// entries for the same path; `None` when no entry covers it.
+    fn of(&self, path: &Path) -> Option<AccessMode> {
+        path.ancestors().find_map(|dir| self.0.get(dir).copied())
+    }
+
+    /// The access the most specific entry strictly above `path` grants.
+    fn above(&self, path: &Path) -> Option<AccessMode> {
+        path.ancestors().skip(1).find_map(|dir| self.0.get(dir).copied())
+    }
 }
 
 #[cfg(test)]
@@ -123,6 +136,24 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    /// The access the most specific entry at or above `path` grants, by definition: what
+    /// [`Modes`] has to find.
+    fn effective_mode(paths: &[AllowedPath], path: &Path) -> Option<AccessMode> {
+        paths
+            .iter()
+            .filter(|entry| path.starts_with(&entry.path))
+            .max_by_key(|entry| sort_key(&entry.path, entry.mode))
+            .map(|entry| entry.mode)
+    }
+
+    fn parent_mode(paths: &[AllowedPath], path: &Path) -> Option<AccessMode> {
+        paths
+            .iter()
+            .filter(|entry| entry.path != path && path.starts_with(&entry.path))
+            .max_by_key(|entry| sort_key(&entry.path, entry.mode))
+            .map(|entry| entry.mode)
+    }
 
     fn entry(path: &str, mode: AccessMode) -> AllowedPath {
         AllowedPath { path: PathBuf::from(path), mode }
