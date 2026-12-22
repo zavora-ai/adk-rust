@@ -4,7 +4,8 @@
 
 #![cfg(feature = "wallet")]
 
-mod support;
+#[path = "support/wallet.rs"]
+mod wallet_support;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,9 +22,9 @@ use adk_payments::wallet::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use support::wallet::{Fixture, SITE, at, finance, owner_approves};
+use wallet_support::{Fixture, SITE, at, finance, owner_approves};
 
-/// What a [`Payee`]'s bank does with the next payment.
+/// What the bank does with the next payment.
 #[derive(Clone, Copy)]
 enum Answer {
     Settle,
