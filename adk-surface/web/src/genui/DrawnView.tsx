@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { DrawnActionView, DrawnField, DrawnNode, DrawnSurface, FormState } from "../generated/api";
 import { EARLIER_VERSIONS, FORM_CHANGED_SEND_AGAIN, NOT_SENT_YET, SENDING } from "../generated/words";
@@ -56,8 +56,8 @@ export type ExtensionRenderers = Record<string, Record<string, ExtensionRenderer
  * click.
  *
  * A form shows and sends the values of the version it is given. What the person typed and hasn't
- * sent stays over them, and where the agent changed the same field the form says so and offers
- * the person's text back; `FormDrafts` keeps it when the form leaves the page.
+ * sent stays over them, and where the agent changed the same field, or what it asks, the form says
+ * so and offers the person's text back; `FormDrafts` keeps it when the form leaves the page.
  */
 export function DrawnView({
   surface,
@@ -65,6 +65,7 @@ export function DrawnView({
   superseded = false,
   earlier,
   changed = false,
+  removedAt,
   state,
   onSend,
   below,
@@ -83,6 +84,11 @@ export function DrawnView({
   earlier?: DrawnSurface[];
   /** An earlier version is in the thread: "Finance changed this form at 10:05" goes above it. */
   changed?: boolean;
+  /**
+   * The version that last took the surface away, when it was drawn again since: nothing typed
+   * before it is carried into this drawing.
+   */
+  removedAt?: number;
   /** The form's state once sent. */
   state?: FormState;
   /** Sends the form; absent where it cannot be sent from here. */
@@ -115,6 +121,7 @@ export function DrawnView({
         key={draftKey}
         surface={surface}
         draftKey={draftKey}
+        removedAt={removedAt}
         state={state}
         onSend={onSend}
         sent={sent}
@@ -159,6 +166,7 @@ export function opensWith(root: DrawnNode | null | undefined, title: string): bo
 function DrawnCard({
   surface,
   draftKey,
+  removedAt,
   state,
   onSend,
   sent,
@@ -167,13 +175,14 @@ function DrawnCard({
 }: {
   surface: DrawnSurface;
   draftKey: string;
+  removedAt?: number;
   state?: FormState;
   onSend?: SendForm;
   sent?: { actionId: string; args: Record<string, unknown> };
   renderers?: ExtensionRenderers;
   readOnly?: boolean;
 }) {
-  const draft = useDraft(draftKey, surface, readOnly);
+  const draft = useDraft(draftKey, surface, readOnly, removedAt);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [sending, setSending] = useState(false);
   const [problem, setProblem] = useState<string>();
@@ -278,9 +287,12 @@ function DrawnCard({
       {overtaken
         .filter((edit) => !inForm.has(edit.path))
         .map((edit) => (
-          <p key={edit.path} className="drawn-overtaken" role="status">
-            {visible(genuiLabels.tookOut(surface.agent.displayName, edit.label, edit.had))}
-          </p>
+          <Fragment key={edit.path}>
+            <p className="drawn-overtaken" role="status">
+              {visible(genuiLabels.tookOut(surface.agent.displayName, edit.label, edit.had))}
+            </p>
+            <Whole edit={edit} />
+          </Fragment>
         ))}
       {state && !refused ? (
         <p className="drawn-status" role="status">
@@ -366,6 +378,17 @@ interface RenderContext {
   inline?: string;
   /** A host's renderers of extension components. */
   renderers?: ExtensionRenderers;
+}
+
+/** The whole of a long text the form can no longer take back, for the person to copy. */
+function Whole({ edit }: { edit: Overtaken }) {
+  if (edit.fits || !edit.whole) return null;
+  return (
+    <details className="drawn-whole">
+      <summary>{genuiLabels.showWhole}</summary>
+      <p>{visible(edit.whole)}</p>
+    </details>
+  );
 }
 
 /** Numbers, dates and codes such as `[CLIENT]` read in mono (spec 3.3 §9). */
@@ -704,14 +727,17 @@ function Field({ node, context }: { node: DrawnNode; context: RenderContext }) {
   const overtaken = context.overtaken.get(field.path);
   const described = [error && `${id}-error`, overtaken && `${id}-changed`].filter(Boolean).join(" ") || undefined;
   const changed = overtaken && (
-    <span className="drawn-overtaken" role="status">
-      <span id={`${id}-changed`}>{visible(genuiLabels.changedAfterYou(context.surface.agent.displayName, overtaken.had))}</span>
-      {overtaken.fits && (
-        <button type="button" className="link" disabled={disabled} onClick={() => context.putBack(field.path)}>
-          {genuiLabels.putMineBack}
-        </button>
-      )}
-    </span>
+    <>
+      <span className="drawn-overtaken" role="status">
+        <span id={`${id}-changed`}>{visible(genuiLabels.changedAfterYou(context.surface.agent.displayName, overtaken.had))}</span>
+        {overtaken.fits && (
+          <button type="button" className="link" disabled={disabled} onClick={() => context.putBack(field.path)}>
+            {genuiLabels.putMineBack}
+          </button>
+        )}
+      </span>
+      <Whole edit={overtaken} />
+    </>
   );
   let input: ReactNode;
   switch (field.input) {

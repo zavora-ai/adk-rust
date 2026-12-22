@@ -19,16 +19,29 @@ import { CanvasWindow } from "../src/screens/CanvasWindow";
 
 const SESSION = "s-finance";
 
-/** The invoice form at `version` with `values` by data path, without the fields in `gone`. */
-function form(version: number, values: Record<string, unknown> = {}, over: Partial<DrawnSurface> = {}, gone: string[] = []): DrawnSurface {
+/**
+ * The invoice form at `version` with `values` by data path, without the fields in `gone` and with
+ * the fields in `labels` asking something else.
+ */
+function form(
+  version: number,
+  values: Record<string, unknown> = {},
+  over: Partial<DrawnSurface> = {},
+  gone: string[] = [],
+  labels: Record<string, string | undefined> = {},
+): DrawnSurface {
   const surface = invoiceForm(version, 10, version);
   const walk = (node: DrawnNode): DrawnNode => ({
     ...node,
+    text: node.field && node.field.path in labels ? labels[node.field.path] : node.text,
     field: node.field && node.field.path in values ? { ...node.field, value: values[node.field.path] } : node.field,
     children: node.children?.filter((child) => !gone.includes(child.field?.path ?? "")).map(walk),
   });
   return { ...surface, root: surface.root && walk(surface.root), callId: `c-draw-${version}`, ...over };
 }
+
+/** The version of the invoice form that takes it away. */
+const removed = (version: number) => form(version, {}, { deleted: true, root: undefined, actions: [], title: undefined });
 
 const other = (version = 1) => form(version, { "/amount": 99, "/to": "ben@example.com" }, { surfaceId: "invoice-11", title: "Invoice INV-11" });
 
@@ -73,6 +86,8 @@ function pane(entries: FeedEntry[], pinned: string, send = sending(), open: Deci
 
 /** The drawing at its latest version: earlier ones stay folded under it. */
 const live = () => within(document.querySelector(".drawn-place > .drawn") as HTMLElement);
+/** The latest version where an earlier one keeps its own place, for what was sent from it. */
+const current = () => within([...document.querySelectorAll(".drawn-place > .drawn")].pop() as HTMLElement);
 const amount = () => live().getByLabelText("Amount") as HTMLInputElement;
 const to = () => live().getByLabelText("To") as HTMLInputElement;
 const retype = async (input: HTMLInputElement, text: string) => {
@@ -184,6 +199,31 @@ describe("a drawn form in the canvas", () => {
     expect((send.mock.calls[0]?.[0] as Extract<Command, { type: "submitDrawn" }>).values).not.toHaveProperty("/amount");
   });
 
+  it("gives back the whole of a long text the form can no longer take", async () => {
+    const { rerender } = render(pane([entry(1, form(1))], "invoice-10"));
+    const typed = `${"a line of the note, ".repeat(20)}and its end`;
+    await userEvent.clear(to());
+    await userEvent.click(to());
+    await userEvent.paste(typed);
+    const whole = () => screen.getByText("Show all of it").closest("details")?.lastElementChild?.textContent;
+    // The field is gone.
+    rerender(pane([entry(1, form(1)), entry(2, form(2, {}, {}, ["/to"]))], "invoice-10"));
+    expect(screen.getByText(/^Finance took out To after you edited it. You had: a line/).textContent?.length).toBeLessThan(150);
+    expect(whole()).toBe(typed);
+    // The field takes something else.
+    const dated = form(3, { "/to": "2026-12-01" });
+    const field = dated.root?.children?.[0]?.children?.[0]?.field;
+    if (field) field.input = "date";
+    rerender(pane([entry(1, form(1)), entry(3, dated)], "invoice-10"));
+    expect(to().value).toBe("2026-12-01");
+    expect(screen.queryByRole("button", { name: "Put mine back" })).toBeNull();
+    expect(whole()).toBe(typed);
+    // A text the form can take back needs no copy.
+    rerender(pane([entry(1, form(1)), entry(4, form(4, { "/to": "ben@example.com" }))], "invoice-10"));
+    expect(screen.getByRole("button", { name: "Put mine back" })).toBeTruthy();
+    expect(screen.queryByText("Show all of it")).toBeNull();
+  });
+
   it("starts the next version of a sent form from the agent's values", async () => {
     const { rerender } = render(pane([entry(1, form(1))], "invoice-10"));
     await retype(amount(), "7777");
@@ -279,6 +319,132 @@ describe("a drawn form in the thread", () => {
     rerender(page([entry(1, form(1)), entry(2, form(2, { "/amount": 5200 }))]));
     expect(amount().value).toBe("5200");
     expect(screen.getByText("Finance changed this after you edited it. You had: 7777")).toBeTruthy();
+  });
+
+  it("never answers another question with what was typed for the one before it", async () => {
+    const send = sending();
+    const asked = form(1, { "/amount": "" }, { title: "How much do I owe you?" });
+    const refund = form(2, { "/amount": "" }, { title: "Refund to send to Ben" }, [], { "/amount": "Refund" });
+    const { rerender } = render(page([entry(1, asked)], send));
+    await userEvent.type(amount(), "7777");
+    rerender(page([entry(1, asked), entry(2, refund)], send));
+    const field = () => live().getByLabelText("Refund") as HTMLInputElement;
+    expect(field().value).toBe("");
+    expect(screen.getByText("Finance changed this after you edited it. You had: 7777")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Put mine back" })).toBeTruthy();
+    await pressSend();
+    expect(send.mock.calls[0]?.[0]).toMatchObject({ version: 2, values: { "/amount": null } });
+  });
+
+  it("puts what was typed under the new question only when the person says so", async () => {
+    const send = sending();
+    const relabelled = form(2, {}, {}, [], { "/amount": "Amount in euros" });
+    const { rerender } = render(page([entry(1, form(1))], send));
+    await retype(amount(), "7777");
+    rerender(page([entry(1, form(1)), entry(2, relabelled)], send));
+    const field = () => live().getByLabelText("Amount in euros") as HTMLInputElement;
+    expect(field().value).toBe("4200");
+    await userEvent.click(screen.getByRole("button", { name: "Put mine back" }));
+    expect(field().value).toBe("7777");
+    expect(screen.queryByText(/after you edited it/)).toBeNull();
+    // It is that question's answer from then on.
+    rerender(page([entry(1, form(1)), entry(2, relabelled), entry(3, form(3, {}, {}, [], { "/amount": "Amount in euros" }))], send));
+    expect(field().value).toBe("7777");
+    await pressSend();
+    expect(send.mock.calls[0]?.[0]).toMatchObject({ version: 3, values: { "/amount": 7777 } });
+  });
+
+  it("never ticks another box", async () => {
+    const send = sending();
+    const { rerender } = render(page([entry(1, form(1))], send));
+    await userEvent.click(live().getByLabelText("Send a copy to me"));
+    rerender(page([entry(1, form(1)), entry(2, form(2, {}, {}, [], { "/copy": "Delete the invoice" }))], send));
+    expect((live().getByLabelText("Delete the invoice") as HTMLInputElement).checked).toBe(false);
+    expect(screen.getByText("Finance changed this after you edited it. You had: ticked")).toBeTruthy();
+    await pressSend();
+    expect(send.mock.calls[0]?.[0]).toMatchObject({ values: { "/copy": false } });
+  });
+
+  it("tells one question from another by the title when the field has no label", async () => {
+    const unnamed = (version: number, title: string) => form(version, { "/amount": "" }, { title }, [], { "/amount": undefined });
+    const field = () => document.querySelector('.drawn-place > .drawn input[inputmode="decimal"]') as HTMLInputElement;
+    const { rerender } = render(page([entry(1, unnamed(1, "How much do I owe you?"))]));
+    await userEvent.type(field(), "7777");
+    rerender(page([entry(1, unnamed(1, "How much do I owe you?")), entry(2, unnamed(2, "How much do I owe you?"))]));
+    expect(field().value).toBe("7777");
+    rerender(page([entry(1, unnamed(1, "How much do I owe you?")), entry(3, unnamed(3, "Refund to send to Ben"))]));
+    expect(field().value).toBe("");
+    expect(screen.getByText("Finance changed this after you edited it. You had: 7777")).toBeTruthy();
+  });
+
+  it.each(["the thread", "the canvas"])("keeps nothing typed in a form the agent took away, in %s", async (where) => {
+    const send = sending();
+    const at = (...entries: FeedEntry[]) =>
+      where === "the canvas" ? pane(entries, "invoice-10", send) : <FormDrafts>{page(entries, send)}</FormDrafts>;
+    const { rerender } = render(at(entry(1, form(1))));
+    await retype(amount(), "7777");
+    rerender(at(entry(1, form(1)), entry(2, removed(2))));
+    expect(screen.queryByLabelText("Amount")).toBeNull();
+    const again = [entry(1, form(1)), entry(2, removed(2)), entry(3, form(3))];
+    rerender(at(...again));
+    expect(amount().value).toBe("4200");
+    expect(screen.queryByText(/after you edited it/)).toBeNull();
+    expect(screen.queryByText("Not sent yet")).toBeNull();
+    // What is typed in the new one stays with it.
+    await retype(to(), "cara@example.com");
+    rerender(at(...again, entry(4, form(4, { "/amount": 5200 }))));
+    expect(to().value).toBe("cara@example.com");
+    await pressSend();
+    expect(send.mock.calls[0]?.[0]).toMatchObject({ version: 4, values: { "/amount": 5200, "/to": "cara@example.com" } });
+  });
+
+  it("keeps nothing typed when the removal and the next drawing arrive together", async () => {
+    const at = (...entries: FeedEntry[]) => page(entries);
+    const { rerender } = render(at(entry(1, form(1))));
+    await retype(amount(), "7777");
+    rerender(at(entry(1, form(1)), entry(2, removed(2)), entry(3, form(3))));
+    expect(amount().value).toBe("4200");
+    expect(screen.queryByText("Not sent yet")).toBeNull();
+  });
+
+  it("shows a refused send's text at once in the version that came meanwhile", async () => {
+    const home = (entries: FeedEntry[]) => <FormDrafts>{page(entries)}</FormDrafts>;
+    const versions = [entry(1, form(1)), entry(2, form(2))];
+    const refused: FeedEntry = {
+      seq: 3,
+      at: "2026-11-20T10:03:00Z",
+      atText: "10:03",
+      items: [{ kind: "drawnSent", sent: sentFrom(form(1), { held: false, text: "Finance can't use send_invoice here" }) }],
+    };
+    const { rerender } = render(home([entry(1, form(1))]));
+    await retype(amount(), "7777");
+    await pressSend();
+    rerender(home(versions));
+    expect(current().getByLabelText<HTMLInputElement>("Amount").value).toBe("4200");
+    rerender(home([...versions, refused]));
+    expect(current().getByLabelText<HTMLInputElement>("Amount").value).toBe("7777");
+    expect(current().getByText("Not sent yet")).toBeTruthy();
+    await userEvent.type(current().getByLabelText("To"), "x");
+    expect(current().getByLabelText<HTMLInputElement>("Amount").value).toBe("7777");
+  });
+
+  it("gives a refused send's text back when the person went on typing before the refusal", async () => {
+    const home = (entries: FeedEntry[]) => <FormDrafts>{page(entries)}</FormDrafts>;
+    const versions = [entry(1, form(1)), entry(2, form(2))];
+    const refused: FeedEntry = {
+      seq: 3,
+      at: "2026-11-20T10:03:00Z",
+      atText: "10:03",
+      items: [{ kind: "drawnSent", sent: sentFrom(form(1), { held: false, text: "Finance can't use send_invoice here" }) }],
+    };
+    const { rerender } = render(home([entry(1, form(1))]));
+    await retype(amount(), "7777");
+    await pressSend();
+    rerender(home(versions));
+    await retype(to(), "cara@example.com");
+    rerender(home([...versions, refused]));
+    expect(current().getByLabelText<HTMLInputElement>("Amount").value).toBe("7777");
+    expect(current().getByLabelText<HTMLInputElement>("To").value).toBe("cara@example.com");
   });
 
   it("shows an earlier version with the values it was drawn with", async () => {

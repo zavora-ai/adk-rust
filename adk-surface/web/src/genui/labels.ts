@@ -8,6 +8,7 @@ export const genuiLabels = {
   changedAfterYou: (agent: string, had: string) => `${agent} changed this after you edited it. You had: ${had}`,
   tookOut: (agent: string, field: string, had: string) => `${agent} took out ${field} after you edited it. You had: ${had}`,
   putMineBack: "Put mine back",
+  showWhole: "Show all of it",
   ticked: "ticked",
   notTicked: "not ticked",
   nothing: "nothing",
