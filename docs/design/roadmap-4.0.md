@@ -110,6 +110,7 @@ more reliable than absolute times.
 | PERF-6 | Every SQLite store uses a write-ahead log, and the in-memory budget ledger drops settled holds | `adk-session`, `adk-core` | Planned |
 | DUR-8 | A team budget continues across the attempts of a durable run, as the run budget does | `adk-agent`, `adk-server` | Planned |
 | TRUST-1 | An unattended run on Linux has a preset that approves less than `--yes`: publishing and other outside effects still wait for a person | `adk-harness`, `adk-cli` | Planned |
+| TRUST-2 | A trust decision also covers the workspace files a trusted server or hook loads in turn | `adk-harness` | Planned |
 | DX-1 | `ask` and `ask_typed` return an agent's answer in one call; a session is created on first use | `adk-runner`, `adk-core` | Planned |
 | DX-2 | Three reading paths by role; everything else is reference | documentation | Planned |
 | DX-3 | A test with a scripted model in every template, and a "Test your agent" page | `cargo-adk` | Planned |
