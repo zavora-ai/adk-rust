@@ -1468,8 +1468,8 @@ impl HarnessPolicy {
                     reason.push_str(&format!(" ({path} is protected)"));
                 }
             } else {
-                reason
-                    .push_str(&format!(" ({path} resolves through a symlink to a protected path)"));
+                // By where a link leads, or because the workspace's servers or hooks run it.
+                reason.push_str(&format!(" ({path} is or leads to a protected file)"));
             }
         }
         if base == TableDecision::Deny {

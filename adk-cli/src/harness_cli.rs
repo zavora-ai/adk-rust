@@ -433,7 +433,9 @@ impl Setup {
         approval_service: Option<Arc<dyn ApprovalService>>,
         extras: AgentExtras,
     ) -> Result<HarnessAgent> {
-        let workspace = Workspace::new(&self.resolved.workspace).allow_bash(true);
+        let workspace = Workspace::new(&self.resolved.workspace)
+            .allow_bash(true)
+            .allow_bash_reads(ResolvedHarnessArgs::sandbox_reads(user_config().as_deref())?);
         let attended = prompter.is_some() && approval_service.is_none();
         let mut builder = HarnessAgent::builder(name).shell_supervisor(self.shells(attended));
         // An added agent runs on its own model when it names one (spec 3.3 decision 21).

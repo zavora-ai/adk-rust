@@ -68,6 +68,11 @@ cp .env.example .env       # set ANTHROPIC_API_KEY
 cargo test                 # publishing waits for a decision; no API key needed
 ```
 
+> **Note:** keep `.env` out of git, and give it only keys the agent itself needs. The file
+> tools refuse it. A sandboxed `bash` command cannot read it on macOS or Linux; on the host and
+> on Windows a command can, and only values that look like secrets are redacted from its output
+> ([Secret files](../harness/shell-and-sandbox.md#secret-files)).
+
 The project depends on one crate:
 
 ```toml

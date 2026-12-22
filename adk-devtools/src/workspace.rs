@@ -49,6 +49,10 @@ pub struct Workspace {
     kill_group_on_exit: bool,
     /// Files that `grep` and `glob` skip and `read_file` refuses.
     exclude: Vec<glob::Pattern>,
+    /// Excluded files a sandboxed `bash` command may read all the same.
+    bash_reads: Vec<glob::Pattern>,
+    /// Whether values that look like secrets are redacted from a command's output.
+    redact_output: bool,
 }
 
 /// The most bytes of a `bash` command's output its output file keeps unless
@@ -87,6 +91,22 @@ pub const DEFAULT_ENV_ALLOWLIST: &[&str] =
 /// ```
 pub const DEFAULT_EXCLUDE_GLOBS: &[&str] =
     &[".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "*.p12", "*.pfx"];
+
+/// Excluded files a sandboxed `bash` command may read by default: the templates a project
+/// commits beside its dotenv file, which hold no values, and the bundle of public certificates
+/// that HTTP clients read under this name.
+///
+/// # Example
+///
+/// ```rust
+/// use std::path::Path;
+///
+/// let ws = adk_devtools::Workspace::new("./my-repo");
+/// assert!(ws.bash_may_read(Path::new(".env.example")));
+/// assert!(!ws.bash_may_read(Path::new(".env")));
+/// ```
+pub const DEFAULT_BASH_READ_GLOBS: &[&str] =
+    &[".env.example", ".env.sample", ".env.template", "cacert.pem"];
 
 /// Exclusion patterns match regardless of case, since `.ENV` names `.env` on a
 /// case-insensitive file system, and `*` never crosses a `/`.
@@ -129,6 +149,10 @@ impl Workspace {
             env_allowlist: DEFAULT_ENV_ALLOWLIST.iter().map(|k| (*k).to_string()).collect(),
             kill_group_on_exit: true,
             exclude: compile_excludes(DEFAULT_EXCLUDE_GLOBS.iter().map(|glob| (*glob).to_string())),
+            bash_reads: compile_excludes(
+                DEFAULT_BASH_READ_GLOBS.iter().map(|glob| (*glob).to_string()),
+            ),
+            redact_output: true,
         }
     }
 
@@ -312,22 +336,114 @@ impl Workspace {
     /// assert!(!ws.is_excluded(Path::new("src/keys.rs")));
     /// ```
     pub fn is_excluded(&self, path: &Path) -> bool {
-        if self.exclude.is_empty() {
+        self.matches(&self.exclude, path)
+    }
+
+    /// Whether `path`, relative to the root or inside it, or one of its components matches one
+    /// of `patterns`.
+    fn matches(&self, patterns: &[glob::Pattern], path: &Path) -> bool {
+        if patterns.is_empty() {
             return false;
         }
         let relative = path.strip_prefix(&self.root).unwrap_or(path);
-        self.exclude.iter().any(|pattern| {
-            pattern.matches_path_with(relative, EXCLUDE_MATCH)
-                || relative.components().any(|component| match component {
-                    Component::Normal(name) => {
-                        pattern.matches_with(&name.to_string_lossy(), EXCLUDE_MATCH)
-                    }
-                    Component::Prefix(_)
-                    | Component::RootDir
-                    | Component::CurDir
-                    | Component::ParentDir => false,
-                })
+        // A case-insensitive volume also opens a name through letters whose capitals are ASCII,
+        // such as `ſ` for `s`, which the ASCII comparison of a pattern does not know.
+        let folded = relative.to_str().filter(|text| !text.is_ascii()).map(|text| {
+            let upper = text.chars().flat_map(char::to_uppercase);
+            PathBuf::from(upper.flat_map(char::to_lowercase).collect::<String>())
+        });
+        std::iter::once(relative).chain(folded.as_deref()).any(|path| {
+            patterns.iter().any(|pattern| {
+                pattern.matches_path_with(path, EXCLUDE_MATCH)
+                    || path.components().any(|component| match component {
+                        Component::Normal(name) => {
+                            pattern.matches_with(&name.to_string_lossy(), EXCLUDE_MATCH)
+                        }
+                        Component::Prefix(_)
+                        | Component::RootDir
+                        | Component::CurDir
+                        | Component::ParentDir => false,
+                    })
+            })
         })
+    }
+
+    /// The exclusion patterns, as globs, for a launcher whose sandbox refuses the same files.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// let ws = adk_devtools::Workspace::new("./my-repo").exclude_globs(["secrets/**".to_string()]);
+    /// assert_eq!(ws.exclude_patterns().collect::<Vec<_>>(), ["secrets/**"]);
+    /// ```
+    pub fn exclude_patterns(&self) -> impl Iterator<Item = &str> {
+        self.exclude.iter().map(glob::Pattern::as_str)
+    }
+
+    /// Let sandboxed `bash` commands read the excluded files that match `globs`, for a build or
+    /// a test that needs one, in addition to [`DEFAULT_BASH_READ_GLOBS`].
+    ///
+    /// A sandboxing launcher keeps commands from reading what
+    /// [`exclude_globs`](Self::exclude_globs) names; this lifts that for the files it matches,
+    /// as they are matched there. `read_file`, `grep` and `glob` still leave them out, and
+    /// their values are still redacted from output where they look like secrets. A command run
+    /// on the host reads every file the user can, whatever this says.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::path::Path;
+    ///
+    /// use adk_devtools::Workspace;
+    ///
+    /// let ws = Workspace::new("./my-repo").allow_bash_reads([".env.test".to_string()]);
+    /// assert!(ws.bash_may_read(Path::new("api/.env.test")));
+    /// assert!(!ws.bash_may_read(Path::new(".env")));
+    /// assert!(ws.is_excluded(Path::new("api/.env.test")), "the file tools still refuse it");
+    /// ```
+    #[must_use]
+    pub fn allow_bash_reads(mut self, globs: impl IntoIterator<Item = String>) -> Self {
+        self.bash_reads.extend(compile_excludes(globs));
+        self
+    }
+
+    /// The patterns [`allow_bash_reads`](Self::allow_bash_reads) added, after
+    /// [`DEFAULT_BASH_READ_GLOBS`].
+    pub fn bash_read_patterns(&self) -> impl Iterator<Item = &str> {
+        self.bash_reads.iter().map(glob::Pattern::as_str)
+    }
+
+    /// Whether a sandboxed `bash` command may read `path`: it is not
+    /// [excluded](Self::is_excluded), or [`allow_bash_reads`](Self::allow_bash_reads) lets
+    /// commands read it.
+    pub fn bash_may_read(&self, path: &Path) -> bool {
+        !self.is_excluded(path) || self.matches(&self.bash_reads, path)
+    }
+
+    /// Set whether values in a command's output that look like secrets are replaced, as
+    /// [`redact_secrets`](crate::redact_secrets) does. On by default.
+    ///
+    /// The result, the progress events and the output file are all redacted, so neither the
+    /// model nor a session store receives the value. A secret that has no recognizable shape
+    /// passes. While it is on, a line reaches the caller once it ends.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_devtools::Workspace;
+    ///
+    /// assert!(Workspace::new(".").redacts_bash_output());
+    /// assert!(!Workspace::new(".").redact_bash_output(false).redacts_bash_output());
+    /// ```
+    #[must_use]
+    pub fn redact_bash_output(mut self, yes: bool) -> Self {
+        self.redact_output = yes;
+        self
+    }
+
+    /// Whether a command's output is redacted ([`redact_bash_output`](Self::redact_bash_output)).
+    pub fn redacts_bash_output(&self) -> bool {
+        self.redact_output
     }
 
     /// Whether `bash` inherits the parent environment.
@@ -487,53 +603,51 @@ impl Workspace {
         &self,
         target: &Path,
     ) -> Result<Vec<u8>, DevToolError> {
-        #[cfg(any(unix, windows))]
-        {
-            #[cfg(unix)]
-            use std::io::Read as _;
-            #[cfg(unix)]
-            use std::os::unix::fs::MetadataExt as _;
-
-            let relative = self.beneath_root(target)?;
-            let root = self.root.clone();
-            #[cfg(unix)]
-            let read =
-                tokio::task::spawn_blocking(move || -> std::io::Result<Result<Vec<u8>, u64>> {
-                    let dir = crate::beneath::open_root(&root)?;
-                    let opened = crate::beneath::open_beneath(&dir, &relative, libc::O_RDONLY, 0)?;
-                    let mut file = std::fs::File::from(opened);
-                    let meta = file.metadata()?;
-                    if meta.is_file() && meta.nlink() > 1 {
-                        return Ok(Err(meta.nlink()));
-                    }
-                    let mut contents = Vec::new();
-                    file.read_to_end(&mut contents)?;
-                    Ok(Ok(contents))
-                })
-                .await
-                .map_err(|error| {
-                    DevToolError::Other(format!("the read did not complete: {error}"))
-                })?;
-            #[cfg(windows)]
-            let read =
-                tokio::task::spawn_blocking(move || crate::beneath::read_beneath(&root, &relative))
-                    .await
-                    .map_err(|error| {
-                        DevToolError::Other(format!("the read did not complete: {error}"))
-                    })?;
-            match read {
-                Ok(Ok(contents)) => Ok(contents),
-                Ok(Err(links)) => Err(DevToolError::Other(format!(
+        let (ws, path) = (self.clone(), target.to_path_buf());
+        tokio::task::spawn_blocking(move || ws.read_unless_linked(&path))
+            .await
+            .map_err(|error| DevToolError::Other(format!("the read did not complete: {error}")))??
+            .map_err(|links| {
+                DevToolError::Other(format!(
                     "'{}' has {links} hard links, and another link to it can lie outside the \
                      workspace, so the file tools do not read it; copy it to a new file to read it",
                     self.display(target)
-                ))),
-                Err(error) => Err(self.open_error(target, error)),
-            }
+                ))
+            })
+    }
+
+    /// The bytes of the file at `target`, opened beneath the root following no symlink, or how
+    /// many hard links it has when that is more than one. It blocks.
+    pub(crate) fn read_unless_linked(
+        &self,
+        target: &Path,
+    ) -> Result<Result<Vec<u8>, u64>, DevToolError> {
+        #[cfg(any(unix, windows))]
+        {
+            let relative = self.beneath_root(target)?;
+            #[cfg(unix)]
+            let read = || -> std::io::Result<Result<Vec<u8>, u64>> {
+                use std::io::Read as _;
+                use std::os::unix::fs::MetadataExt as _;
+
+                let dir = crate::beneath::open_root(&self.root)?;
+                let opened = crate::beneath::open_beneath(&dir, &relative, libc::O_RDONLY, 0)?;
+                let mut file = std::fs::File::from(opened);
+                let meta = file.metadata()?;
+                if meta.is_file() && meta.nlink() > 1 {
+                    return Ok(Err(meta.nlink()));
+                }
+                let mut contents = Vec::new();
+                file.read_to_end(&mut contents)?;
+                Ok(Ok(contents))
+            };
+            #[cfg(windows)]
+            let read = || crate::beneath::read_beneath(&self.root, &relative);
+            read().map_err(|error| self.open_error(target, error))
         }
         #[cfg(not(any(unix, windows)))]
         {
-            Ok(tokio::fs::read(target).await?)
+            Ok(Ok(std::fs::read(target)?))
         }
     }
 
@@ -1822,6 +1936,9 @@ mod tests {
             "bundle.p12",
             "bundle.pfx",
             ".ENV",
+            // Spellings a case-insensitive volume opens as `id_rsa` and `server.key`.
+            "id_r\u{17f}a",
+            "server.\u{212a}ey",
         ] {
             assert!(ws.is_excluded(Path::new(secret)), "{secret} was not excluded");
             assert!(ws.is_excluded(&dir.path().join(secret)), "absolute {secret} was not excluded");
@@ -1829,6 +1946,26 @@ mod tests {
         for ordinary in ["src/main.rs", "environment.md", "keys.rs", "README.md", ".envrc"] {
             assert!(!ws.is_excluded(Path::new(ordinary)), "{ordinary} was excluded");
         }
+    }
+
+    /// Letting commands read a file changes nothing for the file tools.
+    #[test]
+    fn commands_may_read_an_excluded_file_only_when_it_is_named() {
+        let ws = Workspace::new(".");
+        for (path, readable) in [
+            ("src/main.rs", true),
+            (".env.example", true),
+            ("venv/certifi/cacert.pem", true),
+            (".env", false),
+            (".env.test", false),
+            ("certs/server.pem", false),
+        ] {
+            assert_eq!(ws.bash_may_read(Path::new(path)), readable, "{path}");
+        }
+        let ws = ws.allow_bash_reads([".env.test".to_string()]);
+        assert!(ws.bash_may_read(Path::new("api/.env.test")));
+        assert!(!ws.bash_may_read(Path::new(".env")));
+        assert!(ws.is_excluded(Path::new("api/.env.test")));
     }
 
     #[test]
