@@ -936,57 +936,50 @@ impl Supervision {
         (count, background)
     }
 
-    /// What `run` may still spend of the cost it declared, in micro-USD; 0 when it declared
-    /// none (spec 3.2 §7.9).
+    /// What the day must have left for `run` to start, in micro-USD: the cost it declared, or 0
+    /// when it declared none or has already called a model (spec 3.2 §7.9).
     ///
-    /// | Declared by | Counted |
+    /// | Declared by | Counted before its first model call |
     /// |---|---|
     /// | The agenda item it runs | The item's cost cap |
-    /// | The run's own `runLimits`, or the budget of the goal it runs | The lower of the two, less what the process already spent, at most `cap` |
+    /// | The run's own `runLimits`, or the budget of the goal it runs | The lower of the two, at most `cap` |
     ///
-    /// Without the bound by `cap` a goal whose budget spans several days would never start:
-    /// it starts on a day with the whole cap left, and [`hold_over_cap`](Self::hold_over_cap)
-    /// parks it when the day's cap is reached.
+    /// Without the bound by `cap` a goal whose budget spans several days would never start.
+    /// Admission decides at every claim, and work that has started comes back after an
+    /// approval, a freeze, a preemption or a restart: it needs only that something is left,
+    /// since [`hold_over_cap`](Self::hold_over_cap) parks it when the day's cap is reached.
     async fn need(&self, run: &RunRecord, meta: &ProcessMeta, cap: Option<u64>) -> u64 {
-        if let Some(id) = &meta.agenda_item {
-            return match self.agenda.get(id).await {
-                Ok(Some(item)) => {
-                    item.budget.and_then(|budget| budget.max_cost_micro_usd).unwrap_or(0)
-                }
-                _ => 0,
-            };
-        }
-        let limits = adk_core::RunLimits::of_input(&run.input).ok().flatten();
-        let own = limits.and_then(|limits| limits.budget?.max_cost_micro_usd);
-        let goal = if meta.kind == ProcessKind::Goal || run.target == GOAL_TARGET {
-            match self.progress_for(&run.target, &meta.partition) {
-                Some(progress) => progress
-                    .goal_progress(run)
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|goal| Some((goal.max_cost?, goal.spend))),
-                None => None,
+        let declared = if let Some(id) = &meta.agenda_item {
+            match self.agenda.get(id).await {
+                Ok(Some(item)) => item.budget.and_then(|budget| budget.max_cost_micro_usd),
+                _ => None,
             }
         } else {
-            None
+            let limits = adk_core::RunLimits::of_input(&run.input).ok().flatten();
+            let own = limits.and_then(|limits| limits.budget?.max_cost_micro_usd);
+            let mut goal = None;
+            if (meta.kind == ProcessKind::Goal || run.target == GOAL_TARGET)
+                && let Some(source) = self.progress_for(&run.target, &meta.partition)
+                && let Ok(Some(progress)) = source.goal_progress(run).await
+                && let Some(max) = progress.max_cost
+            {
+                // A goal counts its spend over every run that worked on it.
+                if progress.spend > 0 {
+                    return 0;
+                }
+                goal = Some(max);
+            }
+            [own, goal].into_iter().flatten().min().map(|max| max.min(cap.unwrap_or(u64::MAX)))
         };
-        if own.is_none() && goal.is_none() {
-            return 0;
-        }
+        let Some(declared) = declared else { return 0 };
         let scope = crate::stores::SpendScope::Process(run.run_id.clone());
         let today = self.clock.now().date_naive();
-        let spent = self
+        let used = self
             .processes
-            .spend(&scope, run.created_at.date_naive(), today)
+            .usage(&scope, run.created_at.date_naive(), today)
             .await
             .unwrap_or_default();
-        let left = [
-            own.map(|max| max.saturating_sub(spent)),
-            // A goal counts its spend over every run that worked on it.
-            goal.map(|(max, counted)| max.saturating_sub(counted.max(spent))),
-        ];
-        left.into_iter().flatten().min().unwrap_or(0).min(cap.unwrap_or(u64::MAX))
+        if used.model_calls > 0 || used.micro_usd > 0 { 0 } else { declared }
     }
 
     /// Holds the unattended process `pid` this replica runs once a daily limit admission

@@ -46,13 +46,16 @@ that says why, and carries the label `kernel.admission`:
 | Its agent's daily limit | `at` the next UTC midnight | `the agent's daily limit` | The next UTC day, or at once when the added agent's daily limit changes |
 | A slot | `manual` | `quota` | When a process of its partition parks or finishes; human turns first, then oldest first |
 
-What a process may still cost counts at admission when it is declared:
+A process starts only on a day that has the cost it declared left:
 
-| Declared by | Counted against the day's cap |
+| Declared by | Must be left of the day's cap |
 |---|---|
 | An agenda item's budget | Its cost cap |
-| `runLimits.budget.maxCostMicroUsd` in the run's input, or `goal --max-cost` | The cap less what the process already spent, at most the day's whole cap |
-| Nothing | 0: the process starts while the day has anything left |
+| `runLimits.budget.maxCostMicroUsd` in the run's input, or `goal --max-cost` | That cost, at most the day's whole cap |
+| Nothing, or any of these once the process has called a model | Anything |
+
+A process that has started goes on after an approval, a lifted freeze, a preemption or a
+restart while the cap is not used up; it parks at its next model call once it is.
 
 An agenda item the kernel schedules during quiet hours is enqueued with `not_before` at the
 window's end, so its worker does not claim it until then. Admission runs again at every
