@@ -77,8 +77,8 @@ more reliable than absolute times.
 | REL-5 | Late tool results pass the acting agent's guardrails in every wrapper | `adk-agent`, `adk-harness` | In progress ([#1689](https://github.com/zavora-ai/adk-rust/pull/1689)) |
 | REL-6 | Several skills stay active together | `adk-agent`, `adk-skill` | In progress ([#1689](https://github.com/zavora-ai/adk-rust/pull/1689)) |
 | REL-7 | A graph resumed after its nodes changed fails with a coded error instead of finishing | `adk-graph` | In progress ([#1689](https://github.com/zavora-ai/adk-rust/pull/1689)) |
-| REL-8 | A request digest is computed only when a receipt or journal needs it, in a versioned format | `adk-core` | In progress |
-| REL-9 | Spend, budget and checkpoint stores use their indexes and a write-ahead log | `adk-session`, `adk-graph` | In progress |
+| REL-8 | A request digest is computed only when a receipt or journal needs it, in a versioned format | `adk-core` | In progress ([#1698](https://github.com/zavora-ai/adk-rust/pull/1698)) |
+| REL-9 | Spend, budget and checkpoint stores use their indexes and a write-ahead log | `adk-session`, `adk-graph` | In progress ([#1698](https://github.com/zavora-ai/adk-rust/pull/1698)) |
 | REL-10 | Gemini Interactions, Bedrock and large Anthropic events work in the default configuration | `adk-model`, `adk-anthropic` | In progress |
 | REL-11 | Keyword memory answers ordinary questions on every backend | `adk-memory` | In progress |
 | REL-12 | Built-in guardrails screen thinking text | `adk-guardrail` | In progress |
