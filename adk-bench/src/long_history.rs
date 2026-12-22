@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 
 use adk_agent::LlmAgentBuilder;
 use adk_core::{
-    Content, FinishReason, Llm, LlmRequest, LlmResponse, LlmResponseStream, Part, RunConfig,
-    SessionId, Tool, ToolContext, UserId,
+    Content, FinishReason, Llm, LlmRequest, LlmResponse, LlmResponseStream, Part, Receipt,
+    ReceiptSink, RunBudget, RunConfig, SessionId, Tool, ToolContext, UserId,
 };
 use adk_runner::Runner;
 use adk_session::{CreateRequest, GetRequest, InMemorySessionService, SessionService};
@@ -57,6 +57,34 @@ pub enum LongHistoryMode {
     /// One `Runner::run` whose model calls the tool once per step, then answers: an autonomous
     /// run whose conversation grows inside one invocation.
     Loop,
+}
+
+/// What meters the model calls of a long-history run.
+///
+/// Metering runs at every model call, so work of its own that grows with the history shows as
+/// a metered run pulling away from an unmetered one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum LongHistoryMetering {
+    /// Nothing.
+    #[default]
+    Unmetered,
+    /// A run budget no run reaches.
+    Budget,
+    /// The same budget, and a receipt sink that discards what it is given.
+    Receipts,
+}
+
+/// Discards receipts, so the sink adds no growth of its own.
+#[derive(Debug)]
+struct DiscardReceipts;
+
+#[async_trait]
+impl ReceiptSink for DiscardReceipts {
+    async fn record(&self, _receipt: &Receipt) -> adk_core::Result<()> {
+        Ok(())
+    }
 }
 
 /// Configuration of a [`run_long_history`] run.
@@ -224,6 +252,32 @@ impl LongHistoryBench {
     ///
     /// Returns [`BenchError::Llm`] when the agent, the runner or the session cannot be built.
     pub async fn new(config: &LongHistoryConfig) -> Result<Self> {
+        Self::metered(config, LongHistoryMetering::Unmetered).await
+    }
+
+    /// Like [`new`](Self::new), with `metering` on every model call.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_bench::long_history::{LongHistoryBench, LongHistoryConfig, LongHistoryMetering};
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> adk_bench::Result<()> {
+    /// let config = LongHistoryConfig::default();
+    /// let bench = LongHistoryBench::metered(&config, LongHistoryMetering::Budget).await?;
+    /// assert_eq!(bench.turn().await?, 4);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BenchError::Llm`] when the agent, the runner or the session cannot be built.
+    pub async fn metered(
+        config: &LongHistoryConfig,
+        metering: LongHistoryMetering,
+    ) -> Result<Self> {
         let model = Arc::new(ScriptedModel {
             mode: config.mode,
             steps: config.steps,
@@ -247,16 +301,21 @@ impl LongHistoryBench {
             })
             .await
             .map_err(|error| BenchError::Llm(error.to_string()))?;
-        let runner = Runner::builder()
+        let mut runner = Runner::builder()
             .app_name(APP)
             .agent(Arc::new(agent))
             .session_service(Arc::clone(&sessions) as Arc<dyn SessionService>)
             .run_config(RunConfig {
                 history_max_events: config.history_max_events,
                 ..RunConfig::default()
-            })
-            .build()
-            .map_err(|error| BenchError::Llm(error.to_string()))?;
+            });
+        if metering != LongHistoryMetering::Unmetered {
+            runner = runner.budget(RunBudget::new().max_model_calls(u64::MAX));
+        }
+        if metering == LongHistoryMetering::Receipts {
+            runner = runner.receipt_sink(Arc::new(DiscardReceipts));
+        }
+        let runner = runner.build().map_err(|error| BenchError::Llm(error.to_string()))?;
         Ok(Self { model, runner, sessions, turns: AtomicUsize::new(0) })
     }
 
@@ -315,7 +374,19 @@ impl LongHistoryBench {
 ///
 /// Returns [`BenchError::Llm`] when the agent, the runner or a run fails.
 pub async fn run_long_history(config: &LongHistoryConfig) -> Result<LongHistoryReport> {
-    let bench = LongHistoryBench::new(config).await?;
+    run_metered_long_history(config, LongHistoryMetering::Unmetered).await
+}
+
+/// Runs `config` with `metering` on every model call and measures every step.
+///
+/// # Errors
+///
+/// Returns [`BenchError::Llm`] when the agent, the runner or a run fails.
+pub async fn run_metered_long_history(
+    config: &LongHistoryConfig,
+    metering: LongHistoryMetering,
+) -> Result<LongHistoryReport> {
+    let bench = LongHistoryBench::metered(config, metering).await?;
     let start_cpu = process_cpu_time();
     let mut step_wall = Vec::with_capacity(config.steps);
     let mut step_cpu = Vec::with_capacity(config.steps);

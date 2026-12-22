@@ -35,6 +35,12 @@ of each driver.
    several processes at once.
 4. Attach it with `CompiledGraph::with_checkpointer` or `with_checkpointer_arc`.
 
+> **Note:** `SqliteCheckpointer::new` switches a file database to write-ahead-log mode, which
+> persists in the file: SQLite keeps `<file>-wal` and `<file>-shm` beside it while it is open.
+> Every checkpoint is still synced to disk before `save` returns. A file it cannot switch — read
+> only, or held in rollback mode by another process — keeps its mode and logs a warning. Build
+> the pool yourself and pass it to `from_pool` to choose another mode.
+
 ```toml
 [dependencies]
 adk-graph = { version = "3.1.0", features = ["postgres"] }

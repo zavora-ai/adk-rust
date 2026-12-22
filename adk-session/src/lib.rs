@@ -93,6 +93,8 @@ pub mod inmemory;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 /// SQL-backed lease stores with fencing epochs.
 pub mod lease;
+#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+mod ledger_sums_tests;
 /// Schema migration utilities for database-backed session stores.
 pub mod migration;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]

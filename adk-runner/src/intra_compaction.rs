@@ -264,9 +264,10 @@ impl IntraInvocationCompactor {
     /// request passes the background threshold.
     ///
     /// No summary starts while a call is held for confirmation, while a kill switch is frozen,
-    /// or when `may_start` is false; the summary call runs in the run's scope, so it counts
-    /// against its budget and spend ledger and a freeze refuses it. A summary is swapped in only
-    /// when the history still starts with the entries it covers.
+    /// or when `may_start` is false, unless the model rejected the request as too long; the
+    /// summary call runs in the run's scope, so it counts against its budget and spend ledger
+    /// and a freeze refuses it. A summary is swapped in only when the history still starts with
+    /// the entries it covers.
     async fn compact_in_background(
         self: &Arc<Self>,
         ctx: Arc<dyn InvocationContext>,
@@ -284,13 +285,14 @@ impl IntraInvocationCompactor {
         let size = (estimate_content_tokens(request.preamble, chars_per_token)
             + estimate_content_tokens(history, chars_per_token))
         .max(request.reported_prompt_tokens.unwrap_or(0));
-        let due = request.trigger == CompactionTrigger::ContextLimitExceeded || size > threshold;
+        let rejected = request.trigger == CompactionTrigger::ContextLimitExceeded;
+        let due = rejected || size > threshold;
         if let Some(pending) = background.take(&key, |pending| due || pending.task.is_finished()) {
             let waited = !pending.task.is_finished();
             let cut = pending.summarized.len();
             let covers = pending.covers(history);
             let elapsed = pending.started.elapsed();
-            match pending.task.await {
+            let failed = match pending.task.await {
                 Ok(Some(summary)) if covers => {
                     tracing::info!(
                         agent.name = %ctx.agent_name(),
@@ -302,15 +304,28 @@ impl IntraInvocationCompactor {
                     let compacted = self.swap_in(ctx.as_ref(), summary, history, cut, session);
                     return Outcome::Compacted(Box::new(compacted));
                 }
-                Ok(Some(_)) => tracing::info!(
-                    agent.name = %ctx.agent_name(),
-                    "the history changed while the summary was written; discarding it"
-                ),
-                Ok(None) => {}
-                Err(error) => tracing::warn!(error = %error, "background compaction stopped"),
+                Ok(Some(_)) => {
+                    tracing::info!(
+                        agent.name = %ctx.agent_name(),
+                        "the history changed while the summary was written; discarding it"
+                    );
+                    false
+                }
+                Ok(None) => true,
+                Err(error) => {
+                    tracing::warn!(error = %error, "background compaction stopped");
+                    true
+                }
+            };
+            // Another summary right away would cost the same and likely end the same.
+            if failed && !rejected {
+                return Outcome::Kept;
             }
         }
         if due {
+            if !may_start && !rejected {
+                return Outcome::BelowThreshold;
+            }
             return self.compact_history(ctx, model, request, session).await;
         }
         if !may_start
@@ -651,15 +666,28 @@ impl Outcome {
     }
 }
 
+/// An agent's pause after compactions that came to nothing.
+///
+/// Each failure in a row doubles the wait, so a run whose summaries never work pays for a
+/// number of them that grows with the logarithm of its length. A request the model rejects as
+/// too long is compacted whatever the pause says, and a compaction that works ends it.
+#[derive(Debug, Default)]
+struct Pause {
+    /// Failures since the last compaction that worked.
+    failures: u32,
+    /// The history length from which another compaction is tried.
+    retry_from: usize,
+}
+
 /// The compactor a runner installs on a run's config: [`IntraInvocationCompactor`] over the
 /// run's session, so each compaction is recorded there, with a pause after a compaction that
 /// did not help.
 pub(crate) struct RunCompactor {
     compactor: Arc<IntraInvocationCompactor>,
     session: Arc<MutableSession>,
-    /// Per agent, the history length below which no compaction is tried again, set when one
-    /// failed or did not shrink the history, so a run does not pay for a summary every call.
-    retry_from: Mutex<HashMap<String, usize>>,
+    /// The agents whose last compaction failed or did not shrink the history, and how long each
+    /// waits before another, so a run does not keep paying for summaries it cannot use.
+    pauses: Mutex<HashMap<String, Pause>>,
     /// Where summaries written off the critical path wait, when compaction runs in the
     /// background.
     background: Option<Arc<BackgroundCompactions>>,
@@ -670,7 +698,7 @@ impl RunCompactor {
         compactor: Arc<IntraInvocationCompactor>,
         session: Arc<MutableSession>,
     ) -> Self {
-        Self { compactor, session, retry_from: Mutex::new(HashMap::new()), background: None }
+        Self { compactor, session, pauses: Mutex::new(HashMap::new()), background: None }
     }
 
     /// Writes summaries off the critical path, keeping them in `background` until they are
@@ -789,10 +817,13 @@ impl HistoryCompactor for RunCompactor {
         request: HistoryCompactionRequest<'_>,
     ) -> Result<Option<CompactedHistory>> {
         let agent = ctx.agent_name().to_string();
-        let retry_from =
-            || self.retry_from.lock().unwrap_or_else(PoisonError::into_inner).get(&agent).copied();
         let paused = request.trigger == CompactionTrigger::BeforeModelCall
-            && retry_from().is_some_and(|from| request.history.len() < from);
+            && self
+                .pauses
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&agent)
+                .is_some_and(|pause| request.history.len() < pause.retry_from);
         if paused && self.background.is_none() {
             return Ok(None);
         }
@@ -813,15 +844,18 @@ impl HistoryCompactor for RunCompactor {
             }
             None => self.compactor.compact_history(ctx, model, request, session).await,
         };
-        let mut retry_from = self.retry_from.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pauses = self.pauses.lock().unwrap_or_else(PoisonError::into_inner);
         match &outcome {
             Outcome::BelowThreshold | Outcome::NothingToCompact => {}
             Outcome::Compacted(_) => {
-                retry_from.remove(&agent);
+                pauses.remove(&agent);
             }
             Outcome::Kept => {
+                let pause = pauses.entry(agent).or_default();
                 let step = self.compactor.config.overlap_event_count.max(1);
-                retry_from.insert(agent, history_len + step);
+                pause.retry_from =
+                    history_len.saturating_add(step.saturating_mul(1 << pause.failures.min(20)));
+                pause.failures += 1;
             }
         }
         Ok(outcome.compacted())

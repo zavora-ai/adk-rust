@@ -8,9 +8,10 @@
 //!
 //! Each hold is one row of `adk_budget_holds`, keyed by its claim, so a claim is held once.
 //! A ceiling sums the rows whose `path_key` starts with the node's: charges inside its window,
-//! and live or uncertain holds. `adk_budget_requests` maps each provider request ID a charge
-//! recorded to its claim, so reconciliation finds a statement line's hold without reading
-//! every hold.
+//! and live or uncertain holds. The keys of a subtree are one range in byte order, so the sum
+//! reads that range of a covering index and no row outside the subtree. `adk_budget_requests`
+//! maps each provider request ID a charge recorded to its claim, so reconciliation finds a
+//! statement line's hold without reading every hold.
 
 use std::time::Duration;
 
@@ -189,6 +190,19 @@ fn settle(
     Ok(changed.then_some(current))
 }
 
+/// The storage keys at or below `node`: from the first, up to but not including the second, in
+/// byte order.
+///
+/// Every segment of a key ends with U+001F and holds no control character, so the keys below a
+/// node are those between its own key and the same key ending in U+0020 instead.
+pub(crate) fn subtree_keys(node: &BudgetPath) -> (String, String) {
+    let first = node.storage_key();
+    let mut end = first.clone();
+    end.pop();
+    end.push(' ');
+    (first, end)
+}
+
 fn usage(charged: i64, held: i64) -> NodeUsage {
     NodeUsage::new(u64::try_from(charged).unwrap_or(0), u64::try_from(held).unwrap_or(0))
 }
@@ -197,7 +211,7 @@ fn usage(charged: i64, held: i64) -> NodeUsage {
 pub use sqlite::SqliteBudgetLedger;
 
 #[cfg(feature = "sqlite")]
-mod sqlite {
+pub(crate) mod sqlite {
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
@@ -213,10 +227,11 @@ mod sqlite {
 
     const REGISTRY_TABLE: &str = "_adk_budget_ledger_migrations";
 
-    const MIGRATIONS: &[(i64, &str, &str)] = &[(
-        1,
-        "create budget holds and request index",
-        "\
+    pub(crate) const MIGRATIONS: &[(i64, &str, &str)] = &[
+        (
+            1,
+            "create budget holds and request index",
+            "\
 CREATE TABLE IF NOT EXISTS adk_budget_holds (\
     claim TEXT PRIMARY KEY, \
     path_key TEXT NOT NULL, \
@@ -236,14 +251,25 @@ CREATE TABLE IF NOT EXISTS adk_budget_requests (\
     claim TEXT NOT NULL, \
     PRIMARY KEY (request_id, claim)\
 );",
-    )];
+        ),
+        (
+            2,
+            "index what a budget node's usage reads",
+            "\
+CREATE INDEX IF NOT EXISTS idx_adk_budget_holds_usage ON adk_budget_holds \
+    (path_key, state, charged_at_us, charged_micro_usd, expires_at_us, amount_micro_usd);\
+DROP INDEX IF EXISTS idx_adk_budget_holds_path;",
+        ),
+    ];
 
-    const NODE_USAGE: &str = "SELECT \
+    /// Charges since ?3 and holds live at ?2 on the paths from ?1 up to ?4. SQLite compares
+    /// text by its bytes.
+    pub(crate) const NODE_USAGE: &str = "SELECT \
          COALESCE(SUM(CASE WHEN state = 'charged' AND charged_at_us >= ?3 \
              THEN charged_micro_usd ELSE 0 END), 0) AS charged, \
          COALESCE(SUM(CASE WHEN state = 'uncertain' OR (state = 'held' AND expires_at_us > ?2) \
              THEN amount_micro_usd ELSE 0 END), 0) AS held \
-         FROM adk_budget_holds WHERE substr(path_key, 1, length(?1)) = ?1";
+         FROM adk_budget_holds WHERE path_key >= ?1 AND path_key < ?4";
 
     fn read_row(row: &SqliteRow) -> Result<BudgetHold> {
         StoredHold {
@@ -293,10 +319,12 @@ CREATE TABLE IF NOT EXISTS adk_budget_requests (\
     where
         E: sqlx::Executor<'c, Database = sqlx::Sqlite>,
     {
+        let (first, end) = subtree_keys(node);
         let row = sqlx::query(NODE_USAGE)
-            .bind(node.storage_key())
+            .bind(first)
             .bind(now.timestamp_micros())
             .bind(window_start.map_or(i64::MIN, |start| start.timestamp_micros()))
+            .bind(end)
             .fetch_one(executor)
             .await
             .map_err(unavailable)?;
@@ -559,7 +587,7 @@ CREATE TABLE IF NOT EXISTS adk_budget_requests (\
 pub use postgres::PostgresBudgetLedger;
 
 #[cfg(feature = "postgres")]
-mod postgres {
+pub(crate) mod postgres {
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
@@ -575,10 +603,11 @@ mod postgres {
 
     const REGISTRY_TABLE: &str = "_adk_budget_ledger_migrations";
 
-    const MIGRATIONS: &[(i64, &str, &str)] = &[(
-        1,
-        "create budget holds and request index",
-        "\
+    pub(crate) const MIGRATIONS: &[(i64, &str, &str)] = &[
+        (
+            1,
+            "create budget holds and request index",
+            "\
 CREATE TABLE IF NOT EXISTS adk_budget_holds (\
     claim TEXT PRIMARY KEY, \
     path_key TEXT NOT NULL, \
@@ -598,14 +627,26 @@ CREATE TABLE IF NOT EXISTS adk_budget_requests (\
     claim TEXT NOT NULL, \
     PRIMARY KEY (request_id, claim)\
 );",
-    )];
+        ),
+        (
+            2,
+            "index what a budget node's usage reads",
+            "\
+CREATE INDEX IF NOT EXISTS idx_adk_budget_holds_usage ON adk_budget_holds (path_key COLLATE \"C\") \
+    INCLUDE (state, charged_at_us, charged_micro_usd, expires_at_us, amount_micro_usd);\
+DROP INDEX IF EXISTS idx_adk_budget_holds_path;",
+        ),
+    ];
 
-    const NODE_USAGE: &str = "SELECT \
+    /// Charges since $3 and holds live at $2 on the paths from $1 up to $4. The database's own
+    /// collation can order the separator anywhere, so the range is by bytes.
+    pub(crate) const NODE_USAGE: &str = "SELECT \
          COALESCE(SUM(CASE WHEN state = 'charged' AND charged_at_us >= $3 \
              THEN charged_micro_usd ELSE 0 END), 0)::BIGINT AS charged, \
          COALESCE(SUM(CASE WHEN state = 'uncertain' OR (state = 'held' AND expires_at_us > $2) \
              THEN amount_micro_usd ELSE 0 END), 0)::BIGINT AS held \
-         FROM adk_budget_holds WHERE substr(path_key, 1, length($1)) = $1";
+         FROM adk_budget_holds \
+         WHERE path_key COLLATE \"C\" >= $1 AND path_key COLLATE \"C\" < $4";
 
     fn read_row(row: &PgRow) -> Result<BudgetHold> {
         StoredHold {
@@ -657,10 +698,12 @@ CREATE TABLE IF NOT EXISTS adk_budget_requests (\
     where
         E: sqlx::Executor<'c, Database = sqlx::Postgres>,
     {
+        let (first, end) = subtree_keys(node);
         let row = sqlx::query(NODE_USAGE)
-            .bind(node.storage_key())
+            .bind(first)
             .bind(now.timestamp_micros())
             .bind(window_start.map_or(i64::MIN, |start| start.timestamp_micros()))
+            .bind(end)
             .fetch_one(executor)
             .await
             .map_err(unavailable)?;

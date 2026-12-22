@@ -179,6 +179,7 @@ that rises with the step number.
 cargo run -p adk-bench --release --example long_history -- turns 1000
 cargo run -p adk-bench --release --example long_history -- turns 1000 --window 50
 cargo run -p adk-bench --release --example long_history -- loop 2000 --payload 4096 --json
+cargo run -p adk-bench --release --example long_history -- loop 1000 --meter receipts
 ```
 
 | Flag | Default | Description |
@@ -187,13 +188,17 @@ cargo run -p adk-bench --release --example long_history -- loop 2000 --payload 4
 | `<steps>` | required | Number of turns, or tool iterations of the one run |
 | `--window` | none | `RunConfig::history_max_events` |
 | `--payload` | `200` | Bytes of text each tool result carries |
+| `--meter` | none | `budget` sets a run budget no run reaches; `receipts` adds a receipt sink |
 | `--json` | off | Print the `LongHistoryReport` as JSON |
 
 The report gives the mean, median and p95 process CPU time per step for the first and last
 tenth of the run, their ratio (`growth`), the total process CPU time, and the peak RSS.
 `tests/long_history_allocations.rs` runs it in every pull request's test suite: it counts the
 bytes each turn allocates, and fails when a `history_max_events` window stops bounding a turn's
-work or when a turn copies the history more often than it did.
+work, when a turn copies the history more often than it did, or when a budget or a receipt sink
+allocates more per model call as the history grows. It also compares the CPU time of a budgeted
+run with an unmetered one, because work that reads the history without copying it allocates
+nothing.
 
 ## Library use
 
