@@ -509,6 +509,127 @@ async fn a_daily_unit_cap_holds_background_work_until_the_next_day() {
     kernel.stop().await.unwrap();
 }
 
+/// A model turn that calls `step` and costs `micro_usd`.
+fn paid_step(n: u64, micro_usd: u64) -> ScriptedResponse {
+    ScriptedResponse::function_call("step", json!({ "n": n })).with_usage(adk_core::UsageMetadata {
+        prompt_token_count: 60,
+        candidates_token_count: 40,
+        total_token_count: 100,
+        cost: Some(micro_usd as f64 / 1_000_000.0),
+        ..Default::default()
+    })
+}
+
+/// A running background process whose spend reaches the daily cap makes no further model
+/// call: it parks as admission would hold it, and goes on the next UTC day with every
+/// completed call kept. A human turn is never held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_process_parks_once_its_spend_reaches_the_daily_cap() {
+    let today = Utc::now().date_naive();
+    let clock = ManualClock::new(Utc.from_utc_datetime(&today.and_hms_opt(12, 0, 0).unwrap()));
+    let mut world = World::new(vec![
+        paid_step(1, 6_000),
+        paid_step(2, 6_000),
+        ScriptedResponse::text("Answered the person."),
+        ScriptedResponse::text("Both steps are done."),
+    ]);
+    world.runs = Arc::new(InMemoryRunStore::new().with_clock(Arc::new(clock.clone())));
+    let control = GovernanceControl::new();
+    let held = Arc::new(Held::default());
+    let kernel = kernel(
+        &world,
+        &control,
+        config(&control, Arc::new(clock.clone()))
+            .with_quotas(Quotas::new().with_daily_spend_cap(10_000)),
+        None,
+        Arc::new(HeldStep(Arc::clone(&held))),
+    );
+    kernel.start().await.unwrap();
+    let pid = kernel
+        .processes()
+        .spawn(run_on(QueueClass::Background, "two steps"), ProcessSpec::new(ProcessKind::Goal))
+        .await
+        .unwrap()
+        .meta
+        .pid;
+    held.release(&pid);
+    held.release(&pid);
+    let asleep = eventually("the process to park at the cap", || async {
+        let process = kernel.processes().get(&pid).await.ok().flatten()?;
+        (process.run.state == RunState::Waiting).then_some(process)
+    })
+    .await;
+    assert_eq!(asleep.meta.labels.get("kernel.admission").map(String::as_str), Some("budget"));
+    assert_eq!(
+        asleep.meta.wake.unwrap().any_of,
+        [Wake::BudgetReplenished { partition: PartitionId::default() }]
+    );
+    assert_eq!(asleep.meta.suspended_by, None, "held, not suspended by a person");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(world.model_calls(), 2, "no model call past the cap");
+
+    let human = kernel
+        .processes()
+        .spawn(run_on(QueueClass::Interactive, "hello"), ProcessSpec::new(ProcessKind::Interactive))
+        .await
+        .unwrap();
+    in_state(&world.runs, &human.meta.pid, RunState::Completed).await;
+
+    clock.advance(Duration::from_secs(24 * 60 * 60));
+    in_state(&world.runs, &pid, RunState::Completed).await;
+    assert_eq!(world.model_calls(), 4);
+    assert_eq!(held.calls.load(Ordering::SeqCst), 2, "no step runs twice");
+    let labels = kernel.processes().get(&pid).await.unwrap().unwrap().meta.labels;
+    assert_eq!(labels.get("kernel.admission"), None);
+    kernel.stop().await.unwrap();
+}
+
+/// Admission counts the cost a background run declares in its `runLimits`: one that fits in
+/// what the day has left runs, one that does not sleeps until the budget replenishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admission_counts_the_cost_a_run_declares() {
+    let world = World::new(vec![ScriptedResponse::text("Fits.")]);
+    let control = GovernanceControl::new();
+    let clock: Arc<dyn Clock> = Arc::new(adk_core::SystemClock);
+    let quotas = Quotas::new().with_daily_spend_cap(10_000);
+    let kernel = kernel(
+        &world,
+        &control,
+        config(&control, clock).with_quotas(quotas),
+        None,
+        Arc::new(HeldStep(Arc::default())),
+    );
+    kernel.start().await.unwrap();
+    let today = Utc::now().date_naive();
+    world
+        .processes
+        .add_spend("earlier", &PartitionId::default(), today, SpendDelta::new(5_000))
+        .await
+        .unwrap();
+    let declares = |micro_usd: u64| {
+        let input = json!({
+            "text": "work",
+            "runLimits": { "budget": { "maxCostMicroUsd": micro_usd, "allowUnpricedModels": true } },
+        });
+        let run = NewRun::new(QueueClass::BACKGROUND, APP, "alice", TARGET, input);
+        let processes = kernel.processes();
+        async move {
+            processes.spawn(run, ProcessSpec::new(ProcessKind::Scheduled)).await.unwrap().meta.pid
+        }
+    };
+    let fits = declares(4_000).await;
+    in_state(&world.runs, &fits, RunState::Completed).await;
+    let over = declares(8_000).await;
+    let asleep = eventually("the expensive run to be held", || async {
+        let process = kernel.processes().get(&over).await.ok().flatten()?;
+        (process.run.state == RunState::Waiting).then_some(process)
+    })
+    .await;
+    assert_eq!(asleep.meta.labels.get("kernel.admission").map(String::as_str), Some("budget"));
+    assert_eq!(world.model_calls(), 1);
+    kernel.stop().await.unwrap();
+}
+
 /// The daily proactive budget's token cap is a per-partition daily total (spec 3.2 §7.5): once
 /// proactive processes used it, a proposal is refused and a proactive process sleeps until
 /// `BudgetReplenished`, while background work still runs.

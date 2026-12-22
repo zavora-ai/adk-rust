@@ -548,7 +548,8 @@ The judge attempts function-calling (response schema) first, then falls back to 
 `OutcomeGrader` grades one deliverable against a rubric of independently gradeable criteria at
 run time, in a context of its own: its single request holds the task, the numbered criteria and
 the deliverable, never the history of the agent that produced it. It returns an `OutcomeGrade`
-with a `CriterionGrade` (pass or fail, with feedback) per criterion.
+with a `CriterionGrade` (pass or fail, with feedback) per criterion. The reply's schema has one
+required key per criterion, and a reply that leaves a verdict out is asked for once more.
 
 ```rust,no_run
 use std::sync::Arc;
@@ -601,7 +602,7 @@ fn blurb_loop(model: Arc<dyn adk_core::Llm>) -> adk_core::Result<LoopAgent> {
 | Cap | `with_max_iterations(n)`: default 3 (`DEFAULT_OUTCOME_ITERATIONS`), at most 20 (`MAX_OUTCOME_ITERATIONS`); attempts count within one invocation; any other value fails the run with `eval.outcome.invalid_cap` |
 | Result | `{invocationId, iteration, maxIterations, outcome, grade}` in state key `rubric_check` (`with_output_key`); `outcome` is `satisfied`, `needs_revision` or `max_iterations_reached` |
 | Budget | The grading call runs in the run's `ModelCallScope`, so it counts against the run budget and spend ledger |
-| Fail closed | A criterion without a verdict fails; a reply with no readable JSON fails every criterion; no deliverable fails every criterion without a model call |
+| Fail closed | A criterion without a verdict in either of two replies fails; two replies with no readable JSON fail every criterion; no deliverable fails every criterion without a model call |
 
 `Rubric`'s `weight` and `levels` apply to scored rubric evaluation, not to pass/fail grading.
 The harness grades goals with the same grader; see

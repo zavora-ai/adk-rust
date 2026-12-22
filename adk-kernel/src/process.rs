@@ -157,6 +157,10 @@ pub struct GoalProgress {
     pub max_iterations: u32,
     /// Spend so far, in micro-USD, from the `SpendLedger`.
     pub spend: u64,
+    /// The cost cap of the goal's own budget, in micro-USD. Admission counts what is left of
+    /// it against the partition's daily spend cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost: Option<u64>,
     /// How long the goal has run.
     #[serde(rename = "durationMs", with = "crate::serde_util::millis")]
     pub duration: Duration,
@@ -166,6 +170,42 @@ pub struct GoalProgress {
     /// The tail of the last check's output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_check_tail: Option<String>,
+    /// How the goal ended, `None` while it runs: a goal that used up its iterations or its
+    /// budget is `exhausted` although its run completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<GoalOutcome>,
+}
+
+/// How a goal ended, which its run's state does not say.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_kernel::GoalOutcome;
+///
+/// assert_eq!(GoalOutcome::Exhausted.to_string(), "exhausted");
+/// assert_eq!(serde_json::to_value(GoalOutcome::Met).unwrap(), "met");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum GoalOutcome {
+    /// Its checks passed.
+    Met,
+    /// It used up its iterations, its grading rounds or its budget.
+    Exhausted,
+    /// It was cancelled.
+    Cancelled,
+}
+
+impl std::fmt::Display for GoalOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Met => "met",
+            Self::Exhausted => "exhausted",
+            Self::Cancelled => "cancelled",
+        })
+    }
 }
 
 impl GoalProgress {
@@ -178,6 +218,20 @@ impl GoalProgress {
     #[must_use]
     pub fn with_spend(mut self, micro_usd: u64) -> Self {
         self.spend = micro_usd;
+        self
+    }
+
+    /// Sets the cost cap of the goal's own budget, in micro-USD.
+    #[must_use]
+    pub fn with_max_cost(mut self, micro_usd: u64) -> Self {
+        self.max_cost = Some(micro_usd);
+        self
+    }
+
+    /// Sets how the goal ended.
+    #[must_use]
+    pub fn with_outcome(mut self, outcome: GoalOutcome) -> Self {
+        self.outcome = Some(outcome);
         self
     }
 

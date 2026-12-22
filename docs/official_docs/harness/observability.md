@@ -72,7 +72,8 @@ async fn report(model: Arc<dyn adk_core::Llm>) -> adk_core::Result<()> {
 
 `HarnessAgentBuilder::loop_guard(LoopGuard { window, max_identical_calls, max_redundant })`
 turns the guard on; `LoopGuard::default()` is a window of 20 calls, 3 identical calls in a
-row, or 6 redundant calls.
+row, or 6 redundant calls. The library leaves it off; `adk-rust goal` and `adk-rust up`, whose
+work nobody watches, turn it on at 5 identical calls in a row (`--loop-limit N`, `0` for off).
 
 Before each model request after a tool round, the guard runs `adk-eval`'s `TraceAnalyzer`
 over the invocation's tool calls, each named by its tool and canonical arguments, so a

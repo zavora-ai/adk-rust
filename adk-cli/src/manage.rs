@@ -781,7 +781,7 @@ pub async fn approvals(
             let target = crate::cli::KernelTarget { home: Some(home), server: None, token: None };
             Some(crate::kernel_cli::client(&target).await?)
         }
-        None => crate::kernel_cli::local().await?,
+        None => crate::kernel_cli::local(None).await?.map(|kernel| kernel.client),
     };
     decide_or_list(command, kernel.as_ref(), true).await
 }
