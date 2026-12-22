@@ -1,10 +1,10 @@
-//! SQL-backed [`BudgetLedger`]s: a programme → batch → slot budget held across processes and
+//! SQL-backed [`BudgetLedger`](adk_core::BudgetLedger)s: a programme → batch → slot budget held across processes and
 //! restarts (spec 3.8 §7.4).
 //!
 //! | Backend | Feature | How reservations are serialised |
 //! |---------|---------|---------------------------------|
-//! | [`SqliteBudgetLedger`] | `sqlite` | `BEGIN IMMEDIATE` takes the write lock before the ceiling checks |
-//! | [`PostgresBudgetLedger`] | `postgres` | A transaction-scoped advisory lock on the path's top node |
+//! | `SqliteBudgetLedger` | `sqlite` | `BEGIN IMMEDIATE` takes the write lock before the ceiling checks |
+//! | `PostgresBudgetLedger` | `postgres` | A transaction-scoped advisory lock on the path's top node |
 //!
 //! Each hold is one row of `adk_budget_holds`, keyed by its claim, so a claim is held once.
 //! A ceiling sums the rows whose `path_key` starts with the node's: charges inside its window,

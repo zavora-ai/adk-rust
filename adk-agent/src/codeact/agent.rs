@@ -3284,7 +3284,7 @@ impl CodeActAgentBuilder {
     /// A call the check does not confirm is answered as `LlmAgent` answers it: a read-only or
     /// idempotent call reads `{"status": "unmade", "note": ...}`, any other an outcome-unknown
     /// answer, and a repeat of the latter in the run waits for a person. For a tool in an
-    /// ordered batch ([`Tool::batch_group`](adk_core::Tool::batch_group)) the answer is raised
+    /// ordered batch ([`Tool::batch_group`]) the answer is raised
     /// into the script, so the script stops as `LlmAgent` stops the batch. A call without an
     /// expectation is not checked.
     ///
