@@ -1,9 +1,16 @@
-use crate::{Content, InvocationContext, Result, RunConfig, event::Event};
+use crate::{
+    AdkError, Content, ErrorCategory, ErrorComponent, InvocationContext, Result, RunConfig,
+    event::Event,
+};
 use async_trait::async_trait;
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 use std::sync::Arc;
+
+/// The error code the default [`Agent::screen_late_tool_result`] returns: the agent does not
+/// say how it screens a late tool result, so the result is refused.
+pub const LATE_RESULT_NOT_SCREENED_CODE: &str = "agent.deliver_tool_result.not_screened";
 
 /// A pinned, boxed stream of [`Event`] results emitted by an agent during execution.
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<Event>> + Send>>;
@@ -482,8 +489,11 @@ pub trait Agent: Send + Sync {
     ///
     /// Returns the result to deliver: `result`, a revision of it, or
     /// [`result_blocked_response`](crate::result_blocked_response) when a guardrail withholds
-    /// it. The default returns `result` unchanged; `LlmAgent` applies its tool guardrails. A
-    /// wrapper whose inner agent makes tool calls delegates to it.
+    /// it. `LlmAgent` applies its tool guardrails. An agent that wraps another delegates to it,
+    /// and an agent that records pending calls itself and has no guardrail returns `Ok(result)`.
+    ///
+    /// The default refuses the result, so an agent that hides the one that made the call cannot
+    /// deliver a result no guardrail has seen.
     ///
     /// # Example
     ///
@@ -505,11 +515,16 @@ pub trait Agent: Send + Sync {
     ///     fn sub_agents(&self) -> &[Arc<dyn Agent>] {
     ///         &[]
     ///     }
-    ///     async fn screen_late_tool_result(&self, _tool: &str, _args: &Value, mut result: Value) -> Value {
+    ///     async fn screen_late_tool_result(
+    ///         &self,
+    ///         _tool: &str,
+    ///         _args: &Value,
+    ///         mut result: Value,
+    ///     ) -> Result<Value> {
     ///         if let Some(fields) = result.as_object_mut() {
     ///             fields.remove("account");
     ///         }
-    ///         result
+    ///         Ok(result)
     ///     }
     ///     async fn run(&self, _ctx: Arc<dyn InvocationContext>) -> Result<EventStream> {
     ///         unimplemented!()
@@ -518,18 +533,33 @@ pub trait Agent: Send + Sync {
     ///
     /// # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
     /// let late = json!({ "status": "paid", "account": "12345678" });
-    /// let screened = Redacting.screen_late_tool_result("pay", &json!({}), late).await;
+    /// let screened = Redacting.screen_late_tool_result("pay", &json!({}), late).await.unwrap();
     /// assert_eq!(screened, json!({ "status": "paid" }));
     /// # });
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// The default returns [`LATE_RESULT_NOT_SCREENED_CODE`]. The runner saves nothing then, so
+    /// the call stays pending.
     async fn screen_late_tool_result(
         &self,
         tool_name: &str,
         args: &serde_json::Value,
         result: serde_json::Value,
-    ) -> serde_json::Value {
-        let _ = (tool_name, args);
-        result
+    ) -> Result<serde_json::Value> {
+        let _ = (args, result);
+        Err(AdkError::new(
+            ErrorComponent::Agent,
+            ErrorCategory::Unsupported,
+            LATE_RESULT_NOT_SCREENED_CODE,
+            format!(
+                "agent '{}' does not screen late tool results, so the result of '{tool_name}' is \
+                 not delivered; implement Agent::screen_late_tool_result, delegating to the agent \
+                 that made the call, or returning the result when no guardrail applies",
+                self.name()
+            ),
+        ))
     }
 
     /// Executes the agent and returns a stream of events.

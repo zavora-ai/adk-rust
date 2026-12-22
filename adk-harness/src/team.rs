@@ -32,8 +32,9 @@ use adk_agent::{
 };
 use adk_core::audit_log::AuditActor;
 use adk_core::{
-    AdkError, Agent, AgentCapabilities, AgentTopology, Content, EventStream, InstructionProvider,
-    InvocationContext, Llm, ReadonlyContext, Result, RunConfig, Tool,
+    ActingContext, AdkError, Agent, AgentCapabilities, AgentInteractionMode, AgentTopology,
+    Content, EventStream, InstructionProvider, InvocationContext, Llm, ReadonlyContext, Result,
+    RunConfig, Tool,
 };
 use adk_devtools::Workspace;
 use async_trait::async_trait;
@@ -865,9 +866,8 @@ fn build_local(
     builder.build()
 }
 
-/// The coordinator as its team member: the harness `LlmAgent` under a context that keeps
-/// the session state visible to its toolsets, which the team's own context does not
-/// forward.
+/// The coordinator as its team member: the harness `LlmAgent` under a context whose state is
+/// always the session's.
 pub(crate) struct Coordinator {
     pub(crate) inner: Arc<dyn Agent>,
 }
@@ -908,6 +908,31 @@ impl Agent for Coordinator {
 
     async fn prewarm(&self) -> Result<()> {
         self.inner.prewarm().await
+    }
+
+    async fn screen_late_tool_result(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        result: Value,
+    ) -> Result<Value> {
+        self.inner.screen_late_tool_result(tool_name, args, result).await
+    }
+
+    fn interaction_mode(&self) -> AgentInteractionMode {
+        self.inner.interaction_mode()
+    }
+
+    async fn cancel_remote_task(&self, task_id: &str, acting: &ActingContext) -> Result<()> {
+        self.inner.cancel_remote_task(task_id, acting).await
+    }
+
+    fn allows_transfer_to_parent(&self) -> bool {
+        self.inner.allows_transfer_to_parent()
+    }
+
+    fn allows_transfer_to_peers(&self) -> bool {
+        self.inner.allows_transfer_to_peers()
     }
 
     async fn run(&self, ctx: Arc<dyn InvocationContext>) -> Result<EventStream> {
@@ -1091,6 +1116,23 @@ impl Agent for MemberAgent {
 
     async fn prewarm(&self) -> Result<()> {
         self.inner.prewarm().await
+    }
+
+    async fn screen_late_tool_result(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        result: Value,
+    ) -> Result<Value> {
+        self.inner.screen_late_tool_result(tool_name, args, result).await
+    }
+
+    fn interaction_mode(&self) -> AgentInteractionMode {
+        self.inner.interaction_mode()
+    }
+
+    async fn cancel_remote_task(&self, task_id: &str, acting: &ActingContext) -> Result<()> {
+        self.inner.cancel_remote_task(task_id, acting).await
     }
 
     async fn run(&self, ctx: Arc<dyn InvocationContext>) -> Result<EventStream> {

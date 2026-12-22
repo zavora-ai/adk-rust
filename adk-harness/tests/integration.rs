@@ -13,6 +13,7 @@ mod website_common;
 mod acp_standing_tests;
 mod action_ledger_tests;
 mod agent_engine_tests;
+mod agent_forwarding_tests;
 mod agents_harness;
 mod apply_patch_policy_tests;
 mod approvals_property_tests;
