@@ -666,15 +666,19 @@ impl Outcome {
     }
 }
 
+/// The longest wait between two attempts is `2^3` times the shortest.
+const MAX_DOUBLINGS: u32 = 3;
+
 /// An agent's pause after compactions that came to nothing.
 ///
-/// Each failure in a row doubles the wait, so a run whose summaries never work pays for a
-/// number of them that grows with the logarithm of its length. A request the model rejects as
-/// too long is compacted whatever the pause says, and a compaction that works ends it.
+/// Each failure in a row doubles the wait, up to [`MAX_DOUBLINGS`] times: a run whose summaries
+/// never work pays for few of them, and one whose summarizer was out for a while compacts soon
+/// after it is back. A request the model rejects as too long is compacted whatever the pause
+/// says, and a compaction that works ends it.
 #[derive(Debug, Default)]
 struct Pause {
-    /// Failures since the last compaction that worked.
-    failures: u32,
+    /// Doublings of the next wait: one per failure since the last compaction that worked.
+    doublings: u32,
     /// The history length from which another compaction is tried.
     retry_from: usize,
 }
@@ -854,8 +858,8 @@ impl HistoryCompactor for RunCompactor {
                 let pause = pauses.entry(agent).or_default();
                 let step = self.compactor.config.overlap_event_count.max(1);
                 pause.retry_from =
-                    history_len.saturating_add(step.saturating_mul(1 << pause.failures.min(20)));
-                pause.failures += 1;
+                    history_len.saturating_add(step.saturating_mul(1 << pause.doublings));
+                pause.doublings = (pause.doublings + 1).min(MAX_DOUBLINGS);
             }
         }
         Ok(outcome.compacted())
