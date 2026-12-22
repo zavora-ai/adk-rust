@@ -3,7 +3,7 @@
 // plain answer route — Enter and Esc never decide, a card answered elsewhere replaces the
 // waiting one, a changed card sends no second answer, the device token across a reload, and
 // iOS's "Add to Home Screen first".
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../src/client";
@@ -186,7 +186,16 @@ describe("the phone", () => {
     expect(screen.queryByRole("textbox")).toBeNull();
   });
 
+  it("offers to install the app when the browser asked before the pairing screen loaded", async () => {
+    render(<PhoneApp client={new FixturePhoneClient(false)} initial={{ screen: "pair", code: "K7Q4-9MXC" }} />);
+    const prompt = vi.fn(async () => {});
+    act(() => void window.dispatchEvent(Object.assign(new Event("beforeinstallprompt", { cancelable: true }), { prompt })));
+    await userEvent.click(await screen.findByRole("button", { name: "Install the app" }));
+    expect(prompt).toHaveBeenCalled();
+  });
+
   it("goes on to the passkey when notifications cannot be turned on, and says why", async () => {
+    vi.stubGlobal("PublicKeyCredential", { isUserVerifyingPlatformAuthenticatorAvailable: async () => true });
     const client = new FixturePhoneClient(false);
     vi.spyOn(client, "allowNotifications").mockRejectedValue(new ApiError(400, "this push endpoint is refused"));
     render(<Pair client={client} code="K7Q4-9MXC" onDone={() => undefined} />);
@@ -195,7 +204,24 @@ describe("the phone", () => {
     expect(await screen.findByText("Notifications are off: this push endpoint is refused")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Allow notifications" })).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Use your face or fingerprint" })).toBeTruthy();
   });
+
+  it("does not ask for a face or fingerprint on a phone whose code did not show it was you (spec 3.3 §8.2)", async () => {
+    vi.stubGlobal("PublicKeyCredential", { isUserVerifyingPlatformAuthenticatorAvailable: async () => true });
+    const client = new FixturePhoneClient(false);
+    const unconfirmed = { pushKey: "BExample", rpId: "localhost", passkey: false, push: true, canAddPasskey: false };
+    vi.spyOn(client, "info").mockResolvedValue(unconfirmed);
+    const done = vi.fn();
+    render(<Pair client={client} code="K7Q4-9MXC" onDone={done} />);
+    await userEvent.click(screen.getByRole("button", { name: "Pair this phone" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Allow notifications" }));
+    expect(await screen.findByText(/This phone answers everyday decisions/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Use your face or fingerprint" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Go to Decisions" }));
+    expect(done).toHaveBeenCalled();
+  });
+
   it("sends the changed arguments of an everyday Edit through the answer route", async () => {
     const card = everydayCard();
     const posts: Array<{ url: string; body: unknown }> = [];

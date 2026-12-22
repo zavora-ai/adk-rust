@@ -135,7 +135,7 @@ async fn stop(
 /// | `POST /surface/cameras/{camera}/on`, `…/frames`, `…/retry`, `…/freeze`, `…/cards` | `decide` |
 /// | The phone's own `/surface/phone` and `/surface/phone/push…` | `read` |
 /// | `/surface/phone/passkey…` | `decide` |
-/// | `POST /surface/commands`, `/surface/phone/qr`, `/surface/phone/devices`, `/surface/phone/push/deliveries` | closed |
+/// | `POST /surface/commands`, `/surface/phone/qr`, `/surface/phone/pairing…`, `/surface/phone/devices`, `/surface/phone/push/deliveries` | closed |
 ///
 /// # Example
 ///
@@ -234,6 +234,8 @@ mod tests {
             (Method::PUT, "/api/surface/cameras/line-2/zones/inspection-window", None),
             (Method::POST, "/api/surface/commands", None),
             (Method::POST, "/api/surface/phone/qr", None),
+            (Method::POST, "/api/surface/phone/pairing/confirm/options", None),
+            (Method::POST, "/api/surface/phone/pairing/confirm", None),
             (Method::GET, "/api/surface/phone/devices", None),
             (Method::GET, "/api/surface/phone/push/deliveries", None),
             (Method::DELETE, "/api/surface/phone/passkey/abc", None),

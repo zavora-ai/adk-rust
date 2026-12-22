@@ -32,6 +32,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 
+use crate::agents::Presence;
 use crate::pairing::{
     AttachmentHolder, DeviceAttachment, DeviceKind, DeviceRecord, DeviceScope, DeviceStore,
     PairingCode,
@@ -103,6 +104,7 @@ fn code(owner: &str, expires: i64) -> PairingCode {
     code.scopes = vec![DeviceScope::Decide, DeviceScope::Stop];
     code.name = Some("Ana's phone \u{1F4F1}".into());
     code.kind = Some(DeviceKind::Tray);
+    code.presence = Presence::PairedLocal;
     code
 }
 
@@ -118,6 +120,7 @@ fn device(created: i64) -> DeviceRecord {
     .with_scopes([DeviceScope::Read, DeviceScope::Decide])
     .with_groups(["operator"])
     .with_kind(DeviceKind::Phone)
+    .with_presence(Presence::Confirmed)
 }
 
 /// An attachment of `holder` with a record that has nested JSON and text outside ASCII.

@@ -102,7 +102,11 @@ export function phoneFixture(phone: string | null): { client: FixturePhoneClient
 /** A phone client over the example, answering in memory. */
 export class FixturePhoneClient implements PhoneClient {
   cards: DecisionCard[] = [phoneReleaseCard(), phoneDecidedInvoice()];
-  constructor(private isPaired = true) {}
+  /** A phone that was paired before has its passkey; one that pairs now sets it up. */
+  private passkey: boolean;
+  constructor(private isPaired = true) {
+    this.passkey = isPaired;
+  }
 
   paired() {
     return this.isPaired;
@@ -155,7 +159,7 @@ export class FixturePhoneClient implements PhoneClient {
     return { type: "stopped", text: "All agents stopped" };
   }
   async info(): Promise<PhoneInfo> {
-    return { pushKey: "BExample", rpId: "home.example.ts.net", passkey: true, push: true, canAddPasskey: false };
+    return { pushKey: "BExample", rpId: "home.example.ts.net", passkey: this.passkey, push: true, canAddPasskey: !this.passkey };
   }
   async claim() {
     this.isPaired = true;
@@ -163,7 +167,9 @@ export class FixturePhoneClient implements PhoneClient {
   async allowNotifications() {
     return true;
   }
-  async addPasskey() {}
+  async addPasskey() {
+    this.passkey = true;
+  }
   async signOut() {
     this.isPaired = false;
   }

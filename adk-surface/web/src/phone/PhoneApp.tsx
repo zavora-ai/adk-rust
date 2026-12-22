@@ -8,14 +8,16 @@ import { Decide } from "./Decide";
 import { Decisions } from "./Decisions";
 import { Agents, ThisPhone, TodayLines } from "./Glance";
 import { phoneLabels } from "./labels";
-import { Pair } from "./Pair";
 import { ImageLoaderContext, sameOriginLoader } from "../evidence/images";
 import { viewerOf } from "../viewer/route";
 import { badge } from "./push";
+import type { InstallPrompt } from "./Pair";
 import type { PhoneScreen } from "./route";
 import { phonePathOf, phoneScreenOf } from "./route";
 import "./phone.css";
 
+// Pairing loads when a phone pairs, so the home's own page stays small.
+const Pair = lazy(() => import("./Pair").then((module) => ({ default: module.Pair })));
 // The read-only viewer loads only when it opens (spec 3.7 §8.2, board choice V15).
 const PhoneViewer = lazy(() => import("../viewer/PhoneViewer").then((module) => ({ default: module.PhoneViewer })));
 // So does the live camera surface (spec 3.7 §8.2, board choice C14).
@@ -55,9 +57,21 @@ export function PhoneApp({
   const [settled, setSettled] = useState<Record<string, DecisionCard>>({});
   const [problem, setProblem] = useState("");
   const [, setPairedAt] = useState(0);
+  const [install, setInstall] = useState<InstallPrompt>();
   const cameraClient = useMemo(() => client.cameraClient?.(), [client]);
 
   useEffect(() => applyTheme(storedTheme()), []);
+  // Heard here, not by the pairing screen: the browser offers once, perhaps before it has loaded.
+  const pairing = !client.paired() || screen.screen === "pair";
+  useEffect(() => {
+    if (!pairing) return;
+    const offer = (event: Event) => {
+      event.preventDefault();
+      setInstall(event as InstallPrompt);
+    };
+    window.addEventListener("beforeinstallprompt", offer);
+    return () => window.removeEventListener("beforeinstallprompt", offer);
+  }, [pairing]);
   useEffect(() => {
     const back = () => setScreen(phoneScreenOf(window.location));
     window.addEventListener("popstate", back);
@@ -130,19 +144,22 @@ export function PhoneApp({
     [refreshCards, refreshDecided, refreshStatus],
   );
 
-  if (!paired || screen.screen === "pair") {
+  if (pairing) {
     return (
       <div className="phone">
-        <Pair
-          client={client}
-          code={screen.screen === "pair" ? screen.code : undefined}
-          onDone={() => {
-            setPairedAt(Date.now());
-            go({ screen: "decisions" });
-            void refreshCards();
-            void refreshStatus();
-          }}
-        />
+        <Suspense fallback={<main className="phone-main" aria-busy="true" />}>
+          <Pair
+            client={client}
+            code={screen.screen === "pair" ? screen.code : undefined}
+            install={install}
+            onDone={() => {
+              setPairedAt(Date.now());
+              go({ screen: "decisions" });
+              void refreshCards();
+              void refreshStatus();
+            }}
+          />
+        </Suspense>
       </div>
     );
   }

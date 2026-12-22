@@ -796,11 +796,14 @@ function Did({ client, agents, seams }: { client: HomeClient; agents: AgentRow[]
   const [issued, setIssued] = useState<PairingIssued>();
   const [qr, setQr] = useState<string>();
   const [canAddPasskey, setCanAddPasskey] = useState(false);
+  // The terminal's code for this computer's passkey, once the person asked to set it up.
+  const [terminalCode, setTerminalCode] = useState<string>();
   const [chatCode, setChatCode] = useState("");
   const [paired, setPaired] = useState("");
   const [problem, setProblem] = useState("");
   const [devicesProblem, setDevicesProblem] = useState("");
   const chatField = useId();
+  const terminalField = useId();
   const { record, devices: pairing } = seams;
 
   // Who can say yes is read again every few seconds: a failed read says so and keeps what was
@@ -997,24 +1000,59 @@ function Did({ client, agents, seams }: { client: HomeClient; agents: AgentRow[]
               )}
               {issued.url && <p className="setting-sub">{phoneLabels.pairingCodeToType}</p>}
               <p className="pairing-code mono">{issued.code}</p>
+              {!issued.confirmed && (
+                <p className="setting-sub">
+                  {phoneLabels.phoneNotConfirmed} <span className="mono">{phoneLabels.phoneCodeCommand}</span>
+                </p>
+              )}
             </div>
           )}
-          {canAddPasskey && pairing.addPasskey && (
-            <button
-              type="button"
-              className="button button-secondary"
-              onClick={() => {
+          {canAddPasskey && pairing.addPasskey && terminalCode === undefined && (
+            <button type="button" className="button button-secondary" onClick={() => setTerminalCode("")}>
+              {phoneLabels.useYourFaceOrFingerprintOnThisComputer}
+            </button>
+          )}
+          {canAddPasskey && pairing.addPasskey && terminalCode !== undefined && (
+            <form
+              className="pair-chat"
+              aria-labelledby={`${terminalField}-heading`}
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (!terminalCode.trim()) return;
                 setProblem("");
-                void pairing.addPasskey?.()
+                void pairing.addPasskey?.(terminalCode)
                   .then(async () => {
                     setCanAddPasskey(false);
+                    setTerminalCode(undefined);
                     setDevices(await pairing.list());
                   })
                   .catch((error: unknown) => setProblem(problemText(error)));
               }}
             >
-              {phoneLabels.useYourFaceOrFingerprintOnThisComputer}
-            </button>
+              <p className="card-label" id={`${terminalField}-heading`}>
+                {phoneLabels.useYourFaceOrFingerprintOnThisComputer}
+              </p>
+              <p className="setting-sub">
+                {phoneLabels.terminalCodeHint} <span className="mono">{phoneLabels.terminalCodeCommand}</span>
+              </p>
+              <label htmlFor={terminalField} className="setting-label">
+                {phoneLabels.terminalCode}
+              </label>
+              <div className="inline-form">
+                <input
+                  id={terminalField}
+                  className="mono"
+                  value={terminalCode}
+                  autoComplete="off"
+                  autoFocus
+                  spellCheck={false}
+                  onChange={(event) => setTerminalCode(event.target.value)}
+                />
+                <button type="submit" className="button button-secondary" disabled={!terminalCode.trim()}>
+                  {phoneLabels.setUp}
+                </button>
+              </div>
+            </form>
           )}
         </>
       )}

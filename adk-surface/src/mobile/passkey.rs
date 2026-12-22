@@ -6,6 +6,11 @@
 //! never comes from request metadata here: only a verified assertion by one of the holder's own
 //! passkeys, for the bound answer, sets it.
 //!
+//! A passkey proves the person is there later only if they were there when it was set up, and a
+//! caller that holds the home's token does not show that. The routes therefore start a setup in
+//! the home from a code the kernel's own terminal showed, and on a phone whose pairing code was
+//! issued at that terminal or confirmed with a passkey the person already had.
+//!
 //! The WebAuthn checks are behind [`PasskeyVerifier`]; [`super::webauthn::WebauthnVerifier`]
 //! implements them with webauthn-rs.
 
@@ -105,6 +110,10 @@ pub(crate) trait PasskeyVerifier: Send + Sync + fmt::Debug {
 /// No decision has it, so the decision routes never accept such a binding.
 pub(crate) const AGENT_CHANGE: &str = "agent-change";
 
+/// The decision id the confirmation of a phone's pairing code is bound under: the code is the
+/// binding's edited arguments. No decision has it.
+pub(crate) const PHONE_CODE: &str = "phone-code";
+
 /// What a confirmation is bound to.
 #[derive(Clone)]
 pub(crate) struct Binding {
@@ -133,6 +142,8 @@ impl fmt::Debug for Binding {
 struct Registration {
     holder: Holder,
     ceremony: Ceremony,
+    /// The computer code it was started with, used up when it finishes.
+    code: Option<String>,
     expires_at: DateTime<Utc>,
 }
 
@@ -204,11 +215,13 @@ impl Passkeys {
         Ok(self.rows(holder).await?.into_iter().map(|(_, passkey)| passkey).collect())
     }
 
-    /// Starts setting up a passkey for `holder` (`navigator.credentials.create`).
+    /// Starts setting up a passkey for `holder` (`navigator.credentials.create`), with the
+    /// computer code that shows the person is there.
     pub(crate) async fn registration_options(
         &self,
         holder: Holder,
         name: &str,
+        code: Option<String>,
         now: DateTime<Utc>,
     ) -> Result<PasskeyOptions, MobileError> {
         let verifier = self.verifier()?;
@@ -223,20 +236,20 @@ impl Passkeys {
         }
         registrations.insert(
             registration_id.clone(),
-            Registration { holder, ceremony, expires_at: now + CEREMONY_LIFETIME },
+            Registration { holder, ceremony, code, expires_at: now + CEREMONY_LIFETIME },
         );
         Ok(PasskeyOptions { registration_id, public_key })
     }
 
-    /// Finishes setting up a passkey for `holder`: one per device, one per credential for a
-    /// person.
-    pub(crate) async fn register(
+    /// Checks the new passkey of a setup `holder` started, and gives the computer code it was
+    /// started with. Nothing is kept until [`keep`](Self::keep).
+    pub(crate) fn finish_registration(
         &self,
         holder: &Holder,
         registration_id: &str,
         credential: &Value,
         now: DateTime<Utc>,
-    ) -> Result<StoredPasskey, MobileError> {
+    ) -> Result<(StoredPasskey, Option<String>), MobileError> {
         let verifier = self.verifier()?;
         let waiting = self
             .registrations
@@ -252,17 +265,27 @@ impl Passkeys {
             record: created.record,
             created_at: now,
         };
+        Ok((passkey, waiting.code))
+    }
+
+    /// Keeps `holder`'s new passkey: one per device, one per credential for a person.
+    pub(crate) async fn keep(
+        &self,
+        holder: &Holder,
+        passkey: &StoredPasskey,
+        now: DateTime<Utc>,
+    ) -> Result<(), MobileError> {
         // One passkey per device; a person may set one up on each computer.
         let key = match holder {
             Holder::Device(_) => DEVICE_PASSKEY_KEY.to_string(),
             _ => passkey.credential_id.clone(),
         };
-        let record = serde_json::to_value(&passkey).unwrap_or(Value::Null);
+        let record = serde_json::to_value(passkey).unwrap_or(Value::Null);
         let row = Attachment::new(holder.clone(), PASSKEY, key, record, now);
         if !self.store.put_if_absent(row).await? {
             return Err(MobileError::PasskeyExists);
         }
-        Ok(passkey)
+        Ok(())
     }
 
     /// Removes a person's computer passkey; whether it was there.

@@ -5,12 +5,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use adk_core::audit_log::AuditActor;
+use adk_core::audit_log::{AuditActor, AuditTrail, InMemoryAuditRecorder};
 use adk_core::{
-    ApprovalPolicy, ApprovalRequest, ApprovalRisk, ApprovalScope, ApprovalService,
-    ApproverSelector, InMemoryApprovalStore, InMemoryRunStore, StoreApprovalService,
+    AdkError, ApprovalPolicy, ApprovalRequest, ApprovalRisk, ApprovalScope, ApprovalService,
+    ApproverSelector, ErrorCategory, InMemoryApprovalStore, InMemoryRunStore, StoreApprovalService,
     ToolConfirmationRequest,
 };
+use adk_kernel::agents::Presence;
 use adk_kernel::control::api::IssueRequest;
 use adk_kernel::control::{ControlClient, ControlPlane, ControlPlaneConfig, InMemoryControlStore};
 use adk_kernel::pairing::{
@@ -258,6 +259,65 @@ async fn the_issue_route_takes_and_records_the_kind() {
     assert_eq!(claimed.device.kind, DeviceKind::Phone);
     let listed = operator.devices().await.unwrap();
     assert_eq!(listed[0].kind, DeviceKind::Phone);
+    plane.shutdown().await.unwrap();
+}
+
+/// A code issued over the kernel's own socket shows the person is there; one issued over HTTP
+/// does not, whoever holds the operator credential, and a computer code is not issued there at
+/// all. The device keeps it and the record names it (spec 3.3 §7.2, §8.2).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_kernels_own_terminal_issues_a_code_that_shows_the_person() {
+    let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join("k.sock");
+    let audit = InMemoryAuditRecorder::new();
+    let pairing = Pairing::new(Arc::new(InMemoryDeviceStore::new()));
+    let kernel = Kernel::builder()
+        .config(
+            KernelConfig::default().with_app_name("phone").with_control(
+                ControlPlaneConfig::default()
+                    .with_socket(&socket)
+                    .with_http("127.0.0.1:0".parse().unwrap())
+                    .with_pairing(pairing.clone()),
+            ),
+        )
+        .run_store(Arc::new(InMemoryRunStore::new()))
+        .process_store(Arc::new(InMemoryProcessStore::new()) as Arc<dyn ProcessStore>)
+        .audit(AuditTrail::new(Arc::new(audit.clone())))
+        .build()
+        .unwrap();
+    let plane = ControlPlane::start(&kernel).await.unwrap();
+    let terminal = ControlClient::socket(&socket);
+    let http = ControlClient::http(format!("http://{}", plane.http_addr().unwrap()));
+    let phone = IssueRequest { kind: Some(DeviceKind::Phone), ..IssueRequest::default() };
+    let computer = IssueRequest { kind: Some(DeviceKind::Computer), ..IssueRequest::default() };
+
+    for (client, presence) in [(&terminal, Presence::PairedLocal), (&http, Presence::None)] {
+        let issued = client.issue_pairing_code(&phone).await.unwrap();
+        assert_eq!(issued.presence, presence);
+        let claimed = pairing.claim(&issued.code, None).await.unwrap().device;
+        let device = pairing.store().get_device(&claimed.id).await.unwrap().unwrap();
+        assert_eq!(device.presence, presence);
+    }
+    let refused = AdkError::from(http.issue_pairing_code(&computer).await.unwrap_err());
+    assert_eq!(refused.category, ErrorCategory::Forbidden, "{refused}");
+    let issued = terminal.issue_pairing_code(&computer).await.unwrap();
+    pairing.use_computer_code(&issued.code).await.expect("the terminal's code");
+
+    let recorded: Vec<_> = audit
+        .records()
+        .into_iter()
+        .filter(|record| record.ext.get("action") == Some(&json!("pairing.issue")))
+        .map(|record| (record.ext["kind"].clone(), record.ext["presence"].clone()))
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            (json!("phone"), json!("pairedLocal")),
+            (json!("phone"), json!("none")),
+            (json!("computer"), json!("pairedLocal")),
+        ]
+    );
     plane.shutdown().await.unwrap();
 }
 

@@ -206,6 +206,47 @@ describe("the HTTP client", () => {
     ]);
   });
 
+  it("confirms a new phone's code with this computer's passkey, and gives the code when the person cancels", async () => {
+    let computerPasskeys = [{ id: "k1", createdAt: "" }];
+    let calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const reply = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+        if (url === "/api/surface/status?surface=web") return reply({ decisions: 0, stopped: false, serves: ["kernel", "phone"] });
+        if (url === "/api/surface/phone/devices") return reply({ devices: [], computerPasskeys });
+        calls.push(`${init?.method ?? "GET"} ${url} ${String(init?.body)}`);
+        if (url === "/api/kernel/pairing") return reply({ code: "ABCD-2345" });
+        if (url.endsWith("/confirm/options")) return reply({ challengeId: "c1", publicKey: { challenge: "AAAA" } });
+        return new Response(null, { status: 204 });
+      }),
+    );
+    const get = vi.fn(async () => ({ toJSON: () => ({ id: "AQID" }) }));
+    vi.stubGlobal("navigator", { ...navigator, credentials: { get } });
+    vi.stubGlobal("PublicKeyCredential", { isUserVerifyingPlatformAuthenticatorAvailable: async () => true });
+    const issued = `POST /api/kernel/pairing {"name":"Your phone","kind":"phone"}`;
+    const asked = `POST /api/surface/phone/pairing/confirm/options {"code":"ABCD-2345"}`;
+    const pair = () => {
+      calls = [];
+      return new HttpClient().devices().pair();
+    };
+
+    expect(await pair()).toMatchObject({ code: "ABCD-2345", confirmed: true });
+    expect(calls).toEqual([
+      issued,
+      asked,
+      `POST /api/surface/phone/pairing/confirm {"challengeId":"c1","credential":{"id":"AQID"}}`,
+    ]);
+
+    get.mockRejectedValueOnce(new DOMException("not allowed", "NotAllowedError"));
+    expect((await pair()).confirmed).toBeUndefined();
+    expect(calls).toEqual([issued, asked]);
+
+    computerPasskeys = [];
+    expect((await pair()).confirmed).toBeUndefined();
+    expect(calls).toEqual([issued]);
+  });
+
   it("keeps the refusal of a high-risk answer when the server serves no passkeys, and a cancelled check says so", async () => {
     let options = 404;
     vi.stubGlobal(

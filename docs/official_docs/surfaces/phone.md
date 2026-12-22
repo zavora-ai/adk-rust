@@ -139,11 +139,39 @@ comes from request metadata on these routes.
 The two requests of one confirmation reach the same server: behind a load balancer, route them
 with sticky sessions.
 
+### Setting up a passkey
+
+A passkey says the person is there from then on, so setting one up needs the person too. The
+credential a browser or a client signs in to the home with is not enough:
+
+| Where | What it needs | Without it |
+|---|---|---|
+| The web home, for this computer | A code from `adk-rust pair --kind computer`, run in a terminal on the kernel's own computer. It works once, for ten minutes, and pairs no device | `403 surface.phone.needs_code` or `403 surface.phone.code_refused` |
+| A phone | A pairing code from `adk-rust pair --kind phone` in that terminal, or one the home issued and the person confirmed with their passkey on this computer | `403 surface.phone.not_confirmed`; the phone answers low- and medium-risk decisions |
+
+| Case | What to do |
+|---|---|
+| The first passkey | Run `adk-rust pair --kind computer` and enter its code in the home |
+| A second computer | The home offers the set-up while it lists no computer's passkey: remove the first, then set one up with a new code |
+| A phone | **Add a phone or app** in the home on a computer with a passkey, or `adk-rust pair --kind phone` |
+| Every passkey is lost | Remove them in the home, then set one up as the first. A terminal code is enough on its own, so a lost passkey locks nobody out |
+
+Removing a passkey asks for no confirmation: it takes away a way to approve and adds none, and
+with none left the next one needs a code as the first did. Setting one up writes
+`surface.phone.passkey` with `outcome: added`, the credential's id and `presence`: `pairedLocal`
+for a terminal's code, with `codeOwner` naming who ran the command, or `confirmed` for a phone
+the person confirmed in the home. Removing one writes `outcome: removed`, and confirming a
+phone's code writes `surface.phone.pairing`. Each is recorded first: a change that cannot be
+recorded is not made.
+
+A phone paired before 3.1 keeps the passkey it has.
+
 ### In the web home
 
 The person sets up a passkey on the computer with **Use your face or fingerprint on this
-computer** in "Where you can say yes from", through the same passkey routes on the operator's
-own sign-in. It is listed there as "Face or fingerprint on this computer" with **Remove**, and
+computer** in "Where you can say yes from": the home asks for the code that
+`adk-rust pair --kind computer` shows in a terminal on the computer the agents run on
+([above](#setting-up-a-passkey)). It is listed there as "Face or fingerprint on this computer" with **Remove**, and
 recorded as `surface.phone.passkey`. Answering a high-risk call in the home then goes through
 the same three steps: the commands route refuses the answer with `403
 surface.confirm_presence`, and the home confirms with the computer's passkey. Without one, the
@@ -156,7 +184,10 @@ first step answers `403 surface.phone.no_passkey` and says where to set it up.
 ## Installing and pairing
 
 1. In the home on the computer, choose **Add a phone or app** in "Where you can say yes from".
-   The home shows a QR code, the link `https://<home>/ui/pair#code=…` and the code.
+   On a computer with a passkey the home first asks for your face or fingerprint, so the phone
+   may set up its own. The home then shows a QR code, the link `https://<home>/ui/pair#code=…`
+   and the code. Without that confirmation it says that the phone will answer everyday decisions
+   only, and how to change that.
 2. Open the link on the phone.
    - **iPhone:** Safari says "Add to Home Screen first" and shows the code. Add it, open the app
      from the Home Screen and type the code: a Home Screen app keeps its storage apart from
@@ -164,9 +195,13 @@ first step answers `403 surface.phone.no_passkey` and says where to set it up.
    - **Android:** Chrome offers **Install the app**; the code is claimed in the app.
 3. Tap **Pair this phone**, then **Allow notifications**, then **Use your face or fingerprint**.
    Notifications that cannot be turned on do not stop pairing: the phone says why — the
-   browser or the phone's settings block them — and **Memory** offers them again.
+   browser or the phone's settings block them — and **Memory** offers them again. A phone whose
+   code did not show the person was there is not asked for a face or fingerprint; it says to
+   approve high-risk decisions in the home.
 
-From the terminal, `adk-rust pair --kind phone` issues a phone's code with its link. A code
+From a terminal on the kernel's own computer, `adk-rust pair --kind phone` issues a phone's code
+with its link, and the phone may set up its passkey. Over `--server`, the phone it pairs answers
+everyday decisions only. A code
 issued without `--kind phone` pairs a remote terminal and carries no link. A pairing link
 opened on a phone that still holds an older token claims the new code.
 
@@ -236,6 +271,8 @@ approves from:
 cargo run -p adk-surface --features mobile --example scripted_phone -- 8799 /tmp/phone-workspace
 ```
 
+The example prints the code that sets up a passkey in the home.
+
 Open `http://localhost:8799/ui/`, not `127.0.0.1`: a passkey's relying party is a domain. The page serves the service worker
 (`/ui/sw.js`), the manifest (`/ui/manifest.webmanifest`) and the icons with `Cache-Control:
 no-cache`.
@@ -256,7 +293,8 @@ wire types are in `adk_surface::web`.
 | `DELETE /surface/phone/push` | A phone | Ends its wake-ups |
 | `POST /surface/phone/push/received` `{id}` | A phone | Acknowledges a wake-up; `204` |
 | `GET /surface/phone/push/deliveries` | The operator | `DeliveriesResponse`: the latest acknowledged wake-ups |
-| `POST /surface/phone/passkey/options`, then `POST /surface/phone/passkey` | A phone within 10 minutes of pairing, the web home | Sets up a passkey |
+| `POST /surface/phone/passkey/options` `{code}`, then `POST /surface/phone/passkey` | The web home with a terminal's code; a phone within 10 minutes of pairing, with no body | Sets up a passkey ([above](#setting-up-a-passkey)) |
+| `POST /surface/phone/pairing/confirm/options` `{code}`, then `POST /surface/phone/pairing/confirm` | The operator | Confirms a phone's pairing code with the operator's own passkey; `204` |
 | `DELETE /surface/phone/passkey/{id}` | The web home | Removes a computer passkey of the caller |
 | `POST /surface/decisions/{id}/confirm/options`, then `POST /surface/decisions/{id}/confirm` | A phone, the web home | "Confirm it's you" for one answer ([above](#confirm-its-you)) |
 | `POST /surface/agents/confirm/options`, then `POST /surface/agents/confirm` | The web home | "Confirm it's you" for a change that adds an agent or lets one do more at high risk ([Your Agents](agents.md)); a phone never makes one |
@@ -266,10 +304,10 @@ wire types are in `adk_surface::web`.
 The operator is a person in the `operator` group (`PhoneBuilder::operator_group` names
 another), never a device; a person outside the group gets `403 surface.operator_only`. A paired
 device gets `403 kernel.unauthorized` on the routes no device scope covers: the operator's,
-`DELETE /surface/phone/passkey/{id}` and both agent confirmations. A paired device whose kind is
+`DELETE /surface/phone/passkey/{id}`, the pairing confirmation and both agent confirmations. A paired device whose kind is
 not `phone` gets `403 surface.not_here` on the others, and the person at the web home gets it on
 the push routes. Without a home URL, `GET /surface/phone`,
-`PUT /surface/phone/push`, the passkey set-up, both confirmations and the QR code answer `400
+`PUT /surface/phone/push`, the passkey set-up, the confirmations and the QR code answer `400
 surface.phone.needs_home_url`.
 
 ## When a native app follows

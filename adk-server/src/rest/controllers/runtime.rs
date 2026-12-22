@@ -762,9 +762,9 @@ fn log_profile_deprecation(profile: UiProfile) {
         protocol = %profile.as_str(),
         stage = %spec.stage,
         announced_on = %spec.announced_on,
-        sunset_target_on = ?spec.sunset_target_on,
         replacements = ?spec.replacement_protocols,
-        "legacy ui protocol profile selected"
+        note = spec.note.unwrap_or_default(),
+        "deprecated adk_ui protocol served to a client that named it or named none"
     );
 }
 

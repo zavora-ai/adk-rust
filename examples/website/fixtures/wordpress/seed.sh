@@ -9,9 +9,19 @@ wp option update blogdescription "Rooftop solar for homes in Nairobi"
 wp option update timezone_string "Africa/Nairobi"
 wp rewrite structure '/%year%/%monthnum%/%day%/%postname%/' --hard
 
-# A contact-form plugin and a small shop, current releases from wordpress.org.
+# A contact-form plugin, redirects and a small shop, current releases from wordpress.org.
+# WooCommerce comes last: for 30 seconds after its activation, the next command WP-CLI runs as an
+# administrator (`wp plugin`, `wp theme`) ends in the redirect to its setup page, which prints
+# nothing and exits 0.
 wp plugin install contact-form-7 --activate
+wp plugin install redirection --activate
 wp plugin install woocommerce --activate
+for plugin in contact-form-7 redirection woocommerce; do
+  wp plugin is-active "$plugin" --context=cli || {
+    echo "the fixture's $plugin plugin is not active" >&2
+    exit 1
+  }
+done
 wp option update woocommerce_currency KES
 # Products at /products/<slug>/, the custom product base the recordings hold, saved as
 # WooCommerce's permalink settings save it.
@@ -53,7 +63,6 @@ wp media import "$UPLOADS/panel.jpg" --skip-copy --title="Panel 400 W" --alt="Th
 
 # The legacy redirect the recordings keep, through the Redirection plugin's importer: its
 # command line has no `add` (5.x: import, export, database, plugin, setting).
-wp plugin install redirection --activate
 wp redirection database install
 printf '%s\n' 'source,target,regex,code' '/old-offers/,/products/panel-400/,0,301' > /tmp/redirects.csv
 wp redirection import /tmp/redirects.csv --format=csv
