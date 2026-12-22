@@ -1025,6 +1025,11 @@ async fn main() -> anyhow::Result<()> {
     let mut stream = transport.send_request(request).await?;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
+        // A final chunk marked `content_complete` holds the whole answer, which replaces the
+        // deltas already printed.
+        if chunk.provider_metadata.as_ref().is_some_and(|meta| meta["content_complete"] == true) {
+            continue;
+        }
         for part in chunk.content.iter().flat_map(|content| &content.parts) {
             if let Some(text) = part.text() {
                 print!("{text}");
