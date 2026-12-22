@@ -83,7 +83,7 @@ more reliable than absolute times.
 | REL-11 | Keyword memory answers ordinary questions on every backend | `adk-memory` | In progress |
 | REL-12 | Built-in guardrails screen thinking text | `adk-guardrail` | In progress |
 | REL-13 | Realtime tools run beside the audio; interruption tells the provider what was heard; `build_voice_agent` runs the agent | `adk-realtime`, `adk-audio` | In progress ([#1690](https://github.com/zavora-ai/adk-rust/pull/1690)) |
-| REL-14 | Surface forms follow the current drawing; adding a passkey needs the person | `adk-surface` | In progress |
+| REL-14 | Surface forms follow the current drawing; adding a passkey needs the person | `adk-surface` | In progress ([#1697](https://github.com/zavora-ai/adk-rust/pull/1697)) |
 | REL-15 | Published comparisons, feature lists and first-contact documentation match the code | documentation | In progress ([#1693](https://github.com/zavora-ai/adk-rust/pull/1693)) |
 
 ### 3.2.0

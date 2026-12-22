@@ -288,7 +288,7 @@ Items spec 3.3 ([Agent surfaces](docs/design/spec-3.3-harness-ui.md)) defers pas
 | The §5.1 concept screen still reads "You confirmed this" | Redraw it with "You said this" | spec 3.3 §5.1, §8.1, #1198 |
 | The terminal prints workflow runs as text (`adk-rust graph steps`) | A full-screen runs pane | spec 3.3 §5.2 |
 | `adk-rust up` does not show the harness's plan graphs in the workflow observer | Mount the observer for plan graphs in `up` | spec 3.3 §6.1 |
-| The UI-protocol bridge (`ui_protocol.rs`, `ui_types.rs`, `/api/ui`) stays in `adk-server` | Remove it with the `adk_ui` profile after its 2026-12-31 sunset | spec 3.3 §10 S1 |
+| The UI-protocol bridge (`ui_protocol.rs`, `ui_types.rs`, `/api/ui`) stays in `adk-server` | Remove it with the `adk_ui` profile in 4.0: it is the default for a client that names no protocol, so a minor release keeps it | spec 3.3 §10 S1 |
 | Outside agents cannot ask for screen actions over MCP (`/api/surface/verbs/mcp`) | Ship the endpoint once each agent has its own token, with rate limits | spec 3.3 §6.1 |
 | Chat channels and paired remote terminals cannot use screen actions | A scope for them that does not need operator access | spec 3.3 §7.2 |
 | The person's line before a requested call can carry values the model chose | Check that the line never reads as words the person said | spec 3.3 §11, #1187 |
