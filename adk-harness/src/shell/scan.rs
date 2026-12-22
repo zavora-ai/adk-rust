@@ -198,7 +198,7 @@ impl Listing {
             let Ok(relative) = path.strip_prefix(root) else { continue };
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            let unreadable = !(by_name && !ws.is_excluded(Path::new(name.as_ref())))
+            let unreadable = (!by_name || ws.is_excluded(Path::new(name.as_ref())))
                 && !ws.bash_may_read(relative);
             if file_type.is_symlink() {
                 if unreadable {
@@ -542,7 +542,7 @@ mod tests {
             let found = scan.find(&ws);
             mode(&api, 0o755);
             let found = found.unwrap();
-            assert_eq!(found.present, [api.clone()], "{bits:o}");
+            assert_eq!(found.present, std::slice::from_ref(&api), "{bits:o}");
             assert_eq!(found.unreadable, [Unreadable { path: api.clone(), placed: true }]);
 
             mode(&root, bits);
