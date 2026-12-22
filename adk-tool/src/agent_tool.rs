@@ -1507,6 +1507,14 @@ impl ReadonlyContext for AgentToolInvocationContext {
     fn is_authenticated(&self) -> bool {
         self.parent_ctx.is_authenticated()
     }
+
+    fn acting_agent_name(&self) -> &str {
+        self.agent.name()
+    }
+
+    fn state(&self) -> Option<&dyn adk_core::State> {
+        Some(self.session.state())
+    }
 }
 
 #[async_trait]

@@ -50,9 +50,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use adk_core::{
-    AdkError, Agent, AgentCapabilities, AgentInteractionMode, AgentTopology, AgentTransferDecision,
-    AgentTransferRequest, ApprovalCall, ApprovalScope, Content, ErrorCategory, ErrorComponent,
-    Event, EventStream, InvocationContext, Llm, Result, RunConfig, async_trait,
+    ActingContext, AdkError, Agent, AgentCapabilities, AgentInteractionMode, AgentProfile,
+    AgentTopology, AgentTransferDecision, AgentTransferRequest, ApprovalCall, ApprovalScope,
+    Content, ErrorCategory, ErrorComponent, Event, EventStream, InvocationContext, Llm, Result,
+    RunConfig, async_trait,
 };
 use adk_devtools::Workspace;
 use adk_managed::types::{ManagedAgentDef, ModelRef, RuntimeError, ToolConfig};
@@ -905,6 +906,27 @@ impl Agent for ManagedHarness {
 
     async fn screen_user_input(&self, content: &Content) -> Result<Option<Content>> {
         self.harness.screen_user_input(content).await
+    }
+
+    async fn screen_late_tool_result(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        result: Value,
+    ) -> Result<Value> {
+        self.harness.screen_late_tool_result(tool_name, args, result).await
+    }
+
+    async fn cancel_remote_task(&self, task_id: &str, acting: &ActingContext) -> Result<()> {
+        self.harness.cancel_remote_task(task_id, acting).await
+    }
+
+    fn profile(&self) -> AgentProfile {
+        self.harness.profile()
+    }
+
+    async fn prewarm(&self) -> Result<()> {
+        self.harness.prewarm().await
     }
 
     async fn run(&self, ctx: Arc<dyn InvocationContext>) -> Result<EventStream> {

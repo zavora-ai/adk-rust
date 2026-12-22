@@ -1210,6 +1210,10 @@ impl ReadonlyContext for ScopedContext {
     fn state(&self) -> Option<&dyn State> {
         ReadonlyContext::state(self.inner.as_ref())
     }
+
+    fn acting_agent_name(&self) -> &str {
+        self.inner.acting_agent_name()
+    }
 }
 
 #[async_trait]
