@@ -471,7 +471,9 @@ WHERE state = 'committed' AND settled_at_us >= $1 \
         }
     }
 
-    /// Creates the index `name` unless it exists.
+    /// Creates the index `name` unless it exists, and warns about one that is not valid:
+    /// PostgreSQL keeps the name of a `CREATE INDEX CONCURRENTLY` that was interrupted, and no
+    /// query reads that index.
     ///
     /// `CREATE INDEX IF NOT EXISTS` waits for the table's writers before it looks for the index,
     /// so the lookup comes first; the advisory lock keeps two starting processes from both
@@ -486,12 +488,24 @@ WHERE state = 'committed' AND settled_at_us >= $1 \
             .bind(name)
             .execute(&mut *tx)
             .await?;
-        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-            .bind(name)
-            .fetch_one(&mut *tx)
-            .await?;
-        if !exists {
-            sqlx::query(create).execute(&mut *tx).await?;
+        let valid: Option<bool> = sqlx::query_scalar(
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)",
+        )
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match valid {
+            Some(true) => {}
+            // Not dropped here: the build may still be running.
+            Some(false) => tracing::warn!(
+                index = name,
+                "a spend ledger index is not valid, so limit checks read more rows: its \
+                 concurrent build was interrupted or is still running. If no build is running, \
+                 run `DROP INDEX CONCURRENTLY {name}` and create it again"
+            ),
+            None => {
+                sqlx::query(create).execute(&mut *tx).await?;
+            }
         }
         tx.commit().await
     }

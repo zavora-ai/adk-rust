@@ -646,4 +646,72 @@ mod postgres {
         );
         scratch.drop_schema().await;
     }
+
+    /// PostgreSQL keeps the name of a concurrent build that did not finish, and no query reads
+    /// that index, so finding the name is not enough.
+    #[tokio::test]
+    #[ignore = "requires a PostgreSQL server at DATABASE_URL"]
+    async fn an_index_left_by_an_interrupted_concurrent_build_is_reported() {
+        let scratch = Scratch::new(1).await;
+        let pool = scratch.pool.clone();
+        let v1 = &spend::MIGRATIONS[..1];
+        run_pg_migrations_locked(&pool, "_adk_spend_migrations", v1).await.unwrap();
+        sqlx::query(
+            "INSERT INTO adk_spend_entries (id, org, state, reserved_micro_usd, created_at_us, \
+             expires_at_us) VALUES ('1', 'acme', 'reserved', 5, 0, 1), \
+             ('2', 'acme', 'reserved', 5, 0, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // The repeated value fails the build midway, which leaves what an interruption does.
+        sqlx::query(
+            "CREATE UNIQUE INDEX CONCURRENTLY adk_spend_entries_committed \
+             ON adk_spend_entries (org)",
+        )
+        .execute(&pool)
+        .await
+        .expect_err("a repeated value cannot be indexed as unique");
+
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(std::sync::Arc::new(log.reopen().unwrap()))
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .finish(),
+        );
+        let logged = || std::fs::read_to_string(log.path()).unwrap();
+        let ledger = PostgresSpendLedger::from_pool(pool.clone());
+        ledger.migrate().await.unwrap();
+        let warning = logged();
+        assert!(
+            warning.contains("DROP INDEX CONCURRENTLY adk_spend_entries_committed"),
+            "{warning}"
+        );
+
+        // Following the advice ends the warning.
+        sqlx::query("DROP INDEX CONCURRENTLY adk_spend_entries_committed")
+            .execute(&pool)
+            .await
+            .unwrap();
+        ledger.migrate().await.unwrap();
+        assert_eq!(logged(), warning);
+        let valid: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT indexrelid::regclass::TEXT, indisvalid FROM pg_index \
+             WHERE indexrelid IN (to_regclass('adk_spend_entries_committed'), \
+             to_regclass('adk_spend_entries_reserved')) ORDER BY 1",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            valid,
+            [
+                ("adk_spend_entries_committed".to_string(), true),
+                ("adk_spend_entries_reserved".to_string(), true)
+            ]
+        );
+        scratch.drop_schema().await;
+    }
 }
