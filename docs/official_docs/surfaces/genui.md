@@ -784,7 +784,7 @@ the `forms` catalog leaves out:
 | `save_surface`, `load_surface`, `list_surfaces` | None needed: every drawing is an event of the session, versioned by its surface id |
 | `patch_surface`, `delete_surface` | `patch_surface`, `delete_surface` |
 | `@zavora-ai/adk-ui-react` | `@zavora-ai/adk-surface-react`, the web home's renderer, with `adk-ui-react` 3's `adkUiRenderers` in a host of your own; the terminal draws drawings as boxes |
-| The `adk_ui` profile of `adk-server` | Still served for existing clients, deprecated, with a sunset target of 2026-12-31 (`GET /api/ui/capabilities`) |
+| The `adk_ui` profile of `adk-server` | Still served for existing clients, deprecated, and removed in 4.0; a client names `ag_ui`, `a2ui` or `mcp_apps` instead ([UI protocols in adk-server](../tools/ui-tools.md#ui-protocols-in-adk-server)) |
 
 The catalog ids are `https://adk-rust.com/a2ui/catalogs/forms/1.0/catalog.json` and `adk-ui`
 3's `https://zavora.ai/a2ui/catalogs/adk-ui-insight/1.0/catalog.json`,

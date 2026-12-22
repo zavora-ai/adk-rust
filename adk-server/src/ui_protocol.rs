@@ -5,7 +5,10 @@
 
 use serde::Serialize;
 
-/// Default runtime protocol profile for server integrations.
+/// Runtime protocol profile of a client that names none.
+///
+/// The profile is deprecated ([`ADK_UI_LEGACY_DEPRECATION`]) and stays the default throughout 3.x,
+/// because a client that names nothing reads its bare event stream.
 pub const UI_DEFAULT_PROTOCOL: &str = "adk_ui";
 
 /// Tool envelope version used by protocol-aware legacy tool responses.
@@ -20,9 +23,12 @@ pub const SUPPORTED_UI_PROTOCOLS: &[&str] = &["adk_ui", "a2ui", "ag_ui", "mcp_ap
 pub struct UiProtocolDeprecationSpec {
     pub stage: &'static str,
     pub announced_on: &'static str,
+    /// The day the profile stops being served, as `YYYY-MM-DD`; `None` while no day is set, with
+    /// the release that removes it named in `note`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sunset_target_on: Option<&'static str>,
     pub replacement_protocols: &'static [&'static str],
+    /// The release that removes the profile, why, and what a client names instead.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
 }
@@ -61,12 +67,21 @@ pub struct UiProtocolCapabilitySpec {
     pub deprecation: Option<&'static UiProtocolDeprecationSpec>,
 }
 
+/// Deprecation of the `adk_ui` profile: served throughout 3.x and removed in ADK-Rust 4.0.
+///
+/// It has no sunset day: removing the profile, or the default, breaks every client that names no
+/// protocol, which only a major release does.
 pub const ADK_UI_LEGACY_DEPRECATION: UiProtocolDeprecationSpec = UiProtocolDeprecationSpec {
     stage: "planned",
     announced_on: "2026-02-07",
-    sunset_target_on: Some("2026-12-31"),
+    sunset_target_on: None,
     replacement_protocols: &["a2ui", "ag_ui", "mcp_apps"],
-    note: Some("Legacy adk_ui profile remains supported during migration."),
+    note: Some(
+        "Served throughout 3.x and removed in ADK-Rust 4.0, because removing it breaks clients \
+         that name no protocol. Name one in the x-adk-ui-protocol header or the uiProtocol \
+         field: ag_ui, with uiTransport protocol_native for AG-UI's own events; a2ui for A2UI \
+         surfaces; mcp_apps for MCP Apps hosts.",
+    ),
 };
 
 pub const UI_PROTOCOL_CAPABILITIES: &[UiProtocolCapabilitySpec] = &[
@@ -217,7 +232,15 @@ mod tests {
             .expect("adk_ui capability");
         let deprecation = legacy.deprecation.expect("adk_ui deprecation metadata");
         assert_eq!(deprecation.announced_on, "2026-02-07");
-        assert_eq!(deprecation.sunset_target_on, Some("2026-12-31"));
+        // 3.x keeps serving the profile, so no day is announced; the note names the release that
+        // removes it and what to name instead.
+        assert_eq!(deprecation.sunset_target_on, None);
+        let note = deprecation.note.expect("adk_ui deprecation note");
+        assert!(note.contains("removed in ADK-Rust 4.0"), "{note}");
+        assert!(note.contains("x-adk-ui-protocol") && note.contains("uiProtocol"), "{note}");
+        for protocol in deprecation.replacement_protocols {
+            assert!(note.contains(protocol), "{note}");
+        }
     }
 
     #[test]
