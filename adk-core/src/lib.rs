@@ -386,9 +386,10 @@ pub use governance::{
     ToolApproval, ToolAuthorization, ToolCallScreen, ToolGate, ToolGateOutcome,
     WithheldBuiltinTool, authorize_tool_call, authorize_tool_call_outcome,
     builtin_tool_configuration, confirm_tool_call, confirmation_decision_available,
-    confirmation_pending_response, confirmation_pending_response_until, held_call_compaction_limit,
-    held_call_window, held_tool_calls, is_confirmation_pending, record_standing_grant,
-    supersede_pending_responses, untrusted_block, withdraw_held_call, workflow_resume_positions,
+    confirmation_pending_response, confirmation_pending_response_until, escape_closing_tag,
+    held_call_compaction_limit, held_call_window, held_tool_calls, is_confirmation_pending,
+    record_standing_grant, supersede_pending_responses, untrusted_block, withdraw_held_call,
+    workflow_resume_positions,
 };
 pub use governance_state::{
     GovernanceScope, GovernanceState, GovernanceStateStore, InMemoryGovernanceStateStore,
