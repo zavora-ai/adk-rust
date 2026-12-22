@@ -168,8 +168,8 @@ A held payment waits in the journal (`Wallet::held`). Only a person decides it:
 `Wallet::decide` takes an `ApprovalDecision` whose approver is a human — not an agent, not
 a service — and, when the wallet names owners (`WalletBuilder::owner`), one of them. An
 approved payment is paid beyond the mandate as the owner's act, unless it
-[may repeat another](#the-same-payment-asked-for-again): then it stays held for a new approval, with that as its
-reason when it was held for another one. It is recorded in the
+[may repeat another](#the-same-payment-asked-for-again): then it stays held with that
+reason and needs an approval given after the wallet recorded it. It is recorded in the
 category's owner-approved scope, counts toward the category's spend for the period, and
 leaves the cap unchanged. `Wallet::resume_category` lifts an anomaly pause the same way.
 
