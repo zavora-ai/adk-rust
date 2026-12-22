@@ -1439,9 +1439,7 @@ fn detect_provider() -> Result<DetectedProvider> {
     }
 
     #[cfg(feature = "gemini")]
-    if let Some(key) =
-        env_non_empty("GOOGLE_API_KEY").or_else(|| env_non_empty("GEMINI_API_KEY"))
-    {
+    if let Some(key) = env_non_empty("GOOGLE_API_KEY").or_else(|| env_non_empty("GEMINI_API_KEY")) {
         let gemini = model::GeminiModel::new(key, model::catalog::GEMINI_DEFAULT)?;
         return Ok(gemini_provider(gemini));
     }

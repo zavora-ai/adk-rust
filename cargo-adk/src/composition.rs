@@ -65,22 +65,11 @@ pub enum CompositionError {
     /// The requested addon name was not found in the registry.
     UnknownAddon(String),
     /// An addon is incompatible with the selected template.
-    IncompatibleAddon {
-        addon: String,
-        template: String,
-        reason: String,
-    },
+    IncompatibleAddon { addon: String, template: String, reason: String },
     /// Two selected addons conflict with each other.
-    ConflictingAddons {
-        addon_a: String,
-        addon_b: String,
-    },
+    ConflictingAddons { addon_a: String, addon_b: String },
     /// The template cannot use the requested provider, or no provider has that name.
-    UnsupportedProvider {
-        template: String,
-        provider: String,
-        supported: String,
-    },
+    UnsupportedProvider { template: String, provider: String, supported: String },
 }
 
 impl fmt::Display for CompositionError {

@@ -49,7 +49,9 @@
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
-use syn::{FnArg, GenericArgument, ItemFn, Meta, PathArguments, ReturnType, Type, parse_macro_input};
+use syn::{
+    FnArg, GenericArgument, ItemFn, Meta, PathArguments, ReturnType, Type, parse_macro_input,
+};
 
 /// Attribute macro that generates a `Tool` implementation from an async function.
 ///
@@ -357,7 +359,8 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// the signature to change. Every signature refused here fails to compile inside the generated
 /// code, where the message names code the author did not write.
 fn check_tool_signature(func: &ItemFn) -> syn::Result<()> {
-    const RETURNS: &str = "#[tool] functions must return `Result<serde_json::Value, adk_tool::AdkError>`";
+    const RETURNS: &str =
+        "#[tool] functions must return `Result<serde_json::Value, adk_tool::AdkError>`";
 
     let sig = &func.sig;
     let mut errors = Vec::new();

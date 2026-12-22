@@ -3033,19 +3033,9 @@ mod tests {
     fn refused(name: &str, template: &str, provider: &str, dry_run: bool) -> (String, bool) {
         let dir = tempfile::tempdir().unwrap();
         let out = Some(dir.path());
-        let error = create_project(
-            name,
-            template,
-            provider,
-            None,
-            out,
-            false,
-            false,
-            &[],
-            None,
-            dry_run,
-        )
-        .unwrap_err();
+        let error =
+            create_project(name, template, provider, None, out, false, false, &[], None, dry_run)
+                .unwrap_err();
         (error, fs::read_dir(dir.path()).unwrap().next().is_some())
     }
 
