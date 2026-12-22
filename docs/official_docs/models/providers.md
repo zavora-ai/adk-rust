@@ -2026,9 +2026,9 @@ state is not written, and no tool from the turn runs.
   arrive as partial deltas, and the tool calls arrive once, complete, with the finish reason. A
   stream that ends without a stop reason fails with `model.bedrock.incomplete_stream`, and an
   exception event with `model.bedrock.api_error` in the category of the table under
-  [Bedrock errors](#bedrock-errors). Some models take tools only when the reply is not streamed;
-  the first refusal makes the client send that request, and later ones with tools, without
-  streaming.
+  [Bedrock errors](#bedrock-errors). Some models take tools only when the reply is not streamed,
+  and some roles may not stream (see [Bedrock permissions](#bedrock-permissions)); the first
+  refusal makes the client send that request, and later ones with tools, without streaming.
 - **Bedrock stop reasons**: `malformed_tool_use` finishes with `FinishReason::MalformedToolCall`,
   `model_context_window_exceeded` with `FinishReason::MaxTokens`, `content_filtered` and
   `guardrail_intervened` with `FinishReason::Safety`, and `malformed_model_output` with
@@ -2084,6 +2084,21 @@ async fn stream_text(client: &GroqClient, request: LlmRequest) -> Result<String,
     Ok(text)
 }
 ```
+
+### Bedrock permissions
+
+`BedrockClient` calls the Converse API, whose two operations need different IAM actions:
+
+| Request | Operation | IAM action |
+|---------|-----------|------------|
+| Streamed, with or without tools | `ConverseStream` | `bedrock:InvokeModelWithResponseStream` |
+| Not streamed | `Converse` | `bedrock:InvokeModel` |
+
+A role that allows only `bedrock:InvokeModel` still runs an agent with tools. AWS denies the first
+streamed request, the client sends it to `Converse`, and once that is answered it sends every
+later request with tools there too, so the text arrives whole. Allow
+`bedrock:InvokeModelWithResponseStream` and create the client again to stream. A streamed request
+without tools fails with `Forbidden` until the role has that action.
 
 ### Bedrock errors
 

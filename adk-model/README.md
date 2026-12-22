@@ -766,7 +766,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 `BedrockClient::from_client` wraps an `aws_sdk_bedrockruntime::Client` the application built.
 
 Requests with tools stream; a model that takes tools only without streaming is called that way
-after its first refusal. Throttling, service failures and timeouts are retried by
+after its first refusal, and so is one the role may not stream. Streaming needs the
+`bedrock:InvokeModelWithResponseStream` permission, see
+[Bedrock permissions](../docs/official_docs/models/providers.md#bedrock-permissions). Throttling, service failures and timeouts are retried by
 `with_retry_config` and trigger `FallbackLlm`. See
 [Bedrock errors](../docs/official_docs/models/providers.md#bedrock-errors).
 

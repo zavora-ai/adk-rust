@@ -410,3 +410,75 @@ async fn a_model_without_streamed_tools_is_answered_by_converse() {
         assert_eq!(answer[0].content.as_ref().unwrap().parts[0].text(), Some("Sunny."));
     }
 }
+
+/// AWS's answer to a role whose policy lacks the action a streamed request needs.
+fn streaming_denied() -> ResponseTemplate {
+    exception(
+        403,
+        "AccessDeniedException",
+        "User: arn:aws:iam::123456789012:user/app is not authorized to perform: \
+         bedrock:InvokeModelWithResponseStream on resource: \
+         arn:aws:bedrock:us-east-1::foundation-model/test.model because no identity-based policy \
+         allows the bedrock:InvokeModelWithResponseStream action",
+    )
+}
+
+/// `Converse` needs `bedrock:InvokeModel` only, which is all a role needed to run tools before
+/// they streamed.
+#[tokio::test]
+async fn a_role_without_the_streaming_permission_still_runs_tools() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/model/{MODEL}/converse-stream")))
+        .respond_with(streaming_denied())
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/model/{MODEL}/converse")))
+        .respond_with(whole_answer("Sunny."))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let model = client(&server);
+    for _ in 0..2 {
+        let answer = call(&model, request_with_tool(), true).await.unwrap();
+        assert_eq!(answer[0].content.as_ref().unwrap().parts[0].text(), Some("Sunny."));
+    }
+
+    // A streamed request without tools needs the permission, as it always did.
+    let error = call(&model, request(), true).await.unwrap_err();
+    assert_eq!(error.category, ErrorCategory::Forbidden);
+}
+
+/// A role that `Converse` refuses too has no access to the model, which says nothing about
+/// streaming: once it has access, its requests stream.
+#[tokio::test]
+async fn a_role_without_access_to_the_model_streams_once_it_has_it() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(exception(
+            403,
+            "AccessDeniedException",
+            "You don't have access to the model with the specified model ID.",
+        ))
+        .up_to_n_times(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/model/{MODEL}/converse-stream")))
+        .respond_with(events(&[
+            text_delta("Sunny."),
+            ("messageStop", json!({ "stopReason": "end_turn" })),
+        ]))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let model = client(&server);
+
+    let error = call(&model, request_with_tool(), true).await.unwrap_err();
+    assert_eq!(error.category, ErrorCategory::Forbidden);
+
+    let answer = call(&model, request_with_tool(), true).await.unwrap();
+    assert!(answer[0].partial, "{answer:?}");
+}

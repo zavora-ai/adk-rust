@@ -11,7 +11,7 @@ use super::convert::{
 };
 use super::error::{Target, refuses_streamed_tools};
 use crate::retry::{RetryConfig, execute_with_retry, is_retryable_model_error};
-use adk_core::{AdkError, Llm, LlmRequest, LlmResponse, LlmResponseStream};
+use adk_core::{AdkError, ErrorCategory, Llm, LlmRequest, LlmResponse, LlmResponseStream};
 use async_stream::try_stream;
 use async_trait::async_trait;
 use aws_sdk_bedrockruntime::types::{ContentBlockStart, ConverseStreamOutput};
@@ -26,7 +26,9 @@ use tracing::{debug, info, instrument};
 ///
 /// A request with tools streams too. A model that supports tools in `converse` only refuses
 /// the first such request; the client then sends that request, and every later one with
-/// tools, to `converse`.
+/// tools, to `converse`. It does the same when AWS denies access to the streamed request and
+/// `converse` answers it: `converse_stream` needs the `bedrock:InvokeModelWithResponseStream`
+/// permission, and `converse` only `bedrock:InvokeModel`.
 ///
 /// # Example
 ///
@@ -49,7 +51,8 @@ pub struct BedrockClient {
     prompt_caching: Option<super::config::BedrockCacheConfig>,
     /// Bound on each wait for the next stream event.
     stream_idle: std::time::Duration,
-    /// Set once the model has refused tools in a streamed request.
+    /// Set once a streamed request with tools was refused, by the model or for the caller's
+    /// permissions, that `converse` answers.
     tools_without_streaming: AtomicBool,
 }
 
@@ -321,6 +324,17 @@ impl Llm for BedrockClient {
                     );
                     self.tools_without_streaming.store(true, Ordering::Relaxed);
                     self.generate_non_streaming(&bedrock_input).await?
+                }
+                // A policy can allow `bedrock:InvokeModel` alone. Learnt only from an answer:
+                // a caller without access to the model is refused by both.
+                Err(error) if has_tools && error.category == ErrorCategory::Forbidden => {
+                    let answer = self.generate_non_streaming(&bedrock_input).await?;
+                    tracing::warn!(
+                        model.name = %self.model_id,
+                        "streaming needs the bedrock:InvokeModelWithResponseStream permission; requests with tools are answered whole"
+                    );
+                    self.tools_without_streaming.store(true, Ordering::Relaxed);
+                    answer
                 }
                 result => result?,
             }

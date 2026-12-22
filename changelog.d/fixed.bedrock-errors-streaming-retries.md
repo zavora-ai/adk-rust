@@ -6,7 +6,9 @@
   stream that ends without a stop reason fails with `model.bedrock.incomplete_stream` instead of
   passing for a finished answer.
 - **Bedrock streams turns that declare tools** (`adk-model`): a request with tools waited for the
-  whole reply even when the run asked to stream. A model that refuses tools in a streamed
-  request is called without streaming from then on.
+  whole reply even when the run asked to stream. Streaming needs the
+  `bedrock:InvokeModelWithResponseStream` permission. A role that allows only
+  `bedrock:InvokeModel`, or a model that refuses tools in a streamed request, is called without
+  streaming from then on.
 - **`BedrockClient::with_retry_config` is honoured** (`adk-model`): the setting was stored and
   never read, and the AWS SDK's three attempts applied whatever it said.
