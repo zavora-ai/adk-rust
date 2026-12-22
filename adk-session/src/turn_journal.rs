@@ -1,15 +1,15 @@
-//! SQL-backed [`TurnJournal`]s, so a model turn is made at most once across a restart and
+//! SQL-backed [`TurnJournal`](adk_core::TurnJournal)s, so a model turn is made at most once across a restart and
 //! across processes (spec 3.8 §7.4).
 //!
 //! | Backend | Feature | Table |
 //! |---------|---------|-------|
-//! | [`SqliteTurnJournal`] | `sqlite` | `adk_turn_journal` |
-//! | [`PostgresTurnJournal`] | `postgres` | `adk_turn_journal` |
+//! | `SqliteTurnJournal` | `sqlite` | `adk_turn_journal` |
+//! | `PostgresTurnJournal` | `postgres` | `adk_turn_journal` |
 //!
 //! A row holds a turn's scope, turn ID, input digest, state (`in_flight`, `uncertain` or
-//! `completed`), the time it entered that state, and the [`TurnRecord`] once completed. A claim
+//! `completed`), the time it entered that state, and the [`TurnRecord`](adk_core::TurnRecord) once completed. A claim
 //! is an `INSERT … ON CONFLICT DO NOTHING`, so exactly one caller gets
-//! [`TurnClaim::Fresh`]; every later transition is a conditional `UPDATE` or `DELETE` that
+//! [`TurnClaim::Fresh`](adk_core::TurnClaim::Fresh); every later transition is a conditional `UPDATE` or `DELETE` that
 //! never touches a completed row.
 
 use std::sync::Arc;
