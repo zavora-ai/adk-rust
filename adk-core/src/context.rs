@@ -133,6 +133,16 @@ pub trait ReadonlyContext: Send + Sync {
         false
     }
 
+    /// Returns the name of the agent that runs now.
+    ///
+    /// A workflow agent runs its sub-agents under its own context, so
+    /// [`agent_name`](Self::agent_name) names the workflow there, and this names the
+    /// sub-agent. State that belongs to one agent, such as the skills it loaded, is keyed by
+    /// it. The default is [`agent_name`](Self::agent_name); a wrapper context forwards it.
+    fn acting_agent_name(&self) -> &str {
+        self.agent_name()
+    }
+
     /// Returns the session state when the runtime exposes it to dynamic toolsets.
     ///
     /// The default keeps lightweight contexts and third-party implementations
@@ -589,6 +599,14 @@ impl ReadonlyContext for ToolCallbackContext {
 
     fn is_authenticated(&self) -> bool {
         self.inner.is_authenticated()
+    }
+
+    fn acting_agent_name(&self) -> &str {
+        self.inner.acting_agent_name()
+    }
+
+    fn state(&self) -> Option<&dyn crate::State> {
+        self.inner.state()
     }
 }
 

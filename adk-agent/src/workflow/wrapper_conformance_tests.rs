@@ -31,6 +31,9 @@ const SENTINEL_AGENT_ID: &str = "spiffe://sentinel.test/agent/sentinel";
 const SENTINEL_METADATA_KEY: &str = "sentinel-metadata";
 const SENTINEL_STATE_KEY: &str = "sentinel-shared-key";
 
+const SENTINEL_SESSION_KEY: &str = "sentinel-session-key";
+const SENTINEL_ACTING_AGENT: &str = "sentinel-acting-agent";
+
 const SENTINEL_ARTIFACT: &str = "sentinel-artifact";
 const SENTINEL_MEMORY_AUTHOR: &str = "sentinel-memory-author";
 const SENTINEL_LANE: &str = "sentinel-lane";
@@ -68,12 +71,15 @@ impl Memory for SentinelMemory {
 struct SentinelState;
 
 impl adk_core::State for SentinelState {
-    fn get(&self, _key: &str) -> Option<serde_json::Value> {
-        None
+    fn get(&self, key: &str) -> Option<serde_json::Value> {
+        (key == SENTINEL_SESSION_KEY).then(|| serde_json::json!("sentinel-session-value"))
     }
     fn set(&mut self, _key: String, _value: serde_json::Value) {}
     fn all(&self) -> HashMap<String, serde_json::Value> {
-        HashMap::new()
+        HashMap::from([(
+            SENTINEL_SESSION_KEY.to_string(),
+            serde_json::json!("sentinel-session-value"),
+        )])
     }
 }
 
@@ -106,6 +112,7 @@ struct SentinelContext {
     shared: Arc<SharedState>,
     inbox: adk_core::SteeringInbox,
     lanes: Arc<adk_core::LaneRegistry>,
+    tool_input: serde_json::Value,
     /// Holds [`SENTINEL_LANE`] in `lanes`, so a forwarded registry is told from the shared one.
     _held_lane: adk_core::LanePermit,
 }
@@ -125,6 +132,7 @@ impl SentinelContext {
             shared,
             inbox: sentinel_inbox(),
             lanes,
+            tool_input: serde_json::json!({ "sentinel": "input" }),
             _held_lane: held_lane,
         }
     }
@@ -195,6 +203,12 @@ impl ReadonlyContext for SentinelContext {
     fn is_authenticated(&self) -> bool {
         true
     }
+    fn acting_agent_name(&self) -> &str {
+        SENTINEL_ACTING_AGENT
+    }
+    fn state(&self) -> Option<&dyn adk_core::State> {
+        Some(&self.session.state)
+    }
 }
 
 fn sentinel_acting() -> adk_core::ActingContext {
@@ -221,6 +235,9 @@ impl CallbackContext for SentinelContext {
     }
     fn tool_name(&self) -> Option<&str> {
         Some("sentinel-tool")
+    }
+    fn tool_input(&self) -> Option<&serde_json::Value> {
+        Some(&self.tool_input)
     }
     fn shared_state(&self) -> Option<Arc<SharedState>> {
         Some(self.shared.clone())
@@ -273,6 +290,29 @@ impl InvocationContext for SentinelContext {
 
 // ── Shared assertion ──────────────────────────────────────────────────
 
+/// Assert that `wrapped` forwards the session state a dynamic toolset reads, the running
+/// agent's name, and the tool call a callback inspects.
+fn assert_callback_view_forwarded(label: &str, wrapped: &dyn CallbackContext) {
+    let state = wrapped.state().unwrap_or_else(|| panic!("{label}: session state was dropped"));
+    assert_eq!(
+        state.get(SENTINEL_SESSION_KEY),
+        Some(serde_json::json!("sentinel-session-value")),
+        "{label}: session state was replaced rather than forwarded"
+    );
+    assert_eq!(
+        wrapped.acting_agent_name(),
+        SENTINEL_ACTING_AGENT,
+        "{label}: the running agent's name was dropped"
+    );
+    assert!(wrapped.tool_outcome().is_some(), "{label}: the tool outcome was dropped");
+    assert_eq!(wrapped.tool_name(), Some("sentinel-tool"), "{label}: the tool name was dropped");
+    assert_eq!(
+        wrapped.tool_input(),
+        Some(&serde_json::json!({ "sentinel": "input" })),
+        "{label}: the tool input was dropped"
+    );
+}
+
 /// Assert that every capability set on the sentinel survives `wrapped`.
 async fn assert_capabilities_preserved(label: &str, wrapped: Arc<dyn InvocationContext>) {
     assert!(wrapped.is_cancelled(), "{label}: cancellation was dropped");
@@ -321,6 +361,7 @@ async fn assert_capabilities_preserved(label: &str, wrapped: Arc<dyn InvocationC
     );
 
     assert_lanes_forwarded(label, &wrapped);
+    assert_callback_view_forwarded(label, wrapped.as_ref());
 
     // Identity must survive untouched too.
     assert_eq!(wrapped.app_name(), "sentinel-app", "{label}: app name was lost");
@@ -364,6 +405,7 @@ async fn shared_state_context_preserves_capabilities() {
     assert!(wrapped.artifacts().is_some(), "SharedStateContext: artifacts were dropped");
     assert!(wrapped.memory().is_some(), "SharedStateContext: memory was dropped");
     assert_steering_forwarded("SharedStateContext", &wrapped);
+    assert_callback_view_forwarded("SharedStateContext", wrapped.as_ref());
     assert_lanes_forwarded("SharedStateContext", &wrapped);
 }
 
@@ -430,6 +472,7 @@ async fn sentinel_reports_non_default_capabilities() {
     assert!(ctx.memory().is_some());
     assert!(ctx.steering_inbox().is_some());
     assert!(ctx.resource_lanes().try_acquire(SENTINEL_LANE).is_none());
+    assert_callback_view_forwarded("SentinelContext", &ctx);
     let _ = Event::new("sentinel-invocation");
 }
 
@@ -456,6 +499,8 @@ async fn acting_agent_context_preserves_capabilities_and_names_its_agent() {
     assert!(wrapped.memory().is_some(), "ActingAgentContext: memory was dropped");
     assert_steering_forwarded("ActingAgentContext", &wrapped);
     assert_eq!(wrapped.agent_name(), parent.agent_name(), "the execution identity is unchanged");
+    assert_eq!(wrapped.acting_agent_name(), "sub-agent", "the running agent is named");
+    assert!(wrapped.state().is_some(), "ActingAgentContext: session state was dropped");
 
     // The subject and chain are the parent's; the principal is the sub-agent's own.
     let expected = adk_core::ActingContext {

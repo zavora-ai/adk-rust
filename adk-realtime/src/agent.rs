@@ -2282,6 +2282,14 @@ impl ReadonlyContext for RealtimeToolContext {
     fn is_authenticated(&self) -> bool {
         self.parent_ctx.is_authenticated()
     }
+
+    fn acting_agent_name(&self) -> &str {
+        self.parent_ctx.acting_agent_name()
+    }
+
+    fn state(&self) -> Option<&dyn adk_core::State> {
+        self.parent_ctx.state()
+    }
 }
 
 #[async_trait]
@@ -2294,6 +2302,18 @@ impl CallbackContext for RealtimeToolContext {
     /// the run rather than seeing `None`.
     fn shared_state(&self) -> Option<Arc<adk_core::SharedState>> {
         self.parent_ctx.shared_state()
+    }
+
+    fn tool_outcome(&self) -> Option<adk_core::ToolOutcome> {
+        self.parent_ctx.tool_outcome()
+    }
+
+    fn tool_name(&self) -> Option<&str> {
+        self.parent_ctx.tool_name()
+    }
+
+    fn tool_input(&self) -> Option<&serde_json::Value> {
+        self.parent_ctx.tool_input()
     }
 }
 

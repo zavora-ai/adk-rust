@@ -718,7 +718,9 @@ let status_tool = FunctionTool::new(
   screened by the agent's tool guardrails, and runs the agent that made the call on it. The
   result takes the pending answer's place in every later turn. A delivery while a turn runs on
   the session fails with `agent.deliver_tool_result.session_busy`; send it again once the turn
-  ends
+  ends. A custom agent that wraps another delegates `Agent::screen_late_tool_result` to it;
+  without that the delivery fails with `agent.deliver_tool_result.not_screened` and nothing is
+  saved
 
 ```rust
 use adk_core::{SessionId, UserId};
