@@ -285,3 +285,63 @@ async fn bash_reports_the_execute_effect_class() {
     let tools = tools(&Workspace::new(".").allow_bash(true)).await;
     assert_eq!(find(&tools, "bash").effect_class(), adk_core::EffectClass::Execute);
 }
+
+/// A command's output is redacted wherever it goes: the result, the progress events and the
+/// file that keeps the whole of a long one.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_redacts_secrets_from_its_result_and_its_output_file() {
+    use adk_devtools::{BashTool, OutputFile, OutputStore, SECRET_REDACTION};
+
+    struct Kept(std::path::PathBuf);
+    impl OutputStore for Kept {
+        fn create(&self, _ctx: &dyn ToolContext, _command: &str) -> std::io::Result<OutputFile> {
+            let file = std::fs::File::create(&self.0)?;
+            Ok(OutputFile { id: "kept".into(), path: self.0.clone(), file })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("settings"), "PORT=80\nAPI_KEY=fake-canary-value-1\n").unwrap();
+    // More than a result holds inline, so the rest goes to the file.
+    let command = "cat settings; cat settings >&2; seq 1 20000; cat settings";
+    let kept = tempfile::tempdir().unwrap();
+    let path = kept.path().join("output.log");
+    let ws = Workspace::new(dir.path()).allow_bash(true);
+    let bash: Arc<dyn Tool> =
+        Arc::new(BashTool::new(ws.clone()).with_output_store(Arc::new(Kept(path.clone()))));
+
+    let result = run(&bash, json!({ "command": command })).await.unwrap();
+
+    let redacted = format!("PORT=80\nAPI_KEY={SECRET_REDACTION}\n");
+    assert!(result["stdout"].as_str().unwrap().starts_with(&redacted), "{result}");
+    assert_eq!(result["stderr"], redacted);
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert!(!result.to_string().contains("fake-canary") && !file.contains("fake-canary"));
+    assert!(file.contains(SECRET_REDACTION));
+
+    let plain: Arc<dyn Tool> = Arc::new(BashTool::new(ws.redact_bash_output(false)));
+    let result = run(&plain, json!({ "command": "cat settings" })).await.unwrap();
+    assert_eq!(result["stdout"], "PORT=80\nAPI_KEY=fake-canary-value-1\n");
+}
+
+/// A search runs on the blocking pool, so the runtime's only thread serves other work.
+#[tokio::test(flavor = "current_thread")]
+async fn a_search_does_not_hold_the_runtime_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    for index in 0..500 {
+        std::fs::write(dir.path().join(format!("{index}.txt")), "needle\n").unwrap();
+    }
+    let tools = tools(&Workspace::new(dir.path())).await;
+    for (name, args, count) in
+        [("grep", json!({"pattern": "needle"}), 500), ("glob", json!({"pattern": "*.txt"}), 500)]
+    {
+        let mut search = Box::pin(run(find(&tools, name), args));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            std::future::Future::poll(search.as_mut(), &mut context).is_pending(),
+            "{name} ran to its end on the runtime's thread"
+        );
+        assert_eq!(search.await.unwrap()["count"], count, "{name}");
+    }
+}
