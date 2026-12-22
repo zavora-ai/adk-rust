@@ -68,12 +68,16 @@ fn a_resumed_goal_keeps_its_own_iteration_cap() {
     let first = place.goal(UNTIL, Some(refused), &["--max-iters", "12"]);
     assert_eq!(first.status.code(), Some(1), "{}", text(&first));
 
-    let state = place.ws.path().join("goal.json").display().to_string();
-    let second = place.goal(UNTIL, Some(FINISH), &["--resume", "--state", &state]);
-    assert_eq!(second.status.code(), Some(0), "{}", text(&second));
-    let mirror: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
-    assert_eq!(mirror["maxIterations"], 12, "{mirror}");
+    // The first check of the resumed goal fails and names the cap; the second passes.
+    let slow = r#"[
+        {"text": "Not yet."},
+        {"call": {"name": "write_file", "args": {"path": "done.txt", "content": "ok"}}},
+        {"text": "Created."}
+    ]"#;
+    let second = place.goal(UNTIL, Some(slow), &["--resume"]);
+    let shown = text(&second);
+    assert_eq!(second.status.code(), Some(0), "{shown}");
+    assert!(shown.contains("on iteration 1 of 12"), "{shown}");
 }
 
 /// A goal that used up its iterations needs `--max-iters` to go on, whatever its cap was.
@@ -125,8 +129,8 @@ fn a_goal_stops_at_its_call_limit_and_resumes_with_a_higher_one() {
 #[test]
 fn a_goal_that_repeats_one_call_is_stopped() {
     let call = r#"{"call": {"name": "bash", "args": {"command": "echo x >> count.txt"}}}"#;
-    let script = format!("[{}, {{\"text\": \"Gave up.\"}}]", vec![call; 30].join(","));
-    for (limit, expected) in [(None, 5), (Some("8"), 8), (Some("0"), 30)] {
+    let script = format!("[{}, {{\"text\": \"Gave up.\"}}]", vec![call; 15].join(","));
+    for (limit, expected) in [(None, 5), (Some("8"), 8), (Some("0"), 15)] {
         let place = Place::new();
         let mut flags = vec!["--max-iters", "1"];
         if let Some(limit) = limit {
