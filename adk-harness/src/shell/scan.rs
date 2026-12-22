@@ -24,6 +24,14 @@ pub(crate) struct Unreadable {
     pub(crate) placed: bool,
 }
 
+/// Drops each of `paths` that lies under another: the cover of the upper one hides it, and has
+/// no place for a second one.
+pub(crate) fn uppermost(paths: &mut Vec<Unreadable>) {
+    // Sorted, a directory comes before what is in it, with nothing else between.
+    paths.sort_by(|one, other| one.path.cmp(&other.path));
+    paths.dedup_by(|path, upper| path.path.starts_with(&upper.path));
+}
+
 /// The walk that finds a workspace's protected paths and secret files before a command runs,
 /// with what it remembers from the last one.
 ///
@@ -138,6 +146,7 @@ impl WorkspaceScan {
                         "a workspace directory cannot be listed; sandboxed commands do not see it"
                     );
                     found.present.push(dir.clone());
+                    found.whole.push((dir.clone(), true));
                     found.unreadable.push(Unreadable { path: dir, placed: true });
                     continue;
                 }

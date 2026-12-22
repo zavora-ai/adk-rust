@@ -28,7 +28,7 @@ use serde_json::json;
 
 use super::IsolationStatus;
 use super::protect::{GUARDED_NAMES, ProtectedPaths, SANDBOX_PROTECTED_PATHS};
-use super::scan::{Unreadable, WorkspaceScan};
+use super::scan::{Unreadable, WorkspaceScan, uppermost};
 use crate::approvals::startup::startup_programs;
 
 /// Configuration of the OS-sandbox shell (spec 3.1 §7.9).
@@ -176,6 +176,8 @@ pub struct SandboxLauncher {
     contained: bool,
     /// What the walk before each command remembers from the last one.
     scan: Arc<WorkspaceScan>,
+    /// The directories the last command found kept whole ([`ProtectedPaths::whole`]).
+    whole: Arc<std::sync::Mutex<Vec<(PathBuf, bool)>>>,
     /// The paths already granted to the restricted token, with whether read-write. A grant
     /// stays in the path's ACL, and granting again re-applies it to everything beneath.
     #[cfg(windows)]
@@ -249,6 +251,7 @@ impl SandboxLauncher {
             label,
             contained,
             scan: Arc::default(),
+            whole: Arc::default(),
             #[cfg(windows)]
             granted: Arc::default(),
             #[cfg(windows)]
@@ -516,12 +519,53 @@ impl SandboxLauncher {
     fn find(&self, ws: &Workspace) -> Result<ProtectedPaths, String> {
         let mut found = self.scan.find(ws)?;
         if self.enforcer.as_ref().is_ok_and(|enforcer| enforcer.name() == BUBBLEWRAP) {
+            uppermost(&mut found.unreadable);
             fit_bubblewrap(ws.root(), &mut found)?;
             found.present.extend(found.unreadable.iter().map(|found| found.path.clone()));
             found.present.sort();
             found.present.dedup();
         }
+        found.whole.sort();
+        *self.whole.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = found.whole.clone();
         Ok(found)
+    }
+
+    /// Which directories of the workspace at `root` the last command could not write or not read
+    /// at all, although only something in them is protected or secret; `None` when there are
+    /// none. A build that fails there says only that the file system is read-only.
+    pub(crate) fn whole_directories(&self, root: &Path) -> Option<String> {
+        let whole = self.whole.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let named = |hidden: bool| {
+            let mut names: Vec<String> = whole
+                .iter()
+                .filter(|(_, unreadable)| *unreadable == hidden)
+                .map(|(dir, _)| {
+                    let dir = dir.strip_prefix(root).unwrap_or(dir).to_string_lossy();
+                    dir.replace(std::path::MAIN_SEPARATOR, "/")
+                })
+                .collect();
+            let more = names.len().saturating_sub(WHOLE_DIRECTORIES_NAMED);
+            names.truncate(WHOLE_DIRECTORIES_NAMED);
+            if more > 0 {
+                names.push(format!("{more} more"));
+            }
+            names.join(", ")
+        };
+        let (read_only, hidden) = (named(false), named(true));
+        let mut note = String::new();
+        if !read_only.is_empty() {
+            note.push_str(&format!(
+                "These directories hold too many protected files to keep one by one, so commands \
+                 cannot write anywhere in them: {read_only}. "
+            ));
+        }
+        if !hidden.is_empty() {
+            note.push_str(&format!(
+                "These hold too many secret files to keep one by one, or cannot be searched for \
+                 them, so commands cannot read or write anything in them: {hidden}. "
+            ));
+        }
+        (!note.is_empty()).then(|| note.trim_end().to_string())
     }
 
     /// The policy with `protected`, paths of the workspace, read-only.
@@ -693,6 +737,7 @@ impl SandboxLauncher {
             },
             access: SandboxAccess::ReadWrite,
             scan: Arc::default(),
+            whole: Arc::default(),
             ..self.clone()
         };
         let mut attempts = String::from(
@@ -1190,6 +1235,9 @@ fn macos_developer() -> Option<MacDeveloper> {
         .clone()
 }
 
+/// At most this many directories are named in a command's result, for each reason.
+const WHOLE_DIRECTORIES_NAMED: usize = 20;
+
 /// The arguments left to a workspace's mounts of the 9000 bubblewrap takes.
 const BUBBLEWRAP_MOUNT_ARGS: usize = 8_000;
 
@@ -1232,6 +1280,20 @@ fn fit_bubblewrap(root: &Path, found: &mut ProtectedPaths) -> Result<(), String>
                 "too many files to keep from sandboxed commands one by one; the directories that \
                  hold the most are covered or read-only whole"
             );
+            let kept: HashSet<&PathBuf> = found
+                .present
+                .iter()
+                .chain(found.unreadable.iter().map(|found| &found.path))
+                .collect();
+            let hidden = secret.iter().map(|dir| (dir, true));
+            let read_only =
+                present.iter().filter(|dir| !secret.contains(dir)).map(|dir| (dir, false));
+            let whole: Vec<(PathBuf, bool)> = hidden
+                .chain(read_only)
+                .filter(|(dir, _)| !kept.contains(dir))
+                .map(|(dir, hidden)| (dir.clone(), hidden))
+                .collect();
+            found.whole.extend(whole);
             found.unreadable =
                 secret.into_iter().map(|path| Unreadable { path, placed: true }).collect();
             found.present = present;
@@ -1970,6 +2032,7 @@ mod tests {
         write("app/AGENTS.md".into());
         let found = launcher.find(&ws).unwrap();
         assert_eq!(found.present, [root.join("app/.env"), root.join("app/AGENTS.md")]);
+        assert_eq!(launcher.whole_directories(&root), None);
 
         for file in 0..1_500 {
             write(format!("tls/certs/{file}.pem"));
@@ -1982,6 +2045,10 @@ mod tests {
         assert!(covered.contains(&&root.join("tls/certs")), "{covered:?}");
         assert!(covered.contains(&&root.join("tls/few/1.pem")), "{covered:?}");
         assert!(present.contains(&root.join("tls/certs")) && present.contains(&root.join("docs")));
+        // The result of a command says which directories that took along.
+        let note = launcher.read_only().whole_directories(&root).unwrap();
+        assert!(note.contains("cannot write anywhere in them: docs."), "{note}");
+        assert!(note.contains("cannot read or write anything in them: tls/certs."), "{note}");
         let policy = launcher.policy_with(&ws, &root, present.clone());
         let wrapped = launcher
             .command_enforcer(&enforcer, &policy, &ws, unreadable)
@@ -1996,6 +2063,28 @@ mod tests {
         let refused = launcher.find(&ws).unwrap_err();
         assert!(refused.contains("sandbox_reads"), "{refused}");
         assert!(launcher.find(&ws.allow_bash_reads(["*.key".to_string()])).is_ok());
+    }
+
+    /// The place for a second cover would have to be made inside the first, which is empty and
+    /// read-only.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_file_under_a_covered_directory_gets_no_cover_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for file in ["secrets/dev.env", "secrets/deep/other.env", "secrets-too/.env"] {
+            std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            std::fs::write(root.join(file), "x").unwrap();
+        }
+        std::os::unix::fs::symlink("secrets/dev.env", root.join(".env")).unwrap();
+        let launcher = SandboxLauncher::new(OsSandboxConfig {
+            enforcer: Some(Arc::new(FakeBwrap)),
+            ..OsSandboxConfig::default()
+        });
+        let ws = Workspace::new(&root).exclude_globs([".env".to_string(), "secrets".to_string()]);
+        let covered: Vec<PathBuf> =
+            launcher.find(&ws).unwrap().unreadable.into_iter().map(|found| found.path).collect();
+        assert_eq!(covered, [root.join("secrets"), root.join("secrets-too/.env")]);
     }
 
     #[test]

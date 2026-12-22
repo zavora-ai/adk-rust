@@ -111,9 +111,9 @@ command gets less, never more:
 
 | The search meets | Effect |
 |---|---|
-| A directory it cannot list or enter | Commands can neither read nor write anything in it |
+| A directory it cannot list or enter | Commands can neither read nor write anything in it, and `sandbox.note` of each command's result names it |
 | A workspace root it cannot list or enter | No command runs; the refusal names `chmod u+rwx` |
-| Under bubblewrap, more files than its command line takes (about 1,000) | The directories holding the most of them are covered, or read-only, whole. If the root itself holds that many, no command runs, and the refusal names `sandbox_reads` |
+| Under bubblewrap, more files than its command line takes (about 1,000) | The directories holding the most of them are covered, or read-only, whole, and `sandbox.note` of each command's result names them. If the root itself holds that many, no command runs, and the refusal names `sandbox_reads` |
 
 A directory is read again only when its change time says it changed, so the search costs one
 look at each directory after the first command.
@@ -491,6 +491,9 @@ When a sandboxed command exits non-zero, its result carries a `sandbox` object:
   }
 }
 ```
+
+While whole directories are kept from commands ([Secret files](#secret-files)), the object is on
+every sandboxed result, with a `note` that names up to 20 of them for each reason.
 
 `denialSuspected` is set when the output contains `Operation not permitted`,
 `Read-only file system`, `deny(1)`, or a name-resolution or unreachable-network error. Every

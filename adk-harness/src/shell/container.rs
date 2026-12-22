@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 #[cfg(feature = "docker")]
 use super::protect::root_protected_paths;
 #[cfg(feature = "docker")]
-use super::scan::WorkspaceScan;
+use super::scan::{WorkspaceScan, uppermost};
 use super::{
     FileToolGate, IsolationStatus, ShellLedger, ShellLedgerEntry, ShellOutputs, sandbox_unavailable,
 };
@@ -582,7 +582,8 @@ impl ContainerPool {
                 .ok_or_else(|| format!("protected path {} is not valid UTF-8", path.display()))?;
             Ok::<_, String>(format!("{CONTAINER_WORKSPACE}/{}", relative.replace('\\', "/")))
         };
-        let found = WorkspaceScan::default().find(&self.workspace)?;
+        let mut found = WorkspaceScan::default().find(&self.workspace)?;
+        uppermost(&mut found.unreadable);
         // One that is covered, or lies under a cover, is not mounted beneath it.
         let covered =
             |path: &&PathBuf| found.unreadable.iter().any(|secret| path.starts_with(&secret.path));

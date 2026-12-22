@@ -102,6 +102,10 @@ pub(crate) struct ProtectedPaths {
     /// Existing secret files and directories no sandboxed command may read.
     #[cfg(any(feature = "sandbox", feature = "docker"))]
     pub(crate) unreadable: Vec<super::scan::Unreadable>,
+    /// Directories that are kept whole although only something in them is protected or secret,
+    /// each with whether commands also cannot read what it holds.
+    #[cfg(any(feature = "sandbox", feature = "docker"))]
+    pub(crate) whole: Vec<(PathBuf, bool)>,
 }
 
 impl ProtectedPaths {

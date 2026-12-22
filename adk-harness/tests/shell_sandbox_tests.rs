@@ -1056,6 +1056,60 @@ async fn a_workspace_with_thousands_of_secret_files_runs_commands_that_read_none
     }
 }
 
+/// A build that fails in a directory kept read-only whole says only that the file system is
+/// read-only, so the result names the directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_names_the_directories_kept_whole() {
+    let Some(sandbox) = platform_sandbox() else { return };
+    let bubblewrap = !guards_protected_names(&sandbox);
+    let dir = workspace_with_app();
+    let (_f, responses) = run_sandboxed(dir, sandbox.clone(), &["echo ran"]).await;
+    assert_eq!(responses[0].get("sandbox"), None, "{responses:?}");
+
+    let dir = workspace_with_app();
+    for package in 0..1_500 {
+        let package = dir.path().join(format!("packages/{package}"));
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("AGENTS.md"), "rules\n").unwrap();
+    }
+    let commands = ["echo x > app/out.txt && echo ran", "echo x > packages/7/out.txt"];
+    let (_f, responses) = run_sandboxed(dir, sandbox, &commands).await;
+    assert_eq!(responses[0]["stdout"], "ran\n", "{responses:?}");
+    if bubblewrap {
+        for response in &responses {
+            let note = response["sandbox"]["note"].as_str().unwrap_or_default();
+            assert!(note.contains("cannot write anywhere in them: packages."), "{response}");
+        }
+        assert_eq!(responses[1]["sandbox"]["denialSuspected"], true, "{responses:?}");
+    } else {
+        assert_eq!(responses[1]["exit_code"], 0, "{responses:?}");
+    }
+}
+
+/// A link to a file in a directory that is excluded too leaves the workspace usable, and both
+/// covered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_link_into_an_excluded_directory_does_not_stop_commands() {
+    let Some(sandbox) = platform_sandbox() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("secrets")).unwrap();
+    std::fs::write(dir.path().join("secrets/dev.env"), "canary\n").unwrap();
+    std::os::unix::fs::symlink("secrets/dev.env", dir.path().join(".env")).unwrap();
+    let ws = adk_devtools::Workspace::new(dir.path())
+        .allow_bash(true)
+        .exclude_globs([".env".to_string(), "secrets".to_string()]);
+    let command = "cat .env secrets/dev.env; ls secrets; echo ran";
+    let f = fixture_in(dir, vec![call(json!({ "command": command })), done()], |b| {
+        b.workspace(ws)
+            .shell(ShellIsolation::OsSandbox(sandbox))
+            .mode(HarnessMode::Auto)
+            .confirmation_handler(Arc::new(ApproveAll))
+    })
+    .await;
+    let responses = bash_responses(&f.send("go").await);
+    assert_eq!(responses[0]["stdout"], "ran\n", "{responses:?}");
+}
+
 /// A sandboxed command reads the toolchains but not the home directory's credentials (H-1).
 /// The check runs in a child of this test binary whose `HOME`, `CARGO_HOME` and `PATH` point
 /// into a planted home: `credentials.toml`, another project's `.env` under a `PATH`
