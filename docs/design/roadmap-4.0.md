@@ -70,23 +70,25 @@ more reliable than absolute times.
 
 | ID | Work | Crates | Status |
 |----|------|--------|--------|
-| REL-1 | Files that make the harness start a process or grant a permission are protected and part of the workspace trust decision | `adk-harness`, `adk-cli` | In progress ([#1691](https://github.com/zavora-ai/adk-rust/pull/1691)) |
-| REL-2 | Secret files stay unreadable to sandboxed commands where the platform can enforce it | `adk-sandbox`, `adk-devtools` | In progress ([#1691](https://github.com/zavora-ai/adk-rust/pull/1691)) |
-| REL-3 | A run budget covers the whole run across approvals, freezes and restarts; goals take cost and call limits | `adk-server`, `adk-runner`, `adk-kernel`, `adk-cli` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699), goals to follow) |
-| REL-4 | The rubric judge returns a verdict for every criterion | `adk-eval` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
-| REL-5 | Late tool results pass the acting agent's guardrails in every wrapper | `adk-agent`, `adk-harness` | In progress ([#1689](https://github.com/zavora-ai/adk-rust/pull/1689)) |
-| REL-6 | Several skills stay active together | `adk-agent`, `adk-skill` | In progress ([#1689](https://github.com/zavora-ai/adk-rust/pull/1689)) |
-| REL-7 | A graph resumed after its nodes changed fails with a coded error instead of finishing | `adk-graph` | In progress ([#1689](https://github.com/zavora-ai/adk-rust/pull/1689)) |
-| REL-8 | A request digest is computed only when a receipt or journal needs it, in a versioned format | `adk-core` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
-| REL-9 | Spend, budget and checkpoint stores use their indexes and a write-ahead log | `adk-session`, `adk-graph` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
-| REL-10 | Gemini Interactions, Bedrock and large Anthropic events work in the default configuration | `adk-model`, `adk-anthropic` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
-| REL-11 | Keyword memory answers ordinary questions on every backend | `adk-memory` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
-| REL-12 | Built-in guardrails screen thinking text | `adk-guardrail` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
-| REL-13 | Realtime tools run beside the audio; interruption tells the provider what was heard; `build_voice_agent` runs the agent | `adk-realtime`, `adk-audio` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
-| REL-14 | Surface forms follow the current drawing; adding a passkey needs the person | `adk-surface` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
-| REL-15 | Published comparisons, feature lists and first-contact documentation match the code | documentation | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
-| REL-16 | A payment left unfinished by a crash is reconciled before the same payment can be sent again | `adk-payments` | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
-| REL-17 | Agent, model and tool wrappers forward every trait method; a gate finds one that does not | workspace | In progress ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-1 | Files that make the harness start a process or grant a permission are protected and part of the workspace trust decision | `adk-harness`, `adk-cli` | Merged ([#1691](https://github.com/zavora-ai/adk-rust/pull/1691), [#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-2 | Secret files stay unreadable to sandboxed commands where the platform can enforce it | `adk-sandbox`, `adk-devtools` | Merged ([#1691](https://github.com/zavora-ai/adk-rust/pull/1691), [#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-3 | A run budget covers the whole run across approvals, freezes and restarts; goals take cost and call limits | `adk-server`, `adk-runner`, `adk-kernel`, `adk-cli` | Merged ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-4 | The rubric judge returns a verdict for every criterion | `adk-eval` | Merged ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-5 | Late tool results pass the acting agent's guardrails in every wrapper | `adk-agent`, `adk-harness` | Merged ([#1689](https://github.com/zavora-ai/adk-rust/pull/1689)) |
+| REL-6 | Several skills stay active together | `adk-agent`, `adk-skill` | Merged ([#1689](https://github.com/zavora-ai/adk-rust/pull/1689), [#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-7 | A graph resumed after its nodes changed fails with a coded error instead of finishing | `adk-graph` | Merged ([#1689](https://github.com/zavora-ai/adk-rust/pull/1689)) |
+| REL-8 | A request digest is computed only when a receipt or journal needs it, in a versioned format | `adk-core` | Merged ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-9 | Spend, budget and checkpoint stores use their indexes and a write-ahead log | `adk-session`, `adk-graph` | Merged ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-10 | Gemini Interactions, Bedrock and large Anthropic events work in the default configuration | `adk-model`, `adk-anthropic` | Merged ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-11 | Keyword memory answers ordinary questions on every backend | `adk-memory` | Merged ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-12 | Built-in guardrails screen thinking text | `adk-guardrail` | Merged ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-13 | Realtime tools run beside the audio; interruption tells the provider what was heard; `build_voice_agent` runs the agent | `adk-realtime`, `adk-audio` | Merged ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-14 | Surface forms follow the current drawing; adding a passkey needs the person | `adk-surface` | Merged ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-15 | Published comparisons, feature lists and first-contact documentation match the code | documentation | Merged ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-16 | A payment left unfinished by a crash is reconciled before the same payment can be sent again | `adk-payments` | Merged ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-17 | Agent, model and tool wrappers forward every trait method; a gate finds one that does not | workspace | Merged ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-18 | Agents that run side by side share one database file with the session and its ledgers | `adk-session`, `adk-memory`, `adk-harness`, `adk-auth` | Merged ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
+| REL-19 | A decision given before the session or the durable run has settled still resumes the call | `adk-surface`, `adk-server`, `adk-core` | Merged ([#1699](https://github.com/zavora-ai/adk-rust/pull/1699)) |
 
 ### 3.2.0
 
@@ -96,6 +98,7 @@ more reliable than absolute times.
 | UI-2 | Expiry, receipts, effect class and unknown outcomes on the approval card | `adk-surface` | Planned |
 | UI-3 | Drawings stay out of the model's history; the model reads them on request | `adk-surface` | Planned |
 | UI-7 | An owner settles an uncertain or held payment from the website and the terminal | `adk-website`, `adk-payments` | Planned |
+| UI-8 | One approval is enough for a held payment that is confirmed before every call | `adk-payments`, `adk-agent` | Planned |
 | RTC-1 | One realtime runner behind every transport, with one governed tool path | `adk-realtime` | Planned |
 | RTC-2 | End-of-turn prediction by default; no fixed waits in the media path | `adk-realtime` | Planned |
 | RTC-6 | `RealtimeAgent` takes microphone input and replays session history on connect | `adk-realtime` | Planned |
@@ -108,6 +111,7 @@ more reliable than absolute times.
 | PERF-2 | Hardware SHA-256 on every supported platform | workspace | Planned |
 | PERF-3 | One indexed process snapshot per kernel tick; finished rows are pruned | `adk-kernel` | Planned |
 | PERF-6 | Every SQLite store uses a write-ahead log, and the in-memory budget ledger drops settled holds | `adk-session`, `adk-core` | Planned |
+| PERF-7 | A daily spend total per agent, so checking an agent's limit is one read | `adk-kernel`, `adk-session` | Planned |
 | DUR-8 | A team budget continues across the attempts of a durable run, as the run budget does | `adk-agent`, `adk-server` | Planned |
 | TRUST-1 | An unattended run on Linux has a preset that approves less than `--yes`: publishing and other outside effects still wait for a person | `adk-harness`, `adk-cli` | Planned |
 | TRUST-2 | A trust decision also covers the workspace files a trusted server or hook loads in turn | `adk-harness` | Planned |
