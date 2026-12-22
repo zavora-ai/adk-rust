@@ -709,20 +709,21 @@ impl Supervision {
     }
 
     /// What the added agent `target` spent today, in micro-USD: the daily totals of its
-    /// processes in `partition` (spec 3.3 §5.7).
+    /// processes in `partition` (spec 3.3 §5.7). Only a process that spent today has its run
+    /// read, since the table keeps every process the partition ever had.
     pub(crate) async fn agent_spent(&self, target: &str, partition: &PartitionId) -> u64 {
         let today = self.clock.now().date_naive();
         let filter = ProcessFilter::default().partition(partition.clone());
         let Ok(metas) = self.processes.list(&filter).await else { return u64::MAX };
         let mut spent: u64 = 0;
         for meta in metas {
-            if !matches!(self.runs.get(&meta.pid).await, Ok(Some(run)) if run.target == target) {
-                continue;
-            }
             let scope = crate::stores::SpendScope::Process(meta.pid.clone());
-            spent = spent.saturating_add(
-                self.processes.spend(&scope, today, today).await.unwrap_or(u64::MAX),
-            );
+            let used = self.processes.spend(&scope, today, today).await.unwrap_or(u64::MAX);
+            if used > 0
+                && matches!(self.runs.get(&meta.pid).await, Ok(Some(run)) if run.target == target)
+            {
+                spent = spent.saturating_add(used);
+            }
         }
         spent
     }
@@ -1079,7 +1080,11 @@ impl Supervision {
         meta: &ProcessMeta,
     ) -> Option<(Wake, &'static str)> {
         let limit = self.targets.daily_limit(&run.target)?;
-        if self.agent_spent(&run.target, &meta.partition).await < limit {
+        // The partition's total is one read and bounds what any agent in it spent. This runs
+        // under the admission lock, after every model call and at every tick.
+        if self.partition_usage(&meta.partition).await.micro_usd < limit
+            || self.agent_spent(&run.target, &meta.partition).await < limit
+        {
             return None;
         }
         let next_day = self.clock.now().date_naive() + chrono::Days::new(1);
