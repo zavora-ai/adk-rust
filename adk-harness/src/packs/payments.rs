@@ -607,6 +607,10 @@ impl Tool for PaymentAuditedTool {
         self.inner.is_agent_delegation()
     }
 
+    fn batch_group(&self) -> Option<adk_core::BatchGroup> {
+        self.inner.batch_group()
+    }
+
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value> {
         let result = self.inner.execute(ctx.clone(), args.clone()).await;
         let Some(audit) = HarnessAudit::for_tool(ctx.as_ref()) else {

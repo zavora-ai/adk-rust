@@ -246,7 +246,8 @@ pub struct SkillToolsetConfig {
     pub resource_access: ResourceAccessPolicy,
     /// Reject or tolerate skills whose declared business tools cannot be resolved.
     pub validation_mode: ValidationMode,
-    /// Maximum number of active skills for one agent.
+    /// Maximum number of active skills for one agent. Loading one more deactivates the skill
+    /// loaded longest ago; `0` refuses every load.
     pub max_active_skills: usize,
     /// Maximum number of characters returned by `load_skill`.
     pub max_instruction_chars: usize,
@@ -561,9 +562,18 @@ impl SkillToolset {
         valid
     }
 
-    async fn activate(&self, ctx: &dyn ToolContext, skill: &LoadedSkill) -> Result<()> {
+    /// Makes `skill` the newest active skill, and returns the names of those that made room
+    /// for it.
+    async fn activate(&self, ctx: &dyn ToolContext, skill: &LoadedSkill) -> Result<Vec<String>> {
         let document = skill.document();
-        let mut active = self
+        let limit = self.config.max_active_skills;
+        if limit == 0 {
+            return Err(AdkError::tool(format!(
+                "cannot activate skill '{}': SkillToolsetConfig::max_active_skills is 0",
+                document.name
+            )));
+        }
+        let saved = self
             .valid_activated_skills(ctx)
             .await
             .into_iter()
@@ -577,27 +587,17 @@ impl SkillToolset {
         let scope = ActivationScope::of(ctx);
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let earlier = pending.iter().position(|entry| entry.run == scope);
-        if let Some(earlier) = earlier {
-            for skill in &pending[earlier].skills {
-                if !active.iter().any(|item| item.skill_id == skill.skill_id) {
-                    active.push(skill.clone());
-                }
-            }
-        }
-        if !active.iter().any(|item| item.skill_id == document.id) {
-            if active.len() >= self.config.max_active_skills {
-                return Err(AdkError::tool(format!(
-                    "cannot activate skill '{}': the {}-skill limit has been reached",
-                    document.name, self.config.max_active_skills
-                )));
-            }
-            active.push(ActivatedSkill {
-                skill_id: document.id.clone(),
-                name: document.name.clone(),
-                hash: document.hash.clone(),
-                source: Some(skill.locator().to_string()),
-            });
-        }
+        // The session does not hold this response's earlier loads yet; their list is complete.
+        let mut active = earlier.map_or(saved, |earlier| pending[earlier].skills.clone());
+        active.retain(|item| item.skill_id != document.id);
+        active.push(ActivatedSkill {
+            skill_id: document.id.clone(),
+            name: document.name.clone(),
+            hash: document.hash.clone(),
+            source: Some(skill.locator().to_string()),
+        });
+        let excess = active.len().saturating_sub(limit);
+        let deactivated = active.drain(..excess).map(|skill| skill.name).collect();
 
         let mut actions = ctx.actions();
         actions.state_delta.insert(
@@ -615,7 +615,7 @@ impl SkillToolset {
                 pending.push_back(PendingActivations { run: scope, skills: active });
             }
         }
-        Ok(())
+        Ok(deactivated)
     }
 
     fn validate_skill_tools(&self, skill: &SkillDocument) -> Result<()> {
@@ -812,14 +812,24 @@ impl Tool for LoadSkillTool {
         let skill = self.toolset.load_skill(ctx.as_ref(), name).await?;
         let document = skill.document();
         self.toolset.validate_skill_tools(document)?;
-        self.toolset.activate(ctx.as_ref(), &skill).await?;
-        Ok(json!({
+        let deactivated = self.toolset.activate(ctx.as_ref(), &skill).await?;
+        let mut loaded = json!({
             "skillName": document.name,
             "skillId": document.id,
             "hash": document.hash,
             "instructions": SkillToolset::truncate(document.body.clone(), self.toolset.config.max_instruction_chars),
             "frontmatter": SkillSummary::from(document),
-        }))
+        });
+        if !deactivated.is_empty() {
+            loaded["notice"] = json!(format!(
+                "At most {} skills are active at once. No longer active: {}. Load a skill again \
+                 before you use its tools or resources.",
+                self.toolset.config.max_active_skills,
+                deactivated.join(", ")
+            ));
+            loaded["deactivatedSkills"] = json!(deactivated);
+        }
+        Ok(loaded)
     }
 }
 

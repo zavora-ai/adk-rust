@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use adk_core::audit_log::AuditActor;
 use adk_core::{
     AdkError, Content, ErrorCategory, ErrorComponent, EventStream, InvocationContext, Llm,
-    LlmRequest, LlmResponse, LlmResponseStream, NativeWebSearch, NativeWebSearchTool, Part,
-    ReadonlyContext, Result, SchemaAdapter, Tool, Toolset, async_trait,
+    LlmRequest, LlmResponse, LlmResponseStream, ModelCallScope, NativeWebSearch,
+    NativeWebSearchTool, Part, ReadonlyContext, Result, SchemaAdapter, Tool, Toolset, async_trait,
 };
 use serde_json::{Value, json};
 
@@ -359,15 +359,17 @@ impl ProviderSearchFallback {
         Self { inner, toolset }
     }
 
-    /// Calls the model and reads the first response, so a refusal sent as the stream's
-    /// first item is seen before anything reaches the agent.
+    /// Calls the model, metered against `scope` when there is one, and reads the first
+    /// response, so a refusal sent as the stream's first item is seen before anything
+    /// reaches the agent.
     async fn first(
         &self,
+        scope: Option<&ModelCallScope>,
         request: LlmRequest,
         stream: bool,
     ) -> std::result::Result<LlmResponseStream, AdkError> {
         use futures::StreamExt as _;
-        let mut responses = self.inner.generate_content(request, stream).await?;
+        let mut responses = self.call(scope, request, stream).await?;
         match responses.next().await {
             Some(Err(error)) => Err(error),
             Some(Ok(head)) => {
@@ -376,24 +378,32 @@ impl ProviderSearchFallback {
             None => Ok(Box::pin(futures::stream::empty())),
         }
     }
-}
 
-#[async_trait]
-impl Llm for ProviderSearchFallback {
-    fn name(&self) -> &str {
-        self.inner.name()
+    /// One call to the wrapped model.
+    async fn call(
+        &self,
+        scope: Option<&ModelCallScope>,
+        request: LlmRequest,
+        stream: bool,
+    ) -> Result<LlmResponseStream> {
+        match scope {
+            Some(scope) => self.inner.generate_content_metered(scope, request, stream).await,
+            None => self.inner.generate_content(request, stream).await,
+        }
     }
 
-    async fn generate_content(
+    /// Calls the model, and again without the provider's web tools when it refuses them.
+    async fn respond(
         &self,
+        scope: Option<&ModelCallScope>,
         mut request: LlmRequest,
         stream: bool,
     ) -> Result<LlmResponseStream> {
         let names = self.toolset.tool_names();
         if !names.iter().any(|name| request.tools.contains_key(name)) {
-            return self.inner.generate_content(request, stream).await;
+            return self.call(scope, request, stream).await;
         }
-        let error = match self.first(request.clone(), stream).await {
+        let error = match self.first(scope, request.clone(), stream).await {
             Ok(responses) => return Ok(responses),
             Err(error) => error,
         };
@@ -415,7 +425,7 @@ impl Llm for ProviderSearchFallback {
                 .iter()
                 .any(|part| matches!(part, Part::Text { text, .. } if text.contains(BANNER_LEAD)))
         });
-        let responses = self.first(request, stream).await?;
+        let responses = self.first(scope, request, stream).await?;
         let reason = format!("{} refused its built-in web tools: {error}", self.inner.name());
         tracing::warn!(
             model = self.inner.name(),
@@ -426,6 +436,31 @@ impl Llm for ProviderSearchFallback {
         );
         let _ = self.toolset.refused.set(reason);
         Ok(responses)
+    }
+}
+
+#[async_trait]
+impl Llm for ProviderSearchFallback {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    async fn generate_content(
+        &self,
+        request: LlmRequest,
+        stream: bool,
+    ) -> Result<LlmResponseStream> {
+        self.respond(None, request, stream).await
+    }
+
+    // The refused call and its repeat are each metered as the wrapped model meters them.
+    async fn generate_content_metered(
+        &self,
+        scope: &ModelCallScope,
+        request: LlmRequest,
+        stream: bool,
+    ) -> Result<LlmResponseStream> {
+        self.respond(Some(scope), request, stream).await
     }
 
     fn schema_adapter(&self) -> &dyn SchemaAdapter {

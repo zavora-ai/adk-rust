@@ -691,6 +691,7 @@ run resumes the paused turn at that sub-agent instead of starting over.
 | `ParallelAgent` | Every branch runs to its end, then the workflow stops | Runs only the sub-agents holding calls; siblings that finished do not run again |
 | `ConditionalAgent` | The chosen branch stops | Runs the branch holding the call without evaluating the condition again |
 | `LlmConditionalAgent` | The chosen route stops | Runs the route holding the call without classifying the input again |
+| `CompiledBlackboardTeam` | Later speakers and rounds do not run | Starts at the holding speaker in the round it held in, without a new selection, then runs the remaining rounds |
 
 - **Positions.** Each workflow agent records its position on the confirmation event as the
   event passes through it (`EventActions::workflow_positions`, one `WorkflowPosition` per

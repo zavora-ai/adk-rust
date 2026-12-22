@@ -1061,7 +1061,7 @@ impl<'a> PregelExecutor<'a> {
     /// # Errors
     ///
     /// Returns the fan-in error from [`Self::filter_deferred_nodes`].
-    fn entry_frontier(&mut self) -> Result<Vec<String>> {
+    pub(crate) fn entry_frontier(&mut self) -> Result<Vec<String>> {
         let graph = self.graph;
         let (joins, mut ready): (Vec<String>, Vec<String>) =
             graph.get_entry_nodes().into_iter().partition(|node| {

@@ -604,6 +604,7 @@ impl RealtimeAgentBuilder {
                 screen: self.tool_result_screen,
                 expose_error_messages: self.expose_tool_error_messages,
                 confirmation: self.tool_confirmation_policy,
+                agent_tools: Arc::default(),
             },
             #[cfg(feature = "guardrails")]
             output_guardrails: self.output_guardrails.map(Arc::new),
@@ -849,6 +850,11 @@ impl Agent for RealtimeAgent {
                 resolved_tools.push(tool.clone());
             }
         }
+
+        let tool_results = ToolResultPolicy {
+            agent_tools: resolved_tools.iter().map(|tool| tool.name().to_string()).collect(),
+            ..tool_results
+        };
 
         // Build config with resolved tools
         let config = self.build_config(&ctx, &resolved_tools).await?;
@@ -1744,6 +1750,8 @@ struct ToolResultPolicy {
     expose_error_messages: bool,
     /// The tools that need a person's approval before they run.
     confirmation: adk_core::ToolConfirmationPolicy,
+    /// The names of the tools the run resolved, which bound what a tool may start for the agent.
+    agent_tools: Arc<[String]>,
 }
 
 /// Screens the model's completed `text` with the output guardrails, as `LlmAgent` screens
@@ -1857,7 +1865,7 @@ async fn dispatch_tool(
     };
     let screened_args = policy.screen.as_ref().map(|_| args.clone());
     let tool_ctx: Arc<dyn ToolContext> =
-        Arc::new(RealtimeToolContext::new(ctx.clone(), call_id.to_string()));
+        Arc::new(RealtimeToolContext::new(ctx.clone(), call_id.to_string(), policy));
     let cb_ctx: Arc<dyn CallbackContext> =
         Arc::new(ToolCallbackContext::new(ctx.clone(), name.clone(), args.clone()));
     let hooks = &ctx.run_config().invocation_hooks;
@@ -2237,11 +2245,21 @@ struct RealtimeToolContext {
     parent_ctx: Arc<dyn InvocationContext>,
     function_call_id: String,
     actions: Mutex<EventActions>,
+    agent_tools: Arc<[String]>,
 }
 
 impl RealtimeToolContext {
-    fn new(parent_ctx: Arc<dyn InvocationContext>, function_call_id: String) -> Self {
-        Self { parent_ctx, function_call_id, actions: Mutex::new(EventActions::default()) }
+    fn new(
+        parent_ctx: Arc<dyn InvocationContext>,
+        function_call_id: String,
+        policy: &ToolResultPolicy,
+    ) -> Self {
+        Self {
+            parent_ctx,
+            function_call_id,
+            actions: Mutex::new(EventActions::default()),
+            agent_tools: policy.agent_tools.clone(),
+        }
     }
 }
 
@@ -2323,6 +2341,10 @@ impl ToolContext for RealtimeToolContext {
         &self.function_call_id
     }
 
+    fn agent_tool_names(&self) -> Option<Vec<String>> {
+        Some(self.agent_tools.to_vec())
+    }
+
     fn actions(&self) -> EventActions {
         self.actions.lock().unwrap().clone()
     }
@@ -2355,10 +2377,58 @@ impl ToolContext for RealtimeToolContext {
         self.parent_ctx.get_secret(name).await
     }
 
+    async fn get_secret_for_purpose(&self, name: &str, purpose: &str) -> Result<Option<String>> {
+        let request = adk_core::SecretRequest::new(name)
+            .with_identity(
+                self.parent_ctx.app_name(),
+                self.parent_ctx.user_id(),
+                self.parent_ctx.session_id(),
+            )
+            .with_invocation_id(self.parent_ctx.invocation_id())
+            .with_purpose(purpose);
+        self.parent_ctx.get_secret_for(&request).await
+    }
+
     /// The run's configuration, so a tool reads its egress policy and budget as it does in
     /// the standard loop.
     fn run_config(&self) -> Option<&RunConfig> {
         Some(self.parent_ctx.run_config())
+    }
+
+    fn memory(&self) -> Option<Arc<dyn adk_core::Memory>> {
+        self.parent_ctx.memory()
+    }
+
+    fn session(&self) -> Option<&dyn adk_core::Session> {
+        Some(self.parent_ctx.session())
+    }
+
+    fn resource_lanes(&self) -> Arc<dyn adk_core::ResourceLanes> {
+        self.parent_ctx.resource_lanes()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.parent_ctx.is_cancelled()
+    }
+
+    fn request_metadata(&self) -> std::collections::HashMap<String, serde_json::Value> {
+        self.parent_ctx.request_metadata()
+    }
+
+    fn delegation_depth(&self) -> u32 {
+        self.parent_ctx.delegation_depth()
+    }
+
+    fn max_delegation_depth(&self) -> Option<u32> {
+        self.parent_ctx.max_delegation_depth()
+    }
+
+    fn orchestration_root_invocation_id(&self) -> &str {
+        self.parent_ctx.orchestration_root_invocation_id()
+    }
+
+    fn orchestration_edge_id(&self) -> Option<&str> {
+        self.parent_ctx.orchestration_edge_id()
     }
 }
 
@@ -2439,6 +2509,7 @@ mod tool_safety_tests {
             screen: None,
             expose_error_messages: false,
             confirmation: adk_core::ToolConfirmationPolicy::Never,
+            agent_tools: Arc::default(),
         };
         dispatch_with_policy(config, tool, arguments, before, after, &policy).await
     }
@@ -2541,6 +2612,7 @@ mod tool_safety_tests {
             screen: None,
             expose_error_messages: false,
             confirmation: adk_core::ToolConfirmationPolicy::Never,
+            agent_tools: Arc::default(),
         };
         let hooks = DispatchHooks {
             before_tool_callbacks: &[],
@@ -2662,6 +2734,7 @@ mod tool_safety_tests {
             screen: None,
             expose_error_messages: false,
             confirmation: adk_core::ToolConfirmationPolicy::Never,
+            agent_tools: Arc::default(),
         };
         let hooks = DispatchHooks {
             before_tool_callbacks: &[],
@@ -2748,6 +2821,7 @@ mod tool_safety_tests {
             screen: None,
             expose_error_messages: false,
             confirmation: adk_core::ToolConfirmationPolicy::Never.with_tool("counting"),
+            agent_tools: Arc::default(),
         };
 
         let held = dispatch_with_policy(
@@ -2947,6 +3021,7 @@ mod tool_safety_tests {
             screen: None,
             expose_error_messages: false,
             confirmation: adk_core::ToolConfirmationPolicy::Never,
+            agent_tools: Arc::default(),
         };
         let hidden =
             dispatch_with_policy(RunConfig::default(), &tool, "{}", vec![], vec![], &policy)
@@ -2997,6 +3072,7 @@ mod tool_safety_tests {
             screen: Some(Arc::new(FixedScreen { fail: false })),
             expose_error_messages: false,
             confirmation: adk_core::ToolConfirmationPolicy::Never,
+            agent_tools: Arc::default(),
         };
         let result = dispatch_with_policy(
             RunConfig::default(),
@@ -3020,6 +3096,7 @@ mod tool_safety_tests {
             screen: Some(Arc::new(FixedScreen { fail: true })),
             expose_error_messages: false,
             confirmation: adk_core::ToolConfirmationPolicy::Never,
+            agent_tools: Arc::default(),
         };
         let result = dispatch_with_policy(
             RunConfig::default(),
@@ -3179,7 +3256,15 @@ mod tool_safety_tests {
             shared: Arc::new(SharedState::new()),
         }) as Arc<dyn InvocationContext>;
 
-        let ctx = RealtimeToolContext::new(parent, "call-1".to_string());
+        let policy = ToolResultPolicy {
+            timeout: std::time::Duration::from_millis(50),
+            screen: None,
+            expose_error_messages: false,
+            confirmation: adk_core::ToolConfirmationPolicy::Never,
+            agent_tools: Arc::default(),
+        };
+
+        let ctx = RealtimeToolContext::new(parent, "call-1".to_string(), &policy);
 
         assert_eq!(
             ctx.user_scopes(),
@@ -3418,6 +3503,7 @@ mod tool_safety_tests {
                 screen: Some(Arc::new(WithholdAll)),
                 expose_error_messages: false,
                 confirmation: adk_core::ToolConfirmationPolicy::Never,
+                agent_tools: Arc::default(),
             };
             let blocked = adk_core::result_blocked_response("counting", "screening is down");
 
