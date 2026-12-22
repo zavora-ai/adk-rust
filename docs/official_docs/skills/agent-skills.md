@@ -352,7 +352,10 @@ describe it. A resource is readable only once its skill is loaded, and paths tha
 directory are refused.
 
 Loaded skills stay active together for the rest of the session, up to
-`SkillToolsetConfig::max_active_skills` (8 by default); loading one more fails. An activation
+`SkillToolsetConfig::max_active_skills` (8 by default). Loading one more deactivates the skill
+loaded longest ago, and the result names it in `deactivatedSkills`, so the model knows to load it
+again before it uses its tools or resources. Loading an active skill again makes it the newest. An
+activation
 belongs to the agent that loaded the skill, also when a workflow or a team runs that agent: its
 siblings do not get the skill's tools. It is saved in session state under
 `SkillToolset::activation_state_key(agent_name)` with the skill's content hash, so an edited skill

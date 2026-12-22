@@ -89,6 +89,8 @@ pub struct GraphAgent {
     graph: Arc<CompiledGraph>,
     /// Map InvocationContext to graph input state
     input_mapper: InputMapper,
+    /// Whether `input_mapper` is the default, which gives the nodes the user's message.
+    default_input: bool,
     /// Map graph output state to ADK Events
     output_mapper: OutputMapper,
     /// Before agent callback
@@ -112,6 +114,7 @@ impl GraphAgent {
             description: String::new(),
             graph: Arc::new(graph),
             input_mapper: Arc::new(default_input_mapper),
+            default_input: true,
             output_mapper: Arc::new(default_output_mapper),
             before_callback: None,
             after_callback: None,
@@ -256,8 +259,13 @@ impl Agent for GraphAgent {
         })
     }
 
+    // Only with the agents certain to read the message: a guardrail of any other node would
+    // refuse a message its node does not get. Those screen their own input when they run.
     async fn screen_user_input(&self, content: &Content) -> adk_core::Result<Option<Content>> {
-        adk_core::screen_user_input_with(&node_agents(&self.graph), content).await
+        if !self.default_input {
+            return Ok(None);
+        }
+        adk_core::screen_user_input_with(&self.graph.input_agents(), content).await
     }
 
     async fn prewarm(&self) -> adk_core::Result<()> {
@@ -1064,6 +1072,7 @@ impl GraphAgentBuilder {
             name: self.name,
             description: self.description,
             graph: Arc::new(compiled),
+            default_input: self.input_mapper.is_none(),
             input_mapper: self.input_mapper.unwrap_or(Arc::new(default_input_mapper)),
             output_mapper: self.output_mapper.unwrap_or(Arc::new(default_output_mapper)),
             before_callback: self.before_callback,

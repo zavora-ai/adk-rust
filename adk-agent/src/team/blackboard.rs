@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 
 use adk_core::{
     Agent, Artifacts, CallbackContext, Content, EventStream, InvocationContext, Memory,
-    ReadonlyContext, Result, RunConfig, Session, State,
+    ReadonlyContext, Result, RunConfig, Session, State, WorkflowPosition,
 };
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -287,12 +287,32 @@ impl Agent for CompiledBlackboardTeam {
             runtime.budget_tracker(&root_invocation_id, ctx.run_config().budget_tracker.clone());
         runtime.check_budget(&root_invocation_id)?;
         let active = runtime.enter(&root_invocation_id);
+        let team_name = self.name.clone();
+        let resume_at = crate::workflow::resume_point(
+            &ctx.session().workflow_resume_positions(&team_name, ctx.branch()),
+            &members,
+            spec.policy.max_rounds,
+        );
         let stream = async_stream::stream! {
             let _active = active;
-            for _round in 0..spec.policy.max_rounds {
-                let scheduled: Vec<Arc<dyn Agent>> = match &spec.schedule {
-                    BlackboardSchedule::RoundRobin => members.clone(),
-                    BlackboardSchedule::Selector { selector } => {
+            // A run that resumes a held call starts at the round and speaker it stopped at, so
+            // the speakers before it do not speak again.
+            let (first_round, mut resumed) =
+                resume_at.map_or((0, None), |(round, index)| (round, Some(index)));
+            for round in first_round..spec.policy.max_rounds {
+                let mut selected = None;
+                let scheduled: Vec<Arc<dyn Agent>> = match (&spec.schedule, resumed.take()) {
+                    (BlackboardSchedule::RoundRobin, resumed) => {
+                        members.iter().skip(resumed.unwrap_or(0)).cloned().collect()
+                    }
+                    // The speaker the selector chose for this round holds the call.
+                    (BlackboardSchedule::Selector { selector }, Some(index))
+                        if members[index].name() != selector.as_str() =>
+                    {
+                        selected = Some(members[index].name().to_string());
+                        Vec::new()
+                    }
+                    (BlackboardSchedule::Selector { selector }, _) => {
                         let Some(selector_agent) = members.iter().find(|member| member.name() == selector).cloned() else {
                             yield Err(adk_core::AdkError::agent(format!("blackboard selector '{selector}' is unavailable")));
                             return;
@@ -300,8 +320,8 @@ impl Agent for CompiledBlackboardTeam {
                         vec![selector_agent]
                     }
                 };
-                let mut selected = None;
                 for speaker in scheduled {
+                    let mut held = false;
                     let projected = Arc::new(BlackboardContext::new(
                         ctx.clone(),
                         speaker.clone(),
@@ -327,6 +347,13 @@ impl Agent for CompiledBlackboardTeam {
                         };
                         if event.author.is_empty() {
                             event.author = speaker.name().to_string();
+                        }
+                        if event.actions.tool_confirmation.is_some() {
+                            held = true;
+                            event.actions.workflow_positions.insert(
+                                team_name.clone(),
+                                WorkflowPosition::new(round, speaker.name()),
+                            );
                         }
                         if let Some(target) = event.actions.transfer_to_agent.take() {
                             let allowed = spec.transitions.iter().any(|transition| {
@@ -385,6 +412,10 @@ impl Agent for CompiledBlackboardTeam {
                             }
                         }
                     }
+                    // A held call pauses the team: no other speaker runs until it is decided.
+                    if held {
+                        return;
+                    }
                 }
 
                 if let BlackboardSchedule::Selector { selector } = &spec.schedule {
@@ -406,6 +437,7 @@ impl Agent for CompiledBlackboardTeam {
                         spec.policy.history,
                         team_tracker.clone(),
                     ));
+                    let mut held = false;
                     let mut events = match speaker.run(projected).await {
                         Ok(events) => events,
                         Err(error) => {
@@ -425,6 +457,13 @@ impl Agent for CompiledBlackboardTeam {
                         };
                         if event.author.is_empty() {
                             event.author = speaker.name().to_string();
+                        }
+                        if event.actions.tool_confirmation.is_some() {
+                            held = true;
+                            event.actions.workflow_positions.insert(
+                                team_name.clone(),
+                                WorkflowPosition::new(round, speaker.name()),
+                            );
                         }
                         if event.actions.transfer_to_agent.is_some() {
                             let error = adk_core::AdkError::agent(format!(
@@ -454,6 +493,10 @@ impl Agent for CompiledBlackboardTeam {
                                 return;
                             }
                         }
+                    }
+                    // A held call pauses the team: no other speaker runs until it is decided.
+                    if held {
+                        return;
                     }
                 }
             }
@@ -490,6 +533,7 @@ impl BlackboardContext {
         }
         Self {
             session: ProjectedSession {
+                inner: inner.clone(),
                 id: inner.session().id().to_string(),
                 app_name: inner.session().app_name().to_string(),
                 user_id: inner.session().user_id().to_string(),
@@ -626,6 +670,8 @@ impl InvocationContext for BlackboardContext {
 }
 
 struct ProjectedSession {
+    /// The context whose session records the calls held for a decision.
+    inner: Arc<dyn InvocationContext>,
     id: String,
     app_name: String,
     user_id: String,
@@ -648,6 +694,12 @@ impl Session for ProjectedSession {
     }
     fn conversation_history(&self) -> Vec<Content> {
         self.history.clone()
+    }
+    fn held_tool_calls(&self, agent_name: &str, branch: &str) -> Vec<adk_core::HeldToolCall> {
+        self.inner.session().held_tool_calls(agent_name, branch)
+    }
+    fn workflow_resume_positions(&self, workflow: &str, branch: &str) -> Vec<WorkflowPosition> {
+        self.inner.session().workflow_resume_positions(workflow, branch)
     }
 }
 

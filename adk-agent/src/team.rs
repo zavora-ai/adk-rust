@@ -2545,6 +2545,10 @@ impl Tool for BoundedDelegateTool {
         self.inner.timeout_override()
     }
 
+    fn annotations(&self) -> Option<&serde_json::Value> {
+        self.inner.annotations()
+    }
+
     async fn execute(
         &self,
         ctx: Arc<dyn adk_core::ToolContext>,
