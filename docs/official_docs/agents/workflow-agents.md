@@ -65,7 +65,7 @@ use std::sync::Arc;
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
     let api_key = std::env::var("GOOGLE_API_KEY")?;
-    let model = Arc::new(GeminiModel::new(&api_key, "gemini-3.8-flash")?);
+    let model = Arc::new(GeminiModel::new(&api_key, "gemini-helium")?);
 
     // Step 1: Research agent gathers information
     let researcher = LlmAgentBuilder::new("researcher")
@@ -193,7 +193,7 @@ use std::sync::Arc;
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
     let api_key = std::env::var("GOOGLE_API_KEY")?;
-    let model = Arc::new(GeminiModel::new(&api_key, "gemini-3.8-flash")?);
+    let model = Arc::new(GeminiModel::new(&api_key, "gemini-helium")?);
 
     // Three analysts with DISTINCT personas (important for parallel execution)
     let technical = LlmAgentBuilder::new("technical_analyst")
@@ -334,7 +334,7 @@ use std::sync::Arc;
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
     let api_key = std::env::var("GOOGLE_API_KEY")?;
-    let model = Arc::new(GeminiModel::new(&api_key, "gemini-3.8-flash")?);
+    let model = Arc::new(GeminiModel::new(&api_key, "gemini-helium")?);
 
     // Critic agent evaluates content
     let critic = LlmAgentBuilder::new("critic")
@@ -461,7 +461,7 @@ use std::sync::Arc;
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
     let api_key = std::env::var("GOOGLE_API_KEY")?;
-    let model = Arc::new(GeminiModel::new(&api_key, "gemini-3.8-flash")?);
+    let model = Arc::new(GeminiModel::new(&api_key, "gemini-helium")?);
 
     // Create specialist agents
     let tech_agent: Arc<dyn Agent> = Arc::new(

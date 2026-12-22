@@ -120,7 +120,7 @@ use adk_rust::Launcher;
 #[tokio::main]
 async fn main() -> AnyhowResult<()> {
     dotenvy::dotenv().ok();
-    let model = GeminiModel::new(&std::env::var("GOOGLE_API_KEY")?, "gemini-3.8-flash")?;
+    let model = GeminiModel::new(&std::env::var("GOOGLE_API_KEY")?, "gemini-helium")?;
 
     let agent = LlmAgentBuilder::new("assistant")
         .instruction("You are a helpful assistant. Be concise and accurate.")

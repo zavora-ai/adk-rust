@@ -46,7 +46,7 @@ use std::sync::Arc;
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let api_key = std::env::var("GOOGLE_API_KEY")?;
-    let model = GeminiModel::new(&api_key, "gemini-3.8-flash")?;
+    let model = GeminiModel::new(&api_key, "gemini-helium")?;
 
     let agent = LlmAgentBuilder::new("assistant")
         .description("A helpful AI assistant")
@@ -214,7 +214,7 @@ use adk_rust::{LlmRequest, LlmResponseStream, Result, async_trait};
 
 #[async_trait]
 pub trait Llm: Send + Sync {
-    /// The model identifier, such as "gemini-3.8-flash".
+    /// The model identifier, such as "gemini-helium".
     fn name(&self) -> &str;
 
     /// Sends one request; `stream` asks for partial responses as they arrive.
