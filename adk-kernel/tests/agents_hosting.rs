@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering;
 
 use adk_core::audit_log::AuditActor;
 use adk_core::principal::SubjectRef;
-use adk_core::{AdkError, NewRun, RunState};
+use adk_core::{AdkError, DurableRunStore, NewRun, RunState};
 use adk_kernel::agents::{AgentDefinition, AgentStore};
 use adk_kernel::stores::SqliteAgentStore;
 use adk_kernel::{
