@@ -18,9 +18,39 @@ const DEFAULT_MODEL: &str = "text-embedding-3-small";
 /// The default dimensionality for `text-embedding-3-small`.
 const DEFAULT_DIMENSIONS: usize = 1536;
 
+/// Most inputs one embeddings request takes.
+const MAX_INPUTS: usize = 2048;
+
+/// Most tokens one embeddings request takes, summed over its inputs. A token is at least one
+/// byte, so inputs of at most this many bytes are within it whatever the text.
+const MAX_TOTAL_TOKENS: usize = 300_000;
+
+/// Splits `texts` into requests within the API's limits, keeping their order. A text that is
+/// over the size limit alone is sent alone, for the API to answer.
+fn requests<'a, 'b>(mut texts: &'a [&'b str]) -> Vec<&'a [&'b str]> {
+    let mut requests = Vec::new();
+    while !texts.is_empty() {
+        let mut bytes = 0;
+        let fitting = texts
+            .iter()
+            .take(MAX_INPUTS)
+            .take_while(|text| {
+                bytes += text.len();
+                bytes <= MAX_TOTAL_TOKENS
+            })
+            .count();
+        let (request, rest) = texts.split_at(fitting.max(1));
+        requests.push(request);
+        texts = rest;
+    }
+    requests
+}
+
 /// An [`EmbeddingProvider`] backed by the OpenAI embeddings API.
 ///
-/// Uses `reqwest` to call the `/v1/embeddings` endpoint directly.
+/// Uses `reqwest` to call the `/v1/embeddings` endpoint directly. A batch over the API's
+/// limits, 2,048 inputs or 300,000 tokens in one request, is sent as several requests, one
+/// after another.
 ///
 /// # Configuration
 ///
@@ -38,6 +68,7 @@ const DEFAULT_DIMENSIONS: usize = 1536;
 /// ```
 pub struct OpenAIEmbeddingProvider {
     client: reqwest::Client,
+    url: String,
     api_key: String,
     model: String,
     dimensions: usize,
@@ -60,6 +91,7 @@ impl OpenAIEmbeddingProvider {
 
         Ok(Self {
             client: reqwest::Client::new(),
+            url: OPENAI_EMBEDDINGS_URL.into(),
             api_key,
             model: DEFAULT_MODEL.into(),
             dimensions: DEFAULT_DIMENSIONS,
@@ -91,6 +123,67 @@ impl OpenAIEmbeddingProvider {
         self.request_dimensions = Some(dims);
         self
     }
+
+    /// Embeds `texts`, which fit in one request.
+    async fn request(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let request_body = EmbeddingRequest {
+            model: &self.model,
+            input: texts.to_vec(),
+            dimensions: self.request_dimensions,
+        };
+
+        let response = self
+            .client
+            .post(&self.url)
+            .bearer_auth(&self.api_key)
+            .json(&request_body)
+            .send()
+            .await
+            .map_err(|e| {
+                error!(provider = "OpenAI", error = %e, "request failed");
+                RagError::EmbeddingError {
+                    provider: "OpenAI".into(),
+                    message: format!("request failed: {e}"),
+                }
+            })?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            let detail = serde_json::from_str::<ErrorResponse>(&body)
+                .map(|e| e.error.message)
+                .unwrap_or(body);
+
+            error!(provider = "OpenAI", %status, "API error");
+            return Err(RagError::EmbeddingError {
+                provider: "OpenAI".into(),
+                message: format!("API returned {status}: {detail}"),
+            });
+        }
+
+        let embedding_response: EmbeddingResponse = response.json().await.map_err(|e| {
+            error!(provider = "OpenAI", error = %e, "failed to parse response");
+            RagError::EmbeddingError {
+                provider: "OpenAI".into(),
+                message: format!("failed to parse response: {e}"),
+            }
+        })?;
+
+        let mut data = embedding_response.data;
+        // A short answer would pair the texts of later requests with the wrong vectors.
+        if data.len() != texts.len() {
+            return Err(RagError::EmbeddingError {
+                provider: "OpenAI".into(),
+                message: format!(
+                    "API returned {} embeddings for {} inputs",
+                    data.len(),
+                    texts.len()
+                ),
+            });
+        }
+        data.sort_by_key(|item| item.index);
+        Ok(data.into_iter().map(|item| item.embedding).collect())
+    }
 }
 
 // ── OpenAI API request/response types ──────────────────────────────
@@ -110,6 +203,8 @@ struct EmbeddingResponse {
 
 #[derive(Deserialize)]
 struct EmbeddingData {
+    #[serde(default)]
+    index: usize,
     embedding: Vec<f32>,
 }
 
@@ -149,53 +244,77 @@ impl EmbeddingProvider for OpenAIEmbeddingProvider {
             "embedding batch"
         );
 
-        let request_body = EmbeddingRequest {
-            model: &self.model,
-            input: texts.to_vec(),
-            dimensions: self.request_dimensions,
-        };
-
-        let response = self
-            .client
-            .post(OPENAI_EMBEDDINGS_URL)
-            .bearer_auth(&self.api_key)
-            .json(&request_body)
-            .send()
-            .await
-            .map_err(|e| {
-                error!(provider = "OpenAI", error = %e, "request failed");
-                RagError::EmbeddingError {
-                    provider: "OpenAI".into(),
-                    message: format!("request failed: {e}"),
-                }
-            })?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            let detail = serde_json::from_str::<ErrorResponse>(&body)
-                .map(|e| e.error.message)
-                .unwrap_or(body);
-
-            error!(provider = "OpenAI", %status, "API error");
-            return Err(RagError::EmbeddingError {
-                provider: "OpenAI".into(),
-                message: format!("API returned {status}: {detail}"),
-            });
+        let mut embeddings = Vec::with_capacity(texts.len());
+        for request in requests(texts) {
+            embeddings.extend(self.request(request).await?);
         }
-
-        let embedding_response: EmbeddingResponse = response.json().await.map_err(|e| {
-            error!(provider = "OpenAI", error = %e, "failed to parse response");
-            RagError::EmbeddingError {
-                provider: "OpenAI".into(),
-                message: format!("failed to parse response: {e}"),
-            }
-        })?;
-
-        Ok(embedding_response.data.into_iter().map(|d| d.embedding).collect())
+        Ok(embeddings)
     }
 
     fn dimensions(&self) -> usize {
         self.dimensions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Json;
+    use axum::http::StatusCode;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn a_batch_is_split_by_input_count_and_by_size() {
+        let sizes = |texts: &[&str]| requests(texts).iter().map(|r| r.len()).collect::<Vec<_>>();
+        assert_eq!(sizes(&vec!["a"; 2 * MAX_INPUTS + 1]), [MAX_INPUTS, MAX_INPUTS, 1]);
+
+        let half = "x".repeat(MAX_TOTAL_TOKENS / 2);
+        let oversized = "x".repeat(MAX_TOTAL_TOKENS + 1);
+        assert_eq!(sizes(&[&half, &half, &half]), [2, 1]);
+        assert_eq!(sizes(&["a", &oversized, "b", "c"]), [1, 1, 2]);
+        assert_eq!(sizes(&[]), Vec::<usize>::new());
+    }
+
+    /// Answers each input with its own number, out of order, and refuses what the API refuses.
+    fn embed(body: &Value) -> (StatusCode, Json<Value>) {
+        let inputs = body["input"].as_array().unwrap();
+        if inputs.len() > MAX_INPUTS {
+            let refusal = json!({ "error": { "message": "too many inputs" } });
+            return (StatusCode::BAD_REQUEST, Json(refusal));
+        }
+        let data: Vec<Value> = inputs
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(index, text)| {
+                let number: f32 = text.as_str().unwrap().parse().unwrap();
+                json!({ "index": index, "embedding": [number] })
+            })
+            .collect();
+        (StatusCode::OK, Json(json!({ "data": data })))
+    }
+
+    #[tokio::test]
+    async fn a_long_document_is_embedded_in_order_over_several_requests() {
+        let received = Arc::new(AtomicUsize::new(0));
+        let counted = received.clone();
+        let app = axum::Router::new().fallback(move |Json(body): Json<Value>| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(embed(&body))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut provider = OpenAIEmbeddingProvider::new("test-key").unwrap();
+        provider.url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let texts: Vec<String> = (0..5_000).map(|n| n.to_string()).collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let embeddings = provider.embed_batch(&texts).await.unwrap();
+        let expected: Vec<Vec<f32>> = (0..5_000).map(|n| vec![n as f32]).collect();
+        assert_eq!(embeddings, expected);
+        assert_eq!(received.load(Ordering::SeqCst), 3);
     }
 }

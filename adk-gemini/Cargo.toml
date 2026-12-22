@@ -329,6 +329,10 @@ name = "schema_property_tests"
 path = "tests/schema_property_tests.rs"
 
 [[test]]
+name = "embedding_batch_tests"
+path = "tests/embedding_batch_tests.rs"
+
+[[test]]
 name = "interactions_tests"
 path = "tests/interactions_tests.rs"
 
