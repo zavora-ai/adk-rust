@@ -58,6 +58,12 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 filter = "package(adk-cli) and binary(hire_a_helper)"
 slow-timeout = { period = "60s", terminate-after = 4 }
 
+# "Speak, glance, stop" measures how long Stop all takes against a 1.5 s limit, so nothing
+# else shares the machine with it: about 0.3 s alone, over the limit beside other suites.
+[[profile.default.overrides]]
+filter = "package(adk-cli) and binary(speak_glance_stop)"
+threads-required = "num-test-threads"
+
 # "Correct me, then check" waits out the same checkpoint, and up to three and a half minutes
 # for the kernel's first tidy-up, which is held while another of its processes runs.
 [[profile.default.overrides]]
