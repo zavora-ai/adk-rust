@@ -25,6 +25,9 @@ feature-depth = 1
 # to replace; failing the build on it turns the gate into noise. Vulnerabilities
 # and unsoundness remain errors at any depth.
 unmaintained = "workspace"
+# A withdrawn version still builds from a lockfile that names it, so nothing else reports one.
+# Move the entry with `cargo update -p <crate> --precise <version>`.
+yanked = "deny"
 
 ignore = [
     # --- Vulnerabilities: reviewed and accepted, see the security doc ---

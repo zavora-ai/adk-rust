@@ -676,22 +676,25 @@ impl<T: DeserializeOwned + Send> DecisionTurn<T> {
 
     /// Makes the turn's calls: the first request, then a repair for each rejected reply.
     async fn attempt(&self, input: Vec<Part>) -> Result<Receipted<T>> {
+        // The turn returns its receipts, so a metered call digests its input for them.
+        let scope = self
+            .scope
+            .clone()
+            .or_else(ModelCallScope::current)
+            .unwrap_or_default()
+            .reading_receipts();
         let mut request = self.first_request(input);
         let mut receipts = Vec::with_capacity(1);
         let mut repaired = 0;
         loop {
             let requested_model = request.model.clone();
-            let input_digest = Receipt::digest_request(&request);
-            let generated = match &self.scope {
-                Some(scope) => scope.generate(self.model.as_ref(), request.clone(), false).await,
-                None => crate::generate_metered(self.model.as_ref(), request.clone(), false).await,
-            };
-            let mut responses = match generated {
-                Ok(responses) => responses,
-                Err(error) => return Err(with_receipts(error, &receipts)),
-            };
+            let mut responses =
+                match scope.generate(self.model.as_ref(), request.clone(), false).await {
+                    Ok(responses) => responses,
+                    Err(error) => return Err(with_receipts(error, &receipts)),
+                };
             let mut draft =
-                ReceiptDraft::new(requested_model.clone(), input_digest.clone(), None, Vec::new());
+                ReceiptDraft::new(requested_model.clone(), String::new(), None, Vec::new());
             let mut metered = None;
             let mut reply = String::new();
             let mut finish_reason = None;
@@ -700,7 +703,12 @@ impl<T: DeserializeOwned + Send> DecisionTurn<T> {
                     Ok(response) => response,
                     Err(error) => {
                         draft.observe_error(&error);
-                        receipts.extend(metered.take().or_else(|| draft.finish()));
+                        receipts.extend(
+                            metered
+                                .take()
+                                .or_else(|| draft.finish())
+                                .map(|receipt| digested(receipt, &request)),
+                        );
                         return Err(with_receipts(error, &receipts));
                     }
                 };
@@ -716,11 +724,10 @@ impl<T: DeserializeOwned + Send> DecisionTurn<T> {
                     reply.extend(content.parts.iter().filter_map(Part::text));
                 }
             }
-            receipts.push(
-                metered
-                    .or_else(|| draft.finish())
-                    .unwrap_or_else(|| Receipt::new(requested_model, input_digest)),
-            );
+            let receipt = metered
+                .or_else(|| draft.finish())
+                .unwrap_or_else(|| Receipt::new(requested_model, String::new()));
+            receipts.push(digested(receipt, &request));
 
             // A declined or filtered reply holds no answer, and a repair would put the same
             // question to the same model again.
@@ -794,6 +801,15 @@ impl<T: DeserializeOwned + Send> DecisionTurn<T> {
             )));
         }
     }
+}
+
+/// `receipt` with the digest of `request` when it carries none: the scope digests the input of
+/// a call it meters, and the turn that of any other.
+fn digested(mut receipt: Receipt, request: &LlmRequest) -> Receipt {
+    if receipt.input_digest.is_empty() {
+        receipt.input_digest = Receipt::digest_request(request);
+    }
+    receipt
 }
 
 /// `error` with `receipts` under [`DECISION_TURN_RECEIPTS_KEY`] in its metadata, so the caller
@@ -1215,6 +1231,24 @@ mod tests {
 
         assert_eq!(reviewed.receipts, sink.receipts().await);
         assert_eq!(reviewed.receipts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_turn_metered_for_a_budget_alone_still_digests_its_input() {
+        let tracker =
+            Arc::new(crate::BudgetTracker::new(crate::RunBudget::new().max_model_calls(4)));
+        let turn = DecisionTurn::<Review>::new(
+            Scripted::new(&[EMPTY_NOTES, VALID]),
+            schemars::schema_for!(Review),
+        )
+        .with_validator(notes_required)
+        .with_scope(ModelCallScope::new().with_budget(tracker));
+        let input = vec![Part::text_part("pass seven")];
+        let reviewed = turn.run(input.clone()).await.unwrap();
+
+        assert_eq!(reviewed.receipts[0].input_digest, turn.input_digest(&input));
+        assert!(reviewed.receipts[1].input_digest.starts_with(Receipt::DIGEST_PREFIX));
+        assert_ne!(reviewed.receipts[0].input_digest, reviewed.receipts[1].input_digest);
     }
 
     #[tokio::test]

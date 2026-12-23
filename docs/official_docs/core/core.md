@@ -978,7 +978,7 @@ trait, so a router or a gate reads the readout before applying a threshold.
 | Probabilities | `Answer::choice` and `Answer::score` normalise non-negative weights to sum to 1 within `PROBABILITY_TOLERANCE` (1e-6); `Answer::binary` refuses a probability outside 0..=1; both fail with `decision.invalid_probabilities` (`normalize_probabilities` is the same rule on its own) |
 | Deserialised answers | Deserialising skips the constructors; `Answer::is_normalized` says whether an answer meets their rule, and the decision gate holds, the model approver escalates and the `Decider` fails with `decision.invalid_choice` on one that does not |
 | Block and refusal | A whole-request block is `DecisionOutcome::Blocked` with every question `Refused` (`DecisionResponse::blocked`); a refusal of one question is that answer's status |
-| Receipt | `requested_model`, `input_digest` from `DecisionRequest::input_digest` (SHA-256 over the canonical request, media included), and the served model and request id the provider reports |
+| Receipt | `requested_model`, `input_digest` from `DecisionRequest::input_digest` ([SHA-256 over the canonical request](../security/spend-ledger.md#input-digest), media included), and the served model and request id the provider reports |
 | Metering | A backend calls its provider inside the current `ModelCallScope` (`meter_usage`), so run budgets and the spend ledger apply |
 | No authority | A probability or confidence authorizes nothing; thresholds belong to the caller and policy decides |
 
@@ -1116,8 +1116,8 @@ and nothing in the framework sets one (module `decision_threshold`).
 |------|-----------|
 | `ThresholdKey` | `(provider, model_version, question_fingerprint, batch_fingerprint)`; `ThresholdKey::for_questions` builds one per question from a response's receipt |
 | Provider | The receipt's `provider`, as the backend sets it (the table below), never the spend vendor |
-| Question fingerprint | `sha256:<hex>` over the canonical question — name, text and kind, object keys sorted |
-| Batch fingerprint | `sha256:<hex>` over the ordered question fingerprints, so a threshold tuned on one batch shape never applies to another; Gemini Decision 2 answers depend on the batch |
+| Question fingerprint | The digest (`Receipt::digest_json`) of the question: its name, text and kind |
+| Batch fingerprint | The digest of the ordered question fingerprints, so a threshold tuned on one batch shape never applies to another; Gemini Decision 2 answers depend on the batch |
 | Not in the key | The request's instructions, state and options: a threshold tuned under one set of instructions also applies under another, so calibrate again when they change |
 | Model version | The receipt's served model, otherwise the requested model. Gemini Decisions reports no served model, so its key names the requested model; a provider that echoes an alias such as `gpt-6-luna` instead of a dated snapshot gives the same. Such a key survives a provider-side model update: pin a dated model ID where the provider offers one, and calibrate again when the model changes |
 | `Threshold` | `min_confidence`, the `ConfidenceKind` and `Readout` it was tuned on, and its reliability curve (`ReliabilityBin`s) |

@@ -5,20 +5,28 @@
 //! cargo run -p adk-bench --release --example long_history -- turns 1000
 //! cargo run -p adk-bench --release --example long_history -- loop 2000 --payload 4096
 //! cargo run -p adk-bench --release --example long_history -- turns 1000 --window 50 --json
+//! cargo run -p adk-bench --release --example long_history -- loop 1000 --meter receipts
 //! ```
 
-use adk_bench::{LongHistoryConfig, LongHistoryMode, run_long_history};
+use adk_bench::{
+    LongHistoryConfig, LongHistoryMetering, LongHistoryMode, run_metered_long_history,
+};
 
 fn usage() -> ! {
     eprintln!(
-        "usage: long_history <turns|loop> <steps> [--window <events>] [--payload <bytes>] [--json]"
+        "usage: long_history <turns|loop> <steps> [--window <events>] [--payload <bytes>] \
+         [--meter <budget|receipts>] [--json]"
     );
     std::process::exit(2)
 }
 
-fn flag(args: &[String], name: &str) -> Option<usize> {
+fn text_flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     let index = args.iter().position(|arg| arg == name)?;
-    Some(args.get(index + 1).and_then(|value| value.parse().ok()).unwrap_or_else(|| usage()))
+    Some(args.get(index + 1).map(String::as_str).unwrap_or_else(|| usage()))
+}
+
+fn flag(args: &[String], name: &str) -> Option<usize> {
+    text_flag(args, name).map(|value| value.parse().unwrap_or_else(|_| usage()))
 }
 
 #[tokio::main]
@@ -37,13 +45,23 @@ async fn main() -> adk_bench::Result<()> {
         history_max_events: flag(&args, "--window"),
     };
 
-    let report = run_long_history(&config).await?;
+    let metering = match text_flag(&args, "--meter") {
+        None => LongHistoryMetering::Unmetered,
+        Some("budget") => LongHistoryMetering::Budget,
+        Some("receipts") => LongHistoryMetering::Receipts,
+        Some(_) => usage(),
+    };
+
+    let report = run_metered_long_history(&config, metering).await?;
     if args.iter().any(|arg| arg == "--json") {
         println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
         return Ok(());
     }
     let clock = if report.step_cpu.is_empty() { "wall" } else { "CPU" };
-    println!("mode: {mode:?}, steps: {steps}, session events: {}", report.session_events);
+    println!(
+        "mode: {mode:?}, {metering:?}, steps: {steps}, session events: {}",
+        report.session_events
+    );
     println!("| Steps | Mean {clock} per step | Median | p95 |");
     println!("|-------|------------------|--------|-----|");
     for (label, stats) in [("first tenth", &report.first), ("last tenth", &report.last)] {

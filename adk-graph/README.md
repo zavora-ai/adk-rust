@@ -631,7 +631,7 @@ async fn checkpointers() -> adk_graph::Result<()> {
     // Memory (development)
     let memory = MemoryCheckpointer::new();
 
-    // SQLite; `mode=rwc` creates the file when it does not exist
+    // SQLite in write-ahead-log mode; `mode=rwc` creates the file when it does not exist
     let sqlite = SqliteCheckpointer::new("sqlite:state.db?mode=rwc").await?;
 
     // View checkpoint history, oldest version first

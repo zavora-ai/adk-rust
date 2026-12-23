@@ -138,7 +138,7 @@ pub const PROBABILITY_TOLERANCE: f64 = 1e-6;
 ///     ))
 ///     .with_options(DecisionOptions::new().with_cache_key("support-triage"));
 /// assert_eq!(request.questions.len(), 1);
-/// assert!(request.input_digest().starts_with("sha256:"));
+/// assert!(request.input_digest().starts_with(adk_core::Receipt::DIGEST_PREFIX));
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -195,13 +195,12 @@ impl DecisionRequest {
         self
     }
 
-    /// `sha256:<hex>` over the request's canonical body, media included: the value a
+    /// The digest of the request, media included ([`Receipt::digest_json`]): the value a
     /// backend puts in its [`Receipt::input_digest`].
     ///
     /// The body is the model, the state and instructions as [`Receipt::canonical_part`] gives
-    /// each part, the questions and the options, with object keys sorted at every level. Two
-    /// requests digest alike exactly when they ask the same model the same questions about the
-    /// same state.
+    /// each part, the questions and the options. Two requests digest alike exactly when they
+    /// ask the same model the same questions about the same state.
     ///
     /// # Example
     ///
@@ -1592,7 +1591,7 @@ mod tests {
         let base = request(vec![question("a", QuestionKind::binary())])
             .with_state(Part::inline_data("image/png", vec![1, 2, 3]));
         let digest = base.input_digest();
-        assert!(digest.starts_with("sha256:"));
+        assert!(digest.starts_with(Receipt::DIGEST_PREFIX));
         assert_eq!(digest, base.clone().input_digest());
         let variants = [
             base.clone().with_question(question("b", QuestionKind::binary())),

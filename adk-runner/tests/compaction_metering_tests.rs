@@ -797,3 +797,104 @@ async fn a_background_summary_of_a_history_that_changed_is_discarded() {
     // The stale summary is dropped and a new one starts for the rewritten history.
     assert_eq!(model.requests().len(), 2);
 }
+
+/// Writes no summary and records the history length of each attempt.
+#[derive(Default)]
+struct FailingSummarizer {
+    attempts: Mutex<Vec<usize>>,
+    works: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl BaseEventsSummarizer for FailingSummarizer {
+    async fn summarize_events(&self, events: &[Event]) -> Result<Option<Event>> {
+        // The last entry is the overlap the summary leaves out.
+        self.attempts.lock().unwrap().push(events.len() + 1);
+        if !self.works.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let mut event = Event::new("compaction");
+        event.actions.compaction = Some(EventCompaction {
+            start_timestamp: events[0].timestamp,
+            end_timestamp: events[events.len() - 1].timestamp,
+            compacted_content: Content::new("model").with_text("summary"),
+        });
+        Ok(Some(event))
+    }
+}
+
+/// Asks for a compaction before each of the model calls that follow every entry of a history
+/// growing from 10 to 200 entries, all above the threshold, and returns the lengths at which
+/// a summary was attempted. The summarizer starts to work at `works_from` entries.
+async fn attempts_over_a_growing_history(
+    config: IntraCompactionConfig,
+    works_from: Option<usize>,
+) -> Vec<usize> {
+    let fixture = Fixture::new().await;
+    let summarizer = Arc::new(FailingSummarizer::default());
+    let steps_summarizer = summarizer.clone();
+    let steps: Steps = Box::new(move |ctx| {
+        let summarizer = steps_summarizer.clone();
+        Box::pin(async move {
+            let model = NativeModel::new();
+            for length in 10..200 {
+                summarizer
+                    .works
+                    .store(works_from.is_some_and(|from| length >= from), Ordering::SeqCst);
+                let history: Vec<Content> = (0..length)
+                    .map(|entry| {
+                        Content::new("user").with_text(format!("entry {entry} ").repeat(20))
+                    })
+                    .collect();
+                compact(&ctx, &model, &history).await?;
+                // A summary written in the background finishes before the next call.
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            Ok(Vec::new())
+        })
+    });
+    let runner = Runner::builder()
+        .app_name("acme")
+        .agent(Arc::new(StepsAgent(steps)))
+        .session_service(fixture.sessions.clone() as Arc<dyn SessionService>)
+        .intra_compaction_config(config)
+        .intra_compaction_summarizer(summarizer.clone())
+        .build()
+        .unwrap();
+    let tracker = Arc::new(BudgetTracker::new(RunBudget::new()));
+    fixture.run(&runner, run_config(&tracker, &Arc::default())).await;
+    summarizer.attempts.lock().unwrap().clone()
+}
+
+/// Each attempt is a paid call near the context limit.
+#[tokio::test]
+async fn a_summary_that_keeps_failing_is_tried_ever_less_often() {
+    let config = IntraCompactionConfig::at_tokens(100).with_overlap_event_count(1);
+    assert_eq!(
+        attempts_over_a_growing_history(config.clone(), None).await,
+        [10, 11, 13, 17, 25, 41, 73, 137]
+    );
+
+    // One that works ends the wait: the next failure starts from the shortest again. Here every
+    // later summary works, so each call compacts.
+    let attempts = attempts_over_a_growing_history(config, Some(20)).await;
+    assert_eq!(attempts[..7], [10, 11, 13, 17, 25, 26, 27]);
+}
+
+/// Past the threshold, a background compaction that had failed ran again at every call, and one
+/// that failed while the request was due ran a second time in the same call.
+#[tokio::test]
+async fn background_summaries_that_keep_failing_back_off_too() {
+    // Due from the first call: summaries are written in place.
+    let due = IntraCompactionConfig::at_tokens(100).with_overlap_event_count(1).in_background(0.5);
+    assert_eq!(attempts_over_a_growing_history(due, None).await, [10, 11, 13, 17, 25, 41, 73, 137]);
+
+    // Never due: each is started by one call and found to have failed by the next, which then
+    // waits.
+    let ahead =
+        IntraCompactionConfig::at_tokens(1_000_000).with_overlap_event_count(1).in_background(1e-4);
+    assert_eq!(
+        attempts_over_a_growing_history(ahead, None).await,
+        [10, 12, 15, 20, 29, 46, 79, 144]
+    );
+}
