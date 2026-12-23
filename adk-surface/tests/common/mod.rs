@@ -7,15 +7,18 @@ use std::time::Duration;
 
 use adk_core::audit_log::{AuditRecordDraft, AuditRecorder, AuditTrail, InMemoryAuditRecorder};
 use adk_core::{
-    ApprovalPolicy, ApprovalService, ApproverSelector, DurableRunStore, InMemoryApprovalStore,
-    InMemoryRunStore, Llm, RequestContext, StoreApprovalService,
+    ApprovalPolicy, ApprovalService, ApproverSelector, DurableRunStore, Event,
+    InMemoryApprovalStore, InMemoryRunStore, Llm, RequestContext, StoreApprovalService,
 };
 use adk_harness::{Harness, HarnessAgent, HarnessMode, InstructionsConfig};
 use adk_kernel::control::ControlPlaneConfig;
 use adk_kernel::{InMemoryProcessStore, Kernel, KernelConfig, ProcessStore};
 use adk_runner::Runner;
 use adk_server::background::DurableWorkerConfig;
-use adk_session::{InMemorySessionService, SessionService};
+use adk_session::{
+    AppendEventRequest, CreateRequest, DeleteRequest, GetRequest, InMemorySessionService,
+    ListRequest, Session, SessionService,
+};
 use adk_surface::{Caller, LocalSource, Origin, Place, SurfaceEngine, SurfaceKind};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -50,7 +53,7 @@ pub async fn scenario_with(
     control: ControlPlaneConfig,
     hosted: bool,
 ) -> Scenario {
-    build(model, control, hosted, None, None).await
+    build(model, control, hosted, None, None, in_memory()).await
 }
 
 /// The hosted harness of [`scenario`] on a kernel that writes the `/proc` ledger to `ledger`
@@ -60,13 +63,83 @@ pub async fn scenario_with_ledger(
     control: ControlPlaneConfig,
     ledger: adk_kernel::proc::Ledger,
 ) -> Scenario {
-    build(model, control, true, Some(ledger), None).await
+    build(model, control, true, Some(ledger), None, in_memory()).await
 }
 
 /// The hosted harness of [`scenario`], whose record of each standing rule it creates takes
 /// `delay` to write, as a busy store does: the rule is stored only once it is on record.
 pub async fn scenario_slow_to_record_rules(model: Arc<dyn Llm>, delay: Duration) -> Scenario {
-    build(model, ControlPlaneConfig::default().without_socket(), true, None, Some(delay)).await
+    let control = ControlPlaneConfig::default().without_socket();
+    build(model, control, true, None, Some(delay), in_memory()).await
+}
+
+/// The harness of [`scenario_with`], whose session store records no held call until the
+/// returned gate opens: a decision made before that reaches a run that has not said yet what
+/// it waits for.
+pub async fn scenario_slow_to_record_holds(
+    model: Arc<dyn Llm>,
+    hosted: bool,
+) -> (Scenario, HoldGate) {
+    let gate = HoldGate(Arc::new(tokio::sync::Semaphore::new(0)));
+    let sessions = Arc::new(SlowHolds { inner: in_memory(), gate: gate.clone() });
+    let control = ControlPlaneConfig::default().without_socket();
+    (build(model, control, hosted, None, None, sessions).await, gate)
+}
+
+fn in_memory() -> Arc<dyn SessionService> {
+    Arc::new(InMemorySessionService::new())
+}
+
+/// Keeps the events of held calls out of a [`SlowHolds`] session store until it opens.
+#[derive(Clone)]
+pub struct HoldGate(Arc<tokio::sync::Semaphore>);
+
+impl HoldGate {
+    pub fn open(&self) {
+        self.0.close();
+    }
+
+    async fn pass(&self, event: &Event) {
+        if event.actions.tool_confirmation.is_some() {
+            // Fails once the gate is open.
+            let _ = self.0.acquire().await;
+        }
+    }
+}
+
+/// A session store that writes a held call's event only once its gate opens.
+struct SlowHolds {
+    inner: Arc<dyn SessionService>,
+    gate: HoldGate,
+}
+
+#[async_trait::async_trait]
+impl SessionService for SlowHolds {
+    async fn create(&self, req: CreateRequest) -> adk_core::Result<Box<dyn Session>> {
+        self.inner.create(req).await
+    }
+
+    async fn get(&self, req: GetRequest) -> adk_core::Result<Box<dyn Session>> {
+        self.inner.get(req).await
+    }
+
+    async fn list(&self, req: ListRequest) -> adk_core::Result<Vec<Box<dyn Session>>> {
+        self.inner.list(req).await
+    }
+
+    async fn delete(&self, req: DeleteRequest) -> adk_core::Result<()> {
+        self.inner.delete(req).await
+    }
+
+    async fn append_event(&self, session_id: &str, event: Event) -> adk_core::Result<()> {
+        self.gate.pass(&event).await;
+        self.inner.append_event(session_id, event).await
+    }
+
+    async fn append_event_for_identity(&self, req: AppendEventRequest) -> adk_core::Result<()> {
+        self.gate.pass(&req.event).await;
+        self.inner.append_event_for_identity(req).await
+    }
 }
 
 /// An audit log whose `harness.rule.created` records take `delay` to write.
@@ -96,6 +169,7 @@ async fn build(
     hosted: bool,
     ledger: Option<adk_kernel::proc::Ledger>,
     rule_delay: Option<Duration>,
+    sessions: Arc<dyn SessionService>,
 ) -> Scenario {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_path_buf();
@@ -134,7 +208,6 @@ async fn build(
             .build()
             .unwrap(),
     );
-    let sessions: Arc<dyn SessionService> = Arc::new(InMemorySessionService::new());
     let runner = agent
         .configure_runner(
             Runner::builder()
