@@ -227,6 +227,7 @@ pub mod model;
 /// The process's one ONNX Runtime environment, shared by every crate that runs ONNX models.
 #[cfg(feature = "ort")]
 pub mod onnx;
+mod own_task;
 /// Tool execution policy: allow, deny, or require approval per call.
 pub mod policy;
 /// Post-condition checks: whether a governed action left the state its call expected.
@@ -426,6 +427,8 @@ pub use model::{
 pub use model::{
     DataDestination, DataLocality, NativeCompaction, NativeWebSearch, NativeWebSearchTool,
 };
+#[doc(hidden)]
+pub use own_task::run_on_own_task;
 pub use policy::{
     ArgPredicate, DeclarativePolicy, DeclarativePolicyBuilder, PolicyCall, PolicyDecision,
     PolicyRule, PolicyVerdict, StrictestPolicy, ToolPolicy, ToolPolicyRequest,

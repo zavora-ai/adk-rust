@@ -177,36 +177,47 @@ impl SqliteMemoryService {
         entries: Vec<MemoryEntry>,
     ) -> Result<()> {
         let now = Utc::now();
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| adk_core::AdkError::memory(format!("insert failed: {e}")))?;
-        for entry in entries {
-            let entry = crate::expiry::stamp(entry, self.default_ttl, now);
-            let content_json = serde_json::to_string(&entry.content)
-                .map_err(|e| adk_core::AdkError::memory(format!("serialization failed: {e}")))?;
-            sqlx::query(
-                "INSERT INTO memory_entries \
-                 (app_name, user_id, session_id, content, content_text, author, timestamp, \
-                  project_id, memory_id, expires_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(app_name)
-            .bind(user_id)
-            .bind(session_id)
-            .bind(&content_json)
-            .bind(crate::text::extract_text(&entry.content))
-            .bind(&entry.author)
-            .bind(entry.timestamp.to_rfc3339())
-            .bind(project_id)
-            .bind(&entry.id)
-            .bind(entry.expires_at.map(|at| at.timestamp_millis()))
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| adk_core::AdkError::memory(format!("insert failed: {e}")))?;
-        }
-        tx.commit().await.map_err(|e| adk_core::AdkError::memory(format!("insert failed: {e}")))
+        let (pool, app_name, user_id, session_id, project_id, default_ttl) = (
+            self.pool.clone(),
+            app_name.to_string(),
+            user_id.to_string(),
+            session_id.to_string(),
+            project_id.map(str::to_string),
+            self.default_ttl,
+        );
+        adk_core::run_on_own_task(async move {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| adk_core::AdkError::memory(format!("insert failed: {e}")))?;
+            for entry in entries {
+                let entry = crate::expiry::stamp(entry, default_ttl, now);
+                let content_json = serde_json::to_string(&entry.content).map_err(|e| {
+                    adk_core::AdkError::memory(format!("serialization failed: {e}"))
+                })?;
+                sqlx::query(
+                    "INSERT INTO memory_entries \
+                     (app_name, user_id, session_id, content, content_text, author, timestamp, \
+                      project_id, memory_id, expires_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&app_name)
+                .bind(&user_id)
+                .bind(&session_id)
+                .bind(&content_json)
+                .bind(crate::text::extract_text(&entry.content))
+                .bind(&entry.author)
+                .bind(entry.timestamp.to_rfc3339())
+                .bind(&project_id)
+                .bind(&entry.id)
+                .bind(entry.expires_at.map(|at| at.timestamp_millis()))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| adk_core::AdkError::memory(format!("insert failed: {e}")))?;
+            }
+            tx.commit().await.map_err(|e| adk_core::AdkError::memory(format!("insert failed: {e}")))
+        })
+        .await
     }
 
     /// The registry table used to track applied migration versions.
@@ -383,74 +394,78 @@ impl MemoryService for SqliteMemoryService {
 
     #[instrument(skip_all, fields(app_name = %req.app_name, user_id = %req.user_id))]
     async fn search(&self, req: SearchRequest) -> Result<SearchResponse> {
-        let words = crate::text::search_words(&req.query);
-        if words.is_empty() {
-            return Ok(SearchResponse { memories: Vec::new() });
-        }
-        // A word is letters and digits only, so it is a whole FTS5 phrase once quoted.
-        let phrases: Vec<String> = words.iter().map(|word| format!("\"{word}\"")).collect();
-        let phrases = serde_json::to_string(&phrases)
-            .map_err(|e| adk_core::AdkError::memory(format!("serialization failed: {e}")))?;
+        let pool = self.pool.clone();
+        adk_core::run_on_own_task(async move {
+            let words = crate::text::search_words(&req.query);
+            if words.is_empty() {
+                return Ok(SearchResponse { memories: Vec::new() });
+            }
+            // A word is letters and digits only, so it is a whole FTS5 phrase once quoted.
+            let phrases: Vec<String> = words.iter().map(|word| format!("\"{word}\"")).collect();
+            let phrases = serde_json::to_string(&phrases)
+                .map_err(|e| adk_core::AdkError::memory(format!("serialization failed: {e}")))?;
 
-        // Mirrors `expiry::is_expired`: an entry is live while `expires_at > now`.
-        // `CROSS JOIN` keeps the words outermost: FTS5 is looked up once per word.
-        let rows = sqlx::query(
-            r#"
-            SELECT m.memory_id, m.content, m.author, m.timestamp, m.expires_at, hits.matched
-            FROM (
-                SELECT f.rowid AS id, count(*) AS matched
-                FROM json_each(?1) word
-                CROSS JOIN memory_entries_fts f
-                WHERE memory_entries_fts MATCH word.value
-                GROUP BY f.rowid
-            ) hits
-            JOIN memory_entries m ON m.id = hits.id
-            WHERE m.app_name = ?2 AND m.user_id = ?3
-              AND (m.project_id IS NULL OR m.project_id = ?4)
-              AND (m.expires_at IS NULL OR m.expires_at > ?5)
-            ORDER BY hits.matched DESC, m.timestamp DESC
-            LIMIT ?6
-            "#,
-        )
-        .bind(&phrases)
-        .bind(&req.app_name)
-        .bind(&req.user_id)
-        .bind(&req.project_id)
-        .bind(Utc::now().timestamp_millis())
-        .bind(req.limit.unwrap_or(10) as i64)
-        .fetch_all(&self.pool)
+            // Mirrors `expiry::is_expired`: an entry is live while `expires_at > now`.
+            // `CROSS JOIN` keeps the words outermost: FTS5 is looked up once per word.
+            let rows = sqlx::query(
+                r#"
+                SELECT m.memory_id, m.content, m.author, m.timestamp, m.expires_at, hits.matched
+                FROM (
+                    SELECT f.rowid AS id, count(*) AS matched
+                    FROM json_each(?1) word
+                    CROSS JOIN memory_entries_fts f
+                    WHERE memory_entries_fts MATCH word.value
+                    GROUP BY f.rowid
+                ) hits
+                JOIN memory_entries m ON m.id = hits.id
+                WHERE m.app_name = ?2 AND m.user_id = ?3
+                  AND (m.project_id IS NULL OR m.project_id = ?4)
+                  AND (m.expires_at IS NULL OR m.expires_at > ?5)
+                ORDER BY hits.matched DESC, m.timestamp DESC
+                LIMIT ?6
+                "#,
+            )
+            .bind(&phrases)
+            .bind(&req.app_name)
+            .bind(&req.user_id)
+            .bind(&req.project_id)
+            .bind(Utc::now().timestamp_millis())
+            .bind(req.limit.unwrap_or(10) as i64)
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| adk_core::AdkError::memory(format!("search failed: {e}")))?;
+            let min_score = req.min_score.unwrap_or(0.0);
+
+            let memories = rows
+                .iter()
+                .filter(|row| row.get::<i64, _>("matched") as f32 / words.len() as f32 >= min_score)
+                .map(|row| {
+                    let content_str: String = row.get("content");
+                    let content: adk_core::Content = serde_json::from_str(&content_str)
+                        .unwrap_or_else(|_| adk_core::Content {
+                            role: "user".to_string(),
+                            parts: vec![],
+                        });
+                    let author: String = row.get("author");
+                    let timestamp_str: String = row.get("timestamp");
+                    let timestamp = chrono::DateTime::parse_from_rfc3339(&timestamp_str)
+                        .map(|dt| dt.with_timezone(&chrono::Utc))
+                        .unwrap_or_default();
+                    MemoryEntry {
+                        id: row.get("memory_id"),
+                        content,
+                        author,
+                        timestamp,
+                        expires_at: row
+                            .get::<Option<i64>, _>("expires_at")
+                            .and_then(chrono::DateTime::from_timestamp_millis),
+                    }
+                })
+                .collect();
+
+            Ok(SearchResponse { memories })
+        })
         .await
-        .map_err(|e| adk_core::AdkError::memory(format!("search failed: {e}")))?;
-        let min_score = req.min_score.unwrap_or(0.0);
-
-        let memories = rows
-            .iter()
-            .filter(|row| row.get::<i64, _>("matched") as f32 / words.len() as f32 >= min_score)
-            .map(|row| {
-                let content_str: String = row.get("content");
-                let content: adk_core::Content =
-                    serde_json::from_str(&content_str).unwrap_or_else(|_| adk_core::Content {
-                        role: "user".to_string(),
-                        parts: vec![],
-                    });
-                let author: String = row.get("author");
-                let timestamp_str: String = row.get("timestamp");
-                let timestamp = chrono::DateTime::parse_from_rfc3339(&timestamp_str)
-                    .map(|dt| dt.with_timezone(&chrono::Utc))
-                    .unwrap_or_default();
-                MemoryEntry {
-                    id: row.get("memory_id"),
-                    content,
-                    author,
-                    timestamp,
-                    expires_at: row
-                        .get::<Option<i64>, _>("expires_at")
-                        .and_then(chrono::DateTime::from_timestamp_millis),
-                }
-            })
-            .collect();
-
-        Ok(SearchResponse { memories })
     }
 
     #[instrument(skip_all, fields(app_name = %app_name, user_id = %user_id))]
@@ -528,41 +543,50 @@ impl MemoryService for SqliteMemoryService {
 
     #[instrument(skip_all, fields(app_name = %app_name, user_id = %user_id))]
     async fn delete_entries(&self, app_name: &str, user_id: &str, query: &str) -> Result<u64> {
-        let pool = self.pool.clone();
-        let Some(match_query) = fts5_match_query(query) else {
-            return Ok(0);
-        };
-        let result = sqlx::query(
-            "DELETE FROM memory_entries WHERE id IN (\
-                SELECT m.id FROM memory_entries_fts f \
-                JOIN memory_entries m ON m.id = f.rowid \
-                WHERE memory_entries_fts MATCH ? \
-                AND m.app_name = ? AND m.user_id = ? \
-                AND m.project_id IS NULL\
-            )",
-        )
-        .bind(&match_query)
-        .bind(app_name)
-        .bind(user_id)
-        .execute(&pool)
-        .await
-        .map_err(|e| adk_core::AdkError::memory(format!("delete failed: {e}")))?;
+        let (pool, app_name, user_id, query) =
+            (self.pool.clone(), app_name.to_string(), user_id.to_string(), query.to_string());
+        adk_core::run_on_own_task(async move {
+            let Some(match_query) = fts5_match_query(&query) else {
+                return Ok(0);
+            };
+            let result = sqlx::query(
+                "DELETE FROM memory_entries WHERE id IN (\
+                    SELECT m.id FROM memory_entries_fts f \
+                    JOIN memory_entries m ON m.id = f.rowid \
+                    WHERE memory_entries_fts MATCH ? \
+                    AND m.app_name = ? AND m.user_id = ? \
+                    AND m.project_id IS NULL\
+                )",
+            )
+            .bind(&match_query)
+            .bind(&app_name)
+            .bind(&user_id)
+            .execute(&pool)
+            .await
+            .map_err(|e| adk_core::AdkError::memory(format!("delete failed: {e}")))?;
 
-        Ok(result.rows_affected())
+            Ok(result.rows_affected())
+        })
+        .await
     }
 
     #[instrument(skip_all, fields(app_name = %app_name, user_id = %user_id))]
     async fn delete_memory(&self, app_name: &str, user_id: &str, memory_id: &str) -> Result<u64> {
-        let result = sqlx::query(
-            "DELETE FROM memory_entries WHERE app_name = ? AND user_id = ? AND memory_id = ?",
-        )
-        .bind(app_name)
-        .bind(user_id)
-        .bind(memory_id)
-        .execute(&self.pool)
+        let (pool, app_name, user_id, memory_id) =
+            (self.pool.clone(), app_name.to_string(), user_id.to_string(), memory_id.to_string());
+        adk_core::run_on_own_task(async move {
+            let result = sqlx::query(
+                "DELETE FROM memory_entries WHERE app_name = ? AND user_id = ? AND memory_id = ?",
+            )
+            .bind(&app_name)
+            .bind(&user_id)
+            .bind(&memory_id)
+            .execute(&pool)
+            .await
+            .map_err(|e| adk_core::AdkError::memory(format!("delete_memory failed: {e}")))?;
+            Ok(result.rows_affected())
+        })
         .await
-        .map_err(|e| adk_core::AdkError::memory(format!("delete_memory failed: {e}")))?;
-        Ok(result.rows_affected())
     }
 
     #[instrument(skip_all)]

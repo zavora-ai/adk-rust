@@ -147,48 +147,60 @@ impl SqliteShellPidRegistry {
 #[async_trait]
 impl ShellPidRegistry for SqliteShellPidRegistry {
     async fn register(&self, record: &ShellPidRecord) -> Result<()> {
-        sqlx::query(
-            "INSERT OR REPLACE INTO adk_harness_shell_pids \
-             (pid, started, owner_pid, owner_started) VALUES (?, ?, ?, ?)",
-        )
-        .bind(i64::from(record.pid))
-        .bind(&record.started)
-        .bind(i64::from(record.owner_pid))
-        .bind(&record.owner_started)
-        .execute(&self.pool)
+        let (pool, record) = (self.pool.clone(), record.clone());
+        adk_core::run_on_own_task(async move {
+            sqlx::query(
+                "INSERT OR REPLACE INTO adk_harness_shell_pids \
+                 (pid, started, owner_pid, owner_started) VALUES (?, ?, ?, ?)",
+            )
+            .bind(i64::from(record.pid))
+            .bind(&record.started)
+            .bind(i64::from(record.owner_pid))
+            .bind(&record.owner_started)
+            .execute(&pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            Ok(())
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        Ok(())
     }
 
     async fn remove(&self, record: &ShellPidRecord) -> Result<()> {
-        sqlx::query("DELETE FROM adk_harness_shell_pids WHERE pid = ? AND started = ?")
-            .bind(i64::from(record.pid))
-            .bind(&record.started)
-            .execute(&self.pool)
-            .await
-            .map_err(crate::fsutil::db_error)?;
-        Ok(())
+        let (pool, record) = (self.pool.clone(), record.clone());
+        adk_core::run_on_own_task(async move {
+            sqlx::query("DELETE FROM adk_harness_shell_pids WHERE pid = ? AND started = ?")
+                .bind(i64::from(record.pid))
+                .bind(&record.started)
+                .execute(&pool)
+                .await
+                .map_err(crate::fsutil::db_error)?;
+            Ok(())
+        })
+        .await
     }
 
     async fn list(&self) -> Result<Vec<ShellPidRecord>> {
-        let rows: Vec<(i64, String, i64, String)> = sqlx::query_as(
-            "SELECT pid, started, owner_pid, owner_started FROM adk_harness_shell_pids",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(crate::fsutil::db_error)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(pid, started, owner_pid, owner_started)| {
-                Some(ShellPidRecord {
-                    pid: u32::try_from(pid).ok()?,
-                    started,
-                    owner_pid: u32::try_from(owner_pid).ok()?,
-                    owner_started,
+        let pool = self.pool.clone();
+        adk_core::run_on_own_task(async move {
+            let rows: Vec<(i64, String, i64, String)> = sqlx::query_as(
+                "SELECT pid, started, owner_pid, owner_started FROM adk_harness_shell_pids",
+            )
+            .fetch_all(&pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|(pid, started, owner_pid, owner_started)| {
+                    Some(ShellPidRecord {
+                        pid: u32::try_from(pid).ok()?,
+                        started,
+                        owner_pid: u32::try_from(owner_pid).ok()?,
+                        owner_started,
+                    })
                 })
-            })
-            .collect())
+                .collect())
+        })
+        .await
     }
 }
 

@@ -437,84 +437,105 @@ impl SqliteStandingRuleStore {
 #[async_trait]
 impl StandingRuleStore for SqliteStandingRuleStore {
     async fn rules_for(&self, app: &str, user: &str, session: &str) -> Result<Vec<StandingRule>> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT id, rule FROM adk_harness_rules WHERE app_name = ? AND user_id = ? \
-             AND (session_id IS NULL OR session_id = ?) ORDER BY rowid",
-        )
-        .bind(app)
-        .bind(user)
-        .bind(session)
-        .fetch_all(&self.pool)
+        let (store, app, user, session) =
+            (self.clone(), app.to_string(), user.to_string(), session.to_string());
+        adk_core::run_on_own_task(async move {
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT id, rule FROM adk_harness_rules WHERE app_name = ? AND user_id = ? \
+                 AND (session_id IS NULL OR session_id = ?) ORDER BY rowid",
+            )
+            .bind(&app)
+            .bind(&user)
+            .bind(&session)
+            .fetch_all(&store.pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            Ok(store
+                .parse(&app, rows)?
+                .into_iter()
+                .filter(|rule| applies_to_session(rule, &app, &user, &session))
+                .collect())
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        Ok(self
-            .parse(app, rows)?
-            .into_iter()
-            .filter(|rule| applies_to_session(rule, app, user, session))
-            .collect())
     }
 
     async fn grant(&self, rule: StandingRule) -> Result<StandingRule> {
-        validate(&rule)?;
-        let text = serde_json::to_string(&rule)
-            .map_err(|error| crate::fsutil::serialize_error("standing rule", &error))?;
-        let text = self.encode(&[rule.scope.app_name(), &rule.id], text)?;
-        sqlx::query(
-            "INSERT INTO adk_harness_rules (app_name, id, user_id, session_id, rule) VALUES (?, ?, ?, ?, ?) \
-             ON CONFLICT (app_name, id) DO UPDATE SET user_id = excluded.user_id, \
-             session_id = excluded.session_id, rule = excluded.rule",
-        )
-        .bind(rule.scope.app_name())
-        .bind(&rule.id)
-        .bind(rule.scope.user_id())
-        .bind(rule.scope.session_id())
-        .bind(text)
-        .execute(&self.pool)
+        let store = self.clone();
+        adk_core::run_on_own_task(async move {
+            validate(&rule)?;
+            let text = serde_json::to_string(&rule)
+                .map_err(|error| crate::fsutil::serialize_error("standing rule", &error))?;
+            let text = store.encode(&[rule.scope.app_name(), &rule.id], text)?;
+            sqlx::query(
+                "INSERT INTO adk_harness_rules (app_name, id, user_id, session_id, rule) VALUES (?, ?, ?, ?, ?) \
+                 ON CONFLICT (app_name, id) DO UPDATE SET user_id = excluded.user_id, \
+                 session_id = excluded.session_id, rule = excluded.rule",
+            )
+            .bind(rule.scope.app_name())
+            .bind(&rule.id)
+            .bind(rule.scope.user_id())
+            .bind(rule.scope.session_id())
+            .bind(text)
+            .execute(&store.pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            Ok(rule)
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        Ok(rule)
     }
 
     async fn revoke(&self, app: &str, id: &str) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM adk_harness_rules WHERE app_name = ? AND id = ?")
-            .bind(app)
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(crate::fsutil::db_error)?;
-        Ok(result.rows_affected() > 0)
+        let (pool, app, id) = (self.pool.clone(), app.to_string(), id.to_string());
+        adk_core::run_on_own_task(async move {
+            let result = sqlx::query("DELETE FROM adk_harness_rules WHERE app_name = ? AND id = ?")
+                .bind(&app)
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .map_err(crate::fsutil::db_error)?;
+            Ok(result.rows_affected() > 0)
+        })
+        .await
     }
 
     async fn replace(&self, rule: StandingRule) -> Result<bool> {
-        validate(&rule)?;
-        let text = serde_json::to_string(&rule)
-            .map_err(|error| crate::fsutil::serialize_error("standing rule", &error))?;
-        let text = self.encode(&[rule.scope.app_name(), &rule.id], text)?;
-        let result = sqlx::query(
-            "UPDATE adk_harness_rules SET user_id = ?, session_id = ?, rule = ? \
-             WHERE app_name = ? AND id = ?",
-        )
-        .bind(rule.scope.user_id())
-        .bind(rule.scope.session_id())
-        .bind(text)
-        .bind(rule.scope.app_name())
-        .bind(&rule.id)
-        .execute(&self.pool)
+        let store = self.clone();
+        adk_core::run_on_own_task(async move {
+            validate(&rule)?;
+            let text = serde_json::to_string(&rule)
+                .map_err(|error| crate::fsutil::serialize_error("standing rule", &error))?;
+            let text = store.encode(&[rule.scope.app_name(), &rule.id], text)?;
+            let result = sqlx::query(
+                "UPDATE adk_harness_rules SET user_id = ?, session_id = ?, rule = ? \
+                 WHERE app_name = ? AND id = ?",
+            )
+            .bind(rule.scope.user_id())
+            .bind(rule.scope.session_id())
+            .bind(text)
+            .bind(rule.scope.app_name())
+            .bind(&rule.id)
+            .execute(&store.pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            Ok(result.rows_affected() > 0)
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        Ok(result.rows_affected() > 0)
     }
 
     async fn list(&self, app: &str, user: &str) -> Result<Vec<StandingRule>> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT id, rule FROM adk_harness_rules WHERE app_name = ? AND user_id = ? ORDER BY rowid",
-        )
-        .bind(app)
-        .bind(user)
-        .fetch_all(&self.pool)
+        let (store, app, user) = (self.clone(), app.to_string(), user.to_string());
+        adk_core::run_on_own_task(async move {
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT id, rule FROM adk_harness_rules WHERE app_name = ? AND user_id = ? ORDER BY rowid",
+            )
+            .bind(&app)
+            .bind(&user)
+            .fetch_all(&store.pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            store.parse(&app, rows)
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        self.parse(app, rows)
     }
 }
 
@@ -664,28 +685,32 @@ impl PostgresStandingRuleStore {
 
     /// Every rule of `user` in `app`, from the cache while the app's version is unchanged.
     async fn user_rules(&self, app: &str, user: &str) -> Result<std::sync::Arc<Vec<StandingRule>>> {
-        let version: Option<(i64,)> =
-            sqlx::query_as("SELECT version FROM adk_harness_rule_versions WHERE app_name = $1")
-                .bind(app)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(crate::fsutil::db_error)?;
-        let version = version.map_or(0, |(version,)| version);
-        let key = (app.to_string(), user.to_string());
-        if let Some(rules) = self.cache.get(&key, version).await {
-            return Ok(rules);
-        }
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT rule FROM adk_harness_rules WHERE app_name = $1 AND user_id = $2 ORDER BY seq",
-        )
-        .bind(app)
-        .bind(user)
-        .fetch_all(&self.pool)
+        let (store, app, user) = (self.clone(), app.to_string(), user.to_string());
+        adk_core::run_on_own_task(async move {
+            let version: Option<(i64,)> =
+                sqlx::query_as("SELECT version FROM adk_harness_rule_versions WHERE app_name = $1")
+                    .bind(&app)
+                    .fetch_optional(&store.pool)
+                    .await
+                    .map_err(crate::fsutil::db_error)?;
+            let version = version.map_or(0, |(version,)| version);
+            let key = (app.to_string(), user.to_string());
+            if let Some(rules) = store.cache.get(&key, version).await {
+                return Ok(rules);
+            }
+            let rows: Vec<(String,)> = sqlx::query_as(
+                "SELECT rule FROM adk_harness_rules WHERE app_name = $1 AND user_id = $2 ORDER BY seq",
+            )
+            .bind(&app)
+            .bind(&user)
+            .fetch_all(&store.pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            let rules = std::sync::Arc::new(parse_rule_texts(rows.into_iter().map(|(text,)| text)));
+            store.cache.put(key, version, rules.clone()).await;
+            Ok(rules)
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        let rules = std::sync::Arc::new(parse_rule_texts(rows.into_iter().map(|(text,)| text)));
-        self.cache.put(key, version, rules.clone()).await;
-        Ok(rules)
     }
 }
 
@@ -709,88 +734,101 @@ impl StandingRuleStore for PostgresStandingRuleStore {
     }
 
     async fn grant(&self, rule: StandingRule) -> Result<StandingRule> {
-        validate(&rule)?;
-        let text = serde_json::to_string(&rule)
-            .map_err(|error| crate::fsutil::serialize_error("standing rule", &error))?;
-        let app = rule.scope.app_name().to_string();
-        let mut tx = self.pool.begin().await.map_err(crate::fsutil::db_error)?;
-        sqlx::query(BUMP_RULE_VERSION)
+        let store = self.clone();
+        adk_core::run_on_own_task(async move {
+            validate(&rule)?;
+            let text = serde_json::to_string(&rule)
+                .map_err(|error| crate::fsutil::serialize_error("standing rule", &error))?;
+            let app = rule.scope.app_name().to_string();
+            let mut tx = store.pool.begin().await.map_err(crate::fsutil::db_error)?;
+            sqlx::query(BUMP_RULE_VERSION)
+                .bind(&app)
+                .execute(&mut *tx)
+                .await
+                .map_err(crate::fsutil::db_error)?;
+            sqlx::query(
+                "INSERT INTO adk_harness_rules (app_name, id, user_id, session_id, rule) \
+                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (app_name, id) DO UPDATE SET \
+                 user_id = excluded.user_id, session_id = excluded.session_id, rule = excluded.rule",
+            )
             .bind(&app)
+            .bind(&rule.id)
+            .bind(rule.scope.user_id())
+            .bind(rule.scope.session_id())
+            .bind(text)
             .execute(&mut *tx)
             .await
             .map_err(crate::fsutil::db_error)?;
-        sqlx::query(
-            "INSERT INTO adk_harness_rules (app_name, id, user_id, session_id, rule) \
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (app_name, id) DO UPDATE SET \
-             user_id = excluded.user_id, session_id = excluded.session_id, rule = excluded.rule",
-        )
-        .bind(&app)
-        .bind(&rule.id)
-        .bind(rule.scope.user_id())
-        .bind(rule.scope.session_id())
-        .bind(text)
-        .execute(&mut *tx)
+            tx.commit().await.map_err(crate::fsutil::db_error)?;
+            store.cache.forget(|(cached, _)| *cached == app).await;
+            Ok(rule)
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        tx.commit().await.map_err(crate::fsutil::db_error)?;
-        self.cache.forget(|(cached, _)| *cached == app).await;
-        Ok(rule)
     }
 
     async fn revoke(&self, app: &str, id: &str) -> Result<bool> {
-        let mut tx = self.pool.begin().await.map_err(crate::fsutil::db_error)?;
-        sqlx::query(BUMP_RULE_VERSION)
-            .bind(app)
-            .execute(&mut *tx)
-            .await
-            .map_err(crate::fsutil::db_error)?;
-        let deleted = sqlx::query("DELETE FROM adk_harness_rules WHERE app_name = $1 AND id = $2")
-            .bind(app)
-            .bind(id)
+        let (store, app, id) = (self.clone(), app.to_string(), id.to_string());
+        adk_core::run_on_own_task(async move {
+            let mut tx = store.pool.begin().await.map_err(crate::fsutil::db_error)?;
+            sqlx::query(BUMP_RULE_VERSION)
+                .bind(&app)
+                .execute(&mut *tx)
+                .await
+                .map_err(crate::fsutil::db_error)?;
+            let deleted =
+                sqlx::query("DELETE FROM adk_harness_rules WHERE app_name = $1 AND id = $2")
+                    .bind(&app)
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(crate::fsutil::db_error)?
+                    .rows_affected();
+            if deleted == 0 {
+                tx.rollback().await.map_err(crate::fsutil::db_error)?;
+                return Ok(false);
+            }
+            tx.commit().await.map_err(crate::fsutil::db_error)?;
+            store.cache.forget(|(cached, _)| cached == &app).await;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn replace(&self, rule: StandingRule) -> Result<bool> {
+        let store = self.clone();
+        adk_core::run_on_own_task(async move {
+            validate(&rule)?;
+            let text = serde_json::to_string(&rule)
+                .map_err(|error| crate::fsutil::serialize_error("standing rule", &error))?;
+            let app = rule.scope.app_name().to_string();
+            let mut tx = store.pool.begin().await.map_err(crate::fsutil::db_error)?;
+            sqlx::query(BUMP_RULE_VERSION)
+                .bind(&app)
+                .execute(&mut *tx)
+                .await
+                .map_err(crate::fsutil::db_error)?;
+            let updated = sqlx::query(
+                "UPDATE adk_harness_rules SET user_id = $1, session_id = $2, rule = $3 \
+                 WHERE app_name = $4 AND id = $5",
+            )
+            .bind(rule.scope.user_id())
+            .bind(rule.scope.session_id())
+            .bind(text)
+            .bind(&app)
+            .bind(&rule.id)
             .execute(&mut *tx)
             .await
             .map_err(crate::fsutil::db_error)?
             .rows_affected();
-        if deleted == 0 {
-            tx.rollback().await.map_err(crate::fsutil::db_error)?;
-            return Ok(false);
-        }
-        tx.commit().await.map_err(crate::fsutil::db_error)?;
-        self.cache.forget(|(cached, _)| cached == app).await;
-        Ok(true)
-    }
-
-    async fn replace(&self, rule: StandingRule) -> Result<bool> {
-        validate(&rule)?;
-        let text = serde_json::to_string(&rule)
-            .map_err(|error| crate::fsutil::serialize_error("standing rule", &error))?;
-        let app = rule.scope.app_name().to_string();
-        let mut tx = self.pool.begin().await.map_err(crate::fsutil::db_error)?;
-        sqlx::query(BUMP_RULE_VERSION)
-            .bind(&app)
-            .execute(&mut *tx)
-            .await
-            .map_err(crate::fsutil::db_error)?;
-        let updated = sqlx::query(
-            "UPDATE adk_harness_rules SET user_id = $1, session_id = $2, rule = $3 \
-             WHERE app_name = $4 AND id = $5",
-        )
-        .bind(rule.scope.user_id())
-        .bind(rule.scope.session_id())
-        .bind(text)
-        .bind(&app)
-        .bind(&rule.id)
-        .execute(&mut *tx)
+            if updated == 0 {
+                tx.rollback().await.map_err(crate::fsutil::db_error)?;
+                return Ok(false);
+            }
+            tx.commit().await.map_err(crate::fsutil::db_error)?;
+            store.cache.forget(|(cached, _)| *cached == app).await;
+            Ok(true)
+        })
         .await
-        .map_err(crate::fsutil::db_error)?
-        .rows_affected();
-        if updated == 0 {
-            tx.rollback().await.map_err(crate::fsutil::db_error)?;
-            return Ok(false);
-        }
-        tx.commit().await.map_err(crate::fsutil::db_error)?;
-        self.cache.forget(|(cached, _)| *cached == app).await;
-        Ok(true)
     }
 
     async fn list(&self, app: &str, user: &str) -> Result<Vec<StandingRule>> {

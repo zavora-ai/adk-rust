@@ -463,51 +463,54 @@ macro_rules! sql_charter_stores {
             ) -> $crate::error::Result<bool> {
                 use $crate::stores::charter_sql as sql;
                 $crate::charter::check_autonomy_apply(&record, &change)?;
-                let site = record.site.to_string();
-                let revision = i64::try_from(record.revision).unwrap_or(i64::MAX);
-                let json = serde_json::to_string(&record)?;
-                let mut tx = self
-                    .pool
-                    .begin()
-                    .await
-                    .map_err(|e| sql::db_error($backend, "begin an autonomy change", &e))?;
-                let moved = if revision == 1 {
-                    sqlx::query(sql::JOB_INSERT)
+                let pool = self.pool.clone();
+                adk_core::run_on_own_task(async move {
+                    let site = record.site.to_string();
+                    let revision = i64::try_from(record.revision).unwrap_or(i64::MAX);
+                    let json = serde_json::to_string(&record)?;
+                    let mut tx = pool
+                        .begin()
+                        .await
+                        .map_err(|e| sql::db_error($backend, "begin an autonomy change", &e))?;
+                    let moved = if revision == 1 {
+                        sqlx::query(sql::JOB_INSERT)
+                            .bind(&site)
+                            .bind(&record.job)
+                            .bind(revision)
+                            .bind(json)
+                            .execute(&mut *tx)
+                            .await
+                    } else {
+                        sqlx::query(sql::JOB_UPDATE)
+                            .bind(revision)
+                            .bind(json)
+                            .bind(&site)
+                            .bind(&record.job)
+                            .bind(revision - 1)
+                            .execute(&mut *tx)
+                            .await
+                    }
+                    .map_err(|e| sql::db_error($backend, "change a job's autonomy", &e))?;
+                    if moved.rows_affected() != 1 {
+                        return Ok(false);
+                    }
+                    let logged = sqlx::query(sql::JOB_HISTORY_INSERT)
                         .bind(&site)
                         .bind(&record.job)
                         .bind(revision)
-                        .bind(json)
+                        .bind(serde_json::to_string(&change)?)
                         .execute(&mut *tx)
                         .await
-                } else {
-                    sqlx::query(sql::JOB_UPDATE)
-                        .bind(revision)
-                        .bind(json)
-                        .bind(&site)
-                        .bind(&record.job)
-                        .bind(revision - 1)
-                        .execute(&mut *tx)
+                        .map_err(|e| sql::db_error($backend, "record an autonomy change", &e))?;
+                    if logged.rows_affected() != 1 {
+                        return Ok(false);
+                    }
+                    tx.commit()
                         .await
-                }
-                .map_err(|e| sql::db_error($backend, "change a job's autonomy", &e))?;
-                if moved.rows_affected() != 1 {
-                    return Ok(false);
-                }
-                let logged = sqlx::query(sql::JOB_HISTORY_INSERT)
-                    .bind(&site)
-                    .bind(&record.job)
-                    .bind(revision)
-                    .bind(serde_json::to_string(&change)?)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| sql::db_error($backend, "record an autonomy change", &e))?;
-                if logged.rows_affected() != 1 {
-                    return Ok(false);
-                }
-                tx.commit()
-                    .await
-                    .map_err(|e| sql::db_error($backend, "commit an autonomy change", &e))?;
-                Ok(true)
+                        .map_err(|e| sql::db_error($backend, "commit an autonomy change", &e))?;
+                    Ok(true)
+                })
+                .await
             }
 
             async fn history(
@@ -573,74 +576,78 @@ macro_rules! sql_charter_stores {
                 new_id: &str,
             ) -> $crate::error::Result<($crate::charter::SignalRecord, bool)> {
                 use $crate::stores::charter_sql as sql;
-                let json = serde_json::to_string(signal)?;
-                // A concurrent close or open moves the key; each pass either counts on the
-                // open record or opens one, and a lost race tries again.
-                for _ in 0..16 {
-                    let counted: Option<sql::SignalRow> = sqlx::query_as(sql::SIGNAL_INCREMENT)
-                        .bind(source)
-                        .bind(at.timestamp_micros())
-                        .bind(&json)
-                        .bind(key.partition.as_str())
-                        .bind(&key.kind)
-                        .bind(&key.topic)
-                        .fetch_optional(&self.pool)
-                        .await
-                        .map_err(|e| sql::db_error($backend, "count a signal", &e))?;
-                    if let Some(row) = counted {
-                        return Ok((sql::decode_signal($backend, row)?, false));
+                let (store, key, signal) = (self.clone(), key.clone(), signal.clone());
+                let (source, new_id) = (source.to_string(), new_id.to_string());
+                adk_core::run_on_own_task(async move {
+                    let json = serde_json::to_string(&signal)?;
+                    // A concurrent close or open moves the key; each pass either counts on the
+                    // open record or opens one, and a lost race tries again.
+                    for _ in 0..16 {
+                        let counted: Option<sql::SignalRow> = sqlx::query_as(sql::SIGNAL_INCREMENT)
+                            .bind(&source)
+                            .bind(at.timestamp_micros())
+                            .bind(&json)
+                            .bind(key.partition.as_str())
+                            .bind(&key.kind)
+                            .bind(&key.topic)
+                            .fetch_optional(&store.pool)
+                            .await
+                            .map_err(|e| sql::db_error($backend, "count a signal", &e))?;
+                        if let Some(row) = counted {
+                            return Ok((sql::decode_signal($backend, row)?, false));
+                        }
+                        let mut tx =
+                            store.pool.begin().await.map_err(|e| {
+                                sql::db_error($backend, "begin a signal record", &e)
+                            })?;
+                        let opened = sqlx::query(sql::SIGNAL_OPEN_INSERT)
+                            .bind(key.partition.as_str())
+                            .bind(&key.kind)
+                            .bind(&key.topic)
+                            .bind(&new_id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|e| sql::db_error($backend, "open a signal record", &e))?;
+                        if opened.rows_affected() != 1 {
+                            continue;
+                        }
+                        sqlx::query(sql::SIGNAL_INSERT)
+                            .bind(&new_id)
+                            .bind(key.partition.as_str())
+                            .bind(&key.kind)
+                            .bind(&key.topic)
+                            .bind(1_i64)
+                            .bind(&json)
+                            .bind(&source)
+                            .bind(at.timestamp_micros())
+                            .bind(at.timestamp_micros())
+                            .bind(1_i64)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|e| sql::db_error($backend, "write a signal record", &e))?;
+                        tx.commit()
+                            .await
+                            .map_err(|e| sql::db_error($backend, "commit a signal record", &e))?;
+                        let record = $crate::charter::SignalRecord {
+                            id: new_id,
+                            partition: key.partition,
+                            kind: key.kind,
+                            topic: key.topic,
+                            count: 1,
+                            signal,
+                            source,
+                            first_at: at,
+                            last_at: at,
+                            open: true,
+                        };
+                        return Ok((record, true));
                     }
-                    let mut tx = self
-                        .pool
-                        .begin()
-                        .await
-                        .map_err(|e| sql::db_error($backend, "begin a signal record", &e))?;
-                    let opened = sqlx::query(sql::SIGNAL_OPEN_INSERT)
-                        .bind(key.partition.as_str())
-                        .bind(&key.kind)
-                        .bind(&key.topic)
-                        .bind(new_id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| sql::db_error($backend, "open a signal record", &e))?;
-                    if opened.rows_affected() != 1 {
-                        continue;
-                    }
-                    sqlx::query(sql::SIGNAL_INSERT)
-                        .bind(new_id)
-                        .bind(key.partition.as_str())
-                        .bind(&key.kind)
-                        .bind(&key.topic)
-                        .bind(1_i64)
-                        .bind(&json)
-                        .bind(source)
-                        .bind(at.timestamp_micros())
-                        .bind(at.timestamp_micros())
-                        .bind(1_i64)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| sql::db_error($backend, "write a signal record", &e))?;
-                    tx.commit()
-                        .await
-                        .map_err(|e| sql::db_error($backend, "commit a signal record", &e))?;
-                    let record = $crate::charter::SignalRecord {
-                        id: new_id.to_string(),
-                        partition: key.partition.clone(),
-                        kind: key.kind.clone(),
-                        topic: key.topic.clone(),
-                        count: 1,
-                        signal: signal.clone(),
-                        source: source.to_string(),
-                        first_at: at,
-                        last_at: at,
-                        open: true,
-                    };
-                    return Ok((record, true));
-                }
-                Err($crate::error::KernelError::Store {
-                    backend: $backend,
-                    reason: "a signal's key kept changing under 16 attempts; try again".into(),
+                    Err($crate::error::KernelError::Store {
+                        backend: $backend,
+                        reason: "a signal's key kept changing under 16 attempts; try again".into(),
+                    })
                 })
+                .await
             }
 
             async fn get(
@@ -678,28 +685,32 @@ macro_rules! sql_charter_stores {
 
             async fn close(&self, id: &str) -> $crate::error::Result<bool> {
                 use $crate::stores::charter_sql as sql;
-                let mut tx = self
-                    .pool
-                    .begin()
-                    .await
-                    .map_err(|e| sql::db_error($backend, "begin a signal close", &e))?;
-                let closed = sqlx::query(sql::SIGNAL_CLOSE)
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| sql::db_error($backend, "close a signal record", &e))?;
-                if closed.rows_affected() != 1 {
-                    return Ok(false);
-                }
-                sqlx::query(sql::SIGNAL_OPEN_DELETE)
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| sql::db_error($backend, "close a signal key", &e))?;
-                tx.commit()
-                    .await
-                    .map_err(|e| sql::db_error($backend, "commit a signal close", &e))?;
-                Ok(true)
+                let (pool, id) = (self.pool.clone(), id.to_string());
+                adk_core::run_on_own_task(async move {
+                    let mut tx = pool
+                        .begin()
+                        .await
+                        .map_err(|e| sql::db_error($backend, "begin a signal close", &e))?;
+                    let closed =
+                        sqlx::query(sql::SIGNAL_CLOSE)
+                            .bind(&id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|e| sql::db_error($backend, "close a signal record", &e))?;
+                    if closed.rows_affected() != 1 {
+                        return Ok(false);
+                    }
+                    sqlx::query(sql::SIGNAL_OPEN_DELETE)
+                        .bind(&id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| sql::db_error($backend, "close a signal key", &e))?;
+                    tx.commit()
+                        .await
+                        .map_err(|e| sql::db_error($backend, "commit a signal close", &e))?;
+                    Ok(true)
+                })
+                .await
             }
 
             async fn hit(
@@ -708,20 +719,24 @@ macro_rules! sql_charter_stores {
                 window_start: chrono::DateTime<chrono::Utc>,
             ) -> $crate::error::Result<u64> {
                 use $crate::stores::charter_sql as sql;
-                let start = window_start.timestamp_micros();
-                let (count,): (i64,) = sqlx::query_as(sql::RATE_HIT)
-                    .bind(source)
-                    .bind(start)
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(|e| sql::db_error($backend, "count a signal source", &e))?;
-                sqlx::query(sql::RATE_PRUNE)
-                    .bind(source)
-                    .bind(start - $crate::charter::RATE_HORIZON_MICROS)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| sql::db_error($backend, "prune signal rate windows", &e))?;
-                Ok(u64::try_from(count).unwrap_or(0))
+                let (pool, source) = (self.pool.clone(), source.to_string());
+                adk_core::run_on_own_task(async move {
+                    let start = window_start.timestamp_micros();
+                    let (count,): (i64,) = sqlx::query_as(sql::RATE_HIT)
+                        .bind(&source)
+                        .bind(start)
+                        .fetch_one(&pool)
+                        .await
+                        .map_err(|e| sql::db_error($backend, "count a signal source", &e))?;
+                    sqlx::query(sql::RATE_PRUNE)
+                        .bind(&source)
+                        .bind(start - $crate::charter::RATE_HORIZON_MICROS)
+                        .execute(&pool)
+                        .await
+                        .map_err(|e| sql::db_error($backend, "prune signal rate windows", &e))?;
+                    Ok(u64::try_from(count).unwrap_or(0))
+                })
+                .await
             }
         }
     };

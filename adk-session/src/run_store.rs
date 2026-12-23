@@ -456,70 +456,74 @@ macro_rules! sql_run_store {
         impl DurableRunStore for $name {
             async fn enqueue(&self, run: NewRun) -> Result<Enqueued> {
                 run.validate()?;
-                // A concurrent enqueue of the same key wins the unique index; the next
-                // pass reads its run. A run pruned in between makes a further pass.
-                for _ in 0..3 {
-                    if let Some(key) = &run.idempotency_key
-                        && let Some(existing) = self.by_key(&run.queue, key).await?
-                    {
-                        return Ok(Enqueued::Existing(existing));
-                    }
-                    let (now, now_us) = now(&*self.clock);
-                    let mut tx = self.pool.begin_with($begin).await.map_err(failed)?;
-                    if let Some(blocking_run_id) =
-                        Self::apply_conflict_policy(&mut tx, &run, now_us).await?
-                    {
+                let store = self.clone();
+                adk_core::run_on_own_task(async move {
+                    // A concurrent enqueue of the same key wins the unique index; the next
+                    // pass reads its run. A run pruned in between makes a further pass.
+                    for _ in 0..3 {
+                        if let Some(key) = &run.idempotency_key
+                            && let Some(existing) = store.by_key(&run.queue, key).await?
+                        {
+                            return Ok(Enqueued::Existing(existing));
+                        }
+                        let (now, now_us) = now(&*store.clock);
+                        let mut tx = store.pool.begin_with($begin).await.map_err(failed)?;
+                        if let Some(blocking_run_id) =
+                            Self::apply_conflict_policy(&mut tx, &run, now_us).await?
+                        {
+                            tx.rollback().await.map_err(failed)?;
+                            return Ok(Enqueued::Rejected { blocking_run_id });
+                        }
+                        let record =
+                            RunRecord::queued(uuid::Uuid::new_v4().to_string(), run.clone(), now);
+                        let row = RunRow::new(&record)?;
+                        let inserted = sqlx::query(INSERT)
+                            .bind(&record.run_id)
+                            .bind(&record.queue)
+                            .bind(&record.app_name)
+                            .bind(&record.user_id)
+                            .bind(record.session_id.as_deref())
+                            .bind(&record.target)
+                            .bind(&row.input)
+                            .bind(record.idempotency_key.as_deref())
+                            .bind(record.concurrency_key.as_deref())
+                            .bind(&row.on_conflict)
+                            .bind(row.not_before_us)
+                            .bind(i64::from(record.max_attempts))
+                            .bind(row.principal.as_deref())
+                            .bind(&row.state)
+                            .bind(0_i64)
+                            .bind(None::<String>)
+                            .bind(0_i64)
+                            .bind(None::<i64>)
+                            .bind(None::<i64>)
+                            .bind(None::<String>)
+                            .bind(false)
+                            .bind(false)
+                            .bind(None::<String>)
+                            .bind(None::<String>)
+                            .bind(row.created_at_us)
+                            .bind(row.created_at_us)
+                            .bind(1_i64)
+                            .bind(record.authenticated)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(failed)?;
+                        if inserted.rows_affected() == 1 {
+                            tx.commit().await.map_err(failed)?;
+                            let mut record = record;
+                            record.not_before = record.not_before.map(|at| micros(at).0);
+                            return Ok(Enqueued::Created(record));
+                        }
                         tx.rollback().await.map_err(failed)?;
-                        return Ok(Enqueued::Rejected { blocking_run_id });
                     }
-                    let record =
-                        RunRecord::queued(uuid::Uuid::new_v4().to_string(), run.clone(), now);
-                    let row = RunRow::new(&record)?;
-                    let inserted = sqlx::query(INSERT)
-                        .bind(&record.run_id)
-                        .bind(&record.queue)
-                        .bind(&record.app_name)
-                        .bind(&record.user_id)
-                        .bind(record.session_id.as_deref())
-                        .bind(&record.target)
-                        .bind(&row.input)
-                        .bind(record.idempotency_key.as_deref())
-                        .bind(record.concurrency_key.as_deref())
-                        .bind(&row.on_conflict)
-                        .bind(row.not_before_us)
-                        .bind(i64::from(record.max_attempts))
-                        .bind(row.principal.as_deref())
-                        .bind(&row.state)
-                        .bind(0_i64)
-                        .bind(None::<String>)
-                        .bind(0_i64)
-                        .bind(None::<i64>)
-                        .bind(None::<i64>)
-                        .bind(None::<String>)
-                        .bind(false)
-                        .bind(false)
-                        .bind(None::<String>)
-                        .bind(None::<String>)
-                        .bind(row.created_at_us)
-                        .bind(row.created_at_us)
-                        .bind(1_i64)
-                        .bind(record.authenticated)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(failed)?;
-                    if inserted.rows_affected() == 1 {
-                        tx.commit().await.map_err(failed)?;
-                        let mut record = record;
-                        record.not_before = record.not_before.map(|at| micros(at).0);
-                        return Ok(Enqueued::Created(record));
-                    }
-                    tx.rollback().await.map_err(failed)?;
-                }
-                Err(storage_error(
-                    CODE,
-                    "the run holding this idempotency key was pruned while enqueueing three \
-                     times; retry the enqueue",
-                ))
+                    Err(storage_error(
+                        CODE,
+                        "the run holding this idempotency key was pruned while enqueueing three \
+                         times; retry the enqueue",
+                    ))
+                })
+                .await
             }
 
             async fn claim(

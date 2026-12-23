@@ -40,6 +40,7 @@ mod charter_scenarios;
 mod charter_store_postgres;
 mod charter_store_redis;
 mod charter_store_sqlite;
+mod charter_unpolled_writes;
 mod command_routes;
 mod consolidation_property_tests;
 mod control_store_postgres;
