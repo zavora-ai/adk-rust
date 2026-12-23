@@ -177,36 +177,47 @@ impl SqliteMemoryService {
         entries: Vec<MemoryEntry>,
     ) -> Result<()> {
         let now = Utc::now();
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| adk_core::AdkError::memory(format!("insert failed: {e}")))?;
-        for entry in entries {
-            let entry = crate::expiry::stamp(entry, self.default_ttl, now);
-            let content_json = serde_json::to_string(&entry.content)
-                .map_err(|e| adk_core::AdkError::memory(format!("serialization failed: {e}")))?;
-            sqlx::query(
-                "INSERT INTO memory_entries \
-                 (app_name, user_id, session_id, content, content_text, author, timestamp, \
-                  project_id, memory_id, expires_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(app_name)
-            .bind(user_id)
-            .bind(session_id)
-            .bind(&content_json)
-            .bind(crate::text::extract_text(&entry.content))
-            .bind(&entry.author)
-            .bind(entry.timestamp.to_rfc3339())
-            .bind(project_id)
-            .bind(&entry.id)
-            .bind(entry.expires_at.map(|at| at.timestamp_millis()))
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| adk_core::AdkError::memory(format!("insert failed: {e}")))?;
-        }
-        tx.commit().await.map_err(|e| adk_core::AdkError::memory(format!("insert failed: {e}")))
+        let (pool, app_name, user_id, session_id, project_id, default_ttl) = (
+            self.pool.clone(),
+            app_name.to_string(),
+            user_id.to_string(),
+            session_id.to_string(),
+            project_id.map(str::to_string),
+            self.default_ttl,
+        );
+        adk_core::run_on_own_task(async move {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| adk_core::AdkError::memory(format!("insert failed: {e}")))?;
+            for entry in entries {
+                let entry = crate::expiry::stamp(entry, default_ttl, now);
+                let content_json = serde_json::to_string(&entry.content).map_err(|e| {
+                    adk_core::AdkError::memory(format!("serialization failed: {e}"))
+                })?;
+                sqlx::query(
+                    "INSERT INTO memory_entries \
+                     (app_name, user_id, session_id, content, content_text, author, timestamp, \
+                      project_id, memory_id, expires_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&app_name)
+                .bind(&user_id)
+                .bind(&session_id)
+                .bind(&content_json)
+                .bind(crate::text::extract_text(&entry.content))
+                .bind(&entry.author)
+                .bind(entry.timestamp.to_rfc3339())
+                .bind(&project_id)
+                .bind(&entry.id)
+                .bind(entry.expires_at.map(|at| at.timestamp_millis()))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| adk_core::AdkError::memory(format!("insert failed: {e}")))?;
+            }
+            tx.commit().await.map_err(|e| adk_core::AdkError::memory(format!("insert failed: {e}")))
+        })
+        .await
     }
 
     /// The registry table used to track applied migration versions.

@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use adk_core::{
-    Clock, DEFAULT_RESERVATION_TTL, ReservationId, Result, SpendError, SpendKey, SpendLedger,
-    SpendLimits, SpendPeriod, SystemClock,
+    AdkError, Clock, DEFAULT_RESERVATION_TTL, ReservationId, Result, SpendError, SpendKey,
+    SpendLedger, SpendLimits, SpendPeriod, SystemClock, run_on_own_task,
 };
 use chrono::{DateTime, Utc};
 
@@ -30,6 +30,40 @@ const STATE_RELEASED: &str = "released";
 
 fn unavailable(error: impl std::fmt::Display) -> adk_core::AdkError {
     SpendError::Unavailable(error.to_string()).into()
+}
+
+/// A reservation on its way to its caller. It is released when the caller was dropped first:
+/// nobody else settles it, and it would count against its limits until it expired.
+struct Handover<L: SpendLedger + 'static> {
+    ledger: Option<L>,
+    id: ReservationId,
+}
+
+impl<L: SpendLedger + 'static> Handover<L> {
+    fn new(ledger: L, id: ReservationId) -> Self {
+        Self { ledger: Some(ledger), id }
+    }
+
+    fn take(mut self) -> ReservationId {
+        self.ledger = None;
+        self.id.clone()
+    }
+}
+
+impl<L: SpendLedger + 'static> Drop for Handover<L> {
+    fn drop(&mut self) {
+        // Without a runtime the reservation expires by its time to live.
+        if let Some(ledger) = self.ledger.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let id = self.id.clone();
+            runtime.spawn(async move {
+                if let Err(error) = ledger.release(id).await {
+                    tracing::warn!(error = %error, "failed to release a cancelled reservation");
+                }
+            });
+        }
+    }
 }
 
 fn stored_amount(amount_micro_usd: u64) -> Result<i64> {
@@ -146,7 +180,7 @@ WHERE state = 'committed' AND settled_at_us >= ?1 \
     /// # Ok(())
     /// # }
     /// ```
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     pub struct SqliteSpendLedger {
         pool: SqlitePool,
         limits: SpendLimits,
@@ -216,9 +250,12 @@ WHERE state = 'committed' AND settled_at_us >= ?1 \
         }
     }
 
-    #[async_trait::async_trait]
-    impl SpendLedger for SqliteSpendLedger {
-        async fn reserve(&self, key: &SpendKey, amount_micro_usd: u64) -> Result<ReservationId> {
+    impl SqliteSpendLedger {
+        async fn reserve_in_transaction(
+            &self,
+            key: &SpendKey,
+            amount_micro_usd: u64,
+        ) -> Result<ReservationId> {
             let amount = stored_amount(amount_micro_usd)?;
             // The write lock is taken before the limit check, so a concurrent reservation
             // waits for this one to commit instead of reading the same total.
@@ -259,6 +296,18 @@ WHERE state = 'committed' AND settled_at_us >= ?1 \
             .map_err(unavailable)?;
             tx.commit().await.map_err(unavailable)?;
             Ok(id)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SpendLedger for SqliteSpendLedger {
+        async fn reserve(&self, key: &SpendKey, amount_micro_usd: u64) -> Result<ReservationId> {
+            let (ledger, key) = (self.clone(), key.clone());
+            let handover = run_on_own_task(async move {
+                let id = ledger.reserve_in_transaction(&key, amount_micro_usd).await?;
+                Ok::<_, AdkError>(Handover::new(ledger, id))
+            });
+            Ok(handover.await?.take())
         }
 
         async fn commit(&self, id: ReservationId, actual_micro_usd: u64) -> Result<()> {
@@ -400,7 +449,7 @@ WHERE state = 'committed' AND settled_at_us >= $1 \
     /// # Ok(())
     /// # }
     /// ```
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     pub struct PostgresSpendLedger {
         pool: PgPool,
         limits: SpendLimits,
@@ -510,9 +559,12 @@ WHERE state = 'committed' AND settled_at_us >= $1 \
         tx.commit().await
     }
 
-    #[async_trait::async_trait]
-    impl SpendLedger for PostgresSpendLedger {
-        async fn reserve(&self, key: &SpendKey, amount_micro_usd: u64) -> Result<ReservationId> {
+    impl PostgresSpendLedger {
+        async fn reserve_in_transaction(
+            &self,
+            key: &SpendKey,
+            amount_micro_usd: u64,
+        ) -> Result<ReservationId> {
             let amount = stored_amount(amount_micro_usd)?;
             let mut tx = self.pool.begin().await.map_err(unavailable)?;
             // Every limit that covers this key shares its organization, so locking the
@@ -563,6 +615,18 @@ WHERE state = 'committed' AND settled_at_us >= $1 \
             .map_err(unavailable)?;
             tx.commit().await.map_err(unavailable)?;
             Ok(id)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SpendLedger for PostgresSpendLedger {
+        async fn reserve(&self, key: &SpendKey, amount_micro_usd: u64) -> Result<ReservationId> {
+            let (ledger, key) = (self.clone(), key.clone());
+            let handover = run_on_own_task(async move {
+                let id = ledger.reserve_in_transaction(&key, amount_micro_usd).await?;
+                Ok::<_, AdkError>(Handover::new(ledger, id))
+            });
+            Ok(handover.await?.take())
         }
 
         async fn commit(&self, id: ReservationId, actual_micro_usd: u64) -> Result<()> {

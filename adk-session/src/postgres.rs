@@ -576,48 +576,51 @@ impl SessionService for PostgresSessionService {
 
         let (app_delta, user_delta, session_state) = state_utils::extract_state_deltas(&req.state);
 
-        let mut tx = self
-            .pool
-            .begin()
+        let pool = self.pool.clone();
+        adk_core::run_on_own_task(async move {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| adk_core::AdkError::session(format!("transaction failed: {e}")))?;
+
+            apply_tier_deltas(&mut tx, &req.app_name, &req.user_id, &app_delta, &user_delta, now)
+                .await?;
+            let (app_state, user_state) = read_tiers(&mut tx, &req.app_name, &req.user_id).await?;
+
+            sqlx::query(
+                r#"INSERT INTO sessions (app_name, user_id, session_id, state, initial_state, created_at, updated_at)
+                   VALUES ($1, $2, $3, $4, $4, $5, $6)"#,
+            )
+            .bind(&req.app_name)
+            .bind(&req.user_id)
+            .bind(&session_id)
+            .bind(encode_state(&session_state)?)
+            .bind(now)
+            .bind(now)
+            .execute(&mut *tx)
             .await
-            .map_err(|e| adk_core::AdkError::session(format!("transaction failed: {e}")))?;
+            .map_err(|e| match e {
+                // The failed insert aborts the transaction, which rolls back the tier writes above.
+                sqlx::Error::Database(db) if db.is_unique_violation() => {
+                    session_already_exists(&req.app_name, &req.user_id, &session_id)
+                }
+                other => adk_core::AdkError::session(format!("insert failed: {other}")),
+            })?;
 
-        apply_tier_deltas(&mut tx, &req.app_name, &req.user_id, &app_delta, &user_delta, now)
-            .await?;
-        let (app_state, user_state) = read_tiers(&mut tx, &req.app_name, &req.user_id).await?;
+            tx.commit()
+                .await
+                .map_err(|e| adk_core::AdkError::session(format!("commit failed: {e}")))?;
 
-        sqlx::query(
-            r#"INSERT INTO sessions (app_name, user_id, session_id, state, initial_state, created_at, updated_at)
-               VALUES ($1, $2, $3, $4, $4, $5, $6)"#,
-        )
-        .bind(&req.app_name)
-        .bind(&req.user_id)
-        .bind(&session_id)
-        .bind(encode_state(&session_state)?)
-        .bind(now)
-        .bind(now)
-        .execute(&mut *tx)
+            Ok(Box::new(PostgresSession {
+                app_name: req.app_name,
+                user_id: req.user_id,
+                session_id,
+                state: state_utils::merge_states(&app_state, &user_state, &session_state),
+                events: Vec::new(),
+                updated_at: now,
+            }) as Box<dyn Session>)
+        })
         .await
-        .map_err(|e| match e {
-            // The failed insert aborts the transaction, which rolls back the tier writes above.
-            sqlx::Error::Database(db) if db.is_unique_violation() => {
-                session_already_exists(&req.app_name, &req.user_id, &session_id)
-            }
-            other => adk_core::AdkError::session(format!("insert failed: {other}")),
-        })?;
-
-        tx.commit()
-            .await
-            .map_err(|e| adk_core::AdkError::session(format!("commit failed: {e}")))?;
-
-        Ok(Box::new(PostgresSession {
-            app_name: req.app_name,
-            user_id: req.user_id,
-            session_id,
-            state: state_utils::merge_states(&app_state, &user_state, &session_state),
-            events: Vec::new(),
-            updated_at: now,
-        }))
     }
 
     #[instrument(skip_all, fields(app_name = %req.app_name, user_id = %req.user_id, session_id = %req.session_id))]
@@ -743,37 +746,40 @@ impl SessionService for PostgresSessionService {
         validate_session_id(session_id)?;
         event.actions.state_delta.retain(|k, _| !k.starts_with(KEY_PREFIX_TEMP));
 
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| adk_core::AdkError::session(format!("transaction failed: {e}")))?;
-
-        let session_rows =
-            sqlx::query("SELECT app_name, user_id FROM sessions WHERE session_id = $1")
-                .bind(session_id)
-                .fetch_all(&mut *tx)
+        let (pool, session_id) = (self.pool.clone(), session_id.to_string());
+        adk_core::run_on_own_task(async move {
+            let mut tx = pool
+                .begin()
                 .await
-                .map_err(|e| adk_core::AdkError::session(format!("query failed: {e}")))?;
+                .map_err(|e| adk_core::AdkError::session(format!("transaction failed: {e}")))?;
 
-        if session_rows.is_empty() {
-            return Err(session_id_not_found(session_id));
-        }
-        if session_rows.len() > 1 {
-            return Err(ambiguous_session_id(session_id));
-        }
+            let session_rows =
+                sqlx::query("SELECT app_name, user_id FROM sessions WHERE session_id = $1")
+                    .bind(&session_id)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(|e| adk_core::AdkError::session(format!("query failed: {e}")))?;
 
-        let row = &session_rows[0];
-        let app_name: String = row.get("app_name");
-        let user_id: String = row.get("user_id");
+            if session_rows.is_empty() {
+                return Err(session_id_not_found(&session_id));
+            }
+            if session_rows.len() > 1 {
+                return Err(ambiguous_session_id(&session_id));
+            }
 
-        apply_event(&mut tx, &app_name, &user_id, session_id, &event).await?;
+            let row = &session_rows[0];
+            let app_name: String = row.get("app_name");
+            let user_id: String = row.get("user_id");
 
-        tx.commit()
-            .await
-            .map_err(|e| adk_core::AdkError::session(format!("commit failed: {e}")))?;
+            apply_event(&mut tx, &app_name, &user_id, &session_id, &event).await?;
 
-        Ok(())
+            tx.commit()
+                .await
+                .map_err(|e| adk_core::AdkError::session(format!("commit failed: {e}")))?;
+
+            Ok(())
+        })
+        .await
     }
 
     #[instrument(skip_all, fields(
@@ -785,26 +791,29 @@ impl SessionService for PostgresSessionService {
         let mut event = req.event;
         event.actions.state_delta.retain(|k, _| !k.starts_with(KEY_PREFIX_TEMP));
 
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| adk_core::AdkError::session(format!("transaction failed: {e}")))?;
+        let pool = self.pool.clone();
+        adk_core::run_on_own_task(async move {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| adk_core::AdkError::session(format!("transaction failed: {e}")))?;
 
-        apply_event(
-            &mut tx,
-            req.identity.app_name.as_ref(),
-            req.identity.user_id.as_ref(),
-            req.identity.session_id.as_ref(),
-            &event,
-        )
-        .await?;
+            apply_event(
+                &mut tx,
+                req.identity.app_name.as_ref(),
+                req.identity.user_id.as_ref(),
+                req.identity.session_id.as_ref(),
+                &event,
+            )
+            .await?;
 
-        tx.commit()
-            .await
-            .map_err(|e| adk_core::AdkError::session(format!("commit failed: {e}")))?;
+            tx.commit()
+                .await
+                .map_err(|e| adk_core::AdkError::session(format!("commit failed: {e}")))?;
 
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     #[instrument(skip_all, fields(app_name = %app_name, user_id = %user_id))]

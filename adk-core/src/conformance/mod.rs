@@ -83,6 +83,8 @@ pub mod consent_store;
 pub mod decision_model;
 pub mod governance_state_store;
 pub mod lease_store;
+#[doc(hidden)]
+pub mod paused_caller;
 pub mod queue_source;
 pub mod run_store;
 pub mod schedule_store;

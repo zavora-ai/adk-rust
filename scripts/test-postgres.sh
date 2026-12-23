@@ -53,6 +53,7 @@ suite "adk-session" -p adk-session --features sqlite,postgres \
     --test spend_ledger_postgres \
     --test session_contract_postgres \
     --test sqlx_migration_inputs_postgres \
+    --test unpolled_writes \
     --test upgrade_from_sqlx_0_8 \
     --test approval_session_upgrade \
     --test approval_session_property_tests

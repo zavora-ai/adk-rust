@@ -525,51 +525,54 @@ impl SessionService for SqliteSessionService {
 
         let (app_delta, user_delta, session_state) = state_utils::extract_state_deltas(&req.state);
 
-        let mut tx = self
-            .pool
-            .begin_with(BEGIN_WRITE)
+        let pool = self.pool.clone();
+        adk_core::run_on_own_task(async move {
+            let mut tx = pool
+                .begin_with(BEGIN_WRITE)
+                .await
+                .map_err(|e| adk_core::AdkError::session(format!("transaction failed: {e}")))?;
+
+            let (app_state, user_state) =
+                apply_tier_deltas(&mut tx, &req.app_name, &req.user_id, app_delta, user_delta, now)
+                    .await?;
+
+            let encoded = encode_state(&session_state)?;
+            // A conflicting insert fails the transaction, which rolls back the tier writes above.
+            sqlx::query(
+                "INSERT INTO sessions \
+                 (app_name, user_id, session_id, state, initial_state, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&req.app_name)
+            .bind(&req.user_id)
+            .bind(&session_id)
+            .bind(&encoded)
+            .bind(&encoded)
+            .bind(now.to_rfc3339())
+            .bind(now.to_rfc3339())
+            .execute(&mut *tx)
             .await
-            .map_err(|e| adk_core::AdkError::session(format!("transaction failed: {e}")))?;
+            .map_err(|e| match e {
+                sqlx::Error::Database(db) if db.is_unique_violation() => {
+                    session_already_exists(&req.app_name, &req.user_id, &session_id)
+                }
+                other => adk_core::AdkError::session(format!("insert failed: {other}")),
+            })?;
 
-        let (app_state, user_state) =
-            apply_tier_deltas(&mut tx, &req.app_name, &req.user_id, app_delta, user_delta, now)
-                .await?;
+            tx.commit()
+                .await
+                .map_err(|e| adk_core::AdkError::session(format!("commit failed: {e}")))?;
 
-        let encoded = encode_state(&session_state)?;
-        // A conflicting insert fails the transaction, which rolls back the tier writes above.
-        sqlx::query(
-            "INSERT INTO sessions \
-             (app_name, user_id, session_id, state, initial_state, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&req.app_name)
-        .bind(&req.user_id)
-        .bind(&session_id)
-        .bind(&encoded)
-        .bind(&encoded)
-        .bind(now.to_rfc3339())
-        .bind(now.to_rfc3339())
-        .execute(&mut *tx)
+            Ok(Box::new(DatabaseSession {
+                app_name: req.app_name,
+                user_id: req.user_id,
+                session_id,
+                state: state_utils::merge_states(&app_state, &user_state, &session_state),
+                events: Vec::new(),
+                updated_at: now,
+            }) as Box<dyn Session>)
+        })
         .await
-        .map_err(|e| match e {
-            sqlx::Error::Database(db) if db.is_unique_violation() => {
-                session_already_exists(&req.app_name, &req.user_id, &session_id)
-            }
-            other => adk_core::AdkError::session(format!("insert failed: {other}")),
-        })?;
-
-        tx.commit()
-            .await
-            .map_err(|e| adk_core::AdkError::session(format!("commit failed: {e}")))?;
-
-        Ok(Box::new(DatabaseSession {
-            app_name: req.app_name,
-            user_id: req.user_id,
-            session_id,
-            state: state_utils::merge_states(&app_state, &user_state, &session_state),
-            events: Vec::new(),
-            updated_at: now,
-        }))
     }
 
     async fn get(&self, req: GetRequest) -> Result<Box<dyn Session>> {
@@ -759,63 +762,69 @@ impl SessionService for SqliteSessionService {
         validate_session_id(session_id)?;
         event.actions.state_delta.retain(|k, _| !k.starts_with(KEY_PREFIX_TEMP));
 
-        let mut tx = self
-            .pool
-            .begin_with(BEGIN_WRITE)
-            .await
-            .map_err(|e| adk_core::AdkError::session(format!("transaction failed: {}", e)))?;
-
-        let session_rows =
-            sqlx::query("SELECT app_name, user_id FROM sessions WHERE session_id = ?")
-                .bind(session_id)
-                .fetch_all(&mut *tx)
+        let (pool, session_id) = (self.pool.clone(), session_id.to_string());
+        adk_core::run_on_own_task(async move {
+            let mut tx = pool
+                .begin_with(BEGIN_WRITE)
                 .await
-                .map_err(|e| adk_core::AdkError::session(format!("query failed: {}", e)))?;
+                .map_err(|e| adk_core::AdkError::session(format!("transaction failed: {}", e)))?;
 
-        if session_rows.is_empty() {
-            return Err(session_id_not_found(session_id));
-        }
-        if session_rows.len() > 1 {
-            return Err(ambiguous_session_id(session_id));
-        }
+            let session_rows =
+                sqlx::query("SELECT app_name, user_id FROM sessions WHERE session_id = ?")
+                    .bind(&session_id)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(|e| adk_core::AdkError::session(format!("query failed: {}", e)))?;
 
-        let row = &session_rows[0];
-        let app_name: String = row.get("app_name");
-        let user_id: String = row.get("user_id");
+            if session_rows.is_empty() {
+                return Err(session_id_not_found(&session_id));
+            }
+            if session_rows.len() > 1 {
+                return Err(ambiguous_session_id(&session_id));
+            }
 
-        apply_event(&mut tx, &app_name, &user_id, session_id, &event).await?;
+            let row = &session_rows[0];
+            let app_name: String = row.get("app_name");
+            let user_id: String = row.get("user_id");
 
-        tx.commit()
-            .await
-            .map_err(|e| adk_core::AdkError::session(format!("commit failed: {}", e)))?;
+            apply_event(&mut tx, &app_name, &user_id, &session_id, &event).await?;
 
-        Ok(())
+            tx.commit()
+                .await
+                .map_err(|e| adk_core::AdkError::session(format!("commit failed: {}", e)))?;
+
+            Ok(())
+        })
+        .await
     }
 
     async fn append_event_for_identity(&self, req: AppendEventRequest) -> Result<()> {
         let mut event = req.event;
         event.actions.state_delta.retain(|k, _| !k.starts_with(KEY_PREFIX_TEMP));
 
-        let mut tx = self
-            .pool
-            .begin_with(BEGIN_WRITE)
-            .await
-            .map_err(|e| adk_core::AdkError::session(format!("transaction failed: {}", e)))?;
+        let pool = self.pool.clone();
+        adk_core::run_on_own_task(async move {
+            let mut tx = pool
+                .begin_with(BEGIN_WRITE)
+                .await
+                .map_err(|e| adk_core::AdkError::session(format!("transaction failed: {}", e)))?;
 
-        apply_event(
-            &mut tx,
-            req.identity.app_name.as_ref(),
-            req.identity.user_id.as_ref(),
-            req.identity.session_id.as_ref(),
-            &event,
-        )
-        .await?;
+            apply_event(
+                &mut tx,
+                req.identity.app_name.as_ref(),
+                req.identity.user_id.as_ref(),
+                req.identity.session_id.as_ref(),
+                &event,
+            )
+            .await?;
 
-        tx.commit()
-            .await
-            .map_err(|e| adk_core::AdkError::session(format!("commit failed: {}", e)))?;
+            tx.commit()
+                .await
+                .map_err(|e| adk_core::AdkError::session(format!("commit failed: {}", e)))?;
 
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     async fn history(&self, identity: &AdkIdentity) -> Result<SessionHistory> {
@@ -890,120 +899,125 @@ impl SqliteSessionService {
     /// and plans the rewrite, then deletes the removed rows, updates the replaced ones in
     /// place, and writes the rebuilt session state.
     async fn rewrite(&self, req: RewriteHistoryRequest) -> Result<HistoryOutcome> {
-        let identity = &req.identity;
-        let (app_name, user_id, session_id) =
-            (identity.app_name.as_ref(), identity.user_id.as_ref(), identity.session_id.as_ref());
-        let mut tx = self
-            .pool
-            .begin_with(BEGIN_WRITE)
-            .await
-            .map_err(|e| adk_core::AdkError::session(format!("transaction failed: {e}")))?;
+        let pool = self.pool.clone();
+        adk_core::run_on_own_task(async move {
+            let identity = &req.identity;
+            let (app_name, user_id, session_id) = (
+                identity.app_name.as_ref(),
+                identity.user_id.as_ref(),
+                identity.session_id.as_ref(),
+            );
+            let mut tx = pool
+                .begin_with(BEGIN_WRITE)
+                .await
+                .map_err(|e| adk_core::AdkError::session(format!("transaction failed: {e}")))?;
 
-        let (history, seqs) = load_history(&mut tx, identity).await?;
-        let rewritten = history.rewrite(identity, &req.rewrite, req.expected_version.as_deref())?;
-        let change = &rewritten.change;
+            let (history, seqs) = load_history(&mut tx, identity).await?;
+            let rewritten =
+                history.rewrite(identity, &req.rewrite, req.expected_version.as_deref())?;
+            let change = &rewritten.change;
 
-        if change.operation == HistoryOperation::Rewind {
-            // Read order is (timestamp, rowid), so the kept events are those up to the last
-            // kept row; every later row goes, including rows that no longer decode.
-            let keep = rewritten.events.len();
-            match keep.checked_sub(1).map(|last| (&history.events[last], seqs[last])) {
-                Some((last, seq)) => sqlx::query(
-                    "DELETE FROM events WHERE app_name = ? AND user_id = ? AND session_id = ? \
-                     AND (timestamp > ? OR (timestamp = ? AND rowid > ?))",
-                )
-                .bind(app_name)
-                .bind(user_id)
-                .bind(session_id)
-                .bind(last.timestamp.to_rfc3339())
-                .bind(last.timestamp.to_rfc3339())
-                .bind(seq),
-                None => sqlx::query(
-                    "DELETE FROM events WHERE app_name = ? AND user_id = ? AND session_id = ?",
-                )
-                .bind(app_name)
-                .bind(user_id)
-                .bind(session_id),
+            if change.operation == HistoryOperation::Rewind {
+                // Read order is (timestamp, rowid), so the kept events are those up to the last
+                // kept row; every later row goes, including rows that no longer decode.
+                let keep = rewritten.events.len();
+                match keep.checked_sub(1).map(|last| (&history.events[last], seqs[last])) {
+                    Some((last, seq)) => sqlx::query(
+                        "DELETE FROM events WHERE app_name = ? AND user_id = ? AND session_id = ? \
+                         AND (timestamp > ? OR (timestamp = ? AND rowid > ?))",
+                    )
+                    .bind(app_name)
+                    .bind(user_id)
+                    .bind(session_id)
+                    .bind(last.timestamp.to_rfc3339())
+                    .bind(last.timestamp.to_rfc3339())
+                    .bind(seq),
+                    None => sqlx::query(
+                        "DELETE FROM events WHERE app_name = ? AND user_id = ? AND session_id = ?",
+                    )
+                    .bind(app_name)
+                    .bind(user_id)
+                    .bind(session_id),
+                }
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| adk_core::AdkError::session(format!("delete events failed: {e}")))?;
+            } else {
+                for event_id in &change.removed {
+                    sqlx::query(
+                        "DELETE FROM events \
+                         WHERE app_name = ? AND user_id = ? AND session_id = ? AND id = ?",
+                    )
+                    .bind(app_name)
+                    .bind(user_id)
+                    .bind(session_id)
+                    .bind(event_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        adk_core::AdkError::session(format!("delete event failed: {e}"))
+                    })?;
+                }
+                for event in rewritten.events.iter().filter(|e| change.replaced.contains(&e.id)) {
+                    sqlx::query(
+                        "UPDATE events SET invocation_id = ?, branch = ?, author = ?, \
+                         llm_response = ?, actions = ?, long_running_tool_ids = ? \
+                         WHERE app_name = ? AND user_id = ? AND session_id = ? AND id = ?",
+                    )
+                    .bind(&event.invocation_id)
+                    .bind(&event.branch)
+                    .bind(&event.author)
+                    .bind(serde_json::to_string(&event.llm_response).map_err(|e| {
+                        adk_core::AdkError::session(format!("serialize failed: {e}"))
+                    })?)
+                    .bind(serde_json::to_string(&event.actions).map_err(|e| {
+                        adk_core::AdkError::session(format!("serialize failed: {e}"))
+                    })?)
+                    .bind(serde_json::to_string(&event.long_running_tool_ids).map_err(|e| {
+                        adk_core::AdkError::session(format!("serialize failed: {e}"))
+                    })?)
+                    .bind(app_name)
+                    .bind(user_id)
+                    .bind(session_id)
+                    .bind(&event.id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        adk_core::AdkError::session(format!("update event failed: {e}"))
+                    })?;
+                }
             }
+
+            let now = Utc::now();
+            sqlx::query(
+                "UPDATE sessions SET state = ?, updated_at = ? \
+                 WHERE app_name = ? AND user_id = ? AND session_id = ?",
+            )
+            .bind(encode_state(&rewritten.state)?)
+            .bind(now.to_rfc3339())
+            .bind(app_name)
+            .bind(user_id)
+            .bind(session_id)
             .execute(&mut *tx)
             .await
-            .map_err(|e| adk_core::AdkError::session(format!("delete events failed: {e}")))?;
-        } else {
-            for event_id in &change.removed {
-                sqlx::query(
-                    "DELETE FROM events \
-                     WHERE app_name = ? AND user_id = ? AND session_id = ? AND id = ?",
-                )
-                .bind(app_name)
-                .bind(user_id)
-                .bind(session_id)
-                .bind(event_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| adk_core::AdkError::session(format!("delete event failed: {e}")))?;
-            }
-            for event in rewritten.events.iter().filter(|e| change.replaced.contains(&e.id)) {
-                sqlx::query(
-                    "UPDATE events SET invocation_id = ?, branch = ?, author = ?, \
-                     llm_response = ?, actions = ?, long_running_tool_ids = ? \
-                     WHERE app_name = ? AND user_id = ? AND session_id = ? AND id = ?",
-                )
-                .bind(&event.invocation_id)
-                .bind(&event.branch)
-                .bind(&event.author)
-                .bind(
-                    serde_json::to_string(&event.llm_response).map_err(|e| {
-                        adk_core::AdkError::session(format!("serialize failed: {e}"))
-                    })?,
-                )
-                .bind(
-                    serde_json::to_string(&event.actions).map_err(|e| {
-                        adk_core::AdkError::session(format!("serialize failed: {e}"))
-                    })?,
-                )
-                .bind(
-                    serde_json::to_string(&event.long_running_tool_ids).map_err(|e| {
-                        adk_core::AdkError::session(format!("serialize failed: {e}"))
-                    })?,
-                )
-                .bind(app_name)
-                .bind(user_id)
-                .bind(session_id)
-                .bind(&event.id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| adk_core::AdkError::session(format!("update event failed: {e}")))?;
-            }
-        }
+            .map_err(|e| adk_core::AdkError::session(format!("update failed: {e}")))?;
+            let (app_state, user_state) = read_tiers(&mut tx, app_name, user_id).await?;
 
-        let now = Utc::now();
-        sqlx::query(
-            "UPDATE sessions SET state = ?, updated_at = ? \
-             WHERE app_name = ? AND user_id = ? AND session_id = ?",
-        )
-        .bind(encode_state(&rewritten.state)?)
-        .bind(now.to_rfc3339())
-        .bind(app_name)
-        .bind(user_id)
-        .bind(session_id)
-        .execute(&mut *tx)
+            tx.commit()
+                .await
+                .map_err(|e| adk_core::AdkError::session(format!("commit failed: {e}")))?;
+
+            let session = Box::new(DatabaseSession {
+                app_name: app_name.to_string(),
+                user_id: user_id.to_string(),
+                session_id: session_id.to_string(),
+                state: state_utils::merge_states(&app_state, &user_state, &rewritten.state),
+                events: rewritten.events,
+                updated_at: now,
+            });
+            Ok(HistoryOutcome::new(session, rewritten.change))
+        })
         .await
-        .map_err(|e| adk_core::AdkError::session(format!("update failed: {e}")))?;
-        let (app_state, user_state) = read_tiers(&mut tx, app_name, user_id).await?;
-
-        tx.commit()
-            .await
-            .map_err(|e| adk_core::AdkError::session(format!("commit failed: {e}")))?;
-
-        let session = Box::new(DatabaseSession {
-            app_name: app_name.to_string(),
-            user_id: user_id.to_string(),
-            session_id: session_id.to_string(),
-            state: state_utils::merge_states(&app_state, &user_state, &rewritten.state),
-            events: rewritten.events,
-            updated_at: now,
-        });
-        Ok(HistoryOutcome::new(session, rewritten.change))
     }
 }
 

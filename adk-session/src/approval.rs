@@ -407,26 +407,31 @@ macro_rules! sql_approval_store {
                 fingerprint: &str,
                 approval: ToolApproval,
             ) -> Result<()> {
-                let failed = |e: sqlx::Error| store_error(format!("approval store write failed: {e}"));
-                let mut tx = self.pool.begin().await.map_err(failed)?;
-                sqlx::query(CLEAR_PENDING)
-                    .bind(&scope.app_name)
-                    .bind(&scope.user_id)
-                    .bind(&scope.session_id)
-                    .bind(fingerprint)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(failed)?;
-                sqlx::query(RECORD_DECISION)
-                    .bind(&scope.app_name)
-                    .bind(&scope.user_id)
-                    .bind(&scope.session_id)
-                    .bind(fingerprint)
-                    .bind(to_json(&approval)?)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(failed)?;
-                tx.commit().await.map_err(failed)
+                let (pool, scope, fingerprint) =
+                    (self.pool.clone(), scope.clone(), fingerprint.to_string());
+                adk_core::run_on_own_task(async move {
+                    let failed = |e: sqlx::Error| store_error(format!("approval store write failed: {e}"));
+                    let mut tx = pool.begin().await.map_err(failed)?;
+                    sqlx::query(CLEAR_PENDING)
+                        .bind(&scope.app_name)
+                        .bind(&scope.user_id)
+                        .bind(&scope.session_id)
+                        .bind(&fingerprint)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(failed)?;
+                    sqlx::query(RECORD_DECISION)
+                        .bind(&scope.app_name)
+                        .bind(&scope.user_id)
+                        .bind(&scope.session_id)
+                        .bind(&fingerprint)
+                        .bind(to_json(&approval)?)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(failed)?;
+                    tx.commit().await.map_err(failed)
+                })
+                .await
             }
 
             async fn take_decision(
