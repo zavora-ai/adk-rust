@@ -75,7 +75,8 @@ pub use external::{
 pub use formatter::{ComparisonResult, format_comparison, format_result};
 pub use instrumented_llm::{DeterministicConfig, InstrumentedLlm, LlmCallRecord};
 pub use long_history::{
-    LongHistoryBench, LongHistoryConfig, LongHistoryMode, LongHistoryReport, run_long_history,
+    LongHistoryBench, LongHistoryConfig, LongHistoryMetering, LongHistoryMode, LongHistoryReport,
+    run_long_history, run_metered_long_history,
 };
 pub use metrics::{
     BenchmarkResult, ConcurrencyLevel, DurationStats, MemoryMetrics, MetricCollector, RunMetadata,

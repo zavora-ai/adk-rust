@@ -521,11 +521,60 @@ fn sqlite_row(row: &sqlx::sqlite::SqliteRow) -> Result<Checkpoint> {
     })
 }
 
+/// How long a connection waits for a lock another one holds before a statement fails.
+#[cfg(feature = "sqlite")]
+const SQLITE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[cfg(feature = "sqlite")]
 impl SqliteCheckpointer {
-    /// Create a new SQLite checkpointer
+    /// Opens the database at `database_url` with a connection pool and applies the schema.
+    ///
+    /// A file database is switched to write-ahead-log mode (`journal_mode = WAL`), as
+    /// `adk_session::SqliteSessionService` does: a checkpoint appends to `<file>-wal` instead of
+    /// rewriting a rollback journal, and readers never block the writer. The mode persists in
+    /// the file. Every connection keeps `synchronous = FULL`, so a saved checkpoint survives
+    /// power loss, and waits up to 30 seconds for a lock. A file that cannot be switched — read
+    /// only, or held in rollback mode by another process — keeps its mode, and a warning is
+    /// logged. An in-memory database has no log.
+    ///
+    /// To choose these settings yourself, build the pool and use
+    /// [`from_pool`](Self::from_pool).
+    ///
+    /// A database opened with `mode=ro` can be read once a writer has applied the schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns `GraphError::CheckpointError` when the URL is invalid, or the database cannot be
+    /// opened or its schema applied.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use adk_graph::checkpoint::SqliteCheckpointer;
+    ///
+    /// # async fn example() -> adk_graph::Result<()> {
+    /// let checkpointer = SqliteCheckpointer::new("sqlite:checkpoints.db?mode=rwc").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub async fn new(database_url: &str) -> Result<Self> {
-        let pool = sqlx::SqlitePool::connect(database_url).await.map_err(sqlite_error)?;
+        let options = database_url
+            .parse::<sqlx::sqlite::SqliteConnectOptions>()
+            .map_err(sqlite_error)?
+            .busy_timeout(SQLITE_BUSY_TIMEOUT)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Full);
+        let pool = sqlx::SqlitePool::connect_with(options).await.map_err(sqlite_error)?;
+        // Not a connect option: a file another process holds in rollback mode would fail every
+        // new connection instead of keeping its mode.
+        match sqlx::query_scalar::<_, String>("PRAGMA journal_mode = WAL").fetch_one(&pool).await {
+            Ok(mode) if !matches!(mode.to_ascii_lowercase().as_str(), "wal" | "memory") => {
+                tracing::warn!(journal.mode = %mode, "sqlite checkpointer stays out of WAL mode");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, "sqlite checkpointer keeps its journal mode");
+            }
+        }
         Self::from_pool(pool).await
     }
 
@@ -536,8 +585,9 @@ impl SqliteCheckpointer {
     /// it is given, so the caller's own queries see its rows.
     ///
     /// The schema is applied to the pool's database on every call, so adopting an
-    /// already-initialized database is safe. A database written before checkpoints
-    /// carried versions has its rows numbered in creation order.
+    /// already-initialized database is safe, and writes nothing to it. A database written
+    /// before checkpoints carried versions has its rows numbered in creation order. The pool
+    /// keeps its own journal mode; [`new`](Self::new) lists the settings it uses.
     ///
     /// `SqlitePool` comes from `sqlx`, so a caller has to depend on a
     /// semver-compatible `sqlx` to construct one:
@@ -591,22 +641,30 @@ impl SqliteCheckpointer {
             }
         }
 
-        // Rows written before versions existed are numbered in creation order.
-        sqlx::query(
-            r#"
-            UPDATE graph_checkpoints SET version = (
-                SELECT COUNT(*) FROM graph_checkpoints AS earlier
-                WHERE earlier.thread_id = graph_checkpoints.thread_id
-                  AND (earlier.created_at < graph_checkpoints.created_at
-                       OR (earlier.created_at = graph_checkpoints.created_at
-                           AND earlier.id <= graph_checkpoints.id))
+        // Rows written before versions existed are numbered in creation order. An UPDATE takes
+        // the write lock even when it matches nothing, which a read-only database refuses.
+        let unnumbered: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM graph_checkpoints WHERE version = 0)")
+                .fetch_one(&pool)
+                .await
+                .map_err(sqlite_error)?;
+        if unnumbered {
+            sqlx::query(
+                r#"
+                UPDATE graph_checkpoints SET version = (
+                    SELECT COUNT(*) FROM graph_checkpoints AS earlier
+                    WHERE earlier.thread_id = graph_checkpoints.thread_id
+                      AND (earlier.created_at < graph_checkpoints.created_at
+                           OR (earlier.created_at = graph_checkpoints.created_at
+                               AND earlier.id <= graph_checkpoints.id))
+                )
+                WHERE version = 0
+                "#,
             )
-            WHERE version = 0
-            "#,
-        )
-        .execute(&pool)
-        .await
-        .map_err(sqlite_error)?;
+            .execute(&pool)
+            .await
+            .map_err(sqlite_error)?;
+        }
 
         for statement in [
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_checkpoints_thread_version \

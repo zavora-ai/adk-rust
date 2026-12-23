@@ -63,7 +63,8 @@ pub struct TurnKey {
     pub scope: String,
     /// The turn's name within its scope.
     pub turn: String,
-    /// The digest of the turn's input ([`DecisionTurn::input_digest`](crate::DecisionTurn::input_digest)).
+    /// The digest of the turn's input ([`DecisionTurn::input_digest`](crate::DecisionTurn::input_digest)),
+    /// in the versioned [format](crate::receipt#input-digest) that keeps stored entries valid.
     pub input_digest: String,
 }
 

@@ -17,6 +17,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde_json::Value;
 
 use crate::{
     AdkError, Content, ErrorCategory, ErrorComponent, Event, GenerateContentConfig,
@@ -660,14 +661,14 @@ fn estimate_part_chars(part: &Part) -> usize {
     match part {
         Part::Text { text } => text.len(),
         Part::Thinking { thinking, .. } => thinking.len(),
-        Part::FunctionCall { name, args, .. } => name.len() + json_len(args),
+        Part::FunctionCall { name, args, .. } => name.len() + json_value_len(args),
         Part::FunctionResponse { function_response, .. } => {
-            function_response.name.len() + json_len(&function_response.response)
+            function_response.name.len() + json_value_len(&function_response.response)
         }
         // Binary/file data and server tool calls contribute minimally to text token count
         Part::InlineData { .. } | Part::FileData { .. } => 0,
-        Part::ServerToolCall { server_tool_call } => json_len(server_tool_call),
-        Part::ServerToolResponse { server_tool_response } => json_len(server_tool_response),
+        Part::ServerToolCall { server_tool_call } => json_value_len(server_tool_call),
+        Part::ServerToolResponse { server_tool_response } => json_value_len(server_tool_response),
         Part::EmbeddedResource { resource } => json_len(resource),
     }
 }
@@ -687,6 +688,63 @@ fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
     }
     let mut count = Count(0);
     serde_json::to_writer(&mut count, value).map_or(0, |()| count.0)
+}
+
+/// [`json_len`] of a JSON value, by adding lengths up instead of serializing it.
+///
+/// A run estimates its whole history before every model call: the entries can be rewritten
+/// between two calls — by a history processor, or when a held call is decided — so a count kept
+/// from the call before could be wrong, and this makes counting them all cheap instead.
+fn json_value_len(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(flag) => 5 - usize::from(*flag),
+        Value::Number(number) => match number.as_u64() {
+            Some(integer) => decimal_digits(integer),
+            None => match number.as_i64() {
+                Some(integer) if integer < 0 => 1 + decimal_digits(integer.unsigned_abs()),
+                _ => json_len(number),
+            },
+        },
+        Value::String(text) => json_string_len(text),
+        // The brackets, and a comma between two items.
+        Value::Array(items) => {
+            2 + items.len().saturating_sub(1) + items.iter().map(json_value_len).sum::<usize>()
+        }
+        Value::Object(members) => {
+            2 + members.len().saturating_sub(1)
+                + members
+                    .iter()
+                    .map(|(key, value)| json_string_len(key) + 1 + json_value_len(value))
+                    .sum::<usize>()
+        }
+    }
+}
+
+fn decimal_digits(integer: u64) -> usize {
+    integer.checked_ilog10().map_or(1, |power| power as usize + 1)
+}
+
+/// The length of `text` as a JSON string: its quotes, its bytes, one more for each character
+/// with a two-character escape, and five more for each written as `\u00xx`.
+fn json_string_len(text: &str) -> usize {
+    // No chunk can overflow its `u8` sum, which keeps the loop in vector registers.
+    const CHUNK: usize = 32;
+    let extra: usize = text
+        .as_bytes()
+        .chunks(CHUNK)
+        .map(|chunk| {
+            let extra: u8 = chunk
+                .iter()
+                .map(|&byte| {
+                    let short = matches!(byte, b'"' | b'\\' | 0x08 | b'\t' | b'\n' | 0x0c | b'\r');
+                    u8::from(short) + 5 * u8::from((byte < 0x20) & !short)
+                })
+                .sum();
+            usize::from(extra)
+        })
+        .sum();
+    2 + text.len() + extra
 }
 
 /// A one-line rendering of `part` for a summarizer prompt; `None` for thinking and for
@@ -763,6 +821,48 @@ pub fn render_part_for_summary(part: &Part) -> Option<String> {
 mod tests {
     use super::*;
     use crate::{Content, FunctionResponseData};
+    use proptest::prelude::*;
+
+    fn json_value() -> impl Strategy<Value = Value> {
+        let text = || {
+            prop_oneof![
+                "[a-z ]{0,80}",
+                proptest::collection::vec(any::<char>(), 0..40).prop_map(String::from_iter),
+                // Escapes of both lengths, across a scanned chunk's end.
+                proptest::collection::vec(
+                    prop::sample::select(vec!['"', '\\', '\n', '\u{1}', '\u{7f}', 'é']),
+                    0..70
+                )
+                .prop_map(String::from_iter),
+            ]
+        };
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::from),
+            any::<i64>().prop_map(Value::from),
+            any::<u64>().prop_map(Value::from),
+            (-1_000_i64..1_000).prop_map(Value::from),
+            any::<f64>().prop_map(Value::from),
+            text().prop_map(Value::from),
+        ];
+        leaf.prop_recursive(3, 32, 5, move |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..5).prop_map(Value::from),
+                proptest::collection::vec((text(), inner), 0..5)
+                    .prop_map(|members| Value::Object(members.into_iter().collect())),
+            ]
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(500))]
+
+        /// A compaction decision rests on the estimate, so it must count what serializing did.
+        #[test]
+        fn a_json_length_equals_the_serialized_one(value in json_value()) {
+            prop_assert_eq!(json_value_len(&value), serde_json::to_string(&value).unwrap().len());
+        }
+    }
 
     #[test]
     fn the_default_is_on_at_a_fraction_of_the_window() {

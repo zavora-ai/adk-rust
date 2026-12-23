@@ -671,7 +671,7 @@ impl ModelApprover {
     /// let request = approver.decision_request(&review);
     /// assert_eq!(request.questions[0].name, "verdict");
     /// let fingerprint = ThresholdKey::question_fingerprint(&request.questions[0]);
-    /// assert!(fingerprint.starts_with("sha256:"));
+    /// assert!(fingerprint.starts_with(adk_core::Receipt::DIGEST_PREFIX));
     /// ```
     pub fn decision_request(&self, review: &ToolReview) -> DecisionRequest {
         let levels = [

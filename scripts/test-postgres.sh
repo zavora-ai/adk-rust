@@ -46,6 +46,7 @@ elif ! psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -qc 'CREATE EXTENSION IF NOT EXIS
 fi
 
 suite "adk-session" -p adk-session --features sqlite,postgres \
+    --lib \
     --test postgres_state_tests \
     --test postgres_migrate_lock_tests \
     --test store_conformance_postgres \
