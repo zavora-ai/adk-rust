@@ -43,6 +43,8 @@ rand = { version = "0.9", optional = true }
 base64 = { version = "0.22", optional = true }
 
 [dev-dependencies]
+# The signed audit log over the SQL audit stores.
+adk-auth = { path = "../adk-auth", features = ["signed-audit"] }
 adk-core = { path = "../adk-core", features = ["conformance"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 axum = "0.8"

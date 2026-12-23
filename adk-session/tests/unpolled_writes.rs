@@ -21,7 +21,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use adk_core::audit_log::{AuditAppend, AuditCheckpoint, AuditHash, AuditLogEntry, AuditLogStore};
+use adk_auth::signed_audit::{AuditExport, AuditLog, AuditSigner, Ed25519Signer, NoteVerifier};
+use adk_core::audit_log::{
+    AuditAppend, AuditCheckpoint, AuditHash, AuditLogEntry, AuditLogStore, AuditRecordDraft,
+    AuditRecordKind,
+};
 use adk_core::conformance::paused_caller::{dropped_at_each_pause, holds_nobody_up};
 use adk_core::identity::{AdkIdentity, AppName, SessionId, UserId};
 use adk_core::principal::SubjectRef;
@@ -566,6 +570,59 @@ macro_rules! stores {
     }};
 }
 
+fn record(action: &str) -> AuditRecordDraft {
+    AuditRecordDraft::new(AuditRecordKind::ToolCall, action)
+}
+
+/// A signed log over `stores` that holds one record, and the key that verifies it.
+async fn signed_log(stores: &Stores) -> (Arc<AuditLog>, NoteVerifier) {
+    let signer = Arc::new(Ed25519Signer::generate("audit.example.com").unwrap());
+    let key = signer.verifier_key().parse().unwrap();
+    let log = AuditLog::builder(stores.audit.clone(), unique("log"), signer).open().await.unwrap();
+    log.append(record("first")).await.unwrap();
+    (Arc::new(log), key)
+}
+
+/// Drops an append that waits for a lock, starts the next one, and frees the lock with `release`.
+///
+/// The store finishes the dropped append without its caller, before the next one or after it. The
+/// log goes on either way, and its chain has no gap and no record twice.
+async fn appends_after_a_dropped_one(
+    (log, key): (Arc<AuditLog>, NoteVerifier),
+    release: impl Future<Output = Result<(), sqlx::Error>>,
+) {
+    let dropped = log.append(record("dropped"));
+    let dropped = tokio::time::timeout(Duration::from_millis(50), dropped).await;
+    assert!(dropped.is_err(), "the append waits for the lock");
+    let next = {
+        let log = log.clone();
+        tokio::spawn(async move { log.append(record("next")).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    release.await.unwrap();
+    next.await.unwrap().unwrap();
+    let last = log.append(record("last")).await.unwrap();
+    log.checkpoint().await.unwrap();
+
+    let entries = log.store().read(log.log_id(), 0..last.seq + 1).await.unwrap();
+    let actions: Vec<String> = entries
+        .into_iter()
+        .map(|entry| {
+            let record: serde_json::Value = serde_json::from_str(&entry.record.unwrap()).unwrap();
+            record["action"].as_str().unwrap().to_string()
+        })
+        .collect();
+    let expected: &[&str] = match last.seq {
+        2 => &["first", "next", "last"],
+        _ => &["first", "dropped", "next", "last"],
+    };
+    assert_eq!(actions, expected);
+    let export = AuditExport::from_store(log.store().as_ref(), log.log_id()).await.unwrap();
+    let report = export.verify(&[key]);
+    assert!(report.is_valid(), "{report}");
+    assert_eq!(report.verified_size, last.seq + 1);
+}
+
 #[cfg(feature = "sqlite")]
 mod sqlite {
     use super::*;
@@ -601,6 +658,20 @@ mod sqlite {
 
     every_store!(open);
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_audit_append_does_not_block_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = stores_in(&dir, 10, SpendKey::org(unique("limited"))).await;
+        let options = SqliteConnectOptions::new().filename(dir.path().join("stores.db"));
+        let other = SqlitePoolOptions::new().connect_with(options).await.unwrap();
+        // SQLite does not say which of the two waiting appends goes first.
+        for _ in 0..10 {
+            let log = signed_log(&stores).await;
+            let lock = other.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            appends_after_a_dropped_one(log, lock.rollback()).await;
+        }
+    }
+
     mod one_connection {
         use super::*;
 
@@ -620,11 +691,14 @@ mod postgres {
 
     use sqlx::postgres::PgPoolOptions;
 
+    fn url() -> String {
+        std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://postgres@localhost:5432/postgres".to_string())
+    }
+
     async fn connect(connections: u32, limited: SpendKey) -> Stores {
-        let url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgres://postgres@localhost:5432/postgres".to_string());
         let pool = PgPoolOptions::new().max_connections(connections);
-        stores! { pool.connect(&url).await.unwrap(), limited;
+        stores! { pool.connect(&url()).await.unwrap(), limited;
             PostgresSpendLedger,
             sessions: PostgresSessionService,
             budgets: PostgresBudgetLedger,
@@ -647,6 +721,20 @@ mod postgres {
         #[ignore = "requires a PostgreSQL server at DATABASE_URL"]
         open
     );
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires a PostgreSQL server at DATABASE_URL"]
+    async fn a_dropped_audit_append_does_not_block_the_log() {
+        let log = signed_log(&connect(4, SpendKey::org(unique("limited"))).await).await;
+        let other = PgPoolOptions::new().connect(&url()).await.unwrap();
+        let mut lock = other.begin().await.unwrap();
+        sqlx::query("SELECT size FROM adk_audit_logs WHERE log_id = $1 FOR UPDATE")
+            .bind(log.0.log_id())
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        appends_after_a_dropped_one(log, lock.rollback()).await;
+    }
 
     mod one_connection {
         use super::*;

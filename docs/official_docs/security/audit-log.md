@@ -308,6 +308,11 @@ compare-and-swap on the log size, so a second writer on one `log_id` gets
 different root is refused with `audit_log.checkpoint_conflict`. Every backend passes
 `audit_log_store_conformance_tests!` (see [Durable Stores](durable-stores.md)).
 
+An append whose caller is dropped, as when a run is cancelled, may still be written. The next
+append of the same `AuditLog` reads the log's position again, and tries up to eight times when the
+dropped one takes that position first. When the next append is written first instead, the dropped
+record is lost; the action it announced does not go ahead.
+
 ## Verifying
 
 Export a log and verify it with the keys you trust:

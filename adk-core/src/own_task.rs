@@ -17,20 +17,29 @@ use tracing::Instrument as _;
 /// `work` also finishes when the returned future is dropped, so a cancelled run leaves its write
 /// complete. It runs in the caller's tracing span and without the caller's task-local values.
 ///
+/// Outside a Tokio runtime `work` runs in the caller.
+///
 /// # Panics
 ///
-/// Panics with the payload of `work` when `work` panics, and outside a Tokio runtime.
+/// Panics with the payload of `work` when `work` panics, and with a message when the runtime
+/// stops before `work` ends. The last one reaches only a caller that the shutdown does not
+/// drop, such as one that blocks a thread, and lets that shutdown end.
 pub async fn run_on_own_task<F>(work: F) -> F::Output
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    match tokio::spawn(work.in_current_span()).await {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return work.await;
+    };
+    match runtime.spawn(work.in_current_span()).await {
         Ok(output) => output,
         Err(error) => match error.try_into_panic() {
             Ok(payload) => std::panic::resume_unwind(payload),
-            // Only a runtime that shuts down cancels the task, and it drops this future next.
-            Err(_) => std::future::pending().await,
+            Err(_) => panic!(
+                "the Tokio runtime stopped before a database operation ended, so its outcome is \
+                 unknown; wait for running work before you drop the runtime"
+            ),
         },
     }
 }
@@ -62,6 +71,11 @@ mod tests {
     }
 
     #[test]
+    fn work_outside_a_runtime_runs_in_its_caller() {
+        assert_eq!(futures::executor::block_on(run_on_own_task(async { 7 })), 7);
+    }
+
+    #[test]
     fn work_a_shutdown_stops_is_never_reported_as_done() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let (started, begun) = std::sync::mpsc::channel();
@@ -77,6 +91,26 @@ mod tests {
         begun.recv().unwrap();
         drop(runtime);
         assert!(reported.recv().is_err());
+    }
+
+    #[test]
+    fn a_shutdown_does_not_wait_for_a_caller_that_blocks_a_thread() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        let (started, begun) = std::sync::mpsc::channel();
+        runtime.spawn_blocking(move || {
+            handle.block_on(run_on_own_task(async move {
+                started.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }));
+        });
+        begun.recv().unwrap();
+        let (stopped, stop) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(runtime);
+            stopped.send(()).unwrap();
+        });
+        stop.recv_timeout(Duration::from_secs(10)).expect("the shutdown waits for the caller");
     }
 
     #[tokio::test]

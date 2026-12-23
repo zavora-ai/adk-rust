@@ -118,6 +118,21 @@ mod conformance {
     }
 }
 
+#[tokio::test]
+#[ignore = "needs DATABASE_URL; CI's postgres job runs it"]
+async fn writes_hold_nobody_up() {
+    let options = Scratch::new().options().await;
+    let pool =
+        PgPoolOptions::new().max_connections(1).connect_with(options).await.expect("connect");
+    let (signals, autonomy) =
+        (PostgresSignalStore::new(pool.clone()), PostgresAutonomyStore::new(pool.clone()));
+    signals.migrate().await.expect("migrate");
+    crate::charter_unpolled_writes::writes_hold_nobody_up(&signals, &autonomy, || async {
+        pool.begin().await.unwrap().rollback().await.unwrap();
+    })
+    .await;
+}
+
 /// Replicas starting together migrate one at a time: every migration succeeds and the
 /// registry records the step once.
 #[tokio::test]

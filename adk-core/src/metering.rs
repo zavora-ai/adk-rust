@@ -399,7 +399,8 @@ impl ModelSpendHold {
     /// vendor, so a caller can reserve later calls of the same model under it.
     pub async fn settle(mut self) -> Option<String> {
         let state = self.inner.take()?;
-        state.settle().await
+        // One task: a caller dropped between the ledger calls would lose the cost.
+        crate::run_on_own_task(state.settle()).await
     }
 }
 
@@ -1594,6 +1595,68 @@ mod tests {
         Arc::new(InMemorySpendLedger::new(
             SpendLimits::new().limit(SpendKey::org("acme").per(SpendPeriod::Day), micro_usd),
         ))
+    }
+
+    /// A ledger that suspends in each write, as one over a database does.
+    #[derive(Debug)]
+    struct Suspending(Arc<InMemorySpendLedger>);
+
+    #[async_trait::async_trait]
+    impl SpendLedger for Suspending {
+        async fn reserve(&self, key: &SpendKey, amount: u64) -> Result<ReservationId> {
+            tokio::task::yield_now().await;
+            self.0.reserve(key, amount).await
+        }
+
+        async fn commit(&self, id: ReservationId, amount: u64) -> Result<()> {
+            tokio::task::yield_now().await;
+            self.0.commit(id, amount).await
+        }
+
+        async fn release(&self, id: ReservationId) -> Result<()> {
+            tokio::task::yield_now().await;
+            self.0.release(id).await
+        }
+
+        async fn spent(&self, key: &SpendKey, period: SpendPeriod) -> Result<u64> {
+            self.0.spent(key, period).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_settlement_records_its_cost_and_frees_its_hold() {
+        let org = SpendKey::org("acme");
+        for pauses in 1..4 {
+            let ledger = capped(100);
+            let mut hold = ModelSpendHold::reserve(
+                Arc::new(Suspending(ledger.clone())),
+                org.clone().with_vendor("reserved"),
+                80,
+            )
+            .await
+            .unwrap();
+            // The provider reports itself, so the settlement moves the hold in three writes.
+            hold.observe(&LlmResponse {
+                provider: Some("reported".into()),
+                usage_metadata: Some(crate::UsageMetadata {
+                    cost: Some(0.00003),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let mut settle = Box::pin(hold.settle());
+            for _ in 0..pauses {
+                if futures::poll!(&mut settle).is_ready() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            drop(settle);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let spent = ledger.spent(&org, SpendPeriod::Day).await.unwrap();
+            assert_eq!(spent, 30, "dropped after suspension {pauses}");
+            ledger.reserve(&org, 70).await.expect("the settled hold no longer counts");
+        }
     }
 
     #[tokio::test]

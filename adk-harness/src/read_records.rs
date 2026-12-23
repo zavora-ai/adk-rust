@@ -182,29 +182,24 @@ impl SqliteReadRecords {
     }
 
     async fn store(&self, scope: &ReadScope, records: &[(String, String)]) -> Result<()> {
-        let (store, scope, records) = (self.clone(), scope.clone(), records.to_vec());
-        adk_core::run_on_own_task(async move {
-            let text = serde_json::to_string(&records)
-                .map_err(|error| crate::fsutil::serialize_error("read records", &error))?;
-            let text =
-                store.encode(&[&scope.app, &scope.user, &scope.session, &scope.agent], text)?;
-            sqlx::query(
-                "INSERT INTO adk_harness_read_records \
-                 (app_name, user_id, session_id, agent_name, records) VALUES (?, ?, ?, ?, ?) \
-                 ON CONFLICT (app_name, user_id, session_id, agent_name) \
-                 DO UPDATE SET records = excluded.records",
-            )
-            .bind(&scope.app)
-            .bind(&scope.user)
-            .bind(&scope.session)
-            .bind(&scope.agent)
-            .bind(text)
-            .execute(&store.pool)
-            .await
-            .map_err(crate::fsutil::db_error)?;
-            Ok(())
-        })
+        let text = serde_json::to_string(records)
+            .map_err(|error| crate::fsutil::serialize_error("read records", &error))?;
+        let text = self.encode(&[&scope.app, &scope.user, &scope.session, &scope.agent], text)?;
+        sqlx::query(
+            "INSERT INTO adk_harness_read_records \
+             (app_name, user_id, session_id, agent_name, records) VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (app_name, user_id, session_id, agent_name) \
+             DO UPDATE SET records = excluded.records",
+        )
+        .bind(&scope.app)
+        .bind(&scope.user)
+        .bind(&scope.session)
+        .bind(&scope.agent)
+        .bind(text)
+        .execute(&self.pool)
         .await
+        .map_err(crate::fsutil::db_error)?;
+        Ok(())
     }
 }
 
@@ -212,14 +207,20 @@ impl SqliteReadRecords {
 #[async_trait]
 impl ReadLedger for SqliteReadRecords {
     async fn record(&self, scope: &ReadScope, path: &str, sha256: &str) -> Result<()> {
-        let _guard = self.lock.lock().await;
-        let mut records = self.load(scope).await?;
-        records.retain(|(recorded, _)| recorded != path);
-        records.push((path.to_string(), sha256.to_string()));
-        if records.len() > SQLITE_PATHS_PER_SCOPE {
-            records.drain(..records.len() - SQLITE_PATHS_PER_SCOPE);
-        }
-        self.store(scope, &records).await
+        let (store, scope) = (self.clone(), scope.clone());
+        let (path, sha256) = (path.to_string(), sha256.to_string());
+        // One task, so the next change of the row waits for one whose caller is gone.
+        adk_core::run_on_own_task(async move {
+            let _guard = store.lock.lock().await;
+            let mut records = store.load(&scope).await?;
+            records.retain(|(recorded, _)| *recorded != path);
+            records.push((path, sha256));
+            if records.len() > SQLITE_PATHS_PER_SCOPE {
+                records.drain(..records.len() - SQLITE_PATHS_PER_SCOPE);
+            }
+            store.store(&scope, &records).await
+        })
+        .await
     }
 
     async fn digest(&self, scope: &ReadScope, path: &str) -> Result<Option<String>> {
@@ -228,14 +229,18 @@ impl ReadLedger for SqliteReadRecords {
     }
 
     async fn forget(&self, scope: &ReadScope, path: &str) -> Result<()> {
-        let _guard = self.lock.lock().await;
-        let mut records = self.load(scope).await?;
-        let before = records.len();
-        records.retain(|(recorded, _)| recorded != path);
-        if records.len() == before {
-            return Ok(());
-        }
-        self.store(scope, &records).await
+        let (store, scope, path) = (self.clone(), scope.clone(), path.to_string());
+        adk_core::run_on_own_task(async move {
+            let _guard = store.lock.lock().await;
+            let mut records = store.load(&scope).await?;
+            let before = records.len();
+            records.retain(|(recorded, _)| *recorded != path);
+            if records.len() == before {
+                return Ok(());
+            }
+            store.store(&scope, &records).await
+        })
+        .await
     }
 }
 

@@ -352,9 +352,13 @@ async fn a_second_writer_on_one_log_id_is_refused() {
 }
 
 /// A store whose first append writes the batch and then never returns.
+#[derive(Default)]
 struct StallsAfterFirstAppend {
     inner: InMemoryAuditLogStore,
     stalled: std::sync::atomic::AtomicBool,
+    /// Writes the first batch as late as the second append instead.
+    lands_late: bool,
+    late: std::sync::Mutex<Option<adk_core::audit_log::AuditAppend>>,
 }
 
 #[async_trait::async_trait]
@@ -363,8 +367,17 @@ impl AuditLogStore for StallsAfterFirstAppend {
         &self,
         batch: adk_core::audit_log::AuditAppend,
     ) -> adk_core::Result<std::ops::Range<u64>> {
+        let first = !self.stalled.swap(true, std::sync::atomic::Ordering::SeqCst);
+        if first && self.lands_late {
+            *self.late.lock().unwrap() = Some(batch);
+            return std::future::pending().await;
+        }
+        let late = self.late.lock().unwrap().take();
+        if let Some(late) = late {
+            self.inner.append(late).await?;
+        }
         let range = self.inner.append(batch).await?;
-        if !self.stalled.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if first {
             std::future::pending::<()>().await;
         }
         Ok(range)
@@ -423,10 +436,7 @@ impl AuditLogStore for StallsAfterFirstAppend {
 
 #[tokio::test]
 async fn an_append_dropped_after_the_store_wrote_it_does_not_block_the_next() {
-    let store: Arc<dyn AuditLogStore> = Arc::new(StallsAfterFirstAppend {
-        inner: InMemoryAuditLogStore::new(),
-        stalled: std::sync::atomic::AtomicBool::new(false),
-    });
+    let store: Arc<dyn AuditLogStore> = Arc::new(StallsAfterFirstAppend::default());
     let key = signer("audit.example.com", 1);
     let clock = clock();
     let log = open(store.clone(), key.clone(), &clock).await;
@@ -444,6 +454,25 @@ async fn an_append_dropped_after_the_store_wrote_it_does_not_block_the_next() {
         AuditExport::from_store(store.as_ref(), LOG_ID).await.unwrap().verify(&[trusted(&key)]);
     assert!(report.is_valid(), "{report}");
     assert_eq!(report.verified_size, 2);
+}
+
+#[tokio::test]
+async fn an_append_dropped_before_the_store_wrote_it_does_not_block_the_next() {
+    let store: Arc<dyn AuditLogStore> =
+        Arc::new(StallsAfterFirstAppend { lands_late: true, ..Default::default() });
+    let key = signer("audit.example.com", 1);
+    let log = open(store.clone(), key.clone(), &clock()).await;
+    let dropped = tokio::time::timeout(Duration::from_millis(50), log.append(draft(0))).await;
+    assert!(dropped.is_err(), "the first append stalls in the store");
+
+    // The dropped append lands after the next one read the position.
+    assert_eq!(log.append(draft(1)).await.unwrap().seq, 1);
+    assert_eq!(log.append(draft(2)).await.unwrap().seq, 2);
+    log.checkpoint().await.unwrap();
+    let report =
+        AuditExport::from_store(store.as_ref(), LOG_ID).await.unwrap().verify(&[trusted(&key)]);
+    assert!(report.is_valid(), "{report}");
+    assert_eq!(report.verified_size, 3);
 }
 
 #[tokio::test]

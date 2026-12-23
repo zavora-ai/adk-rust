@@ -41,6 +41,37 @@ fn fact(digest: &str) -> MemoryFact {
     )
 }
 
+/// Two changes of one row of read records both count, also when the first one's caller is gone
+/// before it wrote the row.
+#[tokio::test]
+async fn a_dropped_read_record_is_not_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("harness.db");
+    let records = SqliteReadRecords::new(pool(&path, 10).await);
+    records.migrate().await.unwrap();
+    let scope = ReadScope::new("app", "alice", "s1", "coder");
+    let lock = pool(&path, 1).await.begin_with("BEGIN IMMEDIATE").await.unwrap();
+
+    let dropped = records.record(&scope, "a.rs", "1");
+    let dropped = tokio::time::timeout(Duration::from_millis(50), dropped).await;
+    assert!(dropped.is_err(), "the record waits for the write lock");
+    let next = {
+        let (records, scope) = (records.clone(), scope.clone());
+        tokio::spawn(async move { records.record(&scope, "b.rs", "2").await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    lock.rollback().await.unwrap();
+    next.await.unwrap().unwrap();
+    // Takes its turn after the dropped change.
+    records.forget(&scope, "c.rs").await.unwrap();
+
+    let digests = [
+        records.digest(&scope, "a.rs").await.unwrap(),
+        records.digest(&scope, "b.rs").await.unwrap(),
+    ];
+    assert_eq!(digests, [Some("1".to_string()), Some("2".to_string())]);
+}
+
 #[tokio::test]
 async fn fact_writes_hold_nobody_up() {
     let dir = tempfile::tempdir().unwrap();
