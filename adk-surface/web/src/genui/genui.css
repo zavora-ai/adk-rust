@@ -171,6 +171,22 @@ textarea.drawn-input {
   overflow-wrap: anywhere;
 }
 
+.drawn-whole {
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+}
+
+.drawn-whole > summary {
+  cursor: pointer;
+}
+
+.drawn-whole > p {
+  margin: 4px 0 0;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .drawn-check {
   display: flex;
   align-items: center;

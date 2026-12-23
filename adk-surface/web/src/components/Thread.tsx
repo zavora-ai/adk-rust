@@ -47,6 +47,8 @@ type Line =
       superseded: boolean;
       /** An earlier version of the surface precedes it. */
       changed: boolean;
+      /** The version that last took the surface away, when an agent drew it again since. */
+      removedAt?: number;
       /**
        * The earlier versions folded into this, the latest one, oldest first: the versions no
        * form was sent from, which would otherwise each take a line of the thread.
@@ -79,6 +81,7 @@ export function lines(entries: FeedEntry[]): Line[] {
   const sends = new Map<string, DrawnSent>();
   const latest = new Map<string, number>();
   const first = new Map<string, number>();
+  const removed = new Map<string, number>();
   const results = new Map<string, Result>();
   // The render calls whose drawing, or refused drawing, the thread shows in their place, and
   // the MCP tool calls whose app it shows in theirs.
@@ -99,6 +102,7 @@ export function lines(entries: FeedEntry[]): Line[] {
         const { surfaceId, version } = item.surface;
         latest.set(surfaceId, Math.max(latest.get(surfaceId) ?? 0, version));
         first.set(surfaceId, Math.min(first.get(surfaceId) ?? version, version));
+        if (item.surface.deleted) removed.set(surfaceId, Math.max(removed.get(surfaceId) ?? 0, version));
       }
     }
   }
@@ -170,6 +174,7 @@ export function lines(entries: FeedEntry[]): Line[] {
             surface: item.surface,
             superseded,
             changed: (first.get(surfaceId) ?? version) < version,
+            removedAt: removed.get(surfaceId),
             earlier: superseded ? undefined : folded.get(surfaceId),
             sent,
             result: sent ? results.get(sent.callId) : undefined,
@@ -563,6 +568,7 @@ function DrawnLine({
       draftKey={draftKey}
       superseded={line.superseded}
       changed={line.changed}
+      removedAt={line.removedAt}
       earlier={line.earlier}
       state={line.sent ? state : undefined}
       onSend={line.superseded ? undefined : onSend}
