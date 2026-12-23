@@ -99,6 +99,8 @@ mod manifest;
 pub mod mcp;
 #[cfg(feature = "memory")]
 mod memory;
+#[cfg(all(test, any(feature = "memory", feature = "mcp", feature = "web")))]
+mod metered_wrappers;
 mod mode;
 #[cfg(feature = "observe")]
 mod observe;

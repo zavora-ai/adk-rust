@@ -172,6 +172,14 @@ impl Tool for BypassBuiltinTool {
         Some(self.parameters_schema.clone())
     }
 
+    fn is_agent_delegation(&self) -> bool {
+        self.inner.is_agent_delegation()
+    }
+
+    fn timeout_override(&self) -> Option<Option<std::time::Duration>> {
+        self.inner.timeout_override()
+    }
+
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value> {
         // Map the bypass tool's query argument onto AgentTool's `request` field
         // and run the internal single-turn agent.
@@ -313,6 +321,17 @@ mod tests {
             .expect("bypass execution should succeed");
 
         assert_eq!(result["response"], "grounded answer");
+    }
+
+    #[test]
+    fn a_bypass_tool_is_dispatched_as_the_delegation_it_runs() {
+        let tool = GoogleSearchTool::new().with_bypass_multi_tools_limit(Arc::new(MockSearchAgent));
+        let delegate = AgentTool::new(Arc::new(MockSearchAgent));
+
+        assert!(tool.is_agent_delegation(), "it overlaps its siblings as a delegation does");
+        assert_eq!(tool.timeout_override(), delegate.timeout_override());
+        // An agent's search is no declared destination, so a run egress policy refuses it.
+        assert_eq!(tool.egress(&json!({})), adk_core::egress::ToolEgress::Undeclared);
     }
 
     #[test]

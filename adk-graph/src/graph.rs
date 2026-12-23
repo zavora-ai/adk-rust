@@ -696,6 +696,28 @@ impl CompiledGraph {
         vec![]
     }
 
+    /// The agents certain to read a run's own input: those of the nodes the run starts with,
+    /// nested graphs' included, each once.
+    ///
+    /// None with a checkpointer: the input can then answer a paused thread, whose run does not
+    /// start at these nodes.
+    pub(crate) fn input_agents(&self) -> Vec<Arc<dyn adk_core::Agent>> {
+        if self.has_checkpointer() {
+            return Vec::new();
+        }
+        let config = crate::node::ExecutionConfig::new("");
+        let first = crate::executor::PregelExecutor::new(self, config).entry_frontier();
+        let mut agents: Vec<Arc<dyn adk_core::Agent>> = Vec::new();
+        for node in first.unwrap_or_default().iter().filter_map(|name| self.nodes.get(name)) {
+            for agent in node.input_agents(&self.schema) {
+                if !agents.iter().any(|known| Arc::ptr_eq(known, &agent)) {
+                    agents.push(agent);
+                }
+            }
+        }
+        agents
+    }
+
     /// Get next nodes after executing the given nodes
     /// # Errors
     ///

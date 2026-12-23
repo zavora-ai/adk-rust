@@ -724,8 +724,8 @@ pub trait Node: Send + Sync {
         None
     }
 
-    /// The agent this node runs, when it runs one, so the graph's agent screens user input
-    /// with it, prewarms it and closes it. The default is `None`.
+    /// The agent this node runs, when it runs one, so the graph's agent prewarms it and closes
+    /// it. The default is `None`.
     ///
     /// # Example
     ///
@@ -737,6 +737,26 @@ pub trait Node: Send + Sync {
     /// ```
     fn agent(&self) -> Option<&Arc<dyn adk_core::Agent>> {
         None
+    }
+
+    /// The agents certain to read the graph's own input when a run starts with this node, so
+    /// the graph's agent screens the user's message with them before it is saved.
+    ///
+    /// `parent` is the schema of the graph that holds the node. The default is empty: an agent
+    /// this node runs screens the input the node gives it when it runs.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_graph::node::{FunctionNode, Node, NodeOutput};
+    /// use adk_graph::state::StateSchema;
+    ///
+    /// let node = FunctionNode::new("receipt", |_ctx| async { Ok(NodeOutput::new()) });
+    /// assert!(node.input_agents(&StateSchema::simple(&["messages"])).is_empty());
+    /// ```
+    fn input_agents(&self, parent: &crate::state::StateSchema) -> Vec<Arc<dyn adk_core::Agent>> {
+        let _ = parent;
+        Vec::new()
     }
 
     /// Runs exactly `args`: an approver's edit of [`Node::call_args`] (spec 3.3 §7.1, §7.5).
@@ -927,6 +947,8 @@ pub struct AgentNode {
     agent: Arc<dyn adk_core::Agent>,
     /// Map state to agent input content
     input_mapper: AgentInputMapper,
+    /// Whether `input_mapper` is the default, which reads the graph's own input.
+    default_input: bool,
     /// Map agent events to state updates
     output_mapper: AgentOutputMapper,
     /// Choose successors from the mapped updates, replacing declared edges.
@@ -945,6 +967,7 @@ impl AgentNode {
             name,
             agent,
             input_mapper: Box::new(default_input_mapper),
+            default_input: true,
             output_mapper: Box::new(default_output_mapper),
             goto_mapper: None,
         }
@@ -973,6 +996,7 @@ impl AgentNode {
         F: Fn(&State) -> adk_core::Content + Send + Sync + 'static,
     {
         self.input_mapper = Box::new(mapper);
+        self.default_input = false;
         self
     }
 
@@ -1097,6 +1121,15 @@ impl Node for AgentNode {
 
     fn agent(&self) -> Option<&Arc<dyn adk_core::Agent>> {
         Some(&self.agent)
+    }
+
+    // An agent with sub-agents chooses who gets the input, so each screens what it gets.
+    fn input_agents(&self, _parent: &crate::state::StateSchema) -> Vec<Arc<dyn adk_core::Agent>> {
+        if self.default_input && self.agent.sub_agents().is_empty() {
+            vec![self.agent.clone()]
+        } else {
+            Vec::new()
+        }
     }
 
     fn kind(&self) -> crate::shape::NodeKind {
@@ -1475,6 +1508,29 @@ impl adk_core::InvocationContext for GraphInvocationContext {
 
     fn request_metadata(&self) -> std::collections::HashMap<String, Value> {
         self.parent.as_ref().map(|parent| parent.request_metadata()).unwrap_or_default()
+    }
+
+    fn delegation_depth(&self) -> u32 {
+        self.parent.as_ref().map_or(0, |parent| parent.delegation_depth())
+    }
+
+    fn max_delegation_depth(&self) -> Option<u32> {
+        self.parent.as_ref().and_then(|parent| parent.max_delegation_depth())
+    }
+
+    fn orchestration_root_invocation_id(&self) -> &str {
+        match &self.parent {
+            Some(parent) => parent.orchestration_root_invocation_id(),
+            None => &self.invocation_id,
+        }
+    }
+
+    fn orchestration_edge_id(&self) -> Option<&str> {
+        self.parent.as_ref().and_then(|parent| parent.orchestration_edge_id())
+    }
+
+    fn requires_tool_confirmation(&self, tool_name: &str) -> bool {
+        self.parent.as_ref().is_some_and(|parent| parent.requires_tool_confirmation(tool_name))
     }
 
     // A node's agent queues on the caller's lanes, so its desktop call and the caller's take

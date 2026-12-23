@@ -712,7 +712,7 @@ Every `LlmAgentBuilder` method. Methods marked with a feature exist, or take eff
 | `tool_retry_budget(name, RetryBudget)` | Per-tool retry override |
 | `circuit_breaker_threshold(u32)` | Disable tool after N consecutive failures |
 | `expose_tool_error_messages(bool)` | Send every tool and tool-callback error message to the model (default: component, category, and code, plus the message of a rejection) |
-| `input_guardrails(GuardrailSet)` | Screens each user message before it is saved (`guardrails`; see [Guardrails](../security/guardrails.md#integration-with-agents)) |
+| `input_guardrails(GuardrailSet)` | Screens each user message before it is saved, [except in graphs](graph-agents.md#which-guardrails-see-the-users-message) (`guardrails`; see [Guardrails](../security/guardrails.md#integration-with-agents)) |
 | `output_guardrails(GuardrailSet)` | Screens each model turn before the client or the session sees it (`guardrails`) |
 | `tool_guardrails(ToolGuardrailSet)` | Screens each tool call's arguments and result (`guardrails`; see [Tool Guardrails](../security/guardrails.md#tool-guardrails)) |
 | `enhanced_plugin(plugin)`, `enhanced_plugins(plugins)` | Plugins that inspect and change tool calls, tool results, model requests and responses (`enhanced-plugins`; see [Enhanced plugins](../core/plugins.md#enhanced-plugins)) |

@@ -179,7 +179,9 @@ maximum causal depth for tests and evaluation pipelines.
 
 `BlackboardSpec` covers governed round-robin and selector-driven group chat. It
 bounds rounds and transcript projection, and selector transitions use exact
-allowlists. Existing
+allowlists. A speaker's call held for confirmation stops the round, and the run
+that carries the decision resumes at that speaker (see
+[Held Tool Calls](workflow-agents.md#held-tool-calls)). Existing
 `sub_agent` composition remains supported for backward compatibility, but it is
 an in-memory tree rather than a portable team definition.
 

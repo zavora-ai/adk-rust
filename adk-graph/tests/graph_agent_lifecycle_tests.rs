@@ -1,6 +1,5 @@
-//! A `GraphAgent` reaches the agents its nodes run, inside a subgraph included: their input
-//! guardrails see the user's message before the runner saves it, and they are prewarmed and
-//! closed with the graph.
+//! A `GraphAgent` reaches the agents its nodes run, inside a subgraph included: they are
+//! prewarmed and closed with the graph, and the node that reads the user's message screens it.
 
 use std::sync::{Arc, Mutex};
 
@@ -77,17 +76,11 @@ async fn a_graph_reaches_the_agents_of_its_nodes() {
     graph.prewarm().await.unwrap();
     graph.close().await;
 
-    let expected = Content::new("user").with_text("hi, seen by first, seen by inner");
+    // `inner` reads what `first` answers, not the message.
+    let expected = Content::new("user").with_text("hi, seen by first");
     assert_eq!(screened.map(|content| content.parts), Some(expected.parts));
     assert_eq!(
         *log.lock().unwrap(),
-        [
-            "screen first",
-            "screen inner",
-            "prewarm first",
-            "prewarm inner",
-            "close first",
-            "close inner"
-        ]
+        ["screen first", "prewarm first", "prewarm inner", "close first", "close inner"]
     );
 }

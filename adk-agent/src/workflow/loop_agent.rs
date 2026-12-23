@@ -573,7 +573,7 @@ impl InvocationContext for HistoryTrackingContext {
 
 /// The earliest recorded `(iteration, sub-agent index)` a resuming run starts at, if any
 /// names a sub-agent of this loop within its iterations.
-fn resume_point(
+pub(crate) fn resume_point(
     positions: &[WorkflowPosition],
     sub_agents: &[Arc<dyn Agent>],
     max_iterations: u32,
