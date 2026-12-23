@@ -11,7 +11,7 @@
 #![cfg(feature = "background")]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use adk_agent::LlmAgentBuilder;
@@ -19,8 +19,8 @@ use adk_core::audit_log::{AuditTrail, InMemoryAuditRecorder};
 use adk_core::run_store::RunCheckpointRef;
 use adk_core::{
     ApprovalScope, ApprovalStore, DurableRunStore, GovernanceControl, InMemoryActionLedger,
-    InMemoryApprovalStore, InMemoryRunStore, Llm, NewRun, Part, Result, RunRecord, RunState, Tool,
-    ToolApproval, ToolContext, ToolEffect,
+    InMemoryApprovalStore, InMemoryRunStore, Llm, ManualClock, NewRun, Part, Result, RunRecord,
+    RunState, Tool, ToolApproval, ToolContext, ToolEffect,
 };
 use adk_model::{ScriptedLlm, ScriptedResponse};
 use adk_runner::Runner;
@@ -992,6 +992,64 @@ async fn suspend_reaches_only_agent_attempts_in_flight() {
     assert_eq!(finished.result, Some(json!({ "settled": true })));
     worker.shutdown().await;
     assert_eq!(hooks.take(), vec![Seen::claim(), Seen::finish(RunState::Completed)]);
+}
+
+/// Asks every attempt to suspend from its claim hook, as the kernel does for a sleeper. The
+/// first one stalls there past its lease, until the same worker has claimed the run again.
+struct Overtaken {
+    worker: OnceLock<DurableWorker>,
+    clock: ManualClock,
+    claimed_again: Semaphore,
+}
+
+#[async_trait]
+impl WorkerHooks for Overtaken {
+    async fn on_claim(&self, run: &RunRecord) {
+        if run.attempt == 1 {
+            self.clock.advance(Duration::from_secs(120));
+            self.claimed_again.acquire().await.expect("open").forget();
+        }
+        self.worker.get().unwrap().suspend(&run.run_id);
+        self.claimed_again.add_permits(1);
+    }
+}
+
+/// An attempt whose worker claimed the run again is dropped: it makes no model call, though
+/// a suspend request no longer reaches it.
+#[tokio::test]
+async fn an_attempt_overtaken_on_its_own_worker_makes_no_model_call() {
+    let clock = ManualClock::new(chrono::Utc::now());
+    let runs: Arc<dyn DurableRunStore> =
+        Arc::new(InMemoryRunStore::new().with_clock(Arc::new(clock.clone())));
+    let model = Arc::new(ScriptedLlm::new("scripted", [ScriptedResponse::text("Too early.")]));
+    let agent = LlmAgentBuilder::new("assistant")
+        .model(Arc::clone(&model) as Arc<dyn Llm>)
+        .build()
+        .unwrap();
+    let runner = Runner::builder()
+        .app_name("app")
+        .agent(Arc::new(agent))
+        .session_service(Arc::new(InMemorySessionService::new()) as Arc<dyn SessionService>)
+        .build()
+        .unwrap();
+    let hooks =
+        Arc::new(Overtaken { worker: OnceLock::new(), clock, claimed_again: Semaphore::new(0) });
+    // No heartbeat falls into the test, so nothing else tells the first attempt.
+    let worker = DurableWorker::new(Arc::clone(&runs))
+        .with_agent("assistant", Arc::new(runner))
+        .with_hooks(Arc::clone(&hooks) as Arc<dyn WorkerHooks>)
+        .with_config(worker_config("w").with_lease_ttl(Duration::from_secs(60)));
+    assert!(hooks.worker.set(worker.clone()).is_ok());
+    let handle = worker.spawn();
+    let run = NewRun::new("default", "app", "alice", "assistant", json!({ "text": "hello" }))
+        .with_session_id("s1");
+    let run = runs.enqueue(run).await.unwrap().record().cloned().unwrap();
+
+    let parked = run_in_state(&runs, &run.run_id, RunState::Waiting).await;
+    assert_eq!(parked.attempt, 2);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(model.requests().len(), 0, "the run is asleep");
+    handle.shutdown().await;
 }
 
 /// Returns the same wake text for every claim.

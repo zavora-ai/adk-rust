@@ -73,6 +73,8 @@
 //! the fence checks that the lease is still provably held — the last successful heartbeat
 //! was sent less than `lease_ttl` ago. When it is not, the fence never returns, the
 //! execution is dropped, and no further session event, tool call, or store write happens.
+//! A worker that claims a run again while its own earlier attempt still executes drops that
+//! attempt at once.
 //!
 //! # Kill switch
 //!
@@ -1995,17 +1997,22 @@ impl std::fmt::Debug for Suspensions {
 
 impl Suspensions {
     /// Registers the agent attempt of `run_id` holding `lease` until the returned
-    /// registration drops.
+    /// registration drops, and drops an earlier attempt of the run still in flight here: the
+    /// store gives a run out again only once its lease expired, and a suspend request reaches
+    /// the later attempt alone.
     fn register(
         suspensions: &Arc<Self>,
         run_id: &str,
         lease: &Arc<LeaseState>,
     ) -> SuspendRegistration {
-        suspensions
+        let earlier = suspensions
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(run_id.to_string(), Arc::clone(lease));
+        if let Some(earlier) = earlier {
+            earlier.lose();
+        }
         SuspendRegistration {
             suspensions: Arc::clone(suspensions),
             run_id: run_id.to_string(),
