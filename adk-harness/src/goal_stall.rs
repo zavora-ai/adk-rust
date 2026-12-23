@@ -76,6 +76,7 @@ pub(crate) fn unchanged<'a>(window: impl IntoIterator<Item = &'a CheckResult>) -
 ///
 /// Any rise counts, not only [`TREND_STEP`]: after ten polls the time waited grows by less than
 /// a tenth. The durations of a failing test suite go up and down.
+#[cfg(feature = "observe")]
 pub(crate) fn elapsing(runs: &[&[f64]]) -> bool {
     let (mut changed, mut rising) = (0, 0);
     for index in 0..runs.first().map_or(0, |run| run.len()) {
