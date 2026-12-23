@@ -231,6 +231,7 @@ pub mod telemetry;
     feature = "openai",
     feature = "anthropic",
     feature = "deepseek",
+    feature = "gemini-interactions",
     feature = "groq",
     feature = "muse",
     feature = "bedrock",

@@ -28,6 +28,7 @@ mod client;
 mod config;
 /// Conversion between ADK content and Bedrock Converse blocks.
 pub mod convert;
+mod error;
 
 pub use client::BedrockClient;
 pub use config::BedrockConfig;

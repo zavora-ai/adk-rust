@@ -172,24 +172,28 @@ impl ContentFilter {
         content.parts.iter().filter_map(|p| p.text()).collect::<Vec<_>>().join(" ")
     }
 
+    fn check_keywords(&self, text: &str) -> GuardrailResult {
+        match &self.blocked_regex {
+            Some(regex_set) if regex_set.is_match(text) => GuardrailResult::Fail {
+                reason: format!(
+                    "Content contains blocked keywords (matched {} patterns)",
+                    regex_set.matches(text).iter().count()
+                ),
+                severity: self.config.severity,
+            },
+            _ => GuardrailResult::Pass,
+        }
+    }
+
     /// Checks `content`; `answer` adds the checks that describe a complete answer (required
     /// topics and minimum length), which text written beside a tool call is not.
     fn check(&self, content: &Content, answer: bool) -> GuardrailResult {
         let text = self.extract_text(content);
         let text_lower = text.to_lowercase();
 
-        // Check blocked keywords
-        if let Some(ref regex_set) = self.blocked_regex
-            && regex_set.is_match(&text)
-        {
-            let matches: Vec<_> = regex_set.matches(&text).iter().collect();
-            return GuardrailResult::Fail {
-                reason: format!(
-                    "Content contains blocked keywords (matched {} patterns)",
-                    matches.len()
-                ),
-                severity: self.config.severity,
-            };
+        let keywords = self.check_keywords(&text);
+        if keywords.is_fail() {
+            return keywords;
         }
 
         // Check required topics
@@ -245,6 +249,12 @@ impl Guardrail for ContentFilter {
     /// length describe a complete answer, so they do not apply to a preamble.
     async fn validate_preamble(&self, content: &Content) -> GuardrailResult {
         self.check(content, false)
+    }
+
+    /// Applies the blocked keywords only: the length limits and the required topics describe
+    /// what the model says to the user, not how it reasons.
+    async fn validate_thinking(&self, content: &Content) -> GuardrailResult {
+        self.check_keywords(&self.extract_text(content))
     }
 }
 

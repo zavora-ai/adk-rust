@@ -225,6 +225,7 @@ fn main() -> Result<(), adk_anthropic::Error> {
 | Stalled stream | The stream yields `Error::Timeout` and ends after 10 minutes without data; `with_http_timeouts` sets another bound |
 | Total stream bound | Opt in with `with_stream_timeout(Some(duration))` |
 | Byte-inactivity mode | `with_http_timeouts(connect, idle)` replaces the total request bound with connection and HTTP-byte inactivity limits; SSE comments count as activity |
+| Largest stream event | 8 MiB, since a server tool's result arrives whole in one event; `with_max_stream_event_bytes` sets another bound. A larger event yields `Error::Streaming`, and a stream never holds more than the bound and one network chunk |
 | Mid-stream `error` event | `AccumulatingStream` yields it as `Err` (`overloaded_error` → `Error::ServiceUnavailable`, `rate_limit_error` → `Error::RateLimit`) and sends the error, not the partial message, through its channel |
 | Unknown SSE event type | Logged at `debug` and surfaced as `MessageStreamEvent::Unknown` with its JSON payload |
 | Unknown content block, delta, or stop reason | Deserialized to `ContentBlock::Unknown`, `ContentBlockDelta::Unknown`, or `StopReason::Unknown` with the raw value; the message still parses |

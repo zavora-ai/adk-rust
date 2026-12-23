@@ -13,7 +13,8 @@ use crate::error::{RagError, Result};
 /// An [`EmbeddingProvider`] backed by the Gemini embedding API.
 ///
 /// Wraps an [`adk_gemini::Gemini`] client and delegates to its
-/// [`EmbedBuilder`] for single and batch embedding requests.
+/// [`EmbedBuilder`] for single and batch embedding requests. A batch is sent 100 texts at a
+/// time, the most one request takes; on Vertex AI each text is a request of its own.
 ///
 /// # Configuration
 ///

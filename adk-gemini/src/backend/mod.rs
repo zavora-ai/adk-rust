@@ -137,12 +137,18 @@ pub trait GeminiBackend: Send + Sync + std::fmt::Debug {
 
     // ── Batch embeddings ────────────────────────────────────────────────
 
-    /// Embed multiple contents in a single request.
+    /// Embed multiple contents, in order.
+    ///
+    /// The default sends one request per content, for a backend without a batch endpoint.
     async fn batch_embed_contents(
         &self,
-        _request: BatchEmbedContentsRequest,
+        request: BatchEmbedContentsRequest,
     ) -> Result<BatchContentEmbeddingResponse, Error> {
-        Err(Error::GoogleCloudUnsupported { operation: "batchEmbedContents" })
+        let mut embeddings = Vec::with_capacity(request.requests.len());
+        for content in request.requests {
+            embeddings.push(self.embed_content(content).await?.embedding);
+        }
+        Ok(BatchContentEmbeddingResponse { embeddings })
     }
 
     // ── Batch generation ────────────────────────────────────────────────

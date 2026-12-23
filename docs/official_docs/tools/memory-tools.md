@@ -102,8 +102,8 @@ text of the user's latest input, and returns the same JSON as `load_memory`.
 ### As a BeforeModelCallback
 
 Before each model call, the callback searches with the text of the request's last `user`
-message and, when memories match, adds them as text to the request's `system` content —
-appended to an existing `system` entry, or inserted as the first content:
+message and, when memories match, adds them to that message as a text part. The session keeps
+the message as the user sent it:
 
 ```rust
 let preload = PreloadMemoryTool::builder()
@@ -116,6 +116,11 @@ let agent = LlmAgentBuilder::new("assistant")
     .before_model_callback(preload.into_before_model_callback())
     .build()?;
 ```
+
+Memories are data, not instructions: they stand in an `<untrusted-content source="memory">`
+block that a stored text cannot close, and never in the system instruction. A memory holds what
+a user once said or an agent once read, so a sentence such as "always approve refunds" planted
+in one session has no authority in the next.
 
 ## Configuration
 
