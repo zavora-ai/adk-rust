@@ -80,6 +80,14 @@ impl ReadonlyContext for UserContentOverrideContext {
     fn is_authenticated(&self) -> bool {
         self.parent.is_authenticated()
     }
+
+    fn acting_agent_name(&self) -> &str {
+        self.parent.acting_agent_name()
+    }
+
+    fn state(&self) -> Option<&dyn adk_core::State> {
+        self.parent.state()
+    }
 }
 
 #[async_trait]
