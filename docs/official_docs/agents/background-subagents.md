@@ -139,14 +139,15 @@ and its sub-agents together never spend more than the parent's budget allows.
 | Asked for, not limited by the parent | The ask |
 | Not asked for, limited by the parent | Half of what is left |
 | Neither | Unlimited |
-| Wall time | The smaller of the ask and what is left; per attempt, and not reserved |
+| Wall time | The smaller of the ask and what is left; for each run, without the time it is parked, and not reserved |
 
 The ask is the host's `default_budget` with the limits the start names replacing its own,
 narrowed by `max_budget`. The carved model calls, tokens, cost and tool calls count as used by
 the parent from then on. The slice covers all of the sub-agent's runs — its first, every
-follow-up and every attempt that recovers one: each run's tracker resumes from what the
-sub-agent's session shows it spent (`spent_in_session`). Its model calls also commit to the
-spend ledger and, in a kernel, count against its partition's quotas and daily spend cap.
+follow-up and every attempt that recovers one: each run's tracker resumes from the spend
+recorded in the sub-agent's session ([budgets of durable runs](../core/runner.md#budgets-of-durable-runs)).
+Its model calls also commit to the spend ledger and, in a kernel, count against its
+partition's quotas and daily spend cap.
 
 ## How the parent is told
 

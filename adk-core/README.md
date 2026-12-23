@@ -440,7 +440,7 @@ Every run has an acting agent. `AgentId`, `AgentPrincipal`, and `ActingContext` 
 
 ## Run Budgets and Spend
 
-`RunBudget` limits model calls, total tokens, cost (micro-USD), wall time, tool calls, and usage per unit (`max_units`); `RunConfig::budget` carries it and `RunConfig::budget_tracker` carries the shared `BudgetTracker`. A violation converts to an `AdkError` with category `ResourceExhausted` and a `budget.*` code.
+`RunBudget` limits model calls, total tokens, cost (micro-USD), wall time, tool calls, and usage per unit (`max_units`); `RunConfig::budget` carries it and `RunConfig::budget_tracker` carries the shared `BudgetTracker`. A violation converts to an `AdkError` with category `ResourceExhausted` and a `budget.*` code. A durable run has one budget across its attempts: the runner records a `RunSpend` on each persisted event, and `BudgetTracker::resume_spend` continues from it.
 
 ```rust
 use adk_core::{BudgetTracker, RunBudget};

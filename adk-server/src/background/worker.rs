@@ -39,11 +39,28 @@
 //! | `budget` ([`RunBudget`](adk_core::RunBudget) in camelCase, wall time in `maxWallTimeMs`) | The run's budget is the stricter of the runner's and this one ([`RunBudget::narrowed`](adk_core::RunBudget::narrowed)) |
 //! | `allowedTools` (tool names) | [`ToolCeiling`](adk_core::ToolCeiling) layered under the run's or the runner's tool policy with [`StrictestPolicy`](adk_core::StrictestPolicy): a call to any other tool is denied |
 //!
+//! An input whose `runLimits` cannot be read fails the run without retry.
+//!
+//! # One budget across attempts
+//!
+//! A run has one budget however often it stops. Each attempt continues from the
+//! [`RunSpend`](adk_core::RunSpend) the runner recorded on the run's session events, so an
+//! approval, an unfreeze, a wake or a crash resets no limit:
+//!
+//! | Limit | Across attempts |
+//! |-------|-----------------|
+//! | Model calls, tokens, cost, units | Everything the run used, its delegates' and compaction's calls included |
+//! | Tool calls | Every call that ran; a call held for approval counts once, when it is resumed |
+//! | Wall time | The time the run spent executing. The time it is parked — waiting for a person, frozen, asleep — is not counted |
+//!
+//! A run already at a limit when it is continued makes no further model call: it finishes
+//! `Failed` with the `budget.*` error, which is not retried. A call in flight when a process
+//! dies is not counted, since nothing reported what it used; `max_attempts` bounds how often
+//! that can happen.
+//!
 //! A background sub-agent's run ([`DurableSubagents`](super::DurableSubagents)) also carries
-//! `subagent`: its budget tracker resumes from what the sub-agent's session shows it spent
-//! ([`spent_in_session`](adk_core::subagent::spent_in_session)), so the slice covers all its
-//! runs and every recovered attempt. An input whose `runLimits` cannot be read fails the run
-//! without retry.
+//! `subagent`: its slice covers every run of the sub-agent's session, except for the wall
+//! time, which each run has to itself.
 //!
 //! # Fencing a stalled worker
 //!
@@ -220,11 +237,11 @@ use adk_core::audit_log::{
 };
 use adk_core::history::SYSTEM_NOTICE_PREFIX;
 use adk_core::{
-    ActingConfig, AdkError, AgentId, AgentPrincipal, BeforeModelResult, CallbackContext,
-    ClaimedRun, Clock, Content, DurableRunStore, ErrorCategory, ErrorComponent, Event,
-    GOVERNANCE_FROZEN_CODE, GOVERNANCE_STALE_CODE, GovernanceControl, InvocationHooks, LlmRequest,
-    LlmResponse, PRINCIPAL_NOT_ALLOWED_CODE, Part, RequestedCall, RunCheckpointRef, RunFilter,
-    RunOutcome, RunRecord, RunState, SessionId, SystemClock, UserId,
+    ActingConfig, AdkError, AgentId, AgentPrincipal, BeforeModelResult, BudgetTracker,
+    CallbackContext, ClaimedRun, Clock, Content, DurableRunStore, ErrorCategory, ErrorComponent,
+    Event, GOVERNANCE_FROZEN_CODE, GOVERNANCE_STALE_CODE, GovernanceControl, InvocationHooks,
+    LlmRequest, LlmResponse, PRINCIPAL_NOT_ALLOWED_CODE, Part, RequestedCall, RunCheckpointRef,
+    RunFilter, RunOutcome, RunRecord, RunSpend, RunState, SessionId, SystemClock, UserId,
     run_store::{RUN_NOT_FOUND_CODE, RUN_STALE_EPOCH_CODE, RetryBackoff},
 };
 use adk_runner::Runner;
@@ -1496,6 +1513,7 @@ impl DurableWorker {
         };
         let mut config = runner.run_config().clone();
         config.acting = acting;
+        config.budget = runner.run_budget(&config);
         // A budget or tool list in the input only narrows what the runner allows; one that
         // cannot be read refuses the run rather than running it without its limits.
         let limits = match adk_core::RunLimits::of_input(&record.input) {
@@ -1530,6 +1548,7 @@ impl DurableWorker {
             ) => invocation_id.clone(),
             _ => None,
         };
+        let mut spent = RunSpend::default();
         let mut wake_input = None;
         if !matches!(record.checkpoint, Some(RunCheckpointRef::AwaitingApproval { .. })) {
             for hooks in &self.hooks {
@@ -1542,6 +1561,7 @@ impl DurableWorker {
         let prepared = async {
             let session = ensure_session(runner, user_id, &session_id).await?;
             let events = session.events().all();
+            spent = spent_so_far(record, &events, subagent);
             // A recovered attempt finds the wake it already told the session and repeats nothing.
             if let Some(header) = wake_input.as_deref().and_then(|text| text.lines().next())
                 && events.iter().any(|event| {
@@ -1642,19 +1662,14 @@ impl DurableWorker {
             Err(error) => return Ok(Err(error.into())),
         };
 
-        // A sub-agent's slice covers all its runs, so each run, and each attempt that
-        // recovers one, resumes from what its session shows it has spent.
-        if let Some(budget) = limits.budget.as_ref().filter(|_| subagent) {
-            let spent = match ensure_session(runner, user_id, &session_id).await {
-                Ok(session) => adk_core::subagent::spent_in_session(&session.events().all()),
-                Err(error) => return Ok(Err(error.into())),
-            };
-            let narrowed = config.budget.clone().unwrap_or_default().narrowed(budget);
-            let parent = config.budget_tracker.take();
-            config.budget_tracker =
-                Some(Arc::new(adk_core::BudgetTracker::resume(narrowed.clone(), spent, parent)));
-            config.budget = Some(narrowed);
-        }
+        // One budget for the run, whatever stopped it: each attempt continues from what the
+        // run's session shows it has spent, nested in a tracker the host shares.
+        let shared = config.budget_tracker.take();
+        config.budget_tracker = Some(Arc::new(BudgetTracker::resume_spend(
+            config.budget.clone().unwrap_or_default(),
+            &spent,
+            shared,
+        )));
         let (user, session) =
             match (UserId::try_from(user_id), SessionId::try_from(session_id.as_str())) {
                 (Ok(user), Ok(session)) => (user, session),
@@ -2219,6 +2234,45 @@ impl InvocationHooks for LeaseFence {
         self.0.fence().await;
         Ok(None)
     }
+}
+
+/// What `record`'s run has spent, from its session's `events`.
+///
+/// A sub-agent's slice covers every run in its session, except for the wall time, which each
+/// run has to itself. A run started before spend was recorded on events is counted from the
+/// turns of its last invocation, without the calls it still holds: they are reserved again
+/// when they are resumed.
+fn spent_so_far(record: &RunRecord, events: &[Event], subagent: bool) -> RunSpend {
+    if let Some(spent) = RunSpend::of_run(events, &record.run_id) {
+        return spent;
+    }
+    if subagent
+        && let Some(mut spent) = events
+            .iter()
+            .rev()
+            .filter(|event| {
+                !event.invocation_id.starts_with(adk_core::subagent::FORK_INVOCATION_PREFIX)
+            })
+            .find_map(RunSpend::of_event)
+    {
+        spent.elapsed_micros = 0;
+        return spent;
+    }
+    let (invocation, held) = match &record.checkpoint {
+        Some(RunCheckpointRef::AwaitingApproval { invocation_id, fingerprints, .. }) => {
+            (invocation_id.as_deref(), fingerprints.len())
+        }
+        Some(RunCheckpointRef::Session { invocation_id, .. }) => (invocation_id.as_deref(), 0),
+        _ => (None, 0),
+    };
+    let turns: Vec<Event> = events
+        .iter()
+        .filter(|event| subagent || Some(event.invocation_id.as_str()) == invocation)
+        .cloned()
+        .collect();
+    let mut usage = adk_core::subagent::spent_in_session(&turns);
+    usage.tool_calls = usage.tool_calls.saturating_sub(held as u64);
+    RunSpend::new(record.run_id.as_str(), usage)
 }
 
 async fn ensure_session(
