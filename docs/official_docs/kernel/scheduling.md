@@ -55,7 +55,9 @@ A process starts only on a day that has the cost it declared left:
 | Nothing, or any of these once the process has called a model | Anything |
 
 A process that has started goes on after an approval, a lifted freeze, a preemption or a
-restart while the cap is not used up; it parks at its next model call once it is.
+restart while the cap is not used up; it parks at its next model call once it is. A process
+whose call waits for a person when the cap is reached waits for the decision, not for the budget:
+the approved call runs, and the cap holds the model call after it.
 
 An agenda item the kernel schedules during quiet hours is enqueued with `not_before` at the
 window's end, so its worker does not claim it until then. Admission runs again at every

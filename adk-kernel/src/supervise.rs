@@ -1023,6 +1023,10 @@ impl Supervision {
     /// The spend that crossed the cap is already made, so a partition overshoots by at most
     /// the calls its processes had in flight.
     async fn hold_over_cap(&self, pid: &str) -> bool {
+        // The hold is written under the gate `readmit` takes, as admission's own is. The claim is
+        // read under it too: a run that parks for an approval ends its claim before it takes the
+        // gate, so a hold is either found there or not made.
+        let _gate = self.admission.lock().await;
         let Some(local) = self.local.lock().unwrap_or_else(|e| e.into_inner()).get(pid).cloned()
         else {
             return false;
@@ -1031,8 +1035,6 @@ impl Supervision {
         if is_wake_run(run) {
             return false;
         }
-        // The hold is written under the gate `readmit` takes, as admission's own is.
-        let _gate = self.admission.lock().await;
         let mut meta = self.stored_meta(run).await.unwrap_or_else(|| self.inferred_meta(run));
         let class = class_of(run, &meta);
         if class == ProcessClass::Interactive
@@ -2320,6 +2322,10 @@ impl WorkerHooks for KernelHooks {
         {
             subagents.run_parked(run).await;
         }
+        let gate = match reason {
+            ParkReason::AwaitingApproval => Some(sup.admission.lock().await),
+            _ => None,
+        };
         let stored = sup.stored_meta(run).await;
         if stored.is_none() && writes_own_row(run, &sup.triggers) {
             // The kernel has not written the row yet; the row it writes is the run's, and
@@ -2365,7 +2371,15 @@ impl WorkerHooks for KernelHooks {
                 meta.suspended_by = Some(Suspension::Freeze);
                 "frozen"
             }
-            ParkReason::AwaitingApproval => "awaiting_approval",
+            ParkReason::AwaitingApproval => {
+                // It waits for the person alone: a budget that replenished would wake it with
+                // nothing decided. The claim that follows the decision is admitted again.
+                if held_by_admission(&meta) {
+                    meta.wake = None;
+                    meta.labels.remove(ADMISSION_LABEL);
+                }
+                "awaiting_approval"
+            }
             ParkReason::HandedBack => "handed_back",
             _ => "parked",
         };
@@ -2379,6 +2393,7 @@ impl WorkerHooks for KernelHooks {
         } else {
             sup.put_meta(meta.clone()).await;
         }
+        drop(gate);
         sup.publish(KernelEvent::Process {
             pid: run.run_id.clone(),
             from: RunState::Running,
