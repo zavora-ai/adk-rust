@@ -4,7 +4,7 @@
 //! | Tool | Effect | Scope | What it does |
 //! |------|--------|-------|--------------|
 //! | `wallet_pay` | `NonIdempotent` | `payments:payment:execute` | Pays within the category's mandate; holds a payment over a limit for the owner through the run's confirmation flow |
-//! | `wallet_status` | `ReadOnly` | — | Caps, spend, remaining budget, pauses and held payments |
+//! | `wallet_status` | `ReadOnly` | — | Caps, spend, remaining budget, pauses, held and uncertain payments, and those confirmed as paid after they had been uncertain |
 //!
 //! There is no tool to raise a cap, add a payee, add a payment method or open an account,
 //! and `wallet_pay` refuses arguments beyond its schema, so no model can ask for one.
@@ -18,16 +18,17 @@ use adk_auth::{ContextScopeResolver, ScopeGuard};
 use adk_core::principal::SubjectRef;
 use adk_core::{
     AdkError, ApprovalScope, ErrorCategory, ErrorComponent, PolicyCall, PolicyDecision, Result,
-    Tool, ToolConfirmationDecision, ToolConfirmationRequest, ToolContext, ToolEffect, ToolGate,
-    ToolOrigin, ToolPolicyRequest,
+    Tool, ToolApproval, ToolConfirmationDecision, ToolConfirmationRequest, ToolContext, ToolEffect,
+    ToolGate, ToolOrigin, ToolPolicyRequest,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::engine::{PaymentRequest, Wallet, WalletCaller};
+use super::error::WALLET_PAYMENT_REJECTED_CODE;
 use super::policy::{Payee, SpendCategory, category_name};
-use super::store::PaymentRecord;
+use super::store::{HoldReason, PaymentRecord, PaymentState};
 use crate::auth::PAYMENT_EXECUTE_SCOPES;
 
 /// The name of the tool that pays from the wallet.
@@ -61,8 +62,10 @@ fn parse_pay_args(args: Value) -> Result<PayArgs> {
     })
 }
 
+/// What the agent tells of a payment that was made, and of the limit it went over: an owner who
+/// approved the call before it ran saw the amount and not the limit.
 fn settled_response(record: &PaymentRecord) -> Value {
-    json!({
+    let mut response = json!({
         "status": "settled",
         "paymentId": record.id,
         "category": category_name(record.category),
@@ -71,7 +74,64 @@ fn settled_response(record: &PaymentRecord) -> Value {
         "currency": record.currency,
         "ownerApproved": record.owner_approved(),
         "proof": record.settlement.as_ref().and_then(|settlement| settlement.proof.clone()),
+    });
+    if let Some(
+        limit @ (HoldReason::OverPaymentLimit { .. } | HoldReason::OverCategoryCap { .. }),
+    ) = &record.hold
+    {
+        response["overLimit"] = json!(limit.to_string());
+    }
+    response
+}
+
+fn held_response(record: &PaymentRecord) -> Value {
+    json!({
+        "status": "held",
+        "paymentId": record.id,
+        "reason": record.hold.as_ref().map(ToString::to_string).unwrap_or_default(),
+        "message": "the payment waits for the owner's decision",
     })
+}
+
+/// Where a confirmation request lists the payments a held one may repeat, beside its arguments.
+const MAY_REPEAT: &str = "mayRepeat";
+
+/// The arguments the owner is asked about. An approval of the same payment from before the wallet
+/// knew that it may repeat another has another fingerprint, so it does not answer this request.
+fn shown_args(args: &Value, record: &PaymentRecord) -> Value {
+    let mut shown = args.clone();
+    if let Some(HoldReason::MayRepeat { payment_ids, .. }) = &record.hold {
+        shown[MAY_REPEAT] = json!(payment_ids);
+    }
+    shown
+}
+
+/// `args` without what [`shown_args`] added.
+fn asked_args(mut args: Value) -> Value {
+    if let Some(args) = args.as_object_mut() {
+        args.remove(MAY_REPEAT);
+    }
+    args
+}
+
+/// The arguments that ask for `record`.
+fn pay_args(record: &PaymentRecord) -> Value {
+    let mut args = json!({
+        "category": record.category,
+        "payee": record.payee,
+        "amount": record.amount,
+        "currency": record.currency,
+        "description": record.description,
+    });
+    if let Some(data) = &record.rail_data {
+        args["railData"] = data.clone();
+    }
+    args
+}
+
+/// The key of the payment an approver put in the place of the one with `key`.
+fn edited_key(key: &str) -> String {
+    format!("{key}/edited")
 }
 
 struct WalletPayTool {
@@ -80,27 +140,36 @@ struct WalletPayTool {
 
 impl WalletPayTool {
     /// A held payment: decided now from the run's approval sources, or held as the call.
+    /// `approved` says whether a person approved this very payment before the call ran, and
+    /// `asked` whether an earlier run asked about this hold already.
     async fn on_held(
         &self,
         ctx: &Arc<dyn ToolContext>,
         args: Value,
-        key: &str,
         record: PaymentRecord,
+        approved: bool,
+        asked: bool,
         caller: &WalletCaller,
     ) -> Result<Value> {
         let acting = ctx.acting_context();
         let request = ToolConfirmationRequest {
             tool_name: WALLET_PAY_TOOL.to_string(),
             function_call_id: Some(ctx.function_call_id().to_string()),
-            args: args.clone(),
+            args: shown_args(&args, &record),
             acting: Some(Box::new(acting.clone())),
             origin: Some(ToolOrigin::of(self)),
             evidence: Vec::new(),
         };
         let reason = record.hold.as_ref().map(ToString::to_string).unwrap_or_default();
         if let Some(config) = ctx.run_config() {
+            let repeats = matches!(record.hold, Some(HoldReason::MayRepeat { .. }));
+            let mut config = config.clone();
+            if repeats && !asked {
+                // A decision by call id came with this run, so whoever gave it did not know.
+                config.tool_confirmation_decisions.remove(ctx.function_call_id());
+            }
             let gate = ToolGate::new(
-                config,
+                &config,
                 ctx.agent_name(),
                 ctx.invocation_id(),
                 ApprovalScope::new(ctx.app_name(), ctx.user_id(), ctx.session_id()),
@@ -109,7 +178,14 @@ impl WalletPayTool {
             let why = format!(
                 "Tool '{WALLET_PAY_TOOL}' requires confirmation: payment held for the owner ({reason})"
             );
-            if let Some(approval) = adk_core::confirm_tool_call(&gate, &request, &why).await? {
+            // Whoever approved it saw what is paid to whom, which answers a limit. Their approval
+            // may be spent, and another one for the same request would be spent the same way.
+            let approval = if approved && !repeats {
+                Some(ToolApproval::approve())
+            } else {
+                adk_core::confirm_tool_call(&gate, &request, &why).await?
+            };
+            if let Some(approval) = approval {
                 let subject =
                     acting.on_behalf_of.clone().unwrap_or_else(|| SubjectRef::human(ctx.user_id()));
                 return match approval.decision {
@@ -124,7 +200,8 @@ impl WalletPayTool {
                             "message": record.decision.and_then(|decision| decision.message),
                         }))
                     }
-                    ToolConfirmationDecision::Approve => match approval.edited_args {
+                    ToolConfirmationDecision::Approve => match approval.edited_args.map(asked_args)
+                    {
                         Some(edited) if edited != args => {
                             self.wallet
                                 .decide_governed(
@@ -135,21 +212,31 @@ impl WalletPayTool {
                                     caller,
                                 )
                                 .await?;
-                            self.pay_edited(ctx, edited, key, subject, approval.message, caller)
-                                .await
+                            let (key, message) = (&record.key, approval.message);
+                            self.pay_edited(ctx, edited, key, subject, message, caller).await
                         }
                         _ => {
-                            let record = self
+                            let message = approval.message;
+                            let decided = self
                                 .wallet
-                                .decide_governed(
-                                    &record.id,
-                                    true,
-                                    subject,
-                                    approval.message,
-                                    caller,
-                                )
-                                .await?;
-                            Ok(settled_response(&record))
+                                .decide_governed(&record.id, true, subject, message, caller)
+                                .await;
+                            let error = match decided {
+                                Ok(record) => return Ok(settled_response(&record)),
+                                Err(error) => error,
+                            };
+                            // The wallet found meanwhile that it may repeat a payment: the
+                            // approver is asked again, now that the request says so.
+                            match self.wallet.payment(&record.id).await? {
+                                Some(held)
+                                    if held.state == PaymentState::Held
+                                        && held.hold != record.hold =>
+                                {
+                                    Box::pin(self.on_held(ctx, args, held, approved, false, caller))
+                                        .await
+                                }
+                                _ => Err(error),
+                            }
                         }
                     },
                 };
@@ -158,12 +245,7 @@ impl WalletPayTool {
         let mut actions = ctx.actions();
         actions.tool_confirmation = Some(request);
         ctx.set_actions(actions);
-        Ok(json!({
-            "status": "held",
-            "paymentId": record.id,
-            "reason": reason,
-            "message": "the payment waits for the owner's decision",
-        }))
+        Ok(held_response(&record))
     }
 
     /// Pays the arguments an approver substituted: checked against the run's policy, then
@@ -198,9 +280,16 @@ impl WalletPayTool {
             }
         }
         let args = parse_pay_args(edited)?;
-        let request = pay_request(format!("{key}/edited"), args);
+        let request = pay_request(edited_key(key), args);
         match self.wallet.pay(request, caller).await? {
             super::engine::PaymentOutcome::Settled(record) => Ok(settled_response(&record)),
+            // The approver did not know that it may repeat a payment, and is asked again.
+            super::engine::PaymentOutcome::Held(record)
+                if matches!(record.hold, Some(HoldReason::MayRepeat { .. })) =>
+            {
+                let args = pay_args(&record);
+                Box::pin(self.on_held(ctx, args, record, false, false, caller)).await
+            }
             super::engine::PaymentOutcome::Held(record) => {
                 let record =
                     self.wallet.decide_governed(&record.id, true, subject, message, caller).await?;
@@ -275,10 +364,11 @@ impl Tool for WalletPayTool {
     }
 
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value> {
-        let parsed = parse_pay_args(args.clone())?;
+        // A host may make a held call again with the arguments it showed.
+        let mut args = asked_args(args);
         // The call id without the invocation, so a held call resumed by a later run is the
         // same payment.
-        let key = format!(
+        let mut key = format!(
             "{}/{}/{}/{}",
             ctx.app_name(),
             ctx.user_id(),
@@ -286,10 +376,28 @@ impl Tool for WalletPayTool {
             ctx.function_call_id()
         );
         let caller = WalletCaller::from_context(ctx.as_ref());
-        match self.wallet.pay(pay_request(key.clone(), parsed), &caller).await? {
-            super::engine::PaymentOutcome::Settled(record) => Ok(settled_response(&record)),
-            super::engine::PaymentOutcome::Held(record) => {
-                self.on_held(&ctx, args, &key, record, &caller).await
+        let mut approved = ctx.confirmation_source().is_some_and(|source| source.is_person());
+        loop {
+            let parsed = parse_pay_args(args.clone())?;
+            let before = self.wallet.payment_by_key(&key).await?;
+            match self.wallet.pay(pay_request(key.clone(), parsed), &caller).await {
+                Ok(super::engine::PaymentOutcome::Settled(record)) => {
+                    return Ok(settled_response(&record));
+                }
+                Ok(super::engine::PaymentOutcome::Held(record)) => {
+                    let asked = before.is_some_and(|before| before.hold == record.hold);
+                    return self.on_held(&ctx, args, record, approved, asked, &caller).await;
+                }
+                Err(error) if error.code == WALLET_PAYMENT_REJECTED_CODE => {
+                    // An approver who edits a payment has it rejected and another one made.
+                    let Some(edited) = self.wallet.payment_by_key(&edited_key(&key)).await? else {
+                        return Err(error);
+                    };
+                    args = pay_args(&edited);
+                    key = edited.key;
+                    approved = false;
+                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -307,7 +415,9 @@ impl Tool for WalletStatusTool {
 
     fn description(&self) -> &str {
         "Read the site wallet: each category's cap, spend this period, remaining budget, \
-         rail, allowed payees and pause, the payments waiting for the owner, and the balance."
+         rail, allowed payees and pause, the payments waiting for the owner, the uncertain \
+         payments, which may or may not have been made, the confirmed payments, which were \
+         uncertain and turned out to be paid, so they need no second payment, and the balance."
     }
 
     fn parameters_schema(&self) -> Option<Value> {
@@ -327,27 +437,30 @@ impl Tool for WalletStatusTool {
     }
 
     async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> Result<Value> {
-        let held: Vec<Value> = self
-            .wallet
-            .held()
-            .await?
-            .iter()
-            .map(|record| {
+        let list = |records: Vec<PaymentRecord>, reason: fn(&PaymentRecord) -> Option<String>| {
+            let line = |record: &PaymentRecord| {
                 json!({
                     "paymentId": record.id,
                     "category": category_name(record.category),
                     "payee": record.payee.id,
                     "amount": record.amount,
-                    "reason": record.hold.as_ref().map(ToString::to_string),
+                    "reason": reason(record),
                 })
-            })
-            .collect();
+            };
+            records.iter().map(line).collect::<Vec<Value>>()
+        };
+        let uncertain = list(self.wallet.uncertain().await?, |record| record.error.clone());
+        let confirmed = list(self.wallet.confirmed().await?, |record| record.error.clone());
+        let held =
+            list(self.wallet.held().await?, |record| record.hold.as_ref().map(ToString::to_string));
         Ok(json!({
             "currency": self.wallet.policy().currency,
             "period": self.wallet.policy().period,
             "balance": self.wallet.balance().await?,
             "categories": self.wallet.status().await?,
             "held": held,
+            "uncertain": uncertain,
+            "confirmed": confirmed,
         }))
     }
 }

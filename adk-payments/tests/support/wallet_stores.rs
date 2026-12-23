@@ -1,7 +1,7 @@
 //! Scenarios every durable wallet store runs (spec 3.5 §7.14, A-I16, S12): the conformance
 //! suite, a held payment and a paused category surviving a restart, a cap two instances share
-//! under concurrent payments, a key paid once across instances, and a held payment decided
-//! once when two instances decide it at the same time.
+//! under concurrent payments, a key paid once across instances, one payment asked for under two
+//! keys made once, and a held payment decided once when two instances decide it at the same time.
 //!
 //! A [`Backend`] opens one instance's view of a shared database: a new store and a new spend
 //! ledger over new connections, as a restarted or second process would. The provider, the
@@ -11,6 +11,7 @@
 #![allow(dead_code)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use adk_core::{
     ApprovalDecision, Clock, ManualClock, SpendKey, SpendLedger, SpendLimits, SpendPeriod,
@@ -20,10 +21,10 @@ use adk_payments::wallet::conformance::wallet_store_conformance;
 use adk_payments::wallet::{
     AnomalyRule, CategoryPause, HoldReason, InMemoryBillingAccount, InMemoryUseBasedScheme,
     InMemoryWalletProvider, Mandate, Payee, PayeeRule, PaymentChallenge, PaymentOutcome,
-    PaymentQuery, PaymentRecord, PaymentRequest, PaymentState, ProviderBillingRail, RailRef,
-    SpendCategory, UseBasedRail, WALLET_CATEGORY_PAUSED_CODE, WALLET_NOT_HELD_CODE,
-    WALLET_PAYMENT_IN_PROGRESS_CODE, Wallet, WalletCaller, WalletPolicy, WalletProvider,
-    WalletStore, category_scope, owner_approved_scope,
+    PaymentQuery, PaymentRail, PaymentRecord, PaymentRequest, PaymentState, ProviderBillingRail,
+    RailPayment, RailRef, RailSettlement, SpendCategory, UseBasedRail, WALLET_CATEGORY_PAUSED_CODE,
+    WALLET_NOT_HELD_CODE, WALLET_PAYMENT_IN_PROGRESS_CODE, Wallet, WalletCaller, WalletPolicy,
+    WalletProvider, WalletStore, category_scope, owner_approved_scope,
 };
 use chrono::{TimeZone, Utc};
 
@@ -212,17 +213,104 @@ pub async fn held_payment_and_pause_survive_a_restart(backend: &dyn Backend) {
     assert_eq!(services.scheme.paid(), 2, "the refused payments never reached the rail");
 }
 
-/// A deterministic sequence of payment amounts in cents, 50 to 300.
+/// A deterministic sequence of payment amounts in cents, 50 to 300, none twice: the same payment
+/// is not made in two instances at once.
 fn amounts(seed: u64, count: usize) -> Vec<u64> {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
-    (0..count)
-        .map(|_| {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            50 + (state >> 33) % 251
+    let mut amounts = Vec::with_capacity(count);
+    while amounts.len() < count {
+        state =
+            state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        let amount = 50 + (state >> 33) % 251;
+        if !amounts.contains(&amount) {
+            amounts.push(amount);
+        }
+    }
+    amounts
+}
+
+/// A rail that keeps every payment waiting until it is opened, and counts them.
+#[derive(Clone, Default)]
+struct Turnstile {
+    entered: Arc<AtomicUsize>,
+    open: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl PaymentRail for Turnstile {
+    fn rail(&self) -> RailRef {
+        RailRef::new("turnstile")
+    }
+
+    async fn execute(&self, payment: &RailPayment) -> adk_core::Result<RailSettlement> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        while !self.open.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        Ok(RailSettlement {
+            reference: format!("turnstile-{}", payment.payment_id),
+            amount: payment.amount,
+            settled_at: chrono::Utc::now(),
+            proof: None,
         })
-        .collect()
+    }
+}
+
+/// Two instances asked for one payment at the same moment, under different keys, make it at most
+/// once, and a second purchase is made once the first has settled.
+pub async fn the_same_payment_is_made_once_across_instances(backend: &dyn Backend, rounds: usize) {
+    let id = wallet_id("same");
+    let time = ManualClock::new(Utc::now());
+    let clock: Arc<dyn Clock> = Arc::new(time.clone());
+    let policy = WalletPolicy::new("USD").with_mandate(
+        SpendCategory::Other,
+        Mandate::new(100_000, 1_000, RailRef::new("turnstile")).with_payee(PayeeRule::Any),
+    );
+    let services = Services::new(clock.clone());
+    let rail = Turnstile::default();
+    let limits = policy.spend_limits(&id).unwrap();
+    let mut wallets = Vec::new();
+    for _ in 0..2 {
+        let instance = backend.open(limits.clone(), clock.clone()).await;
+        let wallet = Wallet::builder(&id, policy.clone(), Arc::new(services.provider.clone()))
+            .rail(Arc::new(rail.clone()))
+            .spend_ledger(instance.ledger)
+            .store(instance.store)
+            .clock(clock.clone());
+        wallets.push(wallet.build().unwrap());
+    }
+    for round in 0..rounds {
+        let ask = |key: &str| {
+            let payee = Payee::new(format!("payee-{round}"));
+            let key = format!("{round}-{key}");
+            PaymentRequest::new(key, SpendCategory::Other, payee, 100, "USD")
+        };
+        rail.open.store(false, Ordering::SeqCst);
+        let before = rail.entered.load(Ordering::SeqCst);
+        let mut tasks = Vec::new();
+        for (wallet, key) in wallets.iter().zip(["a", "b"]) {
+            let (wallet, request) = (wallet.clone(), ask(key));
+            tasks.push(tokio::spawn(async move { wallet.pay(request, &growth()).await }));
+        }
+        let entered = || rail.entered.load(Ordering::SeqCst) - before;
+        // Until each was refused or has asked the rail.
+        while tasks.iter().filter(|task| task.is_finished()).count() + entered() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        rail.open.store(true, Ordering::SeqCst);
+        for task in tasks {
+            if let Err(error) = task.await.expect("the payment task finishes") {
+                assert_eq!(error.code, WALLET_PAYMENT_IN_PROGRESS_CODE, "{error}");
+            }
+        }
+        assert!(entered() <= 1, "round {round}: the same payment was made twice");
+        for wallet in &wallets {
+            // Longer than the clocks of two instances may be apart.
+            time.advance(std::time::Duration::from_secs(60));
+            let second = wallet.pay(ask(&format!("again-{}", entered())), &growth()).await;
+            assert!(second.expect("nothing is open").is_settled(), "round {round}");
+        }
+    }
 }
 
 /// Two wallet instances over one store and one spend ledger never settle past the models
@@ -235,7 +323,8 @@ pub async fn instances_never_settle_past_the_cap(
 ) {
     for round in 0..rounds {
         let id = wallet_id("cap");
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let time = ManualClock::new(Utc::now());
+        let clock: Arc<dyn Clock> = Arc::new(time.clone());
         let services = Services::new(clock.clone());
         let limits = policy().spend_limits(&id).unwrap();
         let a = backend.open(limits.clone(), clock.clone()).await;
@@ -275,6 +364,7 @@ pub async fn instances_never_settle_past_the_cap(
         let mut fills = 0;
         while settled < MODELS_CAP {
             let cents = (MODELS_CAP - settled).min(500);
+            time.advance(std::time::Duration::from_secs(60));
             let outcome = wallets[fills % 2]
                 .pay_challenge(
                     &format!("fill-{fills}"),
@@ -291,6 +381,7 @@ pub async fn instances_never_settle_past_the_cap(
             settled += cents;
             fills += 1;
         }
+        time.advance(std::time::Duration::from_secs(60));
         for (index, wallet) in wallets.iter().enumerate() {
             let over = wallet
                 .pay_challenge(
