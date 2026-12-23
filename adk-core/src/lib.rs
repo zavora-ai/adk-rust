@@ -478,7 +478,7 @@ pub use subagent::{
 pub use tool::{
     BatchGroup, CallIntent, DUPLICATE_TOOL_NAME_CODE, RetryBudget, Tool, ToolContext, ToolEffect,
     ToolExecutionStrategy, ToolPredicate, ToolRegistry, Toolset, ValidationMode,
-    ensure_unique_tool_names,
+    ensure_unique_tool_names, tool_may_overlap,
 };
 pub use tool_concurrency::{ConcurrencyPermit, ToolConcurrencyManager};
 pub use tool_response::{

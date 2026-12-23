@@ -409,6 +409,8 @@ impl RealtimeSession for LiveSession {
             | ClientEvent::UpdateSession { .. }
             | ClientEvent::InputAudioBufferCommit
             | ClientEvent::InputAudioBufferClear
+            | ClientEvent::ConversationItemTruncate { .. }
+            | ClientEvent::OutputAudioBufferClear
             | ClientEvent::ConversationItemCreate { .. }
             | ClientEvent::ResponseCreate { .. }
             | ClientEvent::ResponseCancel => Err(unsupported(

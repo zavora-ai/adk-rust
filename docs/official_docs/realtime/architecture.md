@@ -172,6 +172,10 @@ direction**:
 | OpenAI `gpt-realtime-2.1` | 24 kHz | 24 kHz |
 | Gemini Live | 16 kHz | 24 kHz |
 
+A telephone line can use G.711 with OpenAI (`RealtimeConfig::input_audio_format` and
+`output_audio_format`). Gemini resamples other input rates when `send_audio` gets an
+`AudioChunk` that states its rate; `send_audio_base64` states 16 kHz.
+
 Because the rates differ, a bridge **negotiates them to the browser** before any
 audio flows (the examples send a `ready` message with `input_rate`/`output_rate`,
 and the browser creates its capture/playback `AudioContext`s at those rates).
@@ -193,6 +197,22 @@ TranscriptDelta…              → the agent's spoken answer, as text
 AudioDelta…                   → the agent's spoken answer, as PCM16
 ResponseDone                  → turn complete
 ```
+
+### What the user heard
+
+Audio arrives faster than it plays, so an interruption finds the end of a reply unheard. The
+runner tells OpenAI where the user stopped hearing it (`conversation.item.truncate`), so the
+model does not take the rest as said. Over WebRTC and SIP, OpenAI plays the audio and knows by
+itself. The runner estimates the position from when the audio arrived; report your player's
+own with `runner.report_playback(item_id, played)`.
+
+Gemini Live has no such message: its history keeps all it had sent the client before the
+interruption, heard or not.
+
+The LiveKit bridge does not cut a reply short: `LiveKitEventHandler` waits for the room to play
+the speech it was given, so the runner reaches the interruption after it.
+
+### Text input
 
 For **text input** (a chat box), there's no VAD trigger, so you must call
 `create_response()` after `send_text()` to ask the model to reply.
