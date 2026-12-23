@@ -126,7 +126,7 @@ fn config(home: &std::path::Path) -> KernelConfig {
         .with_worker(
             DurableWorkerConfig::default()
                 .with_worker_id("k")
-                .with_lease_ttl(Duration::from_millis(600))
+                .with_lease_ttl(Duration::from_secs(2))
                 .with_poll_interval(Duration::from_millis(20)),
         )
         .with_scheduler_tick(Duration::from_millis(50))
@@ -341,7 +341,7 @@ fn a_killed_kernel_resumes_the_sub_agent_and_tells_the_parent_once() {
             host.list(&scope).await.unwrap().into_iter().find(|r| r.status.is_terminal())
         })
         .await;
-        assert_eq!(done.status, SubagentStatus::Completed);
+        assert_eq!(done.status, SubagentStatus::Completed, "{:?}", done.error);
         assert_eq!(done.result.as_deref(), Some("report on count the open bugs"));
         let acked = eventually("the parent was told", async || {
             let acks = acks(&sessions).await;
