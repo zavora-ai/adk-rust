@@ -5,9 +5,11 @@ request options and three new realtime transports, and moves every default to a
 current-generation model. This page lists what 3.1 adds, by area, with the feature that turns
 it on and the guide that covers it.
 
-> **Note:** 3.1.0 is a minor release: every public change is additive and a 3.0 project
-> compiles unchanged. [Changed defaults](#changed-defaults) lists the behaviour that differs
-> without a code change; the [changelog](../../CHANGELOG.md) has an entry for every change.
+> **Note:** 3.1.0 is a minor release: every public change to a Stable crate is additive, and a
+> 3.0 project compiles unchanged unless it uses `adk_kernel::drivers::EffectClass` (Beta), whose
+> `ALL` is now a slice and whose parse error is a new type. [Changed defaults](#changed-defaults)
+> and [Upgrading from 3.0](#upgrading-from-30) list what differs without a code change; the
+> [changelog](../../CHANGELOG.md) has an entry for every change.
 
 | Area | Crates | Feature | Start with |
 |------|--------|---------|------------|
@@ -146,6 +148,32 @@ A 3.0 project that names no model, or names one of the models below, behaves dif
 | DeepSeek requests | Send the output cap and penalties | Leave them out |
 
 `adk-model/src/catalog.rs` lists every provider's default, deprecated and retired IDs.
+
+## Upgrading from 3.0
+
+No code change is needed. These steps apply to a deployment that shares a store between
+processes or keeps data from 3.0.
+
+| If you run | Do this |
+|------------|---------|
+| Background workers over a shared run store | Stop the 3.0 workers before you start 3.1 ones. A 3.0 worker records no spend, so an attempt it runs is not counted against the run's budget |
+| The agent wallet on a shared store | Upgrade every process together. 3.0 cannot read an `uncertain` payment or a `may_repeat` hold |
+| The spend ledger on PostgreSQL | The first `migrate` builds two indexes and blocks spend writes until they exist. On a large table, create them beforehand as [Spend ledger](security/spend-ledger.md#backends) shows |
+| Graph checkpoints in a SQLite file | The file moves to a write-ahead log. Back it up with `VACUUM INTO` or `.backup` instead of copying it, and open a file on a network drive with `SqliteCheckpointer::from_pool` |
+| The harness in a workspace with an `.mcp.json`, or with hooks that run its own scripts | Trust the workspace once more when it asks: a decision now covers the content of those files |
+
+These behave differently without a code change:
+
+| Area | 3.0 | 3.1 |
+|------|-----|-----|
+| Durable runs | A budget starts again after an approval, a freeze or a crash | One budget covers every attempt |
+| `adk-rust goal` and `adk-rust up` | An agent may repeat a call without limit | They stop once the same call, or the same sequence of up to four calls, gives the same results 5 times in a row; `--loop-limit` changes it |
+| Kernel daily caps | Hold new processes | Also park a running background process until the budget replenishes; one that has started continues while anything is left of the cap |
+| Keyword memory search | An entry holds every word of the query | An entry holds any significant word, best match first; `min_score` asks for more |
+| Preloaded memories | Part of the system instruction | Marked data in the user's message |
+| Output guardrails | Screen the answer | Also screen the model's thinking |
+| Realtime tools | `RealtimeAgent` and `IntegratedRealtimeRunner` stop reading events while a tool runs | Tools run beside the events; `concurrent_tool_dispatch(false)` restores the old order on `IntegratedRealtimeRunner` |
+| Wallet payments | Parallel payments of one amount to one payee are all made | One is made at a time, unless their rail data differs |
 
 ## Security
 

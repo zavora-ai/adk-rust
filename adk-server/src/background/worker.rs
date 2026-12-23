@@ -44,7 +44,7 @@
 //! # One budget across attempts
 //!
 //! A run has one budget however often it stops. Each attempt continues from the
-//! [`RunSpend`](adk_core::RunSpend) the runner recorded on the run's session events, so an
+//! [`RunSpend`] the runner recorded on the run's session events, so an
 //! approval, an unfreeze, a wake or a crash resets no limit:
 //!
 //! | Limit | Across attempts |

@@ -321,8 +321,10 @@ the major version on the breaking changes listed in the
 
 ### 3.1.0
 
-3.1.0 is a minor release under that contract: every public change is additive, and the `semver`
-check holds each Stable crate to it. It adds no crate and moves none between tiers. The
+3.1.0 is a minor release under that contract: every public change to a Stable crate is additive,
+and the `semver` check holds each one to it. One Beta type changes shape:
+`adk_kernel::drivers::EffectClass` is `adk_core::EffectClass`, whose `ALL` is a slice of ten
+classes and whose parse error is `UnknownEffectClass`. 3.1.0 adds no crate and moves none between tiers. The
 `openai-live`, `muse-voice`, `gemini-interactions` and `recovery` features of `adk-realtime` are
 Experimental feature carve-outs. [What's new in 3.1](docs/official_docs/whats-new-3.1.md) lists
 what the release adds.
