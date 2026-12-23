@@ -16,7 +16,7 @@ use adk_core::Result;
 use adk_core::principal::SubjectRef;
 use adk_harness::website::{LadderCompiler, apply_demotion, promote_job};
 use adk_kernel::charter::{KpiPhase, OwnerDecision, PromotionEligibility, SignalFilter};
-use adk_payments::wallet::{HoldReason as WalletHold, PaymentQuery, PaymentState};
+use adk_payments::wallet::{HoldReason as WalletHold, PaymentRecord, PaymentState};
 use adk_site::feed::bounds::BoundBreak;
 use adk_site::pipeline::PageChange;
 use adk_site::release::manifest_path;
@@ -173,7 +173,7 @@ pub struct CategoryLine {
     pub paused: Option<String>,
 }
 
-/// A payment held for the owner (spec 3.5 §7.14).
+/// A payment that waits for the owner: held, or uncertain (spec 3.5 §7.14).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HeldPayment {
@@ -197,7 +197,7 @@ pub struct WalletView {
     pub budget: String,
     /// Each category.
     pub categories: Vec<CategoryLine>,
-    /// Payments held for the owner.
+    /// Payments held for the owner, and those that may or may not have been made.
     pub held: Vec<HeldPayment>,
 }
 
@@ -379,6 +379,32 @@ pub(crate) fn source_words(source: &ReleaseSource) -> String {
             ),
         },
         _ => "A release".into(),
+    }
+}
+
+/// How a payment that waits for the owner reads.
+fn waiting_payment(payment: &PaymentRecord) -> HeldPayment {
+    let why = match &payment.hold {
+        _ if payment.state == PaymentState::Uncertain => {
+            "It may already have been paid; check with the payee".into()
+        }
+        Some(WalletHold::OverPaymentLimit { max_per_payment, .. }) => {
+            format!("Over the {} limit for one payment", money(*max_per_payment, &payment.currency))
+        }
+        Some(WalletHold::OverCategoryCap { cap, spent, .. }) => format!(
+            "It would take the month past its {} cap ({} spent)",
+            money(*cap, &payment.currency),
+            money(*spent, &payment.currency)
+        ),
+        Some(WalletHold::MayRepeat { .. }) => {
+            "It may repeat a payment that may already have been made".into()
+        }
+        _ => "Over a limit you set".into(),
+    };
+    HeldPayment {
+        description: payment.description.clone(),
+        amount: money(payment.amount, &payment.currency),
+        why,
     }
 }
 
@@ -752,29 +778,9 @@ impl WebsiteDesk {
                             .map(|p| p.reason.clone()),
                     });
                 }
-                let held = parts
-                    .store
-                    .list(&PaymentQuery::new(parts.wallet.id()).state(PaymentState::Held))
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|payment| HeldPayment {
-                        description: payment.description.clone(),
-                        amount: money(payment.amount, &payment.currency),
-                        why: match &payment.hold {
-                            Some(WalletHold::OverPaymentLimit { max_per_payment, .. }) => format!(
-                                "Over the {} limit for one payment",
-                                money(*max_per_payment, &payment.currency)
-                            ),
-                            Some(WalletHold::OverCategoryCap { cap, spent, .. }) => format!(
-                                "It would take the month past its {} cap ({} spent)",
-                                money(*cap, &payment.currency),
-                                money(*spent, &payment.currency)
-                            ),
-                            _ => "Over a limit you set".into(),
-                        },
-                    })
-                    .collect();
+                let mut waiting = parts.wallet.uncertain().await.unwrap_or_default();
+                waiting.extend(parts.wallet.held().await.unwrap_or_default());
+                let held = waiting.iter().map(waiting_payment).collect();
                 Some(WalletView {
                     balance: money(parts.wallet.balance().await.unwrap_or(0), &currency),
                     spent: major(read("spend".into()).await, &currency),
@@ -1120,6 +1126,25 @@ mod tests {
             ]
         );
         assert_eq!(other, 1);
+    }
+
+    #[test]
+    fn a_waiting_payment_says_why_it_waits() {
+        let why = |state: &str, hold: serde_json::Value| {
+            let payment = serde_json::from_value(serde_json::json!({
+                "id": "wpay_1", "wallet": "site-1", "key": "k", "requestDigest": "d",
+                "category": "hosting", "payee": { "id": "hostco" }, "amount": 1_250,
+                "currency": "USD", "rail": "use_based", "description": "The server",
+                "state": state, "hold": hold, "createdAt": "2026-12-01T09:00:00Z"
+            }));
+            waiting_payment(&payment.unwrap()).why
+        };
+        let limit = serde_json::json!({ "reason": "over_payment_limit", "max_per_payment": 1_000, "requested": 1_250 });
+        let repeat = serde_json::json!({ "reason": "may_repeat", "payment_ids": ["wpay_0"], "since": "2026-12-01T09:00:00Z" });
+        assert_eq!(why("held", limit.clone()), "Over the USD 10.00 limit for one payment");
+        assert_eq!(why("held", repeat), "It may repeat a payment that may already have been made");
+        // One the owner approved over the limit, whose outcome is unknown.
+        assert_eq!(why("uncertain", limit), "It may already have been paid; check with the payee");
     }
 
     #[test]

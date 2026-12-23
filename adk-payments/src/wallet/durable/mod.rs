@@ -84,6 +84,7 @@ fn state_name(state: PaymentState) -> &'static str {
         PaymentState::Settled => "settled",
         PaymentState::Rejected => "rejected",
         PaymentState::Failed => "failed",
+        PaymentState::Uncertain => "uncertain",
     }
 }
 
@@ -126,6 +127,7 @@ mod tests {
             PaymentState::Settled,
             PaymentState::Rejected,
             PaymentState::Failed,
+            PaymentState::Uncertain,
         ] {
             assert_eq!(serde_json::to_value(state).unwrap(), state_name(state));
         }

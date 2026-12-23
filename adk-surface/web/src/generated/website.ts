@@ -509,7 +509,7 @@ export interface HeldItemLine {
   title: string;
 }
 
-/** A payment held for the owner (spec 3.5 §7.14). */
+/** A payment that waits for the owner: held, or uncertain (spec 3.5 §7.14). */
 export interface HeldPayment {
   /** How much. */
   amount: string;
@@ -1175,7 +1175,7 @@ export interface WalletView {
   budget: string;
   /** Each category. */
   categories: CategoryLine[];
-  /** Payments held for the owner. */
+  /** Payments held for the owner, and those that may or may not have been made. */
   held: HeldPayment[];
   /** Spent this month. */
   spent: string;

@@ -167,7 +167,8 @@ pub trait WalletProvider: Send + Sync {
     ///
     /// Returns `wallet.insufficient_funds` when the funds do not cover the amount,
     /// `wallet.currency_mismatch` for another currency, `wallet.key_reused` for a repeated
-    /// reference with another amount, or the provider's error.
+    /// reference with another amount, or the provider's error. Its category and code say whether
+    /// the money may have moved, as for [`PaymentRail::execute`](super::PaymentRail::execute).
     async fn debit(&self, request: &DebitRequest) -> Result<Debit>;
 
     /// Returns a debit's money because its payment did not happen. Voiding a voided debit
@@ -176,7 +177,7 @@ pub trait WalletProvider: Send + Sync {
     /// # Errors
     ///
     /// Returns the provider's error; the wallet then records the payment as failed with the
-    /// debit outstanding, for reconciliation.
+    /// debit outstanding, and asks again when it reconciles.
     async fn void(&self, debit: &Debit) -> Result<()>;
 
     /// The provider's statement lines in `[from, to)`.
