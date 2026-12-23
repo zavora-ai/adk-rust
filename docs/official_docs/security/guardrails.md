@@ -655,7 +655,7 @@ return the parsed `SanitizationResult` for callers that decide for themselves.
 
 The `Runner` screens each user message with the input guardrails of its agent tree before it
 saves the message, so the session, and every later model request built from it, holds only
-what the guardrails let through.
+what the guardrails let through. A graph is the exception; see **Graphs** below.
 
 | Guardrail outcome | What the runner does |
 |-------------------|----------------------|
@@ -671,6 +671,12 @@ A tree with no input guardrails saves the message unchanged and without the mark
   applies before the first agent sees the message, because every agent in the session can see a
   saved message in a later run. An agent that wraps another agent without listing it in
   `sub_agents()` delegates `screen_user_input` to it.
+- **Graphs.** The nodes of a `GraphAgent` are not part of the agent tree. Only the nodes certain to
+  receive the message screen it before it is saved, and none do when the graph has a checkpointer.
+  Every other node screens its own input when it runs, before its model sees it, so the session and
+  the checkpoints hold the message as the user wrote it. To redact or block it before it is saved,
+  use a plugin's [`on_user_message`](../core/plugins.md) on the runner. See
+  [Which guardrails see the user's message](../agents/graph-agents.md#which-guardrails-see-the-users-message).
 - **Unscreened saved messages.** Before each run, the runner screens every saved user message
   without the `input_screened` marker — saved by an earlier release, or appended to the session
   directly — in the run's view of the session; the store is not rewritten. A transformed message

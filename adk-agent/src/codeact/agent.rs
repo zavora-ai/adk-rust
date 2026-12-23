@@ -539,7 +539,7 @@ fn drive_codeact(
                     // Both pass through the governed path, which finds the decision.
                     Disposition::PendingResult | Disposition::AwaitingConfirmation => {
                         let tool_ctx = Arc::new(CodeToolContext::new(
-                            invocation_ctx.clone(), &run_id, cp.iteration, cp.call.call_id,
+                            invocation_ctx.clone(), &run_id, cp.iteration, cp.call.call_id, &tool_map,
                         ));
                         let resuming = resumes.take().map(|request| (request, held_window));
                         match execute_for_resume(
@@ -806,7 +806,7 @@ fn drive_codeact(
                             };
                             let tool_ctx =
                                 Arc::new(CodeToolContext::new(
-                                    invocation_ctx.clone(), &run_id, iteration, call_id,
+                                    invocation_ctx.clone(), &run_id, iteration, call_id, &tool_map,
                                 ));
                             let exec = match run_tool(&tool, &tool_ctx, args, None, &tool_policy, &mut circuit).await {
                                 ToolRun::Finished(exec, _) => exec,
@@ -910,7 +910,7 @@ fn drive_codeact(
 
                             let tool_ctx =
                                 Arc::new(CodeToolContext::new(
-                                    invocation_ctx.clone(), &run_id, iteration, call_id,
+                                    invocation_ctx.clone(), &run_id, iteration, call_id, &tool_map,
                                 ));
                             let exec = match run_tool(&tool, &tool_ctx, args, None, &tool_policy, &mut circuit).await {
                                 ToolRun::Finished(exec, _) => exec,
@@ -979,7 +979,7 @@ fn drive_codeact(
                         } else {
                             let tool_ctx =
                                 Arc::new(CodeToolContext::new(
-                                    invocation_ctx.clone(), &run_id, iteration, call_id,
+                                    invocation_ctx.clone(), &run_id, iteration, call_id, &tool_map,
                                 ));
                             let exec = match run_tool(&tool, &tool_ctx, args, None, &tool_policy, &mut circuit).await {
                                 ToolRun::Finished(exec, _) => exec,
@@ -3518,6 +3518,8 @@ struct CodeToolContext {
     function_call_id: String,
     idempotency_key: String,
     actions: Mutex<EventActions>,
+    /// The names of the agent's tools, which bound what a tool may start for it.
+    agent_tools: Vec<String>,
     /// What let the call run, as the governed path reported it.
     confirmation_source: std::sync::OnceLock<adk_core::ConfirmationSource>,
 }
@@ -3529,7 +3531,13 @@ impl CodeToolContext {
     /// Interpreter call ids restart with every program, so the idempotency key
     /// names the run and the turn as well: two calls in one program never share
     /// a key, and a call replayed from a checkpoint keeps its key.
-    fn new(inner: Arc<dyn InvocationContext>, run_id: &str, iteration: u32, call_id: u64) -> Self {
+    fn new(
+        inner: Arc<dyn InvocationContext>,
+        run_id: &str,
+        iteration: u32,
+        call_id: u64,
+        tools: &ToolMap,
+    ) -> Self {
         let idempotency_key = format!(
             "{}/{}/{}/codeact/{run_id}/{iteration}/{call_id}",
             inner.app_name(),
@@ -3541,6 +3549,7 @@ impl CodeToolContext {
             function_call_id: call_id.to_string(),
             idempotency_key,
             actions: Mutex::new(EventActions::default()),
+            agent_tools: tools.keys().cloned().collect(),
             confirmation_source: std::sync::OnceLock::new(),
         }
     }
@@ -3613,6 +3622,9 @@ impl CallbackContext for CodeToolContext {
 impl ToolContext for CodeToolContext {
     fn function_call_id(&self) -> &str {
         &self.function_call_id
+    }
+    fn agent_tool_names(&self) -> Option<Vec<String>> {
+        Some(self.agent_tools.clone())
     }
     fn confirmation_source(&self) -> Option<adk_core::ConfirmationSource> {
         self.confirmation_source.get().copied()
@@ -6082,6 +6094,43 @@ mod tests {
             source(checks(), handler(true).build()).await,
             Some(json!({ "source": "Some(Person)" }))
         );
+    }
+
+    /// Answers with the names of the agent's tools.
+    struct Roster;
+
+    #[async_trait]
+    impl Tool for Roster {
+        fn name(&self) -> &str {
+            "roster"
+        }
+        fn description(&self) -> &str {
+            "names the agent's tools"
+        }
+        async fn execute(
+            &self,
+            ctx: Arc<dyn ToolContext>,
+            _args: Value,
+        ) -> adk_core::Result<Value> {
+            let mut names = ctx.agent_tool_names().unwrap_or_default();
+            names.sort();
+            Ok(json!({ "tools": names }))
+        }
+    }
+
+    /// A tool that starts a sub-agent gives it at most the tools of the agent that called it.
+    #[tokio::test]
+    async fn a_script_tool_reads_the_names_of_the_agents_tools() {
+        let rt = Arc::new(ScriptedRuntime::with_suspension(vec![vec![
+            Planned::call("roster", json!({}), 1),
+            Planned::Complete(json!({"type": "final_result", "value": "done"})),
+        ]]));
+        let mut input = base_inputs(FakeLlm::new("noop"), rt.clone(), user("go"));
+        input.tools = vec![Arc::new(Roster), Arc::new(Acknowledge)];
+
+        collect(input).await;
+
+        assert_eq!(rt.last_value(), Some(json!({ "tools": ["acknowledge", "roster"] })));
     }
 
     /// A tool named `click` on the `desktop` resource lane that echoes its arguments.

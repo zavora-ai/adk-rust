@@ -933,6 +933,14 @@ impl Tool for CrossingTool {
         self.inner.is_concurrency_safe()
     }
 
+    fn is_builtin(&self) -> bool {
+        self.inner.is_builtin()
+    }
+
+    fn is_agent_delegation(&self) -> bool {
+        self.inner.is_agent_delegation()
+    }
+
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> adk_core::Result<Value> {
         let inner = Arc::clone(&self.inner);
         let call_ctx = Arc::clone(&ctx);
