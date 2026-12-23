@@ -36,6 +36,8 @@
 # Qdrant's point-ID mapping; its service-backed suite runs in CI's postgres job.
 0 adk-rag qdrant
 0 adk-rag agent-retrieval
+# The embedders that split a document's chunks by their provider's request limits.
+0 adk-rag openai,gemini
 # The in-process ONNX embedder downloads the onnxruntime binary at build time (R1).
 0 adk-rag onnx
 # The encrypted store, its SQLite backends and the local embedder (spec 3.1 §7.12, §7.15.2);

@@ -673,11 +673,16 @@ impl MemoryService for MongoMemoryService {
             }
             results
         } else {
-            // Text search fallback
+            // Text search fallback. `$text` matches any word; words alone keep it from reading
+            // `-` as an exclusion and quotes as a phrase the entry must contain.
+            let words = crate::text::search_words(&req.query);
+            if words.is_empty() {
+                return Ok(SearchResponse { memories: Vec::new() });
+            }
             let mut filter = doc! {
                 "app_name": &req.app_name,
                 "user_id": &req.user_id,
-                "$text": { "$search": &req.query },
+                "$text": { "$search": words.join(" ") },
             };
             match &req.project_id {
                 None => {
