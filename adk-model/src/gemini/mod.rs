@@ -6,6 +6,8 @@ pub mod decisions;
 /// Conversion layer between ADK and Interactions API types (Beta).
 #[cfg(feature = "gemini-interactions")]
 pub mod interactions_convert;
+#[cfg(feature = "gemini-interactions")]
+mod interactions_held;
 /// Interactions API target allowlist (Beta).
 #[cfg(feature = "gemini-interactions")]
 pub mod interactions_target;

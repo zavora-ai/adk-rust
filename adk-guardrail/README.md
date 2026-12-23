@@ -24,8 +24,10 @@ Guardrails framework for ADK agents - input/output validation, content filtering
 - **DeniedArgumentPattern** / **PathAllowList** - Refuse tool calls whose arguments match a
   pattern, or confine path-valued arguments to a set of roots
 
-Output guardrails screen the final response and any text a model writes beside a tool call
-(`Guardrail::validate_preamble`). A block is an `AdkError` with category `InvalidInput` and code
+Output guardrails screen the final response, any text a model writes beside a tool call
+(`Guardrail::validate_preamble`), and the model's thinking (`Guardrail::validate_thinking`):
+thinking a guardrail rewrites is replayed without its provider signature, and thinking it
+refuses is withheld while the answer goes on. A block is an `AdkError` with category `InvalidInput` and code
 `guardrail.input_blocked` or `guardrail.output_blocked`, naming the guardrail and its severity
 in `details.metadata`. A `Low` failure passes and is recorded on the output event under
 `adk.guardrail.warnings`.

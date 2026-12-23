@@ -127,6 +127,50 @@ pub trait Guardrail: Send + Sync {
         self.validate(content).await
     }
 
+    /// Validates the thinking text a model writes before or between its answers, whether the
+    /// turn is a final answer or also calls tools.
+    ///
+    /// Thinking reaches the client and the session as text does, so an agent's output guardrails
+    /// screen it too: a transform rewrites it, and a failure above
+    /// [`Severity::Low`] withholds the turn's thinking and lets the rest of the turn go on to
+    /// its own screening. `content` holds each thinking text as a text part. Defaults to
+    /// [`validate_preamble`](Self::validate_preamble); override it when a check describes what
+    /// the model answers, such as its length, rather than any text that is shown.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{Content, Part};
+    /// use adk_guardrail::{Guardrail, GuardrailResult, Severity};
+    /// use async_trait::async_trait;
+    ///
+    /// /// Caps what the model says to the user, not how long it reasons.
+    /// struct Brief;
+    ///
+    /// #[async_trait]
+    /// impl Guardrail for Brief {
+    ///     fn name(&self) -> &str {
+    ///         "brief"
+    ///     }
+    ///
+    ///     async fn validate(&self, content: &Content) -> GuardrailResult {
+    ///         let length: usize = content.parts.iter().filter_map(Part::text).map(str::len).sum();
+    ///         if length <= 280 {
+    ///             GuardrailResult::Pass
+    ///         } else {
+    ///             GuardrailResult::fail("the answer is too long", Severity::Medium)
+    ///         }
+    ///     }
+    ///
+    ///     async fn validate_thinking(&self, _content: &Content) -> GuardrailResult {
+    ///         GuardrailResult::Pass
+    ///     }
+    /// }
+    /// ```
+    async fn validate_thinking(&self, content: &Content) -> GuardrailResult {
+        self.validate_preamble(content).await
+    }
+
     /// Validates an agent's final answer with what the agent knows about its grounding: the
     /// sources its run retrieved and the answer's citations.
     ///

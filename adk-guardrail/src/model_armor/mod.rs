@@ -449,7 +449,9 @@ fn describe(matched: &[MatchedFilter]) -> String {
 /// [`ModelArmor::response_guardrail`].
 ///
 /// It screens the text parts of the content, joined by newlines; content with no text passes
-/// without a request.
+/// without a request. An agent's output guardrails also screen the model's thinking with it, in
+/// a request of its own ([`Guardrail::validate_thinking`]); [`Guardrail::validate`] called
+/// directly does not read [`Part::Thinking`].
 #[derive(Debug, Clone)]
 pub struct ModelArmorGuardrail {
     armor: ModelArmor,

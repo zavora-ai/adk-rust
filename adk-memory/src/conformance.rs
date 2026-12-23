@@ -1,4 +1,4 @@
-//! The [`MemoryService`] conformance suite for memory ids and expiry.
+//! The [`MemoryService`] conformance suite for memory ids, expiry and text search.
 //!
 //! Every backend in this crate runs it, and a third-party backend proves the same contract
 //! by implementing [`MemoryServiceHarness`] and invoking [`memory_conformance_tests!`]
@@ -12,6 +12,8 @@
 //! | [`project_entries_expire_too`] | Project-scoped entries follow the same rule (backends with project scoping) |
 //! | [`delete_memory_removes_one_entry`] | `delete_memory` removes the entry with that id, in any project, and nothing of another user |
 //! | [`purge_removes_only_expired_entries`] | After `purge_expired`, the user's export holds the live entries and none of the expired ones |
+//! | [`ordinary_questions_find_their_answers`] | A question finds the entries that share a significant word with it, best match first (text search; called on its own) |
+//! | [`keyword_scores_are_shares_of_the_question`] | `min_score` is the share of the question's significant words an entry holds (keyword search; called on its own) |
 //!
 //! # Example
 //!
@@ -300,6 +302,85 @@ pub async fn purge_removes_only_expired_entries<H: MemoryServiceHarness + ?Sized
     held.sort();
     assert_eq!(held, ["fresh"], "the purge removed the expired entry and kept the live one");
     assert_eq!(ids(&recalled(service.as_ref(), &app, &user, "tern", None).await), ["fresh"]);
+}
+
+/// An ordinary question finds the memories that answer it: any significant word is a match,
+/// the entry holding the most of them comes first, and nothing in the question is read as a
+/// query language.
+///
+/// This is the rule of text search, so [`memory_conformance_tests!`] leaves the check out: a
+/// backend that searches by text calls it from a test of its own.
+pub async fn ordinary_questions_find_their_answers<H: MemoryServiceHarness + ?Sized>(harness: &H) {
+    let service = harness.open(None).await;
+    let (app, user) = (unique("questions"), unique("user"));
+    let day = |ago: i64| Utc::now() - chrono::Duration::days(ago);
+    let memories = [
+        ("diet", "The dog eats grain-free kibble twice a day.", 9),
+        ("vet", "The dog sees the vet in Westlands every March.", 1),
+        ("home", "Hometown: Nairobi.", 5),
+        ("passport", "Ana's passport expires on 4 May 2031; renew at ana@example.com.", 3),
+        ("build", "Builds run with --release on the C++ runner.", 2),
+    ]
+    .map(|(id, text, ago)| entry(text).with_id(id).with_timestamp(day(ago)));
+    service.add_session(&app, &user, "s1", memories.to_vec()).await.expect("add_session");
+    let ask = async |query: &str, limit: usize| {
+        let found = service
+            .search(SearchRequest {
+                query: query.to_string(),
+                user_id: user.clone(),
+                app_name: app.clone(),
+                limit: Some(limit),
+                min_score: None,
+                project_id: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("search for {query:?}: {error}"));
+        ids(&found.memories)
+    };
+
+    for (question, answers) in [
+        ("What kibble does my dog have?", &["diet", "vet"][..]),
+        ("Which vet do I take the dog to?", &["vet", "diet"]),
+        ("What is my hometown?", &["home"]),
+        ("When does Ana's passport run out?", &["passport", "build"]),
+        ("Can you email ana@example.com for me?", &["passport"]),
+        ("How do I build with C++ and --release?", &["build"]),
+        ("(\"hometown\" OR NOT* near:nairobi^2) & 'x' | !y", &["home"]),
+        ("Is there anything about sailing?", &[]),
+        ("?!", &[]),
+    ] {
+        assert_eq!(ask(question, 10).await, answers, "{question}");
+    }
+
+    let best = ask("Which vet do I take the dog to?", 1).await;
+    assert_eq!(best, ["vet"], "the limit keeps the best match");
+}
+
+/// `min_score` is a share of the question's significant words, on the backends that rank by
+/// it: keyword search in memory, on SQLite, PostgreSQL and Redis.
+pub async fn keyword_scores_are_shares_of_the_question<H: MemoryServiceHarness + ?Sized>(
+    harness: &H,
+) {
+    let service = harness.open(None).await;
+    let (app, user) = (unique("scores"), unique("user"));
+    let memories = [("two", "The dog sees the vet."), ("one", "The dog eats kibble.")]
+        .map(|(id, text)| entry(text).with_id(id));
+    service.add_session(&app, &user, "s1", memories.to_vec()).await.expect("add_session");
+    for (min_score, expected) in [(0.3, &["two", "one"][..]), (0.6, &["two"]), (0.7, &[])] {
+        let found = service
+            .search(SearchRequest {
+                // Three significant words: vet, take, dog.
+                query: "Which vet do I take the dog to?".to_string(),
+                user_id: user.clone(),
+                app_name: app.clone(),
+                limit: None,
+                min_score: Some(min_score),
+                project_id: None,
+            })
+            .await
+            .expect("search");
+        assert_eq!(ids(&found.memories), expected, "min_score {min_score}");
+    }
 }
 
 /// Expands to one `#[tokio::test]` per check of the suite, each opening the backend with

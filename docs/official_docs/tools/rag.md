@@ -294,7 +294,19 @@ let embedder = OpenAIEmbeddingProvider::new(&api_key)?
     .with_dimensions(1024);
 ```
 
-You can also implement `EmbeddingProvider` for any custom embedding service.
+A document of any length can be ingested in one call: each provider splits the chunks by its
+API's limits, sends the requests one after another, and returns the vectors in chunk order.
+
+| Provider | Most in one request |
+|----------|---------------------|
+| `OpenAIEmbeddingProvider` | 2,048 inputs and 300,000 tokens, counted as at most 300,000 bytes of text |
+| `GeminiEmbeddingProvider`, Gemini API | 100 texts |
+| `GeminiEmbeddingProvider`, Vertex AI | One text, the Gemini embedding models' limit |
+
+When one request fails, the document's ingest fails and nothing of the document is stored.
+
+You can also implement `EmbeddingProvider` for any custom embedding service; split `embed_batch`
+by that service's limits, since it can be given every chunk of a document.
 
 ---
 

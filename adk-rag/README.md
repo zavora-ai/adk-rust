@@ -262,7 +262,9 @@ impl EmbeddingProvider for MyEmbedder {
 ```
 
 `embed_batch` has a default implementation that calls `embed` for each text; override it when
-your model accepts batches.
+your model accepts batches, and split `texts` by the model's limits: it can be every chunk of a
+long document. The built-in providers do (OpenAI 2,048 inputs or 300,000 tokens a request, the
+Gemini API 100 texts, Vertex AI one).
 
 Add `async-trait = "0.1"` to your `Cargo.toml` when implementing traits.
 
