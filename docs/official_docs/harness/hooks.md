@@ -40,8 +40,8 @@ including `{"decision": "allow"}`, plain text or no output, is `continue`.
 ### When a hook fails
 
 A hook fails when it exits non-zero, crashes (ends on a signal), times out, cannot be
-launched — a `host` hook refused in Auto, for one — or its `harness.hook.ran` record cannot be
-written. Its standard output is then ignored and its `on_failure` applies; the counterpart of
+launched — a `host` hook refused in Auto, or a workspace hook whose files changed since the
+harness started — or its `harness.hook.ran` record cannot be written. Its standard output is then ignored and its `on_failure` applies; the counterpart of
 the Claude Agent SDK's `on_failure`:
 
 | Event | Default | `on_failure = "block"` | `on_failure = "continue"` |
@@ -152,7 +152,9 @@ trust of spec 3.1 §7.7: `.adk/harness.toml` joins the digest a
 trust decision covers (`ProjectInstructions::instructions_digest`,
 `ProjectInstructions::config_file`), so a hook added or changed after the decision is not
 trusted until the user decides again, and the trust prompt can list each hook with its
-command (`HookSet::describe`). An untrusted workspace hook is skipped and never recorded as
+command (`HookSet::describe`). The decision also covers the
+[workspace files that hooks run](shell-and-sandbox.md#programs-of-servers-and-hooks), but not
+the files those load in turn. An untrusted workspace hook is skipped and never recorded as
 run. `.adk` is a protected directory: the model writes `.adk/harness.toml` only behind a
 non-waivable approval, in every mode that allows edits.
 
