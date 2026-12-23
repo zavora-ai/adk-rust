@@ -11,8 +11,9 @@ schedule, kernel and harness stores.
 | Approval store | `ApprovalStore` | Calls held for confirmation and the decisions for them; the requests and delegations of the [approval service](approval-service.md) | `RunConfig::approval_store`, `Runner::builder().approval_store(...)`, `RunConfig::approval_service` |
 | Audit log store | `adk_core::audit_log::AuditLogStore` | Audit records, Merkle subtree hashes, and signed checkpoints | `adk_auth::signed_audit::AuditLog::builder(...)` — see [Audit Log](audit-log.md) |
 
-Every backend implements the same trait and passes the same conformance suite, so choosing
-a backend changes one constructor and nothing else.
+Every backend in the matrix below implements these four stores' traits and passes the same
+conformance suites, so choosing a backend changes one constructor and nothing else. The turn
+journal and the budget ledger, listed after them, exist in memory, on SQLite and on PostgreSQL.
 
 ## Other durable stores
 
@@ -62,7 +63,7 @@ its own backend matrix and conformance suite on the page that documents it:
 A turn journal claims each model turn create-only, keyed by scope, turn and input digest, so
 `DecisionTurn::with_journal` replays a recorded turn instead of paying for it again and
 refuses a turn whose outcome a crash left unknown
-([Exactly-once turns](../core/core.md#exactly-once-turns)).
+([Exactly-once turns](../core/core.md#exactly-once-turns)). Agent runs are not journaled.
 
 | Backend | Feature | `BudgetLedger` | Conformance run |
 |---------|---------|----------------|-----------------|
@@ -71,7 +72,8 @@ refuses a turn whose outcome a crash left unknown
 | PostgreSQL | `postgres` | `PostgresBudgetLedger` | Every PR (`postgres` job) and nightly, live server |
 
 A budget ledger holds a programme → batch → slot budget
-([Budget tree](spend-ledger.md#budget-tree)). Each hold is one row keyed by its claim, so a
+([Budget tree](spend-ledger.md#budget-tree)) for code that calls it; a runner does not reserve in
+it. Each hold is one row keyed by its claim, so a
 replayed slot returns its first hold. `SqliteBudgetLedger` takes the write lock
 (`BEGIN IMMEDIATE`) before it reads a ceiling; `PostgresBudgetLedger` takes a
 transaction-scoped advisory lock on the path's top node, which every ceiling on the path is

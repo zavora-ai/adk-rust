@@ -608,7 +608,8 @@ async fn test_full_workflow() {
 
 Use `ScriptedLlm` to test an agent without API calls. It answers each model call with the
 next scripted reply and records every request, so a test can script a tool loop and assert
-on what the agent sent:
+on what the agent sent. [Test Your Agent](../testing-your-agent.md) shows the same through the
+umbrella crate:
 
 ```rust
 use std::sync::Arc;

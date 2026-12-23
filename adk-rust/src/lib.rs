@@ -1371,8 +1371,8 @@ pub use adk_enterprise;
 ///
 /// Checks environment variables in precedence order and returns the first
 /// matching provider that was compiled through Cargo features. The default
-/// `minimal` tier detects Gemini via `GOOGLE_API_KEY`; add `openai` or
-/// `anthropic` to widen detection.
+/// `minimal` tier detects Gemini via `GOOGLE_API_KEY` or `GEMINI_API_KEY`; add
+/// `openai` or `anthropic` to widen detection. An empty variable counts as unset.
 ///
 /// 1. `GOOGLE_GENAI_USE_ENTERPRISE` / `GOOGLE_GENAI_USE_VERTEXAI` truthy
 ///    (`1` or case-insensitive `true`) → Gemini on Vertex AI via Application
@@ -1381,7 +1381,7 @@ pub use adk_enterprise;
 ///    `GOOGLE_GENAI_USE_ENTERPRISE` takes precedence when both are set)
 /// 2. `ANTHROPIC_API_KEY` → Anthropic (Claude)
 /// 3. `OPENAI_API_KEY` → OpenAI
-/// 4. `GOOGLE_API_KEY` → Gemini
+/// 4. `GOOGLE_API_KEY`, then `GEMINI_API_KEY` → Gemini
 ///
 /// When a Vertex flag is truthy but the `gemini-vertex` feature is not
 /// compiled, a `tracing` warning is emitted and detection falls through to
@@ -1390,9 +1390,9 @@ pub use adk_enterprise;
 ///
 /// # Errors
 ///
-/// Returns [`AdkError`] when no supported environment variable is set, or
-/// when a Vertex flag is truthy but `GOOGLE_CLOUD_PROJECT` /
-/// `GOOGLE_CLOUD_LOCATION` is missing.
+/// Returns [`AdkError`] when no compiled provider's variable is set — naming the
+/// feature to enable when the key of a provider left out of this build is — or when a
+/// Vertex flag is truthy but `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_LOCATION` is missing.
 ///
 /// # Example
 ///
@@ -1403,63 +1403,106 @@ pub use adk_enterprise;
 /// let model: Arc<dyn adk_rust::Llm> = provider_from_env()?;
 /// ```
 pub fn provider_from_env() -> Result<std::sync::Arc<dyn Llm>> {
+    Ok(detect_provider()?.0)
+}
+
+/// The detected model, and its context cache interface when it has one.
+type DetectedProvider = (std::sync::Arc<dyn Llm>, Option<std::sync::Arc<dyn CacheCapable>>);
+
+/// The detection behind [`provider_from_env`] and `run`.
+fn detect_provider() -> Result<DetectedProvider> {
     // The Vertex opt-in flags come before any API-key sniffing so a
     // deployment pinned to Vertex AI can never be diverted to the Studio
     // endpoint by a stray API key.
     #[cfg(feature = "gemini")]
-    {
-        if model::gemini::vertex_env_requested() {
-            #[cfg(feature = "gemini-vertex")]
-            {
-                return Ok(std::sync::Arc::new(model::GeminiModel::from_env(
-                    model::catalog::GEMINI_DEFAULT,
-                )?));
-            }
-            #[cfg(not(feature = "gemini-vertex"))]
-            tracing::warn!(
-                env.flags = "GOOGLE_GENAI_USE_ENTERPRISE/GOOGLE_GENAI_USE_VERTEXAI",
-                "vertex backend requested via environment but the gemini-vertex feature is not compiled; api-key detection may select the gemini studio endpoint (generativelanguage.googleapis.com)"
-            );
-        }
+    if model::gemini::vertex_env_requested() {
+        #[cfg(feature = "gemini-vertex")]
+        return Ok(gemini_provider(model::GeminiModel::from_env(model::catalog::GEMINI_DEFAULT)?));
+        #[cfg(not(feature = "gemini-vertex"))]
+        tracing::warn!(
+            env.flags = "GOOGLE_GENAI_USE_ENTERPRISE/GOOGLE_GENAI_USE_VERTEXAI",
+            "vertex backend requested via environment but the gemini-vertex feature is not compiled; api-key detection may select the gemini studio endpoint (generativelanguage.googleapis.com)"
+        );
     }
 
     #[cfg(feature = "anthropic")]
-    {
-        if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
-            return Ok(std::sync::Arc::new(model::anthropic::AnthropicClient::from_api_key(key)?));
-        }
+    if let Some(key) = env_non_empty("ANTHROPIC_API_KEY") {
+        let client = model::anthropic::AnthropicClient::from_api_key(key)?;
+        return Ok((std::sync::Arc::new(client), None));
     }
 
     #[cfg(feature = "openai")]
-    {
-        if let Ok(key) = std::env::var("OPENAI_API_KEY") {
-            let config = model::openai::OpenAIConfig::new(key, model::catalog::OPENAI_DEFAULT);
-            return Ok(std::sync::Arc::new(model::openai::OpenAIClient::new(config)?));
-        }
+    if let Some(key) = env_non_empty("OPENAI_API_KEY") {
+        let config = model::openai::OpenAIConfig::new(key, model::catalog::OPENAI_DEFAULT);
+        let client = model::openai::OpenAIClient::new(config)?;
+        return Ok((std::sync::Arc::new(client), None));
     }
 
     #[cfg(feature = "gemini")]
-    {
-        if let Ok(key) = std::env::var("GOOGLE_API_KEY") {
-            return Ok(std::sync::Arc::new(model::GeminiModel::new(
-                key,
-                model::catalog::GEMINI_DEFAULT,
-            )?));
-        }
+    if let Some(key) = env_non_empty("GOOGLE_API_KEY").or_else(|| env_non_empty("GEMINI_API_KEY")) {
+        let gemini = model::GeminiModel::new(key, model::catalog::GEMINI_DEFAULT)?;
+        return Ok(gemini_provider(gemini));
     }
 
-    Err(AdkError::config(
-        "No LLM provider detected. Set one of: ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY",
-    ))
+    Err(no_provider_error())
+}
+
+#[cfg(feature = "gemini")]
+fn gemini_provider(gemini: model::GeminiModel) -> DetectedProvider {
+    let gemini = std::sync::Arc::new(gemini);
+    (gemini.clone(), Some(gemini))
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.trim().is_empty())
+}
+
+/// Says which key to set, and for a key that is set, which feature reads it.
+fn no_provider_error() -> AdkError {
+    // The variables, the feature that reads them, and whether this build has it.
+    let providers: [(&[&str], &str, bool); 3] = [
+        (&["ANTHROPIC_API_KEY"], "anthropic", cfg!(feature = "anthropic")),
+        (&["OPENAI_API_KEY"], "openai", cfg!(feature = "openai")),
+        (&["GOOGLE_API_KEY", "GEMINI_API_KEY"], "gemini", cfg!(feature = "gemini")),
+    ];
+    let unread = providers.iter().find_map(|(keys, feature, compiled)| {
+        let key = keys.iter().find(|key| env_non_empty(key).is_some())?;
+        (!compiled).then_some((key, feature))
+    });
+    if let Some((key, feature)) = unread {
+        return AdkError::config(format!(
+            "{key} is set, but this build of adk-rust has no `{feature}` feature to use it. \
+             Enable it with `cargo add adk-rust --features {feature}`"
+        ));
+    }
+
+    #[cfg(all(feature = "gemini", not(feature = "gemini-vertex")))]
+    if model::gemini::vertex_env_requested() {
+        return AdkError::config(
+            "GOOGLE_GENAI_USE_ENTERPRISE or GOOGLE_GENAI_USE_VERTEXAI asks for Gemini on Vertex AI, \
+             but this build of adk-rust has no `gemini-vertex` feature. Enable it with \
+             `cargo add adk-rust --features gemini-vertex`",
+        );
+    }
+
+    let keys = providers
+        .iter()
+        .map(|(keys, feature, compiled)| {
+            let keys = keys.join(" or ");
+            if *compiled { keys } else { format!("{keys} (needs the `{feature}` feature)") }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    AdkError::config(format!("No LLM provider detected. Set one of: {keys}"))
 }
 
 /// High-level single-turn agent invocation.
 ///
 /// Creates an agent with the given instructions, sends the input, and returns
-/// the text response. Detects the provider from `ANTHROPIC_API_KEY`, then
-/// `OPENAI_API_KEY`, then `GOOGLE_API_KEY` (Gemini on AI Studio), among the
-/// providers compiled in. Unlike [`provider_from_env`], it does not read the
-/// Vertex AI flags.
+/// the text response. The provider is the one [`provider_from_env`] detects: the
+/// Vertex AI flags first (with the `gemini-vertex` feature), then
+/// `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `GOOGLE_API_KEY` or
+/// `GEMINI_API_KEY`, among the providers compiled in.
 ///
 /// This is the fastest way to get started with ADK — a single function call
 /// that handles provider selection, session creation, agent building, and
@@ -1476,8 +1519,8 @@ pub fn provider_from_env() -> Result<std::sync::Arc<dyn Llm>> {
 ///
 /// # Errors
 ///
-/// Returns [`AdkError`] when no supported environment variable is set, or
-/// when agent execution fails.
+/// Returns [`AdkError`] when [`provider_from_env`] does, or when agent execution
+/// fails.
 ///
 /// # Example
 ///
@@ -1493,54 +1536,7 @@ pub async fn run(instructions: &str, input: &str) -> Result<String> {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    type ProviderPair = (Arc<dyn Llm>, Option<Arc<dyn CacheCapable>>);
-
-    let (model, cache_capable): ProviderPair = {
-        #[allow(unused_assignments)]
-        #[cfg_attr(
-            not(any(feature = "anthropic", feature = "openai", feature = "gemini")),
-            allow(unused_mut)
-        )]
-        let mut result: Option<ProviderPair> = None;
-
-        #[cfg(feature = "anthropic")]
-        {
-            if result.is_none()
-                && let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
-            {
-                let m = model::anthropic::AnthropicClient::from_api_key(key)?;
-                result = Some((Arc::new(m), None));
-            }
-        }
-
-        #[cfg(feature = "openai")]
-        {
-            if result.is_none()
-                && let Ok(key) = std::env::var("OPENAI_API_KEY")
-            {
-                let config = model::openai::OpenAIConfig::new(key, model::catalog::OPENAI_DEFAULT);
-                let m = model::openai::OpenAIClient::new(config)?;
-                result = Some((Arc::new(m), None));
-            }
-        }
-
-        #[cfg(feature = "gemini")]
-        {
-            if result.is_none()
-                && let Ok(key) = std::env::var("GOOGLE_API_KEY")
-            {
-                let m = Arc::new(model::GeminiModel::new(key, model::catalog::GEMINI_DEFAULT)?);
-                let cc: Arc<dyn CacheCapable> = m.clone();
-                result = Some((m, Some(cc)));
-            }
-        }
-
-        result.ok_or_else(|| {
-            AdkError::config(
-                "No LLM provider detected. Set one of: ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY",
-            )
-        })?
-    };
+    let (model, cache_capable) = detect_provider()?;
 
     let agent =
         agent::LlmAgentBuilder::new("adk_run").instruction(instructions).model(model).build()?;

@@ -14,6 +14,7 @@ Scaffolding, build, evaluation, and deployment CLI for [ADK-Rust](https://github
 
 ```bash
 cargo install cargo-adk
+cargo adk --version
 ```
 
 `cargo adk bench` and the `adk-bench` dependency are behind the `bench` feature:
@@ -66,7 +67,7 @@ cargo adk new my-agent --provider openai --model gpt-5.6-terra
 | Flag | Description |
 |------|-------------|
 | `-t, --template` | Template, pattern, or alias (default `basic`) |
-| `-p, --provider` | LLM provider (default: the template's provider, `gemini` for most) |
+| `-p, --provider` | LLM provider (default: the template's provider, `gemini` for most); an unknown name fails and lists every provider |
 | `-m, --model` | Model ID, overriding the provider default |
 | `--addon` | Capability addon; repeatable |
 | `--output-dir` | Create the project at `<output-dir>/<name>/` |
@@ -75,6 +76,9 @@ cargo adk new my-agent --provider openai --model gpt-5.6-terra
 | `--non-interactive` | Never prompt; use defaults or fail |
 | `--json-output` | Emit structured JSON instead of text |
 | `--dry-run` | Preview the files without writing them |
+
+The name becomes the package name, so it follows cargo's rules: letters, digits, `-` and `_`,
+starting with a letter, and not a Rust keyword. Any other name fails before a file is written.
 
 ### `cargo adk build` — Compile without deploying
 

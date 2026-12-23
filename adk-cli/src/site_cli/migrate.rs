@@ -108,7 +108,7 @@ pub struct MigrateArgs {
     /// Replace items and files the project holds already
     #[arg(long)]
     pub replace: bool,
-    /// The owner's design choice (spec 3.5 §7.8.1): `keep` gates the launch on looking the
+    /// The owner's design choice: `keep` gates the launch on looking the
     /// same (perceptual difference under 0.05); `new-theme` gates URL coverage, text and
     /// metadata only, and you approve the new look from the preview
     #[arg(long, value_name = "CHOICE", default_value = "keep", value_parser = ["keep", "new-theme"])]

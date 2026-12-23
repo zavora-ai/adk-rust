@@ -39,7 +39,7 @@ APIs and compares ADK-Rust with other agent frameworks through a subprocess prot
 | Metric | Source | Description |
 |--------|--------|-------------|
 | Cold start | `BenchRunner` | Run start (model creation) to the first LLM request; for external frameworks, process spawn to the first LLM call |
-| Agent loop overhead | `BenchRunner` | Per-turn framework time: total turn time minus the LLM round trip |
+| Agent loop overhead | `BenchRunner` | Turn time not spent waiting for the model, per LLM call; includes the workload's simulated tool latency |
 | Concurrent throughput | `BenchRunner` with `--sweep` or `--concurrency` | Agents completed per second at each concurrency level |
 | Memory | `BenchRunner` | Peak process RSS during the measurement phase, sampled every `memory_sample_interval_ms`, and the growth per concurrent agent; Linux and macOS only |
 | Peak RSS, token overhead | External harnesses (EBP) | Reported by the harness in its JSON output |
@@ -268,8 +268,13 @@ A harness that runs past `--external-timeout` is killed and reported as
 
 `harnesses/` has reference implementations:
 
-- `bench_gemini_sdk.py` — the Google Gemini Python SDK without a framework
-- `bench_langgraph.py` — a LangGraph ReAct agent
+- `bench_gemini_sdk.py` — the Google Gen AI Python SDK with a hand-written tool loop, no framework
+- `bench_langgraph.py` — a LangGraph ReAct agent, each model call timed by a callback
+- `ebp.py` — what they share: the overhead arithmetic and the JSON output
+
+`loop_overhead` is the turn's time outside its model calls, per model call. Time each model call in
+the harness and leave that time out; a tool's simulated latency stays in, as it does for ADK-Rust.
+Each bundled harness runs one turn, so its P95 is that turn's value.
 
 Configure harnesses in a JSON file, as `harnesses/external-frameworks.json` does. A relative
 script path or `workingDir` resolves against the directory `cargo adk bench` runs in; the
@@ -294,10 +299,10 @@ bundled file expects the repository root:
 - **Real LLM calls** — no mocks; `InstrumentedLlm` sends temperature 0, `top_p` 1.0, and seed 42,
   leaving out the sampling parameters the model's capability row refuses or ignores (`gemini-helium`,
   the default, takes the seed only).
-- **Overhead isolation** — `InstrumentedLlm` records per-call timing; framework overhead is the
-  total turn time minus the LLM round trip.
-- **Same inputs** — every framework gets the same workload, model, and `BENCH_START_EPOCH_NS`
-  clock source.
+- **Overhead isolation** — `InstrumentedLlm` records the time spent waiting for the model, through
+  the last streamed chunk; framework overhead is the rest of the turn.
+- **Same inputs** — every framework gets the same workload and the model `--model` names. The
+  bundled harnesses send no `temperature` or `top_p`, which current Gemini models refuse or ignore.
 - **Cost awareness** — `--dry-run`, `--max-cost-usd`, and `--confirm-cost`.
 - **CI** — `--check-regression` exits with code 2 on a regression.
 
@@ -312,15 +317,16 @@ export GOOGLE_API_KEY="your-api-key"
 The Python harnesses need their dependencies:
 
 ```bash
-pip install google-generativeai langgraph langchain-google-genai langchain-core
+pip install google-genai langgraph langchain-google-genai langchain-core
 ```
 
 ## Measurement notes
 
 - **CV warning** — a coefficient of variation above 20% is reported as unstable; increase
   `--runs` or reduce system load.
-- **Memory** — Linux `/proc/self/statm` is the reference for published cross-framework memory
-  comparisons; macOS figures are informational.
+- **Cross-framework** — compare mean loop overhead only: cold start and peak RSS are measured
+  differently for ADK-Rust and for an external process. See
+  [Benchmarks](../docs/official_docs/evaluation/benchmarks.md#comparing-frameworks).
 - Results vary by hardware, network, and model; compare runs only within one model generation.
 
 ## License

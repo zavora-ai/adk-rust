@@ -6,8 +6,8 @@ The `adk-bench` crate and the `cargo adk bench` command benchmark ADK-Rust agent
 
 | Metric | Description |
 |--------|-------------|
-| Cold start | Time from launch to the first LLM call |
-| Agent loop overhead | Per-turn framework time: total turn time minus the LLM round trip |
+| Cold start | Time from creating the model to the first LLM call, in a process that is already running; an external harness reports the time from process spawn |
+| Agent loop overhead | Turn time not spent waiting for the model, per LLM call. The workload's simulated tool latency is included |
 | Concurrent throughput | Agents per second under Tokio async load (`--concurrency`, `--sweep`) |
 | Memory | Peak RSS during the measurement phase and its growth per concurrent agent, sampled on Linux and macOS |
 | Token overhead | Reported by external harnesses only, in their EBP output |
@@ -110,7 +110,9 @@ cargo adk bench --workload simple_tool_call --external-config adk-bench/harnesse
 ```
 
 The configuration lists each framework's `name`, `command`, `args`, `env`, and `workingDir`.
-`adk-bench/harnesses` contains harnesses for the Gemini Python SDK and LangGraph.
+`adk-bench/harnesses` contains harnesses for the Gemini Python SDK and LangGraph. Each runs the
+workload once, on the model `--model` names, and times every model call separately.
+[Benchmarks](../evaluation/benchmarks.md#comparing-frameworks) says which metrics compare.
 
 ## Workloads
 
@@ -121,8 +123,8 @@ The configuration lists each framework's `name`, `command`, `args`, `env`, and `
 | `parallel_tool_invocation` | Stock price, news, and analyst rating fetched concurrently |
 | `multi_agent_delegation` (`--experimental`) | A coordinator delegating research and writing to specialist agents |
 
-The multi-step and parallel workloads include simulated tool latency in their overhead
-measurement.
+Every workload's tools wait a fixed simulated latency, which its overhead measurement includes:
+10 ms in `simple_tool_call`, spread over the turn's two model calls.
 
 ## Programmatic Usage
 
@@ -150,8 +152,7 @@ concurrency 1.
 
 ## Further Reading
 
-`adk-bench/README.md` records historical results with the model and settings they were measured
-under, and describes the EBP output format.
+`adk-bench/README.md` describes the EBP output format and how to write a harness.
 
 ---
 

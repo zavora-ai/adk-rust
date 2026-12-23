@@ -1609,3 +1609,28 @@ fn transfer_targets_are_described_from_the_agent_tree() {
     assert_eq!(described["support"], "Account problems.");
     assert!(Runner::describe_agents(&root, &[]).is_empty());
 }
+
+#[tokio::test]
+async fn a_run_on_a_session_that_was_never_created_names_the_call_that_creates_it() {
+    let runner = Runner::builder()
+        .app_name("support")
+        .agent(Arc::new(MockAgent { name: "assistant".to_string() }))
+        .session_service(Arc::new(InMemorySessionService::new()))
+        .build()
+        .unwrap();
+
+    let mut events =
+        runner.run_str("alice", "s-1", Content::new("user").with_text("Hi")).await.unwrap();
+    let error = events.next().await.unwrap().unwrap_err();
+
+    assert_eq!(error.code, "session.not_found");
+    assert!(
+        error.message.starts_with(
+            "session 's-1' was not found for app 'support' and user 'alice'; a run does not create \
+             its session, so call `SessionService::create`"
+        ),
+        "{}",
+        error.message
+    );
+    assert!(events.next().await.is_none());
+}

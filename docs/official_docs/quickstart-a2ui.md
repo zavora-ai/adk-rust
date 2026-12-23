@@ -54,7 +54,7 @@ async fn send_invoice(args: InvoiceArgs) -> std::result::Result<Value, AdkError>
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let api_key = std::env::var("GOOGLE_API_KEY")?;
-    let model = Arc::new(GeminiModel::new(&api_key, "gemini-3.8-flash")?);
+    let model = Arc::new(GeminiModel::new(&api_key, "gemini-helium")?);
 
     let agent = LlmAgentBuilder::new("finance")
         .model(model)

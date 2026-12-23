@@ -39,7 +39,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
 
     let api_key = std::env::var("GOOGLE_API_KEY")?;
-    let model = GeminiModel::new(&api_key, "gemini-3.8-flash")?;
+    let model = GeminiModel::new(&api_key, "gemini-helium")?;
 
     let agent = LlmAgentBuilder::new("my_agent")
         .instruction("You are a helpful assistant.")
@@ -180,7 +180,7 @@ use std::sync::Arc;
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
     let api_key = std::env::var("GOOGLE_API_KEY")?;
-    let model = GeminiModel::new(&api_key, "gemini-3.8-flash")?;
+    let model = GeminiModel::new(&api_key, "gemini-helium")?;
 
     // 1. Agent with templated instruction
     let agent = LlmAgentBuilder::new("personalized")
@@ -274,7 +274,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
 
     let api_key = std::env::var("GOOGLE_API_KEY")?;
-    let model = GeminiModel::new(&api_key, "gemini-3.8-flash")?;
+    let model = GeminiModel::new(&api_key, "gemini-helium")?;
     let skill = std::fs::read_to_string("skills/blender-direct/SKILL.md")?;
 
     let agent = LlmAgentBuilder::new("trainer")
@@ -383,7 +383,7 @@ use std::sync::Arc;
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
     let api_key = std::env::var("GOOGLE_API_KEY")?;
-    let model = GeminiModel::new(&api_key, "gemini-3.8-flash")?;
+    let model = GeminiModel::new(&api_key, "gemini-helium")?;
 
     // Tool 1: Weather lookup
     let weather_tool = FunctionTool::new(
@@ -469,7 +469,7 @@ use std::sync::Arc;
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
     let api_key = std::env::var("GOOGLE_API_KEY")?;
-    let model = GeminiModel::new(&api_key, "gemini-3.8-flash")?;
+    let model = GeminiModel::new(&api_key, "gemini-helium")?;
 
     let extractor = LlmAgentBuilder::new("entity_extractor")
         .instruction("Extract entities from the given text.")
@@ -694,7 +694,7 @@ Every `LlmAgentBuilder` method. Methods marked with a feature exist, or take eff
 | `output_key(key)` | Saves response to state |
 | `include_contents(mode)` | History visibility |
 | `generate_content_config(GenerateContentConfig)` | Default generation settings for every request, merged with the request's own |
-| `temperature(f32)`, `top_p(f32)`, `top_k(i32)`, `max_output_tokens(i32)` | Set one field of the default `GenerateContentConfig` |
+| `temperature(f32)`, `top_p(f32)`, `top_k(i32)`, `max_output_tokens(i32)` | Set one field of the default `GenerateContentConfig`; Gemini Helium and Gemini 4 refuse the three sampling fields |
 | `max_iterations(n)` | Maximum LLM round-trips (default: 100) |
 | `history_processor(processor)` | Rewrites the agent's history before each model request; the turn continues from the result (see [History Processors](../callbacks/callbacks.md#history-processors)) |
 | `before_callback(callback)`, `after_callback(callback)` | Agent callbacks, around the agent's run (see [Agent Callbacks](../callbacks/callbacks.md#agent-callbacks)) |
@@ -1004,7 +1004,7 @@ use std::sync::Arc;
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     dotenvy::dotenv().ok();
     let api_key = std::env::var("GOOGLE_API_KEY")?;
-    let model = GeminiModel::new(&api_key, "gemini-3.8-flash")?;
+    let model = GeminiModel::new(&api_key, "gemini-helium")?;
 
     // Weather tool
     let weather = FunctionTool::new(

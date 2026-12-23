@@ -47,7 +47,7 @@ Requirements:
 - `GOOGLE_API_KEY` environment variable set
 - Network access to the Gemini API
 - For cross-framework comparison: Python 3 with the packages the harnesses in
-  `adk-bench/harnesses` import (`google-generativeai`, `langgraph`, `langchain-google-genai`,
+  `adk-bench/harnesses` import (`google-genai`, `langgraph`, `langchain-google-genai`,
   `langchain-core`), run from the repository root
 
 ## Methodology
@@ -63,11 +63,12 @@ Requirements:
 
 ### Overhead Isolation
 
-Each model call is timed by an instrumented model wrapper. Framework overhead is the turn time
-minus the time spent in model calls:
+Each model call is timed by an instrumented model wrapper, from the request to the last streamed
+chunk. Framework overhead is the turn time minus the time spent waiting for the model, per model
+call:
 
 ```
-loop_overhead = total_turn_time - sum(llm_round_trip_times)
+loop_overhead = (total_turn_time - sum(llm_round_trip_times)) / llm_calls
 ```
 
 Tool execution, including the simulated latency of a workload's tools, is part of the overhead.
@@ -76,8 +77,8 @@ Tool execution, including the simulated latency of a workload's tools, is part o
 
 | Metric | Definition | Why It Matters |
 |--------|------------|----------------|
-| Cold start | Time from the start of the run to the first model call | Affects serverless/container startup, CLI responsiveness |
-| Loop overhead | Turn time not spent in model calls, per turn | Compounds over multi-step agents |
+| Cold start | Time from creating the model to the first model call, in a running process | The setup an agent does before its first request; process launch is not included |
+| Loop overhead | Turn time not spent waiting for the model, per model call | Compounds over multi-step agents |
 | CV | Coefficient of variation (std_dev / mean × 100) | Measurement stability — lower = more reliable; a high CV is logged as a warning |
 
 ### Deterministic Configuration
@@ -85,10 +86,23 @@ Tool execution, including the simulated latency of a workload's tools, is part o
 The built-in workloads define their tools with fixed responses and simulated latency, so a run
 does no tool I/O. The external harnesses receive the same workload JSON file.
 
+### Comparing Frameworks
+
+An external harness runs in its own process, once per benchmark, while ADK-Rust's figures come
+from `--runs` iterations in the `cargo adk bench` process.
+
+| Metric | Comparable | Why |
+|--------|------------|-----|
+| Loop overhead (mean) | Yes | Both sides report the turn time outside model calls, simulated tool latency included, per model call |
+| Loop overhead (P95) | No | A harness measures one turn, so its P95 is that turn |
+| Cold start | No | A harness reports process spawn to the first model call, which includes the interpreter and imports; ADK-Rust reports setup inside a running process, after the warm-up runs |
+| Peak RSS | No | A harness reports the peak of its whole process; ADK-Rust samples the process that also hosts the benchmark runner, during the measurement phase |
+
+The Gemini SDK harness has no agent framework: its overhead is the harness's own tool loop.
+
 ### Limitations
 
 - Results depend on network conditions and Gemini API load
-- Cold start for Python frameworks includes interpreter startup
 - Free-tier Gemini quotas limit how many runs complete in a minute
 
 ## Tracking Regressions

@@ -101,7 +101,7 @@ use adk_rust::prelude::*;
 async fn main() -> AnyhowResult<()> {
     dotenvy::dotenv().ok();
     let api_key = std::env::var("GOOGLE_API_KEY")?;
-    let model = GeminiModel::new(&api_key, "gemini-3.8-flash")?;
+    let model = GeminiModel::new(&api_key, "gemini-helium")?;
 
     let agent = LlmAgentBuilder::new("assistant")
         .instruction("You are a helpful assistant.")
@@ -135,7 +135,7 @@ async fn main() -> AnyhowResult<()> {
 }
 ```
 
-`run()` checks `ANTHROPIC_API_KEY` → `OPENAI_API_KEY` → `GOOGLE_API_KEY` and builds the agent on the catalog default model of the first provider whose feature is compiled. `provider_from_env()` returns that model on its own, and first honors the Vertex opt-in flags `GOOGLE_GENAI_USE_ENTERPRISE` / `GOOGLE_GENAI_USE_VERTEXAI` (with `gemini-vertex`). The default `minimal` tier compiles only Gemini; add `openai` or `anthropic` to widen detection.
+`run()` checks the Vertex opt-in flags `GOOGLE_GENAI_USE_ENTERPRISE` / `GOOGLE_GENAI_USE_VERTEXAI` (with `gemini-vertex`), then `ANTHROPIC_API_KEY` → `OPENAI_API_KEY` → `GOOGLE_API_KEY` or `GEMINI_API_KEY`, and builds the agent on the catalog default model of the first provider whose feature is compiled. `provider_from_env()` returns that model on its own. The default `minimal` tier compiles only Gemini; add `openai` or `anthropic` to widen detection. When only the key of a provider left out of the build is set, both fail with the feature to enable.
 
 ## Adding Tools
 
@@ -329,7 +329,7 @@ Each enabled crate is re-exported as a module: `agent`, `model`, `tool`, `skill`
 3.1.0 is additive; a 3.0 project compiles unchanged.
 
 - Decision models: `DecisionModel`, typed decision turns, the decision gate, and the `decisions` feature (in `full`) for the Gemini Decisions, System One and logprob backends.
-- A `Receipt` for every metered model call, rate cards for every current-generation model, hierarchical budget ledgers and exactly-once model turns.
+- A `Receipt` for every metered model call and rate cards for every current-generation model. `BudgetLedger`, a budget tree your code reserves in, and `TurnJournal`, which makes a `DecisionTurn` exactly once; agent runs use neither.
 - `RequestOptions`: effort, tool choice, service tier, cache policy, end-user identity and compaction in one provider-neutral form.
 - Realtime: `openai-live` (GPT-Live 1.2), `muse-voice` (Muse Realtime Voice), `gemini-live-interactions` and `realtime-recovery`, each Experimental.
 - Defaults: `gemini-helium` for Gemini, `gpt-6.2-sol` for OpenAI and `gemini-live-1` for Gemini Live.

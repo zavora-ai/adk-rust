@@ -438,7 +438,8 @@ checkout fails. See [Payments and Commerce](payments.md#payment-policies).
 
 ## Budget tree
 
-A `BudgetLedger` (module `budget_tree`) caps a programme → batch → slot tree across processes.
+A `BudgetLedger` (module `budget_tree`) caps a programme → batch → slot tree across processes. Your
+code calls it around its own model calls; agent, graph and team runs do not reserve in it.
 `BudgetPath::new(["suave", "series-1", "slot-03"])` names a node; `BudgetCeilings` puts a ceiling
 on any node, over its whole life or per day or month in an IANA time zone
 (`BudgetWindow::month_in("Africa/Nairobi")`; zones other than UTC need `adk-core`'s `cron`
