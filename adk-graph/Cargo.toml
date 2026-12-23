@@ -109,8 +109,11 @@ proptest = "1.5"
 adk-action = { path = "../adk-action" }
 # For `SimpleToolContext` when testing a graph exposed as a tool.
 adk-tool = { path = "../adk-tool" }
-# For composing SequentialAgent/ParallelAgent/LoopAgent as graph nodes.
-adk-agent = { path = "../adk-agent" }
+# For composing SequentialAgent/ParallelAgent/LoopAgent as graph nodes. `guardrails`, with the
+# runner and its session, for the tests of which nodes screen the user's message.
+adk-agent = { path = "../adk-agent", features = ["guardrails"] }
+adk-runner = { path = "../adk-runner" }
+adk-session = { path = "../adk-session" }
 # `anthropic` for the live retention run and the live YAML workflow test.
 adk-model = { path = "../adk-model", default-features = false, features = ["anthropic"] }
 dotenvy = "0.15"

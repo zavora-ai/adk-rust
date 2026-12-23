@@ -113,6 +113,10 @@ impl Tool for PrefixedTool {
         self.inner.is_builtin()
     }
 
+    fn is_agent_delegation(&self) -> bool {
+        self.inner.is_agent_delegation()
+    }
+
     fn declaration(&self) -> Value {
         let mut decl = self.inner.declaration();
         if let Some(obj) = decl.as_object_mut() {

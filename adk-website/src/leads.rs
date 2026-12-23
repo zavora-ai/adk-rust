@@ -715,6 +715,18 @@ impl Tool for NurtureSend {
         self.inner.is_concurrency_safe()
     }
 
+    fn is_builtin(&self) -> bool {
+        self.inner.is_builtin()
+    }
+
+    fn batch_group(&self) -> Option<adk_core::BatchGroup> {
+        self.inner.batch_group()
+    }
+
+    fn is_agent_delegation(&self) -> bool {
+        self.inner.is_agent_delegation()
+    }
+
     async fn execute(&self, ctx: Arc<dyn adk_core::ToolContext>, args: Value) -> Result<Value> {
         let now = self.clock.now();
         if let Some(quiet) = &self.quiet

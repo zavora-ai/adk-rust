@@ -128,7 +128,9 @@ pub(crate) use at_effort::AtEffort;
 mod at_effort {
     use std::sync::Arc;
 
-    use adk_core::{Effort, Llm, LlmRequest, LlmResponseStream, Result, SchemaAdapter};
+    use adk_core::{
+        Effort, Llm, LlmRequest, LlmResponseStream, ModelCallScope, Result, SchemaAdapter,
+    };
     use async_trait::async_trait;
 
     /// A model whose requests carry `effort` unless they set their own: the distiller and
@@ -143,6 +145,12 @@ mod at_effort {
         pub(crate) fn wrap(inner: Arc<dyn Llm>, effort: Effort) -> Arc<dyn Llm> {
             Arc::new(Self { inner, effort })
         }
+
+        /// `request`, at this model's effort unless it names one.
+        fn at_effort(&self, mut request: LlmRequest) -> LlmRequest {
+            request.config.get_or_insert_with(Default::default).effort.get_or_insert(self.effort);
+            request
+        }
     }
 
     #[async_trait]
@@ -153,11 +161,23 @@ mod at_effort {
 
         async fn generate_content(
             &self,
-            mut request: LlmRequest,
+            request: LlmRequest,
             stream: bool,
         ) -> Result<LlmResponseStream> {
-            request.config.get_or_insert_with(Default::default).effort.get_or_insert(self.effort);
-            self.inner.generate_content(request, stream).await
+            self.inner.generate_content(self.at_effort(request), stream).await
+        }
+
+        async fn generate_content_metered(
+            &self,
+            scope: &ModelCallScope,
+            request: LlmRequest,
+            stream: bool,
+        ) -> Result<LlmResponseStream> {
+            self.inner.generate_content_metered(scope, self.at_effort(request), stream).await
+        }
+
+        async fn prewarm(&self) -> Result<()> {
+            self.inner.prewarm().await
         }
 
         fn schema_adapter(&self) -> &dyn SchemaAdapter {

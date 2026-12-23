@@ -261,6 +261,9 @@ impl Tool for PermissionTool {
     fn is_concurrency_safe(&self) -> bool {
         self.inner.is_concurrency_safe()
     }
+    fn is_agent_delegation(&self) -> bool {
+        self.inner.is_agent_delegation()
+    }
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value> {
         let result = self.inner.execute(ctx, args).await;
         match (&self.role, result) {
@@ -656,6 +659,9 @@ impl Tool for CredentialedTool {
     }
     fn is_concurrency_safe(&self) -> bool {
         self.inner.is_concurrency_safe()
+    }
+    fn is_agent_delegation(&self) -> bool {
+        self.inner.is_agent_delegation()
     }
 
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value> {
