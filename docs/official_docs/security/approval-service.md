@@ -40,7 +40,9 @@ PostgreSQL, Redis, MongoDB, Neo4j, or Firestore.
    call (a `RunCheckpointRef::AwaitingApproval` naming its fingerprint), such as a later run
    that held the call again while the request was still open. `adk-server`'s
    `DurableWorker` sets `RunConfig::durable_run_id` to the claimed run's ID, so a run it parks
-   on a held call is the run its approval wakes.
+   on a held call is the run its approval wakes. A decision may come before the run has
+   parked: the run store keeps the wake of a run that is still running, and the worker looks
+   for a decision once more as it parks, so the run resumes at once.
 5. The next run resumes the held call under its original call ID, and the governed path takes
    the decision. An edited call passes the `ToolPolicy` and the agent's tool screen again before
    it executes; a policy denial of the edit refuses the call. A run without a decision for the

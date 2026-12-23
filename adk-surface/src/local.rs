@@ -9,11 +9,12 @@ use std::time::Duration;
 use adk_artifact::{ArtifactService, VersionsRequest};
 use adk_core::audit_log::AuditActor;
 use adk_core::{
-    ApprovalAction, ApprovalDecision, ApprovalRequest, ApprovalResolution, ApprovalService,
-    ApprovalState, Content, DurableRunStore, ErrorCategory, Event, GovernanceControl,
-    ImageEvidence, InboxQuery, NewRun, RequestContext, RequestedCall, RequestedVia,
-    RunCheckpointRef, RunState, SessionId, UserId,
+    ApprovalAction, ApprovalDecision, ApprovalRequest, ApprovalResolution, ApprovalScope,
+    ApprovalService, ApprovalState, Content, DurableRunStore, ErrorCategory, Event,
+    GovernanceControl, ImageEvidence, InboxQuery, NewRun, RequestContext, RequestedCall,
+    RequestedVia, RunCheckpointRef, RunState, SessionId, UserId,
 };
+use adk_harness::take_over::TAKE_OVER_TOOL;
 use adk_harness::{
     ArgSpec, Harness, HarnessMode, RuleOwner, RulePredicate, RuleSuggestion, StandingDecision,
     StandingRule, SuggestedScope,
@@ -25,6 +26,7 @@ use adk_session::{CreateRequest, GetRequest, SessionService};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
+use tokio::sync::{Notify, oneshot};
 
 use crate::error::{Result, SurfaceError};
 use crate::evidence::{EvidenceBytes, EvidenceKept};
@@ -36,6 +38,13 @@ use crate::words;
 
 /// How many inbox entries one page reads.
 const INBOX_PAGE: usize = 200;
+
+/// How long after the last run of a session a decided call may take to appear in it.
+const HOLD_RECORDED_WITHIN: Duration = Duration::from_secs(5);
+
+/// The first and the longest wait between two looks for a decided call in its session.
+const HOLD_POLL: Duration = Duration::from_millis(20);
+const HOLD_POLL_MAX: Duration = Duration::from_millis(500);
 
 /// The action a call held again names as how the person asked for it.
 const HELD_AGAIN_ACTION: &str = "held-again";
@@ -90,6 +99,29 @@ pub struct LocalSource {
     prepared: Arc<PreparedRules>,
     /// The turns a harness or runner ran here that ended in an error; a kernel keeps its own.
     failed: Arc<FailedTurnLog>,
+    /// The decided calls that wait for their turn, by user and session.
+    decided: Arc<std::sync::Mutex<DecidedBySession>>,
+}
+
+type DecidedBySession = BTreeMap<(String, String), DecidedCalls>;
+
+/// The decided calls of a session that one task resumes together. A person's stop removes
+/// them, and with them the turn.
+struct DecidedCalls {
+    fingerprints: Vec<String>,
+    /// Has the task look at once at a call that joined; tells its calls from a later task's.
+    joined: Arc<Notify>,
+}
+
+/// Where the decided calls of a session stand in it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoldState {
+    /// It holds them all.
+    Held,
+    /// It does not hold one of them yet.
+    Unrecorded,
+    /// Nothing is left to resume.
+    Settled,
 }
 
 impl fmt::Debug for LocalSource {
@@ -315,6 +347,7 @@ impl LocalSourceBuilder {
             eval_fixtures: self.eval_fixtures,
             prepared,
             failed: Arc::default(),
+            decided: Arc::default(),
         })
     }
 }
@@ -1504,7 +1537,9 @@ impl Source for LocalSource {
                     && matches!(process.run.state, RunState::Running | RunState::Queued)
             }));
         }
-        Ok(self.active_sessions(user).iter().any(|active| active == session))
+        // A decided call that waits to be resumed goes before queued input, as its turn does.
+        Ok(self.active_sessions(user).iter().any(|active| active == session)
+            || self.decided().contains_key(&(user.to_string(), session.to_string())))
     }
 
     /// A kernel's failed processes of the session, each with the error its run recorded;
@@ -1625,11 +1660,14 @@ impl Source for LocalSource {
     }
 
     /// A kernel kills the session's running and queued runs; a harness or a runner cancels its
-    /// run in flight. A run waiting on a decision is left to wait.
+    /// run in flight, and the turn a decided call waits to start does not start. A run waiting
+    /// on a decision is left to wait.
     async fn stop_turn(&self, caller: &Caller, session: &str) -> Result<bool> {
         let user = caller.user_id();
+        // Before the run is interrupted: its end is what the wait looks for.
+        let waited = self.decided().remove(&(user.to_string(), session.to_string())).is_some();
         if let Some((kernel, _)) = &self.kernel {
-            let mut stopped = false;
+            let mut stopped = waited;
             for process in self.processes(user).await? {
                 let run = &process.run;
                 if run.session_id.as_deref() == Some(session)
@@ -1641,12 +1679,9 @@ impl Source for LocalSource {
             }
             return Ok(stopped);
         }
-        let runner: &Runner = match (&self.harness, &self.runner) {
-            (Some(harness), _) => harness.runner(),
-            (None, Some(runner)) => runner,
-            (None, None) => return Err(SurfaceError::unsupported("stopping a turn")),
-        };
-        Ok(runner.interrupt_identity(runner.app_name(), user, session))
+        let runner =
+            self.own_runner().ok_or_else(|| SurfaceError::unsupported("stopping a turn"))?;
+        Ok(runner.interrupt_identity(runner.app_name(), user, session) || waited)
     }
 
     /// The turn this process runs takes the message: a kernel's claim of the session on this
@@ -1656,11 +1691,7 @@ impl Source for LocalSource {
         let receipt = if let Some((kernel, _)) = &self.kernel {
             kernel.steer(user, session, text).await?.map(|steering| steering.receipt)
         } else {
-            let runner: &Runner = match (&self.harness, &self.runner) {
-                (Some(harness), _) => harness.runner(),
-                (None, Some(runner)) => runner,
-                (None, None) => return Ok(None),
-            };
+            let Some(runner) = self.own_runner() else { return Ok(None) };
             // Nothing reaches an agent while everything is stopped.
             if let Some(governance) = &self.governance {
                 governance.check()?;
@@ -1754,6 +1785,8 @@ impl Source for LocalSource {
     }
 
     async fn stop_all(&self, caller: &Caller, reason: &str) -> Result<()> {
+        // A turn that waits to start would outlast the stop, and start after "Resume all".
+        self.decided().clear();
         let actor = AuditActor::subject(caller.subject.clone());
         if let Some((kernel, _)) = &self.kernel {
             kernel.freeze(reason, actor).await?;
@@ -2203,6 +2236,11 @@ impl LocalSource {
     /// Resumes the session of a decided `request` (spec 3.3 §7.3): a durable run parked on the
     /// call is woken by the approval service; a call held in a plain run resumes with an
     /// empty turn, as `Harness::resume` does, as the person who answered when it is theirs.
+    ///
+    /// A card shows once its request is stored; the run records the held call in the session
+    /// only after the calls beside it have finished. A turn started before that finds nothing
+    /// to resume, so a call decided that early is resumed in the background once the session
+    /// holds it. Calls decided meanwhile join it, so one turn resumes them all.
     async fn resume_decided(
         &self,
         request: &ApprovalRequest,
@@ -2211,19 +2249,191 @@ impl LocalSource {
         if request.run_id.is_some() && self.kernel.is_some() {
             return Ok(());
         }
-        if self.harness.is_none() && self.runner.is_none() {
+        if self.own_runner().is_none() {
             return Ok(());
         }
-        self.run_turn(&request.scope.user_id, &request.scope.session_id, "", caller).await
+        // Asked by a call that is still running, which reads the answer itself: the session
+        // never holds it, and there is no turn to start.
+        if request.tool_name == TAKE_OVER_TOOL
+            || crate::project::elicitation_server(&request.tool_name).is_some()
+        {
+            return Ok(());
+        }
+        let scope = request.scope.clone();
+        let joined = {
+            let mut decided = self.decided();
+            let key = (scope.user_id.clone(), scope.session_id.clone());
+            if let Some(calls) = decided.get_mut(&key) {
+                calls.fingerprints.push(request.fingerprint.clone());
+                calls.joined.notify_one();
+                return Ok(());
+            }
+            let joined = Arc::new(Notify::new());
+            let fingerprints = vec![request.fingerprint.clone()];
+            decided.insert(key, DecidedCalls { fingerprints, joined: joined.clone() });
+            joined
+        };
+        let (first, at_once) = oneshot::channel();
+        let (source, caller) = (self.clone(), caller.cloned());
+        tokio::spawn(async move {
+            source.resume_once_held(&scope, caller.as_ref(), &joined, first).await;
+        });
+        // The outcome of a turn started at once; the sender is dropped when the call waits.
+        at_once.await.unwrap_or(Ok(()))
+    }
+
+    /// Starts the turn that resumes the session's decided calls once it holds them: waits
+    /// while a run of the session is in flight, then for [`HOLD_RECORDED_WITHIN`]. Ends without
+    /// a turn when a person stopped it or nothing is left to resume. `first` gets the outcome
+    /// of a turn started without waiting.
+    async fn resume_once_held(
+        &self,
+        scope: &ApprovalScope,
+        caller: Option<&Caller>,
+        joined: &Arc<Notify>,
+        first: oneshot::Sender<Result<()>>,
+    ) {
+        let (user, session) = (scope.user_id.as_str(), scope.session_id.as_str());
+        let key = (scope.user_id.clone(), scope.session_id.clone());
+        let mut first = Some(first);
+        let mut poll = HOLD_POLL;
+        let mut last_run = tokio::time::Instant::now();
+        let mut resumed = false;
+        // Gone once a person stopped the turn.
+        while let Some(calls) = self.decided_calls(&key, joined) {
+            // Read before the session: a run that has ended has recorded what it held.
+            let running = self.active_sessions(user).iter().any(|active| active == session);
+            if running {
+                last_run = tokio::time::Instant::now();
+            }
+            let state = if resumed && running {
+                // The turn started here may still take the calls that joined while it started.
+                HoldState::Unrecorded
+            } else {
+                self.hold_state(scope, &calls).await
+            };
+            if state == HoldState::Unrecorded && last_run.elapsed() < HOLD_RECORDED_WITHIN {
+                first = None;
+                let _ = tokio::time::timeout(poll, joined.notified()).await;
+                poll = (poll * 2).min(HOLD_POLL_MAX);
+                continue;
+            }
+            if state == HoldState::Unrecorded {
+                tracing::warn!(session.id = %session, "a decided call did not appear in its session; starting a turn without it");
+            }
+            resumed = state != HoldState::Settled;
+            if resumed {
+                // Stopped while the session was read.
+                if self.decided_calls(&key, joined).is_none() {
+                    return;
+                }
+                let turn = self.run_turn(user, session, "", caller).await;
+                match first.take() {
+                    Some(first) => {
+                        // A caller that is gone has no use for the outcome.
+                        let _ = first.send(turn);
+                    }
+                    None => {
+                        if let Err(error) = turn {
+                            tracing::warn!(error = %error, session.id = %session, "the decided call could not be resumed");
+                        }
+                    }
+                }
+            }
+            let mut decided = self.decided();
+            // Removed once the turn is registered as running, so `busy` has no gap.
+            if let Some(left) =
+                decided.get_mut(&key).filter(|left| Arc::ptr_eq(&left.joined, joined))
+            {
+                left.fingerprints.drain(..calls.len());
+                if left.fingerprints.is_empty() {
+                    decided.remove(&key);
+                    return;
+                }
+            } else {
+                // Stopped while the turn started, before there was a run to interrupt.
+                if resumed && let Some(runner) = self.own_runner() {
+                    runner.interrupt_identity(runner.app_name(), user, session);
+                }
+                return;
+            }
+            poll = HOLD_POLL;
+            last_run = tokio::time::Instant::now();
+        }
+    }
+
+    /// Where the decided `calls` stand in their session, read as the agent that resumes them
+    /// reads it. They are settled when the session is deleted, when other turns took every
+    /// decision, and when everything was stopped before the session held them.
+    async fn hold_state(&self, scope: &ApprovalScope, calls: &[String]) -> HoldState {
+        let events = match self.transcript(&scope.user_id, &scope.session_id).await {
+            Ok(Some(events)) => events,
+            Ok(None) => return HoldState::Settled,
+            Err(error) => {
+                tracing::debug!(error = %error, session.id = %scope.session_id, "the session of a decided call could not be read");
+                Vec::new()
+            }
+        };
+        let store = self.approvals.as_ref().and_then(|approvals| approvals.approval_store());
+        let mut state = HoldState::Settled;
+        for fingerprint in calls {
+            let held = events
+                .iter()
+                .rfind(|event| {
+                    event
+                        .actions
+                        .tool_confirmation
+                        .as_ref()
+                        .is_some_and(|request| request.fingerprint() == *fingerprint)
+                })
+                .is_some_and(|hold| {
+                    adk_core::held_tool_calls(&events, &hold.author, &hold.branch)
+                        .iter()
+                        .any(|call| call.request.fingerprint() == *fingerprint)
+                });
+            if held {
+                state = HoldState::Held;
+                continue;
+            }
+            let taken = match &store {
+                Some(store) => matches!(store.has_decision(scope, fingerprint).await, Ok(false)),
+                None => false,
+            };
+            if !taken {
+                // A run a stop ended records nothing more.
+                return match self.stopped().await {
+                    Ok(true) => HoldState::Settled,
+                    Ok(false) | Err(_) => HoldState::Unrecorded,
+                };
+            }
+        }
+        state
+    }
+
+    /// The session's decided calls, while they are the ones `joined` belongs to.
+    fn decided_calls(&self, key: &(String, String), joined: &Arc<Notify>) -> Option<Vec<String>> {
+        self.decided()
+            .get(key)
+            .filter(|calls| Arc::ptr_eq(&calls.joined, joined))
+            .map(|calls| calls.fingerprints.clone())
+    }
+
+    fn decided(&self) -> std::sync::MutexGuard<'_, DecidedBySession> {
+        self.decided.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The runner turns run on without a kernel: the harness's, else the app's.
+    fn own_runner(&self) -> Option<&Runner> {
+        match (&self.harness, &self.runner) {
+            (Some(harness), _) => Some(harness.runner()),
+            (None, Some(runner)) => Some(runner),
+            (None, None) => None,
+        }
     }
 
     /// The sessions of `user` in this application with a run in flight, oldest first.
     fn active_sessions(&self, user: &str) -> Vec<String> {
-        let runs = match (&self.harness, &self.runner) {
-            (Some(harness), _) => harness.runner().active_runs(),
-            (None, Some(runner)) => runner.active_runs(),
-            (None, None) => Vec::new(),
-        };
+        let runs = self.own_runner().map(Runner::active_runs).unwrap_or_default();
         let mut sessions: Vec<String> = runs
             .into_iter()
             .filter(|run| run.user_id.as_ref() == user && run.app_name.as_ref() == self.app)

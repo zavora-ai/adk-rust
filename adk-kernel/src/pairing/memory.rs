@@ -108,6 +108,17 @@ impl DeviceStore for InMemoryDeviceStore {
         Ok(true)
     }
 
+    async fn put_attachment_if_present(&self, attachment: DeviceAttachment) -> Result<bool> {
+        let key = (attachment.holder.clone(), attachment.kind.clone(), attachment.key.clone());
+        match self.attachments.write().await.get_mut(&key) {
+            Some(held) => {
+                *held = attachment;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     async fn attachments(
         &self,
         holder: &AttachmentHolder,

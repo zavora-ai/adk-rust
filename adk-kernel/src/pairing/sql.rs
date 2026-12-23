@@ -51,6 +51,10 @@ pub(crate) const PUT_ATTACHMENT_IF_ABSENT: &str = "\
 INSERT INTO adk_kernel_device_attachments (holder, kind, key, updated_us, record) \
 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (holder, kind, key) DO NOTHING";
 
+pub(crate) const PUT_ATTACHMENT_IF_PRESENT: &str = "\
+UPDATE adk_kernel_device_attachments SET updated_us = $4, record = $5 \
+WHERE holder = $1 AND kind = $2 AND key = $3";
+
 pub(crate) const LIST_ATTACHMENTS: &str =
     "SELECT record FROM adk_kernel_device_attachments WHERE holder = $1 AND kind = $2 ORDER BY key";
 
@@ -208,6 +212,24 @@ macro_rules! sql_device_store {
                 attachment: $crate::pairing::DeviceAttachment,
             ) -> $crate::error::Result<bool> {
                 let done = sqlx::query($crate::pairing::sql::PUT_ATTACHMENT_IF_ABSENT)
+                    .bind(attachment.holder.key())
+                    .bind(&attachment.kind)
+                    .bind(&attachment.key)
+                    .bind(attachment.updated_at.timestamp_micros())
+                    .bind(serde_json::to_string(&attachment)?)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(|e| {
+                        $crate::pairing::sql::db_error($backend, "write an attachment to", &e)
+                    })?;
+                Ok(done.rows_affected() == 1)
+            }
+
+            async fn put_attachment_if_present(
+                &self,
+                attachment: $crate::pairing::DeviceAttachment,
+            ) -> $crate::error::Result<bool> {
+                let done = sqlx::query($crate::pairing::sql::PUT_ATTACHMENT_IF_PRESENT)
                     .bind(attachment.holder.key())
                     .bind(&attachment.kind)
                     .bind(&attachment.key)

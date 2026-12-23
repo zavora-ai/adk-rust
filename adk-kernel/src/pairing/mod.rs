@@ -499,6 +499,21 @@ pub trait DeviceStore: Send + Sync {
         Err(no_attachments())
     }
 
+    /// Replaces the attachment with `attachment`'s holder, kind and key, and keeps nothing when
+    /// there is none; whether it wrote. A removed attachment stays removed, whichever replica
+    /// removed it.
+    ///
+    /// The default is made of [`attachments`](Self::attachments) and
+    /// [`put_attachment`](Self::put_attachment); a backend replaces it with one atomic write.
+    async fn put_attachment_if_present(&self, attachment: DeviceAttachment) -> Result<bool> {
+        let held = self.attachments(&attachment.holder, &attachment.kind).await?;
+        if !held.iter().any(|one| one.key == attachment.key) {
+            return Ok(false);
+        }
+        self.put_attachment(attachment).await?;
+        Ok(true)
+    }
+
     /// `holder`'s attachments of `kind`, by key.
     async fn attachments(
         &self,
