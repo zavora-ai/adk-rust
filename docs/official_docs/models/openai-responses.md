@@ -752,6 +752,7 @@ the session's next message and runs the agent that made the call on it:
 | The call's latest answer is not pending | Fails with `agent.deliver_tool_result.not_pending` |
 | A turn runs on the session — the run that made the call, another delivery, any other run | Fails with `agent.deliver_tool_result.session_busy`; of two concurrent deliveries exactly one goes on |
 | The agent that made the call is not in the runner's tree | Fails with `agent.deliver_tool_result.no_agent` |
+| The agent does not implement `Agent::screen_late_tool_result`, such as a custom wrapper that does not delegate it | Fails with `agent.deliver_tool_result.not_screened`; the call stays pending |
 | The issuing agent's tool guardrails withhold or revise the result | The screened result is saved and sent, as for a result received in a run |
 
 A model without async tools receives the long-running tool as an ordinary function tool, the

@@ -20,6 +20,26 @@ pub enum GraphError {
     #[error("Node not found: {0}")]
     NodeNotFound(String),
 
+    /// A resumed checkpoint still has to run nodes this graph does not have.
+    ///
+    /// Raised before any node runs, and nothing is stored, so the thread stays
+    /// resumable by a graph that has the nodes.
+    #[error(
+        "cannot resume thread '{thread_id}' from checkpoint '{checkpoint_id}': it still has to run \
+         '{list}', which this graph does not have. Resume it with a graph that has a node of each \
+         name, for example the old name kept with an edge to its replacement, or delete the \
+         thread to start over",
+        list = .nodes.join("', '")
+    )]
+    PendingNodesNotFound {
+        /// The thread being resumed.
+        thread_id: String,
+        /// The checkpoint the resume loaded.
+        checkpoint_id: String,
+        /// The missing nodes' names, sorted.
+        nodes: Vec<String>,
+    },
+
     /// Edge target not found
     #[error("Edge target not found: {0}")]
     EdgeTargetNotFound(String),
@@ -244,7 +264,9 @@ impl From<GraphError> for adk_core::AdkError {
         }
         let (category, code) = match &err {
             GraphError::InvalidGraph(_) => (ErrorCategory::InvalidInput, "graph.invalid"),
-            GraphError::NodeNotFound(_) => (ErrorCategory::NotFound, "graph.node_not_found"),
+            GraphError::NodeNotFound(_) | GraphError::PendingNodesNotFound { .. } => {
+                (ErrorCategory::NotFound, "graph.node_not_found")
+            }
             GraphError::EdgeTargetNotFound(_) => {
                 (ErrorCategory::NotFound, "graph.edge_target_not_found")
             }
