@@ -360,7 +360,7 @@ a `PipelineHandle` with `input_tx` and `output_rx` channels, shared `metrics`, a
 |----------------|------|---------------------|
 | `build_tts()` | Text → TTS → audio | `tts` |
 | `build_stt()` | Audio → STT → transcript | `stt` |
-| `build_voice_agent()` | Audio → VAD → STT → agent → TTS → audio | `tts`, `stt`, `vad`, `agent` |
+| `build_voice_agent()` | Audio → VAD → STT → agent → TTS → audio | `tts`, `stt`, `vad`, and `agent` or `runner` |
 | `build_transform()` | Audio → `FxChain` → audio | `pre_fx` (optional) |
 | `build_music()` | Text → music provider → audio | `music` |
 
@@ -393,6 +393,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 `PipelineMetrics` records `tts_latency_ms`, `stt_latency_ms`, `llm_latency_ms`, `total_audio_ms`,
 and `vad_speech_ratio`. `pipeline::presets` has `ivr_pipeline(tts, stt, vad, agent)`,
 `podcast_pipeline(tts)`, `transcription_pipeline(stt)`, and `enhance_pipeline()`.
+
+### Voice agent
+
+`build_voice_agent()` runs the agent once for each thing the caller says, and for each
+`PipelineInput::Text`, and speaks its answer sentence by sentence as it is generated. Thinking
+and tool output are not spoken. When a turn fails, the failure is logged, no further sentence is
+spoken, and the next turn runs.
+
+| Set | The conversation is kept |
+|-----|--------------------------|
+| `agent(agent)` | In memory, for as long as the pipeline runs |
+| `runner(runner, user_id, session_id)` | In your runner's session service, under its policies, budget and ledgers; the session must exist |
+
+Input that arrives during a turn waits for its end, so the caller cannot interrupt the agent.
+`adk-realtime` has voice agents that can be interrupted.
 
 ### SentenceChunker
 

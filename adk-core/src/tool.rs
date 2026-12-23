@@ -684,6 +684,50 @@ impl BatchGroup {
     }
 }
 
+/// Whether calls of `tool` may run beside other calls: the tool is read-only, declares itself
+/// safe for concurrent execution, and belongs to no ordered batch.
+///
+/// [`ToolExecutionStrategy::Auto`] and the realtime runners overlap only such calls. Any other
+/// call runs alone, in the order the model made it.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_core::{Result, Tool, ToolContext, tool_may_overlap};
+/// use async_trait::async_trait;
+/// use serde_json::Value;
+/// use std::sync::Arc;
+///
+/// struct Lookup {
+///     concurrency_safe: bool,
+/// }
+///
+/// #[async_trait]
+/// impl Tool for Lookup {
+///     fn name(&self) -> &str {
+///         "lookup"
+///     }
+///     fn description(&self) -> &str {
+///         "Looks an order up"
+///     }
+///     fn is_read_only(&self) -> bool {
+///         true
+///     }
+///     fn is_concurrency_safe(&self) -> bool {
+///         self.concurrency_safe
+///     }
+///     async fn execute(&self, _ctx: Arc<dyn ToolContext>, _args: Value) -> Result<Value> {
+///         Ok(Value::Null)
+///     }
+/// }
+///
+/// assert!(tool_may_overlap(&Lookup { concurrency_safe: true }));
+/// assert!(!tool_may_overlap(&Lookup { concurrency_safe: false }));
+/// ```
+pub fn tool_may_overlap(tool: &dyn Tool) -> bool {
+    tool.is_read_only() && tool.is_concurrency_safe() && tool.batch_group().is_none()
+}
+
 /// Context available to tools during execution.
 ///
 /// Extends [`CallbackContext`] with tool-specific operations like accessing

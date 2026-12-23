@@ -1,5 +1,5 @@
 use crate::RealtimeSession;
-use crate::audio::AudioChunk;
+use crate::audio::{AudioChunk, AudioEncoding};
 use crate::error::{RealtimeError, Result};
 use crate::events::{ClientEvent, ServerEvent, ToolResponse};
 use crate::session::ContextMutationOutcome;
@@ -42,6 +42,13 @@ pub trait OpenAITransportLink: Send + Sync {
         self.send_raw(&event).await
     }
 
+    /// Whether OpenAI plays the model's audio out itself, over WebRTC or a SIP call. It then
+    /// knows what the user heard and truncates an interrupted reply on its own, and an
+    /// interruption by the client also clears its output buffer.
+    fn provider_plays_audio(&self) -> bool {
+        false
+    }
+
     /// Trigger a specific native configuration logic payload if needed by the transport
     /// Note: mostly WebRTC uses configure_session dynamically over the data channel
     async fn configure_session(&self, config: crate::config::RealtimeConfig) -> Result<()> {
@@ -50,7 +57,8 @@ pub trait OpenAITransportLink: Send + Sync {
             "type": "session.update",
             "session": update_json
         });
-        tracing::info!(payload = %serde_json::to_string_pretty(&event).unwrap_or_default(), "sending session.update to OpenAI");
+        // Without the payload: it holds the instructions, which can be private.
+        tracing::debug!("sending session.update to OpenAI");
         self.send_raw(&event).await
     }
 }
@@ -97,9 +105,7 @@ pub(crate) fn convert_config_to_openai(config: &crate::config::RealtimeConfig) -
     }
 
     // ─── Audio configuration (nested GA format) ─────────────────────────────
-    let mut audio_input = json!({
-        "format": { "type": "audio/pcm", "rate": 24000 }
-    });
+    let mut audio_input = json!({ "format": audio_format(config.input_audio_format) });
 
     // Transcription model is config-driven (e.g. "whisper-1", "gpt-4o-transcribe",
     // "gpt-realtime-whisper"). Language is left unset so the API auto-detects;
@@ -110,11 +116,12 @@ pub(crate) fn convert_config_to_openai(config: &crate::config::RealtimeConfig) -
 
     // Turn detection / VAD — nested under audio.input in GA
     if let Some(vad) = &config.turn_detection {
-        let turn_detection = match vad.mode {
+        let interrupt_response = vad.interrupt_response.unwrap_or(true);
+        audio_input["turn_detection"] = match vad.mode {
             VadMode::ServerVad => {
                 let mut cfg = json!({
                     "type": "server_vad",
-                    "interrupt_response": true
+                    "interrupt_response": interrupt_response
                 });
                 if let Some(ms) = vad.silence_duration_ms {
                     cfg["silence_duration_ms"] = json!(ms);
@@ -125,29 +132,25 @@ pub(crate) fn convert_config_to_openai(config: &crate::config::RealtimeConfig) -
                 if let Some(prefix) = vad.prefix_padding_ms {
                     cfg["prefix_padding_ms"] = json!(prefix);
                 }
-                Some(cfg)
+                cfg
             }
             VadMode::SemanticVad => {
                 let mut cfg = json!({
                     "type": "semantic_vad",
-                    "interrupt_response": true
+                    "interrupt_response": interrupt_response
                 });
                 if let Some(eagerness) = &vad.eagerness {
                     cfg["eagerness"] = json!(eagerness);
                 }
-                Some(cfg)
+                cfg
             }
-            VadMode::None => None,
+            // An absent key keeps the server's VAD on; `null` turns it off.
+            VadMode::None => Value::Null,
         };
-        if let Some(td) = turn_detection {
-            audio_input["turn_detection"] = td;
-        }
     }
 
     // Audio output
-    let mut audio_output = json!({
-        "format": { "type": "audio/pcm", "rate": 24000 }
-    });
+    let mut audio_output = json!({ "format": audio_format(config.output_audio_format) });
 
     if let Some(voice) = &config.voice {
         audio_output["voice"] = json!(voice);
@@ -195,6 +198,16 @@ pub(crate) fn convert_config_to_openai(config: &crate::config::RealtimeConfig) -
     }
 
     session_config
+}
+
+/// The `audio.*.format` object of `encoding`. PCM runs at 24 kHz, the only rate the API takes,
+/// and G.711 at 8 kHz.
+fn audio_format(encoding: Option<AudioEncoding>) -> Value {
+    match encoding.unwrap_or_default() {
+        AudioEncoding::Pcm16 => json!({ "type": "audio/pcm", "rate": 24000 }),
+        AudioEncoding::G711Ulaw => json!({ "type": "audio/pcmu" }),
+        AudioEncoding::G711Alaw => json!({ "type": "audio/pcma" }),
+    }
 }
 
 /// The session object for a session attached to a SIP call: [`convert_config_to_openai`]
@@ -317,7 +330,29 @@ impl<T: OpenAITransportLink> RealtimeSession for OpenAIProtocolHandler<T> {
     }
 
     async fn interrupt(&self) -> Result<()> {
-        let event = json!({ "type": "response.cancel" });
+        self.transport.send_raw(&json!({ "type": "response.cancel" })).await?;
+        if self.transport.provider_plays_audio() {
+            self.transport.send_raw(&json!({ "type": "output_audio_buffer.clear" })).await?;
+        }
+        Ok(())
+    }
+
+    async fn truncate_audio(
+        &self,
+        item_id: &str,
+        content_index: u32,
+        heard: std::time::Duration,
+    ) -> Result<()> {
+        if self.transport.provider_plays_audio() {
+            return Ok(());
+        }
+        let event = json!({
+            "type": "conversation.item.truncate",
+            "item_id": item_id,
+            "content_index": content_index,
+            // Rounded down: more than the item holds is refused.
+            "audio_end_ms": heard.as_millis() as u64
+        });
         self.transport.send_raw(&event).await
     }
 
@@ -476,5 +511,57 @@ mod tests {
         assert_eq!(content.len(), 2);
         assert_eq!(content[0]["text"], "First");
         assert_eq!(content[1]["text"], "Last");
+    }
+
+    /// The instructions of a session can be private, so configuring one never logs them.
+    #[tokio::test]
+    async fn configuring_a_session_does_not_log_its_instructions() {
+        #[derive(Clone, Default)]
+        struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct Link;
+        #[async_trait]
+        impl OpenAITransportLink for Link {
+            fn session_id(&self) -> &str {
+                "link"
+            }
+            fn is_connected(&self) -> bool {
+                true
+            }
+            async fn receive_raw(&self) -> Option<Result<ServerEvent>> {
+                None
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn send_raw(&self, payload: &Value) -> Result<()> {
+                assert_eq!(payload["session"]["instructions"], "The vault code is 4711.");
+                Ok(())
+            }
+        }
+
+        let logs = Captured::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        {
+            let _capturing = tracing::subscriber::set_default(subscriber);
+            let config = crate::config::RealtimeConfig::default()
+                .with_instruction("The vault code is 4711.");
+            Link.configure_session(config).await.unwrap();
+        }
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("session.update"), "{logged}");
+        assert!(!logged.contains("4711"), "{logged}");
     }
 }

@@ -23,7 +23,7 @@
 //!
 //! # Metering
 //!
-//! A session connected in a metered [`ModelCallScope`](adk_core::ModelCallScope) — the scope
+//! A session connected in a metered [`ModelCallScope`] — the scope
 //! `RealtimeAgent` and `RealtimeRunner` connect in, or one given with
 //! [`GeminiInteractionsModel::with_scope`] — meters its own tokens at the model's prices
 //! ([`InteractionsPricing`]):
@@ -32,7 +32,7 @@
 //! |-------|-----------------------|
 //! | connect | Reserves a hold of 4,096 tokens at the card's highest rate before creating the interaction; a refusal fails the connect, and a model with no prices is refused by any cost cap |
 //! | a running total | Reserves the next hold, then commits what the total adds, with a receipt naming the interaction |
-//! | a refused hold | Returns [`RealtimeError::SpendRefused`](crate::RealtimeError::SpendRefused) once, sends `interaction.cancel`, and keeps the open hold for the rest |
+//! | a refused hold | Returns [`RealtimeError::SpendRefused`] once, sends `interaction.cancel`, and keeps the open hold for the rest |
 //! | an end mid-turn with no final total | Commits the open hold's bound for the unreported output |
 //! | an end with nothing unreported | Releases the open hold |
 //!

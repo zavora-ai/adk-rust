@@ -223,6 +223,11 @@ impl<H: EventHandler> EventHandler for LiveKitEventHandler<H> {
         self.inner.on_response_done().await
     }
 
+    async fn on_disconnect(&self) -> Result<()> {
+        self.state.lock().clear_pending_state("disconnect");
+        self.inner.on_disconnect().await
+    }
+
     async fn on_error(&self, error: &RealtimeError) -> Result<()> {
         self.state.lock().clear_pending_state("error");
         self.inner.on_error(error).await
