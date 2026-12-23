@@ -4028,12 +4028,19 @@ mod tests {
     /// The hooks of a kernel whose counter and store leave room between reading an amount and
     /// recording it, and the claim of a process they watch.
     async fn metered_claim() -> (Kernel, KernelHooks, Arc<SlowMeter>, adk_core::RunRecord) {
+        metered_claim_under(Quotas::default()).await
+    }
+
+    async fn metered_claim_under(
+        quotas: Quotas,
+    ) -> (Kernel, KernelHooks, Arc<SlowMeter>, adk_core::RunRecord) {
         use adk_server::background::WorkerHooks;
 
         let meter = Arc::new(SlowMeter(std::sync::atomic::AtomicU64::new(700)));
         let kernel = Kernel::builder()
             .config(
                 KernelConfig::default()
+                    .with_quotas(quotas)
                     .with_control(ControlPlaneConfig::default().without_socket()),
             )
             .run_store(Arc::new(InMemoryRunStore::new()))
@@ -4108,6 +4115,33 @@ mod tests {
             let later = if second == "park" { 0 } else { 200 };
             assert_eq!(recorded(&kernel, &run).await, 1_500 + later, "{pair}, then a tick");
         }
+    }
+
+    /// A tick that finds the daily cap reached as the run parks for an approval gives it no wake:
+    /// the run would be woken the next day although nobody has decided.
+    #[tokio::test(start_paused = true)]
+    async fn a_tick_does_not_hold_a_run_that_has_parked_for_an_approval() {
+        use adk_server::background::WorkerHooks;
+
+        let (kernel, hooks, meter, run) =
+            metered_claim_under(Quotas::new().with_daily_spend_cap(1_000)).await;
+        meter.0.fetch_add(1_500, Ordering::SeqCst);
+        hooks.sup.attribute_all().await;
+        let sup = Arc::clone(&hooks.sup);
+        let gate = sup.admission.lock().await;
+        let ticking = Arc::clone(&hooks.sup);
+        let tick = tokio::spawn(async move { ticking.hold_all_over_cap().await });
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let parked = parked(&run);
+        let park = tokio::spawn(async move {
+            hooks.on_park(&parked, adk_server::background::ParkReason::AwaitingApproval).await;
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(gate);
+        tick.await.unwrap();
+        park.await.unwrap();
+        let meta = kernel.processes().get(&run.run_id).await.unwrap().unwrap().meta;
+        assert_eq!((meta.wake, meta.labels.get("kernel.admission")), (None, None));
     }
 
     /// A worker that stops drops the attempt, and with it the hook that is recording what the
