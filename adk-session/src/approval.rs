@@ -358,47 +358,56 @@ macro_rules! sql_approval_store {
                 fingerprint: &str,
                 request: &ToolConfirmationRequest,
             ) -> Result<()> {
-                sqlx::query(RECORD_PENDING)
-                    .bind(&scope.app_name)
-                    .bind(&scope.user_id)
-                    .bind(&scope.session_id)
-                    .bind(fingerprint)
-                    .bind(to_json(request)?)
-                    .bind(Utc::now().timestamp_micros())
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| store_error(format!("approval store write failed: {e}")))?;
-                Ok(())
+                let (pool, scope, fingerprint, request) =
+                    (self.pool.clone(), scope.clone(), fingerprint.to_string(), request.clone());
+                adk_core::run_on_own_task(async move {
+                    sqlx::query(RECORD_PENDING)
+                        .bind(&scope.app_name)
+                        .bind(&scope.user_id)
+                        .bind(&scope.session_id)
+                        .bind(&fingerprint)
+                        .bind(to_json(&request)?)
+                        .bind(Utc::now().timestamp_micros())
+                        .execute(&pool)
+                        .await
+                        .map_err(|e| store_error(format!("approval store write failed: {e}")))?;
+                    Ok(())
+                })
+                .await
             }
 
             async fn pending(&self, scope: &ApprovalScope) -> Result<Vec<PendingApproval>> {
-                use sqlx::Row;
-                let rows = sqlx::query(LIST_PENDING)
-                    .bind(&scope.app_name)
-                    .bind(&scope.user_id)
-                    .bind(&scope.session_id)
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(|e| store_error(format!("approval store read failed: {e}")))?;
-                rows.iter()
-                    .map(|row| {
-                        let column = |name: &str| {
-                            store_error(format!("approval store column '{name}' unreadable"))
-                        };
-                        let request: String =
-                            row.try_get("request").map_err(|_| column("request"))?;
-                        Ok(PendingApproval {
-                            fingerprint: row
-                                .try_get("fingerprint")
-                                .map_err(|_| column("fingerprint"))?,
-                            request: from_json(&request, "request")?,
-                            requested_at: from_micros(
-                                row.try_get("requested_at_us")
-                                    .map_err(|_| column("requested_at_us"))?,
-                            )?,
+                let (pool, scope) = (self.pool.clone(), scope.clone());
+                adk_core::run_on_own_task(async move {
+                    use sqlx::Row;
+                    let rows = sqlx::query(LIST_PENDING)
+                        .bind(&scope.app_name)
+                        .bind(&scope.user_id)
+                        .bind(&scope.session_id)
+                        .fetch_all(&pool)
+                        .await
+                        .map_err(|e| store_error(format!("approval store read failed: {e}")))?;
+                    rows.iter()
+                        .map(|row| {
+                            let column = |name: &str| {
+                                store_error(format!("approval store column '{name}' unreadable"))
+                            };
+                            let request: String =
+                                row.try_get("request").map_err(|_| column("request"))?;
+                            Ok(PendingApproval {
+                                fingerprint: row
+                                    .try_get("fingerprint")
+                                    .map_err(|_| column("fingerprint"))?,
+                                request: from_json(&request, "request")?,
+                                requested_at: from_micros(
+                                    row.try_get("requested_at_us")
+                                        .map_err(|_| column("requested_at_us"))?,
+                                )?,
+                            })
                         })
-                    })
-                    .collect()
+                        .collect()
+                })
+                .await
             }
 
             async fn decide(
@@ -407,26 +416,31 @@ macro_rules! sql_approval_store {
                 fingerprint: &str,
                 approval: ToolApproval,
             ) -> Result<()> {
-                let failed = |e: sqlx::Error| store_error(format!("approval store write failed: {e}"));
-                let mut tx = self.pool.begin().await.map_err(failed)?;
-                sqlx::query(CLEAR_PENDING)
-                    .bind(&scope.app_name)
-                    .bind(&scope.user_id)
-                    .bind(&scope.session_id)
-                    .bind(fingerprint)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(failed)?;
-                sqlx::query(RECORD_DECISION)
-                    .bind(&scope.app_name)
-                    .bind(&scope.user_id)
-                    .bind(&scope.session_id)
-                    .bind(fingerprint)
-                    .bind(to_json(&approval)?)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(failed)?;
-                tx.commit().await.map_err(failed)
+                let (pool, scope, fingerprint) =
+                    (self.pool.clone(), scope.clone(), fingerprint.to_string());
+                adk_core::run_on_own_task(async move {
+                    let failed = |e: sqlx::Error| store_error(format!("approval store write failed: {e}"));
+                    let mut tx = pool.begin().await.map_err(failed)?;
+                    sqlx::query(CLEAR_PENDING)
+                        .bind(&scope.app_name)
+                        .bind(&scope.user_id)
+                        .bind(&scope.session_id)
+                        .bind(&fingerprint)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(failed)?;
+                    sqlx::query(RECORD_DECISION)
+                        .bind(&scope.app_name)
+                        .bind(&scope.user_id)
+                        .bind(&scope.session_id)
+                        .bind(&fingerprint)
+                        .bind(to_json(&approval)?)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(failed)?;
+                    tx.commit().await.map_err(failed)
+                })
+                .await
             }
 
             async fn take_decision(
@@ -442,59 +456,77 @@ macro_rules! sql_approval_store {
                 scope: &ApprovalScope,
                 fingerprint: &str,
             ) -> Result<Option<ToolApproval>> {
-                let approval: Option<String> = sqlx::query_scalar(TAKE_DECISION)
-                    .bind(&scope.app_name)
-                    .bind(&scope.user_id)
-                    .bind(&scope.session_id)
-                    .bind(fingerprint)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(|e| store_error(format!("approval store write failed: {e}")))?;
-                approval.map_or(Ok(None), |approval| live_approval(&approval))
+                let (pool, scope, fingerprint) =
+                    (self.pool.clone(), scope.clone(), fingerprint.to_string());
+                adk_core::run_on_own_task(async move {
+                    let approval: Option<String> = sqlx::query_scalar(TAKE_DECISION)
+                        .bind(&scope.app_name)
+                        .bind(&scope.user_id)
+                        .bind(&scope.session_id)
+                        .bind(&fingerprint)
+                        .fetch_optional(&pool)
+                        .await
+                        .map_err(|e| store_error(format!("approval store write failed: {e}")))?;
+                    approval.map_or(Ok(None), |approval| live_approval(&approval))
+                })
+                .await
             }
 
             async fn has_decision(&self, scope: &ApprovalScope, fingerprint: &str) -> Result<bool> {
-                let approval: Option<String> = sqlx::query_scalar(READ_DECISION)
-                    .bind(&scope.app_name)
-                    .bind(&scope.user_id)
-                    .bind(&scope.session_id)
-                    .bind(fingerprint)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(|e| store_error(format!("approval store read failed: {e}")))?;
-                Ok(match approval {
-                    Some(approval) => live_approval(&approval)?.is_some(),
-                    None => false,
+                let (pool, scope, fingerprint) =
+                    (self.pool.clone(), scope.clone(), fingerprint.to_string());
+                adk_core::run_on_own_task(async move {
+                    let approval: Option<String> = sqlx::query_scalar(READ_DECISION)
+                        .bind(&scope.app_name)
+                        .bind(&scope.user_id)
+                        .bind(&scope.session_id)
+                        .bind(&fingerprint)
+                        .fetch_optional(&pool)
+                        .await
+                        .map_err(|e| store_error(format!("approval store read failed: {e}")))?;
+                    Ok(match approval {
+                        Some(approval) => live_approval(&approval)?.is_some(),
+                        None => false,
+                    })
                 })
+                .await
             }
 
             async fn create_request(&self, request: &ApprovalRequest) -> Result<ApprovalRequest> {
-                let columns = request_columns(request)?;
-                sqlx::query(CREATE_REQUEST)
-                    .bind(&request.id)
-                    .bind(&request.scope.app_name)
-                    .bind(&request.scope.user_id)
-                    .bind(&request.scope.session_id)
-                    .bind(columns.state)
-                    .bind(columns.open_flag)
-                    .bind(columns.created_at_us)
-                    .bind(columns.version)
-                    .bind(&columns.record)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| store_error(format!("approval store write failed: {e}")))?;
-                self.get_request(&request.id).await?.ok_or_else(|| {
-                    store_error(format!("approval request '{}' vanished after it was created", request.id))
+                let (store, request) = (self.clone(), request.clone());
+                adk_core::run_on_own_task(async move {
+                    let columns = request_columns(&request)?;
+                    sqlx::query(CREATE_REQUEST)
+                        .bind(&request.id)
+                        .bind(&request.scope.app_name)
+                        .bind(&request.scope.user_id)
+                        .bind(&request.scope.session_id)
+                        .bind(columns.state)
+                        .bind(columns.open_flag)
+                        .bind(columns.created_at_us)
+                        .bind(columns.version)
+                        .bind(&columns.record)
+                        .execute(&store.pool)
+                        .await
+                        .map_err(|e| store_error(format!("approval store write failed: {e}")))?;
+                    store.get_request(&request.id).await?.ok_or_else(|| {
+                        store_error(format!("approval request '{}' vanished after it was created", request.id))
+                    })
                 })
+                .await
             }
 
             async fn get_request(&self, id: &str) -> Result<Option<ApprovalRequest>> {
-                let record: Option<String> = sqlx::query_scalar(READ_REQUEST)
-                    .bind(id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(|e| store_error(format!("approval store read failed: {e}")))?;
-                record.map(|record| from_json(&record, "record")).transpose()
+                let (pool, id) = (self.pool.clone(), id.to_string());
+                adk_core::run_on_own_task(async move {
+                    let record: Option<String> = sqlx::query_scalar(READ_REQUEST)
+                        .bind(&id)
+                        .fetch_optional(&pool)
+                        .await
+                        .map_err(|e| store_error(format!("approval store read failed: {e}")))?;
+                    record.map(|record| from_json(&record, "record")).transpose()
+                })
+                .await
             }
 
             async fn replace_request(
@@ -502,42 +534,50 @@ macro_rules! sql_approval_store {
                 request: &ApprovalRequest,
                 expected_version: u64,
             ) -> Result<bool> {
-                let columns = request_columns(request)?;
-                let updated = sqlx::query(REPLACE_REQUEST)
-                    .bind(&request.scope.app_name)
-                    .bind(&request.scope.user_id)
-                    .bind(&request.scope.session_id)
-                    .bind(columns.state)
-                    .bind(columns.open_flag)
-                    .bind(columns.created_at_us)
-                    .bind(columns.version)
-                    .bind(&columns.record)
-                    .bind(&request.id)
-                    .bind(stored_version(expected_version)?)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| store_error(format!("approval store write failed: {e}")))?;
-                Ok(updated.rows_affected() == 1)
+                let (pool, request) = (self.pool.clone(), request.clone());
+                adk_core::run_on_own_task(async move {
+                    let columns = request_columns(&request)?;
+                    let updated = sqlx::query(REPLACE_REQUEST)
+                        .bind(&request.scope.app_name)
+                        .bind(&request.scope.user_id)
+                        .bind(&request.scope.session_id)
+                        .bind(columns.state)
+                        .bind(columns.open_flag)
+                        .bind(columns.created_at_us)
+                        .bind(columns.version)
+                        .bind(&columns.record)
+                        .bind(&request.id)
+                        .bind(stored_version(expected_version)?)
+                        .execute(&pool)
+                        .await
+                        .map_err(|e| store_error(format!("approval store write failed: {e}")))?;
+                    Ok(updated.rows_affected() == 1)
+                })
+                .await
             }
 
             async fn list_requests(
                 &self,
                 query: &ApprovalRequestQuery,
             ) -> Result<Vec<ApprovalRequest>> {
-                let (sql, params) = list_statement(query);
-                // SQL contains fixed clauses and numbered placeholders; values are bound below.
-                let mut statement = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
-                for param in params {
-                    statement = match param {
-                        SqlParam::Text(text) => statement.bind(text),
-                        SqlParam::Int(value) => statement.bind(value),
-                    };
-                }
-                let records = statement
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(|e| store_error(format!("approval store read failed: {e}")))?;
-                records.iter().map(|record| from_json(record, "record")).collect()
+                let (pool, query) = (self.pool.clone(), query.clone());
+                adk_core::run_on_own_task(async move {
+                    let (sql, params) = list_statement(&query);
+                    // SQL contains fixed clauses and numbered placeholders; values are bound below.
+                    let mut statement = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
+                    for param in params {
+                        statement = match param {
+                            SqlParam::Text(text) => statement.bind(text),
+                            SqlParam::Int(value) => statement.bind(value),
+                        };
+                    }
+                    let records = statement
+                        .fetch_all(&pool)
+                        .await
+                        .map_err(|e| store_error(format!("approval store read failed: {e}")))?;
+                    records.iter().map(|record| from_json(record, "record")).collect()
+                })
+                .await
             }
 
             async fn put_delegation(&self, delegation: &ApprovalDelegation) -> Result<()> {
@@ -553,13 +593,17 @@ macro_rules! sql_approval_store {
             }
 
             async fn delegations_to(&self, to: &SubjectRef) -> Result<Vec<ApprovalDelegation>> {
-                let records: Vec<String> = sqlx::query_scalar(LIST_DELEGATIONS)
-                    .bind(subject_kind(to)?)
-                    .bind(&to.id)
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(|e| store_error(format!("approval store read failed: {e}")))?;
-                records.iter().map(|record| from_json(record, "record")).collect()
+                let (pool, to) = (self.pool.clone(), to.clone());
+                adk_core::run_on_own_task(async move {
+                    let records: Vec<String> = sqlx::query_scalar(LIST_DELEGATIONS)
+                        .bind(subject_kind(&to)?)
+                        .bind(&to.id)
+                        .fetch_all(&pool)
+                        .await
+                        .map_err(|e| store_error(format!("approval store read failed: {e}")))?;
+                    records.iter().map(|record| from_json(record, "record")).collect()
+                })
+                .await
             }
 
             async fn delete_delegation(&self, id: &str) -> Result<bool> {

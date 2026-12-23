@@ -373,7 +373,7 @@ so a message never reaches another user's or another session's run.
 | Outcome | When | What to do |
 |---------|------|------------|
 | `SteerOutcome::Delivered { event_id }` | The runner saved the message's event as `event_id` | Nothing; the agent's next model request carries it |
-| `SteerOutcome::Returned(content)` | The run ended before a safe point took it: it answered directly, failed, was frozen or interrupted, reached `max_iterations`, held a call for approval, or its stream was dropped | Send `content`, the message as sent, as the session's next message; the runner screens it then |
+| `SteerOutcome::Returned(content)` | The run ended before a safe point took it: it answered directly, failed, was frozen or interrupted, reached `max_iterations`, held a call for approval, or its stream was dropped before the message was being saved | Send `content`, the message as sent, as the session's next message; the runner screens it then |
 
 No message is dropped: one taken by an agent is saved before the next model call, and every
 other is returned. A receipt whose run was dropped without closing its queue resolves to an

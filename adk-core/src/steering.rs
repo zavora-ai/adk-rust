@@ -292,6 +292,17 @@ impl SteeringInbox {
         let _ = pending.outcome.send(SteerOutcome::Delivered { event_id: event_id.to_string() });
     }
 
+    /// Hands the message with `steer_id` to the task that saves its event, so that a run dropped
+    /// during the save does not return a message the session may hold. `None` for an id this
+    /// inbox did not hand out.
+    #[doc(hidden)]
+    pub fn saving(&self, steer_id: &str) -> Option<SavingSteer> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let index =
+            state.taken.iter().position(|pending| pending.message.marker.steer_id == steer_id)?;
+        Some(SavingSteer(state.taken.remove(index)))
+    }
+
     /// Closes the inbox once the run ends: a later [`push`](Self::push) fails, and every
     /// message not delivered resolves to [`SteerOutcome::Returned`].
     pub fn close(&self) {
@@ -307,6 +318,25 @@ impl SteeringInbox {
             );
             let _ = pending.outcome.send(SteerOutcome::Returned(pending.sent));
         }
+    }
+}
+
+/// A steering message whose event is being saved. Dropping it reports the outcome as lost.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct SavingSteer(Pending);
+
+impl SavingSteer {
+    /// Resolves the message's receipt: delivered as `event_id` when it was `saved`, else
+    /// returned.
+    pub fn resolve(self, saved: bool, event_id: String) {
+        let Pending { sent, outcome, .. } = self.0;
+        // A receipt dropped by its holder has no one to tell.
+        let _ = outcome.send(if saved {
+            SteerOutcome::Delivered { event_id }
+        } else {
+            SteerOutcome::Returned(sent)
+        });
     }
 }
 

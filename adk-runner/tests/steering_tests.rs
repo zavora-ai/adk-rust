@@ -11,7 +11,10 @@ use adk_core::{
 };
 use adk_plugin::{Plugin, PluginConfig, PluginManager};
 use adk_runner::{Runner, RunnerInvocation};
-use adk_session::{CreateRequest, GetRequest, InMemorySessionService, SessionService};
+use adk_session::{
+    AppendEventRequest, CreateRequest, DeleteRequest, GetRequest, InMemorySessionService,
+    ListRequest, Session, SessionService,
+};
 use async_trait::async_trait;
 use futures::StreamExt;
 use std::collections::HashMap;
@@ -36,6 +39,47 @@ impl Gate {
             self.entered.notify_one();
             self.release.notified().await;
         }
+    }
+}
+
+/// Saves on a task of its own, as the SQL session services do, and holds the save of a steering
+/// message at its gate.
+struct DetachedSaves {
+    inner: Arc<InMemorySessionService>,
+    gate: Arc<Gate>,
+}
+
+#[async_trait]
+impl SessionService for DetachedSaves {
+    async fn create(&self, req: CreateRequest) -> Result<Box<dyn Session>> {
+        self.inner.create(req).await
+    }
+
+    async fn get(&self, req: GetRequest) -> Result<Box<dyn Session>> {
+        self.inner.get(req).await
+    }
+
+    async fn list(&self, req: ListRequest) -> Result<Vec<Box<dyn Session>>> {
+        self.inner.list(req).await
+    }
+
+    async fn delete(&self, req: DeleteRequest) -> Result<()> {
+        self.inner.delete(req).await
+    }
+
+    async fn append_event(&self, session_id: &str, event: Event) -> Result<()> {
+        self.inner.append_event(session_id, event).await
+    }
+
+    async fn append_event_for_identity(&self, req: AppendEventRequest) -> Result<()> {
+        let (inner, gate) = (self.inner.clone(), self.gate.clone());
+        adk_core::run_on_own_task(async move {
+            if req.event.actions.steering.is_some() {
+                gate.pass().await;
+            }
+            inner.append_event_for_identity(req).await
+        })
+        .await
     }
 }
 
@@ -96,16 +140,19 @@ struct Harness {
     runner: Arc<Runner>,
     sessions: Arc<InMemorySessionService>,
     gate: Arc<Gate>,
+    /// Holds the save of a steering message, when the harness was asked to.
+    save: Arc<Gate>,
 }
 
 async fn harness(takes: bool, plugins: Option<PluginManager>) -> Harness {
-    harness_with(takes, plugins, None).await
+    harness_with(takes, plugins, None, false).await
 }
 
 async fn harness_with(
     takes: bool,
     plugins: Option<PluginManager>,
     compaction: Option<adk_core::EventsCompactionConfig>,
+    holds_save: bool,
 ) -> Harness {
     let sessions = Arc::new(InMemorySessionService::new());
     for user in ["alice", "bob"] {
@@ -119,18 +166,22 @@ async fn harness_with(
             .await
             .unwrap();
     }
-    let gate = Arc::new(Gate::default());
+    let (gate, save) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let mut service: Arc<dyn SessionService> = sessions.clone();
+    if holds_save {
+        service = Arc::new(DetachedSaves { inner: sessions.clone(), gate: save.clone() });
+    }
     let mut builder = Runner::builder()
         .app_name(APP)
         .agent(Arc::new(SafePointAgent { gate: gate.clone(), takes }) as Arc<dyn Agent>)
-        .session_service(sessions.clone() as Arc<dyn SessionService>);
+        .session_service(service);
     if let Some(manager) = plugins {
         builder = builder.plugin_manager(Arc::new(manager));
     }
     if let Some(config) = compaction {
         builder = builder.compaction_config(config);
     }
-    Harness { runner: Arc::new(builder.build().unwrap()), sessions, gate }
+    Harness { runner: Arc::new(builder.build().unwrap()), sessions, gate, save }
 }
 
 fn identity(user: &str) -> AdkIdentity {
@@ -257,6 +308,32 @@ async fn dropping_a_run_returns_its_queued_messages() {
         SteerOutcome::Returned(message)
     );
     assert!(h.runner.active_runs().is_empty());
+}
+
+/// The save of a message goes on when its run is dropped, so the message is delivered, not
+/// returned to a sender who would send it again.
+#[tokio::test]
+async fn a_message_whose_save_outlives_its_run_is_delivered() {
+    let h = harness_with(true, None, None, true).await;
+    let run = h.start_waiting("alice").await;
+    let message = Content::new("user").with_text("use the staging database");
+    let receipt = h.runner.steer(&identity("alice"), message).await.unwrap();
+    h.gate.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), h.save.entered.notified())
+        .await
+        .expect("the runner saves the message");
+
+    run.abort();
+    assert!(run.await.unwrap_err().is_cancelled());
+    h.save.release.notify_one();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), receipt.outcome()).await.unwrap();
+    let saved = h.saved("alice").await;
+    let saved: Vec<_> = steering_events(&saved)
+        .iter()
+        .map(|event| SteerOutcome::Delivered { event_id: event.id.clone() })
+        .collect();
+    assert_eq!(saved, [outcome.unwrap()]);
 }
 
 #[tokio::test]
@@ -386,6 +463,7 @@ async fn a_steering_message_starts_no_invocation_for_compaction() {
             overlap_size: 0,
             summarizer: summarizer.clone(),
         }),
+        false,
     )
     .await;
 

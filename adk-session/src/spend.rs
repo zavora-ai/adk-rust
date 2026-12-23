@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use adk_core::{
-    Clock, DEFAULT_RESERVATION_TTL, ReservationId, Result, SpendError, SpendKey, SpendLedger,
-    SpendLimits, SpendPeriod, SystemClock,
+    AdkError, Clock, DEFAULT_RESERVATION_TTL, ReservationId, Result, SpendError, SpendKey,
+    SpendLedger, SpendLimits, SpendPeriod, SystemClock, run_on_own_task,
 };
 use chrono::{DateTime, Utc};
 
@@ -30,6 +30,40 @@ const STATE_RELEASED: &str = "released";
 
 fn unavailable(error: impl std::fmt::Display) -> adk_core::AdkError {
     SpendError::Unavailable(error.to_string()).into()
+}
+
+/// A reservation on its way to its caller. It is released when the caller was dropped first:
+/// nobody else settles it, and it would count against its limits until it expired.
+struct Handover<L: SpendLedger + 'static> {
+    ledger: Option<L>,
+    id: ReservationId,
+}
+
+impl<L: SpendLedger + 'static> Handover<L> {
+    fn new(ledger: L, id: ReservationId) -> Self {
+        Self { ledger: Some(ledger), id }
+    }
+
+    fn take(mut self) -> ReservationId {
+        self.ledger = None;
+        self.id.clone()
+    }
+}
+
+impl<L: SpendLedger + 'static> Drop for Handover<L> {
+    fn drop(&mut self) {
+        // Without a runtime the reservation expires by its time to live.
+        if let Some(ledger) = self.ledger.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let id = self.id.clone();
+            runtime.spawn(async move {
+                if let Err(error) = ledger.release(id).await {
+                    tracing::warn!(error = %error, "failed to release a cancelled reservation");
+                }
+            });
+        }
+    }
 }
 
 fn stored_amount(amount_micro_usd: u64) -> Result<i64> {
@@ -146,7 +180,7 @@ WHERE state = 'committed' AND settled_at_us >= ?1 \
     /// # Ok(())
     /// # }
     /// ```
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     pub struct SqliteSpendLedger {
         pool: SqlitePool,
         limits: SpendLimits,
@@ -216,9 +250,12 @@ WHERE state = 'committed' AND settled_at_us >= ?1 \
         }
     }
 
-    #[async_trait::async_trait]
-    impl SpendLedger for SqliteSpendLedger {
-        async fn reserve(&self, key: &SpendKey, amount_micro_usd: u64) -> Result<ReservationId> {
+    impl SqliteSpendLedger {
+        async fn reserve_in_transaction(
+            &self,
+            key: &SpendKey,
+            amount_micro_usd: u64,
+        ) -> Result<ReservationId> {
             let amount = stored_amount(amount_micro_usd)?;
             // The write lock is taken before the limit check, so a concurrent reservation
             // waits for this one to commit instead of reading the same total.
@@ -260,79 +297,107 @@ WHERE state = 'committed' AND settled_at_us >= ?1 \
             tx.commit().await.map_err(unavailable)?;
             Ok(id)
         }
+    }
+
+    #[async_trait::async_trait]
+    impl SpendLedger for SqliteSpendLedger {
+        async fn reserve(&self, key: &SpendKey, amount_micro_usd: u64) -> Result<ReservationId> {
+            let (ledger, key) = (self.clone(), key.clone());
+            let handover = run_on_own_task(async move {
+                let id = ledger.reserve_in_transaction(&key, amount_micro_usd).await?;
+                Ok::<_, AdkError>(Handover::new(ledger, id))
+            });
+            Ok(handover.await?.take())
+        }
 
         async fn commit(&self, id: ReservationId, actual_micro_usd: u64) -> Result<()> {
-            let amount = stored_amount(actual_micro_usd)?;
-            let updated = sqlx::query(
-                "UPDATE adk_spend_entries \
-                 SET state = ?1, committed_micro_usd = ?2, settled_at_us = ?3 \
-                 WHERE id = ?4 AND state = ?5",
-            )
-            .bind(STATE_COMMITTED)
-            .bind(amount)
-            .bind(self.clock.now().timestamp_micros())
-            .bind(id.as_str())
-            .bind(STATE_RESERVED)
-            .execute(&self.pool)
+            let store = self.clone();
+            run_on_own_task(async move {
+                let amount = stored_amount(actual_micro_usd)?;
+                let updated = sqlx::query(
+                    "UPDATE adk_spend_entries \
+                     SET state = ?1, committed_micro_usd = ?2, settled_at_us = ?3 \
+                     WHERE id = ?4 AND state = ?5",
+                )
+                .bind(STATE_COMMITTED)
+                .bind(amount)
+                .bind(store.clock.now().timestamp_micros())
+                .bind(id.as_str())
+                .bind(STATE_RESERVED)
+                .execute(&store.pool)
+                .await
+                .map_err(unavailable)?;
+                if updated.rows_affected() == 0 {
+                    return Err(SpendError::UnknownReservation(id).into());
+                }
+                Ok(())
+            })
             .await
-            .map_err(unavailable)?;
-            if updated.rows_affected() == 0 {
-                return Err(SpendError::UnknownReservation(id).into());
-            }
-            Ok(())
         }
 
         async fn commit_unreserved(&self, key: &SpendKey, actual_micro_usd: u64) -> Result<()> {
-            let amount = stored_amount(actual_micro_usd)?;
-            let now_us = self.clock.now().timestamp_micros();
-            sqlx::query(
-                "INSERT INTO adk_spend_entries \
-                 (id, org, agent, vendor, state, reserved_micro_usd, committed_micro_usd, \
-                 created_at_us, expires_at_us, settled_at_us) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?7, ?7)",
-            )
-            .bind(ReservationId::generate().as_str())
-            .bind(&key.org)
-            .bind(key.agent.as_deref())
-            .bind(key.vendor.as_deref())
-            .bind(STATE_COMMITTED)
-            .bind(amount)
-            .bind(now_us)
-            .execute(&self.pool)
-            .await
-            .map_err(unavailable)?;
-            Ok(())
-        }
-
-        async fn release(&self, id: ReservationId) -> Result<()> {
-            let updated = sqlx::query(
-                "UPDATE adk_spend_entries SET state = ?1, settled_at_us = ?2 \
-                 WHERE id = ?3 AND state = ?4",
-            )
-            .bind(STATE_RELEASED)
-            .bind(self.clock.now().timestamp_micros())
-            .bind(id.as_str())
-            .bind(STATE_RESERVED)
-            .execute(&self.pool)
-            .await
-            .map_err(unavailable)?;
-            if updated.rows_affected() == 0 {
-                return Err(SpendError::UnknownReservation(id).into());
-            }
-            Ok(())
-        }
-
-        async fn spent(&self, key: &SpendKey, period: SpendPeriod) -> Result<u64> {
-            let spent: i64 = sqlx::query(SPENT)
-                .bind(window_start_micros(period, self.clock.now()))
+            let (store, key) = (self.clone(), key.clone());
+            run_on_own_task(async move {
+                let amount = stored_amount(actual_micro_usd)?;
+                let now_us = store.clock.now().timestamp_micros();
+                sqlx::query(
+                    "INSERT INTO adk_spend_entries \
+                     (id, org, agent, vendor, state, reserved_micro_usd, committed_micro_usd, \
+                     created_at_us, expires_at_us, settled_at_us) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?7, ?7)",
+                )
+                .bind(ReservationId::generate().as_str())
                 .bind(&key.org)
                 .bind(key.agent.as_deref())
                 .bind(key.vendor.as_deref())
-                .fetch_one(&self.pool)
+                .bind(STATE_COMMITTED)
+                .bind(amount)
+                .bind(now_us)
+                .execute(&store.pool)
                 .await
-                .and_then(|row| row.try_get("spent"))
                 .map_err(unavailable)?;
-            Ok(u64::try_from(spent).unwrap_or(0))
+                Ok(())
+            })
+            .await
+        }
+
+        async fn release(&self, id: ReservationId) -> Result<()> {
+            let store = self.clone();
+            run_on_own_task(async move {
+                let updated = sqlx::query(
+                    "UPDATE adk_spend_entries SET state = ?1, settled_at_us = ?2 \
+                     WHERE id = ?3 AND state = ?4",
+                )
+                .bind(STATE_RELEASED)
+                .bind(store.clock.now().timestamp_micros())
+                .bind(id.as_str())
+                .bind(STATE_RESERVED)
+                .execute(&store.pool)
+                .await
+                .map_err(unavailable)?;
+                if updated.rows_affected() == 0 {
+                    return Err(SpendError::UnknownReservation(id).into());
+                }
+                Ok(())
+            })
+            .await
+        }
+
+        async fn spent(&self, key: &SpendKey, period: SpendPeriod) -> Result<u64> {
+            let (store, key) = (self.clone(), key.clone());
+            run_on_own_task(async move {
+                let spent: i64 = sqlx::query(SPENT)
+                    .bind(window_start_micros(period, store.clock.now()))
+                    .bind(&key.org)
+                    .bind(key.agent.as_deref())
+                    .bind(key.vendor.as_deref())
+                    .fetch_one(&store.pool)
+                    .await
+                    .and_then(|row| row.try_get("spent"))
+                    .map_err(unavailable)?;
+                Ok(u64::try_from(spent).unwrap_or(0))
+            })
+            .await
         }
     }
 }
@@ -400,7 +465,7 @@ WHERE state = 'committed' AND settled_at_us >= $1 \
     /// # Ok(())
     /// # }
     /// ```
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     pub struct PostgresSpendLedger {
         pool: PgPool,
         limits: SpendLimits,
@@ -510,9 +575,12 @@ WHERE state = 'committed' AND settled_at_us >= $1 \
         tx.commit().await
     }
 
-    #[async_trait::async_trait]
-    impl SpendLedger for PostgresSpendLedger {
-        async fn reserve(&self, key: &SpendKey, amount_micro_usd: u64) -> Result<ReservationId> {
+    impl PostgresSpendLedger {
+        async fn reserve_in_transaction(
+            &self,
+            key: &SpendKey,
+            amount_micro_usd: u64,
+        ) -> Result<ReservationId> {
             let amount = stored_amount(amount_micro_usd)?;
             let mut tx = self.pool.begin().await.map_err(unavailable)?;
             // Every limit that covers this key shares its organization, so locking the
@@ -564,79 +632,107 @@ WHERE state = 'committed' AND settled_at_us >= $1 \
             tx.commit().await.map_err(unavailable)?;
             Ok(id)
         }
+    }
+
+    #[async_trait::async_trait]
+    impl SpendLedger for PostgresSpendLedger {
+        async fn reserve(&self, key: &SpendKey, amount_micro_usd: u64) -> Result<ReservationId> {
+            let (ledger, key) = (self.clone(), key.clone());
+            let handover = run_on_own_task(async move {
+                let id = ledger.reserve_in_transaction(&key, amount_micro_usd).await?;
+                Ok::<_, AdkError>(Handover::new(ledger, id))
+            });
+            Ok(handover.await?.take())
+        }
 
         async fn commit(&self, id: ReservationId, actual_micro_usd: u64) -> Result<()> {
-            let amount = stored_amount(actual_micro_usd)?;
-            let updated = sqlx::query(
-                "UPDATE adk_spend_entries \
-                 SET state = $1, committed_micro_usd = $2, settled_at_us = $3 \
-                 WHERE id = $4 AND state = $5",
-            )
-            .bind(STATE_COMMITTED)
-            .bind(amount)
-            .bind(self.clock.now().timestamp_micros())
-            .bind(id.as_str())
-            .bind(STATE_RESERVED)
-            .execute(&self.pool)
+            let store = self.clone();
+            run_on_own_task(async move {
+                let amount = stored_amount(actual_micro_usd)?;
+                let updated = sqlx::query(
+                    "UPDATE adk_spend_entries \
+                     SET state = $1, committed_micro_usd = $2, settled_at_us = $3 \
+                     WHERE id = $4 AND state = $5",
+                )
+                .bind(STATE_COMMITTED)
+                .bind(amount)
+                .bind(store.clock.now().timestamp_micros())
+                .bind(id.as_str())
+                .bind(STATE_RESERVED)
+                .execute(&store.pool)
+                .await
+                .map_err(unavailable)?;
+                if updated.rows_affected() == 0 {
+                    return Err(SpendError::UnknownReservation(id).into());
+                }
+                Ok(())
+            })
             .await
-            .map_err(unavailable)?;
-            if updated.rows_affected() == 0 {
-                return Err(SpendError::UnknownReservation(id).into());
-            }
-            Ok(())
         }
 
         async fn commit_unreserved(&self, key: &SpendKey, actual_micro_usd: u64) -> Result<()> {
-            let amount = stored_amount(actual_micro_usd)?;
-            let now_us = self.clock.now().timestamp_micros();
-            sqlx::query(
-                "INSERT INTO adk_spend_entries \
-                 (id, org, agent, vendor, state, reserved_micro_usd, committed_micro_usd, \
-                 created_at_us, expires_at_us, settled_at_us) \
-                 VALUES ($1, $2, $3, $4, $5, 0, $6, $7, $7, $7)",
-            )
-            .bind(ReservationId::generate().as_str())
-            .bind(&key.org)
-            .bind(key.agent.as_deref())
-            .bind(key.vendor.as_deref())
-            .bind(STATE_COMMITTED)
-            .bind(amount)
-            .bind(now_us)
-            .execute(&self.pool)
-            .await
-            .map_err(unavailable)?;
-            Ok(())
-        }
-
-        async fn release(&self, id: ReservationId) -> Result<()> {
-            let updated = sqlx::query(
-                "UPDATE adk_spend_entries SET state = $1, settled_at_us = $2 \
-                 WHERE id = $3 AND state = $4",
-            )
-            .bind(STATE_RELEASED)
-            .bind(self.clock.now().timestamp_micros())
-            .bind(id.as_str())
-            .bind(STATE_RESERVED)
-            .execute(&self.pool)
-            .await
-            .map_err(unavailable)?;
-            if updated.rows_affected() == 0 {
-                return Err(SpendError::UnknownReservation(id).into());
-            }
-            Ok(())
-        }
-
-        async fn spent(&self, key: &SpendKey, period: SpendPeriod) -> Result<u64> {
-            let spent: i64 = sqlx::query(SPENT)
-                .bind(window_start_micros(period, self.clock.now()))
+            let (store, key) = (self.clone(), key.clone());
+            run_on_own_task(async move {
+                let amount = stored_amount(actual_micro_usd)?;
+                let now_us = store.clock.now().timestamp_micros();
+                sqlx::query(
+                    "INSERT INTO adk_spend_entries \
+                     (id, org, agent, vendor, state, reserved_micro_usd, committed_micro_usd, \
+                     created_at_us, expires_at_us, settled_at_us) \
+                     VALUES ($1, $2, $3, $4, $5, 0, $6, $7, $7, $7)",
+                )
+                .bind(ReservationId::generate().as_str())
                 .bind(&key.org)
                 .bind(key.agent.as_deref())
                 .bind(key.vendor.as_deref())
-                .fetch_one(&self.pool)
+                .bind(STATE_COMMITTED)
+                .bind(amount)
+                .bind(now_us)
+                .execute(&store.pool)
                 .await
-                .and_then(|row| row.try_get("spent"))
                 .map_err(unavailable)?;
-            Ok(u64::try_from(spent).unwrap_or(0))
+                Ok(())
+            })
+            .await
+        }
+
+        async fn release(&self, id: ReservationId) -> Result<()> {
+            let store = self.clone();
+            run_on_own_task(async move {
+                let updated = sqlx::query(
+                    "UPDATE adk_spend_entries SET state = $1, settled_at_us = $2 \
+                     WHERE id = $3 AND state = $4",
+                )
+                .bind(STATE_RELEASED)
+                .bind(store.clock.now().timestamp_micros())
+                .bind(id.as_str())
+                .bind(STATE_RESERVED)
+                .execute(&store.pool)
+                .await
+                .map_err(unavailable)?;
+                if updated.rows_affected() == 0 {
+                    return Err(SpendError::UnknownReservation(id).into());
+                }
+                Ok(())
+            })
+            .await
+        }
+
+        async fn spent(&self, key: &SpendKey, period: SpendPeriod) -> Result<u64> {
+            let (store, key) = (self.clone(), key.clone());
+            run_on_own_task(async move {
+                let spent: i64 = sqlx::query(SPENT)
+                    .bind(window_start_micros(period, store.clock.now()))
+                    .bind(&key.org)
+                    .bind(key.agent.as_deref())
+                    .bind(key.vendor.as_deref())
+                    .fetch_one(&store.pool)
+                    .await
+                    .and_then(|row| row.try_get("spent"))
+                    .map_err(unavailable)?;
+                Ok(u64::try_from(spent).unwrap_or(0))
+            })
+            .await
         }
     }
 }

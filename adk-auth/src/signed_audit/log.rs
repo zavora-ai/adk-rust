@@ -26,6 +26,8 @@ use crate::audit::{AuditEvent, AuditEventType, AuditOutcome, AuditSink};
 pub const DEFAULT_CHECKPOINT_EVERY: u64 = 256;
 /// Default time between checkpoints while records keep arriving.
 pub const DEFAULT_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
+/// How often an append tries again when appends of dropped callers take its position.
+const APPEND_ATTEMPTS: usize = 8;
 
 fn audit_error(category: ErrorCategory, code: &'static str, message: String) -> AdkError {
     AdkError::new(ErrorComponent::Auth, category, code, message)
@@ -157,7 +159,8 @@ struct WriterState {
     checkpointed_size: u64,
     checkpointed_at: DateTime<Utc>,
     // Set while a store append is in flight. A caller dropped at that await leaves it set with
-    // the store possibly ahead of `frontier`, so the next append reloads the frontier.
+    // the store possibly ahead of `frontier`, or about to be, because the SQL stores finish the
+    // append without its caller. The next append reloads the frontier.
     append_unsettled: bool,
 }
 
@@ -442,10 +445,29 @@ impl AuditLog {
         state: &mut WriterState,
         drafts: Vec<AuditRecordDraft>,
     ) -> Result<Vec<AuditRecord>> {
+        for _ in 1..APPEND_ATTEMPTS {
+            if !state.append_unsettled {
+                break;
+            }
+            match self.append_once(state, drafts.clone()).await {
+                // The append of a dropped caller took the position after the reload.
+                Err(error) if error.code == "audit_log.seq_conflict" => {}
+                outcome => return outcome,
+            }
+        }
+        self.append_once(state, drafts).await
+    }
+
+    async fn append_once(
+        &self,
+        state: &mut WriterState,
+        drafts: Vec<AuditRecordDraft>,
+    ) -> Result<Vec<AuditRecord>> {
         if drafts.is_empty() {
             return Ok(Vec::new());
         }
-        if state.append_unsettled {
+        let unsettled = state.append_unsettled;
+        if unsettled {
             let (frontier, last_leaf) = stored_frontier(self.store.as_ref(), &self.log_id).await?;
             state.frontier = frontier;
             state.last_leaf = last_leaf;
@@ -478,10 +500,11 @@ impl AuditLog {
         state.append_unsettled = true;
         let appended =
             self.store.append(AuditAppend { log_id: self.log_id.clone(), entries, nodes }).await;
-        // A sequence conflict is a second writer on this log_id, which stays refused; any other
-        // failure may have written the batch, so the flag stays set.
+        // A sequence conflict of a settled log is a second writer on this log_id, which stays
+        // refused. After a reload it may be a dropped append that landed since, and any other
+        // failure may have written the batch, so the flag stays set for both.
         if let Err(error) = appended {
-            state.append_unsettled = error.code != "audit_log.seq_conflict";
+            state.append_unsettled = unsettled || error.code != "audit_log.seq_conflict";
             return Err(error);
         }
         state.append_unsettled = false;

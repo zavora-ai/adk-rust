@@ -393,9 +393,12 @@ impl SqliteSnapshotStore {
     async fn select(&self, sql: &'static str, binds: &[&str]) -> Result<Vec<SnapshotRecord>> {
         let mut query = sqlx::query_as::<_, (String, String)>(sql);
         for bind in binds {
-            query = query.bind(*bind);
+            query = query.bind((*bind).to_string());
         }
-        let rows = query.fetch_all(&self.pool).await.map_err(crate::fsutil::db_error)?;
+        let pool = self.pool.clone();
+        let rows = adk_core::run_on_own_task(async move { query.fetch_all(&pool).await })
+            .await
+            .map_err(crate::fsutil::db_error)?;
         let mut out = Vec::with_capacity(rows.len());
         for (id, text) in rows {
             if let Some(record) = self.parse(id, text)? {
@@ -411,27 +414,31 @@ impl SqliteSnapshotStore {
 #[async_trait]
 impl SnapshotStore for SqliteSnapshotStore {
     async fn put(&self, record: &SnapshotRecord) -> Result<()> {
-        let text = serde_json::to_string(record)
-            .map_err(|error| crate::fsutil::serialize_error("snapshot record", &error))?;
-        let text = self.encode(&record.id, text)?;
-        sqlx::query(
-            "INSERT INTO adk_harness_snapshots \
-             (id, app_name, user_id, session_id, root, created_at, kind, record) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT (id) DO UPDATE SET record = excluded.record",
-        )
-        .bind(&record.id)
-        .bind(&record.app_name)
-        .bind(&record.user_id)
-        .bind(&record.session_id)
-        .bind(&record.root)
-        .bind(record.created_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
-        .bind(record.kind.as_str())
-        .bind(text)
-        .execute(&self.pool)
+        let (store, record) = (self.clone(), record.clone());
+        adk_core::run_on_own_task(async move {
+            let text = serde_json::to_string(&record)
+                .map_err(|error| crate::fsutil::serialize_error("snapshot record", &error))?;
+            let text = store.encode(&record.id, text)?;
+            sqlx::query(
+                "INSERT INTO adk_harness_snapshots \
+                 (id, app_name, user_id, session_id, root, created_at, kind, record) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (id) DO UPDATE SET record = excluded.record",
+            )
+            .bind(&record.id)
+            .bind(&record.app_name)
+            .bind(&record.user_id)
+            .bind(&record.session_id)
+            .bind(&record.root)
+            .bind(record.created_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+            .bind(record.kind.as_str())
+            .bind(text)
+            .execute(&store.pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            Ok(())
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        Ok(())
     }
 
     async fn get(&self, id: &str) -> Result<Option<SnapshotRecord>> {
@@ -461,13 +468,17 @@ impl SnapshotStore for SqliteSnapshotStore {
     }
 
     async fn delete(&self, ids: &[String]) -> Result<()> {
-        for id in ids {
-            sqlx::query("DELETE FROM adk_harness_snapshots WHERE id = ?")
-                .bind(id)
-                .execute(&self.pool)
-                .await
-                .map_err(crate::fsutil::db_error)?;
-        }
-        Ok(())
+        let (pool, ids) = (self.pool.clone(), ids.to_vec());
+        adk_core::run_on_own_task(async move {
+            for id in &ids {
+                sqlx::query("DELETE FROM adk_harness_snapshots WHERE id = ?")
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .map_err(crate::fsutil::db_error)?;
+            }
+            Ok(())
+        })
+        .await
     }
 }

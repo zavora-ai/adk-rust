@@ -140,6 +140,25 @@ stores the run leaves unset.
 | Neo4j | A transaction writes the organization node first, taking its write lock | Unique constraint on the key | A transaction writes the scope node first, then deletes the decision |
 | Firestore | A transaction reads the organization document and its live holds; a conflicting reservation is retried | Create-only write (`exists = false`) | Transactional read and delete |
 
+A run writes to these stores from inside its agents. A stream that merges agents, such as a
+`ParallelAgent`'s, stops polling them while the runner saves an event. A transaction left open
+there keeps SQLite's write lock, and the runner's save fails with `database is locked`. A statement
+left there keeps a pool connection, or its place in line for one, and the save fails after 30
+seconds with `pool timed out while waiting for an open connection`.
+
+| Stores on SQLite and PostgreSQL | Agents side by side on one pool |
+|---------------------------------|---------------------------------|
+| Sessions; spend, budget and action ledgers; approvals; turn journal; signed audit log; memory and the knowledge graph; the harness's facts, modes, goals, standing rules, read records, shell ledger and snapshots; the kernel's signals | Any number. Each operation of a run finishes on a task of its own, so agents that outnumber the connections wait for each other, which is slower but does not fail |
+| The kernel's other stores, such as the agenda, and the graph checkpointers | Fewer than the pool has connections, counted over every run that uses the pool |
+| A store or a tool you write | Fewer than the pool has connections, unless it runs each operation in `tokio::spawn` |
+| Any store in 3.0.0 | Fewer than the pool has connections |
+
+| Pool | Connections |
+|------|-------------|
+| `harness.db` of `adk-rust up` and `adk-rust harness` | 10 |
+| `KernelStores::open` on SQLite | 8 |
+| Your own, with `from_pool` | `max_connections(n)`; `sqlx` defaults to 10 |
+
 Backend-specific limits:
 
 | Backend | Limit |

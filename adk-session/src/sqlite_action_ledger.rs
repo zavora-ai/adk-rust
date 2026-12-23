@@ -127,79 +127,92 @@ fn parse_time(text: &str, column: &str) -> Result<DateTime<Utc>> {
 #[async_trait]
 impl ActionLedger for SqliteActionLedger {
     async fn begin(&self, record: &ActionRecord) -> Result<()> {
-        let inserted = sqlx::query(
-            "INSERT INTO adk_action_ledger \
-             (idempotency_key, tool_name, args_digest, effect, started_at, outcome, completed_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(idempotency_key) DO NOTHING",
-        )
-        .bind(&record.key)
-        .bind(&record.tool_name)
-        .bind(&record.args_digest)
-        .bind(to_json(&record.effect)?)
-        .bind(record.started_at.to_rfc3339())
-        .bind(record.outcome.as_ref().map(to_json).transpose()?)
-        .bind(record.completed_at.map(|time| time.to_rfc3339()))
-        .execute(&self.pool)
+        let (pool, record) = (self.pool.clone(), record.clone());
+        adk_core::run_on_own_task(async move {
+            let inserted = sqlx::query(
+                "INSERT INTO adk_action_ledger \
+                 (idempotency_key, tool_name, args_digest, effect, started_at, outcome, completed_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(idempotency_key) DO NOTHING",
+            )
+            .bind(&record.key)
+            .bind(&record.tool_name)
+            .bind(&record.args_digest)
+            .bind(to_json(&record.effect)?)
+            .bind(record.started_at.to_rfc3339())
+            .bind(record.outcome.as_ref().map(to_json).transpose()?)
+            .bind(record.completed_at.map(|time| time.to_rfc3339()))
+            .execute(&pool)
+            .await
+            .map_err(|e| ledger_error(format!("action ledger begin failed: {e}")))?;
+            if inserted.rows_affected() == 0 {
+                return Err(duplicate_key_error(&record.key));
+            }
+            Ok(())
+        })
         .await
-        .map_err(|e| ledger_error(format!("action ledger begin failed: {e}")))?;
-        if inserted.rows_affected() == 0 {
-            return Err(duplicate_key_error(&record.key));
-        }
-        Ok(())
     }
 
     async fn complete(&self, key: &str, outcome: ActionOutcome) -> Result<()> {
-        let updated = sqlx::query(
-            "UPDATE adk_action_ledger SET outcome = ?, completed_at = ? \
-             WHERE idempotency_key = ? AND outcome IS NULL",
-        )
-        .bind(to_json(&outcome)?)
-        .bind(Utc::now().to_rfc3339())
-        .bind(key)
-        .execute(&self.pool)
+        let (store, key) = (self.clone(), key.to_string());
+        adk_core::run_on_own_task(async move {
+            let updated = sqlx::query(
+                "UPDATE adk_action_ledger SET outcome = ?, completed_at = ? \
+                 WHERE idempotency_key = ? AND outcome IS NULL",
+            )
+            .bind(to_json(&outcome)?)
+            .bind(Utc::now().to_rfc3339())
+            .bind(&key)
+            .execute(&store.pool)
+            .await
+            .map_err(|e| ledger_error(format!("action ledger complete failed: {e}")))?;
+            if updated.rows_affected() == 0 {
+                return Err(match store.get(&key).await? {
+                    Some(_) => already_completed_error(&key),
+                    None => missing_key_error(&key),
+                });
+            }
+            Ok(())
+        })
         .await
-        .map_err(|e| ledger_error(format!("action ledger complete failed: {e}")))?;
-        if updated.rows_affected() == 0 {
-            return Err(match self.get(key).await? {
-                Some(_) => already_completed_error(key),
-                None => missing_key_error(key),
-            });
-        }
-        Ok(())
     }
 
     async fn get(&self, key: &str) -> Result<Option<ActionRecord>> {
-        let row = sqlx::query(
-            "SELECT idempotency_key, tool_name, args_digest, effect, started_at, outcome, \
-             completed_at FROM adk_action_ledger WHERE idempotency_key = ?",
-        )
-        .bind(key)
-        .fetch_optional(&self.pool)
+        let (pool, key) = (self.pool.clone(), key.to_string());
+        adk_core::run_on_own_task(async move {
+            let row = sqlx::query(
+                "SELECT idempotency_key, tool_name, args_digest, effect, started_at, outcome, \
+                 completed_at FROM adk_action_ledger WHERE idempotency_key = ?",
+            )
+            .bind(&key)
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e| ledger_error(format!("action ledger read failed: {e}")))?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let column = |name: &str| -> Result<Option<String>> {
+                row.try_get(name).map_err(|e| {
+                    ledger_error(format!("action ledger column '{name}' unreadable: {e}"))
+                })
+            };
+            let required = |name: &str| -> Result<String> {
+                column(name)?
+                    .ok_or_else(|| ledger_error(format!("action ledger column '{name}' is empty")))
+            };
+            let effect: ToolEffect = from_json(&required("effect")?, "effect")?;
+            Ok(Some(ActionRecord {
+                key: required("idempotency_key")?,
+                tool_name: required("tool_name")?,
+                args_digest: required("args_digest")?,
+                effect,
+                started_at: parse_time(&required("started_at")?, "started_at")?,
+                outcome: column("outcome")?.map(|json| from_json(&json, "outcome")).transpose()?,
+                completed_at: column("completed_at")?
+                    .map(|text| parse_time(&text, "completed_at"))
+                    .transpose()?,
+            }))
+        })
         .await
-        .map_err(|e| ledger_error(format!("action ledger read failed: {e}")))?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let column = |name: &str| -> Result<Option<String>> {
-            row.try_get(name)
-                .map_err(|e| ledger_error(format!("action ledger column '{name}' unreadable: {e}")))
-        };
-        let required = |name: &str| -> Result<String> {
-            column(name)?
-                .ok_or_else(|| ledger_error(format!("action ledger column '{name}' is empty")))
-        };
-        let effect: ToolEffect = from_json(&required("effect")?, "effect")?;
-        Ok(Some(ActionRecord {
-            key: required("idempotency_key")?,
-            tool_name: required("tool_name")?,
-            args_digest: required("args_digest")?,
-            effect,
-            started_at: parse_time(&required("started_at")?, "started_at")?,
-            outcome: column("outcome")?.map(|json| from_json(&json, "outcome")).transpose()?,
-            completed_at: column("completed_at")?
-                .map(|text| parse_time(&text, "completed_at"))
-                .transpose()?,
-        }))
     }
 }

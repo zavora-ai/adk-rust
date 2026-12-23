@@ -43,6 +43,8 @@ rand = { version = "0.9", optional = true }
 base64 = { version = "0.22", optional = true }
 
 [dev-dependencies]
+# The signed audit log over the SQL audit stores.
+adk-auth = { path = "../adk-auth", features = ["signed-audit"] }
 adk-core = { path = "../adk-core", features = ["conformance"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 axum = "0.8"
@@ -54,9 +56,9 @@ tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 [features]
 default = []
-sqlite = ["dep:sqlx", "sqlx/sqlite"]
+sqlite = ["dep:sqlx", "dep:tokio", "tokio/rt", "sqlx/sqlite"]
 database = ["sqlite"]
-postgres = ["dep:sqlx", "sqlx/postgres", "sqlx/tls-rustls-aws-lc-rs"]
+postgres = ["dep:sqlx", "dep:tokio", "tokio/rt", "sqlx/postgres", "sqlx/tls-rustls-aws-lc-rs"]
 redis = ["dep:fred"]
 mongodb = ["dep:mongodb", "dep:tokio"]
 firestore = ["dep:firestore", "dep:gcloud-sdk", "dep:sha2", "dep:tokio"]

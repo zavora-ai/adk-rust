@@ -216,6 +216,8 @@ windows-sys = { version = "0.61", features = ["Win32_Security_Authorization"] }
 keyring = { version = "3.6.3", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust"], optional = true }
 
 [dev-dependencies]
+# The check that a store write holds nobody up while its caller is not polled.
+adk-core = { path = "../adk-core", features = ["conformance"] }
 adk-telemetry = { path = "../adk-telemetry" }
 # The vision pack tests keep the identity card as a session artifact.
 adk-artifact = { path = "../adk-artifact" }
