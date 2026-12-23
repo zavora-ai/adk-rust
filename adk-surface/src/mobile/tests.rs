@@ -17,7 +17,7 @@ use adk_kernel::QuietHours;
 use adk_kernel::agents::Presence;
 use adk_kernel::pairing::{
     DEVICE_ID_METADATA, DEVICE_KIND_METADATA, DEVICE_NAME_METADATA, DEVICE_SCOPES_METADATA,
-    DeviceKind, InMemoryDeviceStore, IssueCode, Pairing,
+    DeviceKind, DeviceStore as _, InMemoryDeviceStore, IssueCode, Pairing,
 };
 use adk_session::{CreateRequest, InMemorySessionService, SessionService};
 use axum::body::{Body, to_bytes};
@@ -1551,6 +1551,96 @@ fn a_binding_verifies_only_its_own_tuple() {
             && (!edit || bound_args == sent_args);
         prop_assert_eq!(ok, own);
     });
+}
+
+/// A verifier that leaves the store without the person's passkeys.
+#[derive(Debug)]
+struct Forgetting {
+    inner: super::webauthn::WebauthnVerifier,
+    store: Arc<InMemoryDeviceStore>,
+    holder: super::store::Holder,
+}
+
+impl super::passkey::PasskeyVerifier for Forgetting {
+    fn start_registration(
+        &self,
+        user: [u8; 16],
+        name: &str,
+        exclude: &[super::passkey::StoredPasskey],
+    ) -> Result<(Value, super::passkey::Ceremony), String> {
+        self.inner.start_registration(user, name, exclude)
+    }
+
+    fn finish_registration(
+        &self,
+        credential: &Value,
+        ceremony: &super::passkey::Ceremony,
+    ) -> Result<super::passkey::Verified, String> {
+        self.inner.finish_registration(credential, ceremony)
+    }
+
+    fn start_authentication(
+        &self,
+        passkeys: &[super::passkey::StoredPasskey],
+    ) -> Result<(Value, super::passkey::Ceremony), String> {
+        self.inner.start_authentication(passkeys)
+    }
+
+    fn finish_authentication(
+        &self,
+        credential: &Value,
+        ceremony: &super::passkey::Ceremony,
+        passkeys: &[super::passkey::StoredPasskey],
+    ) -> Result<super::passkey::Verified, String> {
+        use futures::FutureExt as _;
+        let removed = self.store.remove_attachments(&self.holder).now_or_never();
+        assert_eq!(removed.unwrap().unwrap(), 1);
+        self.inner.finish_authentication(credential, ceremony, passkeys)
+    }
+}
+
+/// A removed passkey stays removed, and confirms nothing (spec 3.3 §8.2).
+#[tokio::test]
+async fn a_removed_passkey_stays_removed() {
+    use super::passkey::{Passkeys, RelyingParty};
+    use super::store::{Attachments, Holder, PASSKEY};
+    use super::webauthn::WebauthnVerifier;
+    use crate::rules::Answer;
+    use crate::web::phone::{ConfirmOptionsRequest, ConfirmRequest};
+
+    let now = Utc::now();
+    let holder = Holder::User(OWNER.into());
+    let store = Arc::new(InMemoryDeviceStore::new());
+    let rp = RelyingParty { id: RP_ID.into(), origin: HOME.into() };
+    let verifier = Forgetting {
+        inner: WebauthnVerifier::new(&rp).unwrap(),
+        store: store.clone(),
+        holder: holder.clone(),
+    };
+    let passkeys = Passkeys::new(Some(Arc::new(verifier)), Attachments::new(store.clone()));
+    let mut touch_id = authenticator();
+    let options = passkeys.registration_options(holder.clone(), "ana", None, now).await.unwrap();
+    let credential = touch_id.register(&options.public_key);
+    let (passkey, _) =
+        passkeys.finish_registration(&holder, &options.registration_id, &credential, now).unwrap();
+    passkeys.keep(&holder, &passkey, now).await.unwrap();
+
+    let ask = ConfirmOptionsRequest {
+        version: 1,
+        answer: Answer::AllowOnce,
+        edited_args: None,
+        expanded: true,
+    };
+    let options = passkeys.confirm_options(holder.clone(), "apr-a", ask, now).await.unwrap();
+    let request = ConfirmRequest {
+        challenge_id: options.challenge_id.clone(),
+        credential: touch_id.assert(&options.public_key),
+        answer: None,
+        edited_args: None,
+    };
+    let answered = passkeys.confirm(&holder, "apr-a", &request, now).await;
+    assert_eq!(store.attachments(&holder, PASSKEY).await.unwrap(), vec![]);
+    assert!(matches!(answered, Err(MobileError::PasskeyRefused { .. })), "{answered:?}");
 }
 
 /// A passkey Chrome's platform authenticator made (CTAP2, internal, user verification),
