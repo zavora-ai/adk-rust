@@ -433,6 +433,7 @@ impl HarnessRuntime {
 /// | Action ledger | the harness's ledger when the run carries none; a run's own keeps the records, with resumed held calls keyed alike (spec 3.1 §7.12) |
 /// | Non-waivable | `tool_approvals` entries naming non-waivable calls are removed |
 /// | Auto review | the harness's reviewer, limited to what Auto mode holds, when the run carries none |
+/// | Budget | the harness's when the run carries none, counted on a tracker of its own under any the run came with |
 /// | Run-owned fields | `durable_run_id`, the confirmation handler and call-ID decisions are never touched |
 ///
 /// # Example
@@ -603,19 +604,22 @@ impl HarnessLayer<'_> {
         if config.tool_confirmation_timeout == DEFAULT_TOOL_CONFIRMATION_TIMEOUT {
             config.tool_confirmation_timeout = runtime.confirmation_timeout;
         }
-        if config.budget.is_none()
-            && let Some(budget) = &runtime.budget
-        {
+        let own_budget = config.budget.is_none().then(|| runtime.budget.clone()).flatten();
+        if let Some(budget) = &own_budget {
             config.budget = Some(budget.clone());
         }
         // A tracker counts one run (spec 3.1 §7.13): the run's own config gets one here; a
         // runner's base config carries the budget only, and the runner creates a tracker
-        // per run from it.
-        if compose_policy
-            && config.budget_tracker.is_none()
-            && let Some(budget) = &config.budget
-        {
-            config.budget_tracker = Some(Arc::new(adk_core::BudgetTracker::new(budget.clone())));
+        // per run from it. A tracker that came without a budget, as a caller's does when the
+        // harness is its delegate, counts the run too but does not hold it to this budget.
+        if compose_policy && let Some(budget) = &config.budget {
+            config.budget_tracker = match config.budget_tracker.take() {
+                None => Some(Arc::new(adk_core::BudgetTracker::new(budget.clone()))),
+                Some(shared) if own_budget.is_some() => {
+                    Some(Arc::new(adk_core::BudgetTracker::with_parent(budget.clone(), shared)))
+                }
+                Some(shared) => Some(shared),
+            };
         }
         if config.spend_ledger.is_none() {
             config.spend_ledger = runtime.spend_ledger.clone();

@@ -54,6 +54,17 @@
 //! rest of its hold; a call that fails returns all of it. A call that declares no units is
 //! not held, and its units count once it commits.
 //!
+//! # Durable runs
+//!
+//! A run on a durable worker has one budget across its attempts. The runner records a
+//! [`RunSpend`] on every event it persists for a run with a
+//! [`durable_run_id`](crate::RunConfig::durable_run_id), and the worker that continues the
+//! run after an approval, an unfreeze, a wake or a crash builds its tracker with
+//! [`BudgetTracker::resume_spend`]. Every limit continues, per-unit caps included.
+//! [`RunBudget::max_wall_time`] counts the time the run spends executing: the time it is
+//! parked is not counted. A model call in flight when its process dies reports no usage and
+//! is not counted; the run's `max_attempts` bounds how often that can happen.
+//!
 //! # Example
 //!
 //! ```
@@ -98,6 +109,10 @@ pub const BUDGET_RECORDED_KEY: &str = "adk.budget.recorded";
 /// that explains why a run stopped. See [`budget_exceeded_event`].
 pub const BUDGET_LIMIT_KEY: &str = "adk.budget.limit";
 
+/// `LlmResponse::provider_metadata` key of the [`RunSpend`] recorded on an event of a
+/// durable run.
+pub const RUN_SPEND_KEY: &str = "adk.run.spend";
+
 /// Resource limits for one run.
 ///
 /// Every limit is optional; `None` leaves that resource unlimited. Build one
@@ -137,7 +152,8 @@ pub struct RunBudget {
     /// Maximum cost in millionths of a US dollar.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_cost_micro_usd: Option<u64>,
-    /// Maximum wall-clock time since the tracker was created.
+    /// Maximum wall-clock time the run spends executing. A durable run counts the time of
+    /// all its attempts and none of the time it is parked.
     #[serde(
         rename = "maxWallTimeMs",
         with = "optional_millis",
@@ -549,6 +565,115 @@ pub struct BudgetUsage {
     pub elapsed: Duration,
 }
 
+/// What a durable run has used so far, across every attempt and park.
+///
+/// The runner records it on each event it persists for the run, under [`RUN_SPEND_KEY`] in
+/// the event's `llm_response.provider_metadata`, which every session store keeps. The
+/// durable worker reads the latest one back when it continues the run.
+///
+/// # Example
+///
+/// ```
+/// use std::sync::Arc;
+/// use adk_core::{BudgetTracker, Event, RunBudget, RunSpend};
+///
+/// let budget = RunBudget::new().max_model_calls(2);
+/// let first = Arc::new(BudgetTracker::new(budget.clone()));
+/// drop(first.begin_model_call("gemini-3.8-flash").unwrap());
+/// let mut event = Event::new("inv-1");
+/// first.spend("run-1").record(&mut event);
+///
+/// // Another process continues the run from its session.
+/// let spent = RunSpend::of_run(&[event], "run-1").unwrap();
+/// let second = Arc::new(BudgetTracker::resume_spend(budget, &spent, None));
+/// drop(second.begin_model_call("gemini-3.8-flash").unwrap());
+/// assert!(second.begin_model_call("gemini-3.8-flash").is_err());
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+#[non_exhaustive]
+pub struct RunSpend {
+    /// The durable run ([`RunConfig::durable_run_id`](crate::RunConfig::durable_run_id)).
+    pub run_id: String,
+    /// Model calls started.
+    pub model_calls: u64,
+    /// Input plus output tokens reported.
+    pub total_tokens: u64,
+    /// Cost in millionths of a US dollar.
+    pub cost_micro_usd: u64,
+    /// Tool calls dispatched. A call held for approval is not one until it is resumed.
+    pub tool_calls: u64,
+    /// Time the run spent executing, in microseconds.
+    pub elapsed_micros: u64,
+    /// Usage per unit, the units open calls and carved slices hold included.
+    #[serde(skip_serializing_if = "UsageVector::is_empty")]
+    pub units: UsageVector,
+}
+
+impl RunSpend {
+    /// The spend of `run_id` as `usage`, with no units.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_core::{BudgetUsage, RunSpend};
+    ///
+    /// let usage = BudgetUsage { model_calls: 3, ..Default::default() };
+    /// assert_eq!(RunSpend::new("run-1", usage).usage(), usage);
+    /// ```
+    pub fn new(run_id: impl Into<String>, usage: BudgetUsage) -> Self {
+        Self {
+            run_id: run_id.into(),
+            model_calls: usage.model_calls,
+            total_tokens: usage.total_tokens,
+            cost_micro_usd: usage.cost_micro_usd,
+            tool_calls: usage.tool_calls,
+            elapsed_micros: u64::try_from(usage.elapsed.as_micros()).unwrap_or(u64::MAX),
+            units: UsageVector::new(),
+        }
+    }
+
+    /// The counters without the units.
+    pub fn usage(&self) -> BudgetUsage {
+        BudgetUsage {
+            model_calls: self.model_calls,
+            total_tokens: self.total_tokens,
+            cost_micro_usd: self.cost_micro_usd,
+            tool_calls: self.tool_calls,
+            elapsed: Duration::from_micros(self.elapsed_micros),
+        }
+    }
+
+    /// Records the spend on `event`, replacing one already there. Provider metadata that is
+    /// not an object is left as it is.
+    pub fn record(&self, event: &mut Event) {
+        let Ok(spend) = serde_json::to_value(self) else { return };
+        if let serde_json::Value::Object(metadata) = event
+            .llm_response
+            .provider_metadata
+            .get_or_insert_with(|| serde_json::Value::Object(Default::default()))
+        {
+            metadata.insert(RUN_SPEND_KEY.to_string(), spend);
+        }
+    }
+
+    /// The spend recorded on `event`, if any.
+    pub fn of_event(event: &Event) -> Option<Self> {
+        let recorded = event.llm_response.provider_metadata.as_ref()?.get(RUN_SPEND_KEY)?;
+        serde_json::from_value(recorded.clone()).ok()
+    }
+
+    /// The latest spend `events` record for `run_id`: the one with the most executing time,
+    /// whatever order a store returns events of the same instant in.
+    pub fn of_run(events: &[Event], run_id: &str) -> Option<Self> {
+        events
+            .iter()
+            .filter_map(Self::of_event)
+            .filter(|spend| spend.run_id == run_id)
+            .max_by_key(|spend| spend.elapsed_micros)
+    }
+}
+
 /// Shared, thread-safe counters for one [`RunBudget`].
 ///
 /// Clone the `Arc`, never the tracker: every holder of the same `Arc` counts
@@ -581,6 +706,7 @@ pub struct BudgetTracker {
     units: Mutex<UnitCounts>,
     exceeded: Mutex<Option<BudgetExceeded>>,
     parent: Option<Arc<BudgetTracker>>,
+    resumed: RunSpend,
 }
 
 /// Units counted by a [`BudgetTracker`]: what calls used, and what open calls and carved
@@ -605,13 +731,40 @@ impl BudgetTracker {
     /// Creates a tracker that continues from previously recorded usage.
     ///
     /// The wall clock starts `usage.elapsed` in the past, so a resumed run keeps
-    /// its elapsed time. Usage is not added to `parent`.
+    /// its elapsed time. Usage is not added to `parent`. Per-unit caps count from the
+    /// resume; [`resume_spend`](Self::resume_spend) continues them too.
     pub fn resume(
         budget: RunBudget,
         usage: BudgetUsage,
         parent: Option<Arc<BudgetTracker>>,
     ) -> Self {
+        Self::resume_spend(budget, &RunSpend::new("", usage), parent)
+    }
+
+    /// Creates a tracker that continues from what a durable run has spent, its per-unit
+    /// usage included.
+    ///
+    /// The wall clock starts at the executing time already used, so the time since the
+    /// spend was recorded is not counted. The spend is not added to `parent`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_core::{BudgetTracker, RunBudget, UsageUnit};
+    ///
+    /// let mut spent = BudgetTracker::new(RunBudget::new()).spend("run-1");
+    /// spent.units.add(UsageUnit::Images, 3);
+    /// let budget = RunBudget::new().max_units(UsageUnit::Images, 5);
+    /// let tracker = BudgetTracker::resume_spend(budget, &spent, None);
+    /// assert_eq!(tracker.remaining().max_units[&UsageUnit::Images], 2);
+    /// ```
+    pub fn resume_spend(
+        budget: RunBudget,
+        spent: &RunSpend,
+        parent: Option<Arc<BudgetTracker>>,
+    ) -> Self {
         let now = Instant::now();
+        let usage = spent.usage();
         Self {
             budget,
             started_at: now.checked_sub(usage.elapsed).unwrap_or(now),
@@ -619,10 +772,27 @@ impl BudgetTracker {
             total_tokens: AtomicU64::new(usage.total_tokens),
             cost_micro_usd: AtomicU64::new(usage.cost_micro_usd),
             tool_calls: AtomicU64::new(usage.tool_calls),
-            units: Mutex::new(UnitCounts::default()),
+            units: Mutex::new(UnitCounts { used: spent.units.clone(), held: UsageVector::new() }),
             exceeded: Mutex::new(None),
             parent,
+            resumed: spent.clone(),
         }
+    }
+
+    /// The spend this tracker continues from: zero for a new tracker.
+    ///
+    /// [`usage`](Self::usage) includes it, so what this process added is the difference.
+    pub fn resumed(&self) -> &RunSpend {
+        &self.resumed
+    }
+
+    /// The spend of the durable run `run_id` this tracker counts, to record on its events.
+    pub fn spend(&self, run_id: impl Into<String>) -> RunSpend {
+        let mut spend = RunSpend::new(run_id, self.usage());
+        let counts = self.units.lock().unwrap_or_else(|e| e.into_inner());
+        spend.units = counts.used.clone();
+        spend.units.merge(&counts.held);
+        spend
     }
 
     /// The limits this tracker enforces.
@@ -650,8 +820,8 @@ impl BudgetTracker {
     /// model calls, and every unit of the calls metered through
     /// [`ModelCallScope::meter`](crate::ModelCallScope::meter).
     ///
-    /// A tracker created with [`resume`](Self::resume) starts with no units, so its
-    /// per-unit caps count from the resume.
+    /// A tracker created with [`resume`](Self::resume) starts with no units;
+    /// [`resume_spend`](Self::resume_spend) starts with the units already used.
     ///
     /// # Example
     ///
@@ -1893,5 +2063,56 @@ mod tests {
         let json = serde_json::to_value(&narrowed).unwrap();
         assert_eq!(json, serde_json::json!({ "maxUnits": { "images": 20, "frames": 600 } }));
         assert_eq!(serde_json::from_value::<RunBudget>(json).unwrap(), narrowed);
+    }
+
+    #[test]
+    fn a_resumed_tracker_continues_every_limit() {
+        let budget = RunBudget::new()
+            .max_model_calls(5)
+            .max_tool_calls(4)
+            .max_wall_time(Duration::from_secs(60))
+            .max_units(UsageUnit::Images, 6);
+        let first = Arc::new(BudgetTracker::resume(
+            budget.clone(),
+            BudgetUsage { elapsed: Duration::from_secs(45), ..BudgetUsage::default() },
+            None,
+        ));
+        drop(first.begin_model_call("m").unwrap());
+        first.begin_tool_calls(2).unwrap();
+        first.release_tool_calls(1);
+        first.begin_usage("img", true, &images(2)).unwrap();
+        first.record_units("img", &images(2), &images(2), Some(0));
+        // A call in flight at a crash may have used what it holds.
+        first.begin_usage("img", true, &images(1)).unwrap();
+
+        let mut event = Event::new("inv-1");
+        event.llm_response.provider_metadata = Some(serde_json::json!({ "logprobs": 1 }));
+        first.spend("run-1").record(&mut event);
+        let stored: Event = serde_json::from_value(serde_json::to_value(&event).unwrap()).unwrap();
+        assert_eq!(stored.llm_response.provider_metadata.as_ref().unwrap()["logprobs"], 1);
+
+        let spent = RunSpend::of_run(&[stored], "run-1").unwrap();
+        let second = BudgetTracker::resume_spend(budget, &spent, None);
+        let left = second.remaining();
+        assert_eq!((left.max_model_calls, left.max_tool_calls), (Some(4), Some(3)));
+        assert_eq!(left.max_units[&UsageUnit::Images], 3);
+        assert!(left.max_wall_time.unwrap() <= Duration::from_secs(15));
+        assert_eq!(second.resumed(), &spent);
+    }
+
+    #[test]
+    fn the_latest_spend_of_a_run_is_the_one_with_the_most_executing_time() {
+        let at = |run: &str, calls: u64, micros: u64| {
+            let mut spend =
+                RunSpend::new(run, BudgetUsage { model_calls: calls, ..BudgetUsage::default() });
+            spend.elapsed_micros = micros;
+            let mut event = Event::new("inv-1");
+            spend.record(&mut event);
+            event
+        };
+        let events =
+            [at("run-1", 2, 20), at("run-1", 1, 10), at("run-2", 9, 90), Event::new("inv-2")];
+        assert_eq!(RunSpend::of_run(&events, "run-1").unwrap().model_calls, 2);
+        assert_eq!(RunSpend::of_run(&events, "run-3"), None);
     }
 }

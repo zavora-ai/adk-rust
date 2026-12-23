@@ -33,6 +33,20 @@ struct ActiveRun {
 /// Registry of in-flight runs, keyed by run ID.
 type ActiveRuns = Arc<std::sync::Mutex<std::collections::HashMap<u64, ActiveRun>>>;
 
+/// Records on a persisted `event` what the durable run it belongs to has spent, so the
+/// attempt that continues the run resumes its budget.
+fn record_run_spend(
+    durable_run_id: Option<&str>,
+    tracker: Option<&adk_core::BudgetTracker>,
+    event: &mut Event,
+) {
+    if !event.llm_response.partial
+        && let (Some(run_id), Some(tracker)) = (durable_run_id, tracker)
+    {
+        tracker.spend(run_id).record(event);
+    }
+}
+
 fn preserve_streamed_content(accumulated: &mut HashMap<String, Content>, event: &mut Event) {
     if event.llm_response.partial {
         if let Some(chunk) = &event.llm_response.content {
@@ -1000,6 +1014,25 @@ impl Runner {
         &self.run_config
     }
 
+    /// The budget a run with `config` is held to: the config's own, else the one the root
+    /// agent sets when the run starts, as a harness built with a budget does.
+    ///
+    /// A host that continues a run passes it to
+    /// [`BudgetTracker::resume_spend`](adk_core::BudgetTracker::resume_spend).
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let budget = runner.run_budget(runner.run_config());
+    /// ```
+    pub fn run_budget(&self, config: &RunConfig) -> Option<adk_core::RunBudget> {
+        config.budget.clone().or_else(|| {
+            let mut configured = config.clone();
+            self.root_agent.configure_run(self.root_agent.name(), &mut configured);
+            configured.budget
+        })
+    }
+
     /// Runs the agent with a per-invocation [`RunConfig`] override.
     ///
     /// Passing `None` uses the runner's configured `RunConfig`. Supply one to vary a single
@@ -1106,6 +1139,7 @@ impl Runner {
             run_config.budget_tracker = Some(Arc::new(adk_core::BudgetTracker::new(budget)));
         }
         let budget_tracker = run_config.budget_tracker.clone();
+        let durable_run_id = run_config.durable_run_id.clone();
         // Plugin model and tool callbacks run inside the agent, which reaches them through the
         // run config; transfer targets and agent tools inherit the config, and with it the hooks.
         #[cfg(feature = "plugins")]
@@ -1211,6 +1245,8 @@ impl Runner {
             _activity: self.session_activity.enter(identity.clone()),
         };
         let stop_invocation_id = invocation_id.to_string();
+        let stop_run_id = durable_run_id.clone();
+        let stop_tracker = budget_tracker.clone();
         let stop_default_author = self.root_agent.name().to_string();
         let mut finish = RunFinish {
             scope: run_scope.clone(),
@@ -1786,6 +1822,7 @@ impl Runner {
                         let budget_check = budget_tracker
                             .as_ref()
                             .map_or(Ok(()), |tracker| tracker.record_event(&mut event));
+                        record_run_spend(durable_run_id.as_deref(), budget_tracker.as_deref(), &mut event);
                         in_flight.observe(&event);
 
                         // Check for transfer action
@@ -2070,6 +2107,7 @@ impl Runner {
                             let budget_check = budget_tracker
                                 .as_ref()
                                 .map_or(Ok(()), |tracker| tracker.record_event(&mut event));
+                            record_run_spend(durable_run_id.as_deref(), budget_tracker.as_deref(), &mut event);
                             in_flight.observe(&event);
 
                             // Capture further transfer requests
@@ -2164,6 +2202,8 @@ impl Runner {
                         },
                         None => event,
                     };
+                    let mut event = event;
+                    record_run_spend(durable_run_id.as_deref(), budget_tracker.as_deref(), &mut event);
                     ctx.mutable_session().append_event(event.clone());
                     if let Err(error) = session_service
                         .append_event_for_identity(adk_session::AppendEventRequest {
@@ -2249,7 +2289,10 @@ impl Runner {
                                         "compaction summary is not smaller than the history it replaces; keeping the history"
                                     );
                                 }
-                                Ok(Some(compaction_event)) => {
+                                Ok(Some(mut compaction_event)) => {
+                                    // The summary is a model call of the run, and nothing
+                                    // follows it that would record it.
+                                    record_run_spend(durable_run_id.as_deref(), budget_tracker.as_deref(), &mut compaction_event);
                                     // Persist the compaction event
                                     if let Err(e) = session_service
                                         .append_event_for_identity(adk_session::AppendEventRequest {
@@ -2313,7 +2356,8 @@ impl Runner {
                 && let Some(stop_event) =
                     adk_core::budget_exceeded_event(&stop_invocation_id, &author, error)
             {
-                let stop_event = finish.on_event(stop_event).await;
+                let mut stop_event = finish.on_event(stop_event).await;
+                record_run_spend(stop_run_id.as_deref(), stop_tracker.as_deref(), &mut stop_event);
                 if let Err(persist_error) = finish
                     .session_service
                     .append_event_for_identity(adk_session::AppendEventRequest {
