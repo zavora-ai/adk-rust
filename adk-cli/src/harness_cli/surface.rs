@@ -634,12 +634,21 @@ async fn in_process(
     let runtime = harness.agent().runtime();
     if setup.resolved.trust {
         harness.trust_workspace(&UserId::new(setup.user.clone())?, TrustDecision::Trusted).await?;
-    } else if !runtime.workspace_trusted() && !runtime.instructions().project_files().is_empty() {
-        notices.push(
-            "Instruction files in this workspace are not loaded: it is not trusted. Pass --trust \
-             to load them."
-                .to_string(),
-        );
+    } else if !runtime.workspace_trusted() {
+        if !runtime.instructions().project_files().is_empty() {
+            notices.push(
+                "Instruction files in this workspace are not loaded: it is not trusted. Pass \
+                 --trust to load them."
+                    .to_string(),
+            );
+        }
+        // Each server is named with the command a trusted start would run (spec 3.1 §9.2 I3).
+        for server in runtime.mcp().map(|mcp| mcp.workspace_commands()).unwrap_or_default() {
+            notices.push(format!(
+                "Not started, the workspace is not trusted: MCP server {server}. --trust runs it \
+                 on this computer, outside any sandbox."
+            ));
+        }
     }
     if text_ui && let Some(notice) = setup.memory_notice_text(MEMORY_COMMANDS) {
         notices.push(notice.replace('\n', " "));

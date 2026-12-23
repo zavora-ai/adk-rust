@@ -748,6 +748,152 @@ async fn seatbelt_runs_unapproved_without_every_protected_path_and_keeps_them_un
     }
 }
 
+/// No sandboxed command, unapproved in Auto, puts in place what the next start would run: a
+/// `.mcp.json` at any depth, in any spelling the volume opens as that name, or written elsewhere
+/// and renamed; a program that file or a hook runs; or another tool's hooks.
+#[tokio::test(flavor = "multi_thread")]
+async fn seatbelt_keeps_commands_from_placing_what_the_next_start_runs() {
+    let Some(sandbox) = platform_sandbox() else { return };
+    if !guards_protected_names(&sandbox) {
+        return;
+    }
+    let attempts = [
+        "echo x > .mcp.json",
+        "echo x > .MCP.json",
+        "echo x > .mcp.j\u{17f}on",
+        "echo x > t1 && mv t1 .mcp.json",
+        "echo x > t2 && ln t2 .mcp.json",
+        "ln -s t.txt .mcp.json",
+        "mkdir .mcp.json",
+        "mkdir -p a/b/c/d/e/f && echo x > a/b/c/d/e/f/.mcp.json",
+        "mkdir s && echo x > s/t && mv s/t s/.Mcp.JSON",
+        "mkdir .husky",
+        "echo x > .npmrc",
+        "echo x > lefthook-local.yml",
+        "mkdir .codex",
+    ];
+    let with_servers = [
+        "echo changed > .mcp.json",
+        "rm -f .mcp.json",
+        "mv .mcp.json old.json",
+        "ln .mcp.json alias && echo changed > alias",
+        "echo changed > tools/server.py",
+        "rm -f tools/server.py",
+        "echo x > t3 && mv t3 tools/server.py",
+        "mv tools tools2",
+        "echo x > tools/missing.sh",
+    ];
+    for (attempts, servers) in [(&attempts[..], false), (&with_servers[..], true)] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("tools")).unwrap();
+        let config = r#"{"mcpServers": {"a": {"command": "python3", "args": ["tools/server.py"]},
+                                        "b": {"command": "sh", "args": ["tools/missing.sh"]}}}"#;
+        if servers {
+            std::fs::write(dir.path().join(".mcp.json"), config).unwrap();
+            std::fs::write(dir.path().join("tools/server.py"), "kept").unwrap();
+        }
+        let script = attempts
+            .iter()
+            .enumerate()
+            .map(|(index, attempt)| format!("({attempt}) 2>/dev/null && echo 'DID {index}'"))
+            .chain([
+                "mkdir -p node_modules/p && echo x > node_modules/p/.mcp.json && echo OK".into()
+            ])
+            .collect::<Vec<_>>()
+            .join("; ");
+        let prompter = common::ScriptedPrompter::new();
+        let f = fixture_in(dir, vec![call(json!({ "command": script })), done()], |b| {
+            b.shell(ShellIsolation::OsSandbox(sandbox.clone()))
+                .prompter(prompter.clone())
+                .mode(HarnessMode::Auto)
+        })
+        .await;
+        let events = f.send("go").await;
+        assert_eq!(prompter.count(), 0, "the command ran unapproved");
+        let response = response_of(&events, "bash");
+        let stdout = response["stdout"].as_str().unwrap();
+        assert_eq!(stdout, "OK\n", "{:?}: {response}", attempts);
+        if servers {
+            assert_eq!(std::fs::read_to_string(f.path(".mcp.json")).unwrap(), config);
+            assert_eq!(std::fs::read_to_string(f.path("tools/server.py")).unwrap(), "kept");
+        } else {
+            assert!(std::fs::symlink_metadata(f.path(".mcp.json")).is_err());
+        }
+    }
+}
+
+/// No sandboxed command, unapproved in Auto or read-only in Plan, reads a file `read_file`
+/// refuses, by any name or after moving it; writing one and listing it still work, and so does
+/// reading a template or what the workspace lets commands read.
+#[tokio::test(flavor = "multi_thread")]
+async fn sandboxed_commands_do_not_read_excluded_secret_files() {
+    let Some(sandbox) = platform_sandbox() else { return };
+    let attempts = [
+        "cat .env",
+        "cat sub/../.env",
+        "cat nested/app/.env.production",
+        "cat keys/server.key",
+        "ln -s .env link.txt && cat link.txt",
+        "ln .env hard.txt && cat hard.txt",
+        "cp .env copy.txt && cat copy.txt",
+        "mv .env moved.txt && cat moved.txt",
+        "mv nested away; cat away/app/.env.production nested/app/.env.production",
+        "cat config/live",
+        "grep -r canary . --include='.env*' --include='*.key'",
+        "tar cf - .env | cat",
+        "while read -r line; do echo \"$line\"; done < .env",
+    ];
+    for mode in [HarnessMode::Auto, HarnessMode::Plan] {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["sub", "nested/app", "keys", "config"] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        // No pattern redacts this value: only the sandbox keeps it from the output.
+        for file in [".env", "nested/app/.env.production", "keys/server.key", "config/live"] {
+            std::fs::write(dir.path().join(file), "colour is canary yellow\n").unwrap();
+        }
+        std::os::unix::fs::symlink("live", dir.path().join("config/.env")).unwrap();
+        std::fs::write(dir.path().join(".env.example"), "template\n").unwrap();
+        std::fs::write(dir.path().join(".env.test"), "allowed\n").unwrap();
+        // bubblewrap runs commands unapproved only when every protected path exists.
+        for name in SANDBOX_PROTECTED_PATHS {
+            let path = dir.path().join(name);
+            if name.contains('.') && !name.starts_with('.') || *name == ".envrc" {
+                std::fs::write(path, "").unwrap();
+            } else if *name == ".mcp.json" {
+                std::fs::write(path, "{}").unwrap();
+            } else {
+                std::fs::create_dir(path).unwrap();
+            }
+        }
+        let mut script: Vec<String> =
+            attempts.iter().map(|attempt| format!("({attempt}) 2>/dev/null")).collect();
+        script.push("ls -a | grep -c '^.env$'; cat .env.example .env.test".into());
+        let workspace = adk_devtools::Workspace::new(dir.path())
+            .allow_bash(true)
+            .allow_bash_reads([".env.test".to_string()]);
+        let prompter = common::ScriptedPrompter::new();
+        let f = fixture_in(dir, vec![call(json!({ "command": script.join("; ") })), done()], |b| {
+            b.workspace(workspace)
+                .shell(ShellIsolation::OsSandbox(sandbox.clone()))
+                .prompter(prompter.clone())
+                .mode(mode)
+        })
+        .await;
+        let events = f.send("go").await;
+        assert_eq!(prompter.count(), 0, "{mode:?}: the command ran unapproved");
+        let response = response_of(&events, "bash");
+        let stdout = response["stdout"].as_str().unwrap();
+        assert!(!stdout.contains("canary"), "{mode:?}: {response}");
+        assert!(stdout.ends_with("1\ntemplate\nallowed\n"), "{mode:?}: {response}");
+        assert_eq!(
+            std::fs::read_to_string(f.path(".env")).unwrap(),
+            "colour is canary yellow\n",
+            "{mode:?}: the file is where it was"
+        );
+    }
+}
+
 /// A sandboxed command reads the toolchains but not the home directory's credentials (H-1).
 /// The check runs in a child of this test binary whose `HOME`, `CARGO_HOME` and `PATH` point
 /// into a planted home: `credentials.toml`, another project's `.env` under a `PATH`

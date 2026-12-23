@@ -152,7 +152,12 @@ A standing rule turns an approval into Allow; it never applies to a non-waivable
 Deny rule always wins. A path is protected as written or at the target it resolves to, so a
 symlink inside the workspace to `AGENTS.md` or into `.git` is an edit of a protected path.
 Protected at any depth: `.git`, `.adk`, `.skills`, `.claude`, `.cargo/config*`,
-`AGENTS.md`, `AGENT.md`, `CLAUDE.md`, `MEMORY.md`, `.envrc`, `lefthook.yml`. Protected from
+`AGENTS.md`, `AGENT.md`, `CLAUDE.md`, `MEMORY.md`, `.mcp.json`, `.envrc`, the files of
+lefthook, husky, pre-commit, mise, npm and yarn, `rust-toolchain.toml`, `.codex`, `.cursor`,
+`.gemini`, `.kiro`, and the workspace files that `.mcp.json` servers and hooks run. A sandboxed
+command cannot write them, nor read the secret files the workspace excludes, such as `.env`
+([Secret files](https://github.com/zavora-ai/adk-rust/blob/main/docs/official_docs/harness/shell-and-sandbox.md#secret-files)).
+Protected from
 the workspace root (spec 3.4 §7.5): `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`,
 `CODEOWNERS`, `publish.sh`, `.github/**`, `scripts/**`, `xtask/**`, `adk-eval/**`, the
 governance sources of `adk-core/src`, `adk-harness/src/{policy.rs,approvals/**,selfimprove/**}`,

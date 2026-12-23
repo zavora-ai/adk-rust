@@ -488,8 +488,8 @@ impl HarnessManifest {
             add(
                 TableRow::EditProtected,
                 Some(
-                    "AGENTS.md, CLAUDE.md, MEMORY.md, .envrc, lefthook.yml and anything under \
-                     .git, .adk, .skills or .claude"
+                    "AGENTS.md, CLAUDE.md, MEMORY.md, .mcp.json, .envrc, lefthook.yml and anything \
+                     under .git, .adk, .skills or .claude"
                         .into(),
                 ),
             );
