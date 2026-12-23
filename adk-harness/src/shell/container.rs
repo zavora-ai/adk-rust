@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+#[cfg(feature = "docker")]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -31,7 +32,9 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 #[cfg(feature = "docker")]
-use super::protect::protected_paths;
+use super::protect::root_protected_paths;
+#[cfg(feature = "docker")]
+use super::scan::WorkspaceScan;
 use super::{
     FileToolGate, IsolationStatus, ShellLedger, ShellLedgerEntry, ShellOutputs, sandbox_unavailable,
 };
@@ -251,7 +254,7 @@ pub(crate) fn auto_allow_refusal(config: &ContainerConfig, root: &Path) -> Optio
     if config.network {
         return Some("the container allows the network".to_string());
     }
-    let protected = protected_paths(root);
+    let protected = root_protected_paths(root);
     (!protected.unprotectable.is_empty()).then(|| {
         format!(
             "these protected paths cannot be kept read-only inside the container: {}; create \
@@ -360,7 +363,7 @@ impl PoolSource {
 /// The environments of a harness, one per (app, user, session) (spec 3.1 §7.9 "Container").
 pub(crate) struct ContainerPool {
     source: PoolSource,
-    root: PathBuf,
+    workspace: Workspace,
     containers: tokio::sync::Mutex<HashMap<String, Arc<Container>>>,
     sweeper: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -369,7 +372,7 @@ impl fmt::Debug for ContainerPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ContainerPool")
             .field("source", &self.source)
-            .field("root", &self.root)
+            .field("root", &self.workspace.root())
             .finish_non_exhaustive()
     }
 }
@@ -379,10 +382,10 @@ fn pool_key(app: &str, user: &str, session: &str) -> String {
 }
 
 impl ContainerPool {
-    pub(crate) fn new(source: PoolSource, root: &Path) -> Self {
+    pub(crate) fn new(source: PoolSource, workspace: Workspace) -> Self {
         Self {
             source,
-            root: root.to_path_buf(),
+            workspace,
             containers: tokio::sync::Mutex::new(HashMap::new()),
             sweeper: Mutex::new(None),
         }
@@ -530,11 +533,11 @@ impl ContainerPool {
                 return Err(format!("the session container could not be started: {error}"));
             }
         };
-        let protected = protected_paths(&self.root).present;
+        let protected = WorkspaceScan::default().find(&self.workspace).present;
         let targets: Vec<String> = protected
             .iter()
             .filter_map(|path| {
-                path.strip_prefix(&self.root)
+                path.strip_prefix(self.workspace.root())
                     .ok()
                     .map(|relative| relative.to_string_lossy().into_owned())
             })
@@ -556,8 +559,9 @@ impl ContainerPool {
     }
 
     /// A Docker client for one session's container: the workspace at `/workspace`
-    /// read-write, its protected paths read-only over it, the extra mounts, no network
-    /// unless allowed, and the configured user (adk-sandbox S4).
+    /// read-write, its protected paths read-only over it, the secret files it holds now
+    /// covered, the extra mounts, no network unless allowed, and the configured user
+    /// (adk-sandbox S4).
     #[cfg(feature = "docker")]
     async fn docker_client(
         &self,
@@ -568,16 +572,34 @@ impl ContainerPool {
             .map_err(|error| format!("no Docker daemon: {error}"))?
             .with_network_mode(if config.network { "bridge" } else { "none" })
             .with_resource_limits(config.memory_limit_bytes, config.cpu_limit)
-            .with_bind_mount(&self.root, CONTAINER_WORKSPACE, false);
-        for path in protected_paths(&self.root).present {
-            let relative = path.strip_prefix(&self.root).map_err(|_| {
+            .with_bind_mount(self.workspace.root(), CONTAINER_WORKSPACE, false);
+        let target = |path: &Path| {
+            let relative = path.strip_prefix(self.workspace.root()).map_err(|_| {
                 format!("protected path {} is outside the workspace", path.display())
             })?;
             let relative = relative
                 .to_str()
                 .ok_or_else(|| format!("protected path {} is not valid UTF-8", path.display()))?;
-            let target = format!("{CONTAINER_WORKSPACE}/{}", relative.replace('\\', "/"));
-            client = client.with_bind_mount(&path, target, true);
+            Ok::<_, String>(format!("{CONTAINER_WORKSPACE}/{}", relative.replace('\\', "/")))
+        };
+        let found = WorkspaceScan::default().find(&self.workspace);
+        for path in &found.present {
+            client = client.with_bind_mount(path, target(path)?, true);
+        }
+        for secret in &found.unreadable {
+            // Read-only, an empty device and an empty directory hide what is under them.
+            let cover = if secret.path.is_dir() {
+                let empty = std::env::temp_dir()
+                    .join("adk-harness-shell")
+                    .join(format!("empty-{}", uuid::Uuid::new_v4().simple()));
+                std::fs::create_dir_all(&empty).map_err(|error| {
+                    format!("no empty directory to cover a secret one with: {error}")
+                })?;
+                empty
+            } else {
+                PathBuf::from("/dev/null")
+            };
+            client = client.with_bind_mount(cover, target(&secret.path)?, true);
         }
         for (host, target) in &config.extra_read {
             client = client.with_bind_mount(host, target.clone(), true);
@@ -767,7 +789,7 @@ impl ContainerBashTool {
             "reads": "confined",
             "msys2Isolated": true,
         });
-        let pool = Arc::new(ContainerPool::new(PoolSource::Container(config), workspace.root()));
+        let pool = Arc::new(ContainerPool::new(PoolSource::Container(config), workspace.clone()));
         Self::pooled(workspace, pool, status, place, annotations, ledger)
     }
 
@@ -813,7 +835,7 @@ impl ContainerBashTool {
             "reads": if capabilities.remote { "confined" } else { "host" },
             "msys2Isolated": capabilities.remote,
         });
-        let pool = Arc::new(ContainerPool::new(PoolSource::Remote(config), workspace.root()));
+        let pool = Arc::new(ContainerPool::new(PoolSource::Remote(config), workspace.clone()));
         Self::pooled(workspace, pool, status, place, annotations, ledger)
     }
 
@@ -1111,14 +1133,22 @@ impl Tool for ContainerBashTool {
                 Err(timeout_error(timeout, noun))
             }
             Ok(Ok(Ok(output))) => {
+                let (stdout, stderr) = if self.workspace.redacts_bash_output() {
+                    (
+                        adk_devtools::redact_secrets(&output.stdout).0,
+                        adk_devtools::redact_secrets(&output.stderr).0,
+                    )
+                } else {
+                    (output.stdout, output.stderr)
+                };
                 let bounded = adk_devtools::bound_output(
                     self.outputs
                         .clone()
                         .map(|outputs| outputs as Arc<dyn adk_devtools::OutputStore>),
                     ctx.clone(),
                     &command,
-                    output.stdout.as_bytes(),
-                    output.stderr.as_bytes(),
+                    stdout.as_bytes(),
+                    stderr.as_bytes(),
                     self.workspace.max_output(),
                 );
                 let mut value = json!({

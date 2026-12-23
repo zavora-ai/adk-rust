@@ -230,7 +230,8 @@ logs a `warn` naming the path. Replace such a link with what it points to.
 
 | Policy entry | Read-write (Ask, Auto) | Read-only (Plan, ReadOnly) |
 |---|---|---|
-| Workspace root | `ReadWrite`, with each existing protected path (`.git/hooks`, `.git/config`, `.git/info`, `AGENTS.md`, …) `ReadOnly` inside it | `ReadOnly` |
+| Workspace root | `ReadWrite`, with each existing protected path (`.git/hooks`, `.git/config`, `.git/info`, `AGENTS.md`, `.mcp.json`, …) `ReadOnly` inside it | `ReadOnly` |
+| Secret files the workspace excludes (`.env`, `*.key`, …) | Not in the policy: the launcher adds a Seatbelt read denial, or a bubblewrap mount that covers the file | The same |
 | Per-session scratch directory, also `HOME` and `TMPDIR` | `ReadWrite` | `ReadWrite` |
 | Toolchain directories (`PATH`, Cargo, rustup, Homebrew, …) | `ReadOnly` | `ReadOnly` |
 
