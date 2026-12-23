@@ -15,7 +15,8 @@ pub enum HeyGenQuality {
     High,
 }
 
-/// Configuration for the HeyGen avatar provider.
+/// Configuration for the HeyGen avatar provider, whose API HeyGen has retired; see the
+/// [module documentation](super).
 ///
 /// # Example
 ///

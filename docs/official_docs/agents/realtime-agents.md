@@ -8,11 +8,15 @@ Realtime agents differ from text-based LlmAgents in several key ways:
 
 | Feature | LlmAgent | RealtimeAgent |
 |---------|----------|---------------|
-| Input | Text | Audio/Text |
-| Output | Text | Audio/Text |
-| Connection | HTTP requests | WebSocket |
-| Latency | Request/response | Real-time streaming |
-| VAD | N/A | Server-side voice detection |
+| Input | Text | Text: the run's message |
+| Output | Text | Speech with its transcript, or text |
+| Connection | HTTP requests | WebSocket, WebRTC |
+| Session history | Sent to the model | Not replayed to the provider |
+
+> **Note:** `RealtimeAgent` has no microphone input, so a caller cannot speak to it or interrupt
+> it. For a spoken conversation, stream audio into `RealtimeRunner` or
+> `IntegratedRealtimeRunner` ([Realtime](../realtime/index.md)): they take the caller's audio,
+> report `SpeechStarted`, and, on the integrated runner, carry earlier turns into the session.
 
 ## Architecture
 
@@ -116,7 +120,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Provider | Model | Transport | Feature Flag | Audio Format |
 |----------|-------|-----------|--------------|--------------|
-| OpenAI | `gpt-realtime-2.1` | WebSocket | `openai` | PCM16 24kHz |
+| OpenAI | `gpt-realtime-2.1` | WebSocket | `openai` | PCM16 24kHz, G.711 |
 | OpenAI | `gpt-realtime-2.1` | WebRTC | `openai-webrtc` | Opus |
 | Google | `gemini-live-1` (default); `gemini-3.1-flash-live-preview`; `gemini-3.8-live` and `gemini-3.8-live-extended-thinking`, both deprecated | WebSocket | `gemini` | PCM16 16kHz/24kHz |
 | Google | `gemini-live-1` over the Live Interactions API | REST + WebSocket | `gemini-interactions` | PCM16 16kHz/24kHz |
@@ -358,9 +362,12 @@ through `adk_core::authorize_tool_call`, the path `LlmAgent` uses:
 | Format | Sample Rate | Bits | Channels | Use Case |
 |--------|-------------|------|----------|----------|
 | PCM16 | 24000 Hz | 16 | Mono | OpenAI (default) |
-| PCM16 | 16000 Hz | 16 | Mono | Gemini input |
-| G711 u-law | 8000 Hz | 8 | Mono | Telephony |
-| G711 A-law | 8000 Hz | 8 | Mono | Telephony |
+| PCM16 | 16000 Hz | 16 | Mono | Gemini input; another rate is declared to Gemini, which resamples it |
+| G711 u-law | 8000 Hz | 8 | Mono | Telephony, on OpenAI over WebSocket or SIP |
+| G711 A-law | 8000 Hz | 8 | Mono | Telephony, on OpenAI over WebSocket or SIP |
+
+`RealtimeConfig::input_audio_format` and `output_audio_format` set the encoding of an OpenAI
+session.
 
 ```rust
 use adk_realtime::AudioFormat;
@@ -412,15 +419,21 @@ reply under its own event id (`{invocation}:realtime-transcript:{item}`, or
 agent names its item `reply-{uuid}` when the reply starts; a session backend that keys events
 by id, such as SQLite, stores every reply of a run.
 
+The model's speech reaches the client as partial events, one per chunk, which are not stored.
+Each spoken reply is stored once, whole, as an `audio/wav` part
+(`provider_metadata["adk.realtime.audio_playback"]`).
+
 ### Client Events
 
 | Event | Description |
 |-------|-------------|
-| `AudioInput` | Send audio chunk |
-| `AudioCommit` | Commit audio buffer |
-| `ItemCreate` | Send text or tool response |
-| `CreateResponse` | Request a response |
-| `CancelResponse` | Cancel current response |
+| `AudioDelta` | Send audio chunk |
+| `InputAudioBufferCommit`, `InputAudioBufferClear` | Commit or clear the input audio |
+| `ConversationItemCreate` | Send text or tool response |
+| `ResponseCreate` | Request a response |
+| `ResponseCancel` | Cancel current response |
+| `ConversationItemTruncate` | Cut an interrupted reply to what was heard (OpenAI over WebSocket); the runners send it |
+| `OutputAudioBufferClear` | Stop the speech OpenAI still has to play (WebRTC, SIP); `interrupt` sends it |
 | `SessionUpdate` | Update configuration |
 
 ## Vertex AI Live (Google Cloud)

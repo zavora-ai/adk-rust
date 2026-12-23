@@ -7,7 +7,7 @@ use crate::traits::Transcript;
 pub enum PipelineInput {
     /// Raw audio data.
     Audio(AudioFrame),
-    /// Text input (bypasses STT).
+    /// Text input (bypasses STT). A voice agent answers it as something the caller said.
     Text(String),
     /// Control message.
     Control(PipelineControl),
@@ -42,7 +42,7 @@ pub struct PipelineMetrics {
     pub tts_latency_ms: f64,
     /// STT transcription latency in milliseconds.
     pub stt_latency_ms: f64,
-    /// LLM agent reasoning latency in milliseconds.
+    /// Time from the caller's words to the agent's first ones, in milliseconds.
     pub llm_latency_ms: f64,
     /// Total audio processed in milliseconds.
     pub total_audio_ms: u64,

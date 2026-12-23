@@ -78,14 +78,32 @@ pub enum ClientEvent {
     /// Trigger a response from the model.
     #[serde(rename = "response.create")]
     ResponseCreate {
-        /// Optional response configuration.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        /// Optional response configuration, sent as `response`.
+        #[serde(rename = "response", alias = "config", skip_serializing_if = "Option::is_none")]
         config: Option<Value>,
     },
 
     /// Cancel/interrupt the current response.
     #[serde(rename = "response.cancel")]
     ResponseCancel,
+
+    /// Cut a spoken reply down to what the user heard of it, so the model does not take the
+    /// rest as said. OpenAI over a WebSocket.
+    #[serde(rename = "conversation.item.truncate")]
+    ConversationItemTruncate {
+        /// The assistant message that was interrupted.
+        item_id: String,
+        /// The content part of the item; 0 for speech.
+        content_index: u32,
+        /// How much of the audio was heard, in milliseconds. OpenAI refuses more than the
+        /// item holds.
+        audio_end_ms: u64,
+    },
+
+    /// Stop the speech the provider still has to play, after [`ResponseCancel`](Self::ResponseCancel).
+    /// OpenAI over WebRTC or SIP, where it holds the output buffer.
+    #[serde(rename = "output_audio_buffer.clear")]
+    OutputAudioBufferClear,
 
     /// A standard message using `adk_core`'s native Role and Part types.
     #[serde(rename = "message")]
@@ -257,7 +275,9 @@ pub enum ServerEvent {
     },
 
     /// Conversation item was created.
-    #[serde(rename = "conversation.item.created")]
+    ///
+    /// OpenAI's GA API names the event `conversation.item.added`.
+    #[serde(rename = "conversation.item.created", alias = "conversation.item.added")]
     ItemCreated {
         /// Unique event ID.
         event_id: String,

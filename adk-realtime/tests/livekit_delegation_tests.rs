@@ -3,7 +3,7 @@
 //! **Feature: realtime-audio-transport, Property 2: LiveKit Event Handler Delegation**
 //! *For any* event data (text string, transcript string, timestamp, or error), calling a
 //! non-audio method (`on_text`, `on_transcript`, `on_speech_started`, `on_speech_stopped`,
-//! `on_response_done`, `on_error`) on a `LiveKitEventHandler` wrapping a recording
+//! `on_response_done`, `on_disconnect`, `on_error`) on a `LiveKitEventHandler` wrapping a recording
 //! `EventHandler` SHALL produce the same recorded call on the inner handler as calling
 //! the inner handler directly.
 //! **Validates: Requirements 4.1**
@@ -29,6 +29,7 @@ enum RecordedCall {
     SpeechStarted { audio_start_ms: u64 },
     SpeechStopped { audio_end_ms: u64 },
     ResponseDone,
+    Disconnect,
     Error { message: String },
 }
 
@@ -83,6 +84,11 @@ impl EventHandler for RecordingHandler {
 
     async fn on_response_done(&self) -> adk_realtime::Result<()> {
         self.calls.lock().await.push(RecordedCall::ResponseDone);
+        Ok(())
+    }
+
+    async fn on_disconnect(&self) -> adk_realtime::Result<()> {
+        self.calls.lock().await.push(RecordedCall::Disconnect);
         Ok(())
     }
 
@@ -287,4 +293,12 @@ proptest! {
             );
         });
     }
+}
+
+/// The application learns that the session ended through the wrapper too.
+#[tokio::test]
+async fn on_disconnect_reaches_the_inner_handler() {
+    let (handler, inner) = create_test_handler();
+    handler.on_disconnect().await.unwrap();
+    assert_eq!(inner.recorded_calls().await, [RecordedCall::Disconnect]);
 }

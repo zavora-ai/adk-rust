@@ -10,7 +10,7 @@
 use std::convert::TryFrom;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use audiopus::coder::{Decoder, Encoder};
 use audiopus::{Application, Channels, MutSignals, SampleRate};
@@ -21,10 +21,11 @@ use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 
 use std::sync::atomic::AtomicU64;
 
+use crate::audio::AudioEncoding;
 use crate::config::RealtimeConfig;
 use crate::error::{RealtimeError, Result};
 use crate::events::ServerEvent;
@@ -185,6 +186,10 @@ impl OpusCodec {
     }
 }
 
+/// How long the ICE connection may stay disconnected before the session ends. A change of
+/// network usually recovers within this time.
+const DISCONNECT_GRACE: Duration = Duration::from_secs(10);
+
 /// OpenAI Realtime API base URL for REST endpoints.
 const OPENAI_API_BASE: &str = "https://api.openai.com/v1";
 
@@ -246,6 +251,8 @@ pub struct OpenAIWebRTCSession {
     event_rx: Arc<Mutex<mpsc::UnboundedReceiver<Result<ServerEvent>>>>,
     /// Channel sender for pushing server events from background processing.
     event_tx: mpsc::UnboundedSender<Result<ServerEvent>>,
+    /// Closes when the driver ends: the event stream ends with it, though senders remain.
+    driver_alive: watch::Receiver<()>,
     /// Buffer for messages sent before the data channel is open.
     /// Once the channel opens, queued messages are flushed in order.
     pending_dc_messages: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -299,11 +306,15 @@ impl OpenAIWebRTCSession {
     ///
     /// # Errors
     ///
+    /// Returns `RealtimeError::ConfigError` if `config` asks for G.711 audio: the media tracks
+    /// carry Opus, and the session's audio is PCM16.
     /// Returns `RealtimeError::ConnectionError` if SDP signaling fails.
     /// Returns `RealtimeError::AuthError` if the ephemeral token request fails.
     /// Returns `RealtimeError::WebRTCError` if the Rtc instance cannot be configured.
     pub async fn connect(api_key: &str, model_id: &str, config: RealtimeConfig) -> Result<Self> {
         adk_core::ensure_crypto_provider();
+        refuse_g711(&config)?;
+
         // Step 1: Create str0m Rtc instance
         let mut rtc = Rtc::new(Instant::now());
 
@@ -369,9 +380,6 @@ impl OpenAIWebRTCSession {
             "OpenAI WebRTC SDP handshake complete"
         );
 
-        // Create Opus codec for audio encoding/decoding (24kHz mono for OpenAI)
-        let opus_codec = OpusCodec::new(24000, 1)?;
-
         // Resolve the Opus payload type from the negotiated SDP parameters.
         // The writer for the audio track exposes the negotiated codecs; we
         // pick the first one (Opus is the only audio codec we negotiate).
@@ -387,8 +395,22 @@ impl OpenAIWebRTCSession {
             (params.pt(), params.spec().clock_rate)
         };
 
+        Self::start(rtc, socket, local_addr, audio_track_id, data_channel_id, opus_pt, clock_rate)
+    }
+
+    /// Spawns the driver of a negotiated `rtc` and returns the session over it.
+    fn start(
+        rtc: Rtc,
+        socket: UdpSocket,
+        local_addr: std::net::SocketAddr,
+        audio_track_id: Mid,
+        data_channel_id: ChannelId,
+        opus_pt: Pt,
+        clock_rate: Frequency,
+    ) -> Result<Self> {
         // Create event channel for delivering server events
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (driver_ended, driver_alive) = watch::channel(());
 
         let session_id = uuid::Uuid::new_v4().to_string();
         let connected = Arc::new(AtomicBool::new(true));
@@ -409,6 +431,8 @@ impl OpenAIWebRTCSession {
             event_tx: event_tx.clone(),
             decoder: ParkingMutex::new(OpusCodec::new(24000, 1)?),
             output_item_id: String::new(),
+            disconnected_at: None,
+            _ended: driver_ended,
         };
         let driver = tokio::spawn(driver.run()).abort_handle();
 
@@ -418,12 +442,14 @@ impl OpenAIWebRTCSession {
             rtc,
             audio_track_id,
             data_channel_id,
-            opus_encoder: Arc::new(ParkingMutex::new(opus_codec)),
+            // 24 kHz mono, OpenAI's PCM format
+            opus_encoder: Arc::new(ParkingMutex::new(OpusCodec::new(24000, 1)?)),
             opus_pt,
             clock_rate,
             rtp_sample_offset: AtomicU64::new(0),
             event_rx: Arc::new(Mutex::new(event_rx)),
             event_tx,
+            driver_alive,
             pending_dc_messages,
             dc_open,
             wake,
@@ -715,7 +741,23 @@ impl OpenAITransportLink for OpenAIWebRTCSession {
 
     async fn receive_raw(&self) -> Option<Result<ServerEvent>> {
         let mut rx = self.event_rx.lock().await;
-        rx.recv().await
+        let mut driver_alive = self.driver_alive.clone();
+        tokio::select! {
+            biased;
+            event = rx.recv() => event,
+            // The session holds a sender too, so the channel itself never closes.
+            _ = driver_alive.changed() => rx.try_recv().ok(),
+        }
+    }
+
+    fn provider_plays_audio(&self) -> bool {
+        true
+    }
+
+    async fn configure_session(&self, config: RealtimeConfig) -> Result<()> {
+        refuse_g711(&config)?;
+        let session = crate::openai::protocol::convert_config_to_openai(&config);
+        self.send_raw(&serde_json::json!({ "type": "session.update", "session": session })).await
     }
 
     async fn close(&self) -> Result<()> {
@@ -731,6 +773,25 @@ impl Drop for OpenAIWebRTCSession {
     fn drop(&mut self) {
         self.driver.abort();
     }
+}
+
+/// Refuses G.711 on a WebRTC session, whose media tracks carry Opus and whose audio this
+/// crate takes and returns as PCM16.
+fn refuse_g711(config: &RealtimeConfig) -> Result<()> {
+    for (direction, encoding) in
+        [("input", config.input_audio_format), ("output", config.output_audio_format)]
+    {
+        match encoding {
+            None | Some(AudioEncoding::Pcm16) => {}
+            Some(encoding @ (AudioEncoding::G711Ulaw | AudioEncoding::G711Alaw)) => {
+                return Err(RealtimeError::config(format!(
+                    "the {direction} audio format {encoding} is not available over WebRTC, which \
+                     carries Opus: use pcm16, or the WebSocket transport for G.711"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Binds the UDP socket offered as the host candidate.
@@ -786,6 +847,10 @@ struct Driver {
     decoder: ParkingMutex<OpusCodec>,
     /// The output item the model is speaking, which the audio frames belong to.
     output_item_id: String,
+    /// When the ICE connection was lost, until it recovers.
+    disconnected_at: Option<Instant>,
+    /// Dropped with the driver, however it ends, which ends the session's event stream.
+    _ended: watch::Sender<()>,
 }
 
 impl Driver {
@@ -807,7 +872,17 @@ impl Driver {
                 }
             }
 
-            let wait = deadline.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            if self.disconnected_at.is_some_and(|lost| now.duration_since(lost) >= DISCONNECT_GRACE)
+            {
+                return Err(RealtimeError::connection(format!(
+                    "WebRTC connection lost for {} seconds",
+                    DISCONNECT_GRACE.as_secs()
+                )));
+            }
+            let deadline =
+                self.disconnected_at.map_or(deadline, |lost| deadline.min(lost + DISCONNECT_GRACE));
+            let wait = deadline.saturating_duration_since(now);
             tokio::select! {
                 received = self.socket.recv_from(&mut buf) => {
                     let (len, source) = received.map_err(|e| {
@@ -884,10 +959,18 @@ impl Driver {
                 // One undecodable frame is a gap in the audio, not the end of the session.
                 Err(error) => tracing::debug!(error = %error, "skipped an undecodable opus frame"),
             },
-            Event::IceConnectionStateChange(IceConnectionState::Disconnected)
-            | Event::ChannelClose(_) => {
-                return Ok(false);
+            // ICE recovers from this state by itself when the network returns.
+            Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
+                tracing::warn!("openai webrtc connection lost, waiting for it to recover");
+                self.disconnected_at.get_or_insert_with(Instant::now);
             }
+            Event::IceConnectionStateChange(state)
+                if state.is_connected() && self.disconnected_at.is_some() =>
+            {
+                self.disconnected_at = None;
+                tracing::info!("openai webrtc connection recovered");
+            }
+            Event::ChannelClose(id) if id == self.data_channel_id => return Ok(false),
             _ => {}
         }
         Ok(true)
@@ -901,4 +984,138 @@ impl Driver {
 
 fn webrtc_error(error: str0m::RtcError) -> RealtimeError {
     RealtimeError::webrtc(format!("WebRTC transport error: {error}"))
+}
+
+#[cfg(test)]
+mod end_of_stream_tests {
+    //! The event stream ends when the connection does. These run a session over an `Rtc` that
+    //! never reaches a peer.
+
+    use super::*;
+    use crate::openai::protocol::OpenAITransportLink;
+
+    async fn session_and_ids() -> (OpenAIWebRTCSession, ChannelId) {
+        let (rtc, audio_track_id, data_channel_id) = negotiating();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = socket.local_addr().unwrap();
+        let session = OpenAIWebRTCSession::start(
+            rtc,
+            socket,
+            local_addr,
+            audio_track_id,
+            data_channel_id,
+            Pt::new_with_value(111),
+            Frequency::FORTY_EIGHT_KHZ,
+        )
+        .unwrap();
+        (session, data_channel_id)
+    }
+
+    fn negotiating() -> (Rtc, Mid, ChannelId) {
+        adk_core::ensure_crypto_provider();
+        let mut rtc = Rtc::new(Instant::now());
+        let mut changes = rtc.sdp_api();
+        let audio = changes.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+        let channel = changes.add_channel(DATA_CHANNEL_LABEL.to_string());
+        changes.apply().unwrap();
+        (rtc, audio, channel)
+    }
+
+    /// A driver with no session around it, and the receiving ends it would serve.
+    async fn driver() -> (Driver, ChannelId, mpsc::UnboundedReceiver<Result<ServerEvent>>) {
+        let (rtc, _, data_channel_id) = negotiating();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = socket.local_addr().unwrap();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let driver = Driver {
+            rtc: Arc::new(Mutex::new(rtc)),
+            socket,
+            local_addr,
+            data_channel_id,
+            pending_dc_messages: Arc::default(),
+            dc_open: Arc::default(),
+            connected: Arc::new(AtomicBool::new(true)),
+            wake: Arc::default(),
+            event_tx,
+            decoder: ParkingMutex::new(OpusCodec::new(24000, 1).unwrap()),
+            output_item_id: String::new(),
+            disconnected_at: None,
+            _ended: watch::channel(()).0,
+        };
+        (driver, data_channel_id, event_rx)
+    }
+
+    async fn next(session: &OpenAIWebRTCSession) -> Option<Result<ServerEvent>> {
+        tokio::time::timeout(Duration::from_secs(5), session.receive_raw())
+            .await
+            .expect("the event stream neither delivered nor ended")
+    }
+
+    #[tokio::test]
+    async fn closing_ends_the_event_stream() {
+        let (session, _) = session_and_ids().await;
+        let session = Arc::new(session);
+        let reading = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { next(&session).await.is_none() }
+        });
+        tokio::task::yield_now().await;
+
+        session.close().await.unwrap();
+
+        assert!(reading.await.unwrap(), "a read under way ends");
+        assert!(next(&session).await.is_none(), "and so does every later one");
+        assert!(!session.is_connected());
+    }
+
+    #[tokio::test]
+    async fn events_delivered_before_the_end_are_still_read() {
+        let (session, _) = session_and_ids().await;
+        session.event_sender().send(Ok(ServerEvent::Unknown)).unwrap();
+        session.close().await.unwrap();
+
+        assert!(matches!(next(&session).await, Some(Ok(ServerEvent::Unknown))));
+        assert!(next(&session).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_closed_data_channel_ends_the_session() {
+        let (mut driver, channel, _events) = driver().await;
+        assert!(!driver.handle(Event::ChannelClose(channel)).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_may_recover() {
+        let (mut driver, _, _events) = driver().await;
+        let lost = Event::IceConnectionStateChange(IceConnectionState::Disconnected);
+        assert!(driver.handle(lost).await.unwrap(), "a drop is not the end yet");
+        assert!(driver.disconnected_at.is_some());
+
+        let back = Event::IceConnectionStateChange(IceConnectionState::Connected);
+        assert!(driver.handle(back).await.unwrap());
+        assert_eq!(driver.disconnected_at, None);
+    }
+
+    #[tokio::test]
+    async fn a_connection_lost_for_good_ends_the_session_with_an_error() {
+        let (mut driver, _, mut events) = driver().await;
+        let connected = Arc::clone(&driver.connected);
+        driver.disconnected_at = Some(Instant::now() - DISCONNECT_GRACE);
+
+        tokio::time::timeout(Duration::from_secs(5), driver.run()).await.unwrap();
+
+        assert!(matches!(events.recv().await, Some(Err(RealtimeError::ConnectionError(_)))));
+        assert!(!connected.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn g711_is_refused() {
+        let config = RealtimeConfig {
+            output_audio_format: Some(AudioEncoding::G711Ulaw),
+            ..Default::default()
+        };
+        let error = refuse_g711(&config).unwrap_err().to_string();
+        assert!(error.contains("output audio format g711_ulaw"), "{error}");
+        assert!(refuse_g711(&RealtimeConfig::default()).is_ok());
+    }
 }

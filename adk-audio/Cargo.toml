@@ -22,6 +22,9 @@ features = ["tts", "stt", "muse", "music", "fx", "mlx", "onnx", "chatterbox", "w
 # Core (always included)
 # 'rustls' feature provides ensure_crypto_provider() to fix process-wide provider panics.
 adk-core = { workspace = true, features = ["rustls"] }
+# The voice agent pipeline runs its agent through a `Runner`, with a session.
+adk-runner = { workspace = true }
+adk-session = { workspace = true }
 bytes = "1"
 bytemuck = { version = "1", features = ["derive"] }
 async-trait = { workspace = true }

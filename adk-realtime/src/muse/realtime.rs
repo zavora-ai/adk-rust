@@ -387,6 +387,8 @@ impl RealtimeSession for MuseVoiceSession {
             ClientEvent::SessionUpdate { .. }
             | ClientEvent::UpdateSession { .. }
             | ClientEvent::InputAudioBufferClear
+            | ClientEvent::ConversationItemTruncate { .. }
+            | ClientEvent::OutputAudioBufferClear
             | ClientEvent::ConversationItemCreate { .. } => Err(unsupported(
                 "this client event",
                 "use MuseVoiceSession's own methods for Muse commands",
