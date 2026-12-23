@@ -10,7 +10,10 @@
   while waiting for an open connection`** (`adk-session`, `adk-memory`, `adk-harness`): an agent
   that was not polled while it had a connection, or was next in line for one, kept the runner's
   save out of the pool. The SQLite and PostgreSQL stores now finish each operation of a run on a
-  task of its own, single statements and reads included.
+  task of its own, single statements and reads included, so a small pool makes such a run slower
+  instead of failing it. 3.0.0 has the fault. The tasks add 0.06 to 0.24 ms to a model call that
+  has a spend ledger.
 - **A cancelled run leaves no write half done and no spend reservation behind** (`adk-session`): a
-  budget charge, an approval decision or an audit record whose caller is dropped is still recorded,
-  and a spend reservation whose caller is dropped is released instead of counting until it expires.
+  budget or spend settlement, a tool's outcome in the action ledger, an approval decision or an
+  audit record whose caller is dropped is still recorded, and a spend reservation whose caller is
+  dropped is released instead of counting until it expires.

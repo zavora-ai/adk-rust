@@ -148,6 +148,16 @@ runner's save fails with `database is locked`. A statement left there keeps a po
 its place in line for one, and the save fails with `pool timed out while waiting for an open
 connection`.
 
+A pool may have fewer connections than agents that run side by side: the agents then wait for each
+other, which is slower, but the run does not fail. In 3.0.0 such a run fails after 30 seconds, so
+give the pool more connections than agents there.
+
+| Pool | Connections |
+|------|-------------|
+| `harness.db` of `adk-rust up` and `adk-rust harness` | 10 |
+| `KernelStores::open` on SQLite | 8 |
+| Your own, with `from_pool` | `max_connections(n)`; `sqlx` defaults to 10 |
+
 Backend-specific limits:
 
 | Backend | Limit |
