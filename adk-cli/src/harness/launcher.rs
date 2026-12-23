@@ -1498,8 +1498,8 @@ fn one_line(text: &str) -> String {
         .collect()
 }
 
-/// The line of a trust prompt for the servers whose program is not known to be a file of the
-/// workspace; empty when there is none.
+/// The line of a trust prompt for the servers whose program is not known for certain to be a file
+/// of the workspace; empty when there is none.
 fn unknown_programs(instructions: &adk_harness::ProjectInstructions) -> String {
     let servers: Vec<String> =
         instructions.servers_without_programs().iter().map(|name| one_line(name)).collect();
@@ -1507,8 +1507,8 @@ fn unknown_programs(instructions: &adk_harness::ProjectInstructions) -> String {
         return String::new();
     }
     format!(
-        "No workspace file was recognised as what these servers run; a change to what they run will \
-         not ask again: {}\n",
+        "No workspace file is known for certain to be what these servers run; a change to what they \
+         run may not ask again: {}\n",
         servers.join(", ")
     )
 }
@@ -2186,7 +2186,7 @@ impl Shared {
             }
         }
         if !instructions.startup_programs().is_empty() {
-            text.push_str("Workspace files those commands run:\n");
+            text.push_str("Workspace files those commands may run or read:\n");
             text.extend(instructions.startup_programs().iter().map(listed));
         }
         text.push_str(&unknown_programs(instructions));

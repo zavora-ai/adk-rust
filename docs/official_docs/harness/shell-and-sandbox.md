@@ -127,13 +127,15 @@ the file:
 
 | Kept | Only as |
 |---|---|
-| A reference | `$NAME`, `%NAME%`, `{name}` or `<what goes here>` as the whole value, or a value that begins with `${`, `$(` or `{{` |
+| A reference | `$NAME`, `$$NAME`, `$env:NAME`, `%NAME%`, `{name}` or `<what goes here>` as the whole value, several joined by `-`, `_`, `.`, `/` or `:`, one that `&name=`, `&&`, `\|` or a written `\n` follows, or a value that begins with `${`, `$(` or `{{` |
 | A call or an index | `name(…)` or `name[…]` up to the end of the value |
 | A path | `/…`, `~/…`, `./…` or `../…` without other symbols |
 | A field with the setting's own name | `API_KEY=settings.api_key` |
 | A placeholder | `changeme`, `your-…`, `****` and the like |
 
-A password that merely holds such a symbol is redacted.
+A password that merely holds such a symbol is redacted. In JSON, the value of a key that names a
+password, a secret or a key is redacted when it holds a letter and a digit; that of a token also
+needs 20 characters, since page tokens are short.
 
 > **Important:** redaction covers a command's output, not the command: a secret the model writes
 > into a command is recorded as written. It matches shapes. A secret without one
@@ -194,7 +196,7 @@ root, from the directory the harness was started in and from every directory ano
 | `python3 -m tools.server` | `tools/server.py`, or the package's `__init__.py` and `__main__.py` |
 | `node tools/mcp` | `tools/mcp/package.json`, the files its `main`, `module`, `bin` and `scripts` name, and `index` or `main` files |
 | `bash tools/serve` | `tools/serve` |
-| `npx -y @scope/docs` for a server, also `npm exec` and `bunx` | The workspace's own copy of the package, if there is one: `npx` runs it in place of the registry's |
+| `npx -y @scope/docs` for a server, also `npm exec` and `bunx` | The workspace's own copy of the package, if there is one: `npx` runs it in place of the registry's. Also `.npmrc`, which names the registry and the shell |
 | `cd tools && ./fmt.sh` in a hook | `tools/fmt.sh` |
 
 The rule covers too much rather than too little, except where a command is given what it works on:
@@ -207,13 +209,35 @@ The rule covers too much rather than too little, except where a command is given
 
 A copy of a package is looked up as `npx` does it, by the name in each `package.json`: in the
 workspace's own package, its npm workspaces and every `node_modules` from the server's directory
-up to the workspace root. A copy that appears after the decision needs a new one. The copies that
-a hook's `npx` runs are not looked up.
+up to the workspace root. A command counts under its name with and without the version, as in
+`some-mcp@latest`. A copy or an `.npmrc` that appears after the decision needs a new one. The
+copies that a hook's `npx` runs are not looked up.
 
-Where no script, executable or file without an extension is found for a server, the trust prompt
-names the server, since a later change to what it runs does not ask again. This is so for a
-package `npx` fetches, and for a command that names only a manifest or a settings file, such as
-`uv --directory server run my-server`.
+Where no file of the workspace is known for certain to be what a server runs, the trust prompt
+names the server, since a later change to what it runs may not ask again:
+
+| Command | Why no file is certain |
+|---|---|
+| `npx -y @scope/docs` without a copy in the workspace | `npx` fetches the package |
+| `npx -y @scope/docs@latest`, or another version | `npx` fetches the package unless the copy is that version |
+| `uv --directory server run my-server` | The directory and its manifest are covered, but `my-server` may be defined elsewhere |
+
+**A server that writes its own file.** `node server.js --storage data/state.json` names a file
+that the server changes, so each start after a change asks again. If the server also takes the path
+from a variable, set it in `env` of the server's entry instead, where a `json`, `yaml` or `toml`
+file does not count:
+
+```json
+{
+  "mcpServers": {
+    "state": {
+      "command": "node",
+      "args": ["server.js"],
+      "env": { "STORAGE_PATH": "data/state.json" }
+    }
+  }
+}
+```
 
 > **Important:** the files a program loads in turn, such as the modules it imports, are not
 > checked. A sandboxed command can change them, and `adk-rust` runs the program outside the
@@ -652,7 +676,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | A container from a `client` of your own keeps a background process a command leaves, since the harness cannot tell that its sessions are isolated from the host | Containers the harness builds end them after each command; stop them in your client's `exec_command` |
 | A command can read the workspace's secret files (`.env`) on the host and under the Windows restricted token, and one created under bubblewrap or in a container while a command runs | Seatbelt refuses them by pattern, bubblewrap and a container cover those that exist; output is redacted everywhere ([Secret files](#secret-files)) |
 | Redaction passes a secret with no recognizable shape, or one a command encodes | Documented; the sandbox's refusal is the control, redaction the second line |
-| A startup file below the root, or a hook manager's or tool manager's file, that does not exist can be created under bubblewrap or in a container | A new or changed root `.mcp.json` or startup program needs a new trust decision before anything it names runs |
+| A startup file below the root, or a hook manager's or tool manager's file, that does not exist can be created under bubblewrap or in a container | A new or changed root `.mcp.json` or startup program needs a new trust decision before anything it names runs, and so does an `.npmrc` for an `npx` server |
 | A file that a trusted server's or hook's program loads in turn, such as a module it imports, is neither protected nor part of the trust decision, and `adk-rust` runs the program outside the sandbox at its next start | The trust prompt says so; look at what changed in the workspace before you start `adk-rust` |
 | A `package.json` no server's directory holds, `Makefile` and `build.rs` are not protected, nor is the copy of a package that a hook's `npx` runs | Review what an agent changed before you run it outside the sandbox |
 | A sandboxed command can read what a tool keeps inside a granted toolchain entry, an executable file it keeps in a `PATH` directory, and a `PATH` directory outside the home directory | Toolchain homes are granted entry by entry and credential files are left out; keep secrets out of `PATH` directories |

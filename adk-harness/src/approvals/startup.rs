@@ -185,7 +185,7 @@ impl StartupProgram {
 /// loads in turn is not known here. A configuration file that does not parse names none: nothing
 /// starts from it.
 pub(crate) fn startup_programs(root: &Path) -> Vec<StartupProgram> {
-    programs(root, false)
+    programs(root, Count::Protected)
 }
 
 /// What a trust decision covers: the [`startup_programs`], and the workspace's copies of the
@@ -193,12 +193,24 @@ pub(crate) fn startup_programs(root: &Path) -> Vec<StartupProgram> {
 ///
 /// Commands may write those copies, as an install does, so only the decision asks about them.
 pub(crate) fn decided_programs(root: &Path) -> Vec<StartupProgram> {
-    programs(root, true)
+    programs(root, Count::Decided)
 }
 
-fn programs(root: &Path, copies: bool) -> Vec<StartupProgram> {
+/// Which files of a server count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Count {
+    /// Those that no sandboxed command may change.
+    Protected,
+    /// Those too that a trust decision covers: the workspace's copies of npm packages.
+    Decided,
+    /// Those known for certain to run. A directory in the command counts only after an
+    /// interpreter, and a package's copy only without a version: npx may fetch another one.
+    Certain,
+}
+
+fn programs(root: &Path, count: Count) -> Vec<StartupProgram> {
     let mut found: Vec<StartupProgram> =
-        servers(root, copies).into_iter().flat_map(|(_, programs)| programs).collect();
+        servers(root, count).into_iter().flat_map(|(_, programs)| programs).collect();
     if let Ok(text) = std::fs::read_to_string(root.join(HOOKS_CONFIG_FILE))
         && let Ok(config) = toml::from_str::<toml::Table>(&text)
     {
@@ -215,9 +227,9 @@ fn programs(root: &Path, copies: bool) -> Vec<StartupProgram> {
     found
 }
 
-/// The servers of `.mcp.json` that would start although no file of the workspace is known to be
-/// what they run, by name: a change to one of those files asks for no new decision. A manifest or
-/// a settings file is covered, and does not tell what runs.
+/// The servers of `.mcp.json` that would start although no file of the workspace is known for
+/// certain to be what they run, by name: a change to what they run may ask for no new decision. A
+/// manifest or a settings file is covered, and does not tell what runs.
 pub(crate) fn servers_without_programs(root: &Path) -> Vec<String> {
     let runs = |program: &StartupProgram| {
         let hidden = program.path.file_name().is_some_and(|name| {
@@ -231,7 +243,7 @@ pub(crate) fn servers_without_programs(root: &Path) -> Vec<String> {
                         || has_extension(&program.path, SCRIPT_EXTENSIONS))
             })
     };
-    let mut names: Vec<String> = servers(root, true)
+    let mut names: Vec<String> = servers(root, Count::Certain)
         .into_iter()
         .filter(|(_, programs)| !programs.iter().any(runs))
         .map(|(name, _)| name)
@@ -240,9 +252,8 @@ pub(crate) fn servers_without_programs(root: &Path) -> Vec<String> {
     names
 }
 
-/// The enabled servers of `.mcp.json`, each with the programs of the workspace it runs, its
-/// `copies` of npm packages among them.
-fn servers(root: &Path, copies: bool) -> Vec<(String, Vec<StartupProgram>)> {
+/// The enabled servers of `.mcp.json`, each with the programs of the workspace that `count`.
+fn servers(root: &Path, count: Count) -> Vec<(String, Vec<StartupProgram>)> {
     let Ok(text) = std::fs::read_to_string(root.join(MCP_CONFIG_FILE)) else { return Vec::new() };
     let Ok(config) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
     // A server starts in the directory the harness was started in.
@@ -263,6 +274,7 @@ fn servers(root: &Path, copies: bool) -> Vec<(String, Vec<StartupProgram>)> {
         let args = server.get("args").and_then(Value::as_array).into_iter().flatten();
         let env = server.get("env").and_then(Value::as_object).into_iter().flatten();
         let mut search = Search::new(root, false, starts.clone());
+        search.certain = count == Count::Certain;
         if command.contains(['/', '\\']) {
             search.words.push(Word::new(command, Reach::Program));
         }
@@ -275,11 +287,20 @@ fn servers(root: &Path, copies: bool) -> Vec<(String, Vec<StartupProgram>)> {
             search.text(value.as_str().unwrap_or_default(), Reach::Word);
         }
         search.run();
-        if copies && !search.packages.is_empty() {
+        // npx looks for a command under the package's name and version before it reads them.
+        let mut packages = std::mem::take(&mut search.packages);
+        let plain: Vec<String> = packages.iter().filter_map(|word| package_name(word)).collect();
+        match count {
+            Count::Certain if plain != packages => packages.retain(|word| !plain.contains(word)),
+            Count::Certain => {}
+            Count::Decided => packages.extend(plain),
+            Count::Protected => packages.clear(),
+        }
+        if !packages.is_empty() {
             let dirs = LocalPackages::dirs(root, &search.bases);
             let local =
                 installed.entry(dirs.clone()).or_insert_with(|| LocalPackages::read(root, dirs));
-            for file in local.files_of(&search.packages) {
+            for file in local.files_of(&packages) {
                 search.push(file);
             }
         }
@@ -324,8 +345,10 @@ struct Search<'a> {
     bases: Vec<PathBuf>,
     starts: usize,
     words: Vec<Word>,
-    /// The packages and commands that a runner of npm packages is given.
+    /// The packages and commands that a runner of npm packages is given, as they are written.
     packages: Vec<String>,
+    /// Whether only files known to run count.
+    certain: bool,
     found: Vec<StartupProgram>,
 }
 
@@ -338,6 +361,7 @@ impl<'a> Search<'a> {
             bases,
             words: Vec::new(),
             packages: Vec::new(),
+            certain: false,
             found: Vec::new(),
         }
     }
@@ -356,7 +380,8 @@ impl<'a> Search<'a> {
         if let Some((package, true)) = &runner {
             let words = line[package.clone()].iter();
             let words = words.flat_map(|word| word.split(|c: char| c.is_whitespace() || c == '='));
-            self.packages.extend(words.filter_map(package_name));
+            let named = words.filter(|word| package_name(word).is_some());
+            self.packages.extend(named.map(str::to_string));
         }
         if reach == Reach::Operand
             && let Some(command) = line.iter().find(|word| !is_assignment(word))
@@ -465,7 +490,8 @@ impl<'a> Search<'a> {
         for (dir, reach) in directories {
             // A server is given directories to run and directories to work on alike. The root is
             // the second far more often, and its package file is edited all the time.
-            if reach == Reach::Program || (reach == Reach::Argument && dir != self.root) {
+            let given = reach == Reach::Argument && dir != self.root && !self.certain;
+            if reach == Reach::Program || given {
                 self.directory(&dir);
             }
         }
@@ -989,7 +1015,10 @@ mod tests {
                 "dotnet": {"command": "dotnet", "args": ["run", "--project", "cs/x.csproj"]},
                 "npm": {"command": "npm", "args": ["run", "mcp", "--", "--config", "config/mcp.json"]},
                 "rc": {"command": "mcp-proxy", "args": ["--config", "config/.mcprc"]},
-                "script": {"command": "uv", "args": ["--directory", "py", "run", "tools/run"]}
+                "script": {"command": "uv", "args": ["--directory", "py", "run", "tools/run"]},
+                "given": {"command": "uv", "args": ["--directory", "app", "run", "my-server"]},
+                "main": {"command": "uv", "args": ["--directory", "app", "run", "main.py"]},
+                "folder": {"command": "python3", "args": ["-u", "app"]}
             }}"#,
             "",
         );
@@ -1001,10 +1030,10 @@ mod tests {
             "config/.mcprc",
         ];
         write_all(&root, &manifests);
-        write_all(&root, &["tools/run"]);
+        write_all(&root, &["tools/run", "app/main.py"]);
         assert_eq!(
             servers_without_programs(&root),
-            ["cargo", "docs", "dotnet", "gone", "npm", "rc", "uv", "uvx"]
+            ["cargo", "docs", "dotnet", "given", "gone", "npm", "rc", "uv", "uvx"]
         );
         let found: Vec<String> =
             startup_programs(&root).into_iter().map(|program| program.relative).collect();

@@ -279,7 +279,7 @@ The same decision covers what the workspace starts on your computer outside any 
 |---|---|
 | `.mcp.json` in the workspace root | One line per server: its command, arguments and the names of its environment variables |
 | The hooks of `.adk/harness.toml` | One line per hook |
-| The [workspace files those servers and hooks run](shell-and-sandbox.md#programs-of-servers-and-hooks) | Each path, and the servers for which no program was recognised |
+| The [workspace files those servers and hooks run](shell-and-sandbox.md#programs-of-servers-and-hooks) | Each path, and the servers for which no file is known for certain to be the program |
 
 Any change to one of them, by an edit or a `git pull`, needs a new decision, and until then no
 server or hook of the workspace runs. Without a terminal the run lists what it did not start

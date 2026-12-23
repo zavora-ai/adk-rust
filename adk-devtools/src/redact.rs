@@ -6,7 +6,7 @@
 
 use std::sync::OnceLock;
 
-use regex::{Captures, Regex, RegexSet};
+use regex::{Regex, RegexSet};
 
 /// What stands in a command's output for a value that looks like a secret.
 ///
@@ -71,7 +71,7 @@ enum Rule {
     /// The shape alone says so, unless it is a template's.
     Shape,
     /// The value holds a run of letters and digits that no word or identifier does, or, where
-    /// the name says that it is a password, a letter and a digit.
+    /// the name in a JSON object says that it is a secret, a letter and a digit.
     Random,
     /// A password that is not the user's name or a stock one.
     Password,
@@ -159,7 +159,7 @@ impl Rule {
         match self {
             Self::Shape => !["your-", "your_", "xxxx"].iter().any(|word| lower.contains(word)),
             Self::Random => {
-                (run >= 12 || (is_password_name(name) && is_mixed(value) && !is_column(value)))
+                (run >= 12 || (is_secret_name(name, value) && is_mixed(value) && !is_column(value)))
                     && !placeholder
                     && !is_reference(value, "")
                     && (quoted || !is_call(value, after))
@@ -244,9 +244,14 @@ fn longest_mixed_run(value: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Whether `name`, a key of a JSON object, says that its value is a password.
-fn is_password_name(name: &str) -> bool {
-    name.to_ascii_lowercase().starts_with("passw")
+/// Whether `name`, a key of a JSON object, says that `value` is a secret. A short token may be a
+/// page's.
+fn is_secret_name(name: &str, value: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("passw")
+        || name.ends_with("secret")
+        || name.ends_with("key")
+        || (name.ends_with("token") && value.len() >= 20)
 }
 
 /// Whether `value` holds a letter and a digit.
@@ -261,14 +266,26 @@ fn is_column(value: &str) -> bool {
         && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// Whether `value`, followed by `after`, refers to a value elsewhere: all of it is `$NAME`,
-/// `%NAME%`, `{name}` or `<what goes here>`, or it begins with `${`, `$(` or `{{`.
+/// Whether `value`, followed by `after`, refers to a value elsewhere: all of it is references
+/// ([`references_end`]) or `<what goes here>`, or it begins with `${`, `$(` or `{{`.
 ///
 /// A password may hold any of these characters, so none of them alone says so.
 fn is_reference(value: &str, after: &str) -> bool {
     ["${", "$(", "{{"].iter().any(|open| value.starts_with(open))
-        || (longest_mixed_run(value) < 12 && compiled().reference.is_match(value))
+        || (longest_mixed_run(value) < 12 && references_end(value).is_some())
         || (value.starts_with('<') && compiled().blank.is_match(&joined(value, after)))
+}
+
+/// Where the references that `value` begins with end, if nothing else belongs to them: `$NAME`,
+/// `$$NAME`, `$env:NAME`, `%NAME%` or `{name}`, or several of them joined by `-_./:`. After them
+/// comes the end of `value`, or, as in a URL, a command or a string in source code, `&name=`,
+/// `&&`, `|` or a written line end.
+fn references_end(value: &str) -> Option<usize> {
+    let patterns = compiled();
+    let end = patterns.references.find(value)?.end();
+    let next = patterns.references_next.find(&value[end..])?;
+    // The letter of a written line end would join the name after it.
+    Some(if next.as_str().starts_with('\\') { end + next.len() } else { end })
 }
 
 /// Whether an unquoted `value` followed by `after` is a call or an index up to its end:
@@ -334,6 +351,10 @@ const KEY_LAST: &str = r"^(?:.*[:|>+-]\s*|\s*\d+\s+)?\s*[A-Za-z0-9+/=]+\s*$";
 /// What the body of a key holds when all of it is on one line.
 const KEY_RUN: &str = r"[A-Za-z0-9+/=]{16,}";
 
+/// One reference to a variable or a placeholder.
+const REFERENCE: &str =
+    r"(?:\$[Ee]nv:[A-Za-z_]\w*|\$\$?[A-Za-z_]\w*|%[A-Za-z_]\w*%|\{[A-Za-z_]\w*\})";
+
 struct Compiled {
     set: RegexSet,
     patterns: Vec<(Regex, Rule)>,
@@ -342,7 +363,8 @@ struct Compiled {
     key_body: Regex,
     key_last: Regex,
     key_run: Regex,
-    reference: Regex,
+    references: Regex,
+    references_next: Regex,
     blank: Regex,
     path: Regex,
     names: Regex,
@@ -365,7 +387,8 @@ fn compiled() -> &'static Compiled {
             key_body: regex(KEY_BODY),
             key_last: regex(KEY_LAST),
             key_run: regex(KEY_RUN),
-            reference: regex(r"^(?:\$[A-Za-z_]\w*|%[A-Za-z_]\w*%|\{[A-Za-z_]\w*\})[,;)\]}]*$"),
+            references: regex(&format!("^{REFERENCE}(?:[-_./:]+{REFERENCE})*[,;)\\]}}]*")),
+            references_next: regex(r"^(?:$|\\+[nrt]|&(?:$|&|[\w.-]+=)|\|(?:$|\||[a-z]))"),
             blank: regex(r"^<[A-Za-z][A-Za-z0-9 _.|-]*>[^A-Za-z0-9]*(?:\s|$)"),
             path: regex(r"^(?:~|\.\.?)?/[A-Za-z0-9._~/@+:-]*[,;)\]}]*$"),
             names: regex(r"^[A-Za-z_]\w*(?:(?:\.|::|->)[A-Za-z_]\w*)*"),
@@ -525,29 +548,43 @@ impl Redactor {
             };
             let mut rest = std::borrow::Cow::Borrowed(rest);
             for (pattern, rule) in &patterns.patterns {
-                let replaced = pattern.replace_all(&rest, |found: &Captures<'_>| {
-                    let whole = &found[0];
-                    let keep = found.name("keep").map_or("", |keep| keep.as_str());
-                    let name = found.name("name").map_or("", |name| name.as_str());
-                    let secret = &whole[keep.len()..];
-                    let after = found.get(0).map_or("", |whole| &rest[whole.end()..]);
-                    if secret.contains(SECRET_REDACTION)
-                        || secret.starts_with("[redacted:")
-                        || !rule.is_secret(name, secret, keep.ends_with(['"', '\'']), after)
-                    {
-                        return whole.to_string();
-                    }
-                    self.count += 1;
-                    let at = if secret.ends_with('@') { "@" } else { "" };
-                    format!("{keep}{SECRET_REDACTION}{at}")
-                });
-                if let std::borrow::Cow::Owned(replaced) = replaced {
+                if let Some(replaced) = self.replace(pattern, *rule, &rest) {
                     rest = std::borrow::Cow::Owned(replaced);
                 }
             }
             out.push_str(&rest);
         }
         (dropped || self.count > before).then_some(out)
+    }
+
+    /// `text` with each secret that `pattern` finds replaced; `None` when there is none.
+    fn replace(&mut self, pattern: &Regex, rule: Rule, text: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut rest = text;
+        let before = self.count;
+        while let Some(found) = pattern.captures(rest) {
+            let part = |name: &str| found.name(name).map_or("", |part| part.as_str());
+            let keep = part("keep");
+            let secret = &found[0][keep.len()..];
+            let end = found.get(0).map_or(rest.len(), |whole| whole.end());
+            let start = end - secret.len();
+            if secret.contains(SECRET_REDACTION)
+                || secret.starts_with("[redacted:")
+                || !rule.is_secret(part("name"), secret, keep.ends_with(['"', '\'']), &rest[end..])
+            {
+                // What follows a reference in the same value is looked at by itself.
+                let end = references_end(secret).map_or(end, |end| start + end);
+                out.push_str(&rest[..end]);
+                rest = &rest[end..];
+                continue;
+            }
+            self.count += 1;
+            out.push_str(&rest[..start]);
+            out.push_str(SECRET_REDACTION);
+            out.push_str(if secret.ends_with('@') { "@" } else { "" });
+            rest = &rest[end..];
+        }
+        (self.count > before).then(|| out + rest)
     }
 }
 
@@ -608,6 +645,20 @@ mod tests {
             ("postgres://app:$tr0ngP-ss99@db/x", format!("postgres://app:{r}@db/x")),
             ("postgres://app:%40dmin-99@db/x", format!("postgres://app:{r}@db/x")),
             (r#"{"db_password": "S3cure!Pass#2024"}"#, format!(r#"{{"db_password": "{r}"}}"#)),
+            (r#"{"secret": "S3cure!Pass#2024"}"#, format!(r#"{{"secret": "{r}"}}"#)),
+            (r#""client_secret": "aB3-dE_f.Gh1-jK""#, format!(r#""client_secret": "{r}""#)),
+            (r#""apiKey": "aB3-dE_f.Gh1-jK""#, format!(r#""apiKey": "{r}""#)),
+            (r#""access_token": "aB3-dE_f.Gh1-jK_m.No2""#, format!(r#""access_token": "{r}""#)),
+            // What stands beside a reference is no part of it.
+            ("DB_PASSWORD=$tr0ng&Pass99", format!("DB_PASSWORD={r}")),
+            ("DB_PASSWORD=$tr0ng.Pass99", format!("DB_PASSWORD={r}")),
+            ("DB_PASSWORD=$env:9fKe2!mm", format!("DB_PASSWORD={r}")),
+            ("DB_PASSWORD=$tr0ng|9Pass9", format!("DB_PASSWORD={r}")),
+            ("?API_KEY=$API_KEY&API_TOKEN=abcdefgh1", format!("?API_KEY=$API_KEY&API_TOKEN={r}")),
+            (
+                r#""API_KEY={key}\nDB_PASSWORD=correct-horse""#,
+                format!(r#""API_KEY={{key}}\nDB_PASSWORD={r}""#),
+            ),
         ] {
             assert_eq!(redacted(text), expected, "{text}");
         }
@@ -624,6 +675,13 @@ mod tests {
             "API_KEY=$OPENAI_API_KEY make deploy",
             "API_KEY=<your key here>",
             "API_KEY=\"$OPENAI_API_KEY\" make deploy",
+            "API_KEY=$env:API_KEY; make deploy",
+            "\t\tAPI_KEY=$$API_KEY make deploy",
+            "TOKEN=\"$HEADER.$PAYLOAD.$SIGNATURE\"",
+            "curl \"https://example.org/search?API_KEY=$API_KEY&q=1\"",
+            "GITHUB_TOKEN=$GITHUB_TOKEN|| exit 1",
+            "API_KEY=$API_KEY&& make deploy",
+            "format!(\"API_KEY={key}\\nTOKEN={token}\\n\")",
             "CARGO_PKG_KEYWORDS=agent,assistant,tools",
             "OLDPWD=/home/someone/project PWD=/home/someone",
             "TOKENIZER=cl100k_base_encoding",
@@ -662,6 +720,7 @@ mod tests {
             "Bearer tokens-are-short-lived-by-default",
             "\"nextPageToken\": \"rev-page-2\"",
             "\"password\": \"password_hash_sha256\"",
+            "\"secret\": \"$CLIENT_SECRET\", \"api_key\": \"{api_key_v2}\"",
             "const BEGIN: &str = \"-----BEGIN PRIVATE KEY-----\";\nconst LINE: usize = 64;",
             "format!(\"-----BEGIN PRIVATE KEY-----\\n{}\\n-----END PRIVATE KEY-----\\n\", body)",
         ] {

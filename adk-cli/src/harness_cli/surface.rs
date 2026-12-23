@@ -652,8 +652,8 @@ async fn in_process(
         }
         for server in runtime.instructions().servers_without_programs() {
             notices.push(format!(
-                "No workspace file was recognised as what MCP server {server:?} runs; a change to \
-                 what it runs will not ask again."
+                "No workspace file is known for certain to be what MCP server {server:?} runs; a \
+                 change to what it runs may not ask again."
             ));
         }
         if !servers.is_empty() {

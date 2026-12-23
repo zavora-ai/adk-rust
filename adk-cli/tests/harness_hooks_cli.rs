@@ -231,7 +231,7 @@ fn the_trust_prompt_lists_each_mcp_server_command() {
     );
     terminal.expect("MCP servers in .mcp.json that would start now");
     terminal.expect("docs: sh -c \"touch started\" (sets DOCS_TOKEN)");
-    terminal.expect("No workspace file was recognised as what these servers run");
+    terminal.expect("No workspace file is known for certain to be what these servers run");
     terminal.expect("Files these programs load in turn are not checked.");
     terminal.expect("Trust them? [y/N] >");
     terminal.send("n\r");
@@ -242,7 +242,7 @@ fn the_trust_prompt_lists_each_mcp_server_command() {
     assert!(!output.contains("hush") && !output.contains("off:"), "{output}");
     let output = turn(home.path(), ws.path(), false);
     assert!(
-        output.contains("No workspace file was recognised as what these servers run")
+        output.contains("No workspace file is known for certain to be what these servers run")
             && output.contains("Files these programs load in turn are not checked."),
         "{output}"
     );

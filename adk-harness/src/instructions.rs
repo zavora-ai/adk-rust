@@ -550,8 +550,9 @@ impl ProjectInstructions {
     /// run, which the trust decision covers too: every file that a word of the command can name,
     /// whether as a path, as a Python module, through a directory another word names, or in a
     /// script given to `sh -c`, and the workspace's copy of a package that a server's `npx`,
-    /// `npm exec` or `bunx` is given. A file that such a command only reads may be among them.
-    /// The files a program loads in turn are not listed, and changes to them are not noticed.
+    /// `npm exec` or `bunx` is given, with npm's settings (`.npmrc`). A file that such a command
+    /// only reads may be among them. The files a program loads in turn are not listed, and changes
+    /// to them are not noticed.
     ///
     /// # Example
     ///
@@ -570,10 +571,10 @@ impl ProjectInstructions {
         &self.programs
     }
 
-    /// The names of the servers of `.mcp.json` for which no file of the workspace is known to be
-    /// what they run: `npx` fetches its package, or the command names only a manifest or a
-    /// settings file. A change to what such a server runs asks for no new trust decision, so a
-    /// trust prompt says which they are.
+    /// The names of the servers of `.mcp.json` for which no file of the workspace is known for
+    /// certain to be what they run: `npx` fetches its package or is given a version of it, or the
+    /// command names only a directory, a manifest or a settings file. A change to what such a
+    /// server runs may ask for no new trust decision, so a trust prompt says which they are.
     ///
     /// # Example
     ///
@@ -1045,7 +1046,8 @@ mod tests {
         assert!(!before.servers_unchanged());
         let after = load();
         assert_ne!(before.instructions_digest(), after.instructions_digest());
-        assert_eq!(after.servers_without_programs(), [""; 0]);
+        // npx runs the copy only if it is that version.
+        assert_eq!(after.servers_without_programs(), ["docs"]);
         let programs: Vec<&str> =
             after.startup_programs().iter().map(|file| file.logical_path.as_str()).collect();
         assert_eq!(

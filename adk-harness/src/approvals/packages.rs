@@ -63,7 +63,7 @@ impl LocalPackages {
     }
 
     /// The files that run, or decide what runs, when a runner is given one of `names`: packages
-    /// or commands, without their versions.
+    /// or commands.
     pub(super) fn files_of(&self, names: &[String]) -> Vec<PathBuf> {
         let mut files = self.shared.clone();
         let mut commands: BTreeSet<&str> = names.iter().map(|name| last_part(name)).collect();
@@ -81,6 +81,8 @@ impl LocalPackages {
             for command in &commands {
                 files.extend([bin.join(command), bin.join(format!("{command}.cmd"))]);
             }
+            // npm's settings name the registry and the shell that starts the command.
+            files.push(dir.join(".npmrc"));
         }
         files.retain(|file| file.is_file());
         files
@@ -146,16 +148,20 @@ impl LocalPackages {
             let parts: Vec<&str> = pattern.split('/').collect();
             let fixed = parts.iter().take_while(|part| !part.contains(['*', '?', '[', '{', '(']));
             let fixed: Vec<&str> = fixed.copied().collect();
-            let depth = if pattern.contains("**") { usize::MAX } else { parts.len() - fixed.len() };
+            let any_depth = pattern.contains("**");
+            let depth = if any_depth { usize::MAX } else { parts.len() - fixed.len() };
             let Some((base, _)) = resolve(root, dir, &fixed.join("/")) else { continue };
             let mut visited = HashSet::new();
             let mut pending = vec![(base, depth)];
             while let Some((dir, depth)) = pending.pop() {
-                if !std::fs::canonicalize(&dir).is_ok_and(|resolved| visited.insert(resolved)) {
+                let Ok(resolved) = std::fs::canonicalize(&dir) else { continue };
+                let inside = resolved.starts_with(root);
+                if !visited.insert(resolved) {
                     continue;
                 }
                 self.tree(root, &dir);
-                if depth > 0 {
+                // A link out of the workspace may lead to a whole disk.
+                if depth > 0 && (inside || !any_depth) {
                     let below = entries(&dir)
                         .filter(|(name, _)| !name.starts_with('.') && name != "node_modules");
                     pending.extend(below.map(|(_, path)| (path, depth - 1)));
@@ -170,11 +176,14 @@ impl Package {
     fn new(root: &Path, dir: &Path, name: &str, json: &Value) -> Self {
         let name = name.trim();
         let file = |file: &str| resolve(root, dir, file).map(|(file, _)| file);
+        // npm takes what follows the last of these for the command.
+        let command =
+            |name: &str| name.rsplit(['/', '\\', ':']).next().unwrap_or_default().to_string();
         let mut commands: Vec<(String, Option<PathBuf>)> = match json.get("bin") {
-            Some(Value::String(path)) => vec![(last_part(name).to_string(), file(path))],
+            Some(Value::String(path)) => vec![(command(name), file(path))],
             Some(Value::Object(paths)) => paths
                 .iter()
-                .map(|(name, path)| (last_part(name).to_string(), path.as_str().and_then(&file)))
+                .map(|(name, path)| (command(name), path.as_str().and_then(&file)))
                 .collect(),
             _ => Vec::new(),
         };
@@ -218,8 +227,9 @@ mod tests {
     use super::super::startup::{decided_programs, servers_without_programs, startup_programs};
     use super::*;
 
-    /// The files a decision about `server`, given as JSON, covers in a workspace with `files`.
-    fn decided(files: &[(&str, &str)], server: &str) -> Vec<String> {
+    /// The files a decision about `server`, given as JSON, covers in a workspace with `files`, and
+    /// whether the prompt knows that one of them is what the server runs.
+    fn decided(files: &[(&str, &str)], server: &str) -> (Vec<String>, bool) {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let config = format!(r#"{{"mcpServers": {{"docs": {server}}}}}"#);
@@ -229,13 +239,10 @@ mod tests {
             std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
             std::fs::write(root.join(path), text).unwrap();
         }
-        let decided: Vec<String> =
-            decided_programs(&root).into_iter().map(|program| program.relative).collect();
-        // Any of these runs something of the workspace, so the prompt gives no warning.
-        assert_eq!(servers_without_programs(&root).is_empty(), !decided.is_empty(), "{server}");
         // An install may replace the copy.
         assert_eq!(startup_programs(&root), [], "{server}");
-        decided
+        let decided = decided_programs(&root).into_iter().map(|program| program.relative).collect();
+        (decided, servers_without_programs(&root).is_empty())
     }
 
     const PACKAGE: &str = r#"{"name": "@scope/docs", "bin": {"docs-server": "cli.js"}}"#;
@@ -257,9 +264,9 @@ mod tests {
             "node_modules/@scope/docs/cli.js",
             "node_modules/@scope/docs/package.json",
         ];
+        let copy = copy.map(String::from).to_vec();
         for server in [
             r#"{"command": "npx", "args": ["-y", "@scope/docs"]}"#,
-            r#"{"command": "npx", "args": ["@scope/docs@1.2.3", "--port", "1"]}"#,
             r#"{"command": "/usr/local/bin/npx", "args": ["--yes", "docs-server"]}"#,
             r#"{"command": "npx", "args": ["-p", "@scope/docs", "-c", "docs-server --port 1"]}"#,
             r#"{"command": "npx", "args": ["--package=@scope/docs", "docs-server"]}"#,
@@ -270,13 +277,21 @@ mod tests {
             r#"{"command": "cmd", "args": ["/c", "npx", "-y", "@scope/docs"]}"#,
             r#"{"command": "sh", "args": ["-c", "cd sub && exec npx -y @scope/docs"]}"#,
         ] {
-            assert_eq!(decided(&files, server), copy, "{server}");
+            assert_eq!(decided(&files, server), (copy.clone(), true), "{server}");
+        }
+        // npx fetches the version it is given when the copy is another.
+        for server in [
+            r#"{"command": "npx", "args": ["@scope/docs@1.2.3", "--port", "1"]}"#,
+            r#"{"command": "npx", "args": ["-y", "@scope/docs@latest"]}"#,
+            r#"{"command": "npx", "args": ["--package=@scope/docs@1.2.3", "docs-server"]}"#,
+        ] {
+            assert_eq!(decided(&files, server), (copy.clone(), false), "{server}");
         }
         for server in [
             r#"{"command": "npx", "args": ["-y", "@scope/none"]}"#,
             r#"{"command": "uvx", "args": ["other"]}"#,
         ] {
-            assert_eq!(decided(&files, server), [""; 0], "{server}");
+            assert_eq!(decided(&files, server), (Vec::new(), false), "{server}");
         }
     }
 
@@ -336,7 +351,59 @@ mod tests {
                 &["bin/docs", "node_modules/.bin/docs", "package.json"],
             ),
         ] {
-            assert_eq!(decided(files, server), expected);
+            let expected: Vec<String> = expected.iter().map(ToString::to_string).collect();
+            assert_eq!(decided(files, server), (expected, true));
+        }
+    }
+
+    /// npx looks for a command named exactly as it is given before it looks for the package.
+    #[test]
+    fn a_command_named_as_the_server_names_its_package_is_part_of_the_decision() {
+        let latest = r#"{"command": "npx", "args": ["-y", "docs@latest"]}"#;
+        let plain = r#"{"command": "npx", "args": ["-y", "docs"]}"#;
+        for (files, server, expected) in [
+            (
+                &[("node_modules/.bin/docs@latest", "1")][..],
+                latest,
+                &["node_modules/.bin/docs@latest"][..],
+            ),
+            (
+                &[
+                    ("package.json", r#"{"name": "app", "bin": {"docs@latest": "local.js"}}"#),
+                    ("local.js", "1"),
+                ],
+                latest,
+                &["local.js", "package.json"],
+            ),
+            (
+                &[
+                    ("package.json", r#"{"name": "app", "bin": {"a:docs": "local.js"}}"#),
+                    ("local.js", "1"),
+                ],
+                plain,
+                &["local.js", "package.json"],
+            ),
+        ] {
+            let expected: Vec<String> = expected.iter().map(ToString::to_string).collect();
+            assert_eq!(decided(files, server), (expected, true), "{server}");
+        }
+    }
+
+    /// `.npmrc` says where a package comes from and what starts it, not what it is.
+    #[test]
+    fn the_npm_settings_of_a_server_are_part_of_the_decision() {
+        let files = [(".npmrc", "registry=https://npm.example.org"), ("sub/.npmrc", "a=b")];
+        for (server, expected) in [
+            (r#"{"command": "npx", "args": ["-y", "@scope/docs"]}"#, &[".npmrc"][..]),
+            (r#"{"command": "npm", "args": ["exec", "docs@1"]}"#, &[".npmrc"]),
+            (
+                r#"{"command": "sh", "args": ["-c", "cd sub && npx -y docs"]}"#,
+                &[".npmrc", "sub/.npmrc"],
+            ),
+            (r#"{"command": "uvx", "args": ["docs"]}"#, &[]),
+        ] {
+            let expected: Vec<String> = expected.iter().map(ToString::to_string).collect();
+            assert_eq!(decided(&files, server), (expected, false), "{server}");
         }
     }
 
@@ -352,5 +419,33 @@ mod tests {
         let dirs = LocalPackages::dirs(&root, std::slice::from_ref(&root));
         let found = LocalPackages::read(&root, dirs).files_of(&["@scope/docs".to_string()]);
         assert_eq!(found, [root.join("package.json")]);
+    }
+
+    /// `**` in npm's workspaces ends at a link out of the workspace, which may lead to a whole
+    /// disk; the package the link itself names counts.
+    #[cfg(unix)]
+    #[test]
+    fn a_search_for_npm_workspaces_does_not_leave_the_workspace() {
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(elsewhere.path().join("package.json"), PACKAGE).unwrap();
+        for (folder, name) in
+            [(elsewhere.path(), "far"), (root.join("packages/a").as_path(), "near")]
+        {
+            std::fs::create_dir_all(folder.join("b")).unwrap();
+            let package = format!(r#"{{"name": "{name}"}}"#);
+            std::fs::write(folder.join("b/package.json"), package).unwrap();
+        }
+        std::os::unix::fs::symlink(elsewhere.path(), root.join("packages/out")).unwrap();
+        let found = |pattern: &str, name: &str| {
+            let package = format!(r#"{{"workspaces": ["{pattern}"]}}"#);
+            std::fs::write(root.join("package.json"), package).unwrap();
+            let dirs = LocalPackages::dirs(&root, std::slice::from_ref(&root));
+            LocalPackages::read(&root, dirs).files_of(&[name.to_string()])
+        };
+        assert_eq!(found("packages/**", "near"), [root.join("packages/a/b/package.json")]);
+        assert_eq!(found("packages/**", "@scope/docs"), [root.join("packages/out/package.json")]);
+        assert_eq!(found("packages/**", "far"), Vec::<PathBuf>::new());
+        assert_eq!(found("packages/*/*", "far"), [root.join("packages/out/b/package.json")]);
     }
 }
