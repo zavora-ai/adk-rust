@@ -547,39 +547,49 @@ impl SqliteModeStore {
 #[async_trait]
 impl ModeStore for SqliteModeStore {
     async fn get(&self, app: &str, user: &str, session: &str) -> Result<Option<ModeRecord>> {
-        let row: Option<(String,)> = sqlx::query_as(
-            "SELECT record FROM adk_harness_modes WHERE app_name = ? AND user_id = ? AND session_id = ?",
-        )
-        .bind(app)
-        .bind(user)
-        .bind(session)
-        .fetch_optional(&self.pool)
+        let (store, app, user, session) =
+            (self.clone(), app.to_string(), user.to_string(), session.to_string());
+        adk_core::run_on_own_task(async move {
+            let row: Option<(String,)> = sqlx::query_as(
+                "SELECT record FROM adk_harness_modes WHERE app_name = ? AND user_id = ? AND session_id = ?",
+            )
+            .bind(&app)
+            .bind(&user)
+            .bind(&session)
+            .fetch_optional(&store.pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            let Some((text,)) = row else {
+                return Ok(None);
+            };
+            let text = store.decode(&[&app, &user, &session], text)?;
+            let value = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+            Ok(Some(ModeRecord::from_json_lenient(&value)))
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        let Some((text,)) = row else {
-            return Ok(None);
-        };
-        let text = self.decode(&[app, user, session], text)?;
-        let value = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
-        Ok(Some(ModeRecord::from_json_lenient(&value)))
     }
 
     async fn set(&self, app: &str, user: &str, session: &str, record: ModeRecord) -> Result<()> {
-        let text = serde_json::to_string(&record)
-            .map_err(|error| crate::fsutil::serialize_error("mode record", &error))?;
-        let text = self.encode(&[app, user, session], text)?;
-        sqlx::query(
-            "INSERT INTO adk_harness_modes (app_name, user_id, session_id, record) VALUES (?, ?, ?, ?) \
-             ON CONFLICT (app_name, user_id, session_id) DO UPDATE SET record = excluded.record",
-        )
-        .bind(app)
-        .bind(user)
-        .bind(session)
-        .bind(text)
-        .execute(&self.pool)
+        let (store, app, user, session) =
+            (self.clone(), app.to_string(), user.to_string(), session.to_string());
+        adk_core::run_on_own_task(async move {
+            let text = serde_json::to_string(&record)
+                .map_err(|error| crate::fsutil::serialize_error("mode record", &error))?;
+            let text = store.encode(&[&app, &user, &session], text)?;
+            sqlx::query(
+                "INSERT INTO adk_harness_modes (app_name, user_id, session_id, record) VALUES (?, ?, ?, ?) \
+                 ON CONFLICT (app_name, user_id, session_id) DO UPDATE SET record = excluded.record",
+            )
+            .bind(&app)
+            .bind(&user)
+            .bind(&session)
+            .bind(text)
+            .execute(&store.pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            Ok(())
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        Ok(())
     }
 }
 
@@ -658,38 +668,48 @@ impl PostgresModeStore {
 #[async_trait]
 impl ModeStore for PostgresModeStore {
     async fn get(&self, app: &str, user: &str, session: &str) -> Result<Option<ModeRecord>> {
-        let row: Option<(String,)> = sqlx::query_as(
-            "SELECT record FROM adk_harness_modes \
-             WHERE app_name = $1 AND user_id = $2 AND session_id = $3",
-        )
-        .bind(app)
-        .bind(user)
-        .bind(session)
-        .fetch_optional(&self.pool)
+        let (pool, app, user, session) =
+            (self.pool.clone(), app.to_string(), user.to_string(), session.to_string());
+        adk_core::run_on_own_task(async move {
+            let row: Option<(String,)> = sqlx::query_as(
+                "SELECT record FROM adk_harness_modes \
+                 WHERE app_name = $1 AND user_id = $2 AND session_id = $3",
+            )
+            .bind(&app)
+            .bind(&user)
+            .bind(&session)
+            .fetch_optional(&pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            Ok(row.map(|(text,)| {
+                let value = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+                ModeRecord::from_json_lenient(&value)
+            }))
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        Ok(row.map(|(text,)| {
-            let value = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
-            ModeRecord::from_json_lenient(&value)
-        }))
     }
 
     async fn set(&self, app: &str, user: &str, session: &str, record: ModeRecord) -> Result<()> {
-        let text = serde_json::to_string(&record)
-            .map_err(|error| crate::fsutil::serialize_error("mode record", &error))?;
-        sqlx::query(
-            "INSERT INTO adk_harness_modes (app_name, user_id, session_id, record) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (app_name, user_id, session_id) DO UPDATE SET record = excluded.record",
-        )
-        .bind(app)
-        .bind(user)
-        .bind(session)
-        .bind(text)
-        .execute(&self.pool)
+        let (pool, app, user, session) =
+            (self.pool.clone(), app.to_string(), user.to_string(), session.to_string());
+        adk_core::run_on_own_task(async move {
+            let text = serde_json::to_string(&record)
+                .map_err(|error| crate::fsutil::serialize_error("mode record", &error))?;
+            sqlx::query(
+                "INSERT INTO adk_harness_modes (app_name, user_id, session_id, record) \
+                 VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (app_name, user_id, session_id) DO UPDATE SET record = excluded.record",
+            )
+            .bind(&app)
+            .bind(&user)
+            .bind(&session)
+            .bind(text)
+            .execute(&pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            Ok(())
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        Ok(())
     }
 }
 

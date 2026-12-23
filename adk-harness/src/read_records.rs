@@ -157,23 +157,28 @@ impl SqliteReadRecords {
 
     /// The scope's (path, digest) pairs, least recently recorded first.
     async fn load(&self, scope: &ReadScope) -> Result<Vec<(String, String)>> {
-        let row: Option<(String,)> = sqlx::query_as(
-            "SELECT records FROM adk_harness_read_records WHERE app_name = ? AND user_id = ? \
-             AND session_id = ? AND agent_name = ?",
-        )
-        .bind(&scope.app)
-        .bind(&scope.user)
-        .bind(&scope.session)
-        .bind(&scope.agent)
-        .fetch_optional(&self.pool)
+        let (store, scope) = (self.clone(), scope.clone());
+        adk_core::run_on_own_task(async move {
+            let row: Option<(String,)> = sqlx::query_as(
+                "SELECT records FROM adk_harness_read_records WHERE app_name = ? AND user_id = ? \
+                 AND session_id = ? AND agent_name = ?",
+            )
+            .bind(&scope.app)
+            .bind(&scope.user)
+            .bind(&scope.session)
+            .bind(&scope.agent)
+            .fetch_optional(&store.pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            let Some((text,)) = row else {
+                return Ok(Vec::new());
+            };
+            let text =
+                store.decode(&[&scope.app, &scope.user, &scope.session, &scope.agent], text)?;
+            // An unreadable row reads as no record: the next edit asks for a read.
+            Ok(serde_json::from_str(&text).unwrap_or_default())
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        let Some((text,)) = row else {
-            return Ok(Vec::new());
-        };
-        let text = self.decode(&[&scope.app, &scope.user, &scope.session, &scope.agent], text)?;
-        // An unreadable row reads as no record: the next edit asks for a read.
-        Ok(serde_json::from_str(&text).unwrap_or_default())
     }
 
     async fn store(&self, scope: &ReadScope, records: &[(String, String)]) -> Result<()> {
@@ -202,14 +207,20 @@ impl SqliteReadRecords {
 #[async_trait]
 impl ReadLedger for SqliteReadRecords {
     async fn record(&self, scope: &ReadScope, path: &str, sha256: &str) -> Result<()> {
-        let _guard = self.lock.lock().await;
-        let mut records = self.load(scope).await?;
-        records.retain(|(recorded, _)| recorded != path);
-        records.push((path.to_string(), sha256.to_string()));
-        if records.len() > SQLITE_PATHS_PER_SCOPE {
-            records.drain(..records.len() - SQLITE_PATHS_PER_SCOPE);
-        }
-        self.store(scope, &records).await
+        let (store, scope) = (self.clone(), scope.clone());
+        let (path, sha256) = (path.to_string(), sha256.to_string());
+        // One task, so the next change of the row waits for one whose caller is gone.
+        adk_core::run_on_own_task(async move {
+            let _guard = store.lock.lock().await;
+            let mut records = store.load(&scope).await?;
+            records.retain(|(recorded, _)| *recorded != path);
+            records.push((path, sha256));
+            if records.len() > SQLITE_PATHS_PER_SCOPE {
+                records.drain(..records.len() - SQLITE_PATHS_PER_SCOPE);
+            }
+            store.store(&scope, &records).await
+        })
+        .await
     }
 
     async fn digest(&self, scope: &ReadScope, path: &str) -> Result<Option<String>> {
@@ -218,14 +229,18 @@ impl ReadLedger for SqliteReadRecords {
     }
 
     async fn forget(&self, scope: &ReadScope, path: &str) -> Result<()> {
-        let _guard = self.lock.lock().await;
-        let mut records = self.load(scope).await?;
-        let before = records.len();
-        records.retain(|(recorded, _)| recorded != path);
-        if records.len() == before {
-            return Ok(());
-        }
-        self.store(scope, &records).await
+        let (store, scope, path) = (self.clone(), scope.clone(), path.to_string());
+        adk_core::run_on_own_task(async move {
+            let _guard = store.lock.lock().await;
+            let mut records = store.load(&scope).await?;
+            let before = records.len();
+            records.retain(|(recorded, _)| *recorded != path);
+            if records.len() == before {
+                return Ok(());
+            }
+            store.store(&scope, &records).await
+        })
+        .await
     }
 }
 
@@ -304,55 +319,68 @@ impl PostgresReadRecords {
 #[async_trait]
 impl ReadLedger for PostgresReadRecords {
     async fn record(&self, scope: &ReadScope, path: &str, sha256: &str) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO adk_harness_read_records \
-             (app_name, user_id, session_id, agent_name, path, sha256) \
-             VALUES ($1, $2, $3, $4, $5, $6) \
-             ON CONFLICT (app_name, user_id, session_id, agent_name, path) \
-             DO UPDATE SET sha256 = excluded.sha256",
-        )
-        .bind(&scope.app)
-        .bind(&scope.user)
-        .bind(&scope.session)
-        .bind(&scope.agent)
-        .bind(path)
-        .bind(sha256)
-        .execute(&self.pool)
+        let (pool, scope, path, sha256) =
+            (self.pool.clone(), scope.clone(), path.to_string(), sha256.to_string());
+        adk_core::run_on_own_task(async move {
+            sqlx::query(
+                "INSERT INTO adk_harness_read_records \
+                 (app_name, user_id, session_id, agent_name, path, sha256) \
+                 VALUES ($1, $2, $3, $4, $5, $6) \
+                 ON CONFLICT (app_name, user_id, session_id, agent_name, path) \
+                 DO UPDATE SET sha256 = excluded.sha256",
+            )
+            .bind(&scope.app)
+            .bind(&scope.user)
+            .bind(&scope.session)
+            .bind(&scope.agent)
+            .bind(&path)
+            .bind(&sha256)
+            .execute(&pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            Ok(())
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        Ok(())
     }
 
     async fn digest(&self, scope: &ReadScope, path: &str) -> Result<Option<String>> {
-        let row: Option<(String,)> = sqlx::query_as(
-            "SELECT sha256 FROM adk_harness_read_records WHERE app_name = $1 AND user_id = $2 \
-             AND session_id = $3 AND agent_name = $4 AND path = $5",
-        )
-        .bind(&scope.app)
-        .bind(&scope.user)
-        .bind(&scope.session)
-        .bind(&scope.agent)
-        .bind(path)
-        .fetch_optional(&self.pool)
+        let (pool, scope, path) = (self.pool.clone(), scope.clone(), path.to_string());
+        adk_core::run_on_own_task(async move {
+            let row: Option<(String,)> = sqlx::query_as(
+                "SELECT sha256 FROM adk_harness_read_records WHERE app_name = $1 AND user_id = $2 \
+                 AND session_id = $3 AND agent_name = $4 AND path = $5",
+            )
+            .bind(&scope.app)
+            .bind(&scope.user)
+            .bind(&scope.session)
+            .bind(&scope.agent)
+            .bind(&path)
+            .fetch_optional(&pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            Ok(row.map(|(digest,)| digest))
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        Ok(row.map(|(digest,)| digest))
     }
 
     async fn forget(&self, scope: &ReadScope, path: &str) -> Result<()> {
-        sqlx::query(
-            "DELETE FROM adk_harness_read_records WHERE app_name = $1 AND user_id = $2 \
-             AND session_id = $3 AND agent_name = $4 AND path = $5",
-        )
-        .bind(&scope.app)
-        .bind(&scope.user)
-        .bind(&scope.session)
-        .bind(&scope.agent)
-        .bind(path)
-        .execute(&self.pool)
+        let (pool, scope, path) = (self.pool.clone(), scope.clone(), path.to_string());
+        adk_core::run_on_own_task(async move {
+            sqlx::query(
+                "DELETE FROM adk_harness_read_records WHERE app_name = $1 AND user_id = $2 \
+                 AND session_id = $3 AND agent_name = $4 AND path = $5",
+            )
+            .bind(&scope.app)
+            .bind(&scope.user)
+            .bind(&scope.session)
+            .bind(&scope.agent)
+            .bind(&path)
+            .execute(&pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            Ok(())
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        Ok(())
     }
 }
 

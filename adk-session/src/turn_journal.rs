@@ -241,109 +241,125 @@ CREATE TABLE IF NOT EXISTS adk_turn_journal (\
     #[async_trait]
     impl TurnJournal for SqliteTurnJournal {
         async fn claim(&self, key: &TurnKey) -> Result<TurnClaim> {
-            for _ in 0..CLAIM_ATTEMPTS {
-                let inserted = self
+            let (store, key) = (self.clone(), key.clone());
+            adk_core::run_on_own_task(async move {
+                for _ in 0..CLAIM_ATTEMPTS {
+                    let inserted = store
+                        .execute(
+                            sqlx::query(
+                                "INSERT INTO adk_turn_journal \
+                                 (scope, turn, input_digest, state, since, record) \
+                                 VALUES (?, ?, ?, ?, ?, NULL) \
+                                 ON CONFLICT(scope, turn) DO NOTHING",
+                            )
+                            .bind(&key.scope)
+                            .bind(&key.turn)
+                            .bind(&key.input_digest)
+                            .bind(IN_FLIGHT)
+                            .bind(store.clock.now().to_rfc3339()),
+                        )
+                        .await?;
+                    if inserted == 1 {
+                        return Ok(TurnClaim::Fresh);
+                    }
+                    if let Some(row) = store.read(&key).await? {
+                        return row.claim(&key);
+                    }
+                }
+                Err(storage_error(format!(
+                    "turn '{}' in scope '{}' was claimed and released {CLAIM_ATTEMPTS} times while \
+                     claiming it; retry the claim",
+                    key.turn, key.scope
+                )))
+            })
+            .await
+        }
+
+        async fn complete(&self, key: &TurnKey, record: TurnRecord) -> Result<()> {
+            let (store, key) = (self.clone(), key.clone());
+            adk_core::run_on_own_task(async move {
+                let record = record_json(&record)?.to_string();
+                let updated = store
                     .execute(
                         sqlx::query(
-                            "INSERT INTO adk_turn_journal \
-                             (scope, turn, input_digest, state, since, record) \
-                             VALUES (?, ?, ?, ?, ?, NULL) \
-                             ON CONFLICT(scope, turn) DO NOTHING",
+                            "UPDATE adk_turn_journal SET state = ?, since = ?, record = ? \
+                             WHERE scope = ? AND turn = ? AND input_digest = ? AND state <> ?",
+                        )
+                        .bind(COMPLETED)
+                        .bind(store.clock.now().to_rfc3339())
+                        .bind(record)
+                        .bind(&key.scope)
+                        .bind(&key.turn)
+                        .bind(&key.input_digest)
+                        .bind(COMPLETED),
+                    )
+                    .await?;
+                if updated == 1 {
+                    return Ok(());
+                }
+                match store.read(&key).await? {
+                    None => Err(not_claimed_error(&key)),
+                    Some(row) => Err(row.refusal(&key)),
+                }
+            })
+            .await
+        }
+
+        async fn mark_uncertain(&self, key: &TurnKey) -> Result<()> {
+            let (store, key) = (self.clone(), key.clone());
+            adk_core::run_on_own_task(async move {
+                let updated = store
+                    .execute(
+                        sqlx::query(
+                            "UPDATE adk_turn_journal SET state = ?, since = ? \
+                             WHERE scope = ? AND turn = ? AND input_digest = ? AND state = ?",
+                        )
+                        .bind(UNCERTAIN)
+                        .bind(store.clock.now().to_rfc3339())
+                        .bind(&key.scope)
+                        .bind(&key.turn)
+                        .bind(&key.input_digest)
+                        .bind(IN_FLIGHT),
+                    )
+                    .await?;
+                if updated == 1 {
+                    return Ok(());
+                }
+                match store.read(&key).await? {
+                    None => Err(not_claimed_error(&key)),
+                    Some(row) if row.input_digest == key.input_digest && row.state == UNCERTAIN => {
+                        Ok(())
+                    }
+                    Some(row) => Err(row.refusal(&key)),
+                }
+            })
+            .await
+        }
+
+        async fn release(&self, key: &TurnKey) -> Result<()> {
+            let (store, key) = (self.clone(), key.clone());
+            adk_core::run_on_own_task(async move {
+                let deleted = store
+                    .execute(
+                        sqlx::query(
+                            "DELETE FROM adk_turn_journal \
+                             WHERE scope = ? AND turn = ? AND input_digest = ? AND state <> ?",
                         )
                         .bind(&key.scope)
                         .bind(&key.turn)
                         .bind(&key.input_digest)
-                        .bind(IN_FLIGHT)
-                        .bind(self.clock.now().to_rfc3339()),
+                        .bind(COMPLETED),
                     )
                     .await?;
-                if inserted == 1 {
-                    return Ok(TurnClaim::Fresh);
+                if deleted == 1 {
+                    return Ok(());
                 }
-                if let Some(row) = self.read(key).await? {
-                    return row.claim(key);
+                match store.read(&key).await? {
+                    None => Ok(()),
+                    Some(row) => Err(row.refusal(&key)),
                 }
-            }
-            Err(storage_error(format!(
-                "turn '{}' in scope '{}' was claimed and released {CLAIM_ATTEMPTS} times while \
-                 claiming it; retry the claim",
-                key.turn, key.scope
-            )))
-        }
-
-        async fn complete(&self, key: &TurnKey, record: TurnRecord) -> Result<()> {
-            let record = record_json(&record)?.to_string();
-            let updated = self
-                .execute(
-                    sqlx::query(
-                        "UPDATE adk_turn_journal SET state = ?, since = ?, record = ? \
-                         WHERE scope = ? AND turn = ? AND input_digest = ? AND state <> ?",
-                    )
-                    .bind(COMPLETED)
-                    .bind(self.clock.now().to_rfc3339())
-                    .bind(record)
-                    .bind(&key.scope)
-                    .bind(&key.turn)
-                    .bind(&key.input_digest)
-                    .bind(COMPLETED),
-                )
-                .await?;
-            if updated == 1 {
-                return Ok(());
-            }
-            match self.read(key).await? {
-                None => Err(not_claimed_error(key)),
-                Some(row) => Err(row.refusal(key)),
-            }
-        }
-
-        async fn mark_uncertain(&self, key: &TurnKey) -> Result<()> {
-            let updated = self
-                .execute(
-                    sqlx::query(
-                        "UPDATE adk_turn_journal SET state = ?, since = ? \
-                         WHERE scope = ? AND turn = ? AND input_digest = ? AND state = ?",
-                    )
-                    .bind(UNCERTAIN)
-                    .bind(self.clock.now().to_rfc3339())
-                    .bind(&key.scope)
-                    .bind(&key.turn)
-                    .bind(&key.input_digest)
-                    .bind(IN_FLIGHT),
-                )
-                .await?;
-            if updated == 1 {
-                return Ok(());
-            }
-            match self.read(key).await? {
-                None => Err(not_claimed_error(key)),
-                Some(row) if row.input_digest == key.input_digest && row.state == UNCERTAIN => {
-                    Ok(())
-                }
-                Some(row) => Err(row.refusal(key)),
-            }
-        }
-
-        async fn release(&self, key: &TurnKey) -> Result<()> {
-            let deleted = self
-                .execute(
-                    sqlx::query(
-                        "DELETE FROM adk_turn_journal \
-                         WHERE scope = ? AND turn = ? AND input_digest = ? AND state <> ?",
-                    )
-                    .bind(&key.scope)
-                    .bind(&key.turn)
-                    .bind(&key.input_digest)
-                    .bind(COMPLETED),
-                )
-                .await?;
-            if deleted == 1 {
-                return Ok(());
-            }
-            match self.read(key).await? {
-                None => Ok(()),
-                Some(row) => Err(row.refusal(key)),
-            }
+            })
+            .await
         }
     }
 }
@@ -485,107 +501,123 @@ CREATE TABLE IF NOT EXISTS adk_turn_journal (\
     #[async_trait]
     impl TurnJournal for PostgresTurnJournal {
         async fn claim(&self, key: &TurnKey) -> Result<TurnClaim> {
-            for _ in 0..CLAIM_ATTEMPTS {
-                let inserted = self
+            let (store, key) = (self.clone(), key.clone());
+            adk_core::run_on_own_task(async move {
+                for _ in 0..CLAIM_ATTEMPTS {
+                    let inserted = store
+                        .execute(
+                            sqlx::query(
+                                "INSERT INTO adk_turn_journal \
+                                 (scope, turn, input_digest, state, since, record) \
+                                 VALUES ($1, $2, $3, $4, $5, NULL) \
+                                 ON CONFLICT (scope, turn) DO NOTHING",
+                            )
+                            .bind(&key.scope)
+                            .bind(&key.turn)
+                            .bind(&key.input_digest)
+                            .bind(IN_FLIGHT)
+                            .bind(store.clock.now()),
+                        )
+                        .await?;
+                    if inserted == 1 {
+                        return Ok(TurnClaim::Fresh);
+                    }
+                    if let Some(row) = store.read(&key).await? {
+                        return row.claim(&key);
+                    }
+                }
+                Err(storage_error(format!(
+                    "turn '{}' in scope '{}' was claimed and released {CLAIM_ATTEMPTS} times while \
+                     claiming it; retry the claim",
+                    key.turn, key.scope
+                )))
+            })
+            .await
+        }
+
+        async fn complete(&self, key: &TurnKey, record: TurnRecord) -> Result<()> {
+            let (store, key) = (self.clone(), key.clone());
+            adk_core::run_on_own_task(async move {
+                let updated = store
                     .execute(
                         sqlx::query(
-                            "INSERT INTO adk_turn_journal \
-                             (scope, turn, input_digest, state, since, record) \
-                             VALUES ($1, $2, $3, $4, $5, NULL) \
-                             ON CONFLICT (scope, turn) DO NOTHING",
+                            "UPDATE adk_turn_journal SET state = $1, since = $2, record = $3 \
+                             WHERE scope = $4 AND turn = $5 AND input_digest = $6 AND state <> $1",
+                        )
+                        .bind(COMPLETED)
+                        .bind(store.clock.now())
+                        .bind(record_json(&record)?)
+                        .bind(&key.scope)
+                        .bind(&key.turn)
+                        .bind(&key.input_digest),
+                    )
+                    .await?;
+                if updated == 1 {
+                    return Ok(());
+                }
+                match store.read(&key).await? {
+                    None => Err(not_claimed_error(&key)),
+                    Some(row) => Err(row.refusal(&key)),
+                }
+            })
+            .await
+        }
+
+        async fn mark_uncertain(&self, key: &TurnKey) -> Result<()> {
+            let (store, key) = (self.clone(), key.clone());
+            adk_core::run_on_own_task(async move {
+                let updated = store
+                    .execute(
+                        sqlx::query(
+                            "UPDATE adk_turn_journal SET state = $1, since = $2 \
+                             WHERE scope = $3 AND turn = $4 AND input_digest = $5 AND state = $6",
+                        )
+                        .bind(UNCERTAIN)
+                        .bind(store.clock.now())
+                        .bind(&key.scope)
+                        .bind(&key.turn)
+                        .bind(&key.input_digest)
+                        .bind(IN_FLIGHT),
+                    )
+                    .await?;
+                if updated == 1 {
+                    return Ok(());
+                }
+                match store.read(&key).await? {
+                    None => Err(not_claimed_error(&key)),
+                    Some(row) if row.input_digest == key.input_digest && row.state == UNCERTAIN => {
+                        Ok(())
+                    }
+                    Some(row) => Err(row.refusal(&key)),
+                }
+            })
+            .await
+        }
+
+        async fn release(&self, key: &TurnKey) -> Result<()> {
+            let (store, key) = (self.clone(), key.clone());
+            adk_core::run_on_own_task(async move {
+                let deleted = store
+                    .execute(
+                        sqlx::query(
+                            "DELETE FROM adk_turn_journal \
+                             WHERE scope = $1 AND turn = $2 AND input_digest = $3 AND state <> $4",
                         )
                         .bind(&key.scope)
                         .bind(&key.turn)
                         .bind(&key.input_digest)
-                        .bind(IN_FLIGHT)
-                        .bind(self.clock.now()),
+                        .bind(COMPLETED),
                     )
                     .await?;
-                if inserted == 1 {
-                    return Ok(TurnClaim::Fresh);
+                if deleted == 1 {
+                    return Ok(());
                 }
-                if let Some(row) = self.read(key).await? {
-                    return row.claim(key);
+                match store.read(&key).await? {
+                    None => Ok(()),
+                    Some(row) => Err(row.refusal(&key)),
                 }
-            }
-            Err(storage_error(format!(
-                "turn '{}' in scope '{}' was claimed and released {CLAIM_ATTEMPTS} times while \
-                 claiming it; retry the claim",
-                key.turn, key.scope
-            )))
-        }
-
-        async fn complete(&self, key: &TurnKey, record: TurnRecord) -> Result<()> {
-            let updated = self
-                .execute(
-                    sqlx::query(
-                        "UPDATE adk_turn_journal SET state = $1, since = $2, record = $3 \
-                         WHERE scope = $4 AND turn = $5 AND input_digest = $6 AND state <> $1",
-                    )
-                    .bind(COMPLETED)
-                    .bind(self.clock.now())
-                    .bind(record_json(&record)?)
-                    .bind(&key.scope)
-                    .bind(&key.turn)
-                    .bind(&key.input_digest),
-                )
-                .await?;
-            if updated == 1 {
-                return Ok(());
-            }
-            match self.read(key).await? {
-                None => Err(not_claimed_error(key)),
-                Some(row) => Err(row.refusal(key)),
-            }
-        }
-
-        async fn mark_uncertain(&self, key: &TurnKey) -> Result<()> {
-            let updated = self
-                .execute(
-                    sqlx::query(
-                        "UPDATE adk_turn_journal SET state = $1, since = $2 \
-                         WHERE scope = $3 AND turn = $4 AND input_digest = $5 AND state = $6",
-                    )
-                    .bind(UNCERTAIN)
-                    .bind(self.clock.now())
-                    .bind(&key.scope)
-                    .bind(&key.turn)
-                    .bind(&key.input_digest)
-                    .bind(IN_FLIGHT),
-                )
-                .await?;
-            if updated == 1 {
-                return Ok(());
-            }
-            match self.read(key).await? {
-                None => Err(not_claimed_error(key)),
-                Some(row) if row.input_digest == key.input_digest && row.state == UNCERTAIN => {
-                    Ok(())
-                }
-                Some(row) => Err(row.refusal(key)),
-            }
-        }
-
-        async fn release(&self, key: &TurnKey) -> Result<()> {
-            let deleted = self
-                .execute(
-                    sqlx::query(
-                        "DELETE FROM adk_turn_journal \
-                         WHERE scope = $1 AND turn = $2 AND input_digest = $3 AND state <> $4",
-                    )
-                    .bind(&key.scope)
-                    .bind(&key.turn)
-                    .bind(&key.input_digest)
-                    .bind(COMPLETED),
-                )
-                .await?;
-            if deleted == 1 {
-                return Ok(());
-            }
-            match self.read(key).await? {
-                None => Ok(()),
-                Some(row) => Err(row.refusal(key)),
-            }
+            })
+            .await
         }
     }
 }

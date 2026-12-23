@@ -840,139 +840,169 @@ impl SqliteFactStore {
 #[async_trait]
 impl FactStore for SqliteFactStore {
     async fn put(&self, fact: MemoryFact) -> Result<MemoryFact> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await.map_err(crate::fsutil::db_error)?;
-        let existing: Option<(String, String)> = sqlx::query_as(
-            "SELECT id, record FROM adk_harness_facts WHERE app_name = ? AND user_id = ? \
-             AND project IS ? AND digest = ? AND live = 1 LIMIT 1",
-        )
-        .bind(&fact.scope.app)
-        .bind(&fact.scope.user)
-        .bind(&fact.scope.project)
-        .bind(&fact.digest)
-        .fetch_optional(&mut *tx)
+        let store = self.clone();
+        adk_core::run_on_own_task(async move {
+            let mut tx =
+                store.pool.begin_with(BEGIN_WRITE).await.map_err(crate::fsutil::db_error)?;
+            let existing: Option<(String, String)> = sqlx::query_as(
+                "SELECT id, record FROM adk_harness_facts WHERE app_name = ? AND user_id = ? \
+                 AND project IS ? AND digest = ? AND live = 1 LIMIT 1",
+            )
+            .bind(&fact.scope.app)
+            .bind(&fact.scope.user)
+            .bind(&fact.scope.project)
+            .bind(&fact.digest)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            let stored = match existing {
+                Some((id, record)) => {
+                    let mut existing = store.decode_fact(&id, record)?;
+                    existing.uses = existing.uses.saturating_add(1);
+                    existing
+                }
+                None => fact,
+            };
+            store.write(&mut *tx, &stored).await?;
+            tx.commit().await.map_err(crate::fsutil::db_error)?;
+            Ok(stored)
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        let stored = match existing {
-            Some((id, record)) => {
-                let mut existing = self.decode_fact(&id, record)?;
-                existing.uses = existing.uses.saturating_add(1);
-                existing
-            }
-            None => fact,
-        };
-        self.write(&mut *tx, &stored).await?;
-        tx.commit().await.map_err(crate::fsutil::db_error)?;
-        Ok(stored)
     }
 
     async fn get(&self, id: &str) -> Result<Option<MemoryFact>> {
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT record FROM adk_harness_facts WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(crate::fsutil::db_error)?;
-        row.map(|(record,)| self.decode_fact(id, record)).transpose()
+        let (store, id) = (self.clone(), id.to_string());
+        adk_core::run_on_own_task(async move {
+            let row: Option<(String,)> =
+                sqlx::query_as("SELECT record FROM adk_harness_facts WHERE id = ?")
+                    .bind(&id)
+                    .fetch_optional(&store.pool)
+                    .await
+                    .map_err(crate::fsutil::db_error)?;
+            row.map(|(record,)| store.decode_fact(&id, record)).transpose()
+        })
+        .await
     }
 
     async fn list(&self, filter: FactFilter) -> Result<Vec<MemoryFact>> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT id, record FROM adk_harness_facts WHERE app_name = ? AND user_id = ? \
-             AND (? = 0 OR live = 1)",
-        )
-        .bind(&filter.app)
-        .bind(&filter.user)
-        .bind(filter.live_only)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(crate::fsutil::db_error)?;
-        let mut facts = Vec::with_capacity(rows.len());
-        for (id, record) in rows {
-            let fact = self.decode_fact(&id, record)?;
-            if filter.matches(&fact) {
-                facts.push(fact);
+        let store = self.clone();
+        adk_core::run_on_own_task(async move {
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT id, record FROM adk_harness_facts WHERE app_name = ? AND user_id = ? \
+                 AND (? = 0 OR live = 1)",
+            )
+            .bind(&filter.app)
+            .bind(&filter.user)
+            .bind(filter.live_only)
+            .fetch_all(&store.pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            let mut facts = Vec::with_capacity(rows.len());
+            for (id, record) in rows {
+                let fact = store.decode_fact(&id, record)?;
+                if filter.matches(&fact) {
+                    facts.push(fact);
+                }
             }
-        }
-        sort_newest_first(&mut facts);
-        Ok(facts)
+            sort_newest_first(&mut facts);
+            Ok(facts)
+        })
+        .await
     }
 
     async fn set_status(&self, id: &str, status: FactStatus, _by: &SubjectRef) -> Result<()> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await.map_err(crate::fsutil::db_error)?;
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT record FROM adk_harness_facts WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(crate::fsutil::db_error)?;
-        let mut fact = self.decode_fact(id, row.ok_or_else(|| not_found(id))?.0)?;
-        apply_status(&mut fact, status)?;
-        self.write(&mut *tx, &fact).await?;
-        tx.commit().await.map_err(crate::fsutil::db_error)
-    }
-
-    async fn put_embedding(&self, id: &str, embedding: FactEmbedding) -> Result<()> {
-        if self.get(id).await?.is_none() {
-            return Err(not_found(id));
-        }
-        let vector = serde_json::to_string(&embedding.vector)
-            .map_err(|error| crate::fsutil::serialize_error("embedding", &error))?;
-        sqlx::query(
-            "INSERT INTO adk_harness_fact_embeddings (id, vector, embedder) VALUES (?, ?, ?) \
-             ON CONFLICT (id) DO UPDATE SET vector = excluded.vector, \
-             embedder = excluded.embedder",
-        )
-        .bind(id)
-        .bind(vector)
-        .bind(&embedding.embedder)
-        .execute(&self.pool)
-        .await
-        .map_err(crate::fsutil::db_error)?;
-        Ok(())
-    }
-
-    async fn embeddings(&self, scope: &FactScope) -> Result<Vec<(String, FactEmbedding)>> {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT e.id, e.vector, e.embedder FROM adk_harness_fact_embeddings e \
-             JOIN adk_harness_facts f ON f.id = e.id \
-             WHERE f.app_name = ? AND f.user_id = ? AND f.project IS ? AND f.live = 1 \
-             ORDER BY e.id",
-        )
-        .bind(&scope.app)
-        .bind(&scope.user)
-        .bind(&scope.project)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(crate::fsutil::db_error)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(id, vector, embedder)| {
-                serde_json::from_str::<Vec<f32>>(&vector)
-                    .ok()
-                    .map(|vector| (id, FactEmbedding::new(embedder, vector)))
-            })
-            .collect())
-    }
-
-    async fn record_recall(&self, ids: &[String], at: DateTime<Utc>) -> Result<()> {
-        for id in ids {
+        let (store, id) = (self.clone(), id.to_string());
+        adk_core::run_on_own_task(async move {
             let mut tx =
-                self.pool.begin_with(BEGIN_WRITE).await.map_err(crate::fsutil::db_error)?;
+                store.pool.begin_with(BEGIN_WRITE).await.map_err(crate::fsutil::db_error)?;
             let row: Option<(String,)> =
                 sqlx::query_as("SELECT record FROM adk_harness_facts WHERE id = ?")
-                    .bind(id)
+                    .bind(&id)
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(crate::fsutil::db_error)?;
-            if let Some((record,)) = row {
-                let mut fact = self.decode_fact(id, record)?;
-                fact.last_recalled = Some(at);
-                fact.uses = fact.uses.saturating_add(1);
-                self.write(&mut *tx, &fact).await?;
+            let mut fact = store.decode_fact(&id, row.ok_or_else(|| not_found(&id))?.0)?;
+            apply_status(&mut fact, status)?;
+            store.write(&mut *tx, &fact).await?;
+            tx.commit().await.map_err(crate::fsutil::db_error)
+        })
+        .await
+    }
+
+    async fn put_embedding(&self, id: &str, embedding: FactEmbedding) -> Result<()> {
+        let (store, id) = (self.clone(), id.to_string());
+        adk_core::run_on_own_task(async move {
+            if store.get(&id).await?.is_none() {
+                return Err(not_found(&id));
             }
-            tx.commit().await.map_err(crate::fsutil::db_error)?;
-        }
-        Ok(())
+            let vector = serde_json::to_string(&embedding.vector)
+                .map_err(|error| crate::fsutil::serialize_error("embedding", &error))?;
+            sqlx::query(
+                "INSERT INTO adk_harness_fact_embeddings (id, vector, embedder) VALUES (?, ?, ?) \
+                 ON CONFLICT (id) DO UPDATE SET vector = excluded.vector, \
+                 embedder = excluded.embedder",
+            )
+            .bind(&id)
+            .bind(vector)
+            .bind(&embedding.embedder)
+            .execute(&store.pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn embeddings(&self, scope: &FactScope) -> Result<Vec<(String, FactEmbedding)>> {
+        let (pool, scope) = (self.pool.clone(), scope.clone());
+        adk_core::run_on_own_task(async move {
+            let rows: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT e.id, e.vector, e.embedder FROM adk_harness_fact_embeddings e \
+                 JOIN adk_harness_facts f ON f.id = e.id \
+                 WHERE f.app_name = ? AND f.user_id = ? AND f.project IS ? AND f.live = 1 \
+                 ORDER BY e.id",
+            )
+            .bind(&scope.app)
+            .bind(&scope.user)
+            .bind(&scope.project)
+            .fetch_all(&pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|(id, vector, embedder)| {
+                    serde_json::from_str::<Vec<f32>>(&vector)
+                        .ok()
+                        .map(|vector| (id, FactEmbedding::new(embedder, vector)))
+                })
+                .collect())
+        })
+        .await
+    }
+
+    async fn record_recall(&self, ids: &[String], at: DateTime<Utc>) -> Result<()> {
+        let (store, ids) = (self.clone(), ids.to_vec());
+        adk_core::run_on_own_task(async move {
+            for id in &ids {
+                let mut tx =
+                    store.pool.begin_with(BEGIN_WRITE).await.map_err(crate::fsutil::db_error)?;
+                let row: Option<(String,)> =
+                    sqlx::query_as("SELECT record FROM adk_harness_facts WHERE id = ?")
+                        .bind(id)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(crate::fsutil::db_error)?;
+                if let Some((record,)) = row {
+                    let mut fact = store.decode_fact(id, record)?;
+                    fact.last_recalled = Some(at);
+                    fact.uses = fact.uses.saturating_add(1);
+                    store.write(&mut *tx, &fact).await?;
+                }
+                tx.commit().await.map_err(crate::fsutil::db_error)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn distilled_sessions(
@@ -1067,17 +1097,22 @@ impl FactStore for SqliteFactStore {
     }
 
     async fn restore_assumed(&self, id: &str, _by: &SubjectRef) -> Result<()> {
-        let mut tx = self.pool.begin_with(BEGIN_WRITE).await.map_err(crate::fsutil::db_error)?;
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT record FROM adk_harness_facts WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(crate::fsutil::db_error)?;
-        let mut fact = self.decode_fact(id, row.ok_or_else(|| not_found(id))?.0)?;
-        apply_restore(&mut fact)?;
-        self.write(&mut *tx, &fact).await?;
-        tx.commit().await.map_err(crate::fsutil::db_error)
+        let (store, id) = (self.clone(), id.to_string());
+        adk_core::run_on_own_task(async move {
+            let mut tx =
+                store.pool.begin_with(BEGIN_WRITE).await.map_err(crate::fsutil::db_error)?;
+            let row: Option<(String,)> =
+                sqlx::query_as("SELECT record FROM adk_harness_facts WHERE id = ?")
+                    .bind(&id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(crate::fsutil::db_error)?;
+            let mut fact = store.decode_fact(&id, row.ok_or_else(|| not_found(&id))?.0)?;
+            apply_restore(&mut fact)?;
+            store.write(&mut *tx, &fact).await?;
+            tx.commit().await.map_err(crate::fsutil::db_error)
+        })
+        .await
     }
 }
 
@@ -1233,13 +1268,17 @@ impl PostgresFactStore {
     async fn update(
         &self,
         id: &str,
-        change: impl FnOnce(&mut MemoryFact) -> Result<()>,
+        change: impl FnOnce(&mut MemoryFact) -> Result<()> + Send + 'static,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(crate::fsutil::db_error)?;
-        let mut fact = Self::locked(&mut tx, id).await?.ok_or_else(|| not_found(id))?;
-        change(&mut fact)?;
-        Self::write(&mut *tx, &fact).await?;
-        tx.commit().await.map_err(crate::fsutil::db_error)
+        let (pool, id) = (self.pool.clone(), id.to_string());
+        adk_core::run_on_own_task(async move {
+            let mut tx = pool.begin().await.map_err(crate::fsutil::db_error)?;
+            let mut fact = Self::locked(&mut tx, &id).await?.ok_or_else(|| not_found(&id))?;
+            change(&mut fact)?;
+            Self::write(&mut *tx, &fact).await?;
+            tx.commit().await.map_err(crate::fsutil::db_error)
+        })
+        .await
     }
 }
 
@@ -1247,130 +1286,150 @@ impl PostgresFactStore {
 #[async_trait]
 impl FactStore for PostgresFactStore {
     async fn put(&self, fact: MemoryFact) -> Result<MemoryFact> {
-        let mut tx = self.pool.begin().await.map_err(crate::fsutil::db_error)?;
-        // Two replicas storing the same fact at once keep one: the lock orders them, and the
-        // second finds the first's row.
-        let key = format!(
-            "{}\u{1f}{}\u{1f}{}\u{1f}{}",
-            fact.scope.app,
-            fact.scope.user,
-            fact.scope.project.as_deref().unwrap_or("\u{1f}"),
-            fact.digest
-        );
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(key)
-            .execute(&mut *tx)
+        let pool = self.pool.clone();
+        adk_core::run_on_own_task(async move {
+            let mut tx = pool.begin().await.map_err(crate::fsutil::db_error)?;
+            // Two replicas storing the same fact at once keep one: the lock orders them, and the
+            // second finds the first's row.
+            let key = format!(
+                "{}\u{1f}{}\u{1f}{}\u{1f}{}",
+                fact.scope.app,
+                fact.scope.user,
+                fact.scope.project.as_deref().unwrap_or("\u{1f}"),
+                fact.digest
+            );
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(key)
+                .execute(&mut *tx)
+                .await
+                .map_err(crate::fsutil::db_error)?;
+            let existing: Option<(String,)> = sqlx::query_as(
+                "SELECT record FROM adk_harness_facts WHERE app_name = $1 AND user_id = $2 \
+                 AND project IS NOT DISTINCT FROM $3 AND digest = $4 AND live LIMIT 1 FOR UPDATE",
+            )
+            .bind(&fact.scope.app)
+            .bind(&fact.scope.user)
+            .bind(&fact.scope.project)
+            .bind(&fact.digest)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(crate::fsutil::db_error)?;
-        let existing: Option<(String,)> = sqlx::query_as(
-            "SELECT record FROM adk_harness_facts WHERE app_name = $1 AND user_id = $2 \
-             AND project IS NOT DISTINCT FROM $3 AND digest = $4 AND live LIMIT 1 FOR UPDATE",
-        )
-        .bind(&fact.scope.app)
-        .bind(&fact.scope.user)
-        .bind(&fact.scope.project)
-        .bind(&fact.digest)
-        .fetch_optional(&mut *tx)
+            let stored = match existing {
+                Some((record,)) => {
+                    let mut existing = Self::decode_fact(&record)?;
+                    existing.uses = existing.uses.saturating_add(1);
+                    existing
+                }
+                None => fact,
+            };
+            Self::write(&mut *tx, &stored).await?;
+            tx.commit().await.map_err(crate::fsutil::db_error)?;
+            Ok(stored)
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        let stored = match existing {
-            Some((record,)) => {
-                let mut existing = Self::decode_fact(&record)?;
-                existing.uses = existing.uses.saturating_add(1);
-                existing
-            }
-            None => fact,
-        };
-        Self::write(&mut *tx, &stored).await?;
-        tx.commit().await.map_err(crate::fsutil::db_error)?;
-        Ok(stored)
     }
 
     async fn get(&self, id: &str) -> Result<Option<MemoryFact>> {
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT record FROM adk_harness_facts WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(crate::fsutil::db_error)?;
-        row.map(|(record,)| Self::decode_fact(&record)).transpose()
+        let (pool, id) = (self.pool.clone(), id.to_string());
+        adk_core::run_on_own_task(async move {
+            let row: Option<(String,)> =
+                sqlx::query_as("SELECT record FROM adk_harness_facts WHERE id = $1")
+                    .bind(&id)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(crate::fsutil::db_error)?;
+            row.map(|(record,)| Self::decode_fact(&record)).transpose()
+        })
+        .await
     }
 
     async fn list(&self, filter: FactFilter) -> Result<Vec<MemoryFact>> {
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT record FROM adk_harness_facts WHERE app_name = $1 AND user_id = $2 \
-             AND (NOT $3 OR live)",
-        )
-        .bind(&filter.app)
-        .bind(&filter.user)
-        .bind(filter.live_only)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(crate::fsutil::db_error)?;
-        let mut facts = Vec::with_capacity(rows.len());
-        for (record,) in rows {
-            let fact = Self::decode_fact(&record)?;
-            if filter.matches(&fact) {
-                facts.push(fact);
+        let pool = self.pool.clone();
+        adk_core::run_on_own_task(async move {
+            let rows: Vec<(String,)> = sqlx::query_as(
+                "SELECT record FROM adk_harness_facts WHERE app_name = $1 AND user_id = $2 \
+                 AND (NOT $3 OR live)",
+            )
+            .bind(&filter.app)
+            .bind(&filter.user)
+            .bind(filter.live_only)
+            .fetch_all(&pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            let mut facts = Vec::with_capacity(rows.len());
+            for (record,) in rows {
+                let fact = Self::decode_fact(&record)?;
+                if filter.matches(&fact) {
+                    facts.push(fact);
+                }
             }
-        }
-        sort_newest_first(&mut facts);
-        Ok(facts)
+            sort_newest_first(&mut facts);
+            Ok(facts)
+        })
+        .await
     }
 
     async fn set_status(&self, id: &str, status: FactStatus, _by: &SubjectRef) -> Result<()> {
-        self.update(id, |fact| apply_status(fact, status)).await
+        self.update(id, move |fact| apply_status(fact, status)).await
     }
 
     async fn put_embedding(&self, id: &str, embedding: FactEmbedding) -> Result<()> {
         let vector = serde_json::to_string(&embedding.vector)
             .map_err(|error| crate::fsutil::serialize_error("embedding", &error))?;
-        let mut tx = self.pool.begin().await.map_err(crate::fsutil::db_error)?;
-        // The fact's row lock keeps its vector from outliving a concurrent removal.
-        if Self::locked(&mut tx, id).await?.is_none() {
-            return Err(not_found(id));
-        }
-        sqlx::query(
-            "INSERT INTO adk_harness_fact_embeddings (id, vector, embedder) VALUES ($1, $2, $3) \
-             ON CONFLICT (id) DO UPDATE SET vector = excluded.vector, \
-             embedder = excluded.embedder",
-        )
-        .bind(id)
-        .bind(vector)
-        .bind(&embedding.embedder)
-        .execute(&mut *tx)
+        let (pool, id) = (self.pool.clone(), id.to_string());
+        adk_core::run_on_own_task(async move {
+            let mut tx = pool.begin().await.map_err(crate::fsutil::db_error)?;
+            // The fact's row lock keeps its vector from outliving a concurrent removal.
+            if Self::locked(&mut tx, &id).await?.is_none() {
+                return Err(not_found(&id));
+            }
+            sqlx::query(
+                "INSERT INTO adk_harness_fact_embeddings (id, vector, embedder) VALUES ($1, $2, $3) \
+                 ON CONFLICT (id) DO UPDATE SET vector = excluded.vector, \
+                 embedder = excluded.embedder",
+            )
+            .bind(&id)
+            .bind(vector)
+            .bind(&embedding.embedder)
+            .execute(&mut *tx)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            tx.commit().await.map_err(crate::fsutil::db_error)
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        tx.commit().await.map_err(crate::fsutil::db_error)
     }
 
     async fn embeddings(&self, scope: &FactScope) -> Result<Vec<(String, FactEmbedding)>> {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT e.id, e.vector, e.embedder FROM adk_harness_fact_embeddings e \
-             JOIN adk_harness_facts f ON f.id = e.id \
-             WHERE f.app_name = $1 AND f.user_id = $2 AND f.project IS NOT DISTINCT FROM $3 \
-             AND f.live ORDER BY e.id",
-        )
-        .bind(&scope.app)
-        .bind(&scope.user)
-        .bind(&scope.project)
-        .fetch_all(&self.pool)
+        let (pool, scope) = (self.pool.clone(), scope.clone());
+        adk_core::run_on_own_task(async move {
+            let rows: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT e.id, e.vector, e.embedder FROM adk_harness_fact_embeddings e \
+                 JOIN adk_harness_facts f ON f.id = e.id \
+                 WHERE f.app_name = $1 AND f.user_id = $2 AND f.project IS NOT DISTINCT FROM $3 \
+                 AND f.live ORDER BY e.id",
+            )
+            .bind(&scope.app)
+            .bind(&scope.user)
+            .bind(&scope.project)
+            .fetch_all(&pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|(id, vector, embedder)| {
+                    serde_json::from_str::<Vec<f32>>(&vector)
+                        .ok()
+                        .map(|vector| (id, FactEmbedding::new(embedder, vector)))
+                })
+                .collect())
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(id, vector, embedder)| {
-                serde_json::from_str::<Vec<f32>>(&vector)
-                    .ok()
-                    .map(|vector| (id, FactEmbedding::new(embedder, vector)))
-            })
-            .collect())
     }
 
     async fn record_recall(&self, ids: &[String], at: DateTime<Utc>) -> Result<()> {
         for id in ids {
             let recalled = self
-                .update(id, |fact| {
+                .update(id, move |fact| {
                     fact.last_recalled = Some(at);
                     fact.uses = fact.uses.saturating_add(1);
                     Ok(())

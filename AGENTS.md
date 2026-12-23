@@ -603,6 +603,8 @@ DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
   they disagree or a publishable crate is missing from the table.
 - An example names no model `adk-model/src/catalog.rs` lists as retired;
   `scripts/check-retired-models.sh` (in `doc-gates`) fails on one, outside a scripted-server line.
+- `docs/design/roadmap-4.0.md` tracks the work from 3.1 to 4.0. A pull request that starts, finishes or changes
+  a tracked item updates its row in the same pull request; an unfixed security defect gets no row until its fix.
 - Keep `AGENTS.md` under 60 KB — agent harnesses truncate larger instruction files. Detail about a
   crate belongs in its README, and about a feature in `adk-rust/Cargo.toml`.
 - Add a changelog fragment under `changelog.d/` for user-facing changes (`<section>.<slug>.md`,

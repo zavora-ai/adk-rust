@@ -40,4 +40,5 @@ Without devenv, run the `cargo` command in parentheses.
 
 - [ ] Changelog fragment added under `changelog.d/` for user-facing changes (see `changelog.d/README.md`)
 - [ ] README updated if crate capabilities changed
+- [ ] `docs/design/roadmap-4.0.md` row updated if this starts, finishes or changes a tracked item
 - [ ] Examples added or updated for new features

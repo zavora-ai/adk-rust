@@ -322,6 +322,31 @@ impl std::fmt::Debug for RunnerInvocation {
     }
 }
 
+/// Saves an agent's event to the session.
+///
+/// The event of a steering message is saved, and the message's receipt resolved, on a task of its
+/// own, so that a run dropped during the save does not return a message the session holds.
+async fn save_event(
+    session_service: &Arc<dyn SessionService>,
+    identity: &adk_core::AdkIdentity,
+    event: &Event,
+    steering_inbox: &adk_core::SteeringInbox,
+    steer_id: Option<&str>,
+) -> Result<()> {
+    let request =
+        adk_session::AppendEventRequest { identity: identity.clone(), event: event.clone() };
+    let Some(steer) = steer_id.and_then(|steer_id| steering_inbox.saving(steer_id)) else {
+        return session_service.append_event_for_identity(request).await;
+    };
+    let (session_service, event_id) = (Arc::clone(session_service), event.id.clone());
+    adk_core::run_on_own_task(async move {
+        let saved = session_service.append_event_for_identity(request).await;
+        steer.resolve(saved.is_ok(), event_id);
+        saved
+    })
+    .await
+}
+
 impl Drop for ActiveRunCleanup {
     fn drop(&mut self) {
         let mut runs = self.active_runs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1881,20 +1906,17 @@ impl Runner {
                         // constraint. The final chunk (partial=false) carries the
                         // complete accumulated content.
                         if !event.llm_response.partial
-                            && let Err(e) = session_service
-                                .append_event_for_identity(adk_session::AppendEventRequest {
-                                    identity: identity.clone(),
-                                    event: event.clone(),
-                                })
-                                .await {
+                            && let Err(e) = save_event(
+                                &session_service,
+                                &identity,
+                                &event,
+                                &steering_inbox,
+                                steer_id.as_deref(),
+                            )
+                            .await {
                                 yield Err(e);
                                 return;
                             }
-                        if let Some(steer_id) = &steer_id
-                            && !event.llm_response.partial
-                        {
-                            steering_inbox.delivered(steer_id, &event.id);
-                        }
                         yield Ok(event);
                         if let Err(exceeded) = budget_check {
                             yield Err(exceeded.into());
@@ -2157,20 +2179,17 @@ impl Runner {
                             transfer_ctx.mutable_session().append_event(event.clone());
 
                             if !event.llm_response.partial
-                                && let Err(e) = session_service
-                                    .append_event_for_identity(adk_session::AppendEventRequest {
-                                        identity: identity.clone(),
-                                        event: event.clone(),
-                                    })
-                                    .await {
+                                && let Err(e) = save_event(
+                                    &session_service,
+                                    &identity,
+                                    &event,
+                                    &steering_inbox,
+                                    steer_id.as_deref(),
+                                )
+                                .await {
                                     yield Err(e);
                                     return;
                                 }
-                            if let Some(steer_id) = &steer_id
-                                && !event.llm_response.partial
-                            {
-                                steering_inbox.delivered(steer_id, &event.id);
-                            }
                             yield Ok(event);
                             if let Err(exceeded) = budget_check {
                                 yield Err(exceeded.into());

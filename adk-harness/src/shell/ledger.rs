@@ -335,25 +335,30 @@ impl ShellLedger for SqliteShellLedger {
         session: &str,
         entry: ShellLedgerEntry,
     ) -> Result<()> {
-        let text = serde_json::to_string(&entry)
-            .map_err(|error| crate::fsutil::serialize_error("shell ledger entry", &error))?;
-        let text = self.encode(&[app, user, session, &entry.function_call_id], text)?;
-        sqlx::query(
-            "INSERT INTO adk_harness_shell_ledger \
-             (app_name, user_id, session_id, function_call_id, entry, retried_by) VALUES (?, ?, ?, ?, ?, ?) \
-             ON CONFLICT (app_name, user_id, session_id, function_call_id) \
-             DO UPDATE SET entry = excluded.entry",
-        )
-        .bind(app)
-        .bind(user)
-        .bind(session)
-        .bind(&entry.function_call_id)
-        .bind(text)
-        .bind(entry.retried_by.as_deref())
-        .execute(&self.pool)
+        let (store, app, user, session) =
+            (self.clone(), app.to_string(), user.to_string(), session.to_string());
+        adk_core::run_on_own_task(async move {
+            let text = serde_json::to_string(&entry)
+                .map_err(|error| crate::fsutil::serialize_error("shell ledger entry", &error))?;
+            let text = store.encode(&[&app, &user, &session, &entry.function_call_id], text)?;
+            sqlx::query(
+                "INSERT INTO adk_harness_shell_ledger \
+                 (app_name, user_id, session_id, function_call_id, entry, retried_by) VALUES (?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (app_name, user_id, session_id, function_call_id) \
+                 DO UPDATE SET entry = excluded.entry",
+            )
+            .bind(&app)
+            .bind(&user)
+            .bind(&session)
+            .bind(&entry.function_call_id)
+            .bind(text)
+            .bind(entry.retried_by.as_deref())
+            .execute(&store.pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            Ok(())
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        Ok(())
     }
 
     async fn get(
@@ -363,25 +368,35 @@ impl ShellLedger for SqliteShellLedger {
         session: &str,
         function_call_id: &str,
     ) -> Result<Option<ShellLedgerEntry>> {
-        let row: Option<(String, Option<String>)> = sqlx::query_as(
-            "SELECT entry, retried_by FROM adk_harness_shell_ledger \
-             WHERE app_name = ? AND user_id = ? AND session_id = ? AND function_call_id = ?",
-        )
-        .bind(app)
-        .bind(user)
-        .bind(session)
-        .bind(function_call_id)
-        .fetch_optional(&self.pool)
+        let (store, app, user, session, function_call_id) = (
+            self.clone(),
+            app.to_string(),
+            user.to_string(),
+            session.to_string(),
+            function_call_id.to_string(),
+        );
+        adk_core::run_on_own_task(async move {
+            let row: Option<(String, Option<String>)> = sqlx::query_as(
+                "SELECT entry, retried_by FROM adk_harness_shell_ledger \
+                 WHERE app_name = ? AND user_id = ? AND session_id = ? AND function_call_id = ?",
+            )
+            .bind(&app)
+            .bind(&user)
+            .bind(&session)
+            .bind(&function_call_id)
+            .fetch_optional(&store.pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            let Some((text, retried_by)) = row else {
+                return Ok(None);
+            };
+            let text = store.decode(&[&app, &user, &session, &function_call_id], text)?;
+            Ok(serde_json::from_str::<ShellLedgerEntry>(&text).ok().map(|mut entry| {
+                entry.retried_by = retried_by;
+                entry
+            }))
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        let Some((text, retried_by)) = row else {
-            return Ok(None);
-        };
-        let text = self.decode(&[app, user, session, function_call_id], text)?;
-        Ok(serde_json::from_str::<ShellLedgerEntry>(&text).ok().map(|mut entry| {
-            entry.retried_by = retried_by;
-            entry
-        }))
     }
 
     async fn mark_retried(
@@ -392,19 +407,30 @@ impl ShellLedger for SqliteShellLedger {
         function_call_id: &str,
         by: &str,
     ) -> Result<bool> {
-        let result = sqlx::query(
-            "UPDATE adk_harness_shell_ledger SET retried_by = ? \
-             WHERE app_name = ? AND user_id = ? AND session_id = ? AND function_call_id = ? \
-             AND retried_by IS NULL",
-        )
-        .bind(by)
-        .bind(app)
-        .bind(user)
-        .bind(session)
-        .bind(function_call_id)
-        .execute(&self.pool)
+        let (pool, app, user, session, function_call_id, by) = (
+            self.pool.clone(),
+            app.to_string(),
+            user.to_string(),
+            session.to_string(),
+            function_call_id.to_string(),
+            by.to_string(),
+        );
+        adk_core::run_on_own_task(async move {
+            let result = sqlx::query(
+                "UPDATE adk_harness_shell_ledger SET retried_by = ? \
+                 WHERE app_name = ? AND user_id = ? AND session_id = ? AND function_call_id = ? \
+                 AND retried_by IS NULL",
+            )
+            .bind(&by)
+            .bind(&app)
+            .bind(&user)
+            .bind(&session)
+            .bind(&function_call_id)
+            .execute(&pool)
+            .await
+            .map_err(crate::fsutil::db_error)?;
+            Ok(result.rows_affected() == 1)
+        })
         .await
-        .map_err(crate::fsutil::db_error)?;
-        Ok(result.rows_affected() == 1)
     }
 }

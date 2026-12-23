@@ -19,10 +19,25 @@ use crate::service::*;
 use adk_core::Result;
 use async_trait::async_trait;
 use chrono::Utc;
-use sqlx::{PgPool, Row};
+use sqlx::postgres::{PgArguments, PgRow};
+use sqlx::query::Query;
+use sqlx::{PgPool, Postgres, Row};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::instrument;
+
+/// Reads the rows of a query while nobody polls its caller, so the connection goes back to the
+/// pool. The query embedding is not part of it: it needs the caller's task-local spend scope.
+trait FetchOnOwnTask {
+    async fn fetch_all_on_own_task(self, pool: &PgPool) -> sqlx::Result<Vec<PgRow>>;
+}
+
+impl FetchOnOwnTask for Query<'static, Postgres, PgArguments> {
+    async fn fetch_all_on_own_task(self, pool: &PgPool) -> sqlx::Result<Vec<PgRow>> {
+        let pool = pool.clone();
+        adk_core::run_on_own_task(async move { self.fetch_all(&pool).await }).await
+    }
+}
 
 /// Maximum dimensions for a direct `vector` index in pgvector.
 /// Beyond this, we use `halfvec` expression indexing.
@@ -283,40 +298,51 @@ impl PostgresMemoryService {
             None => vec![None; entries.len()],
         }
         .into_iter();
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| adk_core::AdkError::memory(format!("insert failed: {e}")))?;
-        for (entry, text) in entries.into_iter().zip(&texts) {
-            let entry = crate::expiry::stamp(entry, self.default_ttl, now);
-            let content_json = serde_json::to_value(&entry.content)
-                .map_err(|e| adk_core::AdkError::memory(format!("serialization failed: {e}")))?;
-            sqlx::query(
-                r#"
-                INSERT INTO memory_entries
-                    (app_name, user_id, session_id, content, author, timestamp, embedding,
-                     search_text, project_id, memory_id, expires_at)
-                VALUES
-                    ($1, $2, $3, $4, $5, $6, $7, to_tsvector('simple', $8), $9, $10, $11)
-                "#,
-            )
-            .bind(app_name)
-            .bind(user_id)
-            .bind(session_id)
-            .bind(&content_json)
-            .bind(&entry.author)
-            .bind(entry.timestamp)
-            .bind(embeddings.next().flatten())
-            .bind(text)
-            .bind(project_id)
-            .bind(&entry.id)
-            .bind(entry.expires_at)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| adk_core::AdkError::memory(format!("insert failed: {e}")))?;
-        }
-        tx.commit().await.map_err(|e| adk_core::AdkError::memory(format!("insert failed: {e}")))
+        let (pool, app_name, user_id, session_id, project_id, default_ttl) = (
+            self.pool.clone(),
+            app_name.to_string(),
+            user_id.to_string(),
+            session_id.to_string(),
+            project_id.map(str::to_string),
+            self.default_ttl,
+        );
+        adk_core::run_on_own_task(async move {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| adk_core::AdkError::memory(format!("insert failed: {e}")))?;
+            for (entry, text) in entries.into_iter().zip(&texts) {
+                let entry = crate::expiry::stamp(entry, default_ttl, now);
+                let content_json = serde_json::to_value(&entry.content).map_err(|e| {
+                    adk_core::AdkError::memory(format!("serialization failed: {e}"))
+                })?;
+                sqlx::query(
+                    r#"
+                    INSERT INTO memory_entries
+                        (app_name, user_id, session_id, content, author, timestamp, embedding,
+                         search_text, project_id, memory_id, expires_at)
+                    VALUES
+                        ($1, $2, $3, $4, $5, $6, $7, to_tsvector('simple', $8), $9, $10, $11)
+                    "#,
+                )
+                .bind(&app_name)
+                .bind(&user_id)
+                .bind(&session_id)
+                .bind(&content_json)
+                .bind(&entry.author)
+                .bind(entry.timestamp)
+                .bind(embeddings.next().flatten())
+                .bind(text)
+                .bind(&project_id)
+                .bind(&entry.id)
+                .bind(entry.expires_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| adk_core::AdkError::memory(format!("insert failed: {e}")))?;
+            }
+            tx.commit().await.map_err(|e| adk_core::AdkError::memory(format!("insert failed: {e}")))
+        })
+        .await
     }
 
     /// The registry table used to track applied migration versions.
@@ -586,7 +612,7 @@ impl MemoryService for PostgresMemoryService {
                             .bind(&query_vec)
                             .bind(limit)
                             .bind(now)
-                            .fetch_all(&self.pool)
+                            .fetch_all_on_own_task(&self.pool)
                             .await
                             .map_err(|e| {
                                 adk_core::AdkError::memory(format!("search failed: {e}"))
@@ -613,7 +639,7 @@ impl MemoryService for PostgresMemoryService {
                             .bind(limit)
                             .bind(pid)
                             .bind(now)
-                            .fetch_all(&self.pool)
+                            .fetch_all_on_own_task(&self.pool)
                             .await
                             .map_err(|e| {
                                 adk_core::AdkError::memory(format!("search failed: {e}"))
@@ -638,7 +664,7 @@ impl MemoryService for PostgresMemoryService {
                     .bind(&query_vec)
                     .bind(limit)
                     .bind(now)
-                    .fetch_all(&self.pool)
+                    .fetch_all_on_own_task(&self.pool)
                     .await
                     .map_err(|e| adk_core::AdkError::memory(format!("search failed: {e}")))?,
                     Some(pid) => sqlx::query(
@@ -658,7 +684,7 @@ impl MemoryService for PostgresMemoryService {
                     .bind(limit)
                     .bind(pid)
                     .bind(now)
-                    .fetch_all(&self.pool)
+                    .fetch_all_on_own_task(&self.pool)
                     .await
                     .map_err(|e| adk_core::AdkError::memory(format!("search failed: {e}")))?,
                 }
@@ -717,7 +743,7 @@ impl MemoryService for PostgresMemoryService {
             .bind(&req.project_id)
             .bind(now)
             .bind(limit)
-            .fetch_all(&self.pool)
+            .fetch_all_on_own_task(&self.pool)
             .await
             .map_err(|e| adk_core::AdkError::memory(format!("search failed: {e}")))?
         };
@@ -764,40 +790,44 @@ impl MemoryService for PostgresMemoryService {
         user_id: &str,
         limit: usize,
     ) -> Result<Vec<MemoryEntry>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT memory_id, content, author, timestamp, expires_at
-            FROM memory_entries
-            WHERE app_name = $1 AND user_id = $2
-              AND (expires_at IS NULL OR expires_at > $4)
-            ORDER BY timestamp DESC
-            LIMIT $3
-            "#,
-        )
-        .bind(app_name)
-        .bind(user_id)
-        .bind(limit as i64)
-        .bind(Utc::now())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| adk_core::AdkError::memory(format!("list_recent failed: {e}")))?;
+        let (pool, app_name, user_id) =
+            (self.pool.clone(), app_name.to_string(), user_id.to_string());
+        adk_core::run_on_own_task(async move {
+            let rows = sqlx::query(
+                r#"
+                SELECT memory_id, content, author, timestamp, expires_at
+                FROM memory_entries
+                WHERE app_name = $1 AND user_id = $2
+                  AND (expires_at IS NULL OR expires_at > $4)
+                ORDER BY timestamp DESC
+                LIMIT $3
+                "#,
+            )
+            .bind(&app_name)
+            .bind(&user_id)
+            .bind(limit as i64)
+            .bind(Utc::now())
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| adk_core::AdkError::memory(format!("list_recent failed: {e}")))?;
 
-        Ok(rows
-            .into_iter()
-            .map(|row| {
-                let content_json: serde_json::Value = row.get("content");
-                let content: adk_core::Content = serde_json::from_value(content_json)
-                    .unwrap_or_else(|_| adk_core::Content {
-                        role: "user".to_string(),
-                        parts: vec![],
-                    });
-                let mut entry = MemoryEntry::new(content, row.get::<String, _>("author"))
-                    .with_timestamp(row.get("timestamp"));
-                entry.id = row.get("memory_id");
-                entry.expires_at = row.get("expires_at");
-                entry
-            })
-            .collect())
+            Ok(rows
+                .into_iter()
+                .map(|row| {
+                    let content_json: serde_json::Value = row.get("content");
+                    let content: adk_core::Content =
+                        serde_json::from_value(content_json).unwrap_or_else(|_| {
+                            adk_core::Content { role: "user".to_string(), parts: vec![] }
+                        });
+                    let mut entry = MemoryEntry::new(content, row.get::<String, _>("author"))
+                        .with_timestamp(row.get("timestamp"));
+                    entry.id = row.get("memory_id");
+                    entry.expires_at = row.get("expires_at");
+                    entry
+                })
+                .collect())
+        })
+        .await
     }
 
     #[instrument(skip_all, fields(app_name = %app_name, user_id = %user_id))]
@@ -859,21 +889,26 @@ impl MemoryService for PostgresMemoryService {
 
     #[instrument(skip_all, fields(app_name = %app_name, user_id = %user_id, query = %query))]
     async fn delete_entries(&self, app_name: &str, user_id: &str, query: &str) -> Result<u64> {
-        let result = sqlx::query(
-            r#"
-            DELETE FROM memory_entries
-            WHERE app_name = $1 AND user_id = $2
-              AND search_text @@ plainto_tsquery('simple', $3)
-              AND project_id IS NULL
-            "#,
-        )
-        .bind(app_name)
-        .bind(user_id)
-        .bind(query)
-        .execute(&self.pool)
+        let (pool, app_name, user_id, query) =
+            (self.pool.clone(), app_name.to_string(), user_id.to_string(), query.to_string());
+        adk_core::run_on_own_task(async move {
+            let result = sqlx::query(
+                r#"
+                DELETE FROM memory_entries
+                WHERE app_name = $1 AND user_id = $2
+                  AND search_text @@ plainto_tsquery('simple', $3)
+                  AND project_id IS NULL
+                "#,
+            )
+            .bind(&app_name)
+            .bind(&user_id)
+            .bind(&query)
+            .execute(&pool)
+            .await
+            .map_err(|e| adk_core::AdkError::memory(format!("delete_entries failed: {e}")))?;
+            Ok(result.rows_affected())
+        })
         .await
-        .map_err(|e| adk_core::AdkError::memory(format!("delete_entries failed: {e}")))?;
-        Ok(result.rows_affected())
     }
 
     fn supports_project_scoping(&self) -> bool {
@@ -964,16 +999,21 @@ impl MemoryService for PostgresMemoryService {
 
     #[instrument(skip_all, fields(app_name = %app_name, user_id = %user_id))]
     async fn delete_memory(&self, app_name: &str, user_id: &str, memory_id: &str) -> Result<u64> {
-        let result = sqlx::query(
-            "DELETE FROM memory_entries WHERE app_name = $1 AND user_id = $2 AND memory_id = $3",
-        )
-        .bind(app_name)
-        .bind(user_id)
-        .bind(memory_id)
-        .execute(&self.pool)
+        let (pool, app_name, user_id, memory_id) =
+            (self.pool.clone(), app_name.to_string(), user_id.to_string(), memory_id.to_string());
+        adk_core::run_on_own_task(async move {
+            let result = sqlx::query(
+                "DELETE FROM memory_entries WHERE app_name = $1 AND user_id = $2 AND memory_id = $3",
+            )
+            .bind(&app_name)
+            .bind(&user_id)
+            .bind(&memory_id)
+            .execute(&pool)
+            .await
+            .map_err(|e| adk_core::AdkError::memory(format!("delete_memory failed: {e}")))?;
+            Ok(result.rows_affected())
+        })
         .await
-        .map_err(|e| adk_core::AdkError::memory(format!("delete_memory failed: {e}")))?;
-        Ok(result.rows_affected())
     }
 
     #[instrument(skip_all)]

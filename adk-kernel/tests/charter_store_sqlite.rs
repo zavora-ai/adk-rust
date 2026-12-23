@@ -220,6 +220,24 @@ mod sqlite {
         assert_eq!(count(&pool, "adk_kernel_charters").await, 0);
     }
 
+    #[tokio::test]
+    async fn writes_hold_nobody_up() {
+        let database = FileDatabase::new(Journal::HarnessDb);
+        let options = SqliteConnectOptions::from_str(&database.url()).expect("valid URL");
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("SQLite opens");
+        let (signals, autonomy) =
+            (SqliteSignalStore::new(pool.clone()), SqliteAutonomyStore::new(pool.clone()));
+        signals.migrate().await.expect("migrate");
+        crate::charter_unpolled_writes::writes_hold_nobody_up(&signals, &autonomy, || async {
+            pool.begin_with("BEGIN IMMEDIATE").await.unwrap().rollback().await.unwrap();
+        })
+        .await;
+    }
+
     /// A database a newer release migrated is refused rather than written in an old layout.
     #[tokio::test]
     async fn a_newer_database_is_refused() {
