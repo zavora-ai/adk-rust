@@ -1329,7 +1329,10 @@ mod tests {
         #[async_trait]
         impl SiteDraftStoreHarness for Sqlite {
             async fn open(&self) -> Arc<dyn SiteDraftStore> {
-                let pool = sqlx::SqlitePool::connect(&self.url()).await.unwrap();
+                let options: sqlx::sqlite::SqliteConnectOptions = self.url().parse().unwrap();
+                // A slow disk takes seconds for the twenty creates that wait for one another.
+                let options = options.busy_timeout(std::time::Duration::from_secs(30));
+                let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
                 let store = SqliteSiteDraftStore::new(pool);
                 store.migrate().await.unwrap();
                 Arc::new(store)
