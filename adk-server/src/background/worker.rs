@@ -54,9 +54,11 @@
 //! | Wall time | The time the run spent executing. The time it is parked — waiting for a person, frozen, asleep — is not counted |
 //!
 //! A run already at a limit when it is continued makes no further model call: it finishes
-//! `Failed` with the `budget.*` error, which is not retried. A call in flight when a process
-//! dies is not counted, since nothing reported what it used; `max_attempts` bounds how often
-//! that can happen.
+//! `Failed` with the `budget.*` error, which is not retried. When a process dies, what the run
+//! spent since its last persisted event is not counted: a model call in flight, and the calls
+//! of a delegate or an agent tool that was running. `max_attempts` bounds how often that can
+//! happen. A worker of a version before 3.1 records nothing, so an attempt it runs is not
+//! counted either: stop those workers before starting this version's.
 //!
 //! A background sub-agent's run ([`DurableSubagents`](super::DurableSubagents)) also carries
 //! `subagent`: its slice covers every run of the sub-agent's session, except for the wall

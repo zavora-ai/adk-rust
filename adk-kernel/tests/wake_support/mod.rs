@@ -15,11 +15,12 @@ use adk_kernel::{ProcessKind, ProcessMeta, ProcessStore, QueueClass, WakeSet};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-/// An in-memory run store that counts `wake` calls per run.
+/// An in-memory run store that counts `wake` and `get` calls per run.
 #[derive(Default)]
 pub struct CountingRuns {
     pub inner: InMemoryRunStore,
     pub wakes: Mutex<HashMap<String, usize>>,
+    pub reads: Mutex<HashMap<String, usize>>,
 }
 
 impl CountingRuns {
@@ -84,6 +85,7 @@ impl DurableRunStore for CountingRuns {
     }
 
     async fn get(&self, run_id: &str) -> adk_core::Result<Option<RunRecord>> {
+        *self.reads.lock().unwrap().entry(run_id.to_string()).or_default() += 1;
         self.inner.get(run_id).await
     }
 

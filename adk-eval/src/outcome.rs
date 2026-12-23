@@ -10,8 +10,10 @@
 //! | [`OutcomeGrader`] | grade a deliverable once: [`OutcomeGrade`] with a [`CriterionGrade`] per criterion |
 //! | [`RubricCheckAgent`] | the last sub-agent of a `LoopAgent`: grades each attempt, escalates once the rubric passes or its iteration cap is reached |
 //!
-//! A reply the grader cannot be read from fails every criterion, so a malformed reply never
-//! counts as a pass. A model error (a refused budget, a provider failure) is returned as is.
+//! The reply's schema has one required key per criterion, and a reply that still leaves a
+//! verdict out is asked for once more. A criterion without a verdict then fails, and so does
+//! every criterion of a reply that cannot be read, so a malformed reply never counts as a
+//! pass. A model error (a refused budget, a provider failure) is returned as is.
 
 use std::sync::Arc;
 
@@ -149,9 +151,10 @@ impl OutcomeGrade {
 /// Grades a deliverable against a rubric in a context of its own: the request holds the
 /// task, the criteria and the deliverable, not how the deliverable was made.
 ///
-/// One model call grades every criterion. The request carries a JSON response schema, so a
-/// provider with structured outputs constrains the reply; the reply is read leniently
-/// either way. Each [`Rubric`](crate::Rubric)'s `description` is the criterion; its
+/// One model call grades every criterion. The request carries a JSON response schema with a
+/// required key per criterion, so a provider with structured outputs cannot leave a verdict
+/// out; the reply is read leniently either way, and an incomplete one is asked for once
+/// more. Each [`Rubric`](crate::Rubric)'s `description` is the criterion; its
 /// `weight` and `levels` do not apply to a pass/fail grade.
 ///
 /// Wrap the model in [`MeteredLlm`] to count the call against a run's budget and spend
@@ -211,8 +214,8 @@ impl OutcomeGrader {
 
     /// Grades `deliverable`, produced for `task`, against every criterion of `rubric`.
     ///
-    /// A reply that names no verdict for a criterion fails that criterion; a reply with no
-    /// readable JSON fails them all.
+    /// A reply that leaves out a verdict, or holds no readable JSON, is asked for once more,
+    /// naming what is missing. A criterion neither reply gives a verdict on fails.
     ///
     /// # Errors
     ///
@@ -246,12 +249,36 @@ impl OutcomeGrader {
              Task:\n{task}\n\n\
              Criteria:\n{criteria}\n\
              <deliverable>\n{deliverable}\n</deliverable>\n\n\
-             Reply with only a JSON object: {{\"criteria\": [{{\"id\": <criterion number>, \
-             \"passed\": <true|false>, \"feedback\": \"<what you found>\"}}, ...], \
-             \"summary\": \"<one or two sentences>\"}}, with one entry for each criterion."
+             Reply with only a JSON object that has one key for each criterion, {keys}, each \
+             {{\"passed\": <true|false>, \"feedback\": \"<what you found>\"}}, and \
+             \"summary\": \"<one or two sentences>\".",
+            keys = criterion_keys(rubric.rubrics.len())
+                .map(|key| format!("\"{key}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
+        let mut verdicts = read_verdicts(&self.ask(prompt.clone(), rubric).await?, rubric);
+        let missing = verdicts.missing();
+        if !missing.is_empty() {
+            tracing::warn!(
+                rubric.criteria = rubric.rubrics.len(),
+                rubric.missing = missing.len(),
+                "the grader left out verdicts; asking once more"
+            );
+            let again = format!(
+                "{prompt}\n\nAn earlier reply gave no verdict for {}. Reply again with a \
+                 verdict for every criterion.",
+                missing.join(", ")
+            );
+            verdicts.complete(read_verdicts(&self.ask(again, rubric).await?, rubric));
+        }
+        Ok(verdicts.into_grade(rubric))
+    }
+
+    /// Sends one grading request and returns the text of the reply.
+    async fn ask(&self, prompt: String, rubric: &RubricConfig) -> adk_core::Result<String> {
         let config = GenerateContentConfig {
-            response_schema: Some(grade_schema()),
+            response_schema: Some(grade_schema(rubric.rubrics.len())),
             max_output_tokens: self.max_output_tokens,
             ..Default::default()
         };
@@ -269,82 +296,142 @@ impl OutcomeGrader {
                 reply.extend(content.parts.iter().filter_map(Part::text));
             }
         }
-        Ok(read_grade(&reply, rubric))
+        Ok(reply)
     }
 }
 
-/// The response schema of a grade: within the subset every provider's structured output
-/// accepts (no numeric or length bounds, closed objects).
-fn grade_schema() -> Value {
+/// The key of each of `count` criteria in a grader's reply, in rubric order.
+fn criterion_keys(count: usize) -> impl Iterator<Item = String> {
+    (1..=count).map(|number| format!("criterion_{number}"))
+}
+
+/// The response schema of a grade of `criteria` criteria: one required key per criterion, so
+/// a constrained reply cannot leave a verdict out or repeat one, as an array of verdicts
+/// allows.
+///
+/// It stays within the subset every provider's structured output accepts: `type`,
+/// `properties`, `required` and `additionalProperties: false` only, with every property
+/// required, and no array, numeric or length bound.
+fn grade_schema(criteria: usize) -> Value {
+    let mut properties = serde_json::Map::new();
+    for key in criterion_keys(criteria) {
+        properties.insert(
+            key,
+            json!({
+                "type": "object",
+                "properties": {
+                    "passed": {"type": "boolean"},
+                    "feedback": {"type": "string"}
+                },
+                "required": ["passed", "feedback"],
+                "additionalProperties": false
+            }),
+        );
+    }
+    properties.insert("summary".to_string(), json!({"type": "string"}));
+    let required: Vec<String> = criterion_keys(criteria).chain(["summary".to_string()]).collect();
     json!({
         "type": "object",
-        "properties": {
-            "criteria": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "id": {"type": "integer"},
-                        "passed": {"type": "boolean"},
-                        "feedback": {"type": "string"}
-                    },
-                    "required": ["id", "passed", "feedback"],
-                    "additionalProperties": false
-                }
-            },
-            "summary": {"type": "string"}
-        },
-        "required": ["criteria", "summary"],
+        "properties": properties,
+        "required": required,
         "additionalProperties": false
     })
 }
 
-/// Reads a grade from the grader's `reply`, failing closed.
-fn read_grade(reply: &str, rubric: &RubricConfig) -> OutcomeGrade {
-    let Some(value) = extract_json_from_text(reply) else {
-        tracing::warn!(
-            reply.len = reply.len(),
-            "grader reply holds no JSON; every criterion fails"
-        );
-        return OutcomeGrade::failing(
-            rubric,
-            "The grader's reply could not be read, so this criterion counts as failed.",
-        );
-    };
-    let verdicts = value.get("criteria").and_then(Value::as_array).cloned().unwrap_or_default();
+/// What one or two replies of the grader said, by criterion; `None` where neither gave a
+/// verdict.
+struct Verdicts {
+    found: Vec<Option<(bool, String)>>,
+    summary: String,
+    /// Whether a reply held JSON at all.
+    readable: bool,
+}
+
+impl Verdicts {
+    /// The keys of the criteria without a verdict.
+    fn missing(&self) -> Vec<String> {
+        criterion_keys(self.found.len())
+            .zip(&self.found)
+            .filter(|(_, verdict)| verdict.is_none())
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    /// Fills the criteria without a verdict from `again`.
+    fn complete(&mut self, again: Self) {
+        for (slot, verdict) in self.found.iter_mut().zip(again.found) {
+            if slot.is_none() {
+                *slot = verdict;
+            }
+        }
+        if !again.summary.is_empty() {
+            self.summary = again.summary;
+        }
+        self.readable |= again.readable;
+    }
+
+    /// The grade, in which a criterion without a verdict fails.
+    fn into_grade(self, rubric: &RubricConfig) -> OutcomeGrade {
+        if !self.readable {
+            return OutcomeGrade::failing(
+                rubric,
+                "The grader's reply could not be read, so this criterion counts as failed.",
+            );
+        }
+        let criteria = rubric
+            .rubrics
+            .iter()
+            .zip(self.found)
+            .map(|(criterion, verdict)| {
+                let (passed, feedback) = verdict.unwrap_or_else(|| {
+                    (false, "The grader gave no verdict on this criterion.".to_string())
+                });
+                CriterionGrade { criterion: criterion.description.clone(), passed, feedback }
+            })
+            .collect();
+        OutcomeGrade { criteria, summary: self.summary }
+    }
+}
+
+/// Reads the grader's `reply`: a `criterion_N` key per criterion, at the root or under
+/// `criteria`, or a `criteria` array of verdicts numbered by `id`, as a model that ignores
+/// the schema may answer.
+fn read_verdicts(reply: &str, rubric: &RubricConfig) -> Verdicts {
     let mut found: Vec<Option<(bool, String)>> = vec![None; rubric.rubrics.len()];
-    for (position, verdict) in verdicts.iter().enumerate() {
+    let Some(value) = extract_json_from_text(reply) else {
+        tracing::warn!(reply.len = reply.len(), "grader reply holds no JSON");
+        return Verdicts { found, summary: String::new(), readable: false };
+    };
+    let verdict = |verdict: &Value| -> Option<(bool, String)> {
+        let passed = verdict.get("passed").and_then(Value::as_bool)?;
+        let feedback =
+            verdict.get("feedback").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+        Some((passed, feedback))
+    };
+    let criteria = value.get("criteria");
+    for (key, slot) in criterion_keys(rubric.rubrics.len()).zip(&mut found) {
+        *slot = value
+            .get(&key)
+            .or_else(|| criteria.and_then(|criteria| criteria.get(&key)))
+            .and_then(verdict);
+    }
+    for (position, entry) in criteria.and_then(Value::as_array).into_iter().flatten().enumerate() {
         // Criteria are numbered from 1; a verdict without a number is read by position.
-        let index = match verdict.get("id") {
+        let index = match entry.get("id") {
             Some(Value::Number(id)) => id.as_u64().and_then(|id| usize::try_from(id).ok()),
             Some(Value::String(id)) => id.trim().parse::<usize>().ok(),
             _ => Some(position + 1),
         }
         .and_then(|id| id.checked_sub(1));
-        let Some(slot) = index.and_then(|index| found.get_mut(index)) else {
-            continue;
-        };
-        let Some(passed) = verdict.get("passed").and_then(Value::as_bool) else {
-            continue;
-        };
-        let feedback =
-            verdict.get("feedback").and_then(Value::as_str).unwrap_or_default().trim().to_string();
-        slot.get_or_insert((passed, feedback));
+        if let Some(slot) = index.and_then(|index| found.get_mut(index))
+            && slot.is_none()
+        {
+            *slot = verdict(entry);
+        }
     }
-    let criteria = rubric
-        .rubrics
-        .iter()
-        .zip(found)
-        .map(|(criterion, verdict)| {
-            let (passed, feedback) = verdict.unwrap_or_else(|| {
-                (false, "The grader gave no verdict on this criterion.".to_string())
-            });
-            CriterionGrade { criterion: criterion.description.clone(), passed, feedback }
-        })
-        .collect();
     let summary =
         value.get("summary").and_then(Value::as_str).unwrap_or_default().trim().to_string();
-    OutcomeGrade { criteria, summary }
+    Verdicts { found, summary, readable: true }
 }
 
 /// Where a [`RubricCheckAgent`] stands after a grade, as it writes it to its output key.
@@ -640,6 +727,105 @@ mod tests {
         RubricConfig::from_criteria(["has a title", "names the price", "under 60 words"])
     }
 
+    fn read_grade(reply: &str, rubric: &RubricConfig) -> OutcomeGrade {
+        read_verdicts(reply, rubric).into_grade(rubric)
+    }
+
+    /// A model that answers each request with the next of `replies` and keeps the requests.
+    struct Replies {
+        replies: std::sync::Mutex<std::collections::VecDeque<&'static str>>,
+        requests: std::sync::Mutex<Vec<LlmRequest>>,
+    }
+
+    impl Replies {
+        fn new(replies: impl IntoIterator<Item = &'static str>) -> Arc<Self> {
+            Arc::new(Self {
+                replies: std::sync::Mutex::new(replies.into_iter().collect()),
+                requests: std::sync::Mutex::default(),
+            })
+        }
+
+        fn prompts(&self) -> Vec<String> {
+            let requests = self.requests.lock().unwrap();
+            requests
+                .iter()
+                .map(|request| {
+                    request.contents[0].parts.iter().filter_map(Part::text).collect::<String>()
+                })
+                .collect()
+        }
+    }
+
+    #[async_trait]
+    impl Llm for Replies {
+        fn name(&self) -> &str {
+            "replies"
+        }
+
+        async fn generate_content(
+            &self,
+            request: LlmRequest,
+            _stream: bool,
+        ) -> adk_core::Result<adk_core::LlmResponseStream> {
+            self.requests.lock().unwrap().push(request);
+            let reply = self.replies.lock().unwrap().pop_front().expect("no further request");
+            let response = adk_core::LlmResponse::new(Content::new("model").with_text(reply));
+            Ok(Box::pin(futures::stream::iter(vec![Ok(response)])))
+        }
+    }
+
+    const COMPLETE: &str = r#"{"criterion_1": {"passed": true, "feedback": "titled"},
+        "criterion_2": {"passed": false, "feedback": "no price"},
+        "criterion_3": {"passed": true, "feedback": "41 words"}, "summary": "price missing"}"#;
+    const FIRST_ONLY: &str =
+        r#"{"criteria": [{"id": 1, "passed": true, "feedback": "titled"}], "summary": "fine"}"#;
+
+    #[tokio::test]
+    async fn a_complete_reply_is_asked_for_once() {
+        let model = Replies::new([COMPLETE]);
+        let grade = OutcomeGrader::new(model.clone()).grade("t", "d", &rubric()).await.unwrap();
+        let passed: Vec<bool> = grade.criteria.iter().map(|criterion| criterion.passed).collect();
+        assert_eq!(passed, [true, false, true]);
+        assert_eq!(grade.criteria[1].feedback, "no price");
+        assert_eq!(grade.summary, "price missing");
+        let prompts = model.prompts();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains(r#""criterion_1", "criterion_2", "criterion_3""#));
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_leaves_out_verdicts_is_asked_for_once_more() {
+        let model = Replies::new([FIRST_ONLY, COMPLETE]);
+        let grade = OutcomeGrader::new(model.clone()).grade("t", "d", &rubric()).await.unwrap();
+        let passed: Vec<bool> = grade.criteria.iter().map(|criterion| criterion.passed).collect();
+        assert_eq!(passed, [true, false, true], "the second reply gave the missing verdicts");
+        let prompts = model.prompts();
+        assert_eq!(prompts.len(), 2);
+        assert!(
+            prompts[1].contains("gave no verdict for criterion_2, criterion_3."),
+            "{}",
+            prompts[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_criterion_neither_reply_gives_a_verdict_on_fails() {
+        let model = Replies::new([FIRST_ONLY, FIRST_ONLY]);
+        let grade = OutcomeGrader::new(model.clone()).grade("t", "d", &rubric()).await.unwrap();
+        let passed: Vec<bool> = grade.criteria.iter().map(|criterion| criterion.passed).collect();
+        assert_eq!(passed, [true, false, false]);
+        assert_eq!(grade.criteria[2].feedback, "The grader gave no verdict on this criterion.");
+        assert_eq!(model.prompts().len(), 2, "asked once more, not until it answers");
+    }
+
+    #[tokio::test]
+    async fn two_unreadable_replies_fail_every_criterion() {
+        let model = Replies::new(["All good, ship it!", "Yes!"]);
+        let grade = OutcomeGrader::new(model).grade("t", "d", &rubric()).await.unwrap();
+        assert_eq!((grade.passed(), grade.criteria.len()), (0, 3));
+        assert!(grade.summary.contains("could not be read"), "{}", grade.summary);
+    }
+
     #[test]
     fn a_grade_is_read_by_criterion_number() {
         let reply = r#"Here you go:
@@ -706,10 +892,44 @@ mod tests {
     }
 
     #[test]
-    fn the_schema_avoids_keywords_structured_outputs_reject() {
-        let schema = grade_schema().to_string();
-        for keyword in ["minimum", "maximum", "minLength", "maxLength", "minItems"] {
-            assert!(!schema.contains(keyword), "{keyword}");
+    fn the_schema_requires_a_verdict_for_each_criterion() {
+        let schema = grade_schema(3);
+        assert_eq!(
+            schema["required"],
+            json!(["criterion_1", "criterion_2", "criterion_3", "summary"])
+        );
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 4);
+    }
+
+    /// The subset OpenAI's strict mode, Anthropic's structured outputs and Gemini's response
+    /// schema share: closed objects whose properties are all required, and no other keyword.
+    #[test]
+    fn the_schema_stays_in_the_subset_structured_outputs_accept() {
+        fn check(schema: &Value) {
+            let schema = schema.as_object().expect("a schema is an object");
+            for keyword in schema.keys() {
+                assert!(
+                    ["type", "properties", "required", "additionalProperties"]
+                        .contains(&keyword.as_str()),
+                    "{keyword}"
+                );
+            }
+            if schema["type"] == "object" {
+                assert_eq!(schema["additionalProperties"], json!(false));
+                let properties = schema["properties"].as_object().unwrap();
+                let mut required: Vec<&str> = schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let mut keys: Vec<&str> = properties.keys().map(String::as_str).collect();
+                required.sort_unstable();
+                keys.sort_unstable();
+                assert_eq!(required, keys, "every property is required");
+                properties.values().for_each(check);
+            }
         }
+        check(&grade_schema(12));
     }
 }

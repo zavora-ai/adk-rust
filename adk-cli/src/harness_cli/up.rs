@@ -62,6 +62,9 @@ pub async fn up(model: ResolvedModel, instruction: Option<String>, up: UpArgs) -
     let push_to_localhost = false;
     #[cfg(feature = "genui-apps")]
     let apps_origin = up.apps_origin.clone();
+    // What one run of the kernel's agents may spend, and when a repeating one is stopped.
+    let limits = adk_cli::harness::limits_budget(up.max_cost, up.max_calls);
+    let guard = adk_cli::harness::loop_guard(up.loop_limit);
     let UpArgs { home, bind, auth_token, store, mut harness, .. } = up;
     let ephemeral = harness.ephemeral;
     // The baseline pass's observations are worded by the harness's model (spec 3.2 §7.10).
@@ -306,7 +309,8 @@ pub async fn up(model: ResolvedModel, instruction: Option<String>, up: UpArgs) -
                 None,
                 Some(service),
                 AgentExtras {
-                    budget: None,
+                    budget: limits.clone(),
+                    loop_guard: guard,
                     audit: audit.clone(),
                     memory_with_inbox: true,
                     drivers: Some(drivers.clone()),
@@ -334,7 +338,8 @@ pub async fn up(model: ResolvedModel, instruction: Option<String>, up: UpArgs) -
             // Each partition's harness: its mode, identity, memory scope, crossing policy and
             // the drivers its own list names (spec 3.2 §7.7, §7.8).
             let extras = |partition: adk_kernel::Partition, coordinator: bool| AgentExtras {
-                budget: None,
+                budget: limits.clone(),
+                loop_guard: guard,
                 audit: audit.clone(),
                 memory_with_inbox: true,
                 drivers: Some(drivers.clone()),
@@ -368,6 +373,7 @@ pub async fn up(model: ResolvedModel, instruction: Option<String>, up: UpArgs) -
         let governance = governance.clone();
         let run_store = run_store.clone();
         let scripted = setup.model_id == "scripted";
+        let limits = limits.clone();
         #[cfg(feature = "verb-ui")]
         let verbs = verbs.clone();
         let build: agents::BuildAgent = Arc::new(move |record: adk_kernel::agents::AgentRecord| {
@@ -380,6 +386,7 @@ pub async fn up(model: ResolvedModel, instruction: Option<String>, up: UpArgs) -
             let table = table.clone();
             let governance = governance.clone();
             let run_store = run_store.clone();
+            let limits = limits.clone();
             #[cfg(feature = "verb-ui")]
             let verbs = verbs.clone();
             Box::pin(async move {
@@ -407,6 +414,8 @@ pub async fn up(model: ResolvedModel, instruction: Option<String>, up: UpArgs) -
                     None,
                     Some(service),
                     AgentExtras {
+                        budget: limits,
+                        loop_guard: guard,
                         audit,
                         memory_with_inbox: true,
                         drivers: Some(drivers),

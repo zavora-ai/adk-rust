@@ -84,7 +84,9 @@ pub struct GoalArgs {
     pub dir: String,
     pub goal: String,
     pub until: String,
-    pub max_iters: u32,
+    /// The iteration cap; without one a new goal takes [`DEFAULT_ITERATIONS`] and a resumed
+    /// goal keeps its own.
+    pub max_iters: Option<u32>,
     pub state: Option<String>,
     pub resume: bool,
 }
@@ -99,7 +101,13 @@ struct GoalState {
     /// "running" | "done" | "exhausted".
     status: String,
     last_output: String,
+    /// The iteration cap; absent from a state an earlier version wrote.
+    #[serde(default)]
+    max_iters: Option<u32>,
 }
+
+/// Iterations toward a goal that names no cap.
+const DEFAULT_ITERATIONS: u32 = 8;
 
 /// Autonomous goal mode: loop plan → act → verify until `until` passes or budget.
 pub async fn run_goal(args: GoalArgs) -> Result<()> {
@@ -147,6 +155,9 @@ pub async fn run_goal(args: GoalArgs) -> Result<()> {
             ..Default::default()
         }
     };
+
+    let max_iters = max_iters.or(gs.max_iters).unwrap_or(DEFAULT_ITERATIONS);
+    gs.max_iters = Some(max_iters);
 
     // One runner/session: the agent remembers prior attempts across iterations.
     let sessions: Arc<dyn SessionService> = Arc::new(InMemorySessionService::new());
