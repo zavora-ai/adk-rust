@@ -17,12 +17,13 @@
 //! let records = instrumented.records().await;
 //! ```
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use adk_core::{GenerateContentConfig, Llm, LlmRequest, LlmResponseStream};
 use adk_model::catalog::{RequestParameter, capabilities};
 use async_trait::async_trait;
+use futures::StreamExt;
 use tokio::sync::Mutex;
 
 /// Per-call timing record captured by the instrumented LLM.
@@ -30,9 +31,10 @@ use tokio::sync::Mutex;
 pub struct LlmCallRecord {
     /// Monotonic timestamp when the request was sent.
     pub request_sent: Instant,
-    /// Monotonic timestamp when the response was fully received.
+    /// Monotonic timestamp when the last part of the response was received.
     pub response_complete: Instant,
-    /// Total round-trip duration (request_sent → response_complete).
+    /// Time spent waiting for the provider: for the response to start and for each streamed
+    /// chunk. The time the caller takes between two chunks is not included.
     pub round_trip: Duration,
     /// Model name used for the call.
     pub model: String,
@@ -62,6 +64,9 @@ impl Default for DeterministicConfig {
     }
 }
 
+/// A call's record, which its response stream keeps updating as chunks arrive.
+type SharedRecord = Arc<std::sync::Mutex<LlmCallRecord>>;
+
 /// An LLM wrapper that captures per-call timing metrics.
 ///
 /// Wraps any [`Llm`] implementation, forwarding calls while recording
@@ -71,7 +76,7 @@ impl Default for DeterministicConfig {
 /// refuses or ignores ([`with_provider`](Self::with_provider)).
 pub struct InstrumentedLlm {
     inner: Arc<dyn Llm>,
-    records: Arc<Mutex<Vec<LlmCallRecord>>>,
+    records: Arc<Mutex<Vec<SharedRecord>>>,
     deterministic_config: DeterministicConfig,
     provider: Option<String>,
 }
@@ -113,9 +118,14 @@ impl InstrumentedLlm {
         self
     }
 
-    /// Returns all recorded call timings.
+    /// Returns all recorded call timings. A call whose stream is still being read is timed up
+    /// to its latest chunk.
     pub async fn records(&self) -> Vec<LlmCallRecord> {
-        self.records.lock().await.clone()
+        let records = self.records.lock().await;
+        records
+            .iter()
+            .map(|record| record.lock().unwrap_or_else(PoisonError::into_inner).clone())
+            .collect()
     }
 
     /// Clears all recorded call timings.
@@ -181,22 +191,31 @@ impl Llm for InstrumentedLlm {
         // Forward to inner LLM
         let result = self.inner.generate_content(req, stream).await;
 
-        // Record end timestamp
+        // A streaming provider returns once the response starts; the stream below adds the
+        // wait for each chunk.
         let response_complete = Instant::now();
-
-        // Create and store the call record
-        let record = LlmCallRecord {
+        let record = Arc::new(std::sync::Mutex::new(LlmCallRecord {
             request_sent,
             response_complete,
             round_trip: response_complete.duration_since(request_sent),
             model: self.inner.name().to_string(),
             prompt_tokens: None,
             completion_tokens: None,
-        };
+        }));
+        self.records.lock().await.push(record.clone());
 
-        self.records.lock().await.push(record);
-
-        result
+        let timed = futures::stream::unfold((result?, record), |(mut chunks, record)| async move {
+            let waiting_since = Instant::now();
+            let chunk = chunks.next().await;
+            let received = Instant::now();
+            {
+                let mut record = record.lock().unwrap_or_else(PoisonError::into_inner);
+                record.response_complete = received;
+                record.round_trip += received.duration_since(waiting_since);
+            }
+            chunk.map(|chunk| (chunk, (chunks, record)))
+        });
+        Ok(Box::pin(timed))
     }
 
     fn schema_adapter(&self) -> &dyn adk_core::schema_adapter::SchemaAdapter {
@@ -243,6 +262,51 @@ mod tests {
         drop(llm.generate_content(LlmRequest::new(model, Vec::new()), false).await.unwrap());
         let config = sent.lock().await.remove(0).config.unwrap();
         (config.temperature, config.top_p, config.seed)
+    }
+
+    /// Returns its stream at once and takes `CHUNK_WAIT` over each of two chunks.
+    struct SlowStream;
+
+    const CHUNK_WAIT: Duration = Duration::from_millis(60);
+
+    #[async_trait]
+    impl Llm for SlowStream {
+        fn name(&self) -> &str {
+            "slow"
+        }
+
+        async fn generate_content(
+            &self,
+            _req: LlmRequest,
+            _stream: bool,
+        ) -> adk_core::Result<LlmResponseStream> {
+            Ok(Box::pin(futures::stream::iter(0..2).then(|_| async {
+                tokio::time::sleep(CHUNK_WAIT).await;
+                Ok(adk_core::LlmResponse::default())
+            })))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_time_a_streamed_response_takes_to_arrive_is_model_time() {
+        let llm = InstrumentedLlm::new(Arc::new(SlowStream));
+        let mut chunks =
+            llm.generate_content(LlmRequest::new("slow", Vec::new()), true).await.unwrap();
+        let caller_work = Duration::from_millis(120);
+        let started = Instant::now();
+        while chunks.next().await.is_some() {
+            std::thread::sleep(caller_work / 2);
+        }
+        let turn = started.elapsed();
+
+        let record = llm.records().await.remove(0);
+        assert!(record.round_trip >= 2 * CHUNK_WAIT, "round trip {:?}", record.round_trip);
+        assert!(
+            turn - record.round_trip >= caller_work,
+            "the caller's own work is not model time: turn {turn:?}, {:?}",
+            record.round_trip
+        );
+        assert!(record.response_complete.duration_since(record.request_sent) >= 2 * CHUNK_WAIT);
     }
 
     #[tokio::test]

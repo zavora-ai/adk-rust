@@ -856,7 +856,14 @@ impl Runner {
     /// Execute the root agent for the given user and session, returning an event stream.
     ///
     /// Retrieves the existing session, resolves the target agent, runs plugins and skills, and
-    /// streams events as the agent executes.
+    /// streams events as the agent executes. A run does not create its session: create it once
+    /// with [`SessionService::create`](adk_session::SessionService::create), under this runner's
+    /// app name and the same user and session IDs.
+    ///
+    /// # Errors
+    ///
+    /// The session is read when the stream is first polled, so a session that was never created
+    /// fails there: the stream yields an error with code `session.not_found` and ends.
     pub async fn run(
         &self,
         user_id: UserId,
@@ -1291,8 +1298,14 @@ impl Runner {
                 .await
             {
                 Ok(s) => s,
-                Err(e) => {
-                    yield Err(e);
+                Err(mut error) => {
+                    if error.code == "session.not_found" {
+                        error.message.push_str(
+                            "; a run does not create its session, so call `SessionService::create` \
+                             with the same app name, user ID and session ID before it",
+                        );
+                    }
+                    yield Err(error);
                     return;
                 }
             };
@@ -2388,7 +2401,8 @@ impl Runner {
     /// # Errors
     ///
     /// Returns an error if either string fails identity validation
-    /// (empty, contains null bytes, or exceeds length limit).
+    /// (empty, contains null bytes, or exceeds length limit). A session that was never created
+    /// fails in the stream, as [`run()`](Self::run) describes.
     pub async fn run_str(
         &self,
         user_id: &str,

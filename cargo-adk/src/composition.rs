@@ -7,7 +7,7 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fmt;
 
-use crate::provider::get_provider_config;
+use crate::provider::{all_providers, get_provider_config};
 use crate::registry::{OWN_MODEL_TEMPLATES, TemplateRegistry};
 
 /// A resolved dependency to include in the generated `Cargo.toml`.
@@ -65,21 +65,11 @@ pub enum CompositionError {
     /// The requested addon name was not found in the registry.
     UnknownAddon(String),
     /// An addon is incompatible with the selected template.
-    IncompatibleAddon {
-        addon: String,
-        template: String,
-        reason: String,
-    },
+    IncompatibleAddon { addon: String, template: String, reason: String },
     /// Two selected addons conflict with each other.
-    ConflictingAddons {
-        addon_a: String,
-        addon_b: String,
-    },
-    UnsupportedProvider {
-        template: String,
-        provider: String,
-        supported: String,
-    },
+    ConflictingAddons { addon_a: String, addon_b: String },
+    /// The template cannot use the requested provider, or no provider has that name.
+    UnsupportedProvider { template: String, provider: String, supported: String },
 }
 
 impl fmt::Display for CompositionError {
@@ -141,6 +131,7 @@ pub struct DryRunFile {
 ///
 /// Returns [`CompositionError`] if:
 /// - The template name is not found in the registry (including aliases)
+/// - The provider name is unknown, or the template does not support that provider
 /// - Any addon name is not found in the registry
 /// - An addon is incompatible with the selected template
 /// - Two selected addons conflict with each other
@@ -165,11 +156,12 @@ pub fn resolve_composition(
         .ok_or_else(|| CompositionError::UnknownTemplate(template.to_string()))?;
 
     // 2. Resolve provider configuration
-    let provider_config = get_provider_config(provider).map_err(|_| {
-        CompositionError::UnknownTemplate(format!(
-            "unknown provider '{provider}'. Check supported providers"
-        ))
-    })?;
+    let provider_config =
+        get_provider_config(provider).map_err(|_| CompositionError::UnsupportedProvider {
+            template: resolved_template.name.to_string(),
+            provider: provider.to_string(),
+            supported: all_providers().iter().map(|p| p.name).collect::<Vec<_>>().join(", "),
+        })?;
 
     if let Some((_, supported)) =
         OWN_MODEL_TEMPLATES.iter().find(|(name, _)| *name == resolved_template.name)
@@ -316,6 +308,17 @@ mod tests {
             result,
             Err(CompositionError::UnknownTemplate(ref name)) if name == "nonexistent"
         ));
+    }
+
+    #[test]
+    fn an_unknown_provider_is_not_reported_as_an_unknown_template() {
+        let error = resolve_composition(&registry(), "llm", &[], "claude").unwrap_err();
+        assert!(
+            matches!(&error, CompositionError::UnsupportedProvider { provider, .. } if provider == "claude"),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("use --provider gemini, openai, anthropic, "), "{message}");
     }
 
     #[test]

@@ -211,6 +211,10 @@ Validation uses the schema before this reduction, so a model may still send `nul
 - It returns `Result<serde_json::Value, adk_tool::AdkError>`
 - The calling crate depends on `adk-tool`, `schemars`, and `serde_json`
 
+The macro reports a function that is not `async`, takes a second argument or a `ToolContext` after
+the arguments, or returns something other than a `Result` of a JSON value, at the part of the
+signature to change.
+
 ## Functional Workflows
 
 `#[entrypoint]` and `#[task]` write `adk-graph` workflows as async functions. Each `#[task]` generates `__task_<name>`, which records the call's result in the `ExecutionLog`, replays it on resume, and applies `retry(max_attempts = N, backoff = "Xs")` (linear backoff) or `rerun_on_resume`. Call the `__task_` wrapper from the entrypoint to get that behaviour. `#[entrypoint]` generates `<Name>Agent` with `new(Arc<dyn Checkpointer>)` and `invoke(State, ExecutionConfig)`; `invoke` resumes from the checkpoint `ExecutionConfig::resume_from` names and fails with `GraphError::CheckpointError` when the thread has no checkpoint with that id.

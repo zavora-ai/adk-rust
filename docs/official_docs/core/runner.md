@@ -277,8 +277,9 @@ async fn ask(runner: &Runner) -> adk_core::Result<()> {
 }
 ```
 
-The session must exist: a run for an unknown session fails with `session.not_found`. Create
-it first with `SessionService::create`.
+The session must exist: a run does not create it. Call `SessionService::create` first, with the
+runner's app name and the same user and session IDs. A run for an unknown session still returns a
+stream, whose first item is an error with code `session.not_found`.
 
 ### String Convenience Method
 
