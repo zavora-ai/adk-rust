@@ -51,16 +51,13 @@ return #members
 ";
 
 /// Writes an attachment into its holder's hash of its kind, and notes the kind: `ARGV[4]` is
-/// `1` to write only when absent. Returns whether it wrote.
+/// `absent` or `present` to write only when the attachment is that. Returns whether it wrote.
 const PUT_ATTACHMENT_SCRIPT: &str = r"
-local wrote = 1
-if ARGV[4] == '1' then
-  wrote = redis.call('HSETNX', KEYS[1], ARGV[1], ARGV[2])
-else
-  redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
-end
-if wrote == 1 then redis.call('SADD', KEYS[2], ARGV[3]) end
-return wrote
+local held = redis.call('HEXISTS', KEYS[1], ARGV[1]) == 1
+if (ARGV[4] == 'absent' and held) or (ARGV[4] == 'present' and not held) then return 0 end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+redis.call('SADD', KEYS[2], ARGV[3])
+return 1
 ";
 
 const LIST_ATTACHMENTS_SCRIPT: &str = r"
@@ -285,11 +282,7 @@ impl RedisDeviceStore {
         self.key(&format!("attachment-kinds:{}", hex_of(&holder.key())))
     }
 
-    async fn write_attachment(
-        &self,
-        attachment: DeviceAttachment,
-        only_if_absent: bool,
-    ) -> Result<bool> {
+    async fn write_attachment(&self, attachment: DeviceAttachment, only_if: &str) -> Result<bool> {
         let keys = vec![
             format!("{}{}", self.attachments_prefix(&attachment.holder), attachment.kind),
             self.attachment_kinds(&attachment.holder),
@@ -298,7 +291,7 @@ impl RedisDeviceStore {
             attachment.key.clone(),
             serde_json::to_string(&attachment)?,
             attachment.kind.clone(),
-            if only_if_absent { "1" } else { "0" }.to_string(),
+            only_if.to_string(),
         ];
         Ok(eval_count(&self.client, PUT_ATTACHMENT_SCRIPT, keys, args).await? == 1)
     }
@@ -388,12 +381,16 @@ impl DeviceStore for RedisDeviceStore {
     }
 
     async fn put_attachment(&self, attachment: DeviceAttachment) -> Result<()> {
-        self.write_attachment(attachment, false).await?;
+        self.write_attachment(attachment, "").await?;
         Ok(())
     }
 
     async fn put_attachment_if_absent(&self, attachment: DeviceAttachment) -> Result<bool> {
-        self.write_attachment(attachment, true).await
+        self.write_attachment(attachment, "absent").await
+    }
+
+    async fn put_attachment_if_present(&self, attachment: DeviceAttachment) -> Result<bool> {
+        self.write_attachment(attachment, "present").await
     }
 
     async fn attachments(

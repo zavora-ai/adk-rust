@@ -17,6 +17,7 @@
 //! | [`attachments_round_trip_per_kind`] | An attachment reads back exactly as put, listed under its holder and kind only, in key order |
 //! | [`put_attachment_replaces`] | A second put of one holder, kind and key replaces it |
 //! | [`put_attachment_if_absent_writes_once`] | Eight concurrent puts-if-absent of one attachment from two handles write it once |
+//! | [`put_attachment_if_present_never_adds`] | A put-if-present replaces an attachment that is there and writes nothing otherwise, also while another handle removes it |
 //! | [`remove_attachment_removes_one`] | Removing one attachment says whether it was there and leaves the rest |
 //! | [`remove_attachments_removes_the_holders`] | Removing a holder's attachments removes every kind of it and nothing of another holder |
 //! | [`attachments_survive_a_restart`] | Attachments read back through a new handle (durable backends only) |
@@ -188,6 +189,40 @@ pub async fn put_attachment_if_absent_writes_once(harness: &dyn DeviceStoreHarne
             .await
             .expect("put")
     );
+}
+
+/// A put-if-present replaces an attachment that is there and writes nothing otherwise, also
+/// while another handle removes it.
+pub async fn put_attachment_if_present_never_adds(harness: &dyn DeviceStoreHarness) {
+    let [first, second] = two(harness).await;
+    let phone = AttachmentHolder::Device(fresh());
+    let row = |at| attachment(&phone, "passkey", "only", at);
+    assert!(!first.put_attachment_if_present(row(1)).await.expect("put"));
+    assert_eq!(first.attachments(&phone, "passkey").await.expect("list"), vec![]);
+    let kept = attachment(&phone, "passkey", "kept", 1);
+    first.put_attachment(kept.clone()).await.expect("put");
+    first.put_attachment(row(1)).await.expect("put");
+    assert!(second.put_attachment_if_present(row(2)).await.expect("put"));
+    assert_eq!(
+        first.attachments(&phone, "passkey").await.expect("list"),
+        vec![kept.clone(), row(2)]
+    );
+    for at in 3..35 {
+        first.put_attachment(row(at)).await.expect("put");
+        let (put, removed) = tokio::join!(
+            tokio::spawn({
+                let (store, row) = (second.clone(), row(at));
+                async move { store.put_attachment_if_present(row).await }
+            }),
+            tokio::spawn({
+                let (store, phone) = (first.clone(), phone.clone());
+                async move { store.remove_attachment(&phone, "passkey", "only").await }
+            }),
+        );
+        put.expect("join").expect("put");
+        assert!(removed.expect("join").expect("remove"));
+        assert_eq!(second.attachments(&phone, "passkey").await.expect("list"), vec![kept.clone()]);
+    }
 }
 
 /// Removing one attachment says whether it was there and leaves the rest.
@@ -507,6 +542,11 @@ macro_rules! device_store_conformance_tests {
         #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn device_store_put_attachment_if_absent_writes_once() {
             $crate::conformance::device_store::put_attachment_if_absent_writes_once(&$harness).await;
+        }
+        $(#[$attr])*
+        #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn device_store_put_attachment_if_present_never_adds() {
+            $crate::conformance::device_store::put_attachment_if_present_never_adds(&$harness).await;
         }
         $(#[$attr])*
         #[::tokio::test(flavor = "multi_thread", worker_threads = 4)]

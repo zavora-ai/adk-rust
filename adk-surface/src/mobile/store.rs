@@ -37,6 +37,10 @@ impl Attachments {
         self.0.put_attachment_if_absent(attachment).await.map_err(AdkError::from)
     }
 
+    pub(crate) async fn put_if_present(&self, attachment: Attachment) -> Result<bool, AdkError> {
+        self.0.put_attachment_if_present(attachment).await.map_err(AdkError::from)
+    }
+
     pub(crate) async fn list(
         &self,
         holder: &Holder,

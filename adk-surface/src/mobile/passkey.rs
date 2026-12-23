@@ -385,12 +385,16 @@ impl Passkeys {
         let verified = verifier
             .finish_authentication(&request.credential, &binding.ceremony, &passkeys)
             .map_err(refused)?;
-        if let Some((key, passkey)) =
-            rows.into_iter().find(|(_, passkey)| passkey.credential_id == verified.credential_id)
-        {
-            let updated = StoredPasskey { record: verified.record, ..passkey };
-            let record = serde_json::to_value(&updated).unwrap_or(Value::Null);
-            self.store.put(Attachment::new(holder.clone(), PASSKEY, key, record, now)).await?;
+        let removed = || refused("this passkey was removed");
+        let (key, passkey) = rows
+            .into_iter()
+            .find(|(_, passkey)| passkey.credential_id == verified.credential_id)
+            .ok_or_else(removed)?;
+        let updated = StoredPasskey { record: verified.record, ..passkey };
+        let record = serde_json::to_value(&updated).unwrap_or(Value::Null);
+        let row = Attachment::new(holder.clone(), PASSKEY, key, record, now);
+        if !self.store.put_if_present(row).await? {
+            return Err(removed());
         }
         Ok(binding)
     }
