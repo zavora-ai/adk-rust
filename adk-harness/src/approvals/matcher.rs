@@ -511,6 +511,9 @@ fn root_protected(components: &[String]) -> bool {
 /// Folds a file name as a case-insensitive file system compares it: NFC, then upper and lower
 /// case, which also maps the letters whose capitals are ASCII, such as `ſ` to `s`.
 pub(super) fn fold(component: &str) -> String {
+    if component.is_ascii() {
+        return component.to_ascii_lowercase();
+    }
     component.nfc().flat_map(char::to_uppercase).flat_map(char::to_lowercase).collect()
 }
 

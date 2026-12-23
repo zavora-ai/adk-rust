@@ -6,6 +6,7 @@ mod changeset;
 #[cfg(all(feature = "computer-use", feature = "runner"))]
 mod held_plan;
 pub mod matcher;
+mod packages;
 mod prompt;
 mod rule;
 #[cfg(feature = "computer-use")]

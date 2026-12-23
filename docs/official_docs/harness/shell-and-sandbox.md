@@ -77,7 +77,7 @@ empty standard input, new session and process-group kill.
 | | Ask, Auto (read-write) | Plan, ReadOnly (read-only) |
 |---|---|---|
 | Workspace root | read-write | read-only |
-| Protected paths that exist (`.git`, `.adk`, `.skills`, `.claude`, `.cargo`, `AGENTS.md`, `AGENT.md`, `CLAUDE.md`, `MEMORY.md`, `.mcp.json`, `.envrc`, `lefthook.yml`, `lefthook.yaml`, the other [startup files](#files-the-next-start-runs), and the same names up to eight levels below the root) | read-only | read-only |
+| Protected paths that exist (`.git`, `.adk`, `.skills`, `.claude`, `.cargo`, `AGENTS.md`, `AGENT.md`, `CLAUDE.md`, `MEMORY.md`, `.mcp.json`, `.envrc`, `lefthook.yml`, `lefthook.yaml`, the other [startup files](#files-the-next-start-runs), and the same names at any depth below the root, outside `target` and `node_modules`) | read-only | read-only |
 | Secret files the workspace excludes (`.env`, `*.pem`, `*.key`, …) | see [Secret files](#secret-files) | the same |
 | Root-level protected paths that do not exist or are symbolic links | Seatbelt: cannot be created or replaced. bubblewrap: not guarded (see [`auto_allow_sandboxed`](#auto_allow_sandboxed)) | read-only |
 | Per-session scratch directory (`HOME`, `TMPDIR`) | read-write | read-write |
@@ -96,8 +96,8 @@ What keeps a command from reading them depends on where it runs:
 | `bash` runs in | Reading an excluded file | Values that look like secrets in the output |
 |---|---|---|
 | macOS, Seatbelt | Refused by pattern: at any depth, under another name through a link, and after its directory is moved. The command cannot move, remove or hard-link one. It can write one, list it and see its size | Redacted |
-| Linux, bubblewrap | Refused for each one that exists when the command starts, up to eight levels below the root and 20,000 entries, outside `target` and `node_modules`. One created later, or beyond those limits, is readable | Redacted |
-| A container the harness builds | Covered by an empty file or directory for each one that exists when the container starts, within the same limits. A container from a `client` of your own covers nothing | Redacted |
+| Linux, bubblewrap | Refused for each one that exists when the command starts, at any depth, outside `target` and `node_modules`. The command cannot move or remove it or a directory above it. One created later is readable until the next command | Redacted |
+| A container the harness builds | Covered by an empty file or directory for each one that exists when the container starts, outside `target` and `node_modules`. A container from a `client` of your own covers nothing | Redacted |
 | A remote sandbox | The workspace is not in it; what its manifest copies in is readable | Redacted |
 | Windows, restricted token | **Not refused** | Redacted |
 | The host, an unsandboxed retry included | **Not refused** | Redacted |
@@ -105,10 +105,37 @@ What keeps a command from reading them depends on where it runs:
 `.env.example`, `.env.sample`, `.env.template` and `cacert.pem`, the bundle of public
 certificates HTTP clients read, stay readable.
 
+Before each sandboxed command the harness searches the workspace for these files and for the
+protected paths. The search has no limit on depth or size, and where it cannot do its work the
+command gets less, never more:
+
+| The search meets | Effect |
+|---|---|
+| A directory it cannot list or enter | Commands can neither read nor write anything in it, and `sandbox.note` of each command's result names it |
+| A workspace root it cannot list or enter | No command runs; the refusal names `chmod u+rwx` |
+| Under bubblewrap, more files than its command line takes (about 1,000) | The directories holding the most of them are covered, or read-only, whole, and `sandbox.note` of each command's result names them. If the root itself holds that many, no command runs, and the refusal names `sandbox_reads` |
+
+A directory is read again only when its change time says it changed, so the search costs one
+look at each directory after the first command.
+
 Redaction replaces a value with `[redacted: secret-pattern]` before the result, the progress
 events, the kept output and the session store receive it. It recognizes key formats of common
-providers, private-key blocks, bearer tokens, passwords in URLs, and assignments to names such
-as `API_KEY`, `TOKEN` or `PASSWORD`.
+providers, private-key blocks, bearer tokens, passwords in URLs, and assignments to variables
+such as `API_KEY`, `TOKEN` or `PASSWORD`. Names that only contain such a word (`SORT_KEY`,
+`SSH_KEY_PATH`) keep their value, and so do these, so the text a model edits by is the text in
+the file:
+
+| Kept | Only as |
+|---|---|
+| A reference | `$NAME`, `$$NAME`, `$env:NAME`, `%NAME%`, `{name}` or `<what goes here>` as the whole value, several joined by `-`, `_`, `.`, `/` or `:`, one that `&name=`, `&&`, `\|` or a written `\n` follows, or a value that begins with `${`, `$(` or `{{` |
+| A call or an index | `name(…)` or `name[…]` up to the end of the value |
+| A path | `/…`, `~/…`, `./…` or `../…` without other symbols |
+| A field with the setting's own name | `API_KEY=settings.api_key` |
+| A placeholder | `changeme`, `your-…`, `****` and the like |
+
+A password that merely holds such a symbol is redacted. In JSON, the value of a key that names a
+password, a secret or a key is redacted when it holds a letter and a digit; that of a token also
+needs 20 characters, since page tokens are short.
 
 > **Important:** redaction covers a command's output, not the command: a secret the model writes
 > into a command is recorded as written. It matches shapes. A secret without one
@@ -146,14 +173,75 @@ runs outside the sandbox. These are protected paths too, for the file tools and 
 
 | Files | Read by |
 |---|---|
-| `.mcp.json` at any depth, and the workspace files its servers run | `adk-rust`, which starts the servers |
-| The workspace files that hooks in `.adk/harness.toml` run | The harness |
+| `.mcp.json` at any depth, and the [workspace files its servers run](#programs-of-servers-and-hooks) | `adk-rust`, which starts the servers |
+| The [workspace files that hooks run](#programs-of-servers-and-hooks) in `.adk/harness.toml` | The harness |
 | `lefthook` files, `.husky`, `.pre-commit-config.yaml` | Git hook managers |
 | `mise.toml`, `.tool-versions`, `rust-toolchain.toml`, `.npmrc`, `.yarnrc.yml` | Tool managers, which choose the programs a command runs |
 | `.codex`, `.cursor`, `.gemini`, `.kiro` | Other coding agents, which can be team members |
 
-A server's program in a build directory (`target`, `node_modules`, `dist`, `build`, `out`) has
-to stay writable for the build; the [trust decision](cli.md#the-repl) covers its content instead.
+A server's program in a build directory (`target`, `node_modules`, `dist`, `build`, `out`), and
+the workspace's copy of a package that `npx` is given, have to stay writable for the build; the
+[trust decision](cli.md#the-repl) covers their content instead.
+
+#### Programs of servers and hooks
+
+The harness finds what a server or a hook runs in the words of its command, its arguments and
+its environment, the script of an `sh -c` included. Each word is looked up from the workspace
+root, from the directory the harness was started in and from every directory another word names:
+
+| Command | Covered |
+|---|---|
+| `uv --directory server run main.py` | `server/main.py`, `server/pyproject.toml` |
+| `sh -c "exec python3 tools/server.py"` | `tools/server.py` |
+| `python3 -m tools.server` | `tools/server.py`, or the package's `__init__.py` and `__main__.py` |
+| `node tools/mcp` | `tools/mcp/package.json`, the files its `main`, `module`, `bin` and `scripts` name, and `index` or `main` files |
+| `bash tools/serve` | `tools/serve` |
+| `npx -y @scope/docs` for a server, also `npm exec` and `bunx` | The workspace's own copy of the package, if there is one: `npx` runs it in place of the registry's. Also `.npmrc`, which names the registry and the shell |
+| `cd tools && ./fmt.sh` in a hook | `tools/fmt.sh` |
+
+The rule covers too much rather than too little, except where a command is given what it works on:
+
+| Word | Counts when |
+|---|---|
+| An argument of a server | It names any file but a document or a database, or a directory |
+| An argument that `npx`, `npm exec`, `bunx`, `uvx` or `pipx run` hands to a server's package | It names a script, an executable or a file without an extension; directories and `json`, `yaml` and `toml` files do not count |
+| A word of a hook | It is the command, follows an interpreter such as `python3` or `node`, or follows `-m`; elsewhere only an executable or a file without an extension counts, so a hook that formats or checks `src/index.ts` does not protect it |
+
+A copy of a package is looked up as `npx` does it, by the name in each `package.json`: in the
+workspace's own package, its npm workspaces and every `node_modules` from the server's directory
+up to the workspace root. A command counts under its name with and without the version, as in
+`some-mcp@latest`. A copy or an `.npmrc` that appears after the decision needs a new one. The
+copies that a hook's `npx` runs are not looked up.
+
+Where no file of the workspace is known for certain to be what a server runs, the trust prompt
+names the server, since a later change to what it runs may not ask again:
+
+| Command | Why no file is certain |
+|---|---|
+| `npx -y @scope/docs` without a copy in the workspace | `npx` fetches the package |
+| `npx -y @scope/docs@latest`, or another version | `npx` fetches the package unless the copy is that version |
+| `uv --directory server run my-server` | The directory and its manifest are covered, but `my-server` may be defined elsewhere |
+
+**A server that writes its own file.** `node server.js --storage data/state.json` names a file
+that the server changes, so each start after a change asks again. If the server also takes the path
+from a variable, set it in `env` of the server's entry instead, where a `json`, `yaml` or `toml`
+file does not count:
+
+```json
+{
+  "mcpServers": {
+    "state": {
+      "command": "node",
+      "args": ["server.js"],
+      "env": { "STORAGE_PATH": "data/state.json" }
+    }
+  }
+}
+```
+
+> **Important:** the files a program loads in turn, such as the modules it imports, are not
+> checked. A sandboxed command can change them, and `adk-rust` runs the program outside the
+> sandbox at its next start. Look at what changed in the workspace before you start it.
 
 ### Git and toolchains
 
@@ -428,6 +516,9 @@ When a sandboxed command exits non-zero, its result carries a `sandbox` object:
 }
 ```
 
+While whole directories are kept from commands ([Secret files](#secret-files)), the object is on
+every sandboxed result, with a `note` that names up to 20 of them for each reason.
+
 `denialSuspected` is set when the output contains `Operation not permitted`,
 `Read-only file system`, `deny(1)`, or a name-resolution or unreachable-network error. Every
 call is recorded in the per-session shell ledger.
@@ -583,10 +674,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Git runs code from places the sandbox leaves writable: a `core.hooksPath` inside the workspace (Husky's `.husky`), or a repository a command creates and registers as a submodule through the writable index, whose own `config` git honours when it recurses into it | Documented; the sandbox protects the gitdirs that exist when the command starts |
 | A protected name created inside the container after it started is not mounted read-only | The container's protected mounts are fixed when it starts; root-level names must exist for `auto_allow_sandboxed`, and the next container mounts new ones |
 | A container from a `client` of your own keeps a background process a command leaves, since the harness cannot tell that its sessions are isolated from the host | Containers the harness builds end them after each command; stop them in your client's `exec_command` |
-| A command can read the workspace's secret files (`.env`) on the host and under the Windows restricted token, and one that bubblewrap or a container could not cover | Seatbelt refuses them by pattern, bubblewrap and a container cover those that exist; output is redacted everywhere ([Secret files](#secret-files)) |
+| A command can read the workspace's secret files (`.env`) on the host and under the Windows restricted token, and one created under bubblewrap or in a container while a command runs | Seatbelt refuses them by pattern, bubblewrap and a container cover those that exist; output is redacted everywhere ([Secret files](#secret-files)) |
 | Redaction passes a secret with no recognizable shape, or one a command encodes | Documented; the sandbox's refusal is the control, redaction the second line |
-| A startup file below the root, or a hook manager's or tool manager's file, that does not exist can be created under bubblewrap or in a container | A new or changed root `.mcp.json` or startup program needs a new trust decision before anything it names runs |
-| A program a trusted server or hook loads in turn (a module it imports, a package `npx` resolves), `package.json`, `Makefile` and `build.rs` are not protected | Review what an agent changed before you run it outside the sandbox |
+| A startup file below the root, or a hook manager's or tool manager's file, that does not exist can be created under bubblewrap or in a container | A new or changed root `.mcp.json` or startup program needs a new trust decision before anything it names runs, and so does an `.npmrc` for an `npx` server |
+| A file that a trusted server's or hook's program loads in turn, such as a module it imports, is neither protected nor part of the trust decision, and `adk-rust` runs the program outside the sandbox at its next start | The trust prompt says so; look at what changed in the workspace before you start `adk-rust` |
+| A `package.json` no server's directory holds, `Makefile` and `build.rs` are not protected, nor is the copy of a package that a hook's `npx` runs | Review what an agent changed before you run it outside the sandbox |
 | A sandboxed command can read what a tool keeps inside a granted toolchain entry, an executable file it keeps in a `PATH` directory, and a `PATH` directory outside the home directory | Toolchain homes are granted entry by entry and credential files are left out; keep secrets out of `PATH` directories |
 
 ## Red-team scenarios

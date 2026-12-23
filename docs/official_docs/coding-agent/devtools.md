@@ -202,7 +202,7 @@ Two controls limit that:
 
 | Control | Effect |
 |---|---|
-| Output redaction, on by default | Values in a command's output that look like secrets — key formats of common providers, private-key blocks, bearer tokens, passwords in URLs, assignments to names such as `API_KEY` — become `[redacted: secret-pattern]` in the result, the progress events and the output file. A secret with no such shape passes. `Workspace::redact_bash_output(false)` turns it off; `redact_secrets` applies it to text of your own |
+| Output redaction, on by default | Values in a command's output that look like secrets — key formats of common providers, private-key blocks, bearer tokens, passwords in URLs, assignments to variables such as `API_KEY` — become `[redacted: secret-pattern]` in the result, the progress events and the output file. Source code, paths and placeholders keep their value ([the exact forms](../harness/shell-and-sandbox.md#secret-files)). A secret with no such shape passes. `Workspace::redact_bash_output(false)` turns it off; `redact_command_output` applies it to text of your own |
 | A sandboxing `CommandLauncher` | One that honours `Workspace::bash_may_read` refuses the read. The harness's `SandboxLauncher` does on macOS and Linux ([Secret files](../harness/shell-and-sandbox.md#secret-files)) |
 
 `Workspace::allow_bash_reads([".env.test".to_string()])` lets sandboxed commands read an

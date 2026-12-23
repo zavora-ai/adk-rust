@@ -1959,7 +1959,7 @@ impl HarnessAgentBuilder {
         let status = shell.status.clone();
 
         // 2. Instructions and the class registry.
-        let instructions = ProjectInstructions::load(workspace.root(), &self.instructions)?;
+        let instructions = ProjectInstructions::load_in(&workspace, &self.instructions)?;
         let instruction_state = Arc::new(InstructionState {
             instructions,
             trust_store: self
@@ -3244,8 +3244,12 @@ fn build_hook_runner(
     }
     #[cfg(not(feature = "sandbox"))]
     let _ = shell;
-    let state = instructions.clone();
-    Ok(Some(Arc::new(runner.with_workspace_trust(move || state.trusted()))))
+    let (state, loaded) = (instructions.clone(), instructions.clone());
+    Ok(Some(Arc::new(
+        runner
+            .with_workspace_trust(move || state.trusted())
+            .with_unchanged_programs(move || loaded.instructions.hooks_unchanged()),
+    )))
 }
 
 /// The long-term memory configuration of a builder (spec 3.1 §7.15.2).

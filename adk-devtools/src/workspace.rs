@@ -421,7 +421,7 @@ impl Workspace {
     }
 
     /// Set whether values in a command's output that look like secrets are replaced, as
-    /// [`redact_secrets`](crate::redact_secrets) does. On by default.
+    /// [`redact_command_output`](crate::redact_command_output) does. On by default.
     ///
     /// The result, the progress events and the output file are all redacted, so neither the
     /// model nor a session store receives the value. A secret that has no recognizable shape

@@ -93,7 +93,7 @@ struct Selected<'a> {
 /// - a check of the run's kill switch every 250 ms, killing the command's process group on
 ///   a freeze (I20);
 /// - on a failed sandboxed command, `sandbox: { enforcer, denialSuspected, hint }` in the
-///   result;
+///   result, and on any command `sandbox.note` when whole directories had to be kept from it;
 /// - the unsandboxed retry of a failed sandboxed call, on the host, consumed once (I25);
 /// - `harness.bash.begin` (write-ahead), `harness.bash.end` and
 ///   `harness.bash.retry_unsandboxed` audit records;
@@ -807,6 +807,16 @@ impl Tool for HarnessBashTool {
             };
             value["sandbox"] =
                 json!({ "enforcer": enforcer, "denialSuspected": suspected, "hint": hint });
+        }
+
+        #[cfg(feature = "sandbox")]
+        if selected.sandboxed
+            && let Some(sandbox) = &self.sandbox
+            && let Ok(Ok(value)) = &mut outcome
+            && let Some(note) = sandbox.launcher.whole_directories(self.workspace.root())
+        {
+            value["sandbox"]["enforcer"] = enforcer.into();
+            value["sandbox"]["note"] = note.into();
         }
 
         // A kept output records how its command ended, for `shell_output`.

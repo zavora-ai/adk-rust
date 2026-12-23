@@ -69,6 +69,7 @@ pub struct HookRunner {
     host: Arc<dyn CommandLauncher>,
     isolation: IsolationStatus,
     trusted: TrustCheck,
+    unchanged: TrustCheck,
     spent: Mutex<HashMap<String, Duration>>,
     session_notes: Mutex<HashMap<String, Vec<HookNote>>>,
 }
@@ -171,6 +172,7 @@ impl HookRunner {
             host: Arc::new(HostLauncher),
             isolation,
             trusted: Arc::new(|| false),
+            unchanged: Arc::new(|| true),
             spent: Mutex::new(HashMap::new()),
             session_notes: Mutex::new(HashMap::new()),
         }
@@ -198,6 +200,18 @@ impl HookRunner {
         trusted: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
         self.trusted = Arc::new(trusted);
+        self
+    }
+
+    /// Decides, before each run of a workspace hook, whether the workspace's hooks file and the
+    /// programs it names are still what the trust decision covers. A hook that is refused for a
+    /// change counts as failed, so one that guards calls blocks them.
+    #[must_use]
+    pub(crate) fn with_unchanged_programs(
+        mut self,
+        unchanged: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.unchanged = Arc::new(unchanged);
         self
     }
 
@@ -478,6 +492,11 @@ impl HookRunner {
                 break;
             }
             let launcher = match hook.isolation {
+                _ if hook.source == HookSource::Workspace && !(self.unchanged)() => Err(
+                    "the workspace's hooks file or a program it runs changed since the harness \
+                         loaded it; start the harness again to decide on the change"
+                        .to_string(),
+                ),
                 HookIsolation::Host
                     if mode == HarnessMode::Auto && hook.source != HookSource::Operator =>
                 {
@@ -1088,8 +1107,10 @@ impl ToolContext for HookScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::hooks::{HookEvent, HookFailure, HookSpec, PRE_TOOL_HOOK_TIMEOUT};
 
+    #[cfg(unix)]
     fn workspace() -> Workspace {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
@@ -1098,6 +1119,7 @@ mod tests {
         Workspace::new(root).allow_bash(true)
     }
 
+    #[cfg(unix)]
     fn runner(hooks: Vec<HookSpec>) -> HookRunner {
         let mut set = HookSet::new();
         for hook in hooks {
@@ -1106,6 +1128,7 @@ mod tests {
         HookRunner::new(set, workspace(), IsolationStatus::Host).with_workspace_trust(|| true)
     }
 
+    #[cfg(unix)]
     fn call<'a>(tool: &'a str, args: &'a Value) -> HookCall<'a> {
         HookCall { tool, args, class: "shell_host", acting: None, function_call_id: Some("c1") }
     }

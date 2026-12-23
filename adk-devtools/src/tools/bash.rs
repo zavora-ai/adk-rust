@@ -57,7 +57,7 @@ const PROGRESS_LINE_MAX: usize = 8192;
 /// ([`with_output_store`](Self::with_output_store)) the whole output, up to
 /// [`Workspace::max_output`] bytes, goes to a file the marker and the result's `output_id`
 /// name. Memory stays bounded either way. Values that look like secrets are replaced before
-/// any of these receives them ([`redact_secrets`](crate::redact_secrets)), unless
+/// any of these receives them ([`redact_command_output`](crate::redact_command_output)), unless
 /// [`Workspace::redact_bash_output`] turns that off.
 ///
 /// The command reads end of file from standard input and starts in a new session,
