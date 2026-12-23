@@ -15,12 +15,14 @@ use adk_kernel::{ProcessKind, ProcessMeta, ProcessStore, QueueClass, WakeSet};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-/// An in-memory run store that counts `wake` and `get` calls per run.
+/// An in-memory run store that counts `wake` and `get` calls per run, and fails the next
+/// `failing_wakes` wakes.
 #[derive(Default)]
 pub struct CountingRuns {
     pub inner: InMemoryRunStore,
     pub wakes: Mutex<HashMap<String, usize>>,
     pub reads: Mutex<HashMap<String, usize>>,
+    pub failing_wakes: Mutex<usize>,
 }
 
 impl CountingRuns {
@@ -68,6 +70,13 @@ impl DurableRunStore for CountingRuns {
 
     async fn wake(&self, run_id: &str) -> adk_core::Result<()> {
         *self.wakes.lock().unwrap().entry(run_id.to_string()).or_default() += 1;
+        {
+            let mut failing = self.failing_wakes.lock().unwrap();
+            if *failing > 0 {
+                *failing -= 1;
+                return Err(adk_core::AdkError::session("the connection was lost"));
+            }
+        }
         self.inner.wake(run_id).await
     }
 

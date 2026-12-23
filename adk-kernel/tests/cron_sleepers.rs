@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use adk_core::{
-    GovernanceControl, InMemoryRunStore, ManualClock, MissedFirePolicy, NewRun, RunRecord, RunState,
+    GovernanceControl, InMemoryRunStore, ManualClock, MissedFirePolicy, NewRun, OnConflict,
+    RunRecord, RunState,
 };
 use adk_kernel::stores::InMemoryCronWatermarkStore;
 use adk_kernel::{
@@ -90,8 +91,9 @@ async fn routine(kernel: &Kernel, run: NewRun, expr: &str) -> String {
 
 const TICK: Duration = Duration::from_millis(50);
 
-/// One sleeper is asleep and one still queued when the hour strikes: the first runs at once,
-/// and the second as soon as it can be claimed, by a kernel started since. Each runs once.
+/// One sleeper is asleep and one still queued, behind a process on its concurrency key, when
+/// the hour strikes: the first runs at once, and the second as soon as it can be claimed, by a
+/// kernel started since. Each runs once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tick_wakes_a_sleeper_that_is_still_queued_without_holding_up_the_others() {
     let morning = Morning::new();
@@ -100,8 +102,11 @@ async fn a_tick_wakes_a_sleeper_that_is_still_queued_without_holding_up_the_othe
     first.start().await.unwrap();
     let asleep = routine(&first, run_on(QueueClass::Background, "a"), HOURLY).await;
     in_state(runs, &asleep, RunState::Waiting).await;
-    let later = run_on(QueueClass::Background, "b").with_not_before(at(9, 0, 10));
-    let queued = routine(&first, later, HOURLY).await;
+    let on_key = |text| {
+        run_on(QueueClass::Background, text).with_concurrency_key("key", OnConflict::Enqueue)
+    };
+    let ahead = routine(&first, on_key("next year"), YEARLY).await;
+    let queued = routine(&first, on_key("b"), HOURLY).await;
     morning.watched(HOURLY).await;
 
     morning.clock.set(at(9, 0, 1));
@@ -116,7 +121,7 @@ async fn a_tick_wakes_a_sleeper_that_is_still_queued_without_holding_up_the_othe
 
     let second = morning.kernel("k2", TICK, |builder| builder);
     second.start().await.unwrap();
-    morning.clock.set(at(9, 0, 11));
+    second.processes().kill(&ahead, "make way").await.unwrap();
     in_state(runs, &queued, RunState::Completed).await;
     let nine = Some(keys::cron(&format!("kernel:{HOURLY}"), at(9, 0, 0)));
     assert_eq!(morning.woken_by(&asleep).await, nine);

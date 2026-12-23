@@ -2289,6 +2289,7 @@ impl WorkerHooks for KernelHooks {
             });
             return;
         }
+        let persisted = stored.is_some();
         let mut meta = stored.unwrap_or_else(|| sup.inferred_meta(run));
         let draining = sup.draining.load(Ordering::SeqCst);
         let label = match reason {
@@ -2298,10 +2299,17 @@ impl WorkerHooks for KernelHooks {
                     if draining {
                         meta.suspended_by = Some(Suspension::Drain);
                     } else if meta.wake.is_none() {
-                        if requested {
+                        if requested || !persisted {
                             meta.suspended_by = Some(Suspension::Manual);
                         } else {
-                            // Woken on its way to sleep: claimable since it parked.
+                            // Woken on its way to sleep, and claimable since it parked. One
+                            // that is not was already at work when its spent sleep request
+                            // reached it, and has no wake left.
+                            if run.not_before.is_none()
+                                && let Err(error) = sup.runs.wake(&run.run_id).await
+                            {
+                                tracing::warn!(process.pid = %run.run_id, error = %error, "could not wake a process its spent sleep request parked");
+                            }
                             sup.nudge();
                         }
                     }

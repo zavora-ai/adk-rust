@@ -1142,7 +1142,7 @@ const RECONCILE_SCAN_LIMIT: usize = 100_000;
 /// | Match | What the router does | Outcome |
 /// |---|---|---|
 /// | A `Waiting` process whose wake set holds a matching [`Wake`] | Records the [`WakeReason`] on its row, clears the wake set, then `DurableRunStore::wake` | [`WakeOutcome::Woke`] |
-/// | A cron tick, and a process that has not parked on its wake set yet | The same; the run store keeps the wake until the run parks | [`WakeOutcome::Woke`] |
+/// | A cron tick, and a process that has not parked on its wake set yet | The same; the run store keeps the wake until the run parks. A process queued for a later start is passed over | [`WakeOutcome::Woke`] |
 /// | No sleeper matched; a [`Trigger`] whose wake matches | Enqueues the trigger's run keyed [`keys::trigger`] and records its process, with the [`WakeReason`] | [`WakeOutcome::Spawned`], or [`WakeOutcome::Deduplicated`] when the key already holds a run |
 /// | A process the trigger started is unfinished | Applies the trigger's [`WakeOverlap`], and counts the firing on that process's row ([`SKIPPED_LABEL`], [`COALESCED_LABEL`]) | [`WakeOutcome::Skipped`] or [`WakeOutcome::Coalesced`], or `Spawned` |
 /// | A cron tick routed too late for the wake's `MissedFirePolicy` | Passes it over: a later occurrence was due, or under `skip` it is over a minute late | [`WakeOutcome::Missed`] for a trigger; nothing for a sleeper |
@@ -1268,7 +1268,8 @@ impl WakeRouter {
         let mut outcomes = Vec::new();
         // A recurring sleeper can still be on its way to sleep when its time comes, and its
         // next tick may be days away.
-        let states: &[RunState] = if event.key.starts_with("cron:") {
+        let tick = event.key.starts_with("cron:");
+        let states: &[RunState] = if tick {
             &[RunState::Waiting, RunState::Queued, RunState::Running]
         } else {
             &[RunState::Waiting]
@@ -1278,9 +1279,21 @@ impl WakeRouter {
             if expired || !wake.any_of.iter().any(|wake| wakes_sleeper(wake, &event, &run, now)) {
                 continue;
             }
-            // A tick routed again after a crash finds the successor of the process it woke,
-            // which carries that process's wake reason.
-            if WakeReason::recorded(&meta).is_some_and(|reason| reason.key == event.key) {
+            // A tick from before the start the process was spawned with: it is not on its way
+            // to sleep, and one that uses its wake set up would run at that start instead.
+            if run.state == RunState::Queued
+                && run.attempt == 0
+                && run.not_before.is_some_and(|start| start > event.at)
+            {
+                continue;
+            }
+            // A tick routed again after a crash finds the successor of the process it woke. The
+            // process's own reason does not tell: a wake that failed has recorded it too.
+            if tick
+                && let Some(parent) = &meta.parent
+                && let Some(parent) = self.processes.get(parent).await?
+                && WakeReason::recorded(&parent).is_some_and(|reason| reason.key == event.key)
+            {
                 continue;
             }
             self.wake_sleeper(&meta, &run, &event).await?;
