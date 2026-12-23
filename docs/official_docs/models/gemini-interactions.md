@@ -344,7 +344,7 @@ via `InteractionOptions` (re-exported from `adk_model::gemini`):
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `store` | `true` | Interactions are stored server-side so stateful continuation and observability work out of the box. |
-| `stateful` | `true` | Multi-turn conversations continue via `previous_interaction_id`; only the current turn's contents are sent when chaining. |
+| `stateful` | `true` | The model calls of a run continue each other via `previous_interaction_id`; a continuing request sends what the server does not hold yet, tool results included. |
 | `background` | `BackgroundMode::AgentTargetsOnly` | `background=true` for agent targets (Deep Research, long-running); `false` for model targets so chat turns stay low-latency. |
 | `poll_interval` | `1s` | How often a background interaction is polled until terminal. |
 
@@ -384,7 +384,8 @@ The transport forwards `max_output_tokens`, `temperature`, `top_p`, `seed`, and
 
 ### Tool errors
 
-A `function_result` step is sent with `is_error: true` when the agent answered the call as
+Every result of a turn's tool calls is sent, in the order of the calls. A `function_result`
+step is sent with `is_error: true` when the agent answered the call as
 `refused`, `not_run` or `failed` ([tool result status](../tools/function-tools.md#tool-result-status));
 a tool's own result, including one with an `error` field, is sent without it.
 
@@ -538,27 +539,32 @@ Interactions transport, `None` otherwise), and `Event` surfaces it via the
 `event.interaction_id`.
 
 Continuity is provider-neutral. `LlmRequest` carries an additive
-`previous_response_id: Option<String>` field that the `LlmAgent` populates from
-the most recent event's `interaction_id`. The Interactions transport maps it to
-the request's `previous_interaction_id` and sends **only the current turn's
-contents** (rather than the full transcript). No Gemini-specific glue lives in
-`adk-agent`; the field is unused (a no-op) for generateContent and other
-providers.
+`previous_response_id: Option<String>` field that the `LlmAgent` populates with the
+`interaction_id` of the run's previous model call. The Interactions transport maps it to
+the request's `previous_interaction_id` and sends **everything after the last turn that
+interaction holds**: the result of every parallel call, a failed call's error, and any
+message added since. No Gemini-specific glue lives in `adk-agent`; the field is unused (a
+no-op) for generateContent and other providers.
 
 ```text
-Turn 1:  request (transcript)        → interaction v1_abc   → event.interaction_id() == "v1_abc"
-Turn 2:  request previous_response_id = "v1_abc"
-         → previous_interaction_id = "v1_abc", sends only the new turn
+Call 1:  request (transcript)        → interaction v1_abc, which calls two tools
+Call 2:  request previous_response_id = "v1_abc"
+         → previous_interaction_id = "v1_abc", sends both function results
          → interaction v1_def        → event.interaction_id() == "v1_def"
 ```
 
-**Retention-window fallback.** Stored interactions expire, and the server answers an
-expired `previous_interaction_id` with `NotFound`.
+A run's first model call has no previous interaction, so it sends the full transcript of
+the session, including the signed `thought` steps the model returned.
 
-| Request | Expired `previous_interaction_id` |
-|---------|-----------------------------------|
-| Non-streaming (`StreamingMode::None` in `RunConfig`) | The request is rebuilt with the full transcript and no `previous_interaction_id`, and sent once more; the `NotFound` is not surfaced |
-| Streaming (`StreamingMode::SSE`, the `RunConfig` default) | The `NotFound` error fails the turn |
+**Falling back to the transcript.** The client records what the interactions it created
+hold. It sends the full transcript, without `previous_interaction_id`, when continuing would
+leave the server with another conversation than the request's:
+
+| Case | Request |
+|------|---------|
+| The history the interaction holds was rewritten, by compaction for example | Full transcript |
+| The request holds a model turn the interaction does not, such as another model's | Full transcript |
+| The stored interaction expired, which the server answers with `NotFound` | Sent once more with the full transcript, in streaming and non-streaming mode; the `NotFound` is not surfaced |
 
 ### Re-exported types
 

@@ -136,8 +136,10 @@ pub struct PiiMatch {
 /// where it is as byte ranges, so a caller holding positions for the text — the word boxes
 /// of a page read by OCR — can redact it elsewhere.
 ///
-/// As a [`Guardrail`], it redacts [`Part::Text`] parts only: an image part passes through
-/// unchanged, whatever text it shows. Personal text in images is redacted by `adk-vision`'s
+/// As a [`Guardrail`], it redacts [`Part::Text`] and [`Part::Thinking`] parts; when it redacts a
+/// thought, every thought of the content loses its signature, because a provider refuses a
+/// signed block that was edited or left out of its run. An image part passes through unchanged,
+/// whatever text it shows. Personal text in images is redacted by `adk-vision`'s
 /// `ImagePrivacyGuardrail`, which reads the image on the device and fills the boxes of the
 /// words these patterns match.
 pub struct PiiRedactor {
@@ -267,6 +269,7 @@ impl Guardrail for PiiRedactor {
     async fn validate(&self, content: &Content) -> GuardrailResult {
         let mut new_parts = Vec::new();
         let mut any_redacted = false;
+        let mut thought_redacted = false;
         let mut redacted_types = Vec::new();
 
         for part in &content.parts {
@@ -281,7 +284,22 @@ impl Guardrail for PiiRedactor {
                         new_parts.push(part.clone());
                     }
                 }
+                Part::Thinking { thinking, signature } => {
+                    let (redacted, found) = self.redact(thinking);
+                    thought_redacted |= !found.is_empty();
+                    any_redacted |= !found.is_empty();
+                    redacted_types.extend(found);
+                    new_parts
+                        .push(Part::Thinking { thinking: redacted, signature: signature.clone() });
+                }
                 _ => new_parts.push(part.clone()),
+            }
+        }
+        if thought_redacted {
+            for part in &mut new_parts {
+                if let Part::Thinking { signature, .. } = part {
+                    *signature = None;
+                }
             }
         }
 
@@ -516,5 +534,31 @@ mod tests {
         let content = Content::new("user").with_text("Hello world");
         let result = redactor.validate(&content).await;
         assert!(result.is_pass());
+    }
+
+    #[tokio::test]
+    async fn a_redacted_thought_leaves_no_signature_beside_it() {
+        let thought = |thinking: &str, signature: Option<&str>| Part::Thinking {
+            thinking: thinking.to_string(),
+            signature: signature.map(str::to_string),
+        };
+        let content = |parts| Content { role: "model".to_string(), parts };
+        let redactor = PiiRedactor::new();
+
+        let clean = content(vec![thought("Plan.", Some("sig-1"))]);
+        assert!(redactor.validate(&clean).await.is_pass());
+
+        let personal = content(vec![
+            thought("Plan.", Some("sig-1")),
+            thought("Mail ana@example.com.", Some("sig-2")),
+        ]);
+        let GuardrailResult::Transform { new_content, .. } = redactor.validate(&personal).await
+        else {
+            panic!("the address is redacted");
+        };
+        assert_eq!(
+            new_content.parts,
+            [thought("Plan.", None), thought("Mail [EMAIL REDACTED].", None)]
+        );
     }
 }

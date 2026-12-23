@@ -44,7 +44,6 @@ use adk_core::Result;
 use async_trait::async_trait;
 use fred::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::time::Duration;
 use tracing::instrument;
 
@@ -303,7 +302,7 @@ impl RedisMemoryService {
     async fn search_entries_in_key(
         &self,
         key: &str,
-        query_words: &HashSet<String>,
+        query_words: &[String],
         min_score: f32,
         matches: &mut Vec<(f32, MemoryEntry)>,
     ) -> Result<()> {
@@ -361,7 +360,7 @@ impl MemoryService for RedisMemoryService {
     async fn search(&self, req: SearchRequest) -> Result<SearchResponse> {
         let limit = req.limit.unwrap_or(10);
         let min_score = req.min_score.unwrap_or(0.0);
-        let query_words = crate::text::extract_words(&req.query);
+        let query_words = crate::text::search_words(&req.query);
         if query_words.is_empty() {
             return Ok(SearchResponse { memories: Vec::new() });
         }

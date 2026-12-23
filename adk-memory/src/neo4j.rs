@@ -768,7 +768,12 @@ impl MemoryService for Neo4jMemoryService {
 
             entries
         } else {
-            // Full-text search fallback
+            // Full-text search fallback. The index matches any word of a Lucene query; words
+            // alone hold no operator, wildcard or unbalanced quote to fail on.
+            let words = crate::text::search_words(&req.query);
+            if words.is_empty() {
+                return Ok(SearchResponse { memories: Vec::new() });
+            }
             let cypher = format!(
                 "CALL db.index.fulltext.queryNodes('memory_content', $query) \
                  YIELD node, score \
@@ -793,7 +798,7 @@ impl MemoryService for Neo4jMemoryService {
             );
 
             let mut query = neo4rs::query(&cypher)
-                .param("query", req.query.clone())
+                .param("query", words.join(" "))
                 .param("app_name", req.app_name.clone())
                 .param("user_id", req.user_id.clone())
                 .param("limit", limit as i64)

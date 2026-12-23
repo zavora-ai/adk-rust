@@ -87,7 +87,7 @@ async fn main() -> adk_core::Result<()> {
 }
 ```
 
-The in-memory and Redis backends split text into runs of Unicode letters and digits, score each entry by the share of query words it contains (`min_score` filters on that score), and return the highest-scoring, then newest, entries.
+Keyword search follows one rule on the in-memory, SQLite, Redis and PostgreSQL backends: a query is split into runs of Unicode letters and digits, English function words are left out, an entry matches when it contains any of the words that remain, and its score is the share of them it contains (`min_score` filters on that score). The highest-scoring, then newest, entries come first, so `What does my dog eat?` finds what is stored about the dog.
 
 ## Project-Scoped Memory
 
@@ -247,7 +247,7 @@ adk-memory = { version = "3.1.0", features = ["database-memory"] }
 
 | Backend | Behaviour |
 |---------|-----------|
-| SQLite | Search matches entries containing every query word; FTS5 syntax in the query is matched literally. |
+| SQLite | Query-based deletion removes only entries containing every query word; FTS5 syntax in a query is matched literally. |
 | Redis | Key segments are percent-encoded (`%` → `%25`, `:` → `%3A`); identifiers without either character keep their keys. `delete_user` deletes only the named user's keys. |
 | Neo4j | Entry ids are scoped by app, user, project and session; `add_session` merges on them, so re-ingesting a session updates it. Vector search over-fetches candidates before filtering to the tenant — see `Neo4jMemoryService::with_vector_candidate_cap`. |
 

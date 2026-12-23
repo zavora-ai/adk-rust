@@ -761,6 +761,43 @@ mod tests {
         assert_eq!(first.expect("one chunk expected").text(), "ok");
     }
 
+    /// Vertex takes one content per embedding request, so a batch is one request each.
+    #[tokio::test]
+    async fn a_batch_of_embeddings_is_one_request_per_content_in_order() {
+        let server = MockServer::start().await;
+        for (text, value) in [("first", 1.0), ("second", 2.0)] {
+            Mock::given(method("POST"))
+                .and(path(format!(
+                    "/v1/{PARENT}/publishers/google/models/gemini-2.5-flash:embedContent"
+                )))
+                .and(body_partial_json(json!({ "content": { "parts": [{ "text": text }] } })))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({ "embedding": { "values": [value] } })),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let requests = ["first", "second"]
+            .map(|text| EmbedContentRequest {
+                model: Model::GeminiEmbedding2,
+                content: crate::Message::embed(text).content,
+                task_type: None,
+                title: None,
+                output_dimensionality: None,
+            })
+            .to_vec();
+        let response = backend(&server.uri())
+            .await
+            .batch_embed_contents(crate::embedding::BatchEmbedContentsRequest { requests })
+            .await
+            .unwrap();
+        let values: Vec<_> = response.embeddings.into_iter().map(|e| e.values).collect();
+        assert_eq!(values, [[1.0], [2.0]]);
+    }
+
     fn cached_content_json(name: &str) -> Value {
         json!({
             "name": name,

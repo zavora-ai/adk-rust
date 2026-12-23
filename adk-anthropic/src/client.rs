@@ -20,7 +20,7 @@ use crate::observability::{
     CLIENT_REQUEST_DURATION, CLIENT_REQUEST_ERRORS, CLIENT_REQUEST_RETRIES, CLIENT_REQUESTS,
     CLIENT_RETRY_BACKOFF,
 };
-use crate::sse::{process_json_sse, process_sse_with_timeout};
+use crate::sse::{DEFAULT_MAX_EVENT_BYTES, SseLimits, process_json_sse, process_sse_with_limits};
 use crate::types::{
     BatchRequest, BatchResultItem, FileListParams, FileMetadata, FileObject, FilePage, Message,
     MessageBatch, MessageCountTokensParams, MessageCreateParams, MessageStreamEvent,
@@ -161,6 +161,8 @@ pub struct Anthropic {
     detailed_errors: bool,
     /// The longest `retry-after` delay a retry waits for; a longer one returns the error.
     max_retry_after: Duration,
+    /// Largest event a stream accepts.
+    max_stream_event_bytes: usize,
 }
 
 impl std::fmt::Debug for Anthropic {
@@ -390,6 +392,7 @@ impl Anthropic {
             allow_insecure_http: false,
             detailed_errors: false,
             max_retry_after: DEFAULT_MAX_RETRY_AFTER,
+            max_stream_event_bytes: DEFAULT_MAX_EVENT_BYTES,
         })
     }
 
@@ -607,6 +610,33 @@ impl Anthropic {
         self.timeout = idle;
         self.idle_timeout = Some(idle);
         Ok(self)
+    }
+
+    /// Sets the largest event a stream accepts, 8 MiB by default.
+    ///
+    /// A server tool's result, such as a fetched page or a program's output, arrives whole in
+    /// one event. A larger event is returned as a streaming error, and one that grows past
+    /// the limit without ending also ends the stream, so a stream never holds more than the
+    /// limit and one network chunk.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use adk_anthropic::Anthropic;
+    ///
+    /// let client = Anthropic::new(Some("placeholder-api-key".to_string()))?
+    ///     .with_max_stream_event_bytes(32 * 1024 * 1024);
+    /// # let _ = client;
+    /// # Ok::<(), adk_anthropic::Error>(())
+    /// ```
+    #[must_use]
+    pub fn with_max_stream_event_bytes(mut self, bytes: usize) -> Self {
+        self.max_stream_event_bytes = bytes;
+        self
+    }
+
+    fn sse_limits(&self) -> SseLimits {
+        SseLimits::new(self.idle_timeout, self.max_stream_event_bytes)
     }
 
     /// Returns the request timeout set by [`with_timeout`](Self::with_timeout).
@@ -1398,7 +1428,7 @@ impl Anthropic {
         let stream = response.bytes_stream();
 
         // Create an SSE processor
-        Ok(process_sse_with_timeout(stream, self.idle_timeout))
+        Ok(process_sse_with_limits(stream, self.sse_limits()))
     }
 
     /// Send a message to the API and stream response events.
@@ -1623,9 +1653,7 @@ impl Anthropic {
 
         CLIENT_REQUEST_DURATION.add(start.elapsed().as_secs_f64());
         match response {
-            Ok(response) => {
-                Ok(process_sse_with_timeout(response.bytes_stream(), self.idle_timeout))
-            }
+            Ok(response) => Ok(process_sse_with_limits(response.bytes_stream(), self.sse_limits())),
             Err(error) => {
                 CLIENT_REQUEST_ERRORS.click();
                 Err(error)
@@ -1792,7 +1820,7 @@ impl Anthropic {
                 return Err(error);
             }
         };
-        Ok(process_json_sse(response.bytes_stream(), self.idle_timeout))
+        Ok(process_json_sse(response.bytes_stream(), self.sse_limits()))
     }
 
     /// Send a message to the API with logging and get a streaming response.
@@ -2753,6 +2781,7 @@ mod tests {
             allow_insecure_http: false,
             detailed_errors: false,
             max_retry_after: DEFAULT_MAX_RETRY_AFTER,
+            max_stream_event_bytes: DEFAULT_MAX_EVENT_BYTES,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));
@@ -2793,6 +2822,7 @@ mod tests {
             allow_insecure_http: false,
             detailed_errors: false,
             max_retry_after: DEFAULT_MAX_RETRY_AFTER,
+            max_stream_event_bytes: DEFAULT_MAX_EVENT_BYTES,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));
@@ -2831,6 +2861,7 @@ mod tests {
             allow_insecure_http: false,
             detailed_errors: false,
             max_retry_after: DEFAULT_MAX_RETRY_AFTER,
+            max_stream_event_bytes: DEFAULT_MAX_EVENT_BYTES,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));
@@ -2870,6 +2901,7 @@ mod tests {
             allow_insecure_http: false,
             detailed_errors: false,
             max_retry_after: DEFAULT_MAX_RETRY_AFTER,
+            max_stream_event_bytes: DEFAULT_MAX_EVENT_BYTES,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));
@@ -3412,6 +3444,7 @@ mod tests {
             allow_insecure_http: false,
             detailed_errors: false,
             max_retry_after: DEFAULT_MAX_RETRY_AFTER,
+            max_stream_event_bytes: DEFAULT_MAX_EVENT_BYTES,
         };
 
         let attempt_counter = Arc::new(AtomicUsize::new(0));

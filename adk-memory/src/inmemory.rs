@@ -360,7 +360,7 @@ impl MemoryService for InMemoryMemoryService {
     }
 
     async fn search(&self, req: SearchRequest) -> Result<SearchResponse> {
-        let query_words = crate::text::extract_words(&req.query);
+        let query_words = crate::text::search_words(&req.query);
         let limit = req.limit.unwrap_or(10);
         let min_score = req.min_score.unwrap_or(0.0);
 
