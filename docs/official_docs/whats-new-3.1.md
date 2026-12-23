@@ -182,6 +182,13 @@ These behave differently without a code change:
 - Tool wrappers in `adk-auth`, `adk-harness` and the other wrapping crates forward a call's
   intent and resource lanes, so a wrapped tool is governed as the tool it wraps.
 
+## Known Issues
+
+- **A question of an MCP server left open while you send another message.** When a tool on an MCP
+  server asks a question of its own during an approved call, answer it before you send another
+  message in that session. A message sent in between can make the agent report the call as done
+  although it did not run. 3.0 behaves the same.
+
 ## Not in 3.1.0
 
 | Item | State |
