@@ -155,3 +155,10 @@ async fn an_unmigrated_store_fails_with_a_store_error() {
     let error = SqliteProcessStore::new(pool).get("run-1").await.expect_err("no table");
     assert!(matches!(error, KernelError::Store { backend: "sqlite", .. }), "{error}");
 }
+
+/// Two kernels on one database, as two processes are, record each model call once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spend_is_recorded_once() {
+    let database = FileDatabase::new(Journal::HarnessDb);
+    crate::common::spend_is_recorded_once([database.open().await, database.open().await]).await;
+}

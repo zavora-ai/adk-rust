@@ -131,6 +131,8 @@ pub(crate) struct LocalRun {
     pub(crate) turn: RunUsage,
     /// The part of `turn` already attributed.
     pub(crate) turn_attributed: RunUsage,
+    /// Held from the reading of the spend to its record, so an amount is recorded once.
+    pub(crate) attributing: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// What every kernel part shares: the stores, the bus, the kill switch, the workers.
@@ -562,8 +564,26 @@ impl Supervision {
     /// Attributes the spend the hosted agent counted since the last attribution to `pid`,
     /// on today's row (spec 3.2 §7.10): the counter of its [`ProgressSource`] when that
     /// keeps one, else the usage the turn's events carried.
-    pub(crate) async fn attribute(&self, pid: &str) {
-        let Some(local) = self.local.lock().unwrap_or_else(|e| e.into_inner()).get(pid).cloned()
+    ///
+    /// The tick, a model call and the end of a claim can ask for it at once; each amount is
+    /// recorded once.
+    pub(crate) async fn attribute(self: &Arc<Self>, pid: &str) {
+        // On a task of its own, which a caller dropped half-way does not stop between counting
+        // an amount as attributed and recording it.
+        let (sup, process) = (Arc::clone(self), pid.to_string());
+        let recording = tokio::spawn(async move { sup.record_spend(&process).await });
+        if let Err(error) = recording.await {
+            tracing::warn!(process.pid = pid, error = %error, "could not attribute the process's spend");
+        }
+    }
+
+    /// Records what `pid` spent since its last record; see [`attribute`](Self::attribute).
+    async fn record_spend(&self, pid: &str) {
+        let claim = || self.local.lock().unwrap_or_else(|e| e.into_inner()).get(pid).cloned();
+        let Some(LocalRun { attributing, .. }) = claim() else { return };
+        let _recording = attributing.lock().await;
+        // Read again: the caller that held the lock moved it, or ended the claim.
+        let Some(local) = claim().filter(|local| Arc::ptr_eq(&local.attributing, &attributing))
         else {
             return;
         };
@@ -605,7 +625,9 @@ impl Supervision {
         let now = self.clock.now();
         {
             let mut table = self.local.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = table.get_mut(pid) {
+            if let Some(entry) =
+                table.get_mut(pid).filter(|claim| Arc::ptr_eq(&claim.attributing, &attributing))
+            {
                 if from_source {
                     entry.last = Some(usage);
                 } else {
@@ -634,7 +656,7 @@ impl Supervision {
     }
 
     /// Attributes the spend of every process this replica runs.
-    pub(crate) async fn attribute_all(&self) {
+    pub(crate) async fn attribute_all(self: &Arc<Self>) {
         let pids: Vec<String> =
             self.local.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
         for pid in pids {
@@ -642,10 +664,19 @@ impl Supervision {
         }
     }
 
-    /// Ends this replica's watch of `pid`, attributing what it spent since the last tick.
-    pub(crate) async fn release(&self, pid: &str) {
-        self.attribute(pid).await;
-        self.local.lock().unwrap_or_else(|e| e.into_inner()).remove(pid);
+    /// Ends this replica's watch of the claim `run` parked or finished from, attributing what
+    /// it spent since the last tick.
+    pub(crate) async fn release(self: &Arc<Self>, run: &RunRecord) {
+        self.attribute(&run.run_id).await;
+        let mut table = self.local.lock().unwrap_or_else(|e| e.into_inner());
+        // A run woken as it parked can be claimed again before this: that claim is watched on.
+        let ended = table.get(&run.run_id).is_some_and(|claim| {
+            claim.run.lease_epoch < run.lease_epoch
+                || (claim.run.lease_epoch == run.lease_epoch && run.state != RunState::Running)
+        });
+        if ended {
+            table.remove(&run.run_id);
+        }
     }
 }
 
@@ -2198,9 +2229,9 @@ impl WorkerHooks for KernelHooks {
             Some(progress) => progress.usage(run).await.ok().flatten(),
             None => None,
         };
-        sup.local.lock().unwrap_or_else(|e| e.into_inner()).insert(
-            run.run_id.clone(),
-            LocalRun {
+        {
+            let mut table = sup.local.lock().unwrap_or_else(|e| e.into_inner());
+            let mut claim = LocalRun {
                 run: run.clone(),
                 partition: meta.partition.clone(),
                 claimed_at: sup.clock.now(),
@@ -2210,8 +2241,21 @@ impl WorkerHooks for KernelHooks {
                 attributed: 0,
                 turn: RunUsage::default(),
                 turn_attributed: RunUsage::default(),
-            },
-        );
+                attributing: Arc::default(),
+            };
+            // The claim before this one is still watched here: what it spent and what of that
+            // is recorded carry over, or the part between the two would be lost.
+            if let Some(earlier) = table.get(&run.run_id)
+                && earlier.run.lease_epoch + 1 == run.lease_epoch
+            {
+                claim.baseline = earlier.baseline.clone();
+                claim.last = earlier.last.clone();
+                claim.turn = earlier.turn.clone();
+                claim.turn_attributed = earlier.turn_attributed.clone();
+                claim.attributing = Arc::clone(&earlier.attributing);
+            }
+            table.insert(run.run_id.clone(), claim);
+        }
         sup.publish(KernelEvent::Process {
             pid: run.run_id.clone(),
             from,
@@ -2270,7 +2314,7 @@ impl WorkerHooks for KernelHooks {
 
     async fn on_park(&self, run: &RunRecord, reason: ParkReason) {
         let sup = &self.sup;
-        sup.release(&run.run_id).await;
+        sup.release(run).await;
         if reason == ParkReason::AwaitingApproval
             && let Some(subagents) = self.subagents_of(run)
         {
@@ -2368,7 +2412,7 @@ impl WorkerHooks for KernelHooks {
         } else {
             self.run_finished.on_finish(run).await;
         }
-        sup.release(&run.run_id).await;
+        sup.release(run).await;
         // A finished run's approved crossing reads end with it (spec 3.2 §13 Q3).
         if run.state.is_terminal() {
             let finished = crate::partition::CrossingRun::Durable(run.run_id.clone());
