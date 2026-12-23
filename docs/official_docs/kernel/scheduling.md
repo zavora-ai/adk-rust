@@ -10,8 +10,20 @@ day's budget, and a human turn preempts background work when its partition is fu
 | Quotas | Per partition: `max_running` and `max_queued` processes, a `daily_spend_cap`, and `daily_caps` per usage unit, enforced at admission |
 | Preemption | An interactive process that finds its partition at `max_running` takes the slot of the youngest `background` process, which parks at its next model-call boundary and is requeued when the interactive one finishes |
 | Quiet hours | Proactive and maintenance processes never start inside the window; interactive and approval-woken runs always may |
-| Cost-aware admission | A background or proactive process starts only while the partition's spend today, plus its budget's cost cap, stays within the cap, and its usage of every capped unit today is below that unit's cap; otherwise it sleeps until `BudgetReplenished` |
+| Cost-aware admission | A background or proactive process starts only while the partition's spend today, plus what its own cost cap leaves it, stays within the cap, and its usage of every capped unit today is below that unit's cap; otherwise it sleeps until `BudgetReplenished` |
 | Fairness | The quotas bound every partition within a queue, so none starves another; nothing orders claims across partitions |
+
+## A cap reached while a process runs
+
+A background or proactive process that is running when its partition reaches the daily spend
+cap, a unit cap or the daily proactive budget, or its added agent's own daily limit, makes no
+further model call. The kernel checks after every model call of the process and at every
+scheduler tick, so another process's spend and a cap a person lowers count too. The process
+parks as admission would have held it — the same wake set and label — finishes the tool calls
+it already started, and continues when the budget replenishes with every completed call kept.
+
+A partition overshoots its cap by at most the model calls its processes had in flight.
+Interactive processes are never held.
 
 ## Admission
 
@@ -33,6 +45,17 @@ that says why, and carries the label `kernel.admission`:
 | Budget | `budgetReplenished { partition }` | `budget` | When the partition's budget has room again: a new UTC day, or a cap raised or removed. A change of the area's spending limit or of the partition record over the control plane wakes it at once; any other change — `Partitions::put`, the kernel's quotas or daily proactive budget at a restart — at the next scheduler tick |
 | Its agent's daily limit | `at` the next UTC midnight | `the agent's daily limit` | The next UTC day, or at once when the added agent's daily limit changes |
 | A slot | `manual` | `quota` | When a process of its partition parks or finishes; human turns first, then oldest first |
+
+A process starts only on a day that has the cost it declared left:
+
+| Declared by | Must be left of the day's cap |
+|---|---|
+| An agenda item's budget | Its cost cap |
+| `runLimits.budget.maxCostMicroUsd` in the run's input, or `goal --max-cost` | That cost, at most the day's whole cap |
+| Nothing, or any of these once the process has called a model | Anything |
+
+A process that has started goes on after an approval, a lifted freeze, a preemption or a
+restart while the cap is not used up; it parks at its next model call once it is.
 
 An agenda item the kernel schedules during quiet hours is enqueued with `not_before` at the
 window's end, so its worker does not claim it until then. Admission runs again at every
@@ -111,7 +134,9 @@ A cron wake, `Wake::Cron { expr, missed }`, fires on a six-field cron expression
 first, in UTC (spec 3.2 §7.4). A standing trigger on one starts a process at each occurrence,
 as its [overlap](#overlapping-firings) allows; a process asleep on one wakes at each
 occurrence, and its successor sleeps on the same wake. An occurrence that comes due while a
-kernel watches the expression, and reaches the router on time, fires. `missed`, an
+kernel watches the expression, and reaches the router on time, fires. It also wakes a process
+that was spawned or re-armed just before it and is still queued or on its way to sleep: that
+process runs as soon as a worker is free, and the other sleepers do not wait for it. `missed`, an
 `adk_core::MissedFirePolicy`, decides the occurrences that came due while the kernel could not
 act on them. It has no default, so every cron wake names one:
 

@@ -11,7 +11,7 @@
 #![cfg(feature = "background")]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use adk_agent::LlmAgentBuilder;
@@ -19,8 +19,8 @@ use adk_core::audit_log::{AuditTrail, InMemoryAuditRecorder};
 use adk_core::run_store::RunCheckpointRef;
 use adk_core::{
     ApprovalScope, ApprovalStore, DurableRunStore, GovernanceControl, InMemoryActionLedger,
-    InMemoryApprovalStore, InMemoryRunStore, Llm, NewRun, Part, Result, RunRecord, RunState, Tool,
-    ToolApproval, ToolContext, ToolEffect,
+    InMemoryApprovalStore, InMemoryRunStore, Llm, ManualClock, NewRun, Part, Result, RunRecord,
+    RunState, Tool, ToolApproval, ToolContext, ToolEffect,
 };
 use adk_model::{ScriptedLlm, ScriptedResponse};
 use adk_runner::Runner;
@@ -992,6 +992,96 @@ async fn suspend_reaches_only_agent_attempts_in_flight() {
     assert_eq!(finished.result, Some(json!({ "settled": true })));
     worker.shutdown().await;
     assert_eq!(hooks.take(), vec![Seen::claim(), Seen::finish(RunState::Completed)]);
+}
+
+/// Suspends the first attempt of a run from its claim hook, as the kernel does for a sleeper.
+#[derive(Default)]
+struct SuspendsFirst(OnceLock<DurableWorker>);
+
+#[async_trait]
+impl WorkerHooks for SuspendsFirst {
+    async fn on_claim(&self, run: &RunRecord) {
+        if run.attempt == 1 {
+            assert!(self.0.get().unwrap().suspend(&run.run_id));
+        }
+    }
+}
+
+/// Reports that its call is in flight, and answers a moment later.
+struct SlowAnswer(Arc<Semaphore>);
+
+#[async_trait]
+impl Llm for SlowAnswer {
+    fn name(&self) -> &str {
+        "slow"
+    }
+
+    async fn generate_content(
+        &self,
+        _request: adk_core::LlmRequest,
+        _stream: bool,
+    ) -> Result<adk_core::LlmResponseStream> {
+        self.0.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let response = adk_core::LlmResponse {
+            content: Some(adk_core::Content::new("model").with_text("Posted the standup.")),
+            turn_complete: true,
+            ..Default::default()
+        };
+        Ok(Box::pin(futures::stream::iter([Ok(response)])))
+    }
+}
+
+/// An attempt that outlived its lease and stops at its model-call boundary ends its own turn,
+/// not the turn of the attempt that replaced it on the same session: that one answers, and the
+/// run is not completed without an answer.
+#[tokio::test]
+async fn an_attempt_that_stops_leaves_the_one_that_replaced_it_running() {
+    let clock = ManualClock::new(chrono::Utc::now());
+    let runs: Arc<dyn DurableRunStore> =
+        Arc::new(InMemoryRunStore::new().with_clock(Arc::new(clock.clone())));
+    let in_flight = Arc::new(Semaphore::new(0));
+    let turns = Arc::new(AtomicUsize::new(0));
+    let agent = LlmAgentBuilder::new("assistant")
+        .model(Arc::new(SlowAnswer(Arc::clone(&in_flight))))
+        // The first turn stalls before its model call until the second attempt makes its own.
+        .before_callback(Box::new(move |_| {
+            let (clock, in_flight) = (clock.clone(), Arc::clone(&in_flight));
+            let first = turns.fetch_add(1, Ordering::SeqCst) == 0;
+            Box::pin(async move {
+                if first {
+                    clock.advance(Duration::from_secs(120));
+                    in_flight.acquire().await.expect("open").forget();
+                }
+                Ok(None)
+            })
+        }))
+        .build()
+        .unwrap();
+    let runner = Runner::builder()
+        .app_name("app")
+        .agent(Arc::new(agent))
+        .session_service(Arc::new(InMemorySessionService::new()) as Arc<dyn SessionService>)
+        .build()
+        .unwrap();
+    let hooks = Arc::new(SuspendsFirst::default());
+    // No heartbeat falls into the test, so nothing else tells the first attempt.
+    let worker = DurableWorker::new(Arc::clone(&runs))
+        .with_agent("assistant", Arc::new(runner))
+        .with_hooks(Arc::clone(&hooks) as Arc<dyn WorkerHooks>)
+        .with_config(worker_config("w").with_lease_ttl(Duration::from_secs(60)));
+    assert!(hooks.0.set(worker.clone()).is_ok());
+    let handle = worker.spawn();
+    let run = NewRun::new("default", "app", "alice", "assistant", json!({ "text": "post it" }))
+        .with_session_id("s1");
+    let run = runs.enqueue(run).await.unwrap().record().cloned().unwrap();
+
+    let finished = run_in_state(&runs, &run.run_id, RunState::Completed).await;
+    assert_eq!(
+        (finished.attempt, finished.result.as_ref().map(|result| result["text"].clone())),
+        (2, Some(json!("Posted the standup.")))
+    );
+    handle.shutdown().await;
 }
 
 /// Returns the same wake text for every claim.

@@ -102,7 +102,7 @@ See [Team](team.md), [Plans and goals](plan-and-goals.md) and [Memory](memory.md
 | `budget(RunBudget)` | none | Resource limits for every run |
 | `spend_ledger(ledger)` | none | The ledger model calls reserve budget against |
 | `audit_log(log)` | an ephemeral signed log with feature `auth` | Where audit records go; the runner's own log takes precedence |
-| `loop_guard(LoopGuard)` | off | Tightens a looping session to `read_only` and ends the turn (feature `observe`) |
+| `loop_guard(LoopGuard)` | off; on in `adk-rust goal` and `up` | Tightens a looping session to `read_only` and ends the turn (feature `observe`) |
 | `rbac(RbacMap)` | none | A permission per tool class (feature `auth`) |
 | `credentials(broker)`, `shell_credential(resource)` | none | Per-call shell credentials (feature `auth`) |
 

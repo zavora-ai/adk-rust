@@ -23,7 +23,7 @@
 //! | Item | Spec |
 //! |---|---|
 //! | [`Kernel`], [`KernelBuilder`], [`KernelConfig`], [`KernelHealth`], [`KernelState`] | §7.2 |
-//! | [`Process`], [`ProcessMeta`], [`ProcessView`], [`GoalProgress`], [`ProcessKind`], [`Suspension`], [`ProcessTable`], [`ProcessSpec`], [`ProgressSource`] | §7.3 |
+//! | [`Process`], [`ProcessMeta`], [`ProcessView`], [`GoalProgress`], [`GoalOutcome`], [`ProcessKind`], [`Suspension`], [`ProcessTable`], [`ProcessSpec`], [`ProgressSource`] | §7.3 |
 //! | [`inventory`]: [`KernelInventory`](inventory::KernelInventory), [`InventoryWarning`](inventory::InventoryWarning), [`Kernel::inventory`], `GET /api/kernel/inventory`; `KernelBuilder::signals` and `Kernel::signal_sink` (feature `charter`) | §7.1, §7.4 |
 //! | [`stores::KernelStores`], [`stores::StoreUse`], [`stores::StoreOrigin`]: every stateful store on one backend, [`KernelBuilder::stores`], [`KernelBuilder::require_durable`], [`Kernel::store_uses`] | §7.1, §13 Q8 |
 //! | [`ProcessStore`], [`ProcessFilter`], [`SpendScope`], [`InMemoryProcessStore`], `SqliteProcessStore`, `PostgresProcessStore`, `RedisProcessStore`, `MongoProcessStore`, `FirestoreProcessStore`, `Neo4jProcessStore` | §7.3, §13 Q8 |
@@ -164,8 +164,8 @@ pub use partition::{
     RecurringCrossing,
 };
 pub use process::{
-    GoalProgress, Process, ProcessHandle, ProcessKind, ProcessMeta, ProcessSpec, ProcessTable,
-    ProcessView, ProgressSource, RunUsage, Suspension,
+    GoalOutcome, GoalProgress, Process, ProcessHandle, ProcessKind, ProcessMeta, ProcessSpec,
+    ProcessTable, ProcessView, ProgressSource, RunUsage, Suspension,
 };
 pub use review::{AgedProcess, ReviewReport, RuleAge, StaleRule, StandingRuleSource};
 pub use sched::{QueueClass, QuietHours, Quotas};
@@ -222,6 +222,7 @@ pub use stores::{
     ProcessFilter, ProcessStore, SpendScope, UsageTotals,
 };
 pub use subagents::{SUBAGENT_LABEL, SUBAGENT_NAME_LABEL, SUBAGENT_NOTICE_SOURCE, SubagentHandle};
+pub use supervise::ADMISSION_LABEL;
 pub use vision::{
     VISION_PAYLOAD_KIND, VisionWakeSource, VisualFrame, VisualRegion, VisualWake, vision_payload,
 };

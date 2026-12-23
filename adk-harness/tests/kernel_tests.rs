@@ -18,12 +18,13 @@ use adk_core::{
     ToolConfirmationRequest,
 };
 use adk_harness::{
-    GOAL_STALL_WINDOW, GOAL_TARGET, GoalSpec, GoalStatus, HarnessDecision, HarnessMode,
+    GOAL_STALL_WINDOW, GOAL_TARGET, GoalRecord, GoalRubric, GoalSpec, GoalStatus, HarnessDecision,
+    HarnessMode,
 };
 use adk_kernel::control::ControlPlaneConfig;
 use adk_kernel::{
-    InMemoryProcessStore, Kernel, KernelConfig, ProcessFilter, ProcessKind, ProcessSpec,
-    ProcessStore, QueueClass, SpendScope, Suspension, Wake, WakeSet,
+    GoalOutcome, InMemoryProcessStore, Kernel, KernelConfig, ProcessFilter, ProcessKind,
+    ProcessSpec, ProcessStore, QueueClass, SpendScope, Suspension, Wake, WakeSet,
 };
 use adk_model::ScriptedResponse;
 use adk_server::background::DurableWorkerConfig;
@@ -196,6 +197,94 @@ async fn a_goal_that_repeats_its_check_result_parks_suspended_with_a_record() {
     let progress = view.goal.expect("the stalled goal shows its progress");
     assert_eq!(progress.iteration, GOAL_STALL_WINDOW);
     assert_eq!(progress.last_check_exit, Some(1));
+    kernel.stop().await.unwrap();
+}
+
+/// Test runners print how long they took: the same failure is the same result whatever it took.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_failure_stalls_the_goal_though_its_duration_changes() {
+    let script =
+        (0..8).flat_map(|n| [write(&format!("step-{n}.txt")), text("working")]).collect::<Vec<_>>();
+    let f = fixture(script, |b| b.mode(HarnessMode::Auto).without_default_members()).await;
+    let runs: Arc<dyn DurableRunStore> = Arc::new(InMemoryRunStore::new());
+    let (kernel, f, _) = kernel(f, &runs);
+    kernel.start().await.unwrap();
+    // One file more each time, so the duration it prints is another one.
+    let check = "n=$(ls step-*.txt | wc -l | tr -d ' '); \
+                 echo \"3 passed; 1 failed; finished in 0.5${n}s\"; false";
+    let pid = start(&f, goal(check, 8)).await;
+    in_state(&runs, &pid, RunState::Waiting).await;
+    let stalled = f.records("harness.goal.stalled");
+    assert_eq!(stalled[0].ext["reason"], "same_check");
+    assert_eq!(stalled[0].ext["iteration"], GOAL_STALL_WINDOW);
+    kernel.stop().await.unwrap();
+}
+
+/// A check whose count goes down is progress, so the goal keeps its iterations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_count_that_falls_is_progress() {
+    let script =
+        (0..5).flat_map(|n| [write(&format!("step-{n}.txt")), text("working")]).collect::<Vec<_>>();
+    let f = fixture(script, |b| b.mode(HarnessMode::Auto).without_default_members()).await;
+    let runs: Arc<dyn DurableRunStore> = Arc::new(InMemoryRunStore::new());
+    let (kernel, f, _) = kernel(f, &runs);
+    kernel.start().await.unwrap();
+    let check = "left=$((5 - $(ls step-*.txt | wc -l))); echo \"$left of 5 tests failed\"; \
+                 test $left -eq 0";
+    let pid = start(&f, goal(check, 8)).await;
+    in_state(&runs, &pid, RunState::Completed).await;
+    assert!(f.records("harness.goal.stalled").is_empty());
+    let state = f.harness.goal(&f.user, &f.session).await.unwrap().unwrap();
+    assert_eq!((state.status, state.iteration), (GoalStatus::Done, 5));
+    kernel.stop().await.unwrap();
+}
+
+/// A graded goal may be answered in text: the grader reads the answer, so an iteration
+/// without a tool call is work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_graded_goal_answered_in_text_does_not_stall() {
+    let grade = |passed: bool| {
+        let verdict = json!({ "passed": passed, "feedback": "name the price" });
+        text(&json!({ "criterion_1": verdict, "summary": "graded" }).to_string())
+    };
+    let script = vec![text("Try it."), grade(false), text("Try it for $9."), grade(true)];
+    let f = fixture(script, |b| b.mode(HarnessMode::Auto).without_default_members()).await;
+    let runs: Arc<dyn DurableRunStore> = Arc::new(InMemoryRunStore::new());
+    let (kernel, f, _) = kernel(f, &runs);
+    kernel.start().await.unwrap();
+    let spec = GoalSpec::new("write a tagline").with_rubric(GoalRubric::new(["names the price"]));
+    let pid = start(&f, spec).await;
+    in_state(&runs, &pid, RunState::Completed).await;
+    assert!(f.records("harness.goal.stalled").is_empty());
+    let state = f.harness.goal(&f.user, &f.session).await.unwrap().unwrap();
+    assert_eq!((state.status, state.iteration), (GoalStatus::Done, 2));
+    kernel.stop().await.unwrap();
+}
+
+/// The run of a goal that used up its iterations completes; the process view says how the
+/// goal ended, and stops saying it once another goal has taken the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exhausted_goal_says_so_in_its_process_view() {
+    let f = fixture(vec![write("a.txt"), text("tried")], |b| {
+        b.mode(HarnessMode::Auto).without_default_members()
+    })
+    .await;
+    let runs: Arc<dyn DurableRunStore> = Arc::new(InMemoryRunStore::new());
+    let (kernel, f, _) = kernel(f, &runs);
+    kernel.start().await.unwrap();
+    let pid = start(&f, goal("false", 1)).await;
+    in_state(&runs, &pid, RunState::Completed).await;
+    let shown =
+        || async { kernel.processes().get(&pid).await.unwrap().unwrap().view.goal.unwrap() };
+    assert_eq!(shown().await.outcome, Some(GoalOutcome::Exhausted));
+
+    let goals = f.harness.agent().runtime().goal_store().clone();
+    let (user, session) = (f.user.as_ref(), f.session.as_ref());
+    let mut next = GoalRecord::start(goal("true", 1));
+    next.state.status = GoalStatus::Done;
+    next.state.updated_at = chrono::Utc::now() + chrono::TimeDelta::hours(1);
+    goals.set(APP, user, session, next).await.unwrap();
+    assert_eq!(shown().await.outcome, None, "the run did not end that goal");
     kernel.stop().await.unwrap();
 }
 

@@ -12,6 +12,11 @@
 //! While a session's goal runs and the session is in Ask or Auto, every turn of the harness
 //! runs the goal engine, so the same `Runner` serves `Harness::start_goal`, a resumed goal
 //! and a `DurableWorker` claiming target [`GOAL_TARGET`].
+//!
+//! A goal's own budget ([`GoalSpec::budget`]) is one total over every run that works on it: a
+//! tracker nested in the run's counts the goal's model calls, tools and grading rounds, and
+//! what it counted is kept with the goal ([`GoalState::spent`]) after each model call, so an
+//! approval, a restart or a `--resume` continues it.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock as StdRwLock};
@@ -19,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use adk_core::audit_log::{AuditActor, AuditRecordDraft, AuditRecordKind};
 use adk_core::{
-    AdkError, Agent, Content, ErrorCategory, ErrorComponent, Event, EventStream, InvocationContext,
-    Llm, Result, Tool,
+    AdkError, Agent, BudgetExceeded, BudgetTracker, Content, ErrorCategory, ErrorComponent, Event,
+    EventStream, InvocationContext, Llm, Result, RunBudget, RunSpend, Tool,
 };
 use adk_devtools::{BashTool, CommandLauncher, Workspace};
 use async_trait::async_trait;
@@ -31,8 +36,9 @@ use tokio::sync::RwLock;
 use tracing::Instrument;
 
 use crate::audit::{HARNESS_AUDIT_KIND, HarnessAudit};
+use crate::goal_stall::{self, CheckResult};
 use crate::mode::HarnessMode;
-use crate::run_context::InvocationToolContext;
+use crate::run_context::{InvocationToolContext, ScopedContext};
 
 /// Session-state key of the goal's display mirror (spec 3.1 §7.11).
 ///
@@ -88,10 +94,11 @@ const CHECK_OUTPUT_TAIL: usize = 4 * 1024;
 /// ```
 pub const GOAL_STALL_WINDOW: u32 = 3;
 
-/// The `harness.goal.stalled` reason of a check that repeated the last
-/// [`GOAL_STALL_WINDOW`] results.
+/// The `harness.goal.stalled` reason of a check that found what the last
+/// [`GOAL_STALL_WINDOW`] did ([`goal_stall`]).
 pub(crate) const STALL_SAME_CHECK: &str = "same_check";
-/// The `harness.goal.stalled` reason of an iteration that made no tool call.
+/// The `harness.goal.stalled` reason of an iteration that made no tool call before a failing
+/// `until` command; a graded iteration may answer in text.
 pub(crate) const STALL_NO_TOOL_CALL: &str = "no_tool_call";
 
 /// Parks a stalled goal's run at its next model-call boundary: the kernel glue's handle on
@@ -110,7 +117,7 @@ pub(crate) struct GoalTrack {
     #[cfg_attr(not(feature = "kernel"), allow(dead_code))]
     pub(crate) started_at: DateTime<Utc>,
     pub(crate) last_tail: Option<String>,
-    digests: VecDeque<String>,
+    checks: VecDeque<CheckResult>,
 }
 
 /// The goals this harness runs, by [`GoalRecord::run_id`], and the parker a kernel attached
@@ -138,7 +145,7 @@ impl GoalBook {
         goals.entry(run_id.to_string()).or_insert_with(|| GoalTrack {
             started_at: Utc::now(),
             last_tail: None,
-            digests: VecDeque::new(),
+            checks: VecDeque::new(),
         });
     }
 
@@ -158,15 +165,16 @@ impl GoalBook {
         self.parker.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Records a check of goal `run_id` and returns the stall reason when, with a parker
-    /// attached and the goal still running, the iteration made no tool call or the last
-    /// [`GOAL_STALL_WINDOW`] checks gave the same result. A stall restarts the window.
+    /// Records a check of goal `run_id` that found `check` and printed `output`, and returns
+    /// the stall reason when, with a parker attached and the goal still running, an
+    /// iteration the check needed work from made no tool call (`idle`) or the last
+    /// [`GOAL_STALL_WINDOW`] checks found the same. A stall restarts the window.
     fn record_check(
         &self,
         run_id: &str,
-        exit_code: Option<i32>,
+        check: CheckResult,
         output: &str,
-        tool_calls: Option<usize>,
+        idle: bool,
         running: bool,
     ) -> Option<&'static str> {
         let watching = self.parker().is_some();
@@ -174,19 +182,19 @@ impl GoalBook {
         let track = goals.entry(run_id.to_string()).or_insert_with(|| GoalTrack {
             started_at: Utc::now(),
             last_tail: None,
-            digests: VecDeque::new(),
+            checks: VecDeque::new(),
         });
         track.last_tail = Some(tail(output, CHECK_OUTPUT_TAIL).to_string());
-        track.digests.push_back(crate::fsutil::sha256_hex(&format!("{exit_code:?}\n{output}")));
-        while track.digests.len() > GOAL_STALL_WINDOW as usize {
-            track.digests.pop_front();
+        track.checks.push_back(check);
+        while track.checks.len() > GOAL_STALL_WINDOW as usize {
+            track.checks.pop_front();
         }
         if !(watching && running) {
             return None;
         }
-        let same = track.digests.len() == GOAL_STALL_WINDOW as usize
-            && track.digests.iter().all(|digest| *digest == track.digests[0]);
-        let reason = if tool_calls == Some(0) {
+        let same = track.checks.len() == GOAL_STALL_WINDOW as usize
+            && goal_stall::unchanged(&track.checks);
+        let reason = if idle {
             Some(STALL_NO_TOOL_CALL)
         } else if same {
             Some(STALL_SAME_CHECK)
@@ -194,7 +202,7 @@ impl GoalBook {
             None
         };
         if reason.is_some() {
-            track.digests.clear();
+            track.checks.clear();
         }
         reason
     }
@@ -258,6 +266,11 @@ pub struct GoalSpec {
     pub max_iterations: u32,
     /// Timeout of one run of `until`.
     pub check_timeout: Duration,
+    /// What the goal may spend in total, over every run that works on it: the iterations,
+    /// their tools and sub-agents, and the grading rounds. The run's own budget applies as
+    /// well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<RunBudget>,
 }
 
 impl GoalSpec {
@@ -271,6 +284,7 @@ impl GoalSpec {
             rubric: None,
             max_iterations: DEFAULT_GOAL_ITERATIONS,
             check_timeout: DEFAULT_CHECK_TIMEOUT,
+            budget: None,
         }
     }
 
@@ -299,6 +313,27 @@ impl GoalSpec {
     #[must_use]
     pub fn with_check_timeout(mut self, timeout: Duration) -> Self {
         self.check_timeout = timeout;
+        self
+    }
+
+    /// What the goal may spend in total. A goal that reaches a limit is
+    /// [`Exhausted`](GoalStatus::Exhausted) and its run fails with the `budget.*` error that
+    /// names the limit.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::RunBudget;
+    /// use adk_harness::GoalSpec;
+    ///
+    /// let goal = GoalSpec::new("make the tests pass")
+    ///     .with_until("cargo test")
+    ///     .with_budget(RunBudget::new().max_cost_usd(0.50).max_model_calls(60));
+    /// assert_eq!(goal.budget.unwrap().max_cost_micro_usd, Some(500_000));
+    /// ```
+    #[must_use]
+    pub fn with_budget(mut self, budget: RunBudget) -> Self {
+        self.budget = Some(budget);
         self
     }
 
@@ -369,6 +404,11 @@ impl GoalSpec {
         }
         if self.check_timeout.is_zero() {
             return Err(invalid("a goal's check needs a timeout"));
+        }
+        if self.budget.as_ref().is_some_and(|budget| {
+            budget.max_model_calls == Some(0) || budget.max_cost_micro_usd == Some(0)
+        }) {
+            return Err(invalid("a goal's budget allows no model call; raise its limit above 0"));
         }
         Ok(())
     }
@@ -564,7 +604,8 @@ pub enum GoalStatus {
     Running,
     /// The check passed.
     Done,
-    /// The iteration cap was reached.
+    /// A cap was reached: the iterations, the rubric's grading rounds or the goal's budget
+    /// ([`GoalState::stopped_by`]).
     Exhausted,
     /// Cancelled.
     Cancelled,
@@ -602,6 +643,12 @@ pub struct GoalState {
     /// The grader's last verdict, when the goal has a rubric and was graded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_grade: Option<adk_eval::OutcomeGrade>,
+    /// What the goal spent so far, over every run that worked on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent: Option<RunSpend>,
+    /// The limit of the goal's budget that exhausted it, in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<String>,
     /// When it last changed.
     pub updated_at: DateTime<Utc>,
 }
@@ -629,6 +676,11 @@ impl GoalState {
             GoalStatus::Done => {
                 Some(format!("goal met after {} iteration(s): {checks} passed.", self.iteration))
             }
+            GoalStatus::Exhausted if self.stopped_by.is_some() => Some(format!(
+                "stopped by its budget after {} iteration(s): {}",
+                self.iteration,
+                self.stopped_by.as_deref().unwrap_or_default()
+            )),
             GoalStatus::Exhausted => {
                 let failing = match (self.last_check, grade) {
                     (Some(code), _) if code != 0 && self.until.is_some() => {
@@ -715,9 +767,42 @@ impl GoalRecord {
             last_check: None,
             evaluations: 0,
             last_grade: None,
+            spent: None,
+            stopped_by: None,
             updated_at: Utc::now(),
         };
         Self { spec, state, run_id: uuid::Uuid::new_v4().to_string() }
+    }
+
+    /// The limit of the goal's budget its spend has reached, or `None` while the budget
+    /// leaves room for another model call.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_core::{RunBudget, RunSpend};
+    /// use adk_harness::{GoalRecord, GoalSpec};
+    ///
+    /// let budget = RunBudget::new().max_model_calls(2);
+    /// let mut record = GoalRecord::start(GoalSpec::new("g").with_until("true").with_budget(budget));
+    /// assert!(record.over_budget().is_none());
+    ///
+    /// let mut spent = RunSpend::default();
+    /// spent.model_calls = 2;
+    /// record.state.spent = Some(spent);
+    /// assert_eq!(record.over_budget().unwrap().code(), "budget.model_calls");
+    /// ```
+    pub fn over_budget(&self) -> Option<BudgetExceeded> {
+        let tracker = Arc::new(self.tracker(None));
+        tracker.begin_model_call("goal").err()
+    }
+
+    /// Counts the goal on from what it spent, nested in the run's `parent`.
+    fn tracker(&self, parent: Option<Arc<BudgetTracker>>) -> BudgetTracker {
+        let mut spent = self.state.spent.clone().unwrap_or_default();
+        // Marks the tracker as this goal's, for the check that stores its spend.
+        spent.run_id.clone_from(&self.run_id);
+        BudgetTracker::resume_spend(self.spec.budget.clone().unwrap_or_default(), &spent, parent)
     }
 }
 
@@ -1156,15 +1241,17 @@ impl UntilCheckAgent {
     }
 
     /// Grades the iteration's deliverable against `rubric` in a context of its own, metered
-    /// against the run's budget and spend ledger, and records the round.
+    /// against the run's budget and spend ledger, and records the round. Returns the grade and
+    /// what the next round is compared with.
     async fn grade(
         &self,
         ctx: &Arc<dyn InvocationContext>,
         record: &GoalRecord,
         rubric: &GoalRubric,
+        command: Option<&CommandCheck>,
         final_message: Option<String>,
         audit: Option<&HarnessAudit>,
-    ) -> Result<adk_eval::OutcomeGrade> {
+    ) -> Result<(adk_eval::OutcomeGrade, CheckResult)> {
         let grader = self.grader.clone().ok_or_else(|| {
             AdkError::new(
                 ErrorComponent::Agent,
@@ -1177,11 +1264,26 @@ impl UntilCheckAgent {
         let worker = self.worker.clone().unwrap_or_else(|| ctx.agent_name().to_string());
         let final_message = final_message
             .or_else(|| latest_text(&ctx.session().conversation_history_for_agent(&worker)));
-        let mut deliverable = String::from("Final message of the iteration:\n");
+        let mut deliverable = String::new();
+        if let (Some(check), Some(until)) = (command, &record.spec.until) {
+            deliverable.push_str(&format!(
+                "The check `{until}` exited 0 after the iteration. Its output:\n{}\n\n",
+                match check.output.trim() {
+                    "" => "(none)",
+                    output => tail(output, CHECK_OUTPUT_TAIL),
+                }
+            ));
+        }
+        let message_from = deliverable.len();
+        deliverable.push_str("Final message of the iteration:\n");
         match final_message.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
             Some(text) => deliverable.push_str(tail(text, FINAL_MESSAGE_MAX_BYTES)),
             None => deliverable.push_str("(none)"),
         }
+        // The final message is worded anew each time, so it counts as a revision only when it
+        // is the deliverable. The check's output is not part of what was delivered.
+        let delivered_from =
+            if rubric.deliverables.is_empty() { message_from } else { deliverable.len() };
         for path in &rubric.deliverables {
             deliverable.push_str(&format!("\n\nFile `{path}`:\n"));
             match self.workspace.read_for_review(path).await {
@@ -1244,7 +1346,8 @@ impl UntilCheckAgent {
                 )
                 .await?;
         }
-        Ok(grade)
+        let check = CheckResult::graded(&failed, &deliverable[delivered_from..]);
+        Ok((grade, check))
     }
 
     /// Runs the checks of `record`'s current iteration and records them.
@@ -1266,12 +1369,15 @@ impl UntilCheckAgent {
         let command_passed = command.as_ref().is_none_or(|check| check.exit_code == Some(0));
         // The grader runs only once the command passes, so a failing command costs no
         // model call.
-        let grade = match record.spec.rubric.clone() {
+        let (grade, graded) = match record.spec.rubric.clone() {
             Some(rubric) if command_passed => {
                 record.state.evaluations += 1;
-                Some(self.grade(&ctx, &record, &rubric, final_message, audit.as_ref()).await?)
+                let (grade, check) = self
+                    .grade(&ctx, &record, &rubric, command.as_ref(), final_message, audit.as_ref())
+                    .await?;
+                (Some(grade), Some(check))
             }
-            _ => None,
+            _ => (None, None),
         };
         let exit_code = command.as_ref().and_then(|check| check.exit_code);
         let graded_out = record
@@ -1282,6 +1388,12 @@ impl UntilCheckAgent {
         record.state.last_check = exit_code;
         if grade.is_some() {
             record.state.last_grade = grade.clone();
+        }
+        // The grading round above spent on the goal's tracker since the last stored spend.
+        if let Some(tracker) = &ctx.run_config().budget_tracker
+            && tracker.resumed().run_id == record.run_id
+        {
+            record.state.spent = Some(tracker.spend(record.run_id.clone()));
         }
         record.state.updated_at = Utc::now();
         let satisfied = grade.as_ref().is_none_or(adk_eval::OutcomeGrade::satisfied);
@@ -1313,17 +1425,19 @@ impl UntilCheckAgent {
             check.exit_code = ?exit_code,
             "goal check finished"
         );
-        // A rubric goal's progress is its grade, so a repeated verdict counts as a stall.
         let observed = match (&command, &grade) {
             (_, Some(grade)) => grade.feedback(),
             (Some(check), None) => check.output.clone(),
             (None, None) => String::new(),
         };
+        // An answer is work when a grader reads it; for a command, only a tool changes what
+        // the next check finds.
+        let idle = tool_calls == Some(0) && grade.is_none();
         let stalled = self.book.record_check(
             &record.run_id,
-            exit_code,
+            graded.unwrap_or_else(|| CheckResult::command(exit_code, &observed)),
             &observed,
-            tool_calls,
+            idle,
             record.state.status == GoalStatus::Running,
         );
         let mut summary = check_summary(&record, command.as_ref(), grade.as_ref());
@@ -1518,15 +1632,20 @@ impl GoalRuntime {
             return Ok(None);
         }
         self.until.book().started(&record.run_id);
+        let spend = GoalSpend::open(self.store.clone(), &record, ctx.as_ref());
+        let mut config = ctx.run_config().clone();
+        config.budget_tracker = Some(spend.tracker.clone());
+        let ctx: Arc<dyn InvocationContext> =
+            Arc::new(ScopedContext::new(ctx).with_run_config(config));
         #[cfg(feature = "graph")]
         if self.engine == GoalEngine::Graph {
-            return Ok(Some(self.run_graph(&record, harness, root, ctx)?));
+            return Ok(Some(spend.follow(self.run_graph(&record, harness, root, ctx)?)));
         }
         // The loop is named like the harness, so a hold records its position under one name
         // every turn and the next turn resumes there.
         let engine = adk_agent::LoopAgent::new(harness, vec![root, self.until.clone()])
             .with_max_iterations(GOAL_LOOP_CEILING);
-        Ok(Some(engine.run(ctx).await?))
+        Ok(Some(spend.follow(engine.run(ctx).await?)))
     }
 
     #[cfg(feature = "graph")]
@@ -1586,6 +1705,164 @@ impl GoalRuntime {
                 }
             }
         }))
+    }
+}
+
+/// What a goal spends while one invocation works on it: the goal's tracker, nested in the
+/// run's, and where its count is kept.
+struct GoalSpend {
+    store: Arc<dyn GoalStore>,
+    /// The goal's application, user and session.
+    scope: ScopeKey,
+    /// The [`GoalRecord::run_id`] of the goal, which another goal may replace.
+    goal: String,
+    tracker: Arc<BudgetTracker>,
+    invocation_id: String,
+    branch: String,
+}
+
+impl GoalSpend {
+    fn open(store: Arc<dyn GoalStore>, record: &GoalRecord, ctx: &dyn InvocationContext) -> Self {
+        Self {
+            store,
+            scope: (
+                ctx.app_name().to_string(),
+                ctx.user_id().to_string(),
+                ctx.session_id().to_string(),
+            ),
+            goal: record.run_id.clone(),
+            tracker: Arc::new(record.tracker(ctx.run_config().budget_tracker.clone())),
+            invocation_id: ctx.invocation_id().to_string(),
+            branch: ctx.branch().to_string(),
+        }
+    }
+
+    /// Changes the stored goal with `change`; `None` when another goal replaced it.
+    async fn update(
+        &self,
+        change: impl FnOnce(&mut GoalState) + Send,
+    ) -> Result<Option<GoalState>> {
+        let (app, user, session) = &self.scope;
+        let Some(mut record) = self.store.get(app, user, session).await? else { return Ok(None) };
+        if record.run_id != self.goal {
+            return Ok(None);
+        }
+        record.state.spent = Some(self.tracker.spend(self.goal.clone()));
+        change(&mut record.state);
+        let state = record.state.clone();
+        self.store.set(app, user, session, record).await?;
+        Ok(Some(state))
+    }
+
+    /// The limit of the goal's own budget that refused with `error`, in words, or `None` when
+    /// one of the run's did or `error` is another one.
+    fn refused(&self, error: &AdkError) -> Option<String> {
+        fn tighter<T: Ord>(own: Option<T>, run: Option<T>) -> bool {
+            match (own, run) {
+                (Some(own), Some(run)) => own <= run,
+                (own, _) => own.is_some(),
+            }
+        }
+        let alone = Arc::new(BudgetTracker::resume_spend(
+            self.tracker.budget().clone(),
+            &self.tracker.spend(self.goal.clone()),
+            None,
+        ));
+        let own = alone.remaining();
+        let run = self.tracker.parent().map(|run| run.remaining()).unwrap_or_default();
+        let refused = match error.code {
+            "budget.model_calls" => tighter(own.max_model_calls, run.max_model_calls),
+            "budget.total_tokens" | "budget.tokens_unknown" => {
+                tighter(own.max_total_tokens, run.max_total_tokens)
+            }
+            "budget.cost" | "budget.cost_unknown" => {
+                tighter(own.max_cost_micro_usd, run.max_cost_micro_usd)
+            }
+            "budget.wall_time" => tighter(own.max_wall_time, run.max_wall_time),
+            "budget.tool_calls" => tighter(own.max_tool_calls, run.max_tool_calls),
+            "budget.units" => own
+                .max_units
+                .iter()
+                .any(|(unit, left)| tighter(Some(*left), run.max_units.get(unit).copied())),
+            _ => false,
+        };
+        // Asked again so the words are the limit's own, without the engine's wrapping.
+        refused.then(|| match alone.begin_model_call("goal") {
+            Err(exceeded) => exceeded.message().to_string(),
+            Ok(_) => error.message.clone(),
+        })
+    }
+
+    /// Forwards `engine`'s events, keeping the goal's spend with the goal after each model
+    /// call, and ends the goal `Exhausted` when its budget refuses the next one.
+    fn follow(self, engine: EventStream) -> EventStream {
+        use futures::StreamExt;
+
+        Box::pin(async_stream::stream! {
+            let mut engine = engine;
+            let mut stored = self.tracker.resumed().usage();
+            let mut failure = None;
+            while let Some(item) = engine.next().await {
+                let mut event = match item {
+                    Ok(event) => event,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                };
+                // Counts what no meter counted. A limit it passes stops the goal at its next
+                // model call, so a check the last call paid for still runs.
+                let _ = self.tracker.record_event(&mut event);
+                let usage = self.tracker.usage();
+                if (usage.model_calls, usage.total_tokens, usage.cost_micro_usd, usage.tool_calls)
+                    != (stored.model_calls, stored.total_tokens, stored.cost_micro_usd, stored.tool_calls)
+                {
+                    if let Err(error) = self.update(|_| {}).await {
+                        failure = Some(error);
+                        break;
+                    }
+                    stored = usage;
+                }
+                yield Ok(event);
+            }
+            drop(engine);
+            let Some(error) = failure else { return };
+            if let Some(reason) = self.refused(&error) {
+                let updated = self
+                    .update(|state| {
+                        state.status = GoalStatus::Exhausted;
+                        state.stopped_by = Some(reason.clone());
+                        state.updated_at = Utc::now();
+                    })
+                    .await;
+                match updated {
+                    Ok(Some(state)) => {
+                        tracing::warn!(
+                            harness.goal.iteration = state.iteration,
+                            goal.stopped_by = %reason,
+                            "goal stopped by its budget"
+                        );
+                        let mut event = Event::new(&self.invocation_id);
+                        event.author = adk_core::history::SYSTEM_NOTICE_AUTHOR.to_string();
+                        event.branch.clone_from(&self.branch);
+                        event.set_content(adk_core::history::system_notice(&format!(
+                            "The goal is {}",
+                            state.outcome().unwrap_or_default()
+                        )));
+                        event.actions.state_delta.insert(
+                            GOAL_STATE_KEY.to_string(),
+                            serde_json::to_value(&state).unwrap_or(Value::Null),
+                        );
+                        yield Ok(event);
+                    }
+                    Ok(None) => {}
+                    Err(store) => {
+                        tracing::warn!(error = %store, "could not record that the goal's budget ran out")
+                    }
+                }
+            }
+            yield Err(error);
+        })
     }
 }
 

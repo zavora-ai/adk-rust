@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use adk_core::{
-    DurableRunStore, Enqueued, ManualClock, MissedFirePolicy, NewRun, RunFilter, RunState,
-    SubjectRef,
+    DurableRunStore, Enqueued, ManualClock, MissedFirePolicy, NewRun, RunFilter, RunOutcome,
+    RunState, SubjectRef,
 };
 use adk_kernel::{
     EventBus, EventSubscriber, ExpiryAction, InMemoryProcessStore, KERNEL_WAKE_TARGET, KernelEvent,
@@ -166,6 +166,116 @@ async fn suspended_and_unparked_processes_are_not_woken() {
     assert_eq!(fx.wake_set(&frozen).await, Some(wake.clone()));
     assert_eq!(state(&fx.runs, &queued).await, RunState::Queued);
     assert_eq!(fx.wake_set(&queued).await, Some(wake), "a process not yet asleep keeps its set");
+}
+
+/// A wake on [`HOURLY`].
+fn on_the_hour() -> Wake {
+    Wake::Cron { expr: HOURLY.into(), missed: MissedFirePolicy::Skip }
+}
+
+fn at_hour(hour: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 10, 22, hour, 0, 0).unwrap()
+}
+
+/// The kernel's tick of `hour`.
+fn tick(hour: u32) -> WakeEvent {
+    let at = at_hour(hour);
+    let payload = json!({ "expression": HOURLY, "scheduled_for": at, "catch_up": false });
+    WakeEvent::new("kernel:hourly", keys::cron("kernel:hourly", at), payload).with_at(at)
+}
+
+impl Fixture {
+    /// Records the process of a run that is still queued, asleep [`on_the_hour`].
+    async fn queued_on_the_hour(&self, run: NewRun) -> String {
+        let pid = self.runs.enqueue(run).await.unwrap().record().cloned().unwrap().run_id;
+        let row = ProcessMeta::new(pid.clone(), QueueClass::Background, ProcessKind::Scheduled);
+        self.processes.put(row.with_wake(WakeSet::any_of([on_the_hour()]))).await.unwrap();
+        pid
+    }
+}
+
+/// A cron tick wakes a process that has not parked on its wake set yet, in place of a trigger
+/// on the expression, and routed again after a crash it does not wake the successor.
+#[tokio::test]
+async fn a_cron_tick_wakes_an_unparked_sleeper_and_its_series_once() {
+    let clock = ManualClock::new(at_hour(9));
+    let fx = Fixture::new();
+    let router = fx.router().with_clock(Arc::new(clock.clone()));
+    let with_trigger =
+        router.clone().with_trigger(Trigger::new("digest", on_the_hour(), template()));
+    let run = NewRun::new("s1", "adk-rust", "alice", "adk-rust", json!({}));
+    let queued = fx.queued_on_the_hour(run).await;
+
+    let outcomes = with_trigger.route(tick(9)).await.unwrap();
+    assert_eq!(outcomes, [WakeOutcome::Woke { pid: queued.clone() }]);
+    assert_eq!(fx.wake_set(&queued).await, None, "its first claim runs it");
+    assert!(fx.trigger_runs().await.is_empty(), "the sleeper took the tick");
+
+    let wake = WakeSet::any_of([on_the_hour()]);
+    let successor = fx.sleep_on("s2", wake.clone()).await;
+    let mut row = fx.processes.get(&successor).await.unwrap().unwrap().with_parent(&queued);
+    row.labels = fx.processes.get(&queued).await.unwrap().unwrap().labels;
+    fx.processes.put(row).await.unwrap();
+    assert_eq!(router.route(tick(9)).await.unwrap(), []);
+    assert_eq!(fx.wake_set(&successor).await, Some(wake), "nine o'clock already ran");
+
+    clock.set(at_hour(10));
+    let outcomes = router.route(tick(10)).await.unwrap();
+    assert_eq!(outcomes, [WakeOutcome::Woke { pid: successor }]);
+}
+
+/// A tick whose wake failed wakes the process when it is routed again. The failure leaves the
+/// row as a crash between recording the reason and clearing the wake set does.
+#[tokio::test]
+async fn a_cron_tick_whose_wake_failed_wakes_the_sleeper_when_routed_again() {
+    let fx = Fixture::new();
+    let router = fx
+        .router()
+        .with_clock(Arc::new(ManualClock::new(at_hour(9))))
+        .with_trigger(Trigger::new("digest", on_the_hour(), template()));
+    let wake = WakeSet::any_of([on_the_hour()]);
+    let pid = fx.sleep_on("s1", wake.clone()).await;
+
+    *fx.counting.failing_wakes.lock().unwrap() = 1;
+    router.route(tick(9)).await.unwrap_err();
+    let row = fx.processes.get(&pid).await.unwrap().unwrap();
+    assert_eq!(WakeReason::recorded(&row).map(|reason| reason.key), Some(tick(9).key));
+    assert_eq!(row.wake, Some(wake), "still asleep");
+    assert!(!woken(&fx.runs, &pid).await);
+
+    let outcomes = router.route(tick(9)).await.unwrap();
+    assert_eq!(outcomes, [WakeOutcome::Woke { pid: pid.clone() }]);
+    assert!(woken(&fx.runs, &pid).await);
+    assert!(fx.trigger_runs().await.is_empty());
+}
+
+/// A process spawned with a later start keeps its wake set for the ticks from then on; one
+/// queued again after a failed attempt takes the tick that comes during its backoff.
+#[tokio::test]
+async fn a_cron_tick_passes_over_a_sleeper_that_starts_later() {
+    let clock = ManualClock::new(at_hour(9));
+    let fx = Fixture::new();
+    let router = fx.router().with_clock(Arc::new(clock.clone()));
+    let run = |queue: &str| NewRun::new(queue, "adk-rust", "alice", "adk-rust", json!({}));
+    let from_ten = fx.queued_on_the_hour(run("s1").with_not_before(at_hour(10))).await;
+    let retried = fx.queued_on_the_hour(run("s2")).await;
+    let claimed = fx.runs.claim("s2", "w", Duration::from_secs(30)).await.unwrap().unwrap();
+    let failed = RunOutcome::Failed {
+        error: "the session store is unreachable".into(),
+        retryable: true,
+        backoff: Some(Duration::from_secs(60)),
+    };
+    let requeued = fx.runs.finish(&retried, claimed.epoch, failed).await.unwrap();
+    assert_eq!(requeued.state, RunState::Queued);
+    assert!(requeued.not_before.is_some_and(|at| at > at_hour(9)));
+
+    let outcomes = router.route(tick(9)).await.unwrap();
+    assert_eq!(outcomes, [WakeOutcome::Woke { pid: retried }]);
+    assert_eq!(fx.wake_set(&from_ten).await, Some(WakeSet::any_of([on_the_hour()])));
+
+    clock.set(at_hour(10));
+    let outcomes = router.route(tick(10)).await.unwrap();
+    assert_eq!(outcomes, [WakeOutcome::Woke { pid: from_ten }]);
 }
 
 #[tokio::test]

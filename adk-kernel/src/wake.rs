@@ -1142,6 +1142,7 @@ const RECONCILE_SCAN_LIMIT: usize = 100_000;
 /// | Match | What the router does | Outcome |
 /// |---|---|---|
 /// | A `Waiting` process whose wake set holds a matching [`Wake`] | Records the [`WakeReason`] on its row, clears the wake set, then `DurableRunStore::wake` | [`WakeOutcome::Woke`] |
+/// | A cron tick, and a process that has not parked on its wake set yet | The same; the run store keeps the wake until the run parks. A process queued for a later start is passed over | [`WakeOutcome::Woke`] |
 /// | No sleeper matched; a [`Trigger`] whose wake matches | Enqueues the trigger's run keyed [`keys::trigger`] and records its process, with the [`WakeReason`] | [`WakeOutcome::Spawned`], or [`WakeOutcome::Deduplicated`] when the key already holds a run |
 /// | A process the trigger started is unfinished | Applies the trigger's [`WakeOverlap`], and counts the firing on that process's row ([`SKIPPED_LABEL`], [`COALESCED_LABEL`]) | [`WakeOutcome::Skipped`] or [`WakeOutcome::Coalesced`], or `Spawned` |
 /// | A cron tick routed too late for the wake's `MissedFirePolicy` | Passes it over: a later occurrence was due, or under `skip` it is over a minute late | [`WakeOutcome::Missed`] for a trigger; nothing for a sleeper |
@@ -1150,10 +1151,10 @@ const RECONCILE_SCAN_LIMIT: usize = 100_000;
 /// ([`submit`](Self::submit), the webhook and queue ingresses), so a duplicate delivery
 /// never reaches it, and a key that woke a sleeper never later starts a trigger run (K-I3).
 /// A woken process's wake set is cleared, so a later event wakes it only once it sleeps
-/// again. A process that is suspended
-/// ([`ProcessMeta::suspended_by`]), not `Waiting`, or whose set expired is not woken; a
-/// freeze-parked process wakes only on `unfreeze` (K-I21). Routing on one router is
-/// serialized, so two sources delivering the same key at once wake once.
+/// again. A process that is suspended ([`ProcessMeta::suspended_by`]), whose set expired, or,
+/// for any event but a cron tick, not `Waiting` is not woken; a freeze-parked process wakes only
+/// on `unfreeze` (K-I21). Routing on one router is serialized, so two sources delivering the
+/// same key at once wake once.
 ///
 /// Every routed event is published on the bus as a [`KernelEvent::Wake`] per outcome, or
 /// one with no process when it matched nothing.
@@ -1265,9 +1266,34 @@ impl WakeRouter {
             return Ok(outcomes);
         }
         let mut outcomes = Vec::new();
-        for (meta, wake, run) in self.sleepers().await? {
+        // A recurring sleeper can still be on its way to sleep when its time comes, and its
+        // next tick may be days away.
+        let tick = event.key.starts_with("cron:");
+        let states: &[RunState] = if tick {
+            &[RunState::Waiting, RunState::Queued, RunState::Running]
+        } else {
+            &[RunState::Waiting]
+        };
+        for (meta, wake, run) in self.sleepers(states).await? {
             let expired = wake.expires_at.is_some_and(|at| at <= now);
             if expired || !wake.any_of.iter().any(|wake| wakes_sleeper(wake, &event, &run, now)) {
+                continue;
+            }
+            // A tick from before the start the process was spawned with: it is not on its way
+            // to sleep, and one that uses its wake set up would run at that start instead.
+            if run.state == RunState::Queued
+                && run.attempt == 0
+                && run.not_before.is_some_and(|start| start > event.at)
+            {
+                continue;
+            }
+            // A tick routed again after a crash finds the successor of the process it woke. The
+            // process's own reason does not tell: a wake that failed has recorded it too.
+            if tick
+                && let Some(parent) = &meta.parent
+                && let Some(parent) = self.processes.get(parent).await?
+                && WakeReason::recorded(&parent).is_some_and(|reason| reason.key == event.key)
+            {
                 continue;
             }
             self.wake_sleeper(&meta, &run, &event).await?;
@@ -1348,7 +1374,7 @@ impl WakeRouter {
     pub async fn sweep_expired(&self, now: DateTime<Utc>) -> Result<Vec<WakeOutcome>> {
         let _gate = self.gate.lock().await;
         let mut outcomes = Vec::new();
-        for (meta, wake, run) in self.sleepers().await? {
+        for (meta, wake, run) in self.sleepers(&[RunState::Waiting]).await? {
             if let Some(expires_at) = wake.expires_at.filter(|at| *at <= now) {
                 match wake.on_expiry {
                     ExpiryAction::Cancel => {
@@ -1412,7 +1438,7 @@ impl WakeRouter {
     pub async fn reconcile(&self) -> Result<Vec<WakeOutcome>> {
         let _gate = self.gate.lock().await;
         let mut outcomes = Vec::new();
-        for (meta, wake, run) in self.sleepers().await? {
+        for (meta, wake, run) in self.sleepers(&[RunState::Waiting]).await? {
             let mut newest: Option<(PathBuf, PathBuf, DateTime<Utc>)> = None;
             for watched in &wake.any_of {
                 let Wake::FileChange { root, glob, .. } = watched else { continue };
@@ -1470,8 +1496,12 @@ impl WakeRouter {
         }
     }
 
-    /// The `Waiting` processes asleep on a wake set: not suspended, run still held.
-    async fn sleepers(&self) -> Result<Vec<(ProcessMeta, WakeSet, RunRecord)>> {
+    /// The processes on a wake set, not suspended, whose run is in one of `states`. One that is
+    /// `Queued` or `Running` parks on its wake set before its first model call (K-I2).
+    async fn sleepers(
+        &self,
+        states: &[RunState],
+    ) -> Result<Vec<(ProcessMeta, WakeSet, RunRecord)>> {
         let mut sleepers = Vec::new();
         for meta in self.processes.list(&ProcessFilter::default()).await? {
             let Some(wake) = meta.wake.clone() else { continue };
@@ -1479,7 +1509,7 @@ impl WakeRouter {
                 continue;
             }
             let Some(run) = self.runs.get(&meta.pid).await? else { continue };
-            if run.state == RunState::Waiting {
+            if states.contains(&run.state) {
                 sleepers.push((meta, wake, run));
             }
         }
@@ -1488,7 +1518,8 @@ impl WakeRouter {
 
     /// Wakes `meta`'s process and consumes its wake set. The row is marked awake before the
     /// run is claimable — a sleep request still recorded cleared, then the wake set — since
-    /// the claim reads the wake set to tell a sleeper from a woken process (K-I2). A failed
+    /// the claim reads the wake set to tell a sleeper from a woken process (K-I2). A run a
+    /// worker is still parking keeps the wake and is claimable once it has parked. A failed
     /// wake restores the set, so the process stays a sleeper its next wake can reach.
     ///
     /// The reason `event` gives is recorded first, on the row as it reads now, so the turn the

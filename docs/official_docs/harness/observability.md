@@ -71,13 +71,28 @@ async fn report(model: Arc<dyn adk_core::Llm>) -> adk_core::Result<()> {
 ## Loop guard
 
 `HarnessAgentBuilder::loop_guard(LoopGuard { window, max_identical_calls, max_redundant })`
-turns the guard on; `LoopGuard::default()` is a window of 20 calls, 3 identical calls in a
-row, or 6 redundant calls.
+turns the guard on; `LoopGuard::default()` is a window of 20 calls, the same calls 3 times in
+a row, or 6 redundant calls. The library leaves it off; `adk-rust goal` and `adk-rust up`, whose
+work nobody watches, turn it on at 5 times in a row (`--loop-limit N`, `0` for off).
 
 Before each model request after a tool round, the guard runs `adk-eval`'s `TraceAnalyzer`
-over the invocation's tool calls, each named by its tool and canonical arguments, so a
-repeated pattern means repeated identical calls rather than the same tools with new
-arguments: an edit-then-test cycle with new edits is not a loop. On a loop it:
+over the invocation's tool calls. Two calls are the same when their tool, their arguments and
+their results are:
+
+| The agent | Counts as repeating itself |
+|---|---|
+| Makes one call again, with the same result | From the second time |
+| Makes a sequence of calls again, with the same results; up to four calls for `--loop-limit` | From the third time |
+| Edits and tests again, with new edits | No |
+| Polls a command that still runs in the background | No |
+| Waits for something whose output shows an elapsed time, such as `45s` or `1m20s`, that is longer at every poll | No |
+| Waits for a job that answers only `running`, or whose elapsed time reads the same for several polls, such as `Up 3 minutes` | Yes; raise the limit for such work |
+| Runs a command that fails the same way, printing other times, durations or process ids | Yes |
+| Calls a tool that fails the same way, with another number in a field such as `duration_ms`, `elapsed_ms` or `took` | Yes |
+| Gets another request id, counter or timestamp in a number with an otherwise equal result | No; `--max-calls` limits such work |
+| Repeats a tool whose result never says what changed, such as a key press answered `ok` | Yes; raise the limit for such work |
+
+On a loop the guard:
 
 1. Records `harness.loop.detected` (`window`, `identicalCalls`, `redundantCalls`, `agent`, `action`).
 2. Tightens the session to `ReadOnly` with `ModeSource::SystemTighten`, recorded as

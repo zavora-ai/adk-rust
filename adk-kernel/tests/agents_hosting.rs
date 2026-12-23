@@ -5,18 +5,19 @@
 //! nothing while frozen, and never hands an agenda follow-up to an added agent.
 
 use crate::agents_support;
+use crate::wake_support::CountingRuns;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use adk_core::audit_log::AuditActor;
 use adk_core::principal::SubjectRef;
-use adk_core::{AdkError, NewRun, RunState};
+use adk_core::{AdkError, DurableRunStore, NewRun, RunState};
 use adk_kernel::agents::{AgentDefinition, AgentStore};
 use adk_kernel::stores::SqliteAgentStore;
 use adk_kernel::{
     AgendaItem, AgendaOrigin, AgendaState, Partition, PartitionMode, Partitions, ProcessKind,
-    ProcessSpec, ProcessStore, QueueClass, SpendDelta,
+    ProcessMeta, ProcessSpec, ProcessStore, QueueClass, SpendDelta,
 };
 use agents_support::{APP, PERSON, World, add, eventually, in_state, runner};
 use serde_json::json;
@@ -196,6 +197,41 @@ async fn an_agents_daily_limit_holds_its_unattended_work() {
     let turn = spawn(&kernel, "finance").await;
     in_state(&world.runs, &turn, RunState::Completed).await;
     kernel.stop().await.unwrap();
+}
+
+/// Checking an agent's daily limit reads no run of the area while the area spent less than the
+/// limit, and then only the runs that spent today: an area keeps every process it ever had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_daily_limit_reads_only_the_runs_that_spent_today() {
+    let runs = Arc::new(CountingRuns::default());
+    let mut world = World::new();
+    world.runs = Arc::clone(&runs) as Arc<dyn DurableRunStore>;
+    for n in 0..10 {
+        let old = ProcessMeta::new(format!("old-{n}"), QueueClass::Background, ProcessKind::Goal);
+        world.processes.put(old).await.unwrap();
+    }
+    let kernel = world.kernel("k1");
+    kernel.start().await.unwrap();
+    add(&kernel, finance().with_daily_limit(1_000)).await;
+
+    let today = chrono::Utc::now().date_naive();
+    for area_spent in [900, 4_000] {
+        let spent = SpendDelta::new(area_spent);
+        world.processes.add_spend("old-0", &"default".into(), today, spent).await.unwrap();
+        for _ in 0..5 {
+            let routine = run("finance", QueueClass::BACKGROUND);
+            let spec = ProcessSpec::new(ProcessKind::Scheduled);
+            let pid = kernel.processes().spawn(routine, spec).await.unwrap().meta.pid;
+            in_state(&world.runs, &pid, RunState::Completed).await;
+        }
+    }
+    kernel.stop().await.unwrap();
+    let reads = runs.reads.lock().unwrap();
+    for n in 1..10 {
+        // The kernel's daily review reads each process once.
+        let count = reads.get(&format!("old-{n}")).copied().unwrap_or_default();
+        assert!(count <= 1, "old-{n} was read {count} times");
+    }
 }
 
 /// Raising an agent's daily limit releases the unattended work the old limit held, at once
