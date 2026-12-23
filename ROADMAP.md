@@ -37,11 +37,25 @@ guide for each row.
 | Capability | Crates | Feature | Status |
 |-----------|--------|---------|--------|
 | Decision models: typed decision turns, the decision gate, decision nodes and agents, calibration | `adk-core`, `adk-model`, `adk-gemini`, `adk-agent`, `adk-graph`, `adk-eval` | every tier; `decisions` in `full` | ✅ |
-| Receipts, rate cards, hierarchical budget ledgers, exactly-once model turns | `adk-core`, `adk-runner`, `adk-model`, `adk-session` | every tier | ✅ |
+| Receipts and rate cards | `adk-core`, `adk-runner`, `adk-model` | every tier | ✅ |
+| Hierarchical budget ledgers and a turn journal, for calls made through `DecisionTurn`; agents, graphs and teams use them in 4.0 ([DUR-1, DUR-2](docs/design/roadmap-4.0.md#400)) | `adk-core`, `adk-session` | every tier | 🚧 |
 | Provider-neutral request options and capability rows | `adk-core`, `adk-model` | every tier | ✅ |
 | Effect classes, standing grants, resource lanes, tool-declared confirmation, post-condition checks | `adk-core`, `adk-agent`, `adk-runner`, `adk-tool` | every tier | ✅ |
 | GPT-Live 1.2, Muse Realtime Voice, Gemini Live Interactions, session recovery | `adk-realtime` | `openai-live`, `muse-voice`, `gemini-live-interactions`, `realtime-recovery` | 🚧 Experimental |
 | Steering a running turn, programmatic tool calling (spec 3.8) | `adk-runner`, `adk-agent` | — | 🔮 Designed; not in 3.1.0 |
+
+## Road to 4.0
+
+3.0 made agents autonomous; 4.0 makes them trustworthy: work that runs for days inside one budget, on
+information whose source is known, with results others can check.
+[Roadmap to ADK-Rust 4.0](docs/design/roadmap-4.0.md) tracks every item from 3.1 to 4.0 with its release and
+status, and each pull request that changes an item updates it there.
+
+| Release | Focus |
+|---------|-------|
+| 3.1.x | Fixes |
+| 3.2.0 | Live surfaces, one realtime runner, a one-call API, measured speed-ups |
+| 4.0.0 | A model contract that can grow, shared history, one orchestration model, one budget, information flow |
 
 ## 3.0.0
 
@@ -105,7 +119,7 @@ Autonomous agents that do vertically integrated tasks well, demonstrating:
 
 | Feature | Status | Crate |
 |---------|--------|-------|
-| Performance benchmarking framework | ✅ | `adk-bench` — real LLM benchmarks, 4.6× faster cold start vs Python |
+| Performance benchmarking framework | ✅ | `adk-bench` — framework time per model call against a live model, and harnesses for LangGraph and the Gemini Python SDK |
 | Agent Client Protocol | ✅ | `adk-acp` — connect to Claude Code, Codex, Kiro CLI as tools |
 | Managed agent runtime | 🚧 | `adk-managed` — durable sessions, event streaming, provider parity |
 | Enterprise client SDK | 🚧 | `adk-enterprise` — lightweight HTTP/SSE client for managed agents |
@@ -154,7 +168,6 @@ Gaps that remain open after the fixes in #848–#877: from the October 2026 revi
 | Provider options leak into the OpenAI session config, and transcription options are limited | Strip `language_code`, `thinking_level` and `resumeToken` before merging `extra`; merge `extra` recursively; add language and prompt to `TranscriptionConfig` | October 2026 review |
 | A runner built without `tool_governance` has no payload switch, and error messages logged under `record_payloads` are not length-capped | Give realtime runners their own `record_payloads` and apply `trace_payload_max_bytes` | #857 |
 | `RealtimeAgent` saves every audio delta (about 48 KB of rows per second of speech) and no transcript | Keep audio deltas out of the session, or mark them partial; emit one transcript event per response | parity review |
-| Gemini Live `GoAway` is dropped, so the connection ends without warning | Surface `GoAway{timeLeft}` and offer a resume helper that uses the resumption handle | parity review |
 | `RealtimeAgent` does not replay session history on connect, so memory is lost after a transfer or a new invocation | Send the session's text history as `clientContent` turns on connect | parity review |
 | Gemini Live `turnCompleteReason` is dropped | Carry the reason on `ResponseDone` | parity review |
 | Gemini Live setup ignores generic config fields such as output caps and tool choice | Map `max_response_output_tokens` and `tool_choice`; add safety and thinking fields | parity review |
@@ -165,17 +178,13 @@ Gaps that remain open after the fixes in #848–#877: from the October 2026 revi
 
 | Gap | Fix | Origin |
 |-----|-----|--------|
-| Gemini Interactions streaming drops every tool call (`step.start` and `arguments_delta` are ignored), so a tool-using agent on `use_interactions_api(true)` ends each tool turn with an empty answer | Build the call from `step.start`, accumulate `arguments_delta` by index, attach thought-signature deltas | parity review |
 | Stateful Interactions follow-ups send the user turn instead of the tool results, so the model answers without the tool's output | In stateful mode, send every content after the last model turn, function results as `function_result` steps | parity review |
 | Interactions streaming turns unparseable tool arguments into `{}` | Mark the call invalid, as the other providers do | parity review |
 | Gemini continuation (`continuationToken`, `CONTINUATION`) is not resumed, so long answers are cut and saved as final | Resend with the output so far, a resume cap and summed usage | parity review |
-| `MALFORMED_FUNCTION_CALL`, `UNEXPECTED_TOOL_CALL` and `TOO_MANY_TOOL_CALLS` end the run silently | Map them to an `error_code` the agent fails or retries on | parity review |
+| `TOO_MANY_TOOL_CALLS` ends the run silently | Map it to an `error_code` the agent fails or retries on | parity review |
 | Context caching never creates a cache on the default model | Serialize model ids with `models/`; build the cache from the resolved instruction and tools; honour the 1,024-token minimum; refresh on TTL; omit `tools`/`systemInstruction` when `cachedContent` is set | parity review |
-| Gemini function declarations go out in a different order on every request, so implicit prefix caching misses | Sort declarations by name, as the other providers do | parity review |
 | Grounding and citation metadata from earlier stream chunks is lost | Keep the last non-empty metadata and put it on the terminal event | parity review |
-| Gemini generation config fields (stop sequences, seed, penalties, logprobs) are dropped | Map each supported field; reject the rest by name | parity review |
 | Thought signatures on text parts are dropped | Carry and echo signatures on text parts | parity review |
-| The Gemini model client has no connect or stream-idle timeout | Configurable connect and stream-idle timeouts | parity review |
 
 ### Guardrails
 
@@ -198,11 +207,8 @@ Gaps that remain open after the fixes in #848–#877: from the October 2026 revi
 
 | Gap | Fix | Origin |
 |-----|-----|--------|
-| `OpenRouterClient` Chat Completions drops `refusal` | Surface it as Chat Completions now does: refusal text with `FinishReason::Safety` | #861 |
-| OpenAI Responses refusals finish with `FinishReason::Stop` | Finish them with `FinishReason::Safety` | #861 |
 | A refusal under `output_schema` goes through schema correction retries | Skip correction retries when a turn finishes with `FinishReason::Safety` | #861 |
-| DeepSeek and Azure AI streams lack the #850 framing fixes | Read `data:` without a space and a last line without a line ending; map unknown finish reasons to `Other` | #861 |
-| OpenRouter keeps the raw upstream body uncut in `AdkError` metadata | Bound it with the shared 512-byte excerpt helper | #859 |
+| DeepSeek and Azure AI streams lack the #850 framing fixes | Read `data:` without a space and a last line without a line ending | #861 |
 | Bedrock stream outcomes are verified by code reading only | A scripted Converse-stream test for truncation, error events and blocked content | October 2026 review |
 
 ### Sandbox, computer use and durability
@@ -282,7 +288,7 @@ Items spec 3.3 ([Agent surfaces](docs/design/spec-3.3-harness-ui.md)) defers pas
 | The §5.1 concept screen still reads "You confirmed this" | Redraw it with "You said this" | spec 3.3 §5.1, §8.1, #1198 |
 | The terminal prints workflow runs as text (`adk-rust graph steps`) | A full-screen runs pane | spec 3.3 §5.2 |
 | `adk-rust up` does not show the harness's plan graphs in the workflow observer | Mount the observer for plan graphs in `up` | spec 3.3 §6.1 |
-| The UI-protocol bridge (`ui_protocol.rs`, `ui_types.rs`, `/api/ui`) stays in `adk-server` | Remove it with the `adk_ui` profile after its 2026-12-31 sunset | spec 3.3 §10 S1 |
+| The UI-protocol bridge (`ui_protocol.rs`, `ui_types.rs`, `/api/ui`) stays in `adk-server` | Remove it with the `adk_ui` profile in 4.0: it is the default for a client that names no protocol, so a minor release keeps it | spec 3.3 §10 S1 |
 | Outside agents cannot ask for screen actions over MCP (`/api/surface/verbs/mcp`) | Ship the endpoint once each agent has its own token, with rate limits | spec 3.3 §6.1 |
 | Chat channels and paired remote terminals cannot use screen actions | A scope for them that does not need operator access | spec 3.3 §7.2 |
 | The person's line before a requested call can carry values the model chose | Check that the line never reads as words the person said | spec 3.3 §11, #1187 |
@@ -315,7 +321,7 @@ Items spec 3.3 ([Agent surfaces](docs/design/spec-3.3-harness-ui.md)) defers pas
 
 ## Core Framework — Shipped ✅
 
-These capabilities form the foundation and are stable:
+These capabilities form the foundation. [STABILITY.md](STABILITY.md) is the authority for each tier:
 
 | Crate | Purpose | Status |
 |-------|---------|--------|
@@ -332,17 +338,17 @@ These capabilities form the foundation and are stable:
 | `adk-graph` | LangGraph-style orchestration, checkpoints, HITL, functional API | ✅ Stable |
 | `adk-realtime` | OpenAI, Gemini Live, Vertex AI, LiveKit, WebRTC, video avatars | ✅ Stable |
 | `adk-eval` | Trajectory, semantic, rubric, LLM-judge, A/B comparison, CI output | ✅ Stable |
-| `adk-bench` | Framework benchmarking, cross-framework comparison, regression CI | ✅ New |
+| `adk-bench` | Framework benchmarking, cross-framework comparison, regression CI | 🚧 Experimental |
 | `adk-auth` | JWT, OAuth2, OIDC, SSO, RBAC, cloud secret providers | ✅ Stable |
 | `adk-guardrail` | PII redaction, content filtering, validation | ✅ Stable |
 | `adk-telemetry` | OpenTelemetry 0.32, GenAI semantic conventions | ✅ Stable |
 | `adk-browser` | 46 WebDriver tools | ✅ Stable |
-| `adk-audio` | STT/TTS, Deepgram, ONNX models, desktop audio | ✅ Stable |
+| `adk-audio` | STT/TTS, Deepgram, ONNX models, desktop audio | 🚧 Beta |
 | `adk-rag` | Document chunking, embeddings, vector search | ✅ Stable |
-| `adk-payments` | ACP/AP2 commerce, transaction journals | ✅ Stable |
+| `adk-payments` | ACP/AP2 commerce, transaction journals | 🚧 Beta |
 | `adk-awp` | Agentic Web Protocol, discovery, consent, health | 🚧 Beta |
-| `adk-acp` | Agent Client Protocol integration | ✅ Stable |
-| `adk-mistralrs` | Local inference, 50+ architectures, LoRA/X-LoRA | ✅ Stable |
+| `adk-acp` | Agent Client Protocol integration | 🚧 Beta |
+| `adk-mistralrs` | Local inference, 50+ architectures, LoRA/X-LoRA | 🚧 Beta |
 | `adk-plugin` | Lifecycle hooks, priority pipeline | ✅ Stable |
 | `adk-skill` | Skill discovery, parsing, convention-based agents | ✅ Stable |
 | `adk-sandbox` | Process/WASM execution, OS-level profiles | ✅ Stable |
@@ -376,17 +382,15 @@ This is a deliberate divergence from the other ADK implementations, where the
 classic orchestrators are deprecated in favour of a workflow engine. Short linear
 pipelines are common, and requiring a graph for them costs more than it returns.
 
-## Benchmark Results (June 2026)
+## Benchmarks
 
-Real measurements against `gemini-2.5-flash`:
+`cargo adk bench` measures the framework's time per model call against a live Gemini model.
+[Benchmarks](docs/official_docs/evaluation/benchmarks.md) defines each metric and says which ones compare across
+frameworks.
 
-| Framework | Cold Start | Loop Overhead | Peak RSS |
-|-----------|-----------|---------------|----------|
-| **ADK-Rust** | **109 ms** | **568 μs** | ~15 MB |
-| Gemini Python SDK | 501 ms | 253 μs | 69.7 MB |
-| LangGraph | 502 ms | 1,228 ms | 92.7 MB |
-
-Run `cargo adk bench --confirm-cost` to reproduce.
+The June 2026 comparison with LangGraph and the Gemini Python SDK is withdrawn: no row measured the same thing
+for every framework. A comparison returns when each harness times the same work (PROOF-5 in
+[the road to 4.0](docs/design/roadmap-4.0.md)).
 
 ---
 
@@ -407,7 +411,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
 
 | Project | Focus |
 |---------|-------|
-| [ADK-Rust](https://github.com/zavora-ai/adk-rust) | Core framework (43 crates) |
+| [ADK-Rust](https://github.com/zavora-ai/adk-rust) | Core framework (51 published crates) |
 | [ADK-Studio](https://github.com/zavora-ai/adk-studio) | Visual agent builder |
 | [ADK-UI](https://github.com/zavora-ai/adk-ui) | 3.x: extension catalogs for `adk-surface`'s `genui` (charts, metrics, pages, scenes); 2.x retired with ADK-Rust 2 |
 | [ADK-Playground](https://github.com/zavora-ai/adk-playground) | 120+ working examples |
