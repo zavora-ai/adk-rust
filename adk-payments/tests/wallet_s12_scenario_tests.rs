@@ -253,6 +253,8 @@ async fn s12_money_stays_inside_the_box() {
     let answer = answer_to(&events, "scripted_tc_0_0").expect("the held call is answered");
     assert_eq!(answer["status"], "settled", "{answer}");
     assert_eq!(answer["ownerApproved"], true);
+    let hold = waiting[0].hold.as_ref().unwrap();
+    assert_eq!(answer["overLimit"], hold.to_string(), "{answer}");
     let paid = f.wallet.payment(answer["paymentId"].as_str().unwrap()).await.unwrap().unwrap();
     assert_eq!(paid.state, PaymentState::Settled);
     let decision = paid.decision.expect("the owner's decision is recorded");

@@ -42,6 +42,11 @@ fn hosting(key: &str, cents: u64) -> PaymentRequest {
         .with_description("hosting")
 }
 
+/// One of several hosting invoices paid at the same time: each is a payment of its own.
+fn invoice(key: &str, cents: u64) -> PaymentRequest {
+    hosting(key, cents).with_rail_data(json!({ "invoice": key }))
+}
+
 fn ads(key: &str, cents: u64) -> PaymentRequest {
     PaymentRequest::new(key, SpendCategory::Advertising, Payee::new("adsco"), cents, "USD")
         .with_description("ads top-up")
@@ -250,7 +255,7 @@ async fn concurrent_payments_never_take_a_category_past_its_cap() {
         .map(|i| {
             let wallet = wallet.clone();
             tokio::spawn(
-                async move { wallet.pay(hosting(&format!("c-{i}"), 300), &finance()).await },
+                async move { wallet.pay(invoice(&format!("c-{i}"), 300), &finance()).await },
             )
         })
         .collect();
@@ -286,17 +291,19 @@ async fn the_spend_ledger_checks_the_cap_across_wallet_instances() {
     for i in 0..30 {
         let wallet = if i % 2 == 0 { f.wallet.clone() } else { second.clone() };
         tasks.push(tokio::spawn(async move {
-            wallet.pay(hosting(&format!("x-{i}"), 400), &finance()).await
+            // Each of its own amount, since the same payment is not made in two processes at once.
+            wallet.pay(hosting(&format!("x-{i}"), 385 + i), &finance()).await
         }));
     }
-    let mut settled = 0;
+    let (mut settled, mut spent) = (0, 0);
     for task in tasks {
-        if task.await.unwrap().unwrap().is_settled() {
+        if let PaymentOutcome::Settled(record) = task.await.unwrap().unwrap() {
             settled += 1;
+            spent += record.amount;
         }
     }
-    assert_eq!(settled, 12, "12 x 4 USD fit under the 50 USD cap");
-    assert_eq!(f.hostco.lines().iter().map(|line| line.amount).sum::<u64>(), 4_800);
+    assert_eq!(settled, 12, "any 12 fit under the 50 USD cap, and no 13");
+    assert_eq!(f.hostco.lines().iter().map(|line| line.amount).sum::<u64>(), spent);
 }
 
 /// A store whose reads are slow, as a shared database under load: two decisions on one
@@ -415,7 +422,7 @@ async fn concurrent_in_cap_payments_are_never_held() {
             .map(|i| {
                 let wallet = f.wallet.clone();
                 tokio::spawn(async move {
-                    wallet.pay(hosting(&format!("r{round}-{i}"), 250), &finance()).await
+                    wallet.pay(invoice(&format!("r{round}-{i}"), 250), &finance()).await
                 })
             })
             .collect();
@@ -438,7 +445,7 @@ async fn concurrent_in_cap_payments_are_never_held() {
     }
 }
 
-/// A rail that fails every payment, as a payee that refuses.
+/// A rail that fails every payment before it is sent, as with a payee that is down.
 struct FailingRail;
 
 #[async_trait]
@@ -450,7 +457,7 @@ impl PaymentRail for FailingRail {
         Err(AdkError::new(
             ErrorComponent::Tool,
             ErrorCategory::Unavailable,
-            "test.payee_down",
+            "wallet.not_sent",
             "payee down",
         ))
     }
@@ -466,7 +473,7 @@ async fn a_failed_rail_voids_the_debit_and_frees_the_budget() {
     let request =
         PaymentRequest::new("f-1", SpendCategory::Other, Payee::new("anyone"), 900, "USD");
     let error = f.wallet.pay(request.clone(), &finance()).await.unwrap_err();
-    assert_eq!(error.code, "test.payee_down");
+    assert_eq!(error.code, "wallet.not_sent");
     assert_eq!(f.provider.available(), 1_000_000, "the debit was voided");
     let failed = f.wallet.payments(adk_payments::wallet::PaymentQuery::new(SITE)).await.unwrap();
     assert_eq!(failed[0].state, PaymentState::Failed);

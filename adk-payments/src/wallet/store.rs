@@ -40,6 +40,10 @@ pub enum PaymentState {
     Rejected,
     /// The rail or provider failed; nothing was paid unless `debit_outstanding` says so.
     Failed,
+    /// The money may have moved: the rail or provider did not say, or the caller gave up or the
+    /// process stopped while it was being paid. It holds its budget until the rail's statement or an owner
+    /// settles it ([`Wallet::resolve_uncertain`](super::Wallet::resolve_uncertain)).
+    Uncertain,
 }
 
 impl PaymentState {
@@ -84,6 +88,25 @@ pub enum HoldReason {
         /// The payment's amount.
         requested: u64,
     },
+    /// The payment may repeat one that was, or may have been, made without its caller hearing of
+    /// it: the same amount to the same payee, while that one is
+    /// [uncertain](PaymentState::Uncertain) and the rail data differs, as in a cart or a
+    /// challenge the payee issued anew, or once that one is confirmed as paid.
+    MayRepeat {
+        /// Every payment it may repeat.
+        payment_ids: Vec<String>,
+        /// When the wallet saw that. An approval given before did not take all of them into
+        /// account, so it does not count.
+        since: DateTime<Utc>,
+    },
+}
+
+impl HoldReason {
+    /// Whether it tells the owner that the payment may repeat each of `open`.
+    pub(crate) fn names(&self, open: &[PaymentRecord]) -> bool {
+        matches!(self, Self::MayRepeat { payment_ids, .. }
+            if open.iter().all(|payment| payment_ids.contains(&payment.id)))
+    }
 }
 
 impl std::fmt::Display for HoldReason {
@@ -96,6 +119,11 @@ impl std::fmt::Display for HoldReason {
             Self::OverCategoryCap { cap, spent, requested } => write!(
                 f,
                 "{requested} on top of {spent} spent this period is over the category cap of {cap}"
+            ),
+            Self::MayRepeat { payment_ids, .. } => write!(
+                f,
+                "it may repeat {}: the same amount to the same payee, already paid or possibly paid",
+                payment_ids.join(", ")
             ),
         }
     }
@@ -115,7 +143,7 @@ pub struct OwnerDecisionRecord {
     /// What the decider said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    /// When.
+    /// When. For an approval, when the wallet took it, which is when it started to pay.
     pub decided_at: DateTime<Utc>,
 }
 
@@ -160,13 +188,17 @@ pub struct PaymentRecord {
     /// The provider's debit, for a wallet-funded rail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debit: Option<Debit>,
-    /// Whether a debit is still outstanding on a failed payment, for reconciliation.
+    /// Whether a debit is, or may be, still outstanding on a failed payment. Reconciliation asks
+    /// the provider for it again.
     #[serde(default)]
     pub debit_outstanding: bool,
     /// What the rail reported once it settled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement: Option<RailSettlement>,
-    /// Why it failed.
+    /// Why it failed, or why its outcome was unknown. A settled payment has it when its caller may
+    /// ask again for what was paid: it was confirmed only after it had been
+    /// [uncertain](PaymentState::Uncertain), or its caller gave up before it heard that it was
+    /// made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// When it was asked for.

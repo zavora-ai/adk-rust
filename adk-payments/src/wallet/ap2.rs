@@ -221,7 +221,7 @@ impl PaymentRail for Ap2Rail {
             PaymentExecutionOutcome::InterventionRequired | PaymentExecutionOutcome::Failed => {
                 Err(AdkError::new(
                     ErrorComponent::Tool,
-                    ErrorCategory::Unavailable,
+                    ErrorCategory::Forbidden,
                     "wallet.ap2.not_settled",
                     format!(
                         "{} answered the payment mandate with {:?}; nothing was paid",

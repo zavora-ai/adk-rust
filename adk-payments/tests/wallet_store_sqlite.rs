@@ -87,6 +87,11 @@ async fn a_key_pays_once_across_two_instances() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_payment_is_made_once_across_two_instances() {
+    wallet_stores::the_same_payment_is_made_once_across_instances(&File::new(), 25).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_payment_is_decided_once_across_two_instances() {
     wallet_stores::a_held_payment_is_decided_once_across_instances(&File::new()).await;
 }
