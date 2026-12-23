@@ -8,7 +8,7 @@ use std::time::Duration;
 use adk_core::audit_log::{AuditRecordDraft, AuditRecorder, AuditTrail, InMemoryAuditRecorder};
 use adk_core::{
     ApprovalPolicy, ApprovalService, ApproverSelector, DurableRunStore, Event,
-    InMemoryApprovalStore, InMemoryRunStore, Llm, RequestContext, StoreApprovalService,
+    InMemoryApprovalStore, InMemoryRunStore, Llm, RequestContext, StoreApprovalService, Tool,
 };
 use adk_harness::{Harness, HarnessAgent, HarnessMode, InstructionsConfig};
 use adk_kernel::control::ControlPlaneConfig;
@@ -53,7 +53,7 @@ pub async fn scenario_with(
     control: ControlPlaneConfig,
     hosted: bool,
 ) -> Scenario {
-    build(model, control, hosted, None, None, in_memory()).await
+    build(model, control, hosted, None, None, in_memory(), None).await
 }
 
 /// The hosted harness of [`scenario`] on a kernel that writes the `/proc` ledger to `ledger`
@@ -63,14 +63,14 @@ pub async fn scenario_with_ledger(
     control: ControlPlaneConfig,
     ledger: adk_kernel::proc::Ledger,
 ) -> Scenario {
-    build(model, control, true, Some(ledger), None, in_memory()).await
+    build(model, control, true, Some(ledger), None, in_memory(), None).await
 }
 
 /// The hosted harness of [`scenario`], whose record of each standing rule it creates takes
 /// `delay` to write, as a busy store does: the rule is stored only once it is on record.
 pub async fn scenario_slow_to_record_rules(model: Arc<dyn Llm>, delay: Duration) -> Scenario {
     let control = ControlPlaneConfig::default().without_socket();
-    build(model, control, true, None, Some(delay), in_memory()).await
+    build(model, control, true, None, Some(delay), in_memory(), None).await
 }
 
 /// The harness of [`scenario_with`], whose session store records no held call until the
@@ -83,7 +83,13 @@ pub async fn scenario_slow_to_record_holds(
     let gate = HoldGate(Arc::new(tokio::sync::Semaphore::new(0)));
     let sessions = Arc::new(SlowHolds { inner: in_memory(), gate: gate.clone() });
     let control = ControlPlaneConfig::default().without_socket();
-    (build(model, control, hosted, None, None, sessions).await, gate)
+    (build(model, control, hosted, None, None, sessions, None).await, gate)
+}
+
+/// The harness of [`scenario_with`] running on its own, with `tool` beside its own tools.
+pub async fn scenario_with_tool(model: Arc<dyn Llm>, tool: Arc<dyn Tool>) -> Scenario {
+    let control = ControlPlaneConfig::default().without_socket();
+    build(model, control, false, None, None, in_memory(), Some(tool)).await
 }
 
 fn in_memory() -> Arc<dyn SessionService> {
@@ -99,10 +105,17 @@ impl HoldGate {
         self.0.close();
     }
 
+    /// Lets the next held call's event through, and no other.
+    pub fn pass_one(&self) {
+        self.0.add_permits(1);
+    }
+
     async fn pass(&self, event: &Event) {
         if event.actions.tool_confirmation.is_some() {
             // Fails once the gate is open.
-            let _ = self.0.acquire().await;
+            if let Ok(permit) = self.0.acquire().await {
+                permit.forget();
+            }
         }
     }
 }
@@ -170,6 +183,7 @@ async fn build(
     ledger: Option<adk_kernel::proc::Ledger>,
     rule_delay: Option<Duration>,
     sessions: Arc<dyn SessionService>,
+    tool: Option<Arc<dyn Tool>>,
 ) -> Scenario {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_path_buf();
@@ -190,8 +204,12 @@ async fn build(
         Some(delay) => Arc::new(SlowRuleRecords { inner: audit.clone(), delay }),
         None => Arc::new(audit.clone()),
     };
+    let mut agent = HarnessAgent::builder("finance");
+    if let Some(tool) = tool {
+        agent = agent.tool(tool);
+    }
     let agent = Arc::new(
-        HarnessAgent::builder("finance")
+        agent
             .model(model.clone())
             .workspace(adk_devtools::Workspace::new(&path))
             .project_instructions(InstructionsConfig {

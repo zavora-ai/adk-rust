@@ -504,7 +504,8 @@ pub trait Source: Send + Sync {
 
     /// Stops the session's running turn (spec 3.3 §5.1 "Stop the turn"): the agent stops at
     /// once and waits for the next message; nothing it held for a decision is answered.
-    /// Returns whether a turn was running. The default reports `surface.unsupported`.
+    /// Returns whether a turn was running, or about to start for a call just decided. The
+    /// default reports `surface.unsupported`.
     ///
     /// # Errors
     ///
