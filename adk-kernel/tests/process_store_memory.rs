@@ -20,3 +20,9 @@ impl ProcessStoreHarness for InMemory {
 }
 
 adk_kernel::process_store_conformance_tests! { harness = InMemory }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spend_is_recorded_once() {
+    let store = InMemory.open().await;
+    crate::common::spend_is_recorded_once([Arc::clone(&store), store]).await;
+}
