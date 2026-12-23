@@ -188,6 +188,11 @@ These behave differently without a code change:
   server asks a question of its own during an approved call, answer it before you send another
   message in that session. A message sent in between can make the agent report the call as done
   although it did not run. 3.0 behaves the same.
+- **A daily cap that acts early when a background sub-agent has a share of a run's budget.** When a
+  run with a budget of its own starts a background sub-agent, the kernel counts the whole share it
+  sets aside as spent by the parent, and then counts what the sub-agent spends. `adk-rust ps` and
+  the daily caps show more than was spent, so a cap can park work too early; it never lets more
+  through. Leave room for the share in the daily cap. 3.0 counts the same way.
 
 ## Not in 3.1.0
 
