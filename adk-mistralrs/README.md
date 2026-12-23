@@ -20,6 +20,10 @@ Llama 4, GPT-OSS, and the other architectures listed under [Supported models](#s
 adk-mistralrs = "3.1.0"
 ```
 
+> **Note:** On Rust 1.95 to 1.99, a project on edition 2021 or earlier resolves a pre-release of
+> `smallvec` that needs Rust 1.100. Use edition 2024, or pin the earlier one:
+> `cargo update -p smallvec@2.0.0-rc.2 --precise 2.0.0-beta.4`.
+
 The `adk-rust` umbrella re-exports the crate as `adk_rust::mistralrs` under its `mistralrs`
 feature, which no tier enables because of the build weight:
 
