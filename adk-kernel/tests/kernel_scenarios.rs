@@ -656,6 +656,8 @@ impl Tool for Step {
 
 /// K-I8's bound on a freeze stopping every process on a replica that observed it.
 const FREEZE_STOP: Duration = Duration::from_secs(1);
+/// How long the event of a park already recorded may take.
+const FREEZE_EVENTS: Duration = Duration::from_secs(5);
 
 /// K9: two kernel replicas over one SQLite file run six processes, three each. A freeze on
 /// one replica stops all six within a second on both (K-I8): no model or tool call starts
@@ -760,9 +762,10 @@ async fn k9_one_switch_stops_everything_on_both_replicas() {
     .await;
     for (replica, events) in events.iter_mut().enumerate() {
         let mut parked = 0;
-        while let Ok(Some(record)) =
-            tokio::time::timeout(Duration::from_millis(100), events.recv()).await
-        {
+        // Each event follows the commit of the row read above, which a slow disk may still be
+        // finishing. After the third, none may follow.
+        let next = |parked| if parked < 3 { FREEZE_EVENTS } else { Duration::from_millis(100) };
+        while let Ok(Some(record)) = tokio::time::timeout(next(parked), events.recv()).await {
             if let KernelEvent::Process { to: RunState::Waiting, reason: Some(reason), .. } =
                 record.event
                 && reason == "frozen"
