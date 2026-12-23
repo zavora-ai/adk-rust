@@ -1,11 +1,21 @@
 # ADK Studio
 
-ADK Studio designs, checks and runs ADK-Rust agents. Studio 3 is rebuilt on ADK-Rust 3.0 and
-lives in its own repository, [zavora-ai/adk-studio](https://github.com/zavora-ai/adk-studio).
+ADK Studio designs, checks and runs ADK-Rust agents. It lives in its own repository,
+[zavora-ai/adk-studio](https://github.com/zavora-ai/adk-studio), and is published on crates.io as
+[`adk-studio`](https://crates.io/crates/adk-studio) and
+[`adk-studio-core`](https://crates.io/crates/adk-studio-core). Studio 3.1 runs on ADK-Rust 3.1.
 
-> **Note:** Studio 3 is in development against ADK-Rust 3.0 and is not on crates.io. The
-> repository's README describes building it from source. The 1.x Studio stays at the
-> repository's `v1.0.1` tag.
+## Install
+
+Studio compiles the agents it runs, so it needs Rust 1.95:
+
+```bash
+rustup toolchain install 1.95.0
+cargo install adk-studio
+adk-studio serve --open
+```
+
+> **Note:** The 1.x Studio stays at the repository's `v1.0.1` tag.
 
 ## A Project Is Two Files
 
@@ -39,7 +49,7 @@ A VS Code extension puts the canvas, findings, tests and a terminal conversation
 | Agent library | 51 templates in 12 categories, each a working project with suggested first messages and scripted tests |
 | Checks | 76 checks with stable codes (`agent.unreachable`, `workflow.cycle_without_exit`, ...) run on every change; `adk-studio check` exits 1 on an error, so it serves as a CI gate |
 | Builder | A built-in ADK-Rust agent that changes the project through the same tools an external agent uses, fixes the findings it caused and stops inside a token budget |
-| Runs | Studio generates a native ADK-Rust 3.0 target, builds it and runs it; a conversation runs on the canvas, in a terminal with `adk-studio run`, or from a coding agent with `studio_talk` |
+| Runs | Studio generates a native ADK-Rust 3.1 target, builds it and runs it; a conversation runs on the canvas, in a terminal with `adk-studio run`, or from a coding agent with `studio_talk` |
 | Tests | Tests replay scripted replies, so they need no provider key; a baseline marks later regressions, and `adk-studio replay` sends an earlier conversation to the project as it is now |
 | Schedules | A project's agent answers a fixed message at set times while a Studio server runs over the workspace |
 

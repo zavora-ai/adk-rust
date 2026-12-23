@@ -365,7 +365,7 @@ crate's tier and lists the features that carry a lower one.
 | `cargo-adk` | Cargo subcommand | Project templates including the harness and Agent Engine BYOC, composable addons, eval runs, benchmarks, and deployment |
 | `adk-rust` | Umbrella crate | Re-exports every crate above behind tiered feature presets — the one dependency most projects need |
 
-> **Companion repos:** [adk-ui](https://github.com/zavora-ai/adk-ui) 3 builds on `adk-surface`'s `genui` feature with extension catalogs ([Agent-Drawn UI](docs/official_docs/surfaces/genui.md#extension-catalogs)); its 2.x line is retired. [adk-studio](https://github.com/zavora-ai/adk-studio) 3 designs, checks and runs agents and is in development against ADK-Rust 3.0 ([ADK Studio](docs/official_docs/studio/studio.md)); [adk-playground](https://github.com/zavora-ai/adk-playground) holds more examples.
+> **Companion repos:** [adk-ui](https://github.com/zavora-ai/adk-ui) 3 builds on `adk-surface`'s `genui` feature with extension catalogs ([Agent-Drawn UI](docs/official_docs/surfaces/genui.md#extension-catalogs)); its 2.x line is retired. [adk-studio](https://github.com/zavora-ai/adk-studio) 3 designs, checks and runs agents and installs with `cargo install adk-studio` ([ADK Studio](docs/official_docs/studio/studio.md)); [adk-playground](https://github.com/zavora-ai/adk-playground) holds more examples.
 
 ## Performance
 
@@ -545,7 +545,7 @@ per-platform tool matrix and the CI cost tiers.
 
 | Project | What it is |
 |---------|------------|
-| [adk-studio](https://github.com/zavora-ai/adk-studio) | 3.x: designs, checks and runs agents — a project is two files that a canvas, the `adk-studio` CLI and an MCP server for coding agents edit; in development against ADK-Rust 3.0 ([ADK Studio](docs/official_docs/studio/studio.md)). 1.x is at the `v1.0.1` tag |
+| [adk-studio](https://github.com/zavora-ai/adk-studio) | 3.x: designs, checks and runs agents — a project is two files that a canvas, the `adk-studio` CLI and an MCP server for coding agents edit; `cargo install adk-studio`, 3.1 runs on ADK-Rust 3.1 ([ADK Studio](docs/official_docs/studio/studio.md)). 1.x is at the `v1.0.1` tag |
 | [adk-ui](https://github.com/zavora-ai/adk-ui) | 3.x: extension catalogs for `adk-surface`'s `genui` — charts, metrics, pages and scenes; 2.x is for ADK-Rust 2 only |
 | [adk-playground](https://github.com/zavora-ai/adk-playground) | Working examples, and a hosted playground |
 
