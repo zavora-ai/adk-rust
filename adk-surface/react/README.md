@@ -38,7 +38,7 @@ export function Drawing({ surface, send }: { surface: DrawnSurface; send: (actio
 
 `tokens.css` defines the §9 colour tokens in light and dark; leave it out when the host page defines `--card`, `--border`, `--text` and the rest itself.
 
-A form shows and sends the values of the `surface` it is given. Give it each new version in the same place: what the person typed and hasn't sent stays, and a field both changed shows the agent's value, says what the person had, and puts it back on request. Surface ids are unique within a session only, so a host that shows several sessions passes `draftKey` (such as `` `${session}/${surface.surfaceId}` ``).
+A form shows and sends the values of the `surface` it is given. Give it each new version in the same place: what the person typed and hasn't sent stays, and a field both changed, or one that asks something else now, shows the agent's value, says what the person had, and puts it back on request. When the agent deleted the surface and drew it again, pass the deleting version as `removedAt`: what was typed before it is not carried on. Surface ids are unique within a session only, so a host that shows several sessions passes `draftKey` (such as `` `${session}/${surface.surfaceId}` ``).
 
 A drawn form's **Send** never runs a tool: the host posts a `submitDrawn` command to `POST /api/surface/commands`, the drawing agent holds the call, and the person decides on its card. An app's `tools/call` is held the same way. Nothing a drawing or an app shows can approve anything (spec 3.3 §7.4 rule 5).
 
