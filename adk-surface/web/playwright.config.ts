@@ -89,6 +89,7 @@ const surfaces: Surface[] = [
     port: 8799,
     testMatch: ["phone.spec.ts"],
     ready: "/ui/",
+    args: "--write-code",
   },
   {
     // The app shell's layout over the web home's example (`e2e/fixture-server.sh`): no page

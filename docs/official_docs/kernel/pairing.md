@@ -21,6 +21,7 @@ opens it ([control plane](control-plane.md), S-I7).
    adk-rust pair --name "Ana's phone" --kind phone   # every scope, paired for 90 days
    adk-rust pair --name "Tray" --kind tray --scope read,stop   # a narrower device
    adk-rust pair --name "Laptop" --days 30           # a remote terminal, 1 to 365 days
+   adk-rust pair --kind computer                     # no device: your face or fingerprint in the home
    ```
 
    ```text
@@ -96,6 +97,22 @@ route's body) and never by the claim: the code carries it to the device it pairs
 | `phone` | The web home installed on a phone | The phone's row: high risk after confirming it is the person |
 | `terminal` | A terminal on another machine; also every device paired without a kind | The terminal's row, never a paired local terminal: high risk waits for the home |
 | `tray` | The desktop tray | The tray's row |
+| `computer` | No device: its code sets up the person's passkey in the web home and pairs nothing ([setting up a passkey](../surfaces/phone.md#setting-up-a-passkey)) | — |
+
+### Whether the person was there
+
+A code records whether the person was at the kernel's own terminal when it was issued, and the
+device it pairs keeps that (`DeviceRecord::presence`):
+
+| Issued | `presence` | Lets |
+|---|---|---|
+| Over the kernel's socket or named pipe | `pairedLocal` | A phone set up its passkey; a `computer` code set up one in the home |
+| Over HTTP, whoever holds the operator's credential | None | The device read, decide low and medium risk, and stop. A `computer` code is refused with `403` |
+| Over HTTP, then confirmed by the person with a passkey they already have (`Pairing::confirm_code`) | `confirmed` | A phone set up its passkey |
+
+`Pairing::check_computer_code` checks a `computer` code and `Pairing::use_computer_code` uses it
+up. Both, and `confirm_code`, count toward the twenty lookups that cancel every waiting code. A
+device paired before 3.1 has no presence.
 
 A device's requests carry its kind in the `adk.device.kind` request-context metadata
 (`DEVICE_KIND_METADATA`), beside its id, name and scopes, and `GET /kernel/devices` lists it.
@@ -172,7 +189,7 @@ list its chat accounts as the error it is, not as having none.
 
 | Route | Purpose | `operator` | Recorded |
 |---|---|---|---|
-| `POST /kernel/pairing` | Issues a code; body `{"name": "...", "scopes": ["read"], "expiresInDays": 30, "kind": "phone"}`, 1 to 365 days | Yes | `pairing.issue`, with the scopes the code grants, the name as stored and the kind; a request refused for its length records nothing |
+| `POST /kernel/pairing` | Issues a code; body `{"name": "...", "scopes": ["read"], "expiresInDays": 30, "kind": "phone"}`, 1 to 365 days | Yes | `pairing.issue`, with the scopes the code grants, the name as stored, the kind and the presence; a request refused for its length records nothing |
 | `POST /kernel/pairing/claim` | Claims a code; body `{"code": "...", "name": "..."}` | — (the code) | `pairing.claim`, as the device's owner |
 | `GET /kernel/devices` | Every device, revoked and expired ones included | Yes | — |
 | `POST /kernel/devices/{id}/revoke` | Removes a device | Yes | `devices.revoke` |

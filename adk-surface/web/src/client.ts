@@ -69,7 +69,7 @@ import { accountName, channelName, devicePowers } from "./kernel";
 import { labels } from "./labels";
 import { memoryOf, undoOutcome } from "./memory";
 import { phoneLabels } from "./phone/labels";
-import { confirmAnswer, platformPasskeys, registerPasskey } from "./phone/passkey";
+import { confirmAnswer, confirmPairing, platformPasskeys, registerPasskey } from "./phone/passkey";
 import { confirmAgentChange } from "./agents/confirm";
 import type { AgentCommand, AgentOutcome } from "./agents/types";
 import type {
@@ -704,10 +704,15 @@ export class HttpClient implements HomeClient {
         const path = kind === "channel" ? "/kernel/channels" : "/kernel/devices";
         await this.request(`${path}/${encodeURIComponent(rest)}/revoke`, { method: "POST", body: "{}" });
       },
-      // A phone, so its link opens the installed app and it may set up its passkey (§8.3).
+      // A phone, so its link opens the installed app (§8.3). It may set up its passkey once the
+      // person confirmed its code with the one they have here; cancelled, the code still pairs it.
       pair: async () => {
         const issued = await this.post<PairingIssued>("/kernel/pairing", { name: phoneLabels.yourPhone, kind: "phone" });
-        return { code: issued.code, url: issued.url, expiresAt: issued.expiresAt };
+        const confirms = (await platformPasskeys()) && (await phones())?.computerPasskeys.length;
+        const confirmed = confirms
+          ? await confirmPairing(this.post.bind(this), issued.code).then(() => true, () => undefined)
+          : undefined;
+        return { code: issued.code, url: issued.url, expiresAt: issued.expiresAt, confirmed };
       },
       qr: async (url: string) => {
         const response = await fetch(`${this.base}/surface/phone/qr`, {
@@ -723,7 +728,7 @@ export class HttpClient implements HomeClient {
         const phone = await phones();
         return phone !== undefined && phone.computerPasskeys.length === 0 && (await platformPasskeys());
       },
-      addPasskey: () => registerPasskey(this.post.bind(this)),
+      addPasskey: (code) => registerPasskey(this.post.bind(this), code),
       waiting: async () => (await this.optional<{ waiting?: ChannelWaiting[] }>("/kernel/channels"))?.waiting ?? [],
       accept: async (code: string) =>
         (await this.post<{ account?: ChannelAccount } | undefined>("/kernel/channels/pair", { code: code.trim() }))?.account,

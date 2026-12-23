@@ -4,7 +4,7 @@
 //!
 //! | Route (under `/api`) | Caller | Effect |
 //! |---|---|---|
-//! | `POST /kernel/pairing` | operator | Issues a pairing code ([`IssueRequest`] → [`IssuedCode`]) |
+//! | `POST /kernel/pairing` | operator | Issues a pairing code ([`IssueRequest`] → [`IssuedCode`]); over the socket or pipe it says the person is there, over HTTP it does not |
 //! | `POST /kernel/pairing/claim` | anyone holding a code | Claims it ([`ClaimRequest`] → [`ClaimedDevice`], the token shown once) |
 //! | `GET /kernel/devices` | operator | Every paired device ([`DevicesResponse`]) |
 //! | `POST /kernel/devices/{id}/revoke` | operator | Removes a device ([`DeviceResponse`]) |
@@ -43,6 +43,7 @@ use serde_json::json;
 
 use super::routes::{Caller, ControlBackend, record};
 use super::{ControlTransport, paths};
+use crate::agents::Presence;
 use crate::audit;
 use crate::error::{KernelError, Result};
 use crate::pairing::{
@@ -81,7 +82,8 @@ pub struct IssueRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_in_days: Option<u32>,
     /// What the device is (spec 3.3 §7.2): a phone, a remote terminal or a tray; a terminal
-    /// when absent. The claim never changes it.
+    /// when absent. The claim never changes it. A `computer` code pairs nothing: it sets up a
+    /// passkey in the home.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<DeviceKind>,
 }
@@ -253,6 +255,20 @@ async fn issue(
     if let Some(kind) = request.kind {
         code = code.with_kind(kind);
     }
+    // Only the kernel's own terminal shows the person is there (spec 3.3 §7.2): a token over
+    // HTTP may be held by something else.
+    let presence = match caller.transport {
+        ControlTransport::Socket | ControlTransport::Pipe => Presence::PairedLocal,
+        ControlTransport::Http => Presence::None,
+    };
+    if request.kind == Some(DeviceKind::Computer) && !presence.is_present() {
+        return Err(crate::pairing::forbidden(
+            "a code for your face or fingerprint is issued only in a terminal on the kernel's own \
+             computer: run `adk-rust pair --kind computer` there"
+                .into(),
+        ));
+    }
+    code = code.with_presence(presence);
     // The record names what the code grants: every scope when none was named, and the
     // name as it is stored; a request the pairing refuses records nothing.
     let code = code.normalized();
@@ -266,6 +282,7 @@ async fn issue(
         ("name", json!(code.name)),
         ("expiresInDays", json!(request.expires_in_days)),
         ("kind", json!(code.kind.unwrap_or(DeviceKind::Terminal))),
+        ("presence", json!(code.presence.as_str())),
     ];
     record(backend.as_ref(), &caller, "pairing.issue", None, &extra).await?;
     Ok(Json(pairing.issue(code).await?))

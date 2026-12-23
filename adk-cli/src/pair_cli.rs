@@ -46,7 +46,8 @@ pub struct IssueArgs {
     #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..=365))]
     pub days: Option<u32>,
     /// What the device is: phone, terminal or tray (default: terminal). Only a phone may
-    /// confirm it's you and approve high-risk calls
+    /// confirm it's you and approve high-risk calls. `computer` pairs nothing: its code sets up
+    /// your face or fingerprint in the home, and is issued only on the kernel's own computer
     #[arg(long, value_parser = parse_kind)]
     pub kind: Option<DeviceKind>,
 }
@@ -97,6 +98,16 @@ async fn issue_code(client: &ControlClient, args: IssueArgs) -> Result<()> {
         kind: args.kind,
     };
     let issued = client.issue_pairing_code(&request).await?;
+    if args.kind == Some(DeviceKind::Computer) {
+        println!("Code          {}", issued.code);
+        println!("Works until   {}", local(issued.expires_at));
+        println!();
+        println!(
+            "In the home, open Memory & rules, choose \"Use your face or fingerprint on this \
+             computer\" and enter the code. It works once."
+        );
+        return Ok(());
+    }
     let scopes: Vec<&str> = issued.scopes.iter().map(|scope| scope.as_str()).collect();
     println!("Pairing code  {}", issued.code);
     println!("Works until   {}", local(issued.expires_at));
@@ -108,6 +119,12 @@ async fn issue_code(client: &ControlClient, args: IssueArgs) -> Result<()> {
         None => println!(
             "Enter the code on the device. It pairs one device; ask for a new code for each."
         ),
+    }
+    if args.kind == Some(DeviceKind::Phone) && !issued.presence.is_present() {
+        println!(
+            "The phone will answer everyday decisions only. To approve high-risk ones on it, run \
+             this in a terminal on the kernel's own computer."
+        );
     }
     println!("See what is paired with `adk-rust pair list`.");
     Ok(())

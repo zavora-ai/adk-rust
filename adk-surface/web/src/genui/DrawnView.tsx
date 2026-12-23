@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { DrawnActionView, DrawnField, DrawnNode, DrawnSurface, FormState } from "../generated/api";
 import { EARLIER_VERSIONS, FORM_CHANGED_SEND_AGAIN, NOT_SENT_YET, SENDING } from "../generated/words";
@@ -9,8 +9,11 @@ import type { Values } from "./bindings";
 import { firstFailure } from "./bindings";
 import { ChartView } from "./ChartView";
 import { DepthView } from "./DepthView";
+import type { Overtaken } from "./drafts";
+import { useDraft } from "./drafts";
+import { genuiLabels } from "./labels";
 import { SceneFrame } from "./scene/SceneFrame";
-import { fieldsOf, initialValues } from "./store";
+import { fieldsOf } from "./store";
 import "./genui.css";
 
 /** How many rows of a drawn table show before "Show all". */
@@ -51,9 +54,14 @@ export type ExtensionRenderers = Record<string, Record<string, ExtensionRenderer
  * carries the engine's line "Sending runs send_invoice and asks you first"; what happened
  * once it was sent comes from `state`, the decision and the call's result, never from the
  * click.
+ *
+ * A form shows and sends the values of the version it is given. What the person typed and hasn't
+ * sent stays over them, and where the agent changed the same field the form says so and offers
+ * the person's text back; `FormDrafts` keeps it when the form leaves the page.
  */
 export function DrawnView({
   surface,
+  draftKey = surface.surfaceId,
   superseded = false,
   earlier,
   changed = false,
@@ -64,6 +72,11 @@ export function DrawnView({
   renderers,
 }: {
   surface: DrawnSurface;
+  /**
+   * What sets this form's unsent text apart from every other form's: the surface id when absent,
+   * which is one form's only within a session.
+   */
+  draftKey?: string;
   /** A newer version replaces this one: it is drawn collapsed under "Earlier version · 10:02". */
   superseded?: boolean;
   /** Earlier versions of the surface shown under it as one folded control, oldest first. */
@@ -91,14 +104,22 @@ export function DrawnView({
     return (
       <details className="drawn-earlier">
         <summary>{visible(surface.earlierText)}</summary>
-        <DrawnCard surface={surface} state={state} renderers={renderers} readOnly />
+        <DrawnCard key={draftKey} surface={surface} draftKey={draftKey} state={state} renderers={renderers} readOnly />
       </details>
     );
   }
   return (
     <div className="drawn-place">
       {changed && <p className="drawn-changed">{visible(surface.changedText)}</p>}
-      <DrawnCard surface={surface} state={state} onSend={onSend} sent={sent} renderers={renderers} />
+      <DrawnCard
+        key={draftKey}
+        surface={surface}
+        draftKey={draftKey}
+        state={state}
+        onSend={onSend}
+        sent={sent}
+        renderers={renderers}
+      />
       {earlier && earlier.length > 0 && (
         <details className="drawn-earlier">
           <summary>
@@ -107,7 +128,7 @@ export function DrawnView({
           {[...earlier].reverse().map((version) => (
             <div key={version.version} className="drawn-earlier-one">
               {earlier.length > 1 && <p className="drawn-changed">{visible(version.earlierText)}</p>}
-              <DrawnCard surface={version} renderers={renderers} readOnly />
+              <DrawnCard surface={version} draftKey={draftKey} renderers={renderers} readOnly />
             </div>
           ))}
         </details>
@@ -137,6 +158,7 @@ export function opensWith(root: DrawnNode | null | undefined, title: string): bo
 
 function DrawnCard({
   surface,
+  draftKey,
   state,
   onSend,
   sent,
@@ -144,29 +166,41 @@ function DrawnCard({
   readOnly = false,
 }: {
   surface: DrawnSurface;
+  draftKey: string;
   state?: FormState;
   onSend?: SendForm;
   sent?: { actionId: string; args: Record<string, unknown> };
   renderers?: ExtensionRenderers;
   readOnly?: boolean;
 }) {
-  const [typedHere, setValues] = useState<Values>(() => initialValues(surface.root));
-  const [touched, setTouched] = useState(false);
+  const draft = useDraft(draftKey, surface, readOnly);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [sending, setSending] = useState(false);
   const [problem, setProblem] = useState<string>();
+  // What was wrong with one version, and the wait for its send, end with that version.
+  const [version, setVersion] = useState(surface.version);
+  const onScreen = useRef(surface.version);
+  onScreen.current = surface.version;
+  if (version !== surface.version) {
+    setVersion(surface.version);
+    setErrors({});
+    setSending(false);
+  }
+  const latest = useRef(state);
+  latest.current = state;
+  const refused = state?.status === "refused";
   // The server's word on the send ends the wait, whatever it says.
   useEffect(() => {
     if (state) setSending(false);
-  }, [state]);
+    if (state && refused) draft.refused(state.version);
+  }, [state]); // eslint-disable-line react-hooks/exhaustive-deps
   const locked = readOnly || !!state?.locked;
   const actions = surface.actions ?? [];
   // A form sent shows what was sent, read back from its call.
-  const values = locked && sent ? sentValues(surface, sent, typedHere) : typedHere;
+  const values = locked && sent ? sentValues(surface, sent, draft.values) : draft.values;
 
   const change = (path: string, value: unknown) => {
-    setValues((all) => ({ ...all, [path]: value }));
-    setTouched(true);
+    draft.change(path, value);
     setProblem(undefined);
     setErrors((all) => {
       if (!(path in all)) return all;
@@ -194,10 +228,14 @@ function DrawnCard({
     if (Object.keys(found).length > 0) return;
     setSending(true);
     setProblem(undefined);
+    const going = draft.sending();
+    const before = latest.current;
     try {
       await onSend(action, typed);
+      // The thread may have said it was refused before this send returned.
+      if (latest.current === before || latest.current?.status !== "refused") going.sent();
     } catch (error) {
-      setSending(false);
+      if (onScreen.current === surface.version) setSending(false);
       setProblem(
         error instanceof ApiError && error.code === "surface.drawn_changed"
           ? FORM_CHANGED_SEND_AGAIN
@@ -208,10 +246,24 @@ function DrawnCard({
     }
   };
 
-  const refused = state?.status === "refused";
   const failing = Object.keys(errors).length > 0;
-  const inline = refused ? state?.text : touched && !sending && !failing && !problem ? NOT_SENT_YET : undefined;
-  const context: RenderContext = { values, errors, locked, sending, change, send, surface, inline, renderers };
+  const inline = refused ? state?.text : draft.touched && !sending && !failing && !problem ? NOT_SENT_YET : undefined;
+  const overtaken = locked ? [] : draft.overtaken;
+  const inForm = new Set(fieldsOf(surface.root).map((node) => node.field?.path));
+  const context: RenderContext = {
+    values,
+    errors,
+    locked,
+    sending,
+    change,
+    send,
+    surface,
+    draftKey,
+    overtaken: new Map(overtaken.map((edit) => [edit.path, edit])),
+    putBack: draft.putBack,
+    inline,
+    renderers,
+  };
   return (
     <section className="drawn" aria-label={surface.title ?? surface.drawnText}>
       <Announce surface={surface} />
@@ -223,6 +275,13 @@ function DrawnCard({
         <h3 className="drawn-title">{visible(surface.title)}</h3>
       )}
       {surface.root && <div className="drawn-body">{render(surface.root, context, true)}</div>}
+      {overtaken
+        .filter((edit) => !inForm.has(edit.path))
+        .map((edit) => (
+          <p key={edit.path} className="drawn-overtaken" role="status">
+            {visible(genuiLabels.tookOut(surface.agent.displayName, edit.label, edit.had))}
+          </p>
+        ))}
       {state && !refused ? (
         <p className="drawn-status" role="status">
           {visible(state.text)}
@@ -299,6 +358,10 @@ interface RenderContext {
   change: (path: string, value: unknown) => void;
   send: (action: string) => void;
   surface: DrawnSurface;
+  draftKey: string;
+  /** The person's edits the agent changed the field of, by data path. */
+  overtaken: Map<string, Overtaken>;
+  putBack: (path: string) => void;
   /** Beside the buttons: "Not sent yet", or why the agent cannot use the tool. */
   inline?: string;
   /** A host's renderers of extension components. */
@@ -368,7 +431,7 @@ function render(node: DrawnNode, context: RenderContext, root = false): ReactNod
         node={node}
         scene={node.scene}
         renderChild={(child) => render(child, context)}
-        memoryKey={`${context.surface.surfaceId}/${node.key}`}
+        memoryKey={`${context.draftKey}/${node.key}`}
         version={context.surface.version}
         values={context.values}
         change={context.change}
@@ -585,9 +648,11 @@ function Table({ header, list }: { header: DrawnNode; list: DrawnNode }) {
 }
 
 function TabsNode({ node, context }: { node: DrawnNode; context: RenderContext }) {
-  const [selected, setSelected] = useState(0);
+  const [chosen, setSelected] = useState(0);
   const tabs = node.tabs ?? [];
   const children = node.children ?? [];
+  // A later version may have fewer tabs.
+  const selected = Math.min(chosen, Math.max(0, children.length - 1));
   return (
     <div className="drawn-tabs">
       <div role="tablist">
@@ -636,21 +701,41 @@ function Field({ node, context }: { node: DrawnNode; context: RenderContext }) {
   const disabled = context.locked || context.sending;
   const label = textOf(node);
   const set = (next: unknown) => context.change(field.path, next);
-  const described = error ? `${id}-error` : undefined;
+  const overtaken = context.overtaken.get(field.path);
+  const described = [error && `${id}-error`, overtaken && `${id}-changed`].filter(Boolean).join(" ") || undefined;
+  const changed = overtaken && (
+    <span className="drawn-overtaken" role="status">
+      <span id={`${id}-changed`}>{visible(genuiLabels.changedAfterYou(context.surface.agent.displayName, overtaken.had))}</span>
+      {overtaken.fits && (
+        <button type="button" className="link" disabled={disabled} onClick={() => context.putBack(field.path)}>
+          {genuiLabels.putMineBack}
+        </button>
+      )}
+    </span>
+  );
   let input: ReactNode;
   switch (field.input) {
     case "checkbox":
       return (
-        <label className="drawn-check">
-          <input type="checkbox" checked={value === true} disabled={disabled} onChange={(event) => set(event.target.checked)} />
-          <span>{label}</span>
-        </label>
+        <>
+          <label className="drawn-check">
+            <input
+              type="checkbox"
+              checked={value === true}
+              disabled={disabled}
+              aria-describedby={described}
+              onChange={(event) => set(event.target.checked)}
+            />
+            <span>{label}</span>
+          </label>
+          {changed}
+        </>
       );
     case "choice":
     case "choices": {
       const chosen = Array.isArray(value) ? (value as string[]) : [];
       return (
-        <fieldset className="drawn-field drawn-choices" disabled={disabled}>
+        <fieldset className="drawn-field drawn-choices" disabled={disabled} aria-describedby={described}>
           <legend className="drawn-field-label">{label}</legend>
           {(field.options ?? []).map((option) => (
             <label key={option.value} className="drawn-check">
@@ -672,10 +757,11 @@ function Field({ node, context }: { node: DrawnNode; context: RenderContext }) {
             </label>
           ))}
           {error && (
-            <span id={described} className="drawn-error">
+            <span id={`${id}-error`} className="drawn-error">
               {visible(error)}
             </span>
           )}
+          {changed}
         </fieldset>
       );
     }
@@ -702,6 +788,7 @@ function Field({ node, context }: { node: DrawnNode; context: RenderContext }) {
           max={numberOf(field.max) ?? 100}
           value={numberOf(value) ?? numberOf(field.min) ?? 0}
           disabled={disabled}
+          aria-describedby={described}
           onChange={(event) => set(Number(event.target.value))}
         />
       );
@@ -728,10 +815,11 @@ function Field({ node, context }: { node: DrawnNode; context: RenderContext }) {
       </label>
       {input}
       {error && (
-        <span id={described} className="drawn-error">
+        <span id={`${id}-error`} className="drawn-error">
           {visible(error)}
         </span>
       )}
+      {changed}
     </div>
   );
 }

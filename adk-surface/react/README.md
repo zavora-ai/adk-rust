@@ -5,6 +5,7 @@ The renderer of [adk-surface](../README.md)'s web home for agent-drawn UI (spec 
 | Export | What it draws |
 |---|---|
 | `DrawnView` | A form, card, table or screen an agent drew (A2UI v0.9.1 on the `forms` 1.0 catalog), on the card background, never a decision's colours; a form's button says "Sending runs `send_invoice` and asks you first" |
+| `FormDrafts` | Nothing of its own: under it, what a person typed into a form and hasn't sent is kept when the form leaves the page and comes back |
 | `RefusedNotice` | A drawing the server refused, as a plain notice |
 | `AppFrame`, `AppBridge` | An app from an MCP server (MCP Apps 2026-01-26), framed sandboxed with scripts only, under "App from Weather · it can't approve anything"; what the app asks for shows outside its frame and only a person's press does it |
 | `GenuiProtocols` | The developer panel's claims of A2UI, AG-UI and MCP Apps, and the drawings refused in a session |
@@ -36,6 +37,8 @@ export function Drawing({ surface, send }: { surface: DrawnSurface; send: (actio
 ```
 
 `tokens.css` defines the §9 colour tokens in light and dark; leave it out when the host page defines `--card`, `--border`, `--text` and the rest itself.
+
+A form shows and sends the values of the `surface` it is given. Give it each new version in the same place: what the person typed and hasn't sent stays, and a field both changed shows the agent's value, says what the person had, and puts it back on request. Surface ids are unique within a session only, so a host that shows several sessions passes `draftKey` (such as `` `${session}/${surface.surfaceId}` ``).
 
 A drawn form's **Send** never runs a tool: the host posts a `submitDrawn` command to `POST /api/surface/commands`, the drawing agent holds the call, and the person decides on its card. An app's `tools/call` is held the same way. Nothing a drawing or an app shows can approve anything (spec 3.3 §7.4 rule 5).
 

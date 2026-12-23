@@ -181,7 +181,8 @@ adk-rust agents       Your own agents on the running kernel (list/show/new/edit/
 adk-rust drivers      The kernel's drivers: MCP servers it supervises (list/mount/unmount/restart)
 adk-rust memory       Long-term memory facts (list/show/forget/accept/undo/export/import)
 adk-rust store        The encrypted store: key status and rotation (`encrypted`)
-adk-rust pair         Pair a phone or terminal with a code (list/revoke; `accept` a chat account's code)
+adk-rust pair         Pair a phone or terminal with a code (list/revoke; `accept` a chat account's code;
+                      `--kind computer` for your face or fingerprint in the web home)
 adk-rust skills       Skill tooling (list/validate/match)
 adk-rust graph        YAML/JSON workflows (run/validate/schema) and checkpoint inspection (steps/replay/fork/resume)
 adk-rust audit        Signed audit log tools (verify/keygen; export with `audit-sql`)

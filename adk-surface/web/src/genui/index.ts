@@ -10,6 +10,7 @@ export { ChartView, compact, niceTicks } from "./ChartView";
 export { DepthView } from "./DepthView";
 export { SceneFrame, SceneText } from "./scene/SceneFrame";
 export { visible } from "../safe";
+export { FormDrafts } from "./drafts";
 export { RefusedNotice } from "./Refused";
 export { GenuiProtocols, refusedIn } from "./Protocols";
 export { formsPath, useFormState } from "./forms";

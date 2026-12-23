@@ -13,12 +13,24 @@
 //! | `PUT`, `DELETE /surface/phone/push` | A phone | Subscribes to wake-ups, or stops them |
 //! | `POST /surface/phone/push/received` | A phone | Acknowledges a wake-up |
 //! | `GET /surface/phone/push/deliveries` | The operator | [`DeliveriesResponse`](crate::web::DeliveriesResponse) |
-//! | `POST /surface/phone/passkey/options`, `POST /surface/phone/passkey` | A phone within 10 minutes of pairing, the web home | Sets up the passkey |
+//! | `POST /surface/phone/passkey/options`, `POST /surface/phone/passkey` | A phone within 10 minutes of pairing, the web home with a terminal's code | Sets up the passkey |
 //! | `DELETE /surface/phone/passkey/{id}` | The web home | Removes a computer passkey |
 //! | `POST /surface/decisions/{id}/confirm/options` | A phone, the web home | [`ConfirmOptions`](crate::web::ConfirmOptions), bound to one answer |
 //! | `POST /surface/decisions/{id}/confirm` | A phone, the web home | The answer, decided with presence |
 //! | `POST /surface/phone/qr` | The operator | The pairing link's QR code, as SVG |
 //! | `GET /surface/phone/devices` | The operator | [`PhoneDevicesResponse`](crate::web::PhoneDevicesResponse) |
+//! | `POST /surface/phone/pairing/confirm/options`, `POST /surface/phone/pairing/confirm` | The operator | Confirms a phone's pairing code with the operator's own passkey |
+//!
+//! **Setting up a passkey needs the person** (§8.2), because the passkey says they are there from
+//! then on. Holding the home's token is not enough:
+//!
+//! | Where | What it needs |
+//! |---|---|
+//! | The web home | A code from `adk-rust pair --kind computer`, run in a terminal on the kernel's own computer; it works once, whether or not a passkey is set up already |
+//! | A phone | A pairing code from `adk-rust pair --kind phone` in that terminal, or one the home issued and the operator confirmed with a passkey they already have |
+//!
+//! A phone paired without either answers low- and medium-risk decisions as before. A passkey is
+//! set up or removed only once its audit record is written.
 //!
 //! A paired device whose kind is not `phone` gets `403 surface.not_here` on every one of them.
 //! Without a home URL they answer `400 surface.phone.needs_home_url`.
@@ -72,6 +84,8 @@ pub const SURFACE_AUDIT_NOTIFY: &str = "surface.notify";
 pub const SURFACE_AUDIT_PHONE_PUSH: &str = "surface.phone.push";
 /// The audit action of a passkey set up or removed.
 pub const SURFACE_AUDIT_PHONE_PASSKEY: &str = "surface.phone.passkey";
+/// The audit action of a phone's pairing code confirmed with the operator's own passkey.
+pub const SURFACE_AUDIT_PHONE_PAIRING: &str = "surface.phone.pairing";
 
 /// How often the push task looks whether quiet time has ended.
 const QUIET_POLL: Duration = Duration::from_secs(60);
@@ -323,7 +337,8 @@ impl PhoneBuilder {
         self
     }
 
-    /// Where `surface.notify`, `surface.phone.push` and `surface.phone.passkey` are recorded.
+    /// Where `surface.notify`, `surface.phone.push`, `surface.phone.passkey` and
+    /// `surface.phone.pairing` are recorded.
     #[must_use]
     pub fn audit(mut self, trail: AuditTrail) -> Self {
         self.audit = Some(trail);

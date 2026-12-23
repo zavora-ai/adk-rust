@@ -159,6 +159,18 @@ textarea.drawn-input {
   font-size: var(--fs-sm);
 }
 
+/* The agent changed what the person had edited: their text, and the way back to it. */
+.drawn-overtaken {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+
 .drawn-check {
   display: flex;
   align-items: center;

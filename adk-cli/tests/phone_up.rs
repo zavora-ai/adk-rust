@@ -93,6 +93,16 @@ async fn up_serves_the_phone_at_its_home_url() {
         client.get(format!("{base}/api/surface/status?surface=web")).send().await.unwrap();
     assert_eq!(refused.status(), 401);
 
+    // A code for the home's own passkey comes from the kernel's terminal, never over HTTP.
+    let refused = client
+        .post(format!("{base}/api/kernel/pairing"))
+        .bearer_auth(TOKEN)
+        .json(&json!({ "kind": "computer" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+
     // The operator pairs a phone; its link opens inside the installed app's scope.
     let issued: Value = client
         .post(format!("{base}/api/kernel/pairing"))

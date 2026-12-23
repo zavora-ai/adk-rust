@@ -128,6 +128,18 @@ Drawing a surface again under its id makes its next version. The thread collapse
 version to "Earlier version · 10:02" and says "Finance changed this form at 10:05" over the
 new one.
 
+**A form that changes while a person fills it in.** The web home shows and sends the values of the
+version on screen, in the thread, beside it and in its own window. What the person typed and hasn't
+sent stays with its form for as long as the page is open, while they look at another drawing or
+section, and is never carried into another form or another session.
+
+| The new version | The form shows |
+|---|---|
+| Leaves the field alone | What the person typed, with their place in it |
+| Changes the field | The agent's value, "Finance changed this after you edited it. You had: 7777", and **Put mine back** |
+| Takes the field out | "Finance took out Amount after you edited it. You had: 7777" |
+| Follows a version that was sent | The agent's values |
+
 **Live updates.** `patch_surface`'s result says what changed (`"changed": {"components": [...],
 "data": ["/total"]}`), so the agent can tell a real change from an empty one. A surface takes at
 most `MAX_PATCHES_PER_MINUTE` (30) patches a minute; past that the patch is refused and the
@@ -784,7 +796,7 @@ the `forms` catalog leaves out:
 | `save_surface`, `load_surface`, `list_surfaces` | None needed: every drawing is an event of the session, versioned by its surface id |
 | `patch_surface`, `delete_surface` | `patch_surface`, `delete_surface` |
 | `@zavora-ai/adk-ui-react` | `@zavora-ai/adk-surface-react`, the web home's renderer, with `adk-ui-react` 3's `adkUiRenderers` in a host of your own; the terminal draws drawings as boxes |
-| The `adk_ui` profile of `adk-server` | Still served for existing clients, deprecated, with a sunset target of 2026-12-31 (`GET /api/ui/capabilities`) |
+| The `adk_ui` profile of `adk-server` | Still served for existing clients, deprecated, and removed in 4.0; a client names `ag_ui`, `a2ui` or `mcp_apps` instead ([UI protocols in adk-server](../tools/ui-tools.md#ui-protocols-in-adk-server)) |
 
 The catalog ids are `https://adk-rust.com/a2ui/catalogs/forms/1.0/catalog.json` and `adk-ui`
 3's `https://zavora.ai/a2ui/catalogs/adk-ui-insight/1.0/catalog.json`,

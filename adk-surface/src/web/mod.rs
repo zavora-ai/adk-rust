@@ -83,9 +83,10 @@ pub use home::{HOME_PATH, HomeOptions, home, home_with};
 pub use openapi::{openapi, typescript};
 pub use phone::{
     AgentConfirmOptionsRequest, AnswerRequest, ComputerPasskey, ConfirmOptions,
-    ConfirmOptionsRequest, ConfirmRequest, DeliveriesResponse, Delivery, PasskeyOptions,
-    PasskeyRegistration, PhoneDevice, PhoneDevicesResponse, PhoneInfo, PushKeys,
-    PushReceivedRequest, PushSubscriptionRequest, QrRequest, StopRequest,
+    ConfirmOptionsRequest, ConfirmRequest, DeliveriesResponse, Delivery,
+    PairingConfirmOptionsRequest, PasskeyOptions, PasskeyRegistration, PasskeySetupRequest,
+    PhoneDevice, PhoneDevicesResponse, PhoneInfo, PushKeys, PushReceivedRequest,
+    PushSubscriptionRequest, QrRequest, StopRequest,
 };
 pub use take_over::{TakeOverRequest, take_over_router};
 pub use vocabulary::words_typescript;
@@ -205,6 +206,10 @@ pub mod paths {
     pub const PHONE_QR: &str = "/surface/phone/qr";
     /// `GET`: the paired devices' passkeys and push, for the operator.
     pub const PHONE_DEVICES: &str = "/surface/phone/devices";
+    /// Starts confirming a phone's pairing code with the operator's own passkey (spec 3.3 §8.2).
+    pub const PHONE_PAIRING_CONFIRM_OPTIONS: &str = "/surface/phone/pairing/confirm/options";
+    /// Confirms a phone's pairing code, so the phone that claims it may set up a passkey.
+    pub const PHONE_PAIRING_CONFIRM: &str = "/surface/phone/pairing/confirm";
 }
 
 /// `RequestContext` metadata key the server's extractor sets to `confirmed` when the person

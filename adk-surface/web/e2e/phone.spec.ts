@@ -1,7 +1,8 @@
-// Spec 3.3 §5.4, §8.2, §8.3 end to end: the home adds a phone; the phone pairs inside the
-// app's scope, sets up its passkey and confirms a high-risk call the scripted agent's harness
-// holds; then the home sets up the person's passkey on this computer and confirms the next one
-// itself. Each page has its own virtual platform authenticator that verifies the user, as Face
+// Spec 3.3 §5.4, §8.2, §8.3 end to end: the home sets up the person's passkey on this computer
+// with the code the kernel's terminal showed, and adds a phone, confirming its code with that
+// passkey; the phone pairs inside the app's scope, sets up its own passkey and confirms a
+// high-risk call the scripted agent's harness holds; then the home confirms the next one itself.
+// Each page has its own virtual platform authenticator that verifies the user, as Face
 // ID or Touch ID does. `PHONE_E2E_SHOTS` names a folder for light and dark screenshots.
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -50,10 +51,24 @@ test("a phone pairs and confirms a high-risk call with its passkey; the home con
   const home = await (await browser.newContext({ baseURL })).newPage();
   await authenticator(home);
 
-  // "Add a phone or app": the QR code, the link inside the app's scope and the code.
+  // The person's passkey on this computer, with the code from the kernel's own terminal.
   await home.goto("/ui/memory");
+  await home.getByRole("button", { name: "Use your face or fingerprint on this computer" }).click();
+  const terminalCode = home.getByRole("textbox", { name: "Code from the terminal" });
+  await terminalCode.fill("0000-0000-0000");
+  await home.getByRole("button", { name: "Set up" }).click();
+  await expect(home.getByRole("alert")).toContainText("wrong, used or expired");
+  await shoot(home, "home-terminal-code");
+  await terminalCode.fill(readFileSync(join(workspace, "terminal-code.txt"), "utf8"));
+  await home.getByRole("button", { name: "Set up" }).click();
+  await expect(home.getByRole("listitem").filter({ hasText: /^Face or fingerprint on this computer · / })).toBeVisible();
+  await expect(home.getByRole("button", { name: "Use your face or fingerprint on this computer" })).toHaveCount(0);
+
+  // "Add a phone or app", confirmed with it: the QR code, the link inside the app's scope and
+  // the code, with nothing said of a phone that answers everyday decisions only.
   await home.getByRole("button", { name: "Add a phone or app" }).click();
   await expect(home.getByRole("img", { name: /QR code of the pairing link/ })).toBeVisible();
+  await expect(home.getByText(/answers everyday decisions only/)).toHaveCount(0);
   const link = (await home.locator(".pairing-link").textContent()) ?? "";
   expect(link).toMatch(new RegExp(`^${baseURL}/ui/pair#code=`));
 
@@ -66,7 +81,9 @@ test("a phone pairs and confirms a high-risk call with its passkey; the home con
   await phone.getByRole("button", { name: "Use your face or fingerprint", exact: true }).click();
   await expect(phone.getByText("This phone asks for your face or fingerprint.")).toBeVisible();
   await phone.getByRole("button", { name: "Go to Decisions" }).click();
-  await expect(home.getByText("asks for your face or fingerprint")).toBeVisible({ timeout: 15_000 });
+  await expect(home.getByRole("listitem").filter({ hasText: "Your phone · asks for your face or fingerprint" })).toBeVisible({
+    timeout: 15_000,
+  });
 
   // The harness holds a high-risk write; the phone's card says it needs the person.
   await ask(home, "Write the release notes");
@@ -87,11 +104,7 @@ test("a phone pairs and confirms a high-risk call with its passkey; the home con
   await expect(home.getByRole("main").getByText("The release notes are written.")).toBeVisible({ timeout: 20_000 });
   expect(readFileSync(join(workspace, "release.txt"), "utf8")).toBe("v3.0.0");
 
-  // The home: the person's passkey on this computer, then a high-risk answer confirmed with it.
-  await home.goto("/ui/memory");
-  await home.getByRole("button", { name: "Use your face or fingerprint on this computer" }).click();
-  await expect(home.getByRole("listitem").filter({ hasText: /^Face or fingerprint on this computer · / })).toBeVisible();
-  await expect(home.getByRole("button", { name: "Use your face or fingerprint on this computer" })).toHaveCount(0);
+  // The home: a high-risk answer confirmed with the person's passkey on this computer.
   await ask(home, "Write the notes");
   const notes = home.getByRole("main").getByRole("article", { name: "Write file notes.txt" });
   await expect(notes).toBeVisible({ timeout: 20_000 });

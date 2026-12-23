@@ -2496,6 +2496,15 @@ export interface OutputLine {
   text: string;
 }
 
+/**
+ * `POST /surface/phone/pairing/confirm/options` body: the phone's pairing code the operator is
+ * about to confirm with their own passkey, bound on the server (spec 3.3 §8.2).
+ */
+export interface PairingConfirmOptionsRequest {
+  /** The code the kernel just issued for the phone. */
+  code: string;
+}
+
 /** A decision whose run stopped waiting for it (spec 3.7 §8.2, board choice A12). */
 export interface ParkedView {
   /** When the run ended. */
@@ -2526,6 +2535,16 @@ export interface PasskeyRegistration {
   credential: unknown;
   /** The options' `registrationId`. */
   registrationId: string;
+}
+
+/**
+ * `POST /surface/phone/passkey/options` body in the web home (spec 3.3 §8.2): the code
+ * `adk-rust pair --kind computer` showed in a terminal on the computer the agents run on. A
+ * phone sends no body: its own pairing code said as much.
+ */
+export interface PasskeySetupRequest {
+  /** The terminal's code, as shown or typed; it works once. */
+  code?: string | null;
 }
 
 /** A paired device's phone attachments, as "Where you can say yes from" lists them. */

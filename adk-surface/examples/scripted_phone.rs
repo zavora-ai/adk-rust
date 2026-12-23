@@ -11,6 +11,10 @@
 //! `http://localhost:<port>`, the WebAuthn relying party `localhost`. Requests without a
 //! device token are the owner's, as a loopback-only server admits them. No wake-up is sent.
 //!
+//! The example prints the code that sets up the person's passkey in the home, as `adk-rust pair
+//! --kind computer` does in the kernel's own terminal; `--write-code` also writes it to
+//! `terminal-code.txt` in the workspace, for the end-to-end test.
+//!
 //! ```sh
 //! cargo run -p adk-surface --features mobile --example scripted_phone -- 8799 /tmp/phone-workspace
 //! ```
@@ -25,8 +29,11 @@ use adk_core::{
     StoreApprovalService,
 };
 use adk_harness::{Harness, HarnessAgent, HarnessMode, InstructionsConfig};
+use adk_kernel::agents::Presence;
 use adk_kernel::control::ControlPlaneConfig;
-use adk_kernel::pairing::{DeviceTokenExtractor, InMemoryDeviceStore, Pairing};
+use adk_kernel::pairing::{
+    DeviceKind, DeviceTokenExtractor, InMemoryDeviceStore, IssueCode, Pairing,
+};
 use adk_kernel::proc::{InMemoryLedgerStore, Ledger, LedgerKey};
 use adk_kernel::{InMemoryProcessStore, KernelConfig, PartitionMode, ProcessStore};
 use adk_model::{ScriptedLlm, ScriptedResponse};
@@ -66,6 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let port: u16 = args.next().map_or(Ok(8799), |port| port.parse())?;
     let workspace = args.next().map_or_else(std::env::temp_dir, PathBuf::from);
+    let write_code = args.any(|arg| arg == "--write-code");
     std::fs::create_dir_all(&workspace)?;
     let home = format!("http://localhost:{port}");
 
@@ -171,7 +179,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = ServerBuilder::new(config)
         .add_api_routes(adk_kernel::control::router(kernel.clone()))
         .add_api_routes(
-            adk_surface::web::router_with_devices(engine.clone(), pairing)
+            adk_surface::web::router_with_devices(engine.clone(), pairing.clone())
                 .merge(adk_surface::web::devices_router(engine)),
         )
         .add_api_routes(adk_surface::mobile::router(phone))
@@ -181,7 +189,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = adk_kernel::control::guard_devices(&kernel, app);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     tracing::info!(port, "scripted phone listening");
+    // This terminal is the kernel's own, so its code shows the person is there (spec 3.3 §8.2).
+    let code = pairing
+        .issue(
+            IssueCode::new(OWNER, ["owner", "operator"])
+                .with_kind(DeviceKind::Computer)
+                .with_presence(Presence::PairedLocal),
+        )
+        .await?
+        .code;
+    if write_code {
+        std::fs::write(workspace.join("terminal-code.txt"), &code)?;
+    }
     println!("scripted phone on {home}/ui/");
+    println!("code for \"Use your face or fingerprint on this computer\": {code}");
     axum::serve(listener, app).await?;
     Ok(())
 }
