@@ -41,7 +41,8 @@ it in the session. When that run is not a durable one, `LocalSource` resumes a c
 between once the session holds it, which is after the calls beside it have finished. Calls
 answered meanwhile are resumed in the same turn, and messages sent meanwhile stay queued behind
 it. Stopping the turn, **Stop all** and deleting the session each end the wait, and no turn
-starts.
+starts. Stop it with `Source::stop_turn`: `Harness::interrupt` and `Runner::interrupt` end only the
+run in flight.
 
 Both sources read decisions one session at a time where a surface shows one session
 (`InboxQuery::with_session_id`, `GET /api/approvals?session=`; spec 3.3 §10 C1), and
