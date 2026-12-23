@@ -1498,6 +1498,28 @@ fn one_line(text: &str) -> String {
         .collect()
 }
 
+/// The line of a trust prompt for the servers whose program is not known for certain to be a file
+/// of the workspace; empty when there is none.
+fn unknown_programs(instructions: &adk_harness::ProjectInstructions) -> String {
+    let servers: Vec<String> =
+        instructions.servers_without_programs().iter().map(|name| one_line(name)).collect();
+    if servers.is_empty() {
+        return String::new();
+    }
+    format!(
+        "No workspace file is known for certain to be what these servers run; a change to what they \
+         run may not ask again: {}\n",
+        servers.join(", ")
+    )
+}
+
+/// What a person who trusts a workspace's commands has to know: the decision covers less than
+/// what runs, and nothing asks again before the next start.
+const UNCHECKED_PROGRAMS: &str = "\
+Files these programs load in turn are not checked. adk-rust runs the programs again at every
+start, so look at what changed in the workspace before you start it.
+";
+
 /// Seals the harness's audit log once its server has stopped, so the last records verify.
 async fn seal_audit(audit: Option<Arc<dyn adk_core::audit_log::AuditRecorder>>) {
     if let Some(audit) = audit
@@ -2116,6 +2138,8 @@ impl Shared {
                 for command in servers.iter().chain(&hooks) {
                     self.console.print(&format!("  {}\n", one_line(command)));
                 }
+                self.console.print(&unknown_programs(instructions));
+                self.console.print(UNCHECKED_PROGRAMS);
             }
             return Ok(());
         }
@@ -2125,9 +2149,12 @@ impl Shared {
             text.push_str("What this workspace brings changed since you last trusted it.\n");
         }
         let listed = |file: &adk_harness::InstructionFile| {
+            let link =
+                file.link_target.as_deref().map(|target| format!(" -> {}", one_line(target)));
             format!(
-                "  {}  {} bytes  sha256 {}\n",
+                "  {}{}  {} bytes  sha256 {}\n",
                 one_line(&file.logical_path),
+                link.unwrap_or_default(),
                 file.bytes,
                 &file.sha256[..file.sha256.len().min(12)]
             )
@@ -2159,8 +2186,12 @@ impl Shared {
             }
         }
         if !instructions.startup_programs().is_empty() {
-            text.push_str("Workspace files those commands run:\n");
+            text.push_str("Workspace files those commands may run or read:\n");
             text.extend(instructions.startup_programs().iter().map(listed));
+        }
+        text.push_str(&unknown_programs(instructions));
+        if !hooks.is_empty() || !servers.is_empty() {
+            text.push_str(UNCHECKED_PROGRAMS);
         }
         self.console.print(&text);
         let decision = match self.console.read_line("Trust them? [y/N] > ").await {

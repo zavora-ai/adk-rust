@@ -1062,19 +1062,18 @@ mod bridges {
 
         /// [`ensure_started`](Self::ensure_started), starting a workspace-declared server only
         /// when `unchanged` says that what it would run is still what was trusted. It is asked
-        /// once, and only when such a server is to start.
+        /// just before each start, since a command may run while another server starts.
         pub(crate) async fn ensure_started_while(
             &self,
             workspace_trusted: bool,
             unchanged: impl Fn() -> bool,
         ) {
             let mut started = self.started.lock().await;
-            let mut still = None;
             for (id, trusted) in &self.trust {
                 if started.contains(id) || !(*trusted || workspace_trusted) {
                     continue;
                 }
-                if !*trusted && !*still.get_or_insert_with(&unchanged) {
+                if !*trusted && !unchanged() {
                     tracing::warn!(
                         server = %id,
                         "mcp server not started: .mcp.json or a program it runs changed since \

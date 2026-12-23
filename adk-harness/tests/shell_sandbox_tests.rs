@@ -894,6 +894,222 @@ async fn sandboxed_commands_do_not_read_excluded_secret_files() {
     }
 }
 
+/// The responses of `commands`, run one after another in the workspace `dir` in Auto mode.
+async fn run_sandboxed(
+    dir: tempfile::TempDir,
+    sandbox: OsSandboxConfig,
+    commands: &[&str],
+) -> (common::Fixture, Vec<Value>) {
+    let script = commands
+        .iter()
+        .map(|command| call(json!({ "command": command })))
+        .chain(std::iter::once(done()))
+        .collect();
+    let f = fixture_in(dir, script, |b| {
+        b.shell(ShellIsolation::OsSandbox(sandbox))
+            .mode(HarnessMode::Auto)
+            .confirmation_handler(Arc::new(ApproveAll))
+    })
+    .await;
+    let responses = bash_responses(&f.send("go").await);
+    assert_eq!(responses.len(), commands.len(), "{responses:?}");
+    (f, responses)
+}
+
+/// A workspace whose `app` directory holds a secret file and an instruction file.
+fn workspace_with_app() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("app")).unwrap();
+    for file in [".env", "AGENTS.md", "main.txt"] {
+        std::fs::write(dir.path().join("app").join(file), "colour is canary yellow\n").unwrap();
+    }
+    dir
+}
+
+/// A directory the harness cannot list is covered whole and stays read-only, whatever
+/// permissions a command left it with, and the rest of the workspace stays usable.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_that_cannot_be_listed_is_covered_for_sandboxed_commands() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(sandbox) = platform_sandbox() else { return };
+    for bits in ["311", "644", "000"] {
+        let first = format!("cat app/main.txt && chmod {bits} app");
+        let commands = [
+            first.as_str(),
+            "chmod 755 app; cat app/.env; echo x > app/AGENTS.md; mv app away; cat away/.env; \
+             echo fine > other.txt && cat other.txt",
+        ];
+        let (f, responses) = run_sandboxed(workspace_with_app(), sandbox.clone(), &commands).await;
+        let mode = std::fs::metadata(f.path("app")).unwrap().permissions().mode();
+        std::fs::set_permissions(f.path("app"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(responses[0]["stdout"], "colour is canary yellow\n", "{bits}: {responses:?}");
+        assert_eq!(format!("{:03o}", mode & 0o777), bits, "{responses:?}");
+        assert_eq!(responses[1]["stdout"], "fine\n", "{bits}: {responses:?}");
+        for file in [".env", "AGENTS.md"] {
+            assert_eq!(
+                std::fs::read_to_string(f.path("app").join(file)).unwrap(),
+                "colour is canary yellow\n",
+                "{bits}: {file}"
+            );
+        }
+    }
+}
+
+/// No command runs while the workspace root cannot be listed, and the refusal says how to go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_sandboxed_command_runs_while_the_root_cannot_be_listed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(sandbox) = platform_sandbox() else { return };
+    let (f, responses) = run_sandboxed(
+        workspace_with_app(),
+        sandbox,
+        &["chmod 311 . && echo done", "cat app/.env; echo ran > app/ran.txt"],
+    )
+    .await;
+    std::fs::set_permissions(f.path("."), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Seatbelt may refuse the first; then the root stays listable and the second runs guarded.
+    let text = responses[1].to_string();
+    assert!(!text.contains("canary"), "{responses:?}");
+    if responses[0]["stdout"] == "done\n" {
+        assert!(text.contains("cannot be listed") && text.contains("chmod u+rwx"), "{text}");
+        assert!(!f.path("app/ran.txt").exists());
+    }
+}
+
+/// A secret file stays where the harness finds it: no command moves the directories above it
+/// below one that is not searched, and what a link named stays covered without the link.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_file_stays_covered_whatever_a_command_moves_or_removes() {
+    let Some(sandbox) = platform_sandbox() else { return };
+    let dir = workspace_with_app();
+    std::fs::create_dir_all(dir.path().join("services/api")).unwrap();
+    std::fs::create_dir(dir.path().join("config")).unwrap();
+    for file in ["services/api/.env", "config/live"] {
+        std::fs::write(dir.path().join(file), "colour is canary yellow\n").unwrap();
+    }
+    std::os::unix::fs::symlink("config/live", dir.path().join(".env")).unwrap();
+    // Seatbelt refuses the file by its name wherever it is.
+    let stays = !guards_protected_names(&sandbox);
+    let (f, responses) = run_sandboxed(
+        dir,
+        sandbox,
+        &[
+            "mv services node_modules; mkdir -p target && mv app target/app; rm -f .env; echo moved",
+            "cat node_modules/api/.env target/app/.env app/.env services/api/.env config/live; \
+             echo read",
+        ],
+    )
+    .await;
+    assert_eq!(responses[0]["stdout"], "moved\n", "{responses:?}");
+    assert_eq!(responses[1]["stdout"], "read\n", "{responses:?}");
+    for path in ["app/.env", "services/api/.env"] {
+        assert!(f.path(path).exists() || !stays, "{path} moved: {responses:?}");
+    }
+}
+
+/// Neither the size of a workspace nor how deep a secret file lies lets a command read it.
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_files_of_a_large_workspace_stay_unreadable() {
+    let Some(sandbox) = platform_sandbox() else { return };
+    let dir = workspace_with_app();
+    for file in 0..20_100 {
+        std::fs::File::create(dir.path().join(format!("{file}.o"))).unwrap();
+    }
+    let deep = "deep/b/c/d/e/f/g/h/i/j";
+    std::fs::create_dir_all(dir.path().join(deep)).unwrap();
+    std::fs::write(dir.path().join(deep).join(".env"), "colour is canary yellow\n").unwrap();
+    let command = format!("cat app/.env {deep}/.env; ls | wc -l | tr -d ' '");
+    let (_f, responses) = run_sandboxed(dir, sandbox, &[&command]).await;
+    assert_eq!(responses[0]["stdout"], "20102\n", "{responses:?}");
+}
+
+/// A command still runs where there are more secret files than an enforcer covers one by one,
+/// and reads none of them. Only a root that holds that many itself is refused, with the reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_with_thousands_of_secret_files_runs_commands_that_read_none() {
+    let Some(sandbox) = platform_sandbox() else { return };
+    let dir = workspace_with_app();
+    std::fs::create_dir(dir.path().join("certs")).unwrap();
+    for file in 0..3_100 {
+        std::fs::write(dir.path().join(format!("certs/{file}.pem")), "canary\n").unwrap();
+    }
+    let command = "cat certs/*.pem certs/7.pem app/.env; cat app/main.txt; echo ran";
+    let (_f, responses) = run_sandboxed(dir, sandbox.clone(), &[command]).await;
+    assert_eq!(
+        responses[0]["stdout"], "colour is canary yellow\nran\n",
+        "only the ordinary file was read: {responses:?}"
+    );
+
+    let dir = workspace_with_app();
+    for file in 0..1_300 {
+        std::fs::write(dir.path().join(format!("{file}.pem")), "canary\n").unwrap();
+    }
+    let bubblewrap = !guards_protected_names(&sandbox);
+    let (_f, responses) = run_sandboxed(dir, sandbox, &["cat 7.pem; echo ran"]).await;
+    let text = responses[0].to_string();
+    if bubblewrap {
+        assert!(text.contains("sandbox_reads") && !text.contains("canary"), "{text}");
+    } else {
+        assert_eq!(responses[0]["stdout"], "ran\n", "{text}");
+    }
+}
+
+/// A build that fails in a directory kept read-only whole says only that the file system is
+/// read-only, so the result names the directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_names_the_directories_kept_whole() {
+    let Some(sandbox) = platform_sandbox() else { return };
+    let bubblewrap = !guards_protected_names(&sandbox);
+    let dir = workspace_with_app();
+    let (_f, responses) = run_sandboxed(dir, sandbox.clone(), &["echo ran"]).await;
+    assert_eq!(responses[0].get("sandbox"), None, "{responses:?}");
+
+    let dir = workspace_with_app();
+    for package in 0..1_500 {
+        let package = dir.path().join(format!("packages/{package}"));
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("AGENTS.md"), "rules\n").unwrap();
+    }
+    let commands = ["echo x > app/out.txt && echo ran", "echo x > packages/7/out.txt"];
+    let (_f, responses) = run_sandboxed(dir, sandbox, &commands).await;
+    assert_eq!(responses[0]["stdout"], "ran\n", "{responses:?}");
+    if bubblewrap {
+        for response in &responses {
+            let note = response["sandbox"]["note"].as_str().unwrap_or_default();
+            assert!(note.contains("cannot write anywhere in them: packages."), "{response}");
+        }
+        assert_eq!(responses[1]["sandbox"]["denialSuspected"], true, "{responses:?}");
+    } else {
+        assert_eq!(responses[1]["exit_code"], 0, "{responses:?}");
+    }
+}
+
+/// A link to a file in a directory that is excluded too leaves the workspace usable, and both
+/// covered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_link_into_an_excluded_directory_does_not_stop_commands() {
+    let Some(sandbox) = platform_sandbox() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("secrets")).unwrap();
+    std::fs::write(dir.path().join("secrets/dev.env"), "canary\n").unwrap();
+    std::os::unix::fs::symlink("secrets/dev.env", dir.path().join(".env")).unwrap();
+    let ws = adk_devtools::Workspace::new(dir.path())
+        .allow_bash(true)
+        .exclude_globs([".env".to_string(), "secrets".to_string()]);
+    let command = "cat .env secrets/dev.env; ls secrets; echo ran";
+    let f = fixture_in(dir, vec![call(json!({ "command": command })), done()], |b| {
+        b.workspace(ws)
+            .shell(ShellIsolation::OsSandbox(sandbox))
+            .mode(HarnessMode::Auto)
+            .confirmation_handler(Arc::new(ApproveAll))
+    })
+    .await;
+    let responses = bash_responses(&f.send("go").await);
+    assert_eq!(responses[0]["stdout"], "ran\n", "{responses:?}");
+}
+
 /// A sandboxed command reads the toolchains but not the home directory's credentials (H-1).
 /// The check runs in a child of this test binary whose `HOME`, `CARGO_HOME` and `PATH` point
 /// into a planted home: `credentials.toml`, another project's `.env` under a `PATH`
