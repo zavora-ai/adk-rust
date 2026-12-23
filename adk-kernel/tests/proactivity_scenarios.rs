@@ -662,6 +662,96 @@ async fn in_its_first_step(kernel: &Kernel, held: &Held) -> String {
     pid
 }
 
+/// A kernel whose agent asks a person before each `step`.
+fn kernel_that_asks(
+    world: &World,
+    control: &GovernanceControl,
+    config: KernelConfig,
+    approvals: &Arc<dyn ApprovalService>,
+    held: &Arc<Held>,
+) -> Kernel {
+    let agent = LlmAgentBuilder::new("agent")
+        .model(Arc::clone(&world.model) as Arc<dyn Llm>)
+        .tool(Arc::new(HeldStep(Arc::clone(held))))
+        .require_tool_confirmation("step")
+        .build()
+        .unwrap();
+    let runner = Runner::builder()
+        .app_name(APP)
+        .agent(Arc::new(agent))
+        .session_service(Arc::clone(&world.sessions) as Arc<dyn SessionService>)
+        .run_config(adk_core::RunConfig::builder().approval_service(Arc::clone(approvals)).build())
+        .action_ledger(Arc::clone(&world.ledger) as Arc<dyn adk_core::ActionLedger>)
+        .governance(control.clone())
+        .build()
+        .unwrap();
+    Kernel::builder()
+        .config(config)
+        .run_store(Arc::clone(&world.runs))
+        .process_store(Arc::clone(&world.processes) as Arc<dyn ProcessStore>)
+        .session_service(Arc::clone(&world.sessions) as Arc<dyn SessionService>)
+        .approval_service(Arc::clone(approvals))
+        .agent(TARGET, Arc::new(runner))
+        .build()
+        .unwrap()
+}
+
+/// The request for the held `step`.
+async fn asked(approvals: &Arc<dyn ApprovalService>) -> adk_core::ApprovalRequest {
+    eventually("the held call in the inbox", || async {
+        approvals.inbox(adk_core::InboxQuery::default()).await.unwrap().items.pop()
+    })
+    .await
+}
+
+/// A model call that reaches the daily cap and asks for a tool a person must approve: the
+/// process waits for the person, not for the next day, and the approved call runs once. The cap
+/// still holds what comes after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_process_over_the_cap_that_waits_for_a_person_waits_for_the_person() {
+    for decided_the_next_day in [true, false] {
+        let control = GovernanceControl::new();
+        let today = Utc::now().date_naive();
+        let clock = ManualClock::new(Utc.from_utc_datetime(&today.and_hms_opt(12, 0, 0).unwrap()));
+        let mut world = World::new(vec![paid_step(1, 12_000), ScriptedResponse::text("Done.")]);
+        world.runs = Arc::new(InMemoryRunStore::new().with_clock(Arc::new(clock.clone())));
+        let config = config(&control, Arc::new(clock.clone()))
+            .with_quotas(Quotas::new().with_daily_spend_cap(10_000));
+        let approvals = inbox(&world.runs);
+        let held = Arc::new(Held::default());
+        let kernel = kernel_that_asks(&world, &control, config, &approvals, &held);
+        kernel.start().await.unwrap();
+        let spec = ProcessSpec::new(ProcessKind::Goal);
+        let run = run_on(QueueClass::Background, "one step");
+        let pid = kernel.processes().spawn(run, spec).await.unwrap().meta.pid;
+        held.release(&pid);
+        in_state(&world.runs, &pid, RunState::Waiting).await;
+        let request = asked(&approvals).await;
+
+        if decided_the_next_day {
+            clock.advance(Duration::from_secs(24 * 60 * 60));
+            // Longer than several ticks and claims.
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let run = world.runs.get(&pid).await.unwrap().unwrap();
+            assert_eq!((run.state, world.model_calls()), (RunState::Waiting, 1), "nobody decided");
+        }
+        let approved = decide(ApprovalAction::Approve).with_groups(["operator"]);
+        approvals.decide(&request.id, request.version, approved).await.unwrap();
+        if !decided_the_next_day {
+            eventually("the approved step", || async {
+                (held.calls.load(Ordering::SeqCst) == 1).then_some(())
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(world.model_calls(), 1, "the cap is still reached");
+            clock.advance(Duration::from_secs(24 * 60 * 60));
+        }
+        in_state(&world.runs, &pid, RunState::Completed).await;
+        assert_eq!((held.calls.load(Ordering::SeqCst), world.model_calls()), (1, 2));
+        kernel.stop().await.unwrap();
+    }
+}
+
 /// A process that has spent, and whose declared cost is more than the day has left, goes on the
 /// same day once its call is approved: the cap is not used up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -670,39 +760,13 @@ async fn an_approved_process_goes_on_while_the_cap_has_room() {
     let (world, config) = capped_at_noon(&control);
     let approvals = inbox(&world.runs);
     let held = Arc::new(Held::default());
-    let agent = LlmAgentBuilder::new("agent")
-        .model(Arc::clone(&world.model) as Arc<dyn Llm>)
-        .tool(Arc::new(HeldStep(Arc::clone(&held))))
-        .require_tool_confirmation("step")
-        .build()
-        .unwrap();
-    let runner = Runner::builder()
-        .app_name(APP)
-        .agent(Arc::new(agent))
-        .session_service(Arc::clone(&world.sessions) as Arc<dyn SessionService>)
-        .run_config(adk_core::RunConfig::builder().approval_service(Arc::clone(&approvals)).build())
-        .action_ledger(Arc::clone(&world.ledger) as Arc<dyn adk_core::ActionLedger>)
-        .governance(control.clone())
-        .build()
-        .unwrap();
-    let kernel = Kernel::builder()
-        .config(config)
-        .run_store(Arc::clone(&world.runs))
-        .process_store(Arc::clone(&world.processes) as Arc<dyn ProcessStore>)
-        .session_service(Arc::clone(&world.sessions) as Arc<dyn SessionService>)
-        .approval_service(Arc::clone(&approvals))
-        .agent(TARGET, Arc::new(runner))
-        .build()
-        .unwrap();
+    let kernel = kernel_that_asks(&world, &control, config, &approvals, &held);
     kernel.start().await.unwrap();
     let spec = ProcessSpec::new(ProcessKind::Goal);
     let pid = kernel.processes().spawn(above_the_cap(), spec).await.unwrap().meta.pid;
     held.release(&pid);
     in_state(&world.runs, &pid, RunState::Waiting).await;
-    let request = eventually("the held call in the inbox", || async {
-        approvals.inbox(adk_core::InboxQuery::default()).await.unwrap().items.pop()
-    })
-    .await;
+    let request = asked(&approvals).await;
     assert_eq!((request.tool_name.as_str(), world.model_calls()), ("step", 1));
 
     let approved = decide(ApprovalAction::Approve).with_groups(["operator"]);
