@@ -4081,7 +4081,7 @@ mod tests {
 
     /// The scheduler tick, the hook after a model call and the end of a claim attribute the
     /// spend of one process: any two of them at once record an amount once.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn two_attributions_at_once_record_an_amount_once() {
         use adk_server::background::{ParkReason, WorkerHooks};
 
@@ -4112,16 +4112,17 @@ mod tests {
 
     /// A worker that stops drops the attempt, and with it the hook that is recording what the
     /// attempt spent: the amount is recorded all the same, once.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_attribution_dropped_half_way_is_recorded_once() {
         use adk_server::background::WorkerHooks;
 
         for dropped_after in [10, 40] {
             let (kernel, hooks, meter, run) = metered_claim().await;
             meter.0.fetch_add(1_500, Ordering::SeqCst);
+            let call = model_call();
             let dropped = tokio::time::timeout(
                 Duration::from_millis(dropped_after),
-                hooks.on_event(&run, &model_call()),
+                hooks.on_event(&run, &call),
             );
             assert!(dropped.await.is_err(), "the hook was still recording");
             hooks.sup.attribute_all().await;
@@ -4131,7 +4132,7 @@ mod tests {
 
     /// A run woken as it parked can be claimed again before the hook that ends its first
     /// claim: the spend of both claims is recorded.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_run_claimed_again_while_it_parks_keeps_its_spend_counted() {
         use adk_server::background::{ParkReason, WorkerHooks};
 
