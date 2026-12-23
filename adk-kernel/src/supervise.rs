@@ -1,6 +1,7 @@
 //! The supervision state a kernel shares between its process table, its worker hooks and
 //! its loops (spec 3.2 §7.2, §7.3, §7.6, §9.3).
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1691,6 +1692,12 @@ fn names_cron(wake: Option<&WakeSet>, expr: &str) -> bool {
         .any(|wake| matches!(wake, Wake::Cron { expr: theirs, .. } if theirs == expr))
 }
 
+/// Whether the process of `meta` was spawned asleep on a cron wake on `expr`.
+fn recurs_on(meta: &ProcessMeta, expr: &str) -> bool {
+    let wake = meta.labels.get(RECUR_LABEL);
+    names_cron(wake.and_then(|wake| serde_json::from_str::<WakeSet>(wake).ok()).as_ref(), expr)
+}
+
 /// What one pass of [`Supervision::fire_crons`] read.
 struct CronPass<'a> {
     router: &'a crate::wake::WakeRouter,
@@ -1712,12 +1719,14 @@ impl Supervision {
     ///
     /// | Occurrences | What fires |
     /// |---|---|
-    /// | Due while this replica watched the expression | The latest since the last pass, to every sleeper |
+    /// | Due while this replica watched the expression | The latest since the last pass, to every sleeper, one that has not parked yet included |
     /// | After the cursor, up to this kernel's first pass since its start | The missed ones, planned with the widest `missed` policy of the expression's sleepers and ranked from the latest, one at a time once the sleepers the previous one went to sleep again, so each wakes for those its own policy picks |
     /// | Before a sleeper's series began, or due while this kernel ran and nothing slept on the expression | None |
     ///
-    /// An expression with no cursor starts at its first watch. An expression no sleeper
-    /// names any more is forgotten by the replica and keeps its cursor.
+    /// A replica watches an expression from when its first sleeper was spawned, so one spawned
+    /// just before its time wakes at it, though the first pass that reads its row comes after.
+    /// An expression with no cursor starts there. An expression no sleeper names any more is
+    /// forgotten by the replica and keeps its cursor.
     ///
     /// [`CronWatermarkStore`]: crate::CronWatermarkStore
     pub(crate) async fn fire_crons(&self, router: &crate::wake::WakeRouter) {
@@ -1754,9 +1763,19 @@ impl Supervision {
         let mut watches = self.crons.lock().unwrap_or_else(|e| e.into_inner()).clone();
         watches.retain(|expr, _| needed.contains_key(expr));
         for (expr, sleepers) in &needed {
-            let watch = watches
-                .entry(expr.clone())
-                .or_insert_with(|| CronWatch { since: now, catching_up: true });
+            let watch = match watches.entry(expr.clone()) {
+                Entry::Occupied(watched) => watched.into_mut(),
+                Entry::Vacant(unwatched) => {
+                    let mut since = now;
+                    for (meta, _) in sleepers.iter().filter(|(meta, _)| recurs_on(meta, expr)) {
+                        if let Ok(Some(run)) = self.runs.get(&meta.pid).await {
+                            since = since.min(run.created_at);
+                        }
+                    }
+                    // The occurrences from before this kernel's first pass are the catch-up's.
+                    unwatched.insert(CronWatch { since: since.max(started), catching_up: true })
+                }
+            };
             if watch.catching_up {
                 self.catch_up_cron(&pass, expr, sleepers, watch).await;
             }
@@ -1849,7 +1868,7 @@ impl Supervision {
             }
             match self.runs.get(&meta.pid).await {
                 Ok(Some(run)) if run.state.is_terminal() => {}
-                // Spawned asleep and not parked yet: the router would pass it by.
+                // Spawned asleep and not parked yet.
                 Ok(Some(run)) if run.state != RunState::Waiting => return,
                 Ok(Some(run)) => asleep.push((*missed, run)),
                 Ok(None) => {}
@@ -1941,16 +1960,7 @@ impl Supervision {
     /// Whether a cron series on `expr` is running: its latest process was woken and has not
     /// finished, or finished within the misfire grace and is being re-armed.
     async fn cron_series_running(&self, pass: &CronPass<'_>, expr: &str) -> bool {
-        let on_expr = |meta: &&ProcessMeta| {
-            meta.wake.is_none()
-                && names_cron(
-                    meta.labels
-                        .get(RECUR_LABEL)
-                        .and_then(|wake| serde_json::from_str::<WakeSet>(wake).ok())
-                        .as_ref(),
-                    expr,
-                )
-        };
+        let on_expr = |meta: &&ProcessMeta| meta.wake.is_none() && recurs_on(meta, expr);
         for meta in pass.metas.iter().filter(on_expr) {
             // A member with a successor finished; each successor names it as its parent.
             let continued = pass.metas.iter().any(|next| {
@@ -2283,12 +2293,17 @@ impl WorkerHooks for KernelHooks {
         let draining = sup.draining.load(Ordering::SeqCst);
         let label = match reason {
             ParkReason::Suspended => {
-                meta.suspend_requested = false;
+                let requested = std::mem::take(&mut meta.suspend_requested);
                 if meta.suspended_by.is_none() {
                     if draining {
                         meta.suspended_by = Some(Suspension::Drain);
                     } else if meta.wake.is_none() {
-                        meta.suspended_by = Some(Suspension::Manual);
+                        if requested {
+                            meta.suspended_by = Some(Suspension::Manual);
+                        } else {
+                            // Woken on its way to sleep: claimable since it parked.
+                            sup.nudge();
+                        }
                     }
                 }
                 if meta.suspended_by.is_some() { "suspended" } else { "asleep" }

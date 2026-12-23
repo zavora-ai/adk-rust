@@ -168,6 +168,45 @@ async fn suspended_and_unparked_processes_are_not_woken() {
     assert_eq!(fx.wake_set(&queued).await, Some(wake), "a process not yet asleep keeps its set");
 }
 
+/// A cron tick wakes a process that has not parked on its wake set yet, in place of a trigger
+/// on the expression, and routed again after a crash it does not wake the successor.
+#[tokio::test]
+async fn a_cron_tick_wakes_an_unparked_sleeper_and_its_series_once() {
+    let hourly = "0 0 * * * *";
+    let on_the_hour = Wake::Cron { expr: hourly.into(), missed: MissedFirePolicy::Skip };
+    let tick = |hour: u32| {
+        let at = Utc.with_ymd_and_hms(2026, 10, 22, hour, 0, 0).unwrap();
+        let payload = json!({ "expression": hourly, "scheduled_for": at, "catch_up": false });
+        WakeEvent::new("kernel:hourly", keys::cron("kernel:hourly", at), payload).with_at(at)
+    };
+    let clock = ManualClock::new(Utc.with_ymd_and_hms(2026, 10, 22, 9, 0, 1).unwrap());
+    let fx = Fixture::new();
+    let router = fx.router().with_clock(Arc::new(clock.clone()));
+    let with_trigger =
+        router.clone().with_trigger(Trigger::new("digest", on_the_hour.clone(), template()));
+    let wake = WakeSet::any_of([on_the_hour]);
+    let run = NewRun::new("s1", "adk-rust", "alice", "adk-rust", json!({}));
+    let queued = fx.runs.enqueue(run).await.unwrap().record().cloned().unwrap().run_id;
+    let row = ProcessMeta::new(queued.clone(), QueueClass::Background, ProcessKind::Scheduled);
+    fx.processes.put(row.with_wake(wake.clone())).await.unwrap();
+
+    let outcomes = with_trigger.route(tick(9)).await.unwrap();
+    assert_eq!(outcomes, [WakeOutcome::Woke { pid: queued.clone() }]);
+    assert_eq!(fx.wake_set(&queued).await, None, "its first claim runs it");
+    assert!(fx.trigger_runs().await.is_empty(), "the sleeper took the tick");
+
+    let successor = fx.sleep_on("s2", wake.clone()).await;
+    let mut row = fx.processes.get(&successor).await.unwrap().unwrap();
+    row.labels = fx.processes.get(&queued).await.unwrap().unwrap().labels;
+    fx.processes.put(row).await.unwrap();
+    assert_eq!(router.route(tick(9)).await.unwrap(), []);
+    assert_eq!(fx.wake_set(&successor).await, Some(wake), "nine o'clock already ran");
+
+    clock.set(Utc.with_ymd_and_hms(2026, 10, 22, 10, 0, 1).unwrap());
+    let outcomes = router.route(tick(10)).await.unwrap();
+    assert_eq!(outcomes, [WakeOutcome::Woke { pid: successor }]);
+}
+
 #[tokio::test]
 async fn a_trigger_spawns_one_keyed_service_run_when_no_sleeper_matched() {
     let fx = Fixture::new();

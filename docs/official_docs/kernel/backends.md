@@ -102,7 +102,7 @@ default). `adk-rust up` opens it on `harness.db`, or in the `--store` backend ev
 
 | Occurrences | What fires |
 |---|---|
-| Due while a kernel watched the expression | The latest since the last scheduler tick, to every sleeper on it |
+| Due while a kernel watched the expression, from when its first sleeper was spawned | The latest since the last scheduler tick, to every sleeper on it, one that is still queued or parking included |
 | After the cursor and before the kernel's first tick since it started | The missed ones, one at a time, ranked from the latest as the widest `missed` policy of the sleepers plans them; each sleeper wakes for those its own policy picks, and a recurring series takes the next one when its successor sleeps |
 | Before a series began, or due while a kernel ran and nothing slept on the expression | None |
 

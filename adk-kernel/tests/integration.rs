@@ -45,6 +45,7 @@ mod consolidation_property_tests;
 mod control_store_postgres;
 mod control_store_redis;
 mod control_store_sqlite;
+mod cron_sleepers;
 mod cron_watermark_store_postgres;
 mod cron_watermark_store_redis;
 mod cron_watermark_store_sqlite;

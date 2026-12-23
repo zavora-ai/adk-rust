@@ -134,7 +134,9 @@ A cron wake, `Wake::Cron { expr, missed }`, fires on a six-field cron expression
 first, in UTC (spec 3.2 §7.4). A standing trigger on one starts a process at each occurrence,
 as its [overlap](#overlapping-firings) allows; a process asleep on one wakes at each
 occurrence, and its successor sleeps on the same wake. An occurrence that comes due while a
-kernel watches the expression, and reaches the router on time, fires. `missed`, an
+kernel watches the expression, and reaches the router on time, fires. It also wakes a process
+that was spawned or re-armed just before it and is still queued or on its way to sleep: that
+process runs as soon as a worker is free, and the other sleepers do not wait for it. `missed`, an
 `adk_core::MissedFirePolicy`, decides the occurrences that came due while the kernel could not
 act on them. It has no default, so every cron wake names one:
 
