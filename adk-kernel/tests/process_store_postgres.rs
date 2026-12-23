@@ -142,3 +142,11 @@ async fn connect_opens_a_pool() {
         .expect_err("no table");
     assert!(matches!(error, KernelError::Store { backend: "postgres", .. }), "{error}");
 }
+
+/// Two kernels on one database, as two processes are, record each model call once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs DATABASE_URL; CI's postgres job runs it"]
+async fn spend_is_recorded_once() {
+    let database = Scratch::new();
+    crate::common::spend_is_recorded_once([database.open().await, database.open().await]).await;
+}

@@ -3948,6 +3948,209 @@ mod tests {
         );
     }
 
+    /// A session counter that takes a moment to answer and then reads what was spent by then.
+    struct SlowMeter(std::sync::atomic::AtomicU64);
+
+    #[async_trait]
+    impl ProgressSource for SlowMeter {
+        async fn usage(
+            &self,
+            _run: &adk_core::RunRecord,
+        ) -> Result<Option<crate::process::RunUsage>> {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(Some(crate::process::RunUsage::new(0, 0, self.0.load(Ordering::SeqCst))))
+        }
+    }
+
+    /// A process store that takes a moment to add spend.
+    struct SlowSpend(InMemoryProcessStore);
+
+    #[async_trait]
+    impl ProcessStore for SlowSpend {
+        async fn put(&self, meta: crate::process::ProcessMeta) -> Result<()> {
+            self.0.put(meta).await
+        }
+
+        async fn get(&self, pid: &str) -> Result<Option<crate::process::ProcessMeta>> {
+            self.0.get(pid).await
+        }
+
+        async fn list(&self, filter: &ProcessFilter) -> Result<Vec<crate::process::ProcessMeta>> {
+            self.0.list(filter).await
+        }
+
+        async fn set_wake(&self, pid: &str, wake: Option<WakeSet>) -> Result<()> {
+            self.0.set_wake(pid, wake).await
+        }
+
+        async fn set_queue(&self, pid: &str, queue: QueueClass) -> Result<()> {
+            self.0.set_queue(pid, queue).await
+        }
+
+        async fn delete(&self, pid: &str) -> Result<bool> {
+            self.0.delete(pid).await
+        }
+
+        async fn set_suspend_requested(&self, pid: &str, requested: bool) -> Result<()> {
+            self.0.set_suspend_requested(pid, requested).await
+        }
+
+        async fn add_spend(
+            &self,
+            pid: &str,
+            partition: &PartitionId,
+            day: chrono::NaiveDate,
+            delta: crate::bus::SpendDelta,
+        ) -> Result<()> {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            self.0.add_spend(pid, partition, day, delta).await
+        }
+
+        async fn spend(
+            &self,
+            scope: &crate::stores::SpendScope,
+            from: chrono::NaiveDate,
+            to_inclusive: chrono::NaiveDate,
+        ) -> Result<u64> {
+            self.0.spend(scope, from, to_inclusive).await
+        }
+
+        async fn usage(
+            &self,
+            scope: &crate::stores::SpendScope,
+            from: chrono::NaiveDate,
+            to_inclusive: chrono::NaiveDate,
+        ) -> Result<crate::stores::UsageTotals> {
+            self.0.usage(scope, from, to_inclusive).await
+        }
+    }
+
+    /// The hooks of a kernel whose counter and store leave room between reading an amount and
+    /// recording it, and the claim of a process they watch.
+    async fn metered_claim() -> (Kernel, KernelHooks, Arc<SlowMeter>, adk_core::RunRecord) {
+        use adk_server::background::WorkerHooks;
+
+        let meter = Arc::new(SlowMeter(std::sync::atomic::AtomicU64::new(700)));
+        let kernel = Kernel::builder()
+            .config(
+                KernelConfig::default()
+                    .with_control(ControlPlaneConfig::default().without_socket()),
+            )
+            .run_store(Arc::new(InMemoryRunStore::new()))
+            .process_store(Arc::new(SlowSpend(InMemoryProcessStore::new())))
+            .progress_source(Arc::clone(&meter) as Arc<dyn ProgressSource>)
+            .build()
+            .unwrap();
+        let new =
+            NewRun::new("background", "adk-rust", "alice", "adk-rust", json!({ "text": "x" }));
+        let mut run = kernel
+            .processes()
+            .spawn(new, ProcessSpec::new(ProcessKind::Scheduled))
+            .await
+            .unwrap()
+            .run;
+        run.state = adk_core::RunState::Running;
+        run.lease_epoch = 1;
+        let hooks = KernelHooks {
+            sup: Arc::clone(&kernel.inner.sup),
+            run_finished: Arc::new(RunFinishedWakeSource::new()),
+            subagents: None,
+        };
+        hooks.on_claim(&run).await;
+        (kernel, hooks, meter, run)
+    }
+
+    async fn recorded(kernel: &Kernel, run: &adk_core::RunRecord) -> u64 {
+        let today = kernel.inner.sup.clock.now().date_naive();
+        let scope = crate::stores::SpendScope::Process(run.run_id.clone());
+        kernel.inner.sup.processes.spend(&scope, today, today).await.unwrap()
+    }
+
+    fn model_call() -> adk_core::Event {
+        let mut event = adk_core::Event::new("inv-1");
+        event.author = "agent".into();
+        event.llm_response.usage_metadata = Some(adk_core::UsageMetadata::default());
+        event
+    }
+
+    fn parked(run: &adk_core::RunRecord) -> adk_core::RunRecord {
+        let mut parked = run.clone();
+        parked.state = adk_core::RunState::Waiting;
+        parked
+    }
+
+    /// The scheduler tick, the hook after a model call and the end of a claim attribute the
+    /// spend of one process: any two of them at once record an amount once.
+    #[tokio::test(start_paused = true)]
+    async fn two_attributions_at_once_record_an_amount_once() {
+        use adk_server::background::{ParkReason, WorkerHooks};
+
+        for pair in ["tick, tick", "tick, call", "tick, park", "call, call", "call, park"] {
+            let (kernel, hooks, meter, run) = metered_claim().await;
+            meter.0.fetch_add(1_500, Ordering::SeqCst);
+            let attribute = |caller: &'static str| {
+                let (hooks, run) = (&hooks, &run);
+                async move {
+                    match caller {
+                        "tick" => hooks.sup.attribute_all().await,
+                        "call" => hooks.on_event(run, &model_call()).await,
+                        _ => hooks.on_park(&parked(run), ParkReason::Suspended).await,
+                    }
+                }
+            };
+            let (first, second) = pair.split_once(", ").unwrap();
+            tokio::join!(attribute(first), attribute(second));
+            assert_eq!(recorded(&kernel, &run).await, 1_500, "{pair}");
+
+            // What is spent later is still counted, unless the claim ended.
+            meter.0.fetch_add(200, Ordering::SeqCst);
+            hooks.sup.attribute_all().await;
+            let later = if second == "park" { 0 } else { 200 };
+            assert_eq!(recorded(&kernel, &run).await, 1_500 + later, "{pair}, then a tick");
+        }
+    }
+
+    /// A worker that stops drops the attempt, and with it the hook that is recording what the
+    /// attempt spent: the amount is recorded all the same, once.
+    #[tokio::test(start_paused = true)]
+    async fn an_attribution_dropped_half_way_is_recorded_once() {
+        use adk_server::background::WorkerHooks;
+
+        for dropped_after in [10, 40] {
+            let (kernel, hooks, meter, run) = metered_claim().await;
+            meter.0.fetch_add(1_500, Ordering::SeqCst);
+            let call = model_call();
+            let dropped = tokio::time::timeout(
+                Duration::from_millis(dropped_after),
+                hooks.on_event(&run, &call),
+            );
+            assert!(dropped.await.is_err(), "the hook was still recording");
+            hooks.sup.attribute_all().await;
+            assert_eq!(recorded(&kernel, &run).await, 1_500, "dropped after {dropped_after} ms");
+        }
+    }
+
+    /// A run woken as it parked can be claimed again before the hook that ends its first
+    /// claim: the spend of both claims is recorded.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_claimed_again_while_it_parks_keeps_its_spend_counted() {
+        use adk_server::background::{ParkReason, WorkerHooks};
+
+        let (kernel, hooks, meter, first) = metered_claim().await;
+        meter.0.fetch_add(1_500, Ordering::SeqCst);
+        let mut second = first.clone();
+        second.lease_epoch = 2;
+        hooks.on_claim(&second).await;
+        hooks.on_park(&parked(&first), ParkReason::Suspended).await;
+        assert_eq!(recorded(&kernel, &first).await, 1_500, "the first claim's spend");
+
+        meter.0.fetch_add(800, Ordering::SeqCst);
+        hooks.on_event(&second, &model_call()).await;
+        assert_eq!(recorded(&kernel, &first).await, 2_300, "the second claim's spend");
+        hooks.on_park(&parked(&second), ParkReason::Suspended).await;
+        assert!(hooks.sup.local.lock().unwrap().is_empty(), "no claim is watched on");
+    }
+
     /// Holds the claims of a process while armed, once the kernel has decided on them.
     #[derive(Default)]
     struct HeldClaim {

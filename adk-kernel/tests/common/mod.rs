@@ -278,6 +278,106 @@ impl ProcessStore for SlowPuts {
     }
 }
 
+/// What each model call of [`spend_is_recorded_once`] costs.
+const CALL_MICRO_USD: u64 = 1_500;
+
+/// Counts the model calls in a run's session, and takes a moment to answer: the scheduler
+/// tick, the hook after a model call and the end of a claim then read at the same time.
+struct SlowMeter(Arc<InMemorySessionService>);
+
+#[async_trait]
+impl adk_kernel::ProgressSource for SlowMeter {
+    async fn usage(&self, run: &RunRecord) -> adk_kernel::Result<Option<adk_kernel::RunUsage>> {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let calls = model_calls_of(&self.0, &run.run_id).await;
+        Ok(Some(adk_kernel::RunUsage::new(calls, 0, calls * CALL_MICRO_USD)))
+    }
+}
+
+/// The model turns in the session of `pid`.
+async fn model_calls_of(sessions: &InMemorySessionService, pid: &str) -> u64 {
+    let session = sessions
+        .get(adk_session::GetRequest {
+            app_name: APP.into(),
+            user_id: "alice".into(),
+            session_id: format!("run-{pid}"),
+            num_recent_events: None,
+            after: None,
+        })
+        .await;
+    let Ok(session) = session else { return 0 };
+    let events = session.events().all();
+    events
+        .iter()
+        .filter_map(|event| event.llm_response.content.as_ref())
+        .filter(|content| content.role == "model")
+        .count() as u64
+}
+
+/// Two kernels over one database, one on each of `stores`, run six processes that make 24
+/// model calls: the day holds each call once, per process and for the partition.
+pub async fn spend_is_recorded_once(stores: [Arc<dyn ProcessStore>; 2]) {
+    use adk_kernel::stores::SpendScope;
+    use adk_kernel::{ProcessKind, ProcessSpec, ProgressSource};
+
+    let usage = adk_core::UsageMetadata { total_token_count: 10, ..Default::default() };
+    let steps = (0..18).map(|_| ScriptedResponse::function_call("step", json!({})));
+    let answers = (0..6).map(|_| ScriptedResponse::text("done"));
+    let world =
+        World::new(steps.chain(answers).map(|turn| turn.with_usage(usage.clone())).collect());
+    world.release.add_permits(18);
+    let control = GovernanceControl::new();
+    let today = chrono::Utc::now().date_naive();
+    let kernels = ["k1", "k2"].into_iter().zip(&stores).map(|(name, store)| {
+        world.kernel_configured(
+            name,
+            &control,
+            |config| {
+                let worker = World::worker(name).with_lease_ttl(Duration::from_secs(30));
+                config.with_worker(worker).with_scheduler_tick(Duration::from_millis(5))
+            },
+            |builder| {
+                builder
+                    .process_store(Arc::clone(store))
+                    .progress_source(
+                        Arc::new(SlowMeter(Arc::clone(&world.sessions))) as Arc<dyn ProgressSource>
+                    )
+            },
+        )
+    });
+    let kernels: Vec<Kernel> = kernels.collect();
+    for kernel in &kernels {
+        kernel.start().await.unwrap();
+    }
+    let mut pids = Vec::new();
+    for n in 0..6 {
+        let run = run_on(QueueClass::Background, &format!("errand {n}"));
+        let process = kernels[n % 2].processes().spawn(run, ProcessSpec::new(ProcessKind::Goal));
+        pids.push(process.await.unwrap().meta.pid);
+    }
+    for pid in &pids {
+        in_state(&world.runs, pid, RunState::Completed).await;
+    }
+    // A stopped kernel has recorded what its claims spent.
+    for kernel in &kernels {
+        kernel.stop().await.unwrap();
+    }
+
+    let tomorrow = today + chrono::Days::new(1);
+    let mut spent = Vec::new();
+    let mut made = Vec::new();
+    for pid in &pids {
+        let scope = SpendScope::Process(pid.clone());
+        spent.push(stores[0].spend(&scope, today, tomorrow).await.unwrap());
+        made.push(model_calls_of(&world.sessions, pid).await * CALL_MICRO_USD);
+    }
+    assert_eq!(spent, made, "each model call is recorded once, to its process");
+    assert_eq!(made.iter().sum::<u64>(), 24 * CALL_MICRO_USD, "every scripted call was made");
+    let partition = SpendScope::Partition("default".into());
+    let total = stores[1].spend(&partition, today, tomorrow).await.unwrap();
+    assert_eq!(total, 24 * CALL_MICRO_USD, "and once to the partition");
+}
+
 /// Whether the session of `pid` holds a model turn.
 pub async fn made_a_model_call(world: &World, pid: &str) -> bool {
     let session = world
