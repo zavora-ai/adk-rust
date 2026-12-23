@@ -251,6 +251,18 @@ impl Place {
         assert!(mounted.status.success(), "{}", common::text(&mounted));
     }
 
+    /// The code `adk-rust pair --kind computer` shows in the kernel's own terminal, which sets up
+    /// the person's passkey in the home (spec 3.3 §8.2).
+    fn computer_code(&self) -> String {
+        let kernel = self.kernel();
+        let args = ["pair", "--home", &kernel, "--kind", "computer"];
+        let issued = common::run(&args, self.home.path(), self.ws.path());
+        let text = common::text(&issued);
+        assert!(issued.status.success(), "{text}");
+        let code = text.lines().find_map(|line| line.strip_prefix("Code "));
+        code.unwrap_or_else(|| panic!("no code in:\n{text}")).trim().to_string()
+    }
+
     /// How many marks `file` holds: how many times the call that writes it ran.
     fn runs(&self, file: &str) -> usize {
         std::fs::read(self.ws.path().join(file)).map_or(0, |bytes| bytes.len())
@@ -498,7 +510,10 @@ async fn speak_glance_stop(store: Option<&str>) {
     place.mount_press();
     // The person's passkey on this computer, for "Confirm it's you" in the web home.
     let mut passkey = Authenticator::new(&format!("http://localhost:{}", place.port), "localhost");
-    let (status, options) = api.post("/api/surface/phone/passkey/options", json!({})).await;
+    let options = "/api/surface/phone/passkey/options";
+    let (status, refused) = api.post(options, json!({})).await;
+    assert_eq!(status, 403, "the token alone sets up no passkey: {refused}");
+    let (status, options) = api.post(options, json!({ "code": place.computer_code() })).await;
     assert_eq!(status, 200, "{options}");
     let credential = passkey.register(&options["publicKey"]);
     let (status, body) = api

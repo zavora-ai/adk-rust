@@ -32,15 +32,19 @@ pub enum DeviceKind {
     Terminal,
     /// The desktop tray (spec 3.3 §5.5).
     Tray,
+    /// The browser a person uses the home in (spec 3.3 §7.2): its code sets up their face or
+    /// fingerprint there and pairs no device, so no paired device has this kind.
+    Computer,
 }
 
 impl DeviceKind {
-    /// The kind's name: `phone`, `terminal` or `tray`.
+    /// The kind's name: `phone`, `terminal`, `tray` or `computer`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Phone => "phone",
             Self::Terminal => "terminal",
             Self::Tray => "tray",
+            Self::Computer => "computer",
         }
     }
 }
@@ -59,8 +63,11 @@ impl std::str::FromStr for DeviceKind {
             "phone" => Ok(Self::Phone),
             "terminal" => Ok(Self::Terminal),
             "tray" => Ok(Self::Tray),
+            "computer" => Ok(Self::Computer),
             other => Err(KernelError::Config {
-                reason: format!("unknown device kind `{other}`: use phone, terminal or tray"),
+                reason: format!(
+                    "unknown device kind `{other}`: use phone, terminal, tray or computer"
+                ),
             }),
         }
     }

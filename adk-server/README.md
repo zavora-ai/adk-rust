@@ -563,7 +563,7 @@ Runtime endpoints support protocol negotiation via:
 - request body field `uiTransport` / `ui_transport`
 - header `x-adk-ui-transport` (takes precedence)
 
-Supported runtime profile values: `adk_ui` (default), `a2ui`, `ag_ui`, `mcp_apps`. `adk_ui` is deprecated, with a sunset target of 2026-12-31, and `/api/ui/capabilities` names `a2ui`, `ag_ui` and `mcp_apps` as its replacements; the `adk-ui` crate is retired, and `adk-surface`'s `genui` feature draws agent UI instead.
+Supported runtime profile values: `adk_ui` (default), `a2ui`, `ag_ui`, `mcp_apps`. `adk_ui` is deprecated: 3.x serves it, and 4.0 removes it, because clients that name no protocol get it. Name `ag_ui` (with `uiTransport: "protocol_native"` for AG-UI's own events), `a2ui` or `mcp_apps` instead; `/api/ui/capabilities` says so under `deprecation`; the `adk-ui` crate is retired, and `adk-surface`'s `genui` feature draws agent UI instead.
 
 Current support is intentionally tiered:
 - `a2ui` is a draft-aligned hybrid subset exposed through protocol-aware UI tool payloads.

@@ -41,6 +41,13 @@
 //! only; a decide route of the server's map is admitted for the server's engine, which
 //! enforces what each surface may decide (spec 3.3 §7.2) and records the answer.
 //!
+//! A code records whether the person was there when it was issued ([`Presence`]): the kernel's own
+//! terminal proves it, HTTP does not, and [`Pairing::confirm_code`] adds it once the person
+//! confirmed a phone's code with a passkey they already have. The device keeps its code's
+//! presence, and a surface sets up a passkey only on a device that has it, or in the home from a
+//! [`DeviceKind::Computer`] code, which pairs nothing ([`Pairing::use_computer_code`], spec 3.3
+//! §8.2).
+//!
 //! Every device has a [`DeviceKind`] — phone, terminal or tray — set by whoever issued its
 //! code, never by the claim: a request carries it in [`DEVICE_KIND_METADATA`]. A device
 //! paired without one is a remote terminal. Surfaces keep what belongs to a device or a person
@@ -88,6 +95,7 @@ use axum::http::request::Parts;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::agents::Presence;
 use crate::error::{KernelError, Result, UNAUTHORIZED_CODE, UNSUPPORTED_CODE};
 
 mod attachments;
@@ -231,6 +239,15 @@ pub struct DeviceRecord {
     /// What it is, as its code's issuer said; none for a remote terminal paired before kinds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<DeviceKind>,
+    /// Whether the person was there when its code was issued: a surface lets a device set up a
+    /// passkey only then (spec 3.3 §7.2, §8.2). None for a device paired before 3.1.
+    #[serde(default, skip_serializing_if = "unproven")]
+    pub presence: Presence,
+}
+
+/// Whether nothing shows the person was there, which records leave out.
+fn unproven(presence: &Presence) -> bool {
+    !presence.is_present()
 }
 
 impl DeviceRecord {
@@ -254,7 +271,15 @@ impl DeviceRecord {
             expires_at,
             revoked_at: None,
             kind: None,
+            presence: Presence::None,
         }
+    }
+
+    /// Sets whether the person was there when the device's code was issued.
+    #[must_use]
+    pub fn with_presence(mut self, presence: Presence) -> Self {
+        self.presence = presence;
+        self
     }
 
     /// Sets what the device is.
@@ -392,6 +417,9 @@ pub struct PairingCode {
     /// What the claimed device is, as the issuer said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<DeviceKind>,
+    /// Whether the person was there when the code was issued, or confirmed it since.
+    #[serde(default, skip_serializing_if = "unproven")]
+    pub presence: Presence,
 }
 
 impl PairingCode {
@@ -413,6 +441,7 @@ impl PairingCode {
             issued_at,
             expires_at,
             kind: None,
+            presence: Presence::None,
         }
     }
 }
@@ -537,6 +566,10 @@ pub struct IssueCode {
     pub device_ttl: Option<Duration>,
     /// What the device is; a remote terminal when `None`. Only the issuer sets it.
     pub kind: Option<DeviceKind>,
+    /// Whether the person is there: [`Presence::PairedLocal`] at the kernel's own terminal, none
+    /// for a caller that only holds a token. Set it from the caller's transport, never from what
+    /// a request says.
+    pub presence: Presence,
 }
 
 impl IssueCode {
@@ -553,7 +586,15 @@ impl IssueCode {
             name: None,
             device_ttl: None,
             kind: None,
+            presence: Presence::None,
         }
+    }
+
+    /// Says how sure the issuer is that the person is there (spec 3.3 §7.2).
+    #[must_use]
+    pub fn with_presence(mut self, presence: Presence) -> Self {
+        self.presence = presence;
+        self
     }
 
     /// Says what the device is (spec 3.3 §7.2): a phone, a remote terminal or a tray.
@@ -652,6 +693,10 @@ pub struct IssuedCode {
     /// How long the device that claims the code stays paired, in seconds.
     #[serde(default)]
     pub device_ttl_secs: u64,
+    /// Whether the person was there when it was issued: only then can a passkey be set up from it
+    /// without confirming the code first (spec 3.3 §8.2).
+    #[serde(default, skip_serializing_if = "unproven")]
+    pub presence: Presence,
 }
 
 /// A device just paired (spec 3.3 §10 K2): the only time its token is seen.
@@ -702,6 +747,29 @@ impl fmt::Debug for Pairing {
             .field("home_url", &self.inner.home_url)
             .finish_non_exhaustive()
     }
+}
+
+/// The command that issues a device's code, and the one that issues a computer's.
+const PAIR: &str = "adk-rust pair";
+const PAIR_COMPUTER: &str = "adk-rust pair --kind computer";
+
+fn wrong_code(command: &str) -> KernelError {
+    KernelError::Unauthorized {
+        reason: format!("the code is wrong, used or expired: run `{command}` for a new one"),
+    }
+}
+
+/// `code` when it sets up a passkey in the home and was issued with the person there.
+fn for_computer(code: PairingCode) -> Result<PairingCode> {
+    if code.kind == Some(DeviceKind::Computer) && code.presence.is_present() {
+        return Ok(code);
+    }
+    Err(KernelError::Unauthorized {
+        reason: format!(
+            "this code does not show you are at the computer your agents run on: run \
+             `{PAIR_COMPUTER}` in a terminal there and use the code it shows"
+        ),
+    })
 }
 
 impl Pairing {
@@ -864,6 +932,7 @@ impl Pairing {
         stored.scopes = request.scopes.clone();
         stored.name = request.name;
         stored.kind = request.kind;
+        stored.presence = request.presence;
         self.inner.store.put_code(stored).await?;
         // A new code starts the count of claims again, after a lockout too.
         self.inner.store.reset_claim_attempts().await?;
@@ -879,6 +948,7 @@ impl Pairing {
             scopes: request.scopes,
             url,
             device_ttl_secs: device_ttl.as_secs(),
+            presence: request.presence,
         })
     }
 
@@ -918,24 +988,104 @@ impl Pairing {
     ///
     /// # Errors
     ///
-    /// Returns [`KernelError::Unauthorized`] for a wrong, used or expired code, or once the
-    /// claims are locked out. Returns the store's error.
+    /// Returns [`KernelError::Unauthorized`] for a wrong, used or expired code, for a
+    /// [`DeviceKind::Computer`] code, which pairs no device, or once the claims are locked out.
+    /// Returns the store's error.
     pub async fn claim(&self, code: &str, name: Option<&str>) -> Result<ClaimedDevice> {
         let pending = self.take_for_claim(code, name).await?;
         self.finish_claim(pending).await
     }
 
-    /// Takes `code` for a claim and makes its device and token, storing neither.
-    pub(crate) async fn take_for_claim(
-        &self,
-        code: &str,
-        name: Option<&str>,
-    ) -> Result<PendingClaim> {
-        let wrong = || KernelError::Unauthorized {
-            reason: "the pairing code is wrong, used or expired: run `adk-rust pair` for a new \
-                     one"
-            .into(),
-        };
+    /// Records that the person is there for the waiting phone `code` that `owner` issued: a
+    /// surface calls it once they confirmed that very code with a passkey they already have, so
+    /// the phone that claims it may set up its own (spec 3.3 §7.2, §8.2).
+    ///
+    /// The lookup counts as a claim does, and the code keeps waiting whatever the outcome.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::sync::Arc;
+    /// use adk_kernel::agents::Presence;
+    /// use adk_kernel::pairing::{DeviceKind, InMemoryDeviceStore, IssueCode, Pairing};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> adk_kernel::Result<()> {
+    /// let pairing = Pairing::new(Arc::new(InMemoryDeviceStore::new()));
+    /// let request = IssueCode::new("ana", ["operator"]).with_kind(DeviceKind::Phone);
+    /// let issued = pairing.issue(request).await?;
+    /// pairing.confirm_code(&issued.code, "ana").await?;
+    /// let phone = pairing.claim(&issued.code, None).await?.device;
+    /// let record = pairing.store().get_device(&phone.id).await?.unwrap();
+    /// assert_eq!(record.presence, Presence::Confirmed);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::Unauthorized`] for a wrong, used or expired code, one another
+    /// person issued, one for anything but a phone, or once the claims are locked out. Returns
+    /// the store's error.
+    pub async fn confirm_code(&self, code: &str, owner: &str) -> Result<()> {
+        let mut waiting = self.take_waiting(code, PAIR).await?;
+        let theirs = waiting.owner == owner && waiting.kind == Some(DeviceKind::Phone);
+        if theirs && !waiting.presence.is_present() {
+            waiting.presence = Presence::Confirmed;
+        }
+        self.inner.store.put_code(waiting).await?;
+        if theirs { Ok(()) } else { Err(wrong_code(PAIR)) }
+    }
+
+    /// Checks a [`DeviceKind::Computer`] code without using it up: that it waits, and that it was
+    /// issued with the person there. [`use_computer_code`](Self::use_computer_code) spends it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::Unauthorized`] as [`use_computer_code`](Self::use_computer_code)
+    /// does. Returns the store's error.
+    pub async fn check_computer_code(&self, code: &str) -> Result<PairingCode> {
+        let waiting = self.take_waiting(code, PAIR_COMPUTER).await?;
+        self.inner.store.put_code(waiting.clone()).await?;
+        for_computer(waiting)
+    }
+
+    /// Uses up a [`DeviceKind::Computer`] code: proof that the person setting up a passkey in the
+    /// home also sat at the kernel's own terminal (spec 3.3 §8.2). It names who issued it.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::sync::Arc;
+    /// use adk_kernel::agents::Presence;
+    /// use adk_kernel::pairing::{DeviceKind, InMemoryDeviceStore, IssueCode, Pairing};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> adk_kernel::Result<()> {
+    /// let pairing = Pairing::new(Arc::new(InMemoryDeviceStore::new()));
+    /// let request = IssueCode::new("ana", ["operator"]).with_kind(DeviceKind::Computer);
+    /// let over_http = pairing.issue(request.clone()).await?;
+    /// assert!(pairing.use_computer_code(&over_http.code).await.is_err());
+    /// let at_the_terminal = pairing.issue(request.with_presence(Presence::PairedLocal)).await?;
+    /// assert_eq!(pairing.use_computer_code(&at_the_terminal.code).await?.owner, "ana");
+    /// assert!(pairing.use_computer_code(&at_the_terminal.code).await.is_err(), "it works once");
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::Unauthorized`] for a wrong, used or expired code, one for a
+    /// device, one issued without the person there, or once the claims are locked out. Returns
+    /// the store's error.
+    pub async fn use_computer_code(&self, code: &str) -> Result<PairingCode> {
+        for_computer(self.take_waiting(code, PAIR_COMPUTER).await?)
+    }
+
+    /// Takes a waiting code out of the store. Every lookup is counted first, and refused once
+    /// twenty in a row found nothing, so no route is a way to guess codes. A refusal names the
+    /// `command` that issues a new code.
+    async fn take_waiting(&self, code: &str, command: &str) -> Result<PairingCode> {
         let store = &self.inner.store;
         let attempts = store.count_claim_attempt().await?;
         if attempts > MAX_FAILED_CLAIMS {
@@ -949,19 +1099,39 @@ impl Pairing {
                 );
             }
             return Err(KernelError::Unauthorized {
-                reason: "too many pairing codes were wrong, so every waiting code was \
-                         cancelled: run `adk-rust pair` for a new one"
-                    .into(),
+                reason: format!(
+                    "too many pairing codes were wrong, so every waiting code was cancelled: run \
+                     `{command}` for a new one"
+                ),
             });
         }
         let now = self.now();
         let taken = store.take_code(&secret::code_hash(code)).await?;
         let Some(code) = taken.filter(|code| now < code.expires_at) else {
-            return Err(wrong());
+            return Err(wrong_code(command));
         };
         if let Err(error) = store.reset_claim_attempts().await {
             tracing::warn!(error = %error, "the count of pairing claims could not be reset");
         }
+        Ok(code)
+    }
+
+    /// Takes `code` for a claim and makes its device and token, storing neither.
+    pub(crate) async fn take_for_claim(
+        &self,
+        code: &str,
+        name: Option<&str>,
+    ) -> Result<PendingClaim> {
+        let code = self.take_waiting(code, PAIR).await?;
+        if code.kind == Some(DeviceKind::Computer) {
+            self.inner.store.put_code(code).await?;
+            return Err(KernelError::Unauthorized {
+                reason: "this code sets up your face or fingerprint in the home and pairs no \
+                         device: run `adk-rust pair` for a device's code"
+                    .into(),
+            });
+        }
+        let now = self.now();
         let id = secret::new_device_id()?;
         let (token, token_hash) = secret::new_token(&id)?;
         let name = code
@@ -981,8 +1151,8 @@ impl Pairing {
         )
         .with_scopes(code.scopes.clone())
         .with_groups(code.groups.clone());
-        // The issuer's kind; nothing the claim sends sets it.
-        let device = DeviceRecord { kind: code.kind, ..device };
+        // The issuer's kind and presence; nothing the claim sends sets them.
+        let device = DeviceRecord { kind: code.kind, presence: code.presence, ..device };
         Ok(PendingClaim { code, device, token })
     }
 
@@ -1418,7 +1588,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(phone.url, Some(format!("https://home.example/ui/pair#code={}", phone.code)));
-        for kind in [None, Some(DeviceKind::Terminal), Some(DeviceKind::Tray)] {
+        for kind in
+            [None, Some(DeviceKind::Terminal), Some(DeviceKind::Tray), Some(DeviceKind::Computer)]
+        {
             let request = IssueCode::new("ana", ["operator"]);
             let request = match kind {
                 Some(kind) => request.with_kind(kind),
@@ -1426,6 +1598,91 @@ mod tests {
             };
             assert_eq!(pairing.issue(request).await.unwrap().url, None, "{kind:?}");
         }
+    }
+
+    fn refused<T: std::fmt::Debug>(result: Result<T>) -> bool {
+        matches!(result, Err(KernelError::Unauthorized { .. }))
+    }
+
+    /// A computer code pairs no device, and shows the person was at the terminal once: checked,
+    /// it still waits; used, expired or issued without them, it shows nothing (spec 3.3 §8.2).
+    #[tokio::test]
+    async fn a_computer_code_pairs_nothing_and_works_once() {
+        let clock = Arc::new(adk_core::ManualClock::new(Utc::now()));
+        let pairing = pairing().with_clock(clock.clone());
+        let request = IssueCode::new("ana", ["operator"]).with_kind(DeviceKind::Computer);
+        let here = request.clone().with_presence(Presence::PairedLocal);
+
+        let code = pairing.issue(here.clone()).await.unwrap().code;
+        assert!(refused(pairing.claim(&code, None).await), "it pairs no device");
+        assert_eq!(pairing.devices().await.unwrap().len(), 0);
+        assert_eq!(pairing.check_computer_code(&code).await.unwrap().owner, "ana");
+        let used = pairing.use_computer_code(&code).await.unwrap();
+        assert_eq!((used.owner.as_str(), used.presence), ("ana", Presence::PairedLocal));
+        assert!(refused(pairing.check_computer_code(&code).await), "it is used up");
+        assert!(refused(pairing.use_computer_code(&code).await));
+
+        let unproven = pairing.issue(request).await.unwrap().code;
+        assert!(refused(pairing.check_computer_code(&unproven).await));
+        assert!(refused(pairing.use_computer_code(&unproven).await));
+
+        let phone = IssueCode::new("ana", ["operator"])
+            .with_kind(DeviceKind::Phone)
+            .with_presence(Presence::PairedLocal);
+        let phone = pairing.issue(phone).await.unwrap().code;
+        assert!(refused(pairing.check_computer_code(&phone).await), "a phone's code");
+        let device = pairing.claim(&phone, None).await.expect("which still pairs the phone").device;
+        let record = pairing.store().get_device(&device.id).await.unwrap().unwrap();
+        assert_eq!(record.presence, Presence::PairedLocal);
+
+        let late = pairing.issue(here).await.unwrap().code;
+        clock.advance(Pairing::DEFAULT_CODE_TTL + Duration::from_secs(1));
+        assert!(refused(pairing.use_computer_code(&late).await), "it lapses as any code");
+    }
+
+    /// Confirming a code reaches only its issuer's waiting phone code, and whatever it finds
+    /// keeps waiting as it was (spec 3.3 §8.2).
+    #[tokio::test]
+    async fn only_the_issuer_s_phone_code_is_confirmed() {
+        let pairing = pairing();
+        for (owner, kind, by, confirmed) in [
+            ("ana", Some(DeviceKind::Phone), "ana", true),
+            ("ana", Some(DeviceKind::Phone), "ben", false),
+            ("ana", Some(DeviceKind::Terminal), "ana", false),
+            ("ana", None, "ana", false),
+        ] {
+            let mut request = IssueCode::new(owner, ["operator"]);
+            request.kind = kind;
+            let code = pairing.issue(request).await.unwrap().code;
+            let case = format!("{kind:?} of {owner} by {by}");
+            assert_eq!(!refused(pairing.confirm_code(&code, by).await), confirmed, "{case}");
+            let device = pairing.claim(&code, None).await.expect("the code still waits").device;
+            let record = pairing.store().get_device(&device.id).await.unwrap().unwrap();
+            assert_eq!(record.presence.is_present(), confirmed, "{case}");
+            assert!(refused(pairing.confirm_code(&code, by).await), "a claimed code: {case}");
+        }
+    }
+
+    /// Codes are guessed no faster through the other lookups than by claiming.
+    #[tokio::test]
+    async fn every_lookup_counts_toward_the_lockout() {
+        let pairing = pairing();
+        let issued = pairing.issue(IssueCode::new("ana", ["operator"])).await.unwrap();
+        for _ in 0..MAX_FAILED_CLAIMS / 2 {
+            assert!(refused(pairing.check_computer_code("0000-0000").await));
+            assert!(refused(pairing.confirm_code("0000-0000", "ana").await));
+        }
+        assert!(refused(pairing.claim(&issued.code, None).await), "the lockout fired");
+    }
+
+    /// Rows stored before 3.1 read as issued without the person there.
+    #[test]
+    fn a_row_without_presence_reads_as_unproven() {
+        let now = Utc::now();
+        let code = PairingCode::new("h", "ana", Duration::from_secs(60), now, now);
+        let row = serde_json::to_value(&code).unwrap();
+        assert!(row.get("presence").is_none(), "{row}");
+        assert_eq!(serde_json::from_value::<PairingCode>(row).unwrap().presence, Presence::None);
     }
 
     /// Concurrent wrong claims are counted before they are checked, so no

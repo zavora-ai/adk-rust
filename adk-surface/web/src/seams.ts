@@ -151,6 +151,11 @@ export interface PairingIssued {
   url?: string;
   /** When the code lapses. */
   expiresAt?: string;
+  /**
+   * The person confirmed the code with their passkey on this computer (spec 3.3 §8.2), so the
+   * phone may set up its own; without it the phone answers everyday decisions only.
+   */
+  confirmed?: boolean;
 }
 
 /**
@@ -172,8 +177,11 @@ export interface DevicesSeam {
    * server serves the phone, this browser has a platform passkey, and none is set up yet.
    */
   canAddPasskey?(): Promise<boolean>;
-  /** Sets up the person's passkey on this computer, for high-risk answers in the home. */
-  addPasskey?(): Promise<void>;
+  /**
+   * Sets up the person's passkey on this computer, for high-risk answers in the home, with the
+   * `code` a terminal on the computer the agents run on showed.
+   */
+  addPasskey?(code: string): Promise<void>;
   /** Chat accounts that asked to pair and wait for their code to be entered (K1). */
   waiting?(): Promise<ChannelWaiting[]>;
   /**

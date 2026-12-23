@@ -3,7 +3,14 @@
  * options with base64url fields; `navigator.credentials` takes and gives ArrayBuffers.
  */
 import { ApiError } from "../client";
-import type { CommandOutcome, ConfirmOptions, ConfirmOptionsRequest, PasskeyOptions } from "../generated/api";
+import type {
+  CommandOutcome,
+  ConfirmOptions,
+  ConfirmOptionsRequest,
+  PairingConfirmOptionsRequest,
+  PasskeyOptions,
+  PasskeySetupRequest,
+} from "../generated/api";
 import { phoneLabels } from "./labels";
 
 export function fromBase64url(text: string): ArrayBuffer {
@@ -107,10 +114,12 @@ function notUsed(message: string) {
 /**
  * Sets up a passkey on this device through the phone routes (spec 3.3 §8.2): the server's
  * options, `navigator.credentials.create`, then the registration the server verifies. A phone
- * registers its own; the home registers the person's, on this computer.
+ * registers its own; the home registers the person's, on this computer, with the `code` that
+ * `adk-rust pair --kind computer` showed in a terminal where the agents run.
  */
-export async function registerPasskey(post: Post): Promise<void> {
-  const options = await post<PasskeyOptions>("/surface/phone/passkey/options");
+export async function registerPasskey(post: Post, code?: string): Promise<void> {
+  const setup: PasskeySetupRequest | undefined = code === undefined ? undefined : { code: code.trim() };
+  const options = await post<PasskeyOptions>("/surface/phone/passkey/options", setup);
   const credential = await navigator.credentials
     .create({ publicKey: creationOptions(options.publicKey as Json) })
     .catch(notUsed(phoneLabels.passkeyNotSetUp));
@@ -122,19 +131,34 @@ export async function registerPasskey(post: Post): Promise<void> {
 }
 
 /**
- * Answers decision `id` after the person confirms it is them (spec 3.3 §8.2): a challenge the
- * server binds to this version, answer and edited arguments, the passkey, then the answer the
- * server gives with presence confirmed. It never uses the plain answer route.
+ * "Confirm it's you" at `path`: the challenge the server binds to `request`, the person's
+ * passkey, then the assertion the server acts on with presence confirmed.
  */
-export async function confirmAnswer(post: Post, id: string, request: ConfirmOptionsRequest): Promise<CommandOutcome> {
-  const path = `/surface/decisions/${encodeURIComponent(id)}/confirm`;
+export async function confirmWithPasskey<T>(post: Post, path: string, request: unknown): Promise<T> {
   const options = await post<ConfirmOptions>(`${path}/options`, request);
   const credential = await navigator.credentials
     .get({ publicKey: requestOptions(options.publicKey as Json) })
     .catch(notUsed(phoneLabels.passkeyNotUsed));
   if (!credential) throw new ApiError(403, phoneLabels.passkeyNotUsed, "surface.phone.passkey_not_used");
-  return post<CommandOutcome>(path, {
+  return post<T>(path, {
     challengeId: options.challengeId,
     credential: credentialJson(credential as PublicKeyCredential),
   });
+}
+
+/**
+ * Confirms a phone's pairing `code` with the person's own passkey (spec 3.3 §8.2), so the phone
+ * that claims it may set up its own.
+ */
+export function confirmPairing(post: Post, code: string): Promise<void> {
+  return confirmWithPasskey(post, "/surface/phone/pairing/confirm", { code } satisfies PairingConfirmOptionsRequest);
+}
+
+/**
+ * Answers decision `id` after the person confirms it is them (spec 3.3 §8.2): a challenge the
+ * server binds to this version, answer and edited arguments, the passkey, then the answer the
+ * server gives with presence confirmed. It never uses the plain answer route.
+ */
+export function confirmAnswer(post: Post, id: string, request: ConfirmOptionsRequest): Promise<CommandOutcome> {
+  return confirmWithPasskey(post, `/surface/decisions/${encodeURIComponent(id)}/confirm`, request);
 }

@@ -140,6 +140,36 @@ pub struct DeliveriesResponse {
     pub deliveries: Vec<Delivery>,
 }
 
+/// `POST /surface/phone/passkey/options` body in the web home (spec 3.3 §8.2): the code
+/// `adk-rust pair --kind computer` showed in a terminal on the computer the agents run on. A
+/// phone sends no body: its own pairing code said as much.
+///
+/// # Example
+///
+/// ```rust
+/// use adk_surface::web::PasskeySetupRequest;
+///
+/// let request: PasskeySetupRequest =
+///     serde_json::from_value(serde_json::json!({ "code": "ABCD-EFGH-2345" })).unwrap();
+/// assert_eq!(request.code.as_deref(), Some("ABCD-EFGH-2345"));
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeySetupRequest {
+    /// The terminal's code, as shown or typed; it works once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+/// `POST /surface/phone/pairing/confirm/options` body: the phone's pairing code the operator is
+/// about to confirm with their own passkey, bound on the server (spec 3.3 §8.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingConfirmOptionsRequest {
+    /// The code the kernel just issued for the phone.
+    pub code: String,
+}
+
 /// `POST /surface/phone/passkey/options` answer: the options for
 /// `navigator.credentials.create`, as WebAuthn's JSON form gives them (spec 3.3 §8.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

@@ -392,6 +392,9 @@ only the routes its scopes name — `read`, `decide` (low and medium risk), `sto
 expires or `adk-rust pair revoke` removes it, which also ends an event stream it holds open.
 Codes (twelve characters, 60 bits) and tokens are stored hashed, and every claim counts
 toward a lockout the store shares between replicas; pairing never widens the bind (S-I7).
+A code records whether the person was at the kernel's own terminal when it was issued
+(`presence`), and only such a code, or one confirmed since with a passkey they already have,
+lets a phone or the web home set up a passkey (spec 3.3 §8.2).
 
 With the `channels` feature, `channels::ChannelGateway` is the kernel's side of every chat
 thread (spec 3.3 §10 K1): an unpaired account gets a pairing code and starts nothing, a

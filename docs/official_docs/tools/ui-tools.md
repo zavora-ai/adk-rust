@@ -46,21 +46,36 @@ tried to show something that looks like a decision. It wasn't shown."
 
 ## UI protocols in adk-server
 
-The REST server in ADK-Rust 3.0 negotiates the UI protocol a client renders; the constants
-and capability specs live in `adk_server::ui_protocol`. The `adk_ui` profile is deprecated for
-new integrations, with a sunset target of 2026-12-31.
+The REST server negotiates the UI protocol a client renders; the constants and capability specs
+live in `adk_server::ui_protocol`.
 
 | Profile | Value |
 |---------|-------|
-| ADK UI (default) | `adk_ui` |
+| ADK UI (default, deprecated) | `adk_ui` |
 | A2UI | `a2ui` |
 | AG-UI | `ag_ui` |
 | MCP Apps | `mcp_apps` |
 
 A run request selects a profile with the `x-adk-ui-protocol` header or its `uiProtocol` /
 `ui_protocol` field; an unknown profile is rejected with `400 Bad Request` naming the
-supported ones. `GET /api/ui/capabilities` returns each profile's versions, implementation
-tier, features, and limitations, and the `/api/ui/initialize`, `/api/ui/message`, and
+supported ones. A client that names none gets `adk_ui`.
+
+**Name a protocol.** `adk_ui` is deprecated. Every 3.x release serves it and keeps it the default,
+and ADK-Rust 4.0 removes it: clients that name no protocol read its event stream, so removing it
+in a minor release would break them. The server logs a warning for each run on it.
+
+| A client that | Names | Reads |
+|---|---|---|
+| Is new, or can change how it reads events | `uiProtocol: "ag_ui"`, `uiTransport: "protocol_native"` | AG-UI events |
+| Renders A2UI surfaces | `uiProtocol: "a2ui"` | `{"ui_protocol": "a2ui", "event": …}`, the ADK event under `event` |
+| Is an MCP Apps host | `uiProtocol: "mcp_apps"` | `{"ui_protocol": "mcp_apps", "event": …}` |
+| Names none, or `adk_ui` | — | The ADK event with no wrapper, until 4.0 |
+
+On `/api/run_sse`, `adk_ui` answers `404` when the session does not exist; the other profiles
+create it.
+
+`GET /api/ui/capabilities` returns each profile's versions, implementation tier, features,
+limitations and deprecation, and the `/api/ui/initialize`, `/api/ui/message`, and
 `/api/ui/notifications/*` routes serve MCP Apps hosts. An `AgUiExtension` set with
 `ServerBuilder::with_ag_ui_extension` adds to protocol-native AG-UI runs; `adk-surface`'s
 `GenuiAgUi` sends drawings as `a2ui-surface` activities and holds a form sent through

@@ -1,6 +1,29 @@
 // WebAuthn's JSON forms and the browser's binary ones (spec 3.3 §8.2).
-import { describe, expect, it } from "vitest";
-import { creationOptions, credentialJson, fromBase64url, requestOptions, toBase64url } from "../src/phone/passkey";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { creationOptions, credentialJson, fromBase64url, registerPasskey, requestOptions, toBase64url } from "../src/phone/passkey";
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("setting up a passkey", () => {
+  it("sends the terminal's code from the home, and no body from a phone", async () => {
+    const create = async () => ({ toJSON: () => ({ id: "AQID" }) });
+    vi.stubGlobal("navigator", { ...navigator, credentials: { create } });
+    const posts: unknown[][] = [];
+    const post = async <T,>(...sent: [string, unknown?]) => {
+      posts.push(sent);
+      return { registrationId: "r1", publicKey: { challenge: "AQID", user: { id: "AQ" } } } as T;
+    };
+    await registerPasskey(post, " 7K2M-QX4D-9HWT ");
+    await registerPasskey(post);
+    const finished = ["/surface/phone/passkey", { registrationId: "r1", credential: { id: "AQID" } }];
+    expect(posts).toEqual([
+      ["/surface/phone/passkey/options", { code: "7K2M-QX4D-9HWT" }],
+      finished,
+      ["/surface/phone/passkey/options", undefined],
+      finished,
+    ]);
+  });
+});
 
 describe("passkey encoding", () => {
   it("round-trips base64url without padding", () => {

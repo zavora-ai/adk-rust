@@ -1,5 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ImageLoaderContext, sameOriginLoader } from "./evidence/images";
+import { FormDrafts } from "./genui/drafts";
 import type { ImageLoader } from "./evidence/images";
 import type { Command, DecisionCard, Origin, Served } from "./generated/api";
 import type { HomeClient } from "./client";
@@ -49,27 +50,11 @@ const Camera = lazy(() => import("./camera/Camera").then((module) => ({ default:
 /** Where this tab keeps the session each agent's thread follows. */
 const FOLLOWED_KEY = "adk.home.followed";
 
-/**
- * The web home (spec 3.3 §5.1): Threads, Today and Memory & rules under one header with the
- * status line and Stop all. Everything it shows is read from the server; what it keeps itself
- * — the conversation each thread follows — lasts across a reload of the tab (§6).
- */
 // The developer panel loads when opened: few people open it, and it is large (graph, tree,
 // trace, protocols).
 const Developer = lazy(() => import("./developer/Developer").then((module) => ({ default: module.Developer })));
 
-export function App({
-  client,
-  seams = {},
-  takeOver,
-  initialSection,
-  initialAgent,
-  website,
-  verbs,
-  workflow,
-  initialViewer,
-  initialCamera,
-}: {
+interface AppProps {
   client: HomeClient;
   seams?: Seams;
   takeOver?: TakeOverSeam;
@@ -86,7 +71,34 @@ export function App({
   initialViewer?: { place: ViewerPlace; correction?: Correction };
   /** The live camera surface open first, a zone editor or a card open on it (fixtures). */
   initialCamera?: { place: CameraPlace; opened?: Opened };
-}) {
+}
+
+/**
+ * The web home (spec 3.3 §5.1): Threads, Today and Memory & rules under one header with the
+ * status line and Stop all. Everything it shows is read from the server; what it keeps itself
+ * — the conversation each thread follows — lasts across a reload of the tab (§6). What a person
+ * typed into an agent's form and hasn't sent lasts as long as the page, whichever section shows.
+ */
+export function App(props: AppProps) {
+  return (
+    <FormDrafts>
+      <Home {...props} />
+    </FormDrafts>
+  );
+}
+
+function Home({
+  client,
+  seams = {},
+  takeOver,
+  initialSection,
+  initialAgent,
+  website,
+  verbs,
+  workflow,
+  initialViewer,
+  initialCamera,
+}: AppProps) {
   const [section, setSection] = useState<Section>(() => initialSection ?? sectionOf(window.location.pathname));
   const [theme, setTheme] = useState<Theme>(storedTheme);
   const [palette, setPalette] = useState(false);

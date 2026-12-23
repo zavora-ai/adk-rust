@@ -1,7 +1,8 @@
 //! The phone's routes (spec 3.3 §5.4, §8.2), relative to `/api`.
 
-use adk_core::AdkError;
 use adk_core::audit_log::{AuditActor, AuditRecordDraft, AuditRecordKind};
+use adk_core::{AdkError, ErrorCategory, ErrorComponent};
+use adk_kernel::KernelError;
 use adk_kernel::pairing::DeviceRecord;
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
@@ -10,17 +11,21 @@ use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use serde_json::{Value, json};
 
-use super::passkey::{AGENT_CHANGE, REGISTRATION_WINDOW};
+use super::passkey::{AGENT_CHANGE, PHONE_CODE, REGISTRATION_WINDOW};
 use super::push::Subscription;
 use super::store::{Attachment, Holder, PASSKEY, PUSH, PUSH_KEY};
-use super::{Home, MobileError, Phone, SURFACE_AUDIT_PHONE_PASSKEY, SURFACE_AUDIT_PHONE_PUSH, qr};
+use super::{
+    Home, MobileError, Phone, SURFACE_AUDIT_PHONE_PAIRING, SURFACE_AUDIT_PHONE_PASSKEY,
+    SURFACE_AUDIT_PHONE_PUSH, qr,
+};
 use crate::engine::{Command, CommandOutcome};
 use crate::error::SurfaceError;
 use crate::origin::{Caller, SurfaceKind};
 use crate::web::phone::{
     AgentConfirmOptionsRequest, ComputerPasskey, ConfirmOptionsRequest, ConfirmRequest,
-    DeliveriesResponse, PasskeyRegistration, PhoneDevice, PhoneDevicesResponse, PhoneInfo,
-    PushReceivedRequest, PushSubscriptionRequest, QrRequest,
+    DeliveriesResponse, PairingConfirmOptionsRequest, PasskeyRegistration, PasskeySetupRequest,
+    PhoneDevice, PhoneDevicesResponse, PhoneInfo, PushReceivedRequest, PushSubscriptionRequest,
+    QrRequest,
 };
 use crate::web::{
     Context, Unauthenticated, caller, device_kind, device_of, failed, paths, problem,
@@ -55,6 +60,8 @@ pub fn router(phone: Phone) -> Router {
         .route(paths::PHONE_PASSKEY_ONE, delete(passkey_remove))
         .route(paths::PHONE_QR, post(qr_code))
         .route(paths::PHONE_DEVICES, get(devices))
+        .route(paths::PHONE_PAIRING_CONFIRM_OPTIONS, post(pairing_confirm_options))
+        .route(paths::PHONE_PAIRING_CONFIRM, post(pairing_confirm))
         .route(paths::CONFIRM_OPTIONS, post(confirm_options))
         .route(paths::CONFIRM, post(confirm))
         .route(paths::AGENT_CONFIRM_OPTIONS, post(agent_confirm_options))
@@ -160,7 +167,20 @@ async fn device_record(phone: &Phone, id: &str) -> Result<DeviceRecord, MobileEr
 }
 
 async fn record(phone: &Phone, action: &str, who: &Who, fields: Value) {
-    let Some(trail) = &phone.inner.audit else { return };
+    if let Err(error) = record_first(phone, action, who, fields).await {
+        tracing::warn!(action = action, error = %error, "a phone record failed");
+    }
+}
+
+/// Records a change to what can confirm it's you before it is made: one that cannot be recorded
+/// is not made.
+async fn record_first(
+    phone: &Phone,
+    action: &str,
+    who: &Who,
+    fields: Value,
+) -> Result<(), AdkError> {
+    let Some(trail) = &phone.inner.audit else { return Ok(()) };
     let caller = who.caller();
     let mut draft = AuditRecordDraft::new(AuditRecordKind::Other("surface".into()), action)
         .actor(AuditActor::subject(caller.subject.clone()))
@@ -173,9 +193,7 @@ async fn record(phone: &Phone, action: &str, who: &Who, fields: Value) {
             draft = draft.ext(key, value);
         }
     }
-    if let Err(error) = trail.record(draft).await {
-        tracing::warn!(action = action, error = %error, "a phone record failed");
-    }
+    trail.record(draft).await.map(|_| ())
 }
 
 /// Whether `holder` has a subscription this server wakes: one made with its push key. One made
@@ -197,7 +215,8 @@ async fn info(State(phone): State<Phone>, context: Context) -> Response {
     let (push, can_add_passkey) = match &who {
         Who::Phone { device, .. } => {
             let record = or_fail!(device_record(&phone, device).await);
-            let open = phone.inner.clock.now() - record.created_at <= REGISTRATION_WINDOW;
+            let open = phone.inner.clock.now() - record.created_at <= REGISTRATION_WINDOW
+                && record.presence.is_present();
             (or_fail!(has_push(&phone, &holder).await), open && !passkey)
         }
         Who::Person { .. } => (false, true),
@@ -299,11 +318,34 @@ async fn deliveries(State(phone): State<Phone>, context: Context) -> Response {
     Json(DeliveriesResponse { deliveries: phone.inner.deliveries.list() }).into_response()
 }
 
-/// A phone sets up its passkey within 10 minutes of pairing, once (spec 3.3 §8.2).
+fn forbidden(code: &'static str, message: impl Into<String>) -> MobileError {
+    AdkError::new(ErrorComponent::Server, ErrorCategory::Forbidden, code, message).into()
+}
+
+/// A code the kernel refused, as `403`: the home reads `401` as its own sign-in having ended.
+fn code_refused(error: KernelError) -> MobileError {
+    match error {
+        KernelError::Unauthorized { reason } => forbidden("surface.phone.code_refused", reason),
+        other => AdkError::from(other).into(),
+    }
+}
+
+/// Who may set up a passkey, and the name it is kept under (spec 3.3 §8.2): a phone within 10
+/// minutes of pairing, once, when its pairing code showed the person was there; and the person in
+/// the home, who brings a code from the kernel's own terminal.
 async fn may_add_passkey(phone: &Phone, who: &Who) -> Result<String, MobileError> {
     match who {
         Who::Phone { device, .. } => {
             let record = device_record(phone, device).await?;
+            if !record.presence.is_present() {
+                return Err(forbidden(
+                    "surface.phone.not_confirmed",
+                    "this phone was paired without showing it was you, so it answers everyday \
+                     decisions only: remove it and pair it again, either with `adk-rust pair \
+                     --kind phone` in a terminal on the computer your agents run on, or in the \
+                     home, confirming it's you there",
+                ));
+            }
             if phone.inner.clock.now() - record.created_at > REGISTRATION_WINDOW {
                 return Err(MobileError::RegistrationClosed);
             }
@@ -316,14 +358,70 @@ async fn may_add_passkey(phone: &Phone, who: &Who) -> Result<String, MobileError
     }
 }
 
-async fn passkey_options(State(phone): State<Phone>, context: Context) -> Response {
+async fn passkey_options(
+    State(phone): State<Phone>,
+    context: Context,
+    request: Option<Json<PasskeySetupRequest>>,
+) -> Response {
     let who = or_respond!(who(context));
     or_respond!(home(&phone));
     let name = or_fail!(may_add_passkey(&phone, &who).await);
+    let code = match &who {
+        Who::Phone { .. } => None,
+        Who::Person { .. } => {
+            let code = request.and_then(|Json(request)| request.code).unwrap_or_default();
+            if code.trim().is_empty() {
+                return mobile_failed(forbidden(
+                    "surface.phone.needs_code",
+                    "setting up your face or fingerprint needs a code from the computer your \
+                     agents run on: run `adk-rust pair --kind computer` in a terminal there and \
+                     enter the code it shows",
+                ));
+            }
+            // Checked now, so a wrong code is said before the browser asks for a fingerprint, and
+            // used up when the setup finishes, so one the person cancels can be tried again.
+            or_fail!(phone.inner.pairing.check_computer_code(&code).await.map_err(code_refused));
+            Some(code)
+        }
+    };
     let now = phone.inner.clock.now();
     let options =
-        or_fail!(phone.inner.passkeys.registration_options(who.holder(), &name, now).await);
+        or_fail!(phone.inner.passkeys.registration_options(who.holder(), &name, code, now).await);
     Json(options).into_response()
+}
+
+/// Sets up the passkey `request` finishes: checked, shown to be the person's, recorded, then
+/// kept.
+async fn add_passkey(
+    phone: &Phone,
+    who: &Who,
+    request: &PasskeyRegistration,
+) -> Result<(), MobileError> {
+    may_add_passkey(phone, who).await?;
+    let now = phone.inner.clock.now();
+    let holder = who.holder();
+    let (passkey, code) = phone.inner.passkeys.finish_registration(
+        &holder,
+        &request.registration_id,
+        &request.credential,
+        now,
+    )?;
+    let shown_by = match who {
+        Who::Phone { device, .. } => {
+            json!({ "presence": device_record(phone, device).await?.presence })
+        }
+        Who::Person { .. } => {
+            let code = code.ok_or(MobileError::Challenge)?;
+            let used = phone.inner.pairing.use_computer_code(&code).await.map_err(code_refused)?;
+            json!({ "presence": used.presence, "codeOwner": used.owner })
+        }
+    };
+    let mut fields = json!({ "outcome": "added", "credentialId": passkey.credential_id });
+    if let (Value::Object(fields), Value::Object(shown_by)) = (&mut fields, shown_by) {
+        fields.extend(shown_by);
+    }
+    record_first(phone, SURFACE_AUDIT_PHONE_PASSKEY, who, fields).await?;
+    phone.inner.passkeys.keep(&holder, &passkey, now).await
 }
 
 async fn passkey_register(
@@ -333,24 +431,8 @@ async fn passkey_register(
 ) -> Response {
     let who = or_respond!(who(context));
     or_respond!(home(&phone));
-    or_fail!(may_add_passkey(&phone, &who).await);
-    let now = phone.inner.clock.now();
-    let registered = phone
-        .inner
-        .passkeys
-        .register(&who.holder(), &request.registration_id, &request.credential, now)
-        .await;
-    match registered {
-        Ok(passkey) => {
-            record(
-                &phone,
-                SURFACE_AUDIT_PHONE_PASSKEY,
-                &who,
-                json!({ "outcome": "added", "credentialId": passkey.credential_id }),
-            )
-            .await;
-            StatusCode::NO_CONTENT.into_response()
-        }
+    match add_passkey(&phone, &who, &request).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
             record(&phone, SURFACE_AUDIT_PHONE_PASSKEY, &who, json!({ "outcome": "refused" }))
                 .await;
@@ -359,6 +441,8 @@ async fn passkey_register(
     }
 }
 
+/// Removes a passkey of the caller's. It needs no confirmation, because it takes away a way to
+/// approve and adds none: with none left, the next setup needs a terminal code as the first did.
 async fn passkey_remove(
     State(phone): State<Phone>,
     context: Context,
@@ -370,16 +454,14 @@ async fn passkey_remove(
             "a phone's passkey goes with the phone: remove the phone in the home".into(),
         ));
     }
-    if !or_fail!(phone.inner.passkeys.remove(&who.holder(), &id).await) {
+    let holder = who.holder();
+    let theirs = or_fail!(phone.inner.passkeys.of(&holder).await);
+    if !theirs.iter().any(|passkey| passkey.credential_id == id) {
         return failed(SurfaceError::not_found(format!("passkey '{id}'")));
     }
-    record(
-        &phone,
-        SURFACE_AUDIT_PHONE_PASSKEY,
-        &who,
-        json!({ "outcome": "removed", "credentialId": id }),
-    )
-    .await;
+    let fields = json!({ "outcome": "removed", "credentialId": id });
+    or_fail!(record_first(&phone, SURFACE_AUDIT_PHONE_PASSKEY, &who, fields).await);
+    or_fail!(phone.inner.passkeys.remove(&holder, &id).await);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -536,4 +618,47 @@ async fn agent_confirm(
         Ok(outcome) => Json::<CommandOutcome>(outcome).into_response(),
         Err(error) => failed(error),
     }
+}
+
+/// Starts confirming a phone's pairing code with the person's own passkey, so the phone that
+/// claims it may set up its own (spec 3.3 §8.2).
+async fn pairing_confirm_options(
+    State(phone): State<Phone>,
+    context: Context,
+    Json(request): Json<PairingConfirmOptionsRequest>,
+) -> Response {
+    let who = or_respond!(who(context));
+    or_respond!(operator(&phone, &who));
+    or_respond!(home(&phone));
+    let bound = ConfirmOptionsRequest {
+        version: 0,
+        answer: crate::rules::Answer::Edit,
+        edited_args: Some(json!(request.code)),
+        expanded: true,
+    };
+    let now = phone.inner.clock.now();
+    let options =
+        or_fail!(phone.inner.passkeys.confirm_options(who.holder(), PHONE_CODE, bound, now).await);
+    Json(options).into_response()
+}
+
+async fn pairing_confirm(
+    State(phone): State<Phone>,
+    context: Context,
+    Json(request): Json<ConfirmRequest>,
+) -> Response {
+    let who = or_respond!(who(context));
+    or_respond!(operator(&phone, &who));
+    or_respond!(home(&phone));
+    let now = phone.inner.clock.now();
+    let binding =
+        or_fail!(phone.inner.passkeys.confirm(&who.holder(), PHONE_CODE, &request, now).await);
+    let Some(Value::String(code)) = binding.edited_args else {
+        return mobile_failed(MobileError::Challenge);
+    };
+    let fields = json!({ "outcome": "confirmed" });
+    or_fail!(record_first(&phone, SURFACE_AUDIT_PHONE_PAIRING, &who, fields).await);
+    let owner = who.caller().user_id();
+    or_fail!(phone.inner.pairing.confirm_code(&code, owner).await.map_err(code_refused));
+    StatusCode::NO_CONTENT.into_response()
 }
