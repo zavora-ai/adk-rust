@@ -168,8 +168,7 @@ async fn suspended_and_unparked_processes_are_not_woken() {
     assert_eq!(fx.wake_set(&queued).await, Some(wake), "a process not yet asleep keeps its set");
 }
 
-const HOURLY: &str = "0 0 * * * *";
-
+/// A wake on [`HOURLY`].
 fn on_the_hour() -> Wake {
     Wake::Cron { expr: HOURLY.into(), missed: MissedFirePolicy::Skip }
 }
