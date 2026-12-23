@@ -3,7 +3,7 @@
 //! Manages a WebSocket connection to Google's Gemini Live API with support
 //! for both AI Studio (API key) and Vertex AI (OAuth/ADC) backends.
 
-use crate::audio::{AudioChunk, AudioFormat};
+use crate::audio::{AudioChunk, AudioEncoding, AudioFormat};
 use crate::config::{RealtimeConfig, ToolBehavior, ToolDefinition, VadMode};
 use crate::error::{RealtimeError, Result};
 use crate::events::{ClientEvent, ServerEvent, ToolResponse};
@@ -468,6 +468,20 @@ impl ActivitySignal {
 
 // ── Session implementation ──────────────────────────────────────────────
 
+/// Microphone audio waiting to be framed, all at one sample rate.
+#[derive(Default)]
+struct AudioBuffer {
+    data: BytesMut,
+    sample_rate: u32,
+}
+
+impl AudioBuffer {
+    /// Empties the buffer, returning its audio and rate unless there is none.
+    fn take(&mut self) -> Option<(Bytes, u32)> {
+        (!self.data.is_empty()).then(|| (std::mem::take(&mut self.data).freeze(), self.sample_rate))
+    }
+}
+
 /// Gemini Live session.
 ///
 /// Manages a WebSocket connection to Google's Gemini Live API.
@@ -477,7 +491,7 @@ pub struct GeminiRealtimeSession {
     outbound_tx: mpsc::Sender<Message>,
     writer_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     receiver: Arc<Mutex<WsSource>>,
-    audio_buffer: Arc<ParkingMutex<BytesMut>>,
+    audio_buffer: Arc<ParkingMutex<AudioBuffer>>,
     event_queue: Arc<Mutex<std::collections::VecDeque<ServerEvent>>>,
     /// The close frame the server sent, if it sent one.
     ///
@@ -653,7 +667,7 @@ impl GeminiRealtimeSession {
             outbound_tx,
             writer_task: Arc::new(Mutex::new(Some(writer_task))),
             receiver: Arc::new(Mutex::new(source)),
-            audio_buffer: Arc::new(ParkingMutex::new(BytesMut::new())),
+            audio_buffer: Arc::new(ParkingMutex::new(AudioBuffer::default())),
             last_disconnect: Arc::new(ParkingMutex::new(None)),
             event_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             activity_detection,
@@ -734,21 +748,17 @@ impl GeminiRealtimeSession {
 
     /// Flush any buffered audio to the server.
     async fn flush_audio(&self) -> Result<()> {
-        let data = {
-            let mut buffer = self.audio_buffer.lock();
-            if !buffer.is_empty() { Some(std::mem::take(&mut *buffer).freeze()) } else { None }
-        };
-
-        if let Some(data) = data {
-            self.send_audio_bytes(data).await?;
+        let buffered = self.audio_buffer.lock().take();
+        if let Some((data, sample_rate)) = buffered {
+            self.send_pcm(&data, sample_rate).await?;
         }
         Ok(())
     }
 
-    /// Send a raw PCM audio payload by encoding it to base64 for Gemini wire format.
-    async fn send_audio_bytes(&self, audio_bytes: Bytes) -> Result<()> {
-        let audio_base64 = base64::engine::general_purpose::STANDARD.encode(audio_bytes);
-        self.send_audio_base64(&audio_base64).await
+    /// Sends PCM16 audio, declaring its rate: Gemini Live resamples from the declared rate.
+    async fn send_pcm(&self, audio: &[u8], sample_rate: u32) -> Result<()> {
+        let data = base64::engine::general_purpose::STANDARD.encode(audio);
+        self.send_raw(&audio_message(data, sample_rate)).await
     }
 
     /// Send initial setup message.
@@ -1221,41 +1231,38 @@ impl RealtimeSession for GeminiRealtimeSession {
     }
 
     async fn send_audio(&self, audio: &AudioChunk) -> Result<()> {
+        let AudioFormat { sample_rate, channels, encoding, .. } = audio.format;
+        if encoding != AudioEncoding::Pcm16 || channels != 1 {
+            return Err(RealtimeError::audio(format!(
+                "Gemini Live takes mono PCM16 input, not {encoding} with {channels} channel(s); \
+                 transcode before sending"
+            )));
+        }
         // Format-aware threshold (sample rate/channels/bit depth), avoids hardcoded 16k assumptions.
         let flush_threshold_bytes = Self::flush_threshold_bytes(&audio.format);
 
         // Smart Audio Buffering: buffer small chunks to avoid overhead
-        let data = {
+        let (other_rate, full) = {
             let mut buffer = self.audio_buffer.lock();
-            buffer.put_slice(&audio.data);
-
-            if buffer.len() >= flush_threshold_bytes {
-                Some(std::mem::take(&mut *buffer).freeze())
-            } else {
-                None
-            }
+            // A frame has one rate, so a tail at another rate goes out on its own.
+            let other_rate = if buffer.sample_rate == sample_rate { None } else { buffer.take() };
+            buffer.sample_rate = sample_rate;
+            buffer.data.put_slice(&audio.data);
+            let full =
+                if buffer.data.len() >= flush_threshold_bytes { buffer.take() } else { None };
+            (other_rate, full)
         };
 
-        if let Some(data) = data {
-            self.send_audio_bytes(data).await?;
+        for (data, sample_rate) in other_rate.into_iter().chain(full) {
+            self.send_pcm(&data, sample_rate).await?;
         }
         Ok(())
     }
 
+    /// Sends PCM16 at 16 kHz, Gemini Live's native input rate: the string carries no format.
+    /// [`send_audio`](Self::send_audio) takes any rate.
     async fn send_audio_base64(&self, audio_base64: &str) -> Result<()> {
-        let msg = GeminiClientMessage {
-            realtime_input: Some(GeminiRealtimeInput {
-                audio: Some(GeminiMediaChunk {
-                    // Gemini Live requires raw 16-bit PCM little-endian at 16 kHz;
-                    // declaring the rate removes any server-side ambiguity.
-                    mime_type: "audio/pcm;rate=16000".to_string(),
-                    data: audio_base64.to_string(),
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        self.send_raw(&msg).await
+        self.send_raw(&audio_message(audio_base64.to_string(), 16_000)).await
     }
 
     async fn send_video_frame(&self, mime_type: &str, data_base64: &str) -> Result<()> {
@@ -1314,8 +1321,7 @@ impl RealtimeSession for GeminiRealtimeSession {
     }
 
     async fn clear_audio(&self) -> Result<()> {
-        let mut buffer = self.audio_buffer.lock();
-        buffer.clear();
+        self.audio_buffer.lock().data.clear();
         Ok(())
     }
 
@@ -1390,6 +1396,12 @@ impl RealtimeSession for GeminiRealtimeSession {
             ClientEvent::InputAudioBufferClear => {
                 tracing::warn!(
                     "Gemini Live API does not support manual audio buffer clears via wire events. Dropping event."
+                );
+                Ok(())
+            }
+            ClientEvent::ConversationItemTruncate { .. } | ClientEvent::OutputAudioBufferClear => {
+                tracing::warn!(
+                    "Gemini Live has no truncate or output clear event: it keeps what it had sent before an interruption. Dropping event."
                 );
                 Ok(())
             }
@@ -1545,6 +1557,20 @@ fn voice_activity_event(value: &Value) -> Option<ServerEvent> {
         }
         "ACTIVITY_END" => Some(ServerEvent::SpeechStopped { event_id, audio_end_ms: offset_ms }),
         _ => None,
+    }
+}
+
+/// The `realtimeInput` frame of base64 PCM16 audio at `sample_rate`.
+fn audio_message(data: String, sample_rate: u32) -> GeminiClientMessage {
+    GeminiClientMessage {
+        realtime_input: Some(GeminiRealtimeInput {
+            audio: Some(GeminiMediaChunk {
+                mime_type: format!("audio/pcm;rate={sample_rate}"),
+                data,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
     }
 }
 
@@ -2118,7 +2144,9 @@ mod tests {
         let (outbound_tx, mut outbound_rx) = mpsc::channel(WRITER_CHANNEL_CAPACITY);
         let writer_task = tokio::spawn(async move {
             while let Some(message) = outbound_rx.recv().await {
-                if sink.send(message).await.is_err() {
+                // A close frame is the last, as on the session's own writer.
+                let closes = matches!(message, Message::Close(_));
+                if sink.send(message).await.is_err() || closes {
                     break;
                 }
             }
@@ -2130,7 +2158,7 @@ mod tests {
             outbound_tx,
             writer_task: Arc::new(Mutex::new(Some(writer_task))),
             receiver: Arc::new(Mutex::new(source)),
-            audio_buffer: Arc::new(ParkingMutex::new(BytesMut::new())),
+            audio_buffer: Arc::new(ParkingMutex::new(AudioBuffer::default())),
             event_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             last_disconnect: Arc::new(ParkingMutex::new(None)),
             activity_detection,
@@ -2194,6 +2222,49 @@ mod tests {
             next_frame(&mut server).await,
             json!({ "realtimeInput": { "audioStreamEnd": true } })
         );
+    }
+
+    #[tokio::test]
+    async fn audio_is_declared_at_the_rate_of_its_chunk() {
+        let (session, mut server) = session_on_loopback(ActivityDetection::Manual).await;
+
+        // 40 ms at 24 kHz fills a frame.
+        session.send_audio(&AudioChunk::pcm16_24khz(vec![1; 1920])).await.unwrap();
+
+        let audio = &next_frame(&mut server).await["realtimeInput"]["audio"];
+        assert_eq!(audio["mimeType"], "audio/pcm;rate=24000");
+    }
+
+    /// Two rates never share a frame, and the audio keeps its order.
+    #[tokio::test]
+    async fn a_change_of_rate_starts_a_new_frame() {
+        let (session, mut server) = session_on_loopback(ActivityDetection::Manual).await;
+
+        session.send_audio(&AudioChunk::pcm16_16khz(vec![1; 64])).await.unwrap();
+        session.send_audio(&AudioChunk::pcm16_24khz(vec![2; 64])).await.unwrap();
+        session.commit_audio().await.unwrap();
+
+        let frames = [next_frame(&mut server).await, next_frame(&mut server).await];
+        let encode = |byte: u8| base64::engine::general_purpose::STANDARD.encode([byte; 64]);
+        assert_eq!(
+            frames.map(|frame| frame["realtimeInput"]["audio"].clone()),
+            [
+                json!({ "mimeType": "audio/pcm;rate=16000", "data": encode(1) }),
+                json!({ "mimeType": "audio/pcm;rate=24000", "data": encode(2) }),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn audio_that_is_not_mono_pcm_is_refused() {
+        let (session, _server) = session_on_loopback(ActivityDetection::Manual).await;
+
+        for format in
+            [AudioFormat::g711_ulaw(), AudioFormat::new(16_000, 2, 16, AudioEncoding::Pcm16)]
+        {
+            let error = session.send_audio(&AudioChunk::new(vec![0; 64], format)).await;
+            assert!(matches!(error, Err(RealtimeError::AudioFormatError(_))), "{error:?}");
+        }
     }
 
     /// In manual mode the client's `activityEnd` closes the turn; commit only flushes.
@@ -2863,20 +2934,28 @@ mod tests {
         let (results, saved) = run_agent(agent).await;
 
         assert!(results.iter().all(std::result::Result::is_ok), "{results:?}");
-        let audio: Vec<u8> = saved
-            .iter()
-            .filter(|event| event.author == "voice")
-            .filter_map(|event| event.llm_response.content.as_ref())
-            .flat_map(|content| &content.parts)
-            .filter_map(|part| match part {
-                Part::InlineData { mime_type, data, .. } if mime_type == "audio/pcm" => {
-                    Some(data.clone())
-                }
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        assert_eq!(audio, vec![0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0]);
+        let audio = |events: &[adk_core::Event], kind: &str| -> Vec<Vec<u8>> {
+            events
+                .iter()
+                .filter(|event| event.author == "voice")
+                .filter_map(|event| event.llm_response.content.as_ref())
+                .flat_map(|content| &content.parts)
+                .filter_map(|part| match part {
+                    Part::InlineData { mime_type, data, .. } if mime_type == kind => {
+                        Some(data.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let yielded: Vec<_> = results.into_iter().map(std::result::Result::unwrap).collect();
+        let samples = [0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0];
+        assert_eq!(audio(&yielded, "audio/pcm").concat(), samples);
+        // The session keeps the reply once, as a WAV, and none of its chunks.
+        assert_eq!(audio(&saved, "audio/pcm"), Vec::<Vec<u8>>::new());
+        let stored = audio(&saved, "audio/wav");
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].ends_with(&samples), "{stored:?}");
     }
 
     /// A setup Gemini Live refuses closes the socket with 1007; the run ends with that error
@@ -2895,5 +2974,271 @@ mod tests {
         assert_eq!(errors[0].code, "model.realtime.session_closed");
         assert_eq!(errors[0].category, adk_core::ErrorCategory::InvalidInput);
         assert!(errors[0].message.contains(&format!("1007:{MODALITIES_REFUSED}")), "{}", errors[0]);
+    }
+
+    // ── Session updates on Gemini Live ───────────────────────────────────
+
+    /// A tool turn recorded from Gemini Live: the call, its result, the spoken answer and one
+    /// `turnComplete`. Nothing says that a response began.
+    const TOOL_TURN: &str = include_str!(
+        "../../tests/fixtures/gemini_interactions/legacy_tools_blocking_default_thinking.jsonl"
+    );
+
+    /// What the caller's voice adds ahead of a turn.
+    const SPOKE: [&str; 2] = [
+        r#"{"serverContent":{"speechState":"SPEECH"},"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"1.2s"}}"#,
+        r#"{"serverContent":{"speechState":"NON_SPEECH"},"voiceActivity":{"type":"ACTIVITY_END","audioOffset":"3.4s"}}"#,
+    ];
+
+    /// The caller speaks over the reply, as recorded.
+    const BARGED_IN: [&str; 4] = [
+        r#"{"serverContent":{"speechState":"SPEECH"},"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"7.280s"}}"#,
+        r#"{"serverContent":{"interrupted":true}}"#,
+        r#"{"serverContent":{"turnComplete":true},"usageMetadata":{"totalTokenCount":579}}"#,
+        r#"{"serverContent":{"inputTranscription":{"text":"Stop, please. What is 2 + 2?"}}}"#,
+    ];
+
+    /// One step of a replayed connection.
+    enum Line {
+        Says(String),
+        /// Waits for the client's tool result.
+        AwaitsResult,
+        /// Waits for the test.
+        AwaitsTest,
+    }
+
+    fn says(frames: &[&str]) -> Vec<Line> {
+        frames.iter().map(|frame| Line::Says(frame.to_string())).collect()
+    }
+
+    /// What the provider said in `recording`, and where it had the client's tool result.
+    fn recorded(recording: &str) -> Vec<Line> {
+        recording
+            .lines()
+            .filter_map(|line| {
+                let line: Value = serde_json::from_str(line).unwrap();
+                let frame = &line["frame"];
+                match line["dir"].as_str().unwrap() {
+                    "ws.recv" if frame.get("setupComplete").is_none() => {
+                        Some(Line::Says(frame.to_string()))
+                    }
+                    "ws.send" if frame.get("toolResponse").is_some() => Some(Line::AwaitsResult),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// Replays its lines on the first connection; a later one only takes its setup.
+    struct ReplayModel {
+        lines: ParkingMutex<Vec<Line>>,
+        go_on: Arc<tokio::sync::Notify>,
+        /// The setup each connection was opened with.
+        setups: Arc<ParkingMutex<Vec<Value>>>,
+    }
+
+    #[async_trait]
+    impl crate::model::RealtimeModel for ReplayModel {
+        fn provider(&self) -> &str {
+            "gemini"
+        }
+
+        fn model_id(&self) -> &str {
+            "models/gemini-live-1"
+        }
+
+        fn supported_input_formats(&self) -> Vec<AudioFormat> {
+            vec![AudioFormat::pcm16_16khz()]
+        }
+
+        fn supported_output_formats(&self) -> Vec<AudioFormat> {
+            vec![AudioFormat::pcm16_24khz()]
+        }
+
+        fn available_voices(&self) -> Vec<&str> {
+            vec!["Kore"]
+        }
+
+        async fn connect(&self, config: RealtimeConfig) -> Result<crate::session::BoxedSession> {
+            let (session, mut server) =
+                session_on_loopback(ActivityDetection::from_config(&config)).await;
+            let lines = std::mem::take(&mut *self.lines.lock());
+            let (go_on, setups) = (self.go_on.clone(), self.setups.clone());
+            tokio::spawn(async move {
+                let setup = next_frame(&mut server).await;
+                setups.lock().push(setup);
+                server.send(Message::Text(r#"{"setupComplete":{}}"#.into())).await.unwrap();
+                for line in lines {
+                    match line {
+                        Line::Says(frame) => {
+                            server.send(Message::Text(frame.into())).await.unwrap();
+                        }
+                        Line::AwaitsResult => {
+                            while next_frame(&mut server).await.get("toolResponse").is_none() {}
+                        }
+                        Line::AwaitsTest => go_on.notified().await,
+                    }
+                }
+                // Open until the client leaves.
+                while let Some(Ok(_)) = server.next().await {}
+            });
+            session.send_setup(self.model_id(), config).await?;
+            Ok(Box::new(session))
+        }
+    }
+
+    #[derive(Default)]
+    struct Heard {
+        audio: tokio::sync::Notify,
+        turns: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl crate::runner::EventHandler for Heard {
+        async fn on_audio(&self, _audio: &[u8], _item_id: &str) -> Result<()> {
+            self.audio.notify_one();
+            Ok(())
+        }
+        async fn on_response_done(&self) -> Result<()> {
+            self.turns.notify_one();
+            Ok(())
+        }
+    }
+
+    /// The `get_time` tool, which waits for the test before it answers.
+    #[derive(Default)]
+    struct Clock {
+        asked: tokio::sync::Notify,
+        answer: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl crate::runner::ToolHandler for Arc<Clock> {
+        async fn execute(&self, _call: &crate::events::ToolCall) -> Result<Value> {
+            self.asked.notify_one();
+            self.answer.notified().await;
+            Ok(json!({ "time": "08:15" }))
+        }
+    }
+
+    /// A conversation that replays `lines`, read by [`RealtimeRunner::run`].
+    ///
+    /// [`RealtimeRunner::run`]: crate::RealtimeRunner::run
+    struct Conversation {
+        runner: Arc<crate::RealtimeRunner>,
+        model: Arc<ReplayModel>,
+        heard: Arc<Heard>,
+        clock: Arc<Clock>,
+        reading: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    impl Conversation {
+        async fn over(lines: Vec<Line>) -> Self {
+            let model = Arc::new(ReplayModel {
+                lines: ParkingMutex::new(lines),
+                go_on: Arc::default(),
+                setups: Arc::default(),
+            });
+            let (heard, clock) = (Arc::new(Heard::default()), Arc::new(Clock::default()));
+            let runner = Arc::new(
+                crate::RealtimeRunner::builder()
+                    .model(model.clone())
+                    .event_handler_arc(heard.clone())
+                    .tool(crate::config::ToolDefinition::new("get_time"), clock.clone())
+                    .build()
+                    .unwrap(),
+            );
+            runner.connect().await.unwrap();
+            let reading = tokio::spawn({
+                let runner = runner.clone();
+                async move { runner.run().await }
+            });
+            Self { runner, model, heard, clock, reading }
+        }
+
+        async fn become_a_pirate(&self) {
+            let update = RealtimeConfig::default().with_instruction("You are a pirate.");
+            self.runner.update_session(crate::config::SessionUpdateConfig(update)).await.unwrap();
+        }
+
+        /// How many connections there were by now.
+        fn connections(&self) -> usize {
+            self.model.setups.lock().len()
+        }
+
+        /// Asserts that a second connection opens, with the new instruction.
+        async fn assert_updated(self) {
+            within("the update to be applied", async {
+                while self.connections() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+            })
+            .await;
+            let setup = self.model.setups.lock()[1].to_string();
+            assert!(setup.contains("You are a pirate."), "{setup}");
+            self.reading.abort();
+        }
+    }
+
+    async fn within(what: &str, future: impl Future<Output = ()>) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), future)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    /// An update made while a tool runs is applied when that turn ends, whether the caller
+    /// typed or spoke.
+    #[tokio::test]
+    async fn an_update_made_during_a_tool_is_applied_when_the_turn_ends() {
+        for spoken in [false, true] {
+            let mut lines = says(if spoken { &SPOKE } else { &[] });
+            lines.extend(recorded(TOOL_TURN));
+            let call = Conversation::over(lines).await;
+            within("the tool", call.clock.asked.notified()).await;
+            call.become_a_pirate().await;
+            assert_eq!(call.connections(), 1, "a tool of this connection is running");
+            call.clock.answer.notify_one();
+            within("the end of the turn", call.heard.turns.notified()).await;
+            call.assert_updated().await;
+        }
+    }
+
+    /// Once the turn is over nothing holds an update back.
+    #[tokio::test]
+    async fn an_update_made_after_a_tool_turn_is_applied_at_once() {
+        for spoken in [false, true] {
+            let mut lines = says(if spoken { &SPOKE } else { &[] });
+            lines.extend(recorded(TOOL_TURN));
+            let call = Conversation::over(lines).await;
+            call.clock.answer.notify_one();
+            within("the end of the turn", call.heard.turns.notified()).await;
+            call.become_a_pirate().await;
+            call.assert_updated().await;
+        }
+    }
+
+    /// The caller speaks over the reply. An update made while the model spoke is applied when
+    /// the cut turn ends, and one made after it at once.
+    #[tokio::test]
+    async fn an_update_around_a_barge_in_is_applied() {
+        for during_the_reply in [true, false] {
+            let mut lines = says(&[
+                r#"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAAAAAA"}}],"role":"model"}}}"#,
+            ]);
+            lines.push(Line::AwaitsTest);
+            lines.extend(says(&BARGED_IN));
+            let call = Conversation::over(lines).await;
+            within("the reply", call.heard.audio.notified()).await;
+            if during_the_reply {
+                call.become_a_pirate().await;
+                assert_eq!(call.connections(), 1, "the model is speaking");
+            }
+            call.model.go_on.notify_one();
+            within("the end of the turn", call.heard.turns.notified()).await;
+            if !during_the_reply {
+                call.become_a_pirate().await;
+            }
+            call.assert_updated().await;
+        }
     }
 }

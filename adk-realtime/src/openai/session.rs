@@ -343,6 +343,10 @@ impl OpenAITransportLink for OpenAIRealtimeSession {
         }
     }
 
+    fn provider_plays_audio(&self) -> bool {
+        self.attached_to_call
+    }
+
     async fn close(&self) -> Result<()> {
         self.connected.store(false, Ordering::SeqCst);
         shutdown_writer(&self.close, &self.writer, CLOSE_GRACE).await

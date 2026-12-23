@@ -15,8 +15,10 @@
 //!
 //! Concrete provider implementations are gated behind additional features:
 //!
-//! - `heygen-avatar` — HeyGen LiveAvatar (implies `video-avatar` + `livekit`)
-//! - `did-avatar` — D-ID Realtime Agents (implies `video-avatar`)
+//! - `heygen-avatar` — HeyGen's streaming avatar, whose API HeyGen has retired: it opens no
+//!   session (implies `video-avatar` + `livekit`)
+//! - `did-avatar` — D-ID Realtime Agents, which speak with their own model and voice, never the
+//!   agent's words (implies `video-avatar`)
 
 pub mod config;
 pub mod types;
@@ -87,8 +89,8 @@ pub trait AvatarProvider: Send + Sync + std::fmt::Debug {
 
     /// Send audio for lip-sync rendering.
     ///
-    /// The audio data should be PCM16 mono at the sample rate expected
-    /// by the provider (typically 24kHz for HeyGen, 16kHz for D-ID).
+    /// A `RealtimeAgent` calls this with the model's own speech, PCM16 mono at 24 kHz.
+    /// A provider that speaks with a voice of its own ignores it, as D-ID's does.
     ///
     /// # Errors
     ///

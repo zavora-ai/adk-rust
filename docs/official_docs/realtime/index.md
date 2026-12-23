@@ -82,7 +82,8 @@ tokio = { version = "1", features = ["full"] }
 | `openai-sip` | OpenAI Realtime SIP, `openai::sip` (implies `openai`, `telephony`) |
 | `livekit-sip` | LiveKit SIP, `telephony::livekit` (implies `telephony`) |
 | `video-avatar` | The `avatar` module: `AvatarProvider`, `AvatarConfig` and the session types the avatar providers implement |
-| `heygen-avatar`, `did-avatar` | Video avatar providers: HeyGen LiveAvatar (implies `video-avatar`, `livekit`) and D-ID (implies `video-avatar`) |
+| `did-avatar` | D-ID video avatar, which answers with D-ID's own model and voice and never speaks the agent's words (implies `video-avatar`) |
+| `heygen-avatar` | HeyGen's streaming avatar. HeyGen has retired its API, so the provider refuses every session; its successor, LiveAvatar, is not implemented (implies `video-avatar`, `livekit`) |
 | `scripted` | `ScriptedRealtimeModel`: a provider-free model that answers from a script, for tests of the runners, the integration layer and voice surfaces |
 | `full` | `openai`, `gemini`, `vertex-live`, and `livekit` |
 | `full-webrtc` | `full` and `openai-webrtc` |

@@ -3022,11 +3022,9 @@ impl ToolExecutor<'_> {
                 // call runs alone, in the model's order, so it starts only after every call
                 // listed before it has finished.
                 let is_concurrent = |call: &PendingToolCall| {
-                    self.tool_map.get(&call.name).is_some_and(|tool| {
-                        tool.is_read_only()
-                            && tool.is_concurrency_safe()
-                            && tool.batch_group().is_none()
-                    })
+                    self.tool_map
+                        .get(&call.name)
+                        .is_some_and(|tool| adk_core::tool_may_overlap(tool.as_ref()))
                 };
                 let mut all_results = Vec::with_capacity(fc_parts.len());
                 let mut calls = fc_parts.into_iter().peekable();

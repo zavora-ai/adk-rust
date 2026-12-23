@@ -75,7 +75,7 @@ pub struct RenderingConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AvatarProviderKind {
-    /// HeyGen LiveAvatar (uses LiveKit for WebRTC transport).
+    /// HeyGen's streaming avatar, whose API HeyGen has retired.
     HeyGen,
     /// D-ID Realtime Agents (uses native WebRTC SDP/ICE).
     DId,
