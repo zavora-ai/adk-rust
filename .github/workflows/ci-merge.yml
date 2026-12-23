@@ -93,6 +93,14 @@ jobs:
       timeout-minutes: 40
       run: cargo run --locked --manifest-path examples/harness_kernel/Cargo.toml
 
+    # No other job runs this test under Seatbelt: the pull request tier's Linux runners skip it.
+    - name: A sandboxed shell cannot reach the kernel's socket
+      env:
+        ADK_SANDBOX_REQUIRE_ENFORCER: "1"
+      run: >-
+        cargo test -p adk-cli --features scripted-model --test hire_a_helper
+        a_sandboxed_shell_cannot_reach_the_kernel_socket
+
   # ── Doc examples: documented snippets match the workspace ───────
   # Cargo snippets, feature names and package/example references in README.md and
   # docs/official_docs/ against `cargo metadata`; nothing is compiled.

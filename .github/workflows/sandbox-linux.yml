@@ -22,6 +22,7 @@ on:
       - 'adk-kernel/tests/driver_sandbox_tests.rs'
       - 'adk-managed/src/builtin.rs'
       - 'adk-managed/tests/tool_governance_tests.rs'
+      - 'adk-cli/tests/hire_a_helper.rs'
       - '.github/workflows/sandbox-linux.yml'
       - '.github/actions/setup-rust/**'
       - '.github/actions/apt-install/**'
@@ -95,3 +96,8 @@ jobs:
 
     - name: Built-in tool confinement tests (adk-managed)
       run: cargo nextest run -p adk-managed --test tool_governance_tests --no-fail-fast
+
+    - name: A sandboxed shell cannot reach the kernel's socket (adk-cli)
+      run: >-
+        cargo nextest run -p adk-cli --features scripted-model --test hire_a_helper
+        -E 'test(=a_sandboxed_shell_cannot_reach_the_kernel_socket)'
