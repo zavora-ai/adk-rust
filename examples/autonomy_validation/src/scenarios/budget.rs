@@ -105,8 +105,8 @@ async fn session(app: &str, session_id: &str) -> anyhow::Result<Arc<InMemorySess
 
 // ─── team_budget_cap ────────────────────────────────────────────────────────
 
-/// The run's cost cap, in micro-USD: a few calls on the cheapest models.
-const COST_CAP_MICRO_USD: u64 = 400;
+/// The run's cost cap, in micro-USD: above a first answer that asks for all 20 facts at once.
+const COST_CAP_MICRO_USD: u64 = 1_500;
 
 pub async fn team_budget_cap(cfg: &Config, provider: Provider) -> Verdict {
     match team_budget(cfg, provider).await {
