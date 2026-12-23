@@ -203,9 +203,10 @@ ADK-Rust is a Cargo workspace of publishable crates organized by responsibility.
 ### Excluded from Workspace
 
 ```
-adk-studio/        Studio 3: designs, checks and runs agents over two project files,
-                   in development against ADK-Rust 3.0 (docs/official_docs/studio/studio.md).
-                   1.x is at the v1.0.1 tag. Repo: https://github.com/zavora-ai/adk-studio
+adk-studio/        Studio 3: designs, checks and runs agents over two project files.
+                   Published on crates.io; 3.1 runs on ADK-Rust 3.1
+                   (docs/official_docs/studio/studio.md). 1.x is at the v1.0.1 tag.
+                   Repo: https://github.com/zavora-ai/adk-studio
 adk-ui/            Extension catalogs for adk-surface's `genui` (3.x); 2.x is for
                    ADK-Rust 2 only (docs/official_docs/surfaces/genui.md).
                    Repo: https://github.com/zavora-ai/adk-ui

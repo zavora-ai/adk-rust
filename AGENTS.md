@@ -316,9 +316,10 @@ adk-acp/           Agent Client Protocol: ACP agents as tools, and ADK agents se
 ### Excluded from workspace
 
 ```
-adk-studio/      Studio 3: designs, checks and runs agents over two project files, in
-                 development against ADK-Rust 3.0 (docs/official_docs/studio/studio.md).
-                 1.x is at the v1.0.1 tag. Repo: https://github.com/zavora-ai/adk-studio
+adk-studio/      Studio 3: designs, checks and runs agents over two project files.
+                 Published on crates.io; 3.1 runs on ADK-Rust 3.1
+                 (docs/official_docs/studio/studio.md). 1.x is at the v1.0.1 tag.
+                 Repo: https://github.com/zavora-ai/adk-studio
 
 adk-ui/          Extension catalogs for genui (spec 3.3 decision 11, amended): charts,
                  metrics, pages and scenes on `Catalog::extend`. It owns no render tool,
