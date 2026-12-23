@@ -308,6 +308,7 @@ that stream is dropped — including when it is dropped without ever being polle
 |--------|-------|
 | `interrupt(session_id)` | Cancels **every** in-flight run for that session ID, across apps and users |
 | `interrupt_identity(app_name, user_id, session_id)` | Cancels runs for one exact identity |
+| `RunnerInvocation::interrupt_token()` | Cancels one run, when a session can have two in flight; `start_with_config` returns the invocation |
 | `steer(identity, content)` | Sends a message to the most recently started run of one exact identity; see [Steering a Running Agent](#steering-a-running-agent) |
 | `active_runs()` | The identity of every in-flight run; a repeated identity means concurrent runs |
 | `active_session_ids()` | Deduplicated session IDs of in-flight runs |

@@ -1697,6 +1697,9 @@ impl DurableWorker {
         )
         .await?;
 
+        // This attempt's alone: the session can already have the attempt that replaced it, which
+        // an interrupt of the session would end as if the agent had answered nothing.
+        let interrupt = invocation.interrupt_token();
         let mut events = invocation.into_events();
         let mut text = String::new();
         let mut interrupted = false;
@@ -1707,7 +1710,7 @@ impl DurableWorker {
                 next = events.next() => next,
                 () = cancel.cancelled(), if !interrupted => {
                     interrupted = true;
-                    runner.interrupt_identity(runner.app_name(), user_id, &session_id);
+                    interrupt.cancel();
                     continue;
                 }
                 () = lease.stopped.cancelled(), if !interrupted => {
@@ -1717,7 +1720,7 @@ impl DurableWorker {
                         frozen = lease.frozen.load(Ordering::SeqCst),
                         "stopping the run at its model-call boundary"
                     );
-                    runner.interrupt_identity(runner.app_name(), user_id, &session_id);
+                    interrupt.cancel();
                     continue;
                 }
             };
