@@ -1,1 +1,0 @@
-- **`cargo adk --version`** (`cargo-adk`) prints the installed version.

@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [3.1.0] - 2026-12-21
+## [3.1.0] - 2026-12-23
 
 ### Highlights
 
@@ -19,9 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Receipts and budgets.** Every metered model call leaves a `Receipt` with the model and
   tier the provider served, its usage and its cost from a rate card that prices every
-  current-generation model. `BudgetLedger` holds a call's worst case before it runs, across
-  a tree of budgets and across processes, and `TurnJournal` keeps a resumed run from paying
-  for a model turn twice.
+  current-generation model. A run budget covers the whole run, across approvals and restarts.
+  For code that makes its own model calls, `BudgetLedger` holds a call's worst case before it
+  runs, across a tree of budgets and across processes, and `DecisionTurn::with_journal` keeps a
+  repeated turn from being paid for twice; agent runs use neither.
 
 - **One set of request options.** `RequestOptions` carries effort, tool choice, service
   tier, cache policy, end-user identity and compaction in a provider-neutral form that the
@@ -35,6 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Governance.** Effect classes, standing grants and pause per task, resource lanes,
   tool-declared confirmation, post-condition checks and final policy stops extend the governed
   tool path; OpenAI's client-executed shell, patch and computer calls run through it.
+
+- **Limits and trust that hold unattended.** A durable run keeps one budget across approvals,
+  freezes and crashes, a daily cap also parks running work, and `goal` and `up` stop an agent
+  that repeats itself. A payment whose outcome is unknown is not made again. A workspace trust
+  decision covers the files its servers and hooks run, and secret files stay unreadable to
+  sandboxed commands. [Upgrading from
+  3.0](docs/official_docs/whats-new-3.1.md#upgrading-from-30) says what to do first.
 
 - **Current-generation defaults.** `gemini-helium` is the Gemini default and `gemini-live-1`
   the Gemini Live default; the catalog adds GPT-6.3 and 6.2, Mistral 5 and Muse Ember 1.1,
@@ -72,6 +80,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`JwksCache` refreshes when its interval passes** (`adk-auth`, `sso` feature): a cached key
   was served forever, so a key its issuer withdrew kept passing. A new key is now fetched
   after 30 seconds instead of half the interval, and an issuer outage keeps the cached keys.
+
+- **Output guardrails screen the model's thinking** (`adk-guardrail`, `adk-agent`):
+  `PiiRedactor`, `ContentFilter`, `ModelArmor` and every other output guardrail saw only the
+  text of a turn, so personal data or a blocked keyword in the model's reasoning reached the
+  client and the session. Thinking is now screened in final answers and in turns that call
+  tools, streamed or not, through the new `Guardrail::validate_thinking`, which defaults to
+  `validate_preamble`. Rewritten thinking loses its provider signature, so no provider is sent a
+  signed block that was edited; refused thinking is withheld and recorded as a warning. The
+  copies in `provider_metadata` and in provider-native reasoning items are cleaned the same way.
+
+- **Setting up a passkey needs the person.** A passkey answers "Confirm it's you", so setting one
+  up now needs more than the credential the home is opened with
+  ([guide](docs/official_docs/surfaces/phone.md#setting-up-a-passkey)):
+
+- `adk-kernel`: `PairingCode`, `DeviceRecord`, `IssueCode` and `IssuedCode` carry `presence`,
+  whether the person was there when the code was issued, and the `pairing.issue` record names it.
+  `DeviceKind::Computer`, `Pairing::confirm_code`, `Pairing::check_computer_code` and
+  `Pairing::use_computer_code` are new, and so is `DeviceStore::put_attachment_if_present`, which
+  a store of your own that keeps attachments should implement as one atomic write.
+
+- **Preloaded memories are data, not instructions** (`adk-tool`): `PreloadMemoryTool`'s
+  before-model callback added stored text to the system instruction, unmarked, so a sentence a
+  user or an ingested document planted in one session directed the agent in the next. It now adds
+  the memories to the user's message, in an `<untrusted-content source="memory">` block a stored
+  text cannot close. `format_memory_results_as_text` returns that block.
+
+- **Sandboxed commands cannot read the workspace's secret files** (`adk-harness`,
+  `adk-devtools`, `adk-cli`): Seatbelt refuses reads of what `read_file` refuses (`.env`,
+  `*.pem`, `*.key` and the other excluded patterns), and bubblewrap and the harness's containers
+  cover those that exist, at any depth. A directory the harness cannot search is covered whole,
+  and no command runs while the workspace root cannot be searched. A command's result names in
+  `sandbox.note` the directories kept from it whole. Commands on the host and
+  under the Windows restricted token can still read them. A build that needs one names it in
+  `sandbox_reads` of the user config or with `Workspace::allow_bash_reads`.
+
+- **`bash` output is redacted** (`adk-devtools`, `adk-harness`): values that look like secrets
+  become `[redacted: secret-pattern]` before the model, the progress events, the kept output or
+  the session store receive them; references, also several joined or followed by a query, calls,
+  paths and placeholders stay as they are, and a symbol in a password does not make it pass for
+  one of them. In JSON a password, secret or key counts when it holds a letter and a digit.
+  `Workspace::redact_bash_output(false)` turns it off, and `redact_command_output` is public.
+
+- **`grep` skips files with more than one hard link** (`adk-devtools`), as `read_file` refuses
+  them, and reports how many as `skipped_hard_linked`. Excluded names also match the letters a
+  case-insensitive volume folds to ASCII.
+
+- **Untrusted content cannot close its block with `</UNTRUSTED-CONTENT>`** (`adk-core`,
+  `adk-harness`, `adk-cli`): only the lowercase closing tag was escaped, in `untrusted_block` and
+  in the hook-note, memory, memory-facts and project-instructions blocks. Every case and spacing is
+  now escaped, by the new `adk_core::escape_closing_tag`.
+
+- **What a workspace starts is part of trusting it** (`adk-harness`, `adk-cli`): a trust
+  decision covers the content of `.mcp.json` and of the workspace files its servers and the
+  workspace's hooks run, however the command names them: through a start directory, a shell
+  script, a Python module, a package directory, or a server's `npx` package that the workspace
+  holds a copy of, with or without a version. For an `npx` server it also covers `.npmrc`. Any
+  change needs a new decision before a server or hook starts, also while the harness runs. The
+  prompt lists each command, names the servers for which no workspace file is known for certain
+  to be the program, and says that the files a program loads in turn are not checked. An agent
+  cannot write these files without an approval that no rule waives, nor can a sandboxed command,
+  except for copies of packages and other build output; the same holds for the files of lefthook,
+  husky, pre-commit, mise, npm, yarn and rustup, and for `.codex`, `.cursor`, `.gemini` and
+  `.kiro`. A workspace trusted by 3.0 is asked about once more when it has a `.mcp.json` or hooks
+  that run its own scripts. Under bubblewrap and in a container, `auto_allow_sandboxed` also needs a
+  `.mcp.json` to exist; an empty file is enough.
+
+- **An instruction file that is a link loads only from the repository** (`adk-harness`,
+  `adk-cli`): an `AGENTS.md` that links to a file outside the git root, or to an excluded one such
+  as `.env`, is left out with a warning, and the trust prompt shows the target of any other link.
 
 ### Added
 
@@ -598,7 +675,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Runner::deliver_tool_result` delivers the late result on the original `call_id`: it claims the
   session in one step (`SessionActivity::try_enter`), so of two concurrent deliveries exactly one
   goes on and none starts while a turn runs (`DELIVER_SESSION_BUSY_CODE`); the issuing agent's
-  `Agent::screen_late_tool_result` (`LlmAgent`'s tool guardrails) screens the result; the agent
+  `Agent::screen_late_tool_result` screens the result (`LlmAgent` applies its tool guardrails;
+  the default refuses it); the agent
   that made the call runs on it (`DELIVER_NO_AGENT_CODE` when it is gone); and the result takes
   the pending answer's place in every later turn. Other models receive the tool, its pending
   answer while it runs, and the result afterwards.
@@ -917,6 +995,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on the run, each such call adds a `tool_intent` record with the declared and effective
   classes.
 
+- **`cargo adk --version`** (`cargo-adk`) prints the installed version.
+
+- **Goals and kernel runs take spending limits** (`adk-cli`, `adk-harness`): `adk-rust goal
+  --max-cost USD --max-calls N` and `GoalSpec::with_budget` give a goal one total over its
+  iterations, tools, grading rounds and every `--resume`; a goal that reaches it is `exhausted`
+  and continues with a higher limit. `adk-rust up` takes the same flags for each run it starts.
+
+- **`adk-rust goal --home DIR`** (`adk-cli`): queues the goal on the kernel at that home, and
+  needs no provider when a kernel answers.
+
+- **Late tool results are screened wherever the calling agent runs** (`adk-core`, `adk-agent`,
+  `adk-harness`, `adk-graph`): team members, harness coordinators and members, and governed
+  roots apply their agent's tool guardrails to a result `Runner::deliver_tool_result` delivers.
+  `Agent::screen_late_tool_result` returns `Result<Value>`, and its default refuses the result
+  with `agent.deliver_tool_result.not_screened` (`LATE_RESULT_NOT_SCREENED_CODE`), so an agent
+  that wraps another delegates it.
+
+- **`adk_core::tool_may_overlap`** (`adk-core`): states whether a tool's calls may run beside
+  others — read-only, concurrency-safe and in no batch — for code that dispatches tools itself.
+  `LlmAgent` and the realtime runners share it.
+
 ### Changed
 
 - **`AnthropicConfig::api_version` reaches the `anthropic-version` header** (`adk-model`):
@@ -1139,6 +1238,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PricingCatalog::receipt_cost_micro_usd`. `PricingCatalog::max_cost_micro_usd` no longer
   bounds a request for the `priority` or `ultrafast` tier at the standard rate on a model
   without a rate card, so a cost cap refuses it.
+
+- **The deprecated `adk_ui` protocol is served until 4.0** (`adk-server`): its announced sunset
+  of 2026-12-31 is withdrawn, because a client that names no UI protocol gets `adk_ui` and
+  removing it breaks that client. `GET /api/ui/capabilities` drops `sunsetTargetOn` for it and its
+  `note`, like the server's log line, says what to name instead: `ag_ui`, `a2ui` or `mcp_apps`.
+
+- **Input digests carry a version** (`adk-core`): `Receipt::digest_request`,
+  `Receipt::digest_json`, `DecisionRequest::input_digest` and the threshold fingerprints
+  return `v1:sha256:<hex>` (`Receipt::DIGEST_PREFIX`) over a documented canonical form that is
+  the same in every process and on every platform, whatever the key order or number formatting
+  of the request's JSON.
+
+- **The HeyGen avatar says that its API is gone** (`adk-realtime`): HeyGen retired Interactive
+  Avatar on 31 March 2026, so `HeyGenProvider` could no longer open a session. `start_session` now
+  returns an error that says so and names LiveAvatar, the successor, which has its own API keys
+  and session flow and is not implemented here. An agent configured with it goes on with audio
+  alone, as before.
+
+- **Tools no longer hold back a voice session** (`adk-realtime`): `RealtimeAgent` runs its
+  tools beside the event stream, and `IntegratedRealtimeRunner` does so by default, as
+  `RealtimeRunner` already did, so audio, transcripts and interruptions are handled while a
+  tool runs. `IntegratedRealtimeRunner::next_event` returns a `FunctionCallDone` before its
+  tool has finished; `concurrent_tool_dispatch(false)` restores inline dispatch. Tools that are
+  read-only, concurrency-safe and in no batch run beside each other, as on `LlmAgent`; any other
+  runs alone, in the order the model made the calls. `RealtimeAgentBuilder::max_concurrent_tools`
+  bounds the agent's calls (4 by default), and `RunnerConfig::max_concurrent_tools` now bounds
+  the integrated runner's too.
+
+- **The compaction token estimate costs less per model call** (`adk-core`): JSON lengths are
+  added up without serializing the arguments and results, with the same totals.
+
+- **No withdrawn dependency versions in the lockfiles**: `serde`, `serde_core` and
+  `serde_derive` 1.0.230, `pin-project-lite` 0.2.19, `owned_ttf_parser` 0.25.3 (with `ab_glyph` 0.2.33) and `libsais-rs`
+  0.2.4 replace versions withdrawn from crates.io, and `cargo deny check advisories` fails on a
+  withdrawn version.
 
 ### Fixed
 
@@ -1509,11 +1643,439 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checkpoint per record took four times as long each time it doubled. One pass over the
   records now yields every checkpoint's root. The checks and their results are unchanged.
 
-### Contributors
+- **A streamed Anthropic turn takes events of up to 8 MiB** (`adk-anthropic`, `adk-model`): one
+  event over 64 KiB ended the turn, so web fetch, web search and code execution failed when
+  their result, which arrives whole in one event, was long. The bound is
+  `Anthropic::with_max_stream_event_bytes` and `AnthropicClient::with_max_stream_event_bytes`,
+  and it covers everything a stream holds. Reading an event takes time in proportion to its
+  length: the reader searched its buffer from the start for every chunk and moved the rest of
+  it after every event.
 
-Thank you to [@mengjunwei](https://github.com/mengjunwei), [@juusirantala](https://github.com/juusirantala),
-[@mikefaille](https://github.com/mikefaille), [@Suresh-cqu](https://github.com/Suresh-cqu), and
-[@jkmaina](https://github.com/jkmaina) for their contributions to v3.1.0.
+- **`adk-audio`: a voice agent pipeline runs its agent.** `build_voice_agent` and `ivr_pipeline`
+  spoke the caller's own words back and never called the agent. Each thing the caller says is now
+  one run of the agent through a `Runner`, in one session for the life of the pipeline, and the
+  agent's answer is spoken sentence by sentence; when a run fails, no further sentence is
+  spoken. `AudioPipelineBuilder::runner(runner, user_id, session_id)` uses a `Runner` and a
+  session of your own instead.
+
+- `adk-core`, `adk-server`: a durable run that holds a call again, while the approval request
+  of an earlier run is still open, resumes when the request is decided before the run has
+  parked. The wake used to go to the earlier run only, and the later one stayed parked.
+
+- `adk-server`: a durable run cancelled just before it parks on a held call is cancelled. It
+  used to park, and made the call once it was approved.
+
+- **Bedrock failures fall back and retry** (`adk-model`): `BedrockClient` reported every AWS
+  failure as an internal error, so throttling and outages were not retried and `FallbackLlm`
+  stopped at the first model. Each AWS exception now has its category (throttling is
+  `RateLimited`, service and model failures `Unavailable`, `ModelTimeoutException` `Timeout`,
+  bad input, access and missing models their own), with the upstream status and retry delay. A
+  stream that ends without a stop reason fails with `model.bedrock.incomplete_stream` instead of
+  passing for a finished answer.
+
+- **Bedrock streams turns that declare tools** (`adk-model`): a request with tools waited for the
+  whole reply even when the run asked to stream. Streaming needs the
+  `bedrock:InvokeModelWithResponseStream` permission. A role that allows only
+  `bedrock:InvokeModel`, or a model that refuses tools in a streamed request, is called without
+  streaming from then on.
+
+- **`BedrockClient::with_retry_config` is honoured** (`adk-model`): the setting was stored and
+  never read, and the AWS SDK's three attempts applied whatever it said.
+
+- **`cargo adk bench` measures the same overhead for every framework** (`adk-bench`, `cargo-adk`):
+  the LangGraph and Gemini SDK harnesses time each model call and leave it out, and call the model
+  `--model` names; the time a streamed response takes to arrive counts as model time for ADK-Rust
+  too. The June 2026 comparison in the README, whose LangGraph overhead included the model's
+  response time, is withdrawn.
+
+- **A blackboard team waits for an approval** (`adk-agent`): when a speaker's call is held for
+  confirmation, no other speaker runs, and the run that carries the decision resumes at that
+  round and speaker. The other speakers and rounds ran while the call waited, and the held call
+  could not resume.
+
+- **`cargo adk new` refuses a name cargo would refuse** (`cargo-adk`): a name that is not a valid
+  package name, such as `1agent` or `fn`, fails before any file is written, and an unknown
+  `--provider` is reported as one, with the supported providers.
+
+- **A changed graph no longer skips a waiting node** (`adk-graph`): resuming a thread whose
+  pending node or waiting join was renamed or removed fails with
+  `GraphError::PendingNodesNotFound` (`graph.node_not_found`) in every execution mode. It
+  reported success without running the node. Nothing is stored, so a graph with the node still
+  resumes the thread. A waiting join that the changed graph reaches by one edge runs once
+  instead of twice.
+
+- **`adk-rust --help` describes its flags without internal document references** (`adk-cli`): the
+  harness, AWP, site and website flags no longer cite specification sections.
+
+- **Failing history summaries back off** (`adk-runner`): the wait before another in-run
+  compaction doubles after each summary that fails or does not shrink the history, up to eight
+  times `overlap_event_count` entries, instead of staying at that count. Background compaction
+  waits too: it wrote a summary at every model call once a request was past the threshold, and
+  started another as soon as one had failed.
+
+- **A cron sleeper no longer misses an occurrence that comes due before it sleeps**
+  (`adk-kernel`): a process that `adk-rust wake --cron` or `ProcessTable::spawn` started just
+  before its time, or that the kernel re-armed just before the next one, slept through it until
+  the occurrence after. The same happened while every worker was busy and the process was still
+  queued. The tick now wakes it once, on every store.
+
+- **A daily cap stops work that is already running** (`adk-kernel`): a background process whose
+  partition reaches its daily spend, unit or proactive cap, or its agent's daily limit, parks at
+  its next model call and continues when the budget replenishes; one that waits for a person's
+  approval continues on the decision. Only new processes were held. Admission also counts the
+  cost a run or a goal declares, once: work that has started goes on
+  after an approval, a freeze or a restart while the cap is not used up. An agenda item's cost
+  cap was counted again each time.
+
+- **Agents that share a SQLite file with their session no longer fail with `database is locked`**
+  (`adk-session`, `adk-memory`, `adk-harness`, `adk-kernel`): a `ParallelAgent`, a plan whose steps run side by
+  side, and any other stream that merges agents stop polling the agents while the runner saves an
+  event. An agent that was inside a store's transaction kept the write lock, and the run failed
+  after the 30-second busy timeout. Session writes, spend and budget ledgers, approvals, the signed
+  audit log, run enqueues, SQLite memory, the knowledge graph, harness facts and the kernel's
+  signals now finish such a transaction on their own. On PostgreSQL the same writes in `adk-session` no longer keep a row or
+  an advisory lock while nobody polls them. 3.0.0 has the fault.
+
+- **More agents side by side than the pool has connections no longer fail with `pool timed out
+  while waiting for an open connection`** (`adk-session`, `adk-memory`, `adk-harness`): an agent
+  that was not polled while it had a connection, or was next in line for one, kept the runner's
+  save out of the pool. The SQLite and PostgreSQL stores of these crates now finish each operation
+  of a run on a task of its own, single statements and reads included, so a small pool makes such a
+  run slower instead of failing it. Most of the kernel's stores and the graph checkpointers still
+  need more connections than agents. 3.0.0 has the fault. The tasks of this fix and the one above
+  add 0.05 to 0.25 ms to a model call that has a spend ledger.
+
+- **A cancelled run finishes what it was writing and leaves no spend reservation behind**
+  (`adk-core`, `adk-session`): a budget or spend settlement, a tool's outcome in the action ledger
+  or an approval decision whose caller is dropped is still recorded, and a spend reservation whose
+  caller is dropped is released instead of counting until it expires.
+
+- **A cancelled run no longer blocks the signed audit log** (`adk-auth`): an audit append whose
+  caller was dropped could be written after the next append had read the log's position. The log
+  then refused every record with `audit_log.seq_conflict` until the process restarted, and with
+  `AuditFailureMode::Block` every governed call with it. The next append now tries again. 3.0.0 has
+  the fault. A record whose caller is dropped is lost when the next append is written first; the
+  action it announced does not go ahead.
+
+- **A steering message is no longer saved and also returned to its sender** (`adk-runner`) when its
+  run is dropped while the message is being saved. It is reported as delivered.
+
+- **A drawn form shows and sends the values of the version on screen** (`adk-surface`): in the
+  canvas and its own window a form kept its old values after `patch_surface`, and a drawing shown
+  after another took the first one's values, so Send could submit values the page no longer
+  matched. Unsent text now stays with its own form, in its own session, across versions, tabs and
+  sections; where the agent changed a field the person had edited, or what it asks, the form says
+  what they had and puts it back on request. Text a form can no longer take is shown in full, and
+  a deleted drawing takes its text with it. `@zavora-ai/adk-surface-react` exports `FormDrafts`,
+  `DrawnView` takes `draftKey` and `removedAt`, and an `AppFrame` given another app never shows the
+  last one's frame under its name.
+
+- **A durable run has one budget** (`adk-server`, `adk-runner`, `adk-core`, `adk-harness`): a run's
+  model-call, token, cost, tool-call, unit and wall-time limits continue across approvals,
+  freezes, wakes and crashes. Each of these started the budget again, so a run held to three
+  model calls made one more for every approval. The runner records a `RunSpend` on each event of
+  a durable run and the worker resumes from it with `BudgetTracker::resume_spend`. Wall time
+  counts the time a run executes, not the time it is parked. A `HarnessAgent` built with a budget
+  is held to it on a plain `DurableWorker`, and under a caller's tracker that has no budget.
+  Stop 3.0 workers before starting 3.1 ones over the same store: a 3.0 worker records no spend,
+  so an attempt it runs is not counted. A `TeamBudget` still limits one attempt.
+
+- **Long documents embed in several requests** (`adk-rag`, `adk-gemini`): every chunk of a
+  document went into one embeddings request, so one of more than 100 chunks failed on Gemini and
+  one of more than 2,048 chunks, or 300,000 tokens, failed on OpenAI. Each provider now splits a
+  batch by its API's limits and returns the vectors in order.
+
+- **Batches of embeddings work on Vertex AI** (`adk-gemini`, `adk-rag`): `batch_embed_contents`
+  answered that Vertex does not support it, so `RagPipeline::ingest` failed there. The Vertex
+  backend sends one request per content, which is what the Gemini embedding models take.
+
+- **`cargo adk bench --external-config` sends the workload it measured** (`cargo-adk`): with
+  `--workload <file>`, external frameworks received the path of a file that did not exist. They
+  receive the file's workload with the measured model, and are skipped with a warning when no
+  workload can be sent.
+
+- **`adk-rust goal` and `up` stop an agent that repeats itself** (`adk-cli`): when it
+  makes the same call, or the same sequence of up to four calls, 5 times in a row with the same
+  results, or `--loop-limit N` times. A poll that returns something new, or only a longer elapsed
+  time, does not count, also in a harness built with `loop_guard`. A failure that prints another
+  duration or log file time does.
+
+- **Stalled goals are recognised by what their checks find** (`adk-harness`): a repeated failure
+  that prints a new duration, time or process id parks the goal, and a rubric goal answered in
+  text no longer does.
+
+- **A goal's grader reads the output of its `--until` command** (`adk-harness`), and a reply that
+  leaves verdicts out no longer uses up a grading round.
+
+- **`adk-rust ps` shows a goal that used up its iterations or budget as `exhausted`** (`adk-cli`,
+  `adk-kernel`, `adk-harness`), also as `goal.outcome` in the process view. It showed `completed`.
+
+- **`goal --resume` keeps the goal's own iteration cap** (`adk-cli`) when `--max-iters` is not
+  given. It was set back to 8.
+
+- **Every kernel command reads `[kernel] home`** (`adk-cli`): `ps`, `attach`, `kill`, `goal` and
+  the others looked for the kernel only in the default home unless `--home` was given.
+
+- **Gemini Interactions sends tool results in the default stateful mode** (`adk-model`): a
+  request that continued an interaction carried only the last turn, so the model never saw the
+  results of parallel calls or anything else added since its own turn. It now carries
+  everything the server does not hold, and the full transcript when the history was rewritten.
+  An expired `previous_interaction_id` falls back to the transcript in streaming mode too, and
+  signed `thought` steps are replayed.
+
+- **Gemini Interactions never runs a tool with arguments the model did not send**
+  (`adk-model`): a streamed call whose arguments were cut off or were not a JSON object ran with
+  `{}`. The call is now marked with `adk_core::invalid_tool_arguments`, as on every other
+  provider, so the agent answers it with an error and the model can send it again.
+
+- **Budget and spend checks read a range, not the table** (`adk-session`): the SQLite and
+  PostgreSQL budget ledgers sum a node's subtree, and the spend ledgers the current window and
+  the live holds, from covering indexes `migrate` adds. A spend database from 3.0 gains its two
+  indexes at the next `migrate`, keeps its schema version, and can still be opened by 3.0. On
+  PostgreSQL, `migrate` warns about one left invalid by an interrupted `CREATE INDEX CONCURRENTLY`.
+
+- **Keyword memory finds the answer to an ordinary question** (`adk-memory`): on SQLite and
+  PostgreSQL an entry had to contain every word of the query, so "What does my dog eat?" found
+  nothing about the dog. Every keyword backend now matches any significant word, leaving out
+  English function words, and ranks by the share of them an entry contains, then by age;
+  `min_score` applies to that share on SQLite and PostgreSQL too. Existing databases need no
+  migration. Deleting by query still requires every word. MongoDB and Neo4j receive words only,
+  so punctuation in a question is no longer read as search syntax or refused.
+
+- **A search conformance check for memory backends** (`adk-memory`):
+  `conformance::ordinary_questions_find_their_answers` and
+  `keyword_scores_are_shares_of_the_question`, which every built-in backend's tests call.
+
+- **Budgeted runs no longer hash their history at every call** (`adk-core`): a model call's
+  input digest is computed only when the scope has a `ReceiptSink` or a `DecisionTurn` reads
+  the receipt, and is streamed into SHA-256 without a copy of the request. A call metered for a
+  budget or spend ledger alone attaches a receipt without `inputDigest`.
+
+- **Provider detection says what is missing** (`adk-rust`): `run` and `provider_from_env` name the
+  feature to enable when the key of a provider left out of the build is set, and read
+  `GEMINI_API_KEY` as `GeminiModel::from_env` does; an empty variable counts as unset.
+
+- **`adk_rust::run` honours the Vertex AI flags** (`adk-rust`): with `gemini-vertex`,
+  `GOOGLE_GENAI_USE_ENTERPRISE` or `GOOGLE_GENAI_USE_VERTEXAI` selects Vertex AI before any API key,
+  as `provider_from_env` does and the quickstart says.
+
+- **An interrupted reply is cut to what the user heard** (`adk-realtime`): the model took a whole
+  reply as said, although the user had spoken over most of it. On an interruption the runners now
+  tell OpenAI over a WebSocket how much was heard (`conversation.item.truncate`), and
+  `interrupt()` over WebRTC or a SIP call also clears the speech OpenAI still has to play
+  (`output_audio_buffer.clear`). The position is estimated from when the audio arrived;
+  `RealtimeRunner::report_playback(item_id, played)` corrects it from your player.
+  `RealtimeSession::truncate_audio` is the provider's side, and does nothing by default.
+
+- **`RealtimeAgent` stores each spoken reply once** (`adk-realtime`): every audio chunk was saved
+  in the session, and the whole reply again after them. Chunks are now partial events, which
+  reach the client and are not stored. A Gemini Live reply, which was never stored whole, is
+  stored when its response ends.
+
+- **The docs say what decides an interruption** (`adk-realtime`): `InterruptionDetection` was
+  described as working, but no session reads it. Turn detection decides whether the user's speech
+  interrupts the model, and `VadConfig::with_interrupt(false)` turns that off on OpenAI.
+
+- **`LiveKitEventHandler` forwards `on_disconnect`** (`adk-realtime`): the handler it wraps was
+  never told that the session had ended.
+
+- **One response after parallel tool results** (`adk-realtime`): `RealtimeAgent` requested a
+  response per tool, which OpenAI refuses while one is active and which ended the session. All
+  three runners now send every result under its call ID and request one response once all are
+  in. No request is made while a response is active or the caller is speaking, and one the
+  provider refuses is repeated after the active response. A tool that is running when the
+  session ends finishes and is recorded, and `RealtimeRunner::run` reports the disconnect
+  instead of the failed send. That wait is bounded by the tool timeout, so a call nobody
+  approves does not keep a session open. A call the provider delivers again while its tool
+  runs waits for that run, so the action ledger answers it instead of reporting an unknown
+  outcome.
+
+- **A failing tool or run leaves no call unanswered** (`adk-realtime`): a tool that panics is
+  answered with an error on every runner, and the session goes on. `RealtimeAgent` and
+  `RealtimeRunner::run` report a provider error, a guardrail block, a spend refusal or a handler
+  error only once the running tools have finished and are recorded, and start no call that was
+  still waiting. With session recovery, a result that arrives while the session reconnects is
+  delivered to the session that takes over.
+
+- **Tools on the realtime runners take their resource lane** (`adk-realtime`):
+  `Tool::resource_lane` was read by `LlmAgent` alone.
+
+- **OpenAI Realtime sessions send what you configure** (`adk-realtime`): `without_vad()` left the
+  server's voice detection on and is now sent as `turn_detection: null`; `interrupt_response:
+  false` was sent as `true`; and `input_audio_format` and `output_audio_format` were always sent
+  as PCM16 at 24 kHz, G.711 included. The WebRTC transport, which carries Opus, refuses G.711.
+  `ClientEvent::ResponseCreate` sends its configuration as `response`, where it is read, instead
+  of `config`. The session's configuration, instructions included, is no longer logged.
+
+- **Gemini Live is told the rate of the audio it gets** (`adk-realtime`): `send_audio` declared
+  16 kHz whatever the `AudioChunk`'s format said, so 24 kHz speech was heard slowed down. It now
+  declares the chunk's own rate, and refuses audio that is not mono PCM16.
+
+- **`update_session` keeps the event stream** (`adk-realtime`): on a provider that takes a new
+  connection for new settings (Gemini Live), `RealtimeRunner::run` ended while the session was
+  being swapped and left the new one unread. `run` and `next_event` now wait for the swap and
+  go on with the new session. A failed reconnection is attempted three times before the stream
+  ends as a disconnect, a swap waits for the running tools, whose results belong to the old
+  session, and `close` during a swap closes the new session too. `next_event` also runs a
+  queued update and keeps Gemini's resumption handle, which only `run` did.
+
+- **An OpenAI WebRTC session ends when its connection does** (`adk-realtime`): `next_event`
+  waited forever after the peer dropped, the data channel closed, or `close` was called. It now
+  delivers what had arrived and returns `None`. A connection that ICE reports as disconnected
+  has ten seconds to recover before the session ends with a connection error.
+
+- **Rubric graders answer every criterion** (`adk-eval`): the reply schema has one required key per
+  criterion, and an incomplete reply is asked for once more instead of failing the criteria it left
+  out. On `claude-haiku-5-5`, 16 of 18 grades of three criteria lacked a verdict before; none does
+  now.
+
+- **A run on a session that was never created says how to create it** (`adk-runner`): the
+  `session.not_found` error a `Runner` yields names `SessionService::create` and the identifiers
+  it needs.
+
+- **Loaded skills stay active together** (`adk-skill`, `adk-agent`): loading a skill keeps the
+  tools of the skills loaded before it, in one response or in several. One more than
+  `SkillToolsetConfig::max_active_skills` deactivates the oldest, which the result names. A loaded
+  skill's tools and resources are available to an agent that a sequential, parallel or loop agent,
+  a team or a blackboard runs, and belong to that agent alone.
+
+- **Tool contexts expose session state** (`adk-core`, `adk-agent`, `adk-tool`, `adk-graph`,
+  `adk-realtime`): `ReadonlyContext::state` answers inside a tool call, a callback, a workflow, a
+  team, a graph node and an agent called as a tool. `ReadonlyContext::acting_agent_name` names
+  the agent that runs now, which `agent_name` does not inside a workflow.
+
+- **What a process spends is recorded once** (`adk-kernel`): the kernel records a
+  process's spend at each scheduler tick, after each model call and when its run parks or ends.
+  Two of these at the same moment recorded one amount twice, so `adk-rust ps`, the activity log and
+  the daily caps showed more than was spent, and a cap could hold work too early. In 3.0.0 this
+  needed a run to end during a tick; the check of the cap after each model call made it more
+  likely. An amount was also lost when the worker stopped while recording it, or when a run was
+  woken and claimed again while it parked.
+
+- **SQLite checkpoints append to a write-ahead log** (`adk-graph`): `SqliteCheckpointer::new`
+  switches a file database to WAL mode with `synchronous = FULL` and a 30-second busy timeout, as
+  `SqliteSessionService` does, instead of rewriting a rollback journal at every super-step. A
+  database opened with `mode=ro` can be read. `from_pool` keeps the pool's own settings. The
+  mode stays set in the file: back up a file in use with `VACUUM INTO` or `sqlite3`'s `.backup`,
+  not by copying it, and keep a file on a network drive out of this mode with `from_pool`.
+
+- **An attempt that stops no longer ends the attempt that replaced it** (`adk-server`): when a
+  run's lease expired while its attempt was still stopping, for example because the computer
+  slept, the worker that claimed the run again had two attempts on one session. The earlier one
+  interrupted every run of the session, so the later one ended too and the run was recorded as
+  `Completed` with an empty answer. A stopping attempt now interrupts its own turn only, with the
+  new `RunnerInvocation::interrupt_token` (`adk-runner`).
+
+- `adk-surface`: a held call answered before its run has recorded it in the session runs once
+  the session holds it. The answer used to start a turn that found nothing to resume, and the
+  allowed call ran only with the next message. The wait covers calls beside it that are still
+  running, does not delay the answer, keeps queued messages behind the resumed call, and ends
+  when a person stops the turn.
+
+- `adk-surface`: answering a take over or an MCP server's question no longer starts a turn of
+  its own; the call that asked reads the answer.
+
+- `adk-surface`: **Stop the turn** and a message for a running turn work while voice is on.
+  `VoiceSource` did not pass them to the source it wraps, which reported
+  `surface.unsupported` and queued the message.
+
+- **`#[tool]` explains a signature it cannot use** (`adk-rust-macros`): a function that is not
+  `async`, takes more than one arguments value, takes the `ToolContext` last, or does not return
+  `Result<serde_json::Value, AdkError>` gets an error at that part of the signature that says what
+  to write, instead of type errors from the generated code.
+
+- **A payment that may have gone through is no longer recorded as failed** (`adk-payments`,
+  `wallet`, Experimental): a rail that timed out after the money moved left the payment `failed`,
+  its debit voided and its budget released, with a message asking for a new key. It is now
+  `PaymentState::Uncertain`: the debit and the budget are kept and the owner gets a P2 alarm. The
+  rail's statement settles it in `Wallet::reconcile`, or an owner does with
+  `Wallet::resolve_uncertain`. A rail or provider error means so unless its category refuses the
+  payment or its code is `wallet.not_sent`; `Unavailable` is among them.
+
+- **The same payment is not made twice while one has no outcome** (`adk-payments`, `wallet`): the
+  same amount to the same payee with the same rail data, asked for under another key, from another
+  process or by an approval, is refused with `wallet.payment_in_progress` while the first is being
+  made and with `wallet.payment_uncertain` while it is uncertain. One that differs only in its rail
+  data is held for the owner (`HoldReason::MayRepeat`, which names every payment it may repeat). A
+  second purchase goes through once the first has settled, or 3 seconds later in another process,
+  so parallel payments of one amount to one payee need their own rail data. The payee's id is
+  compared without case and surrounding space.
+
+- **A payment confirmed as paid after it had been uncertain is not repeated without the owner**
+  (`adk-payments`, `wallet`): the caller never got an answer and may ask again, so the next same
+  payment is held until the owner approves one. `wallet_status` lists such payments as `confirmed`.
+  The same holds for a payment whose caller gave up after the rail had answered, as when a slow
+  store or audit trail outlasts the tool's timeout.
+
+- **A refusal because the same payment has just settled says how long to wait** (`adk-payments`,
+  `wallet`): `retry_after` is 3 seconds. Instances that share a wallet and make the same payment
+  over and over give each its own rail data, or one of them can be refused for as long as another
+  keeps paying.
+
+- **The owner is told what a held payment may repeat** (`adk-payments`, `wallet`): the confirmation
+  request of `wallet_pay` lists the payments as `mayRepeat`, so an approval of the same arguments
+  given earlier does not answer it, and neither does an answer over A2A to the question before the
+  call. A payment an approver edits is asked about in the same way when it may repeat another.
+
+- **A payment over a limit is made once a person has approved it** (`adk-payments`, `wallet`): where
+  every `wallet_pay` is confirmed before it runs and the approvals are kept in a store, as on a site
+  whose running costs are at "Act with approval", the approval was used up before the wallet asked,
+  and the payment stayed held however often it was approved. The answer of `wallet_pay` names the
+  limit as `overLimit`.
+
+- **Payments a caller or a stopped process gave up on are recovered** (`adk-payments`, `wallet`):
+  they stayed `executing` for good, and every retry was told to wait. They become uncertain at once
+  when the caller gives up, and after `WalletBuilder::interrupted_after` (15 minutes) when the
+  process stopped.
+
+- **The wallet keeps track of money when a store or provider fails** (`adk-payments`, `wallet`): a
+  settled payment the store did not record is recorded once the store answers and is spent once,
+  and `Wallet::reconcile` asks again for the debit of a failed payment that was not returned,
+  whenever it was made, and reports it. `Wallet::resolve_uncertain` does not take `NotPaid` for a
+  payment the same process is still making.
+
+- **`wallet.ap2.not_settled` is `Forbidden` instead of `Unavailable`** (`adk-payments`, `wallet`):
+  the merchant answered that nothing was paid, so the payment is recorded as failed. The error is no
+  longer retryable and its HTTP status is 403 instead of 503.
+
+- **`wallet_status` lists uncertain payments** (`adk-payments`, `wallet`), and the website shows
+  them with the held ones (`adk-website`).
+  **Upgrade note:** upgrade every process that shares a wallet store together. 3.0 cannot read an
+  `uncertain` row or a `may_repeat` hold, so one that is still on it fails to list the wallet's
+  payments, and it does not compare its payments with those of the others.
+
+- **Workspace walks no longer hold the async runtime** (`adk-devtools`, `adk-harness`): `grep`,
+  `glob` and the search for protected paths before each sandboxed command run on the blocking
+  pool. That search reads a directory again only when its change time says it changed, and has no
+  limit on depth or size.
+
+- **Wrapped agents answer for the agent inside them** (`adk-harness`, `adk-graph`, `adk-vision`):
+  a harness and its governed root screen the user's message with their root agent's input
+  guardrails before it is saved, and follow its transfer policy. A `GraphAgent` screens the
+  message with the agents of the nodes certain to receive it, and prewarms and closes the agents
+  of all its nodes, subgraphs included. `Node::agent` names the agent a node runs, and
+  `Node::input_agents` those that read the graph's own input.
+
+- **Composed toolsets keep their guidance** (`adk-tool`): `FilteredToolset`, `MergedToolset` and
+  `PrefixedToolset` add the request guidance of the toolsets they wrap, such as `SkillToolset`'s
+  protocol. `PrefixedToolset` tells the model which prefix the names carry, and a prefixed
+  built-in tool such as Google Search keeps the declaration its provider reads.
+
+- **Wrapped fallback and routed models are metered per provider call** (`adk-harness`,
+  `adk-acp`, `adk-vision`): an effort setting, a web-search fallback, an ACP provider switch or a
+  vision preflight around a `FallbackLlm` or `RoutedLlm` no longer merges its calls into one hold
+  and one receipt. `OpenCodeClient` reports its model's context window (`adk-model`).
+
+- **An agent in a graph node keeps its caller's limits** (`adk-graph`): delegation depth,
+  orchestration lineage and relationship confirmations reach the agent.
+
+- **Wrapped tools keep their declarations** (`adk-tool`, `adk-harness`, `adk-kernel`,
+  `adk-server`, `adk-vision`, `adk-website`): delegation, batching, timeout, scope and
+  annotation declarations survive every wrapper.
+
+- **A background sub-agent keeps its parent's tool ceiling** (`adk-agent`, `adk-realtime`): one
+  started from a tool of a `CodeActAgent` or a `RealtimeAgent` may use only that agent's tools. A
+  realtime agent's tools also see the session, cancellation and delegation depth.
 
 ## [3.0.0] - 2026-11-30
 
