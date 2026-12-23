@@ -462,6 +462,53 @@ impl KernelSettings {
         Self::resolve_in(user_config, None)
     }
 
+    /// The kernel home the user config at `user_config` names, which `adk-rust up` starts in
+    /// and every command that reaches the kernel looks in; `None` when it names none. Reads no
+    /// other key of the `[kernel]` table, so a mistake in one does not hide a running kernel.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::path::PathBuf;
+    /// use adk_cli::harness::KernelSettings;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let user = dir.path().join("harness.toml");
+    /// assert_eq!(KernelSettings::user_home(Some(&user)).unwrap(), None);
+    /// std::fs::write(&user, "[kernel]\nhome = \"/srv/kernel\"\n").unwrap();
+    /// assert_eq!(KernelSettings::user_home(Some(&user)).unwrap(), Some(PathBuf::from("/srv/kernel")));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error when the file cannot be read or is not TOML, or
+    /// `kernel.home` is not a path.
+    pub fn user_home(user_config: Option<&Path>) -> Result<Option<PathBuf>> {
+        #[derive(serde::Deserialize)]
+        struct File {
+            kernel: Option<Home>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Home {
+            home: Option<PathBuf>,
+        }
+        let Some(path) = user_config else { return Ok(None) };
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(AdkError::config(format!(
+                    "failed to read {}: {error}",
+                    path.display()
+                )));
+            }
+        };
+        let file: File = toml::from_str(&text).map_err(|error| {
+            AdkError::config(format!("{}: [kernel] home: {error}", path.display()))
+        })?;
+        Ok(file.kernel.and_then(|kernel| kernel.home))
+    }
+
     fn resolve_in(user_config: Option<&Path>, workspace: Option<&Path>) -> Result<Self> {
         let mut settings = Self::default();
         if let Some(path) = user_config

@@ -450,6 +450,22 @@ pub enum Commands {
 
         #[cfg(feature = "harness")]
         #[command(flatten)]
+        limits: adk_cli::harness::GoalLimitArgs,
+
+        /// The home of the kernel that runs the goal, and of the harness.db it is kept in,
+        /// as `adk-rust up --home` names it (default: the config directory's adk-rust)
+        #[cfg(feature = "harness")]
+        #[arg(long, value_name = "DIR", conflicts_with = "ephemeral")]
+        home: Option<std::path::PathBuf>,
+
+        /// Stop the agent once it makes the same call, or the same sequence of up to four
+        /// calls, N times in a row with the same results; 0 never does
+        #[cfg(feature = "harness")]
+        #[arg(long, value_name = "N", default_value_t = adk_cli::harness::DEFAULT_LOOP_LIMIT)]
+        loop_limit: usize,
+
+        #[cfg(feature = "harness")]
+        #[command(flatten)]
         harness: adk_cli::harness::HarnessArgs,
 
         /// Workspace directory the agent operates in. File tools are confined to it;
@@ -458,9 +474,10 @@ pub enum Commands {
         #[arg(short, long, default_value = ".")]
         dir: String,
 
-        /// Maximum number of plan→act→verify iterations (budget).
-        #[arg(long, default_value_t = 8)]
-        max_iters: u32,
+        /// Maximum number of plan→act→verify iterations (budget): 8 for a new goal; with
+        /// --resume, the goal keeps its own unless this sets another
+        #[arg(long, value_name = "N")]
+        max_iters: Option<u32>,
 
         /// Seconds one run of the `--until` check may take before it counts as failed
         #[cfg(feature = "harness")]
@@ -996,6 +1013,18 @@ pub struct UpArgs {
     /// postgres://… or redis://… (default: harness.db)
     #[arg(long, value_name = "URL", conflicts_with = "ephemeral")]
     pub store: Option<String>,
+    /// Stop a run — a turn, a goal, scheduled work — once its model calls have cost this many
+    /// USD, such as 0.50; approvals and restarts continue the count. A model without a known
+    /// price is refused: use --max-calls for one
+    #[arg(long, value_name = "USD", value_parser = adk_cli::harness::parse_usd)]
+    pub max_cost: Option<u64>,
+    /// Stop a run after this many model calls
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_calls: Option<u64>,
+    /// Stop an agent once it makes the same call, or the same sequence of up to four calls, N
+    /// times in a row with the same results; 0 never does
+    #[arg(long, value_name = "N", default_value_t = adk_cli::harness::DEFAULT_LOOP_LIMIT)]
+    pub loop_limit: usize,
     /// The https address people open the home at, such as https://home.example.ts.net behind
     /// `tailscale serve`: serves the phone — pairing links into it, Web Push and "Confirm it's
     /// you" for its host. Needs --auth-token

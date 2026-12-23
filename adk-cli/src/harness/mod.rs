@@ -55,7 +55,10 @@ pub use args::{
 };
 pub use catch_up::distill_unsaved_sessions;
 pub use commands::slash_command_entries;
-pub use goal::{RubricArgs, exhausted_hint, goal_banner};
+pub use goal::{
+    DEFAULT_LOOP_LIMIT, GoalLimitArgs, RubricArgs, exhausted_hint, goal_banner, limits_budget,
+    loop_guard, parse_usd,
+};
 pub use kernel::KernelSettings;
 pub use launcher::{
     HarnessCommands, HarnessEffortRebuild, HarnessLauncher, HarnessRebuild, TurnOutcome,

@@ -62,8 +62,9 @@
 //! run after an approval, an unfreeze, a wake or a crash builds its tracker with
 //! [`BudgetTracker::resume_spend`]. Every limit continues, per-unit caps included.
 //! [`RunBudget::max_wall_time`] counts the time the run spends executing: the time it is
-//! parked is not counted. A model call in flight when its process dies reports no usage and
-//! is not counted; the run's `max_attempts` bounds how often that can happen.
+//! parked is not counted. What the run spent since its last persisted event is not counted
+//! when its process dies: a model call in flight, and the calls of a delegate or an agent tool
+//! that was running. The run's `max_attempts` bounds how often that can happen.
 //!
 //! # Example
 //!
@@ -112,6 +113,10 @@ pub const BUDGET_LIMIT_KEY: &str = "adk.budget.limit";
 /// `LlmResponse::provider_metadata` key of the [`RunSpend`] recorded on an event of a
 /// durable run.
 pub const RUN_SPEND_KEY: &str = "adk.run.spend";
+
+/// Where [`RunSpend::record`] keeps an event's `LlmResponse::provider_metadata` that was not
+/// an object, next to [`RUN_SPEND_KEY`].
+const PROVIDER_METADATA_VALUE_KEY: &str = "adk.provider_metadata.value";
 
 /// Resource limits for one run.
 ///
@@ -645,16 +650,21 @@ impl RunSpend {
     }
 
     /// Records the spend on `event`, replacing one already there. Provider metadata that is
-    /// not an object is left as it is.
+    /// not an object moves under `adk.provider_metadata.value`, so no event of a run goes
+    /// without its record.
     pub fn record(&self, event: &mut Event) {
+        use serde_json::Value;
+
         let Ok(spend) = serde_json::to_value(self) else { return };
-        if let serde_json::Value::Object(metadata) = event
-            .llm_response
-            .provider_metadata
-            .get_or_insert_with(|| serde_json::Value::Object(Default::default()))
-        {
-            metadata.insert(RUN_SPEND_KEY.to_string(), spend);
-        }
+        let mut metadata = match event.llm_response.provider_metadata.take() {
+            Some(Value::Object(metadata)) => metadata,
+            None | Some(Value::Null) => serde_json::Map::new(),
+            Some(value) => {
+                serde_json::Map::from_iter([(PROVIDER_METADATA_VALUE_KEY.to_string(), value)])
+            }
+        };
+        metadata.insert(RUN_SPEND_KEY.to_string(), spend);
+        event.llm_response.provider_metadata = Some(Value::Object(metadata));
     }
 
     /// The spend recorded on `event`, if any.
@@ -665,12 +675,26 @@ impl RunSpend {
 
     /// The latest spend `events` record for `run_id`: the one with the most executing time,
     /// whatever order a store returns events of the same instant in.
+    ///
+    /// Model calls, tokens and cost only rise, so each is the most any record counted: a late
+    /// event of a worker that lost the run takes nothing back. Tool calls and units also fall,
+    /// when a call is held or used less than it reserved, so they are the latest record's.
     pub fn of_run(events: &[Event], run_id: &str) -> Option<Self> {
-        events
-            .iter()
-            .filter_map(Self::of_event)
-            .filter(|spend| spend.run_id == run_id)
-            .max_by_key(|spend| spend.elapsed_micros)
+        events.iter().filter_map(Self::of_event).filter(|spend| spend.run_id == run_id).reduce(
+            |one, other| {
+                let (latest, earlier) = if other.elapsed_micros >= one.elapsed_micros {
+                    (other, one)
+                } else {
+                    (one, other)
+                };
+                Self {
+                    model_calls: latest.model_calls.max(earlier.model_calls),
+                    total_tokens: latest.total_tokens.max(earlier.total_tokens),
+                    cost_micro_usd: latest.cost_micro_usd.max(earlier.cost_micro_usd),
+                    ..latest
+                }
+            },
+        )
     }
 }
 
@@ -730,8 +754,8 @@ impl BudgetTracker {
 
     /// Creates a tracker that continues from previously recorded usage.
     ///
-    /// The wall clock starts `usage.elapsed` in the past, so a resumed run keeps
-    /// its elapsed time. Usage is not added to `parent`. Per-unit caps count from the
+    /// The wall clock starts at `usage.elapsed`, so a resumed run keeps its elapsed
+    /// time. Usage is not added to `parent`. Per-unit caps count from the
     /// resume; [`resume_spend`](Self::resume_spend) continues them too.
     pub fn resume(
         budget: RunBudget,
@@ -763,11 +787,10 @@ impl BudgetTracker {
         spent: &RunSpend,
         parent: Option<Arc<BudgetTracker>>,
     ) -> Self {
-        let now = Instant::now();
         let usage = spent.usage();
         Self {
             budget,
-            started_at: now.checked_sub(usage.elapsed).unwrap_or(now),
+            started_at: Instant::now(),
             model_calls: AtomicU64::new(usage.model_calls),
             total_tokens: AtomicU64::new(usage.total_tokens),
             cost_micro_usd: AtomicU64::new(usage.cost_micro_usd),
@@ -812,7 +835,10 @@ impl BudgetTracker {
             total_tokens: self.total_tokens.load(Ordering::SeqCst),
             cost_micro_usd: self.cost_micro_usd.load(Ordering::SeqCst),
             tool_calls: self.tool_calls.load(Ordering::SeqCst),
-            elapsed: self.started_at.elapsed(),
+            // Added rather than moving `started_at` back, which an `Instant` that counts from
+            // boot refuses for a time longer than the machine has been up.
+            elapsed: Duration::from_micros(self.resumed.elapsed_micros)
+                .saturating_add(self.started_at.elapsed()),
         }
     }
 
@@ -2098,6 +2124,71 @@ mod tests {
         assert_eq!(left.max_units[&UsageUnit::Images], 3);
         assert!(left.max_wall_time.unwrap() <= Duration::from_secs(15));
         assert_eq!(second.resumed(), &spent);
+    }
+
+    /// `Instant` counts from boot on some systems, so it cannot be moved back by more than the
+    /// machine has been up.
+    #[test]
+    fn a_resumed_clock_does_not_depend_on_how_long_the_machine_has_been_up() {
+        let elapsed = Duration::from_secs(60 * 60 * 24 * 365 * 100);
+        let usage = BudgetUsage { model_calls: 3, elapsed, ..BudgetUsage::default() };
+        let budget = RunBudget::new().max_wall_time(elapsed + Duration::from_secs(60));
+        let tracker = Arc::new(BudgetTracker::resume(budget, usage, None));
+        assert!(tracker.usage().elapsed >= elapsed, "{:?}", tracker.usage());
+        assert!(tracker.remaining().max_wall_time.unwrap() <= Duration::from_secs(60));
+
+        // So the records of the attempt that goes on are later than those before it.
+        let (mut before, mut after) = (Event::new("inv-1"), Event::new("inv-2"));
+        RunSpend::new("run-1", usage).record(&mut before);
+        drop(tracker.begin_model_call("m").unwrap());
+        tracker.spend("run-1").record(&mut after);
+        assert_eq!(RunSpend::of_run(&[before, after], "run-1").unwrap().model_calls, 4);
+    }
+
+    #[test]
+    fn no_record_of_a_run_takes_back_what_another_counted() {
+        let at = |micros: u64, model_calls: u64, tool_calls: u64, held: u64| {
+            let mut spend = RunSpend::new(
+                "run-1",
+                BudgetUsage {
+                    model_calls,
+                    total_tokens: 10 * model_calls,
+                    cost_micro_usd: 100 * model_calls,
+                    tool_calls,
+                    elapsed: Duration::from_micros(micros),
+                },
+            );
+            spend.units = images(held);
+            let mut event = Event::new("inv-1");
+            spend.record(&mut event);
+            event
+        };
+        // A worker that lost the run wrote its last event with the longer clock.
+        let spent = RunSpend::of_run(&[at(90, 2, 2, 3), at(40, 5, 1, 1)], "run-1").unwrap();
+        assert_eq!((spent.model_calls, spent.total_tokens, spent.cost_micro_usd), (5, 50, 500));
+        assert_eq!(spent.elapsed_micros, 90);
+        // A held tool call and an open call give back what they reserved, so the latest counts.
+        let spent = RunSpend::of_run(&[at(10, 1, 2, 3), at(20, 1, 1, 1)], "run-1").unwrap();
+        assert_eq!((spent.tool_calls, spent.units), (1, images(1)));
+    }
+
+    #[test]
+    fn provider_metadata_of_any_shape_keeps_the_spend() {
+        let spend = RunSpend::new("run-1", BudgetUsage { model_calls: 2, ..Default::default() });
+        for metadata in [serde_json::json!("resp-1"), serde_json::json!([1, 2])] {
+            let mut event = Event::new("inv-1");
+            event.llm_response.provider_metadata = Some(metadata.clone());
+            spend.record(&mut event);
+            spend.record(&mut event);
+            assert_eq!(RunSpend::of_event(&event), Some(spend.clone()), "{metadata}");
+            let kept = event.llm_response.provider_metadata.unwrap();
+            assert_eq!(kept[PROVIDER_METADATA_VALUE_KEY], metadata);
+        }
+        let mut event = Event::new("inv-1");
+        event.llm_response.provider_metadata = Some(serde_json::Value::Null);
+        spend.record(&mut event);
+        let kept = event.llm_response.provider_metadata.unwrap();
+        assert_eq!(kept, serde_json::json!({ RUN_SPEND_KEY: spend }));
     }
 
     #[test]

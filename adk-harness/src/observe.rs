@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use adk_core::audit_log::{AuditActor, AuditTrail};
 use adk_core::{
     AdkError, BudgetTracker, BudgetUsage, ErrorCategory, ErrorComponent, EventStream,
-    InvocationContext, LlmRequest, Part, ReadonlyContext, ReservationId, Result, RunBudget,
-    SpendKey, SpendLedger, SpendPeriod, SubjectRef,
+    FunctionResponseData, InvocationContext, LlmRequest, Part, ReadonlyContext, ReservationId,
+    Result, RunBudget, SpendKey, SpendLedger, SpendPeriod, SubjectRef,
 };
 use adk_eval::{ToolCallRecord, TraceAnalyzer, TracePattern};
 use async_trait::async_trait;
@@ -974,8 +974,8 @@ impl RunTrails {
 // ── Loop guard ─────────────────────────────────────────────────────────────────────
 
 impl Default for LoopGuard {
-    /// The last 20 tool calls; a loop is 3 identical calls in a row, or 6 calls the trace
-    /// analyzer counts as redundant.
+    /// The last 20 tool calls; a loop is the same call, or the same sequence of calls, 3 times
+    /// in a row, or 6 calls the trace analyzer counts as redundant.
     fn default() -> Self {
         Self { window: 20, max_identical_calls: 3, max_redundant: 6 }
     }
@@ -984,29 +984,76 @@ impl Default for LoopGuard {
 /// What the loop guard found in a window of calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LoopFinding {
+    /// The most times in a row the same call, or the same sequence of calls, was made.
     pub(crate) identical: usize,
     pub(crate) redundant: usize,
 }
 
+/// A tool call of a model request, with what it returned.
+#[derive(Clone, Copy)]
+pub(crate) struct ObservedCall<'a> {
+    name: &'a str,
+    args: &'a Value,
+    id: Option<&'a str>,
+    result: Option<&'a FunctionResponseData>,
+}
+
 impl LoopGuard {
     /// Analyzes the last `window` of `calls` with `adk-eval`'s `TraceAnalyzer`, each call
-    /// named by its tool and canonical arguments, so a repeated pattern means repeated
-    /// identical calls, not merely the same tools.
-    pub(crate) fn analyze(&self, calls: &[(String, Value)]) -> LoopFinding {
-        let start = calls.len().saturating_sub(self.window.max(1));
-        let records: Vec<ToolCallRecord> = calls[start..]
+    /// named by its tool, canonical arguments and result, so a repeated pattern means calls
+    /// that found out nothing new, not merely the same tools: a poll that returns new output,
+    /// or only a longer time waited, is progress.
+    pub(crate) fn analyze(&self, calls: &[ObservedCall<'_>]) -> LoopFinding {
+        let window = &calls[calls.len().saturating_sub(self.window.max(1))..];
+        let names: Vec<String> = window
             .iter()
-            .map(|(name, args)| ToolCallRecord {
-                name: adk_core::tool_call_fingerprint(name, args),
-                args: args.clone(),
-            })
+            .map(|call| adk_core::tool_call_fingerprint(call.name, call.args))
             .collect();
+        let mut durations = vec![Vec::new(); window.len()];
+        // The positions of the calls that are equal but for the durations in their results.
+        let mut equal: HashMap<String, Vec<usize>> = HashMap::new();
+        for (at, (call, name)) in window.iter().zip(&names).enumerate() {
+            // A result tells apart only calls that are otherwise equal, and may be long.
+            let repeated = names.iter().filter(|other| *other == name).count() > 1;
+            let result = call
+                .result
+                .filter(|_| repeated)
+                .map(|result| result_key(result, &mut durations[at]))
+                .unwrap_or_default();
+            equal.entry(format!("{name}\u{1f}{result:x}")).or_default().push(at);
+        }
+        let mut records: Vec<ToolCallRecord> = window
+            .iter()
+            .map(|call| ToolCallRecord { name: String::new(), args: call.args.clone() })
+            .collect();
+        for (name, group) in equal {
+            for &at in &group {
+                records[at].name.clone_from(&name);
+            }
+            // As many calls at a time as make a loop, so a wait that starts over is still one.
+            // Two calls cannot show a wait.
+            let span = group.len().min(self.max_identical_calls.max(3));
+            for calls in group.windows(span).filter(|calls| calls.len() > 2) {
+                let runs: Vec<&[f64]> = calls.iter().map(|&at| durations[at].as_slice()).collect();
+                if crate::goal_stall::elapsing(&runs) {
+                    for &at in calls {
+                        records[at].name = format!("{name}\u{1f}{at}");
+                    }
+                }
+            }
+        }
         let analysis = analyzer().analyze_tool_calls(&records);
         let identical = analysis
             .diagnostics
             .iter()
-            .filter(|diagnostic| matches!(diagnostic.pattern_type, TracePattern::RedundantCall))
-            .map(|diagnostic| diagnostic.occurrence_count + 1)
+            .map(|diagnostic| match diagnostic.pattern_type {
+                TracePattern::RedundantCall => diagnostic.occurrence_count + 1,
+                // Counted in calls: every repeat but the first, times the sequence's length.
+                TracePattern::ExecutionLoop => {
+                    diagnostic.occurrence_count / diagnostic.tool_names.len().max(1) + 1
+                }
+                TracePattern::ExcessiveRetries => 1,
+            })
             .max()
             .unwrap_or(usize::from(!records.is_empty()));
         let redundant = analysis.total_tool_calls.saturating_sub(analysis.useful_tool_calls);
@@ -1020,22 +1067,96 @@ impl LoopGuard {
     }
 }
 
+/// What equal calls are compared by: the result without what differs between two runs of an
+/// unchanged command. Its durations are added to `durations`; equal keys have as many.
+fn result_key(result: &FunctionResponseData, durations: &mut Vec<f64>) -> u64 {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
+    let mut hasher = DefaultHasher::new();
+    let response = settled(&result.response, false, durations);
+    adk_core::tool_call_fingerprint(&result.name, &response).hash(&mut hasher);
+    durations.len().hash(&mut hasher);
+    for part in &result.inline_data {
+        part.data.hash(&mut hasher);
+    }
+    for part in &result.file_data {
+        part.file_uri.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// `value` with the times, durations and ids in its text replaced, as a goal's checks are
+/// compared, and without the id a long output is kept under. What it leaves out as a duration
+/// is added to `durations`.
+///
+/// Numbers stay, except in a field named for a duration, such as `duration_ms`. That one stays
+/// too while the `status` beside or around it says `running`: it tells two polls apart.
+fn settled(value: &Value, running: bool, durations: &mut Vec<f64>) -> Value {
+    match value {
+        Value::String(text) => {
+            let (text, found) = crate::goal_stall::normalize(text);
+            durations.extend(found);
+            Value::String(text)
+        }
+        Value::Array(items) => items.iter().map(|item| settled(item, running, durations)).collect(),
+        Value::Object(fields) => {
+            let running = fields.get("status").and_then(Value::as_str).map_or(running, |status| {
+                ["running", "in_progress", "pending", "queued", "starting", "working"]
+                    .iter()
+                    .any(|unfinished| status.eq_ignore_ascii_case(unfinished))
+            });
+            fields
+                .iter()
+                .filter(|(key, _)| *key != "output_id")
+                .map(|(key, value)| {
+                    let name = key.to_ascii_lowercase();
+                    let timed = name.contains("duration")
+                        || name.contains("elapsed")
+                        || name.starts_with("took");
+                    let value = match value.as_f64() {
+                        Some(duration) if timed && !running => {
+                            durations.push(duration);
+                            json!("<duration>")
+                        }
+                        _ => settled(value, running, durations),
+                    };
+                    (key.clone(), value)
+                })
+                .collect()
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+    }
+}
+
 fn analyzer() -> &'static TraceAnalyzer {
     static ANALYZER: OnceLock<TraceAnalyzer> = OnceLock::new();
     ANALYZER.get_or_init(TraceAnalyzer::new)
 }
 
-/// The function calls in a model request, in order.
-fn function_calls(request: &LlmRequest) -> Vec<(String, Value)> {
-    request
-        .contents
-        .iter()
-        .flat_map(|content| content.parts.iter())
-        .filter_map(|part| match part {
-            Part::FunctionCall { name, args, .. } => Some((name.clone(), args.clone())),
-            _ => None,
-        })
-        .collect()
+/// The function calls in a model request, in order, each with its result: the first after it
+/// that names its id, or its tool where the provider gives no ids.
+fn function_calls(request: &LlmRequest) -> Vec<ObservedCall<'_>> {
+    let mut calls: Vec<ObservedCall<'_>> = Vec::new();
+    let mut unanswered: Vec<usize> = Vec::new();
+    for part in request.contents.iter().flat_map(|content| content.parts.iter()) {
+        match part {
+            Part::FunctionCall { name, args, id, .. } => {
+                unanswered.push(calls.len());
+                calls.push(ObservedCall { name, args, id: id.as_deref(), result: None });
+            }
+            Part::FunctionResponse { function_response, id, .. } => {
+                let answers = |&call: &usize| match id.as_deref() {
+                    Some(id) => calls[call].id == Some(id),
+                    None => calls[call].name == function_response.name,
+                };
+                if let Some(at) = unanswered.iter().position(answers) {
+                    calls[unanswered.remove(at)].result = Some(function_response);
+                }
+            }
+            _ => {}
+        }
+    }
+    calls
 }
 
 #[derive(Clone, Copy)]
@@ -1074,7 +1195,7 @@ impl RequestObserver for LoopGuardObserver {
         request: &mut LlmRequest,
     ) -> Result<()> {
         let calls = function_calls(request);
-        let window = {
+        let calls = {
             let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
             if seen.len() > 4096 {
                 seen.clear();
@@ -1090,29 +1211,29 @@ impl RequestObserver for LoopGuardObserver {
                 return Ok(());
             }
             entry.checked = calls.len();
-            calls[entry.start..].to_vec()
+            &calls[entry.start..]
         };
-        let finding = self.guard.analyze(&window);
+        let finding = self.guard.analyze(calls);
         let looping = self.guard.is_loop(finding);
+        let examined = calls.len().min(self.guard.window);
         self.trails.set_verdict(
             session_key(ctx.app_name(), ctx.user_id(), ctx.session_id()),
             format!(
-                "{}: {} identical, {} redundant in the last {}",
+                "{}: {} identical, {} redundant in the last {examined}",
                 if looping { "loop" } else { "ok" },
                 finding.identical,
                 finding.redundant,
-                window.len().min(self.guard.window)
             ),
         );
         if !looping {
             return Ok(());
         }
         let reason = format!(
-            "the loop guard stopped the turn: {} identical tool calls in a row and {} redundant \
-             calls in the last {}; the session is now read-only until a person changes the mode",
-            finding.identical,
-            finding.redundant,
-            window.len().min(self.guard.window)
+            "the loop guard stopped the turn: the same tool calls with the same results {} times \
+             in a row, and {} redundant calls in the last {examined}; the session is now read-only \
+             until a person changes the mode. For a wait whose answer never changes, raise the \
+             limit: --loop-limit of `adk-rust goal` and `adk-rust up`",
+            finding.identical, finding.redundant,
         );
         tracing::warn!(
             harness.loop.identical = finding.identical,
@@ -1174,15 +1295,33 @@ pub(crate) async fn run_mode(
 mod tests {
     use super::*;
 
-    fn calls(names: &[(&str, Value)]) -> Vec<(String, Value)> {
-        names.iter().map(|(name, args)| ((*name).to_string(), args.clone())).collect()
+    /// What `guard` finds in `calls`: each a tool, its arguments and what it returned.
+    fn found(guard: LoopGuard, calls: &[(&str, Value, Value)]) -> LoopFinding {
+        let mut request = LlmRequest::new("scripted", Vec::new());
+        for (name, args, response) in calls {
+            let mut call = adk_core::Content::new("model");
+            call.parts.push(Part::FunctionCall {
+                name: (*name).to_string(),
+                args: args.clone(),
+                id: None,
+                thought_signature: None,
+            });
+            let mut answer = adk_core::Content::new("function");
+            answer.parts.push(Part::FunctionResponse {
+                function_response: FunctionResponseData::new(*name, response.clone()),
+                id: None,
+                annotations: None,
+            });
+            request.contents.extend([call, answer]);
+        }
+        guard.analyze(&function_calls(&request))
     }
 
     #[test]
     fn identical_calls_in_a_row_are_a_loop() {
         let guard = LoopGuard::default();
-        let read = ("read_file", json!({ "path": "a.rs" }));
-        let finding = guard.analyze(&calls(&[read.clone(), read.clone(), read]));
+        let read = ("read_file", json!({ "path": "a.rs" }), json!({ "content": "x" }));
+        let finding = found(guard, &[read.clone(), read.clone(), read]);
         assert_eq!(finding.identical, 3);
         assert!(guard.is_loop(finding));
     }
@@ -1190,23 +1329,190 @@ mod tests {
     #[test]
     fn an_edit_and_test_cycle_with_new_edits_is_not_a_loop() {
         let guard = LoopGuard::default();
+        let failed = json!({ "exit_code": 101, "stdout": "1 test failed" });
         let mut cycle = Vec::new();
         for i in 0..5 {
-            cycle.push(("edit_file", json!({ "path": "a.rs", "new": format!("v{i}") })));
-            cycle.push(("bash", json!({ "command": "cargo test" })));
+            let edit = json!({ "path": "a.rs", "new": format!("v{i}") });
+            cycle.push(("edit_file", edit, json!({ "replacements": 1 })));
+            cycle.push(("bash", json!({ "command": "cargo test" }), failed.clone()));
         }
-        let finding = guard.analyze(&calls(&cycle));
+        let finding = found(guard, &cycle);
         assert!(!guard.is_loop(finding), "{finding:?}");
     }
 
     #[test]
     fn a_repeated_sequence_of_identical_calls_is_redundant() {
         let guard = LoopGuard { window: 20, max_identical_calls: 10, max_redundant: 4 };
-        let a = ("read_file", json!({ "path": "a" }));
-        let b = ("grep", json!({ "pattern": "x" }));
-        let finding = guard.analyze(&calls(&[a.clone(), b.clone(), a.clone(), b.clone(), a, b]));
+        let a = ("read_file", json!({ "path": "a" }), json!({ "content": "x" }));
+        let b = ("grep", json!({ "pattern": "x" }), json!({ "matches": [] }));
+        let finding = found(guard, &[a.clone(), b.clone(), a.clone(), b.clone(), a, b]);
         assert_eq!(finding.redundant, 4);
         assert!(guard.is_loop(finding));
+    }
+
+    /// A background command is polled with one and the same call.
+    #[test]
+    fn a_poll_is_a_repeat_only_once_the_command_ended() {
+        let guard = LoopGuard::default();
+        let poll = |status: &str, duration_ms: u64, output: &str| {
+            let result = json!({ "status": status, "duration_ms": duration_ms, "output": output });
+            ("shell_output", json!({ "shell_id": "1" }), result)
+        };
+        let printing = [1, 2, 3, 4].map(|n| poll("running", 900, &format!("Compiling {n} of 9")));
+        assert_eq!(found(guard, &printing).identical, 1);
+        let silent = [1_000, 2_000, 3_000, 4_000].map(|elapsed| poll("running", elapsed, ""));
+        assert_eq!(found(guard, &silent).identical, 1);
+        let ended = [(); 4].map(|()| poll("exited", 4_100, "Finished"));
+        assert_eq!(found(guard, &ended).identical, 4);
+    }
+
+    /// A command that fails the same way prints other times, and a long output another id.
+    #[test]
+    fn times_and_output_ids_do_not_hide_a_repeated_call() {
+        let run = |n: u32| {
+            let output = format!(
+                "1 test failed; finished in 0.{n}s\n…[9 bytes left out; shell_output \
+                 {{\"shell_id\": \"{n}\"}} reads the whole output]\n"
+            );
+            let result = json!({ "exit_code": 101, "stdout": output, "output_id": n.to_string() });
+            ("bash", json!({ "command": "cargo test" }), result)
+        };
+        assert_eq!(found(LoopGuard::default(), &[run(7), run(8), run(12)]).identical, 3);
+    }
+
+    /// The limit of `adk-rust goal` and `adk-rust up`.
+    const UNATTENDED: LoopGuard =
+        LoopGuard { window: 20, max_identical_calls: 5, max_redundant: usize::MAX };
+
+    /// A call of `bash` that returned `stdout`.
+    fn bash(command: &str, stdout: String) -> (&'static str, Value, Value) {
+        ("bash", json!({ "command": command }), json!({ "exit_code": 0, "stdout": stdout }))
+    }
+
+    /// A poll whose output shows only the time waited is not a loop, however long it takes.
+    #[test]
+    fn a_wait_that_shows_only_its_elapsed_time_is_not_a_loop() {
+        let clock = |seconds: usize| match (seconds / 60, seconds % 60) {
+            (0, seconds) => format!("{seconds}s"),
+            (minutes, seconds) => format!("{minutes}m{seconds}s"),
+        };
+        let kubectl = |n: usize| {
+            let (new, old) = (clock(12 + 33 * n), clock(140 + 33 * n));
+            let pods = format!("web-0 0/1 ContainerCreating 0 {new}\nweb-1 0/1 Pending 0 {old}\n");
+            bash("sleep 30 && kubectl get pods", pods)
+        };
+        let terraform = |n: usize| {
+            let line = format!("aws_db.main: Still creating... [{} elapsed]", clock(80 + 10 * n));
+            bash("sleep 10 && tail -n 1 apply.log", line)
+        };
+        // A job that gives its time as a number, under a state the guard does not know.
+        let job = |n: usize| {
+            let result = json!({ "state": "RUNNING", "elapsedSeconds": 30 * n });
+            ("job_status", json!({ "id": 7 }), result)
+        };
+        for limit in [3, 5] {
+            let guard = LoopGuard { max_identical_calls: limit, ..UNATTENDED };
+            for polls in 3..=12 {
+                let waits: [Vec<_>; 3] = [
+                    (0..polls).map(kubectl).collect(),
+                    (0..polls).map(terraform).collect(),
+                    (0..polls).map(job).collect(),
+                ];
+                for wait in waits {
+                    assert_eq!(found(guard, &wait).identical, 1, "{polls} polls: {wait:?}");
+                }
+            }
+        }
+
+        // The wait starts over once the agent replaced the pod.
+        let mut again: Vec<_> = (0..6).map(kubectl).collect();
+        again.push(bash("kubectl delete pod web-0 web-1", "deleted".into()));
+        again.extend((0..6).map(kubectl));
+        assert!(!UNATTENDED.is_loop(found(UNATTENDED, &again)));
+    }
+
+    /// An answer that never changes says nothing of a wait.
+    #[test]
+    fn a_job_that_answers_only_running_is_a_loop() {
+        let poll = ("job_status", json!({ "id": 7 }), json!({ "status": "running" }));
+        assert!(!UNATTENDED.is_loop(found(UNATTENDED, &[(); 4].map(|()| poll.clone()))));
+        assert!(UNATTENDED.is_loop(found(UNATTENDED, &[(); 5].map(|()| poll.clone()))));
+    }
+
+    /// Failures that differ only in the times they print are one failure.
+    #[test]
+    fn a_failure_that_prints_other_times_is_a_loop() {
+        let npm = |n: usize| {
+            let log = format!("_logs/2026-12-23T10_1{n}_12_34{n}Z-debug-0.log");
+            bash("npm ci", format!("npm error code E404\nnpm error A complete log is in {log}"))
+        };
+        // Forty tests whose times go up and down, one of them up at every run.
+        let suite = |n: usize| {
+            let tests = (0..40).map(|test| {
+                let millis = if test == 0 { 10 + n } else { 10 + (7 * test + 5 * n * n) % 23 };
+                format!("test case_{test} ... FAILED ({millis}ms)\n")
+            });
+            bash("npm test", tests.collect())
+        };
+        let single = |n: usize| {
+            let took = [53, 61, 48, 55, 50][n];
+            bash("cargo test", format!("test result: FAILED. 1 failed; finished in 0.{took}s"))
+        };
+        let numbers = |n: usize| {
+            let millis = [412, 398, 405, 401, 420][n];
+            let result = json!({
+                "status": "failed",
+                "steps": [{ "name": "build", "durationMs": millis }],
+                "duration_ms": millis + 3,
+                "took": millis,
+            });
+            ("run_pipeline", json!({ "id": 7 }), result)
+        };
+        for failures in [
+            (0..5).map(npm).collect::<Vec<_>>(),
+            (0..5).map(suite).collect(),
+            (0..5).map(single).collect(),
+            (0..5).map(numbers).collect(),
+        ] {
+            assert_eq!(found(UNATTENDED, &failures).identical, 5, "{failures:?}");
+        }
+    }
+
+    /// A sequence of any length counts by how often it was made, as one call does.
+    #[test]
+    fn a_repeated_sequence_counts_its_repeats() {
+        let step = |n: usize| ("read_file", json!({ "path": n }), json!({ "content": n }));
+        for length in 1..=4 {
+            for repeats in 3..=5 {
+                let calls: Vec<_> = (0..length * repeats).map(|n| step(n % length)).collect();
+                let guard = LoopGuard { max_redundant: usize::MAX, ..LoopGuard::default() };
+                assert_eq!(found(guard, &calls).identical, repeats, "{length} calls");
+            }
+        }
+    }
+
+    /// Calls made side by side are matched with their own results by id.
+    #[test]
+    fn results_are_matched_by_id() {
+        let call = |id: &str| Part::FunctionCall {
+            name: "read_file".into(),
+            args: json!({}),
+            id: Some(id.into()),
+            thought_signature: None,
+        };
+        let answer = |id: &str, response: Value| Part::FunctionResponse {
+            function_response: FunctionResponseData::new("read_file", response),
+            id: Some(id.into()),
+            annotations: None,
+        };
+        let mut content = adk_core::Content::new("model");
+        content.parts = vec![call("a"), call("b"), answer("b", json!(2)), answer("a", json!(1))];
+        let request = LlmRequest::new("scripted", vec![content]);
+        let results: Vec<_> = function_calls(&request)
+            .iter()
+            .map(|call| call.result.map(|result| result.response.clone()))
+            .collect();
+        assert_eq!(results, [Some(json!(1)), Some(json!(2))]);
     }
 
     #[test]
