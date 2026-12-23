@@ -153,7 +153,7 @@ In an ordinary agent tree, the runner checks every handoff — from a model's `t
 | Stage | Guarantee |
 |-------|-----------|
 | Identity | The run acts for its session's user; a run configured to act for another subject fails with `identity.subject_mismatch` unless `subject_delegation` allows it |
-| Input screening | Every agent's input guardrails screen the user message before it is saved |
+| Input screening | Every agent's input guardrails screen the user message before it is saved, [except in graphs](../docs/official_docs/agents/graph-agents.md#which-guardrails-see-the-users-message) |
 | Plugin `on_event` | Sees every event the run yields, including a `before_run` early exit, a cancelled run's answers to its calls in flight, and a budget stop event |
 | Cancellation | `Runner::interrupt(session_id)` stops a run; each call still in flight is answered `{"status": "outcome_unknown"}`, persisted, and yielded |
 | Steering | `Runner::steer(identity, content)` screens a message like the run's own and queues it on that run; an agent takes it after a tool step and the runner saves it as a user event, or its `SteerReceipt` returns it when the run ends first. `adk-surface`'s `send` and `steer` commands, `Kernel::steer` and the kernel's chat gateway call it for a message that arrives while a turn runs |

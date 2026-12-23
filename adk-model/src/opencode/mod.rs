@@ -212,8 +212,14 @@ impl Llm for OpenCodeClient {
     fn schema_adapter(&self) -> &dyn SchemaAdapter {
         self.inner.schema_adapter()
     }
+    fn context_window(&self) -> Option<u64> {
+        self.inner.context_window()
+    }
     fn data_locality(&self) -> adk_core::DataLocality {
         self.inner.data_locality()
+    }
+    async fn prewarm(&self) -> Result<(), AdkError> {
+        self.inner.prewarm().await
     }
     // The protocol client's endpoint, under the provider OpenCode's responses are attributed to.
     fn data_destinations(&self) -> Vec<adk_core::DataDestination> {

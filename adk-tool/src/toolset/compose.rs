@@ -1,4 +1,6 @@
-use adk_core::{ReadonlyContext, Result, Tool, ToolContext, ToolPredicate, Toolset};
+use adk_core::{
+    Content, LlmRequest, ReadonlyContext, Result, Tool, ToolContext, ToolPredicate, Toolset,
+};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
@@ -52,6 +54,14 @@ impl Toolset for FilteredToolset {
     async fn tools(&self, ctx: Arc<dyn ReadonlyContext>) -> Result<Vec<Arc<dyn Tool>>> {
         let all = self.inner.tools(ctx).await?;
         Ok(all.into_iter().filter(|t| (self.predicate)(t.as_ref())).collect())
+    }
+
+    async fn process_llm_request(
+        &self,
+        ctx: Arc<dyn ReadonlyContext>,
+        request: &mut LlmRequest,
+    ) -> Result<()> {
+        self.inner.process_llm_request(ctx, request).await
     }
 
     /// Closes the inner toolset.
@@ -125,6 +135,18 @@ impl Toolset for MergedToolset {
         Ok(merged)
     }
 
+    /// Lets every inner toolset add its guidance, in registration order.
+    async fn process_llm_request(
+        &self,
+        ctx: Arc<dyn ReadonlyContext>,
+        request: &mut LlmRequest,
+    ) -> Result<()> {
+        for toolset in &self.inner {
+            toolset.process_llm_request(ctx.clone(), request).await?;
+        }
+        Ok(())
+    }
+
     /// Closes every inner toolset, concurrently, so each one's close timeout runs at once.
     async fn close(&self) {
         futures::future::join_all(self.inner.iter().map(|toolset| toolset.close())).await;
@@ -174,6 +196,28 @@ impl Toolset for PrefixedToolset {
             .collect())
     }
 
+    /// Lets the inner toolset add its guidance, then says how the prefix changes the names.
+    async fn process_llm_request(
+        &self,
+        ctx: Arc<dyn ReadonlyContext>,
+        request: &mut LlmRequest,
+    ) -> Result<()> {
+        let contents = request.contents.len();
+        self.inner.process_llm_request(ctx, request).await?;
+        // The guidance was written for the inner toolset's own tool names.
+        if request.contents.len() > contents {
+            let (inner, prefix) = (self.inner.name(), &self.prefix);
+            request.contents.insert(
+                0,
+                Content::new("user").with_text(format!(
+                    "The tool guidance of `{inner}` names its tools without their prefix. Add \
+                     `{prefix}_` to each name when you call it."
+                )),
+            );
+        }
+        Ok(())
+    }
+
     /// Closes the inner toolset.
     async fn close(&self) {
         self.inner.close().await;
@@ -203,6 +247,14 @@ impl Tool for PrefixedTool {
 
     fn description(&self) -> &str {
         &self.prefixed_description
+    }
+
+    fn declaration(&self) -> Value {
+        let mut declaration = self.inner.declaration();
+        if let Some(fields) = declaration.as_object_mut() {
+            fields.insert("name".to_string(), Value::String(self.prefixed_name.clone()));
+        }
+        declaration
     }
 
     fn enhanced_description(&self) -> String {
@@ -265,6 +317,10 @@ impl Tool for PrefixedTool {
         self.inner.batch_group()
     }
 
+    fn is_agent_delegation(&self) -> bool {
+        self.inner.is_agent_delegation()
+    }
+
     fn annotations(&self) -> Option<&Value> {
         self.inner.annotations()
     }
@@ -275,6 +331,10 @@ impl Tool for PrefixedTool {
 
     fn timeout_override(&self) -> Option<Option<std::time::Duration>> {
         self.inner.timeout_override()
+    }
+
+    fn is_builtin(&self) -> bool {
+        self.inner.is_builtin()
     }
 
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value> {

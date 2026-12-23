@@ -32,8 +32,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use adk_core::{
-    AdkError, Llm, LlmRequest, LlmResponseStream, NativeWebSearch, Result as AdkResult,
-    SchemaAdapter,
+    AdkError, Llm, LlmRequest, LlmResponseStream, ModelCallScope, NativeWebSearch,
+    Result as AdkResult, SchemaAdapter,
 };
 use agent_client_protocol::v1::schema::{DisableProviderRequest, SetProviderRequest};
 pub use agent_client_protocol::v1::schema::{
@@ -253,6 +253,22 @@ impl Llm for SwitchableModel {
         stream: bool,
     ) -> AdkResult<LlmResponseStream> {
         self.require()?.generate_content(req, stream).await
+    }
+
+    async fn generate_content_metered(
+        &self,
+        scope: &ModelCallScope,
+        req: LlmRequest,
+        stream: bool,
+    ) -> AdkResult<LlmResponseStream> {
+        self.require()?.generate_content_metered(scope, req, stream).await
+    }
+
+    async fn prewarm(&self) -> AdkResult<()> {
+        match self.current() {
+            Some(model) => model.prewarm().await,
+            None => Ok(()),
+        }
     }
 
     fn schema_adapter(&self) -> &dyn SchemaAdapter {
@@ -512,6 +528,35 @@ mod tests {
         let mut stream = model.generate_content(LlmRequest::new("m", Vec::new()), false).await?;
         let response = stream.next().await.expect("a response")?;
         Ok(response.content.expect("content").parts[0].text().unwrap_or_default().to_string())
+    }
+
+    /// A switch around a fallback chain is metered as each provider call the chain makes.
+    #[tokio::test]
+    async fn a_chain_behind_the_switch_is_metered_per_provider() {
+        use adk_model::{FallbackLlm, ScriptedLlm, ScriptedResponse};
+
+        let down = AdkError::new(
+            adk_core::ErrorComponent::Model,
+            adk_core::ErrorCategory::Unavailable,
+            "model.test.unavailable",
+            "down",
+        );
+        let chain = FallbackLlm::builder(Arc::new(ScriptedLlm::new(
+            "gpt-6.1-sol",
+            [ScriptedResponse::error(down)],
+        )))
+        .fallback(Arc::new(ScriptedLlm::new("claude-haiku-5-5", [ScriptedResponse::text("ok")])))
+        .build();
+        let model = SwitchableModel::new(Arc::new(chain));
+        let tracker = Arc::new(adk_core::BudgetTracker::new(adk_core::RunBudget::new()));
+        let scope = ModelCallScope::new().with_budget(tracker.clone());
+
+        let request = LlmRequest::new("gpt-6.1-sol", Vec::new());
+        let responses: Vec<_> =
+            scope.generate(&model, request, false).await.unwrap().collect().await;
+
+        assert!(responses.iter().all(Result::is_ok), "{responses:?}");
+        assert_eq!(tracker.usage().model_calls, 2);
     }
 
     fn providers(main: &SwitchableModel, helper: &SwitchableModel) -> ModelProviders {

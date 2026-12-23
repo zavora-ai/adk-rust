@@ -483,6 +483,38 @@ impl Tool for DriverTool {
         self.inner.timeout_override()
     }
 
+    fn is_builtin(&self) -> bool {
+        self.inner.is_builtin()
+    }
+
+    fn required_scopes(&self) -> &[&str] {
+        self.inner.required_scopes()
+    }
+
+    fn call_intent(&self, args: &Value) -> adk_core::CallIntent {
+        self.inner.call_intent(args)
+    }
+
+    fn requires_confirmation(&self, args: &Value) -> bool {
+        self.inner.requires_confirmation(args)
+    }
+
+    fn resource_lane(&self) -> Option<&str> {
+        self.inner.resource_lane()
+    }
+
+    fn batch_group(&self) -> Option<adk_core::BatchGroup> {
+        self.inner.batch_group()
+    }
+
+    fn is_agent_delegation(&self) -> bool {
+        self.inner.is_agent_delegation()
+    }
+
+    fn approval_evidence(&self, args: &Value) -> Vec<adk_core::Evidence> {
+        self.inner.approval_evidence(args)
+    }
+
     async fn execute(&self, ctx: Arc<dyn ToolContext>, args: Value) -> Result<Value> {
         let arguments = match args {
             Value::Object(arguments) => arguments,

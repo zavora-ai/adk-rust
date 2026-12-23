@@ -1,6 +1,6 @@
 //! Skills loaded through `SkillToolset` stay active together: the next skill keeps the tools
-//! of the one before it, `max_active_skills` counts them, and an agent that a workflow or a
-//! team runs has the skills it loaded and no other agent's.
+//! of the one before it, one past `max_active_skills` takes the oldest one's place, and an agent
+//! that a workflow or a team runs has the skills it loaded and no other agent's.
 #![cfg(feature = "skills-progressive-disclosure")]
 
 use adk_agent::{
@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Answers each request with the next scripted reply and keeps the requests.
@@ -43,6 +44,13 @@ impl ScriptedModel {
                 names
             })
             .collect()
+    }
+
+    /// The requests that carry a failed tool call.
+    fn failures(&self) -> usize {
+        let requests = self.requests.lock().unwrap();
+        let text = |request: &LlmRequest| serde_json::to_string(&request.contents).unwrap();
+        requests.iter().filter(|request| text(request).contains("failed")).count()
     }
 
     /// The last request as JSON text.
@@ -77,6 +85,7 @@ impl Llm for ScriptedModel {
 
 /// One model response that loads each of `skills`.
 fn load(skills: &[&str]) -> Content {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
     Content {
         role: "model".to_string(),
         parts: skills
@@ -84,7 +93,7 @@ fn load(skills: &[&str]) -> Content {
             .map(|skill| Part::FunctionCall {
                 name: "load_skill".to_string(),
                 args: json!({ "skill_name": skill }),
-                id: Some(format!("load-{skill}")),
+                id: Some(format!("load-{}", CALLS.fetch_add(1, Ordering::Relaxed))),
                 thought_signature: None,
             })
             .collect(),
@@ -209,21 +218,52 @@ async fn skills_loaded_in_one_response_are_all_active() {
 }
 
 #[tokio::test]
-async fn the_active_skill_limit_counts_every_loaded_skill() {
+async fn a_skill_past_the_limit_takes_the_oldest_ones_place() {
     for turns in [
         vec![load(&["alpha"]), load(&["beta"]), load(&["gamma"])],
         vec![load(&["alpha", "beta", "gamma"])],
+        vec![load(&["alpha", "beta"]), load(&["gamma"])],
     ] {
         let (_root, toolset) = skills(2);
         let model = ScriptedModel::new(turns);
 
         run(agent("solo", &model, &toolset)).await;
 
-        assert_eq!(model.skill_tools().last().unwrap(), &["alpha_tool", "beta_tool"]);
-        // The refused load is the last result the model sees.
+        assert_eq!(model.skill_tools().last().unwrap(), &["beta_tool", "gamma_tool"]);
+        // The model learns which skill it no longer has.
         let last = model.last_request();
-        assert!(last.contains("tool 'load_skill' failed"), "{last}");
+        assert!(last.contains(r#""deactivatedSkills":["alpha"]"#), "{last}");
+        assert_eq!(model.failures(), 0, "{last}");
     }
+}
+
+#[tokio::test]
+async fn loading_an_active_skill_again_makes_it_the_newest() {
+    for turns in [
+        vec![load(&["alpha"]), load(&["beta"]), load(&["alpha"]), load(&["gamma"])],
+        vec![load(&["alpha", "beta", "alpha", "gamma"])],
+    ] {
+        let (_root, toolset) = skills(2);
+        let model = ScriptedModel::new(turns);
+
+        run(agent("solo", &model, &toolset)).await;
+
+        assert_eq!(model.skill_tools().last().unwrap(), &["alpha_tool", "gamma_tool"]);
+        assert!(model.last_request().contains(r#""deactivatedSkills":["beta"]"#));
+    }
+}
+
+/// The limit never ends a session's use of skills, however many it loads.
+#[tokio::test]
+async fn a_long_session_keeps_loading_skills() {
+    let (_root, toolset) = skills(2);
+    let turns = ["alpha", "beta", "gamma"].iter().cycle().take(20).map(|skill| load(&[skill]));
+    let model = ScriptedModel::new(turns.collect());
+
+    run(agent("solo", &model, &toolset)).await;
+
+    assert_eq!(model.skill_tools().last().unwrap(), &["alpha_tool", "beta_tool"]);
+    assert_eq!(model.failures(), 0);
 }
 
 #[tokio::test]
