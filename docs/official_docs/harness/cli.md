@@ -267,7 +267,9 @@ apply where the mode would ask.
 The banner shows the workspace, mode, shell isolation, team members and session id. The
 first time a workspace has instruction files (`AGENTS.md`, or a fallback name without one), the
 REPL lists them with their sizes and hashes and asks whether to trust them; untrusted files
-are listed to the model but not loaded. A trust decision covers the files' exact content:
+are listed to the model but not loaded. A file that is a symbolic link is listed with its target,
+and is never loaded when it leads outside the git repository or to an
+[excluded file](shell-and-sandbox.md#secret-files) such as `.env`. A trust decision covers the files' exact content:
 after an instruction file is edited, added or removed, the files are not loaded and the REPL
 asks again.
 
@@ -277,12 +279,19 @@ The same decision covers what the workspace starts on your computer outside any 
 |---|---|
 | `.mcp.json` in the workspace root | One line per server: its command, arguments and the names of its environment variables |
 | The hooks of `.adk/harness.toml` | One line per hook |
-| The workspace files those servers and hooks run | Each path |
+| The [workspace files those servers and hooks run](shell-and-sandbox.md#programs-of-servers-and-hooks) | Each path, and the servers for which no program was recognised |
 
 Any change to one of them, by an edit or a `git pull`, needs a new decision, and until then no
 server or hook of the workspace runs. Without a terminal the run lists what it did not start
-and goes on without it. A server's files are checked again just before it starts, so one that
-changed since the decision starts nothing.
+and goes on without it. The files are checked again just before each server starts and each hook
+runs. A server whose files changed since the harness started does not start, and a hook
+[counts as failed](hooks.md#when-a-hook-fails), so a `pre_tool` hook blocks the call; start the
+harness again to decide on the change.
+
+> **Important:** the decision covers the files named above, not the files those programs load in
+> turn, such as the modules a server imports. `adk-rust` runs the programs again at every start,
+> outside the sandbox, so look at what changed in the workspace before you start it. The prompt
+> says so whenever there is a server or a hook.
 
 > **Note:** a workspace trusted by 3.0 is asked about once more when it has a `.mcp.json`, or
 > hooks that run a script in the workspace. Any other keeps its decision. `--trust` and

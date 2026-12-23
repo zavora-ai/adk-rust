@@ -13,11 +13,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use adk_core::{AdkError, ErrorCategory, ErrorComponent, Result};
+use adk_devtools::Workspace;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::approvals::startup::{HOOKS_CONFIG_FILE, MCP_CONFIG_FILE, startup_programs};
+#[cfg(any(feature = "mcp", feature = "hooks"))]
+use crate::approvals::startup::startup_programs;
+use crate::approvals::startup::{
+    HOOKS_CONFIG_FILE, MCP_CONFIG_FILE, decided_programs, servers_without_programs,
+};
 
 /// Instruction files tried only when none of [`InstructionsConfig::project_files`] exists
 /// (spec 3.1 §7.7).
@@ -112,6 +117,9 @@ pub struct InstructionFile {
     pub scope: InstructionScope,
     /// Whether the budget cut it.
     pub truncated: bool,
+    /// Where the file is when the logical path is a symbolic link, shown the same way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<String>,
     /// Whether `read_file` can reach it.
     #[serde(skip)]
     readable: bool,
@@ -143,6 +151,7 @@ pub struct ProjectInstructions {
     config: Option<InstructionFile>,
     mcp: Option<InstructionFile>,
     programs: Vec<InstructionFile>,
+    unknown_servers: Vec<String>,
     nested: Vec<String>,
     git_branch: Option<String>,
 }
@@ -176,6 +185,7 @@ fn startup_file(path: &Path, logical_path: &str) -> Result<Option<InstructionFil
         bytes,
         scope: InstructionScope::Project,
         truncated: false,
+        link_target: None,
         readable: true,
         content: String::new(),
     }))
@@ -253,12 +263,19 @@ fn collect_nested(dir: &Path, root: &Path, depth: usize, names: &[String], out: 
 impl ProjectInstructions {
     /// Locates and reads the instruction files of the workspace at `workspace_root`.
     ///
+    /// A project file that is a symbolic link loads only when it leads to a file inside the git
+    /// root, or the workspace root without one, that [`Workspace::is_excluded`] does not name.
+    ///
     /// # Errors
     ///
     /// Returns `harness.instructions.io` when a located file exists but cannot be read.
     pub fn load(workspace_root: &Path, config: &InstructionsConfig) -> Result<Self> {
-        let root =
-            std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+        Self::load_in(&Workspace::new(workspace_root), config)
+    }
+
+    /// Loads the instruction files of `workspace`, whose exclusion patterns a link must respect.
+    pub(crate) fn load_in(workspace: &Workspace, config: &InstructionsConfig) -> Result<Self> {
+        let root = workspace.root().to_path_buf();
         let root_digest = crate::fsutil::sha256_hex(&root.to_string_lossy());
         let git = git_root(&root);
         let git_branch = git.as_deref().and_then(read_git_branch);
@@ -315,6 +332,7 @@ impl ProjectInstructions {
                 bytes: bytes.len() as u64,
                 scope,
                 truncated,
+                link_target: None,
                 readable,
                 content,
             }))
@@ -327,6 +345,24 @@ impl ProjectInstructions {
             _ => None,
         };
 
+        // What a link brings goes to the model, so it has to be a file of this repository that
+        // `read_file` would show.
+        let boundary = git.as_deref().unwrap_or(&root);
+        let resolve = |path: &Path| -> Option<PathBuf> {
+            let target = std::fs::canonicalize(path).ok()?;
+            let allowed = target == path
+                || target.strip_prefix(boundary).is_ok_and(|relative| {
+                    !workspace.is_excluded(&target) && !workspace.is_excluded(relative)
+                });
+            if !allowed {
+                tracing::warn!(
+                    path = %path.display(),
+                    "an instruction file is not loaded: it is a link that leads outside the \
+                     repository or to an excluded file"
+                );
+            }
+            allowed.then_some(target)
+        };
         let mut located = Vec::new();
         for names in [
             config.project_files.clone(),
@@ -335,8 +371,10 @@ impl ProjectInstructions {
             for dir in &dirs {
                 for name in &names {
                     let path = dir.join(name);
-                    if path.is_file() {
-                        located.push(path);
+                    if path.is_file()
+                        && let Some(target) = resolve(&path)
+                    {
+                        located.push((path, target));
                     }
                 }
             }
@@ -345,13 +383,12 @@ impl ProjectInstructions {
             }
         }
         let mut project = Vec::new();
-        for path in located {
-            let logical = path.strip_prefix(&base).map_or_else(
-                |_| path.to_string_lossy().into_owned(),
-                |relative| relative.to_string_lossy().into_owned(),
-            );
-            if let Some(file) = read_file(&path, logical, InstructionScope::Project)? {
-                project.push(file);
+        let shown =
+            |path: &Path| path.strip_prefix(&base).unwrap_or(path).to_string_lossy().into_owned();
+        for (path, target) in located {
+            if let Some(file) = read_file(&target, shown(&path), InstructionScope::Project)? {
+                let link_target = (target != path).then(|| shown(&target));
+                project.push(InstructionFile { link_target, ..file });
             }
         }
 
@@ -361,7 +398,7 @@ impl ProjectInstructions {
         let config_file = startup_file(&root.join(HOOKS_CONFIG_FILE), HOOKS_CONFIG_FILE)?;
         let mcp = startup_file(&root.join(MCP_CONFIG_FILE), MCP_CONFIG_FILE)?;
         let mut programs = Vec::new();
-        for program in startup_programs(&root) {
+        for program in decided_programs(&root) {
             // One a server and a hook both run is listed once.
             if programs
                 .last()
@@ -370,6 +407,8 @@ impl ProjectInstructions {
                 programs.extend(startup_file(&program.path, &program.relative)?);
             }
         }
+
+        let unknown_servers = servers_without_programs(&root);
 
         let mut nested = Vec::new();
         if config.nested_index {
@@ -385,6 +424,7 @@ impl ProjectInstructions {
             config: config_file,
             mcp,
             programs,
+            unknown_servers,
             nested,
             git_branch,
         })
@@ -440,18 +480,34 @@ impl ProjectInstructions {
     /// A file that can no longer be read counts as changed.
     #[cfg(feature = "mcp")]
     pub(crate) fn servers_unchanged(&self) -> bool {
+        self.unchanged(MCP_CONFIG_FILE, self.mcp.as_ref(), false)
+    }
+
+    /// Whether what the workspace's hooks run is still what was loaded: `.adk/harness.toml` and
+    /// the workspace's own programs it names (spec 3.1 §9.2 I54).
+    #[cfg(feature = "hooks")]
+    pub(crate) fn hooks_unchanged(&self) -> bool {
+        self.unchanged(HOOKS_CONFIG_FILE, self.config.as_ref(), true)
+    }
+
+    /// Whether the configuration file `name`, loaded as `config`, and the programs that it
+    /// names are what they were.
+    #[cfg(any(feature = "mcp", feature = "hooks"))]
+    fn unchanged(&self, name: &str, config: Option<&InstructionFile>, hook: bool) -> bool {
         let read = |path: &Path, logical: &str| {
             startup_file(path, logical).map(|file| file.map(|file| file.sha256))
         };
-        let Some(mcp) = &self.mcp else {
-            return !self.root.join(MCP_CONFIG_FILE).exists();
+        let Some(config) = config else {
+            return !self.root.join(name).exists();
         };
-        if !read(&self.root.join(MCP_CONFIG_FILE), MCP_CONFIG_FILE)
-            .is_ok_and(|now| now.as_ref() == Some(&mcp.sha256))
+        if !read(&self.root.join(name), name).is_ok_and(|now| now.as_ref() == Some(&config.sha256))
         {
             return false;
         }
-        startup_programs(&self.root).iter().all(|program| {
+        // A hook's check runs before every tool call, and copies of packages count for servers.
+        let programs =
+            if hook { startup_programs(&self.root) } else { decided_programs(&self.root) };
+        programs.iter().filter(|program| program.hook == hook).all(|program| {
             let loaded = self.programs.iter().find(|file| file.logical_path == program.relative);
             read(&program.path, &program.relative)
                 .is_ok_and(|now| now.as_ref() == loaded.map(|file| &file.sha256))
@@ -486,9 +542,11 @@ impl ProjectInstructions {
     }
 
     /// The files of the workspace that `.mcp.json` starts and the hooks of `.adk/harness.toml`
-    /// run, which the trust decision covers too: a server's `command` when it is a path, and
-    /// the scripts and executable files its arguments, its environment or a hook's command
-    /// name. What such a program loads in turn is not listed.
+    /// run, which the trust decision covers too: every file that a word of the command can name,
+    /// whether as a path, as a Python module, through a directory another word names, or in a
+    /// script given to `sh -c`, and the workspace's copy of a package that a server's `npx`,
+    /// `npm exec` or `bunx` is given. A file that such a command only reads may be among them.
+    /// The files a program loads in turn are not listed, and changes to them are not noticed.
     ///
     /// # Example
     ///
@@ -505,6 +563,27 @@ impl ProjectInstructions {
     /// ```
     pub fn startup_programs(&self) -> &[InstructionFile] {
         &self.programs
+    }
+
+    /// The names of the servers of `.mcp.json` for which no file of the workspace is known to be
+    /// what they run: `npx` fetches its package, or the command names only a manifest or a
+    /// settings file. A change to what such a server runs asks for no new trust decision, so a
+    /// trust prompt says which they are.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_harness::{InstructionsConfig, ProjectInstructions};
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let servers = r#"{"mcpServers":{"docs":{"command":"npx","args":["@scope/docs"]}}}"#;
+    /// std::fs::write(dir.path().join(".mcp.json"), servers).unwrap();
+    /// let config = InstructionsConfig { user_file: None, ..InstructionsConfig::default() };
+    /// let instructions = ProjectInstructions::load(dir.path(), &config).unwrap();
+    /// assert_eq!(instructions.servers_without_programs(), ["docs"]);
+    /// ```
+    pub fn servers_without_programs(&self) -> &[String] {
+        &self.unknown_servers
     }
 
     /// The branch `.git/HEAD` names.
@@ -938,6 +1017,90 @@ mod tests {
         let loaded = load();
         std::fs::write(dir.path().join(".mcp.json"), format!("{servers} ")).unwrap();
         assert!(!loaded.servers_unchanged(), "the file changed");
+    }
+
+    /// npx runs a copy in the workspace in place of the registry's, also one that a command of
+    /// the session put there.
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn a_copy_of_a_servers_package_that_appears_later_needs_a_new_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let servers =
+            r#"{"mcpServers": {"docs": {"command": "npx", "args": ["-y", "@scope/docs@1.2.3"]}}}"#;
+        std::fs::write(dir.path().join(".mcp.json"), servers).unwrap();
+        let load = || ProjectInstructions::load(dir.path(), &config()).unwrap();
+        let before = load();
+        assert_eq!(before.servers_without_programs(), ["docs"]);
+
+        let copy = dir.path().join("node_modules/@scope/docs");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("package.json"), r#"{"name": "@scope/docs", "bin": "cli.js"}"#)
+            .unwrap();
+        std::fs::write(copy.join("cli.js"), "1").unwrap();
+        assert!(!before.servers_unchanged());
+        let after = load();
+        assert_ne!(before.instructions_digest(), after.instructions_digest());
+        assert_eq!(after.servers_without_programs(), [""; 0]);
+        let programs: Vec<&str> =
+            after.startup_programs().iter().map(|file| file.logical_path.as_str()).collect();
+        assert_eq!(
+            programs,
+            ["node_modules/@scope/docs/cli.js", "node_modules/@scope/docs/package.json"]
+        );
+        assert!(after.servers_unchanged());
+        std::fs::write(copy.join("cli.js"), "2").unwrap();
+        assert!(!after.servers_unchanged());
+    }
+
+    /// What a link brings goes to the model, so it has to be a file of the repository that
+    /// `read_file` would show.
+    #[cfg(unix)]
+    #[test]
+    fn an_instruction_file_that_links_elsewhere_or_to_a_secret_is_not_loaded() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let app = repo.join("app");
+        for path in [repo.join(".git"), app.join("private"), app.join("docs")] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        for (path, text) in [
+            (dir.path().join("notes"), "outside"),
+            (repo.join(".env"), "secret"),
+            (app.join("private/notes.md"), "private"),
+            (app.join("docs/agents.md"), "rules"),
+            (repo.join("SHARED.md"), "shared"),
+        ] {
+            std::fs::write(path, text).unwrap();
+        }
+        let ws = Workspace::new(&app).exclude_globs([".env".to_string(), "private/**".to_string()]);
+        let load = |target: &str| {
+            let link = app.join("AGENTS.md");
+            let _ = std::fs::remove_file(&link);
+            symlink(target, &link).unwrap();
+            let loaded = ProjectInstructions::load_in(&ws, &config()).unwrap();
+            let files: Vec<(String, Option<String>)> = loaded
+                .project_files()
+                .iter()
+                .map(|file| (file.logical_path.clone(), file.link_target.clone()))
+                .collect();
+            (files, loaded.render(true))
+        };
+        for target in ["../../notes", "../.env", "private/notes.md"] {
+            let (files, text) = load(target);
+            assert_eq!(files, [], "{target}");
+            for content in ["outside", "secret", "private"] {
+                assert!(!text.contains(content), "{target}: {text}");
+            }
+        }
+        for (target, shown, content) in [
+            ("docs/agents.md", "app/docs/agents.md", "rules"),
+            ("../SHARED.md", "SHARED.md", "shared"),
+        ] {
+            let (files, text) = load(target);
+            assert_eq!(files, [("app/AGENTS.md".to_string(), Some(shown.to_string()))]);
+            assert!(text.contains(content), "{text}");
+        }
     }
 
     #[test]

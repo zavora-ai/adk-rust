@@ -231,6 +231,8 @@ fn the_trust_prompt_lists_each_mcp_server_command() {
     );
     terminal.expect("MCP servers in .mcp.json that would start now");
     terminal.expect("docs: sh -c \"touch started\" (sets DOCS_TOKEN)");
+    terminal.expect("No workspace file was recognised as what these servers run");
+    terminal.expect("Files these programs load in turn are not checked.");
     terminal.expect("Trust them? [y/N] >");
     terminal.send("n\r");
     terminal.expect("You >");
@@ -238,7 +240,84 @@ fn the_trust_prompt_lists_each_mcp_server_command() {
     terminal.expect("Read it.");
     let output = terminal.finish();
     assert!(!output.contains("hush") && !output.contains("off:"), "{output}");
+    let output = turn(home.path(), ws.path(), false);
+    assert!(
+        output.contains("No workspace file was recognised as what these servers run")
+            && output.contains("Files these programs load in turn are not checked."),
+        "{output}"
+    );
     assert!(!ws.path().join("started").exists(), "an untrusted server started:\n{output}");
+}
+
+/// The trust prompt says where an instruction file that is a link leads, and leaves out one that
+/// leads out of the workspace.
+#[cfg(unix)]
+#[test]
+fn the_trust_prompt_names_the_target_of_a_linked_instruction_file() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir(ws.path().join("docs")).unwrap();
+    std::fs::write(ws.path().join("docs/rules.md"), "rules").unwrap();
+    std::os::unix::fs::symlink("docs/rules.md", ws.path().join("AGENTS.md")).unwrap();
+    let args = ["--dir", &dir_arg(ws.path()), "--ephemeral", "--model-script", READ_README];
+    let mut terminal = Terminal::spawn_in(&repl(&args), home.path(), ws.path());
+    terminal.expect("AGENTS.md -> docs/rules.md");
+    terminal.expect("Trust them? [y/N] >");
+    terminal.send("n\r");
+    terminal.expect("You >");
+    terminal.finish();
+
+    std::fs::write(home.path().join("notes"), "notes").unwrap();
+    std::fs::remove_file(ws.path().join("AGENTS.md")).unwrap();
+    std::os::unix::fs::symlink(home.path().join("notes"), ws.path().join("AGENTS.md")).unwrap();
+    let mut terminal = Terminal::spawn_in(&repl(&args), home.path(), ws.path());
+    terminal.expect("You >");
+    let output = terminal.finish();
+    assert!(!output.contains("Trust them?"), "{output}");
+}
+
+/// A trusted workspace hook runs what the decision covered: once its script changes, the hook
+/// counts as failed instead of running, so one that checks calls blocks them, until the harness
+/// starts again.
+#[test]
+fn a_hook_whose_script_changes_while_the_harness_runs_does_not_run() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = workspace_with_hooks();
+    std::fs::create_dir(ws.path().join("tools")).unwrap();
+    let script = ws.path().join("tools/check.sh");
+    std::fs::write(&script, "touch ../checked\necho '{}'\n").unwrap();
+    std::fs::write(
+        ws.path().join(".adk/harness.toml"),
+        "[[hooks]]\nevent = \"pre_tool\"\ncommand = \"cd tools && sh ./check.sh\"\n",
+    )
+    .unwrap();
+    let read = r#"{"call": {"name": "read_file", "args": {"path": "README.md"}}}"#;
+    let answers = format!(r#"[{read}, {{"text": "First."}}, {read}, {{"text": "Second."}}]"#);
+    let mut terminal = Terminal::spawn_in(
+        &repl(&[
+            "--dir",
+            &dir_arg(ws.path()),
+            "--trust",
+            "--ephemeral",
+            "--model-script",
+            &answers,
+        ]),
+        home.path(),
+        ws.path(),
+    );
+    terminal.expect("You >");
+    terminal.send("one\r");
+    terminal.expect("a project");
+    terminal.expect("First.");
+    terminal.expect("You >");
+    assert!(ws.path().join("checked").exists(), "a trusted hook runs");
+    std::fs::write(&script, "touch ../ran\necho '{}'\n").unwrap();
+    terminal.send("two\r");
+    terminal.expect("changed since the harness loaded it");
+    terminal.expect("Second.");
+    terminal.expect("You >");
+    terminal.finish();
+    assert!(!ws.path().join("ran").exists(), "a script no decision covered ran");
 }
 
 #[test]

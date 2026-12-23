@@ -102,6 +102,10 @@ pub(crate) struct ProtectedPaths {
     /// Existing secret files and directories no sandboxed command may read.
     #[cfg(any(feature = "sandbox", feature = "docker"))]
     pub(crate) unreadable: Vec<super::scan::Unreadable>,
+    /// Directories that are kept whole although only something in them is protected or secret,
+    /// each with whether commands also cannot read what it holds.
+    #[cfg(any(feature = "sandbox", feature = "docker"))]
+    pub(crate) whole: Vec<(PathBuf, bool)>,
 }
 
 impl ProtectedPaths {
@@ -160,7 +164,8 @@ pub(crate) fn root_protected_paths(root: &Path) -> ProtectedPaths {
 /// Adds what a read-write sandbox keeps read-only of the gitdir at `gitdir`: its `hooks`,
 /// `config` and `info` when all three exist and none is a symlink, and then the same for
 /// each submodule gitdir under its `modules`; otherwise the whole gitdir. A directory holding
-/// a `HEAD` file is a gitdir; symlinks are not followed.
+/// a `HEAD` file is a gitdir; symlinks are not followed. A directory of `modules` that cannot
+/// be listed, or lies deeper than a submodule's name reaches, stays read-only whole.
 pub(super) fn push_gitdir(gitdir: &Path, present: &mut Vec<PathBuf>) {
     let mut gitdirs = vec![(gitdir.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = gitdirs.pop() {
@@ -174,10 +179,14 @@ pub(super) fn push_gitdir(gitdir: &Path, present: &mut Vec<PathBuf>) {
         present.extend(entries);
         let mut pending = vec![(dir.join("modules"), depth)];
         while let Some((parent, depth)) = pending.pop() {
-            if depth >= MODULES_DEPTH {
-                continue;
-            }
-            let Ok(children) = std::fs::read_dir(&parent) else { continue };
+            let children = match std::fs::read_dir(&parent) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(children) if depth < MODULES_DEPTH => children,
+                Ok(_) | Err(_) => {
+                    present.push(parent);
+                    continue;
+                }
+            };
             for child in children.flatten() {
                 if !child.file_type().is_ok_and(|kind| kind.is_dir()) {
                     continue;
