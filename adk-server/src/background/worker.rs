@@ -54,9 +54,11 @@
 //! | Wall time | The time the run spent executing. The time it is parked — waiting for a person, frozen, asleep — is not counted |
 //!
 //! A run already at a limit when it is continued makes no further model call: it finishes
-//! `Failed` with the `budget.*` error, which is not retried. A call in flight when a process
-//! dies is not counted, since nothing reported what it used; `max_attempts` bounds how often
-//! that can happen.
+//! `Failed` with the `budget.*` error, which is not retried. When a process dies, what the run
+//! spent since its last persisted event is not counted: a model call in flight, and the calls
+//! of a delegate or an agent tool that was running. `max_attempts` bounds how often that can
+//! happen. A worker of a version before 3.1 records nothing, so an attempt it runs is not
+//! counted either: stop those workers before starting this version's.
 //!
 //! A background sub-agent's run ([`DurableSubagents`](super::DurableSubagents)) also carries
 //! `subagent`: its slice covers every run of the sub-agent's session, except for the wall
@@ -1709,6 +1711,9 @@ impl DurableWorker {
         )
         .await?;
 
+        // This attempt's alone: the session can already have the attempt that replaced it, which
+        // an interrupt of the session would end as if the agent had answered nothing.
+        let interrupt = invocation.interrupt_token();
         let mut events = invocation.into_events();
         let mut text = String::new();
         let mut interrupted = false;
@@ -1719,7 +1724,7 @@ impl DurableWorker {
                 next = events.next() => next,
                 () = cancel.cancelled(), if !interrupted => {
                     interrupted = true;
-                    runner.interrupt_identity(runner.app_name(), user_id, &session_id);
+                    interrupt.cancel();
                     continue;
                 }
                 () = lease.stopped.cancelled(), if !interrupted => {
@@ -1729,7 +1734,7 @@ impl DurableWorker {
                         frozen = lease.frozen.load(Ordering::SeqCst),
                         "stopping the run at its model-call boundary"
                     );
-                    runner.interrupt_identity(runner.app_name(), user_id, &session_id);
+                    interrupt.cancel();
                     continue;
                 }
             };

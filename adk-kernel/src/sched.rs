@@ -499,7 +499,7 @@ pub(crate) struct AdmissionInput<'a> {
     pub(crate) daily_budget: Option<u64>,
     /// The model-call and token caps of the daily proactive budget.
     pub(crate) daily_calls_and_tokens: (Option<u64>, Option<u64>),
-    /// The cost cap of the process's own budget; 0 without one.
+    /// The cost the process declared; 0 without one, and once it has called a model.
     pub(crate) need: u64,
 }
 

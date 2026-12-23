@@ -1938,9 +1938,10 @@ struct Ticks {
 }
 
 /// Every scheduler tick: expires wake sets and fires time wakes, claims wake runs enqueued
-/// from outside the kernel, attributes spend, applies the agenda's decisions, makes the
-/// daily review, runs the admission sweep (preempted processes whose preemptor finished,
-/// processes waiting for a slot, budgets replenished), and measures the store.
+/// from outside the kernel, attributes spend, holds the processes whose daily limit it
+/// reached, applies the agenda's decisions, makes the daily review, runs the admission sweep
+/// (preempted processes whose preemptor finished, processes waiting for a slot, budgets
+/// replenished), and measures the store.
 fn spawn_maintenance(
     sup: Arc<Supervision>,
     router: WakeRouter,
@@ -1975,6 +1976,7 @@ fn spawn_maintenance(
                 sup.nudge();
             }
             sup.attribute_all().await;
+            sup.hold_all_over_cap().await;
             ticks.agenda.tick().await;
             ticks.agents.tick().await;
             sup.review().await;
@@ -3944,6 +3946,88 @@ mod tests {
             !crate::supervise::asleep_at_claim(&parked, Some(&row)),
             "the next claim runs the woken process"
         );
+    }
+
+    /// Holds the claims of a process while armed, once the kernel has decided on them.
+    #[derive(Default)]
+    struct HeldClaim {
+        armed: std::sync::atomic::AtomicBool,
+        held: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl ProgressSource for HeldClaim {
+        async fn usage(
+            &self,
+            _run: &adk_core::RunRecord,
+        ) -> Result<Option<crate::process::RunUsage>> {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.held.notify_one();
+                self.release.notified().await;
+            }
+            Ok(None)
+        }
+    }
+
+    /// The sleep request of a process can reach the turn its wake started, when the pass that
+    /// read the request runs late. Nothing suspended the process and its wake set is spent, so
+    /// it goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_woken_turn_its_spent_sleep_request_parks_goes_on() {
+        use adk_core::RunState;
+        use adk_model::{ScriptedLlm, ScriptedResponse};
+
+        let runs: Arc<dyn DurableRunStore> = Arc::new(InMemoryRunStore::new());
+        let agent = adk_agent::LlmAgentBuilder::new("agent")
+            .model(Arc::new(ScriptedLlm::new("scripted", [ScriptedResponse::text("done")])))
+            .build()
+            .unwrap();
+        let runner = Arc::new(
+            Runner::builder()
+                .app_name("adk-rust")
+                .agent(Arc::new(agent))
+                .session_service(Arc::new(adk_session::InMemorySessionService::new()))
+                .build()
+                .unwrap(),
+        );
+        let claim = Arc::new(HeldClaim::default());
+        let kernel = Kernel::builder()
+            .config(KernelConfig::default().with_scheduler_tick(Duration::from_millis(50)))
+            .run_store(Arc::clone(&runs))
+            .agent("adk-rust", runner)
+            .progress_source(claim.clone())
+            .build()
+            .unwrap();
+        kernel.start().await.unwrap();
+        let run =
+            NewRun::new("background", "adk-rust", "alice", "adk-rust", json!({ "text": "x" }));
+        let spec = ProcessSpec::new(ProcessKind::Scheduled)
+            .with_wake(WakeSet::any_of([crate::wake::Wake::Manual]));
+        let pid = kernel.processes().spawn(run, spec).await.unwrap().meta.pid;
+        let started = tokio::time::Instant::now();
+        loop {
+            let asleep = kernel.processes().get(&pid).await.unwrap().unwrap();
+            if asleep.run.state == RunState::Waiting && !asleep.meta.suspend_requested {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(5), "timed out waiting for the sleep");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        claim.armed.store(true, Ordering::SeqCst);
+        kernel.processes().resume(&pid).await.unwrap();
+        claim.held.notified().await;
+        assert!(kernel.inner.sup.suspend_local(&pid), "the woken turn is in flight");
+        claim.release.notify_one();
+        let started = tokio::time::Instant::now();
+        while runs.get(&pid).await.unwrap().unwrap().state != RunState::Completed {
+            assert!(started.elapsed() < Duration::from_secs(5), "timed out waiting for the turn");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let row = kernel.processes().get(&pid).await.unwrap().unwrap().meta;
+        assert_eq!(row.suspended_by, None);
+        kernel.stop().await.unwrap();
     }
 
     /// A cron sleeper run now (spec 3.2 §7.4 parity): refused while frozen, queued once per

@@ -298,6 +298,7 @@ struct ActiveRunCleanup {
 /// can durably correlate failures that happen before the first agent event.
 pub struct RunnerInvocation {
     invocation_id: InvocationId,
+    interrupt: CancellationToken,
     events: EventStream,
 }
 
@@ -305,6 +306,25 @@ impl RunnerInvocation {
     /// Returns the identity assigned to this invocation.
     pub fn invocation_id(&self) -> &InvocationId {
         &self.invocation_id
+    }
+
+    /// Returns the token that interrupts this invocation and no other.
+    ///
+    /// [`Runner::interrupt_identity`] interrupts every run in flight on a session. A host that
+    /// can have two of them there, as one that started a run again after its lease expired,
+    /// stops its own with this.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let invocation = runner.start_with_config(user_id, session_id, content, None).await?;
+    /// let interrupt = invocation.interrupt_token();
+    /// let events = invocation.into_events();
+    /// // From another task, while `events` is read:
+    /// interrupt.cancel();
+    /// ```
+    pub fn interrupt_token(&self) -> CancellationToken {
+        self.interrupt.clone()
     }
 
     /// Consumes the invocation and returns its event stream.
@@ -1239,6 +1259,7 @@ impl Runner {
             );
         }
         let active_runs = self.active_runs.clone();
+        let interrupt = session_token.clone();
         let effective_token = Some(session_token);
 
         // Built here rather than inside the generator: registration happens as soon
@@ -2390,7 +2411,7 @@ impl Runner {
         };
 
         let events: EventStream = Box::pin(events);
-        Ok(RunnerInvocation { invocation_id, events })
+        Ok(RunnerInvocation { invocation_id, interrupt, events })
     }
 
     /// Convenience method that accepts string arguments.

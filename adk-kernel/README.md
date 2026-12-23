@@ -97,7 +97,7 @@ builds a kernel from a harness (`Harness::kernel`).
 | Background sub-agents | `KernelBuilder::subagents` hosts them (`Kernel::subagents`): a parent's `start_subagent` spawns a process of kind `subagent` whose parent is the caller, on a budget slice of the caller's run and under its tools; status reaches the bus as `KernelEvent::Subagent` (and a `WebhookSink` filtered to it), the finish wakes the parent by steering its turn or with a `triggered:subagent` process, and `Kernel::start` tells parents a `kill -9` left untold. `SubagentHandle` gives the tools to an agent built before the kernel |
 | Service | `service::install` keeps `adk-rust up` running as the user: a launchd agent, a systemd user unit or a Windows service, logging to `<home>/kernel.log` and restarting on failure |
 | Agenda | `Kernel::agenda`: proposals (`propose`, `approve`, `reject`, `schedule`) under a `ProactivityPolicy` — held, put to the approvals inbox, or scheduled by the partition's mode, bounded by open items, a daily budget and quiet hours; the harness's `propose_followup` lands here |
-| Admission | Before a claimed process's first model call: per-partition `Quotas` (spend and per-unit daily caps), `QuietHours`, the daily proactive budget's cost, model-call and token caps, and preemption of the youngest background process by a human turn at quota |
+| Admission | Before a claimed process's first model call: per-partition `Quotas` (spend and per-unit daily caps), `QuietHours`, the daily proactive budget's cost, model-call and token caps, and preemption of the youngest background process by a human turn at quota. A running background process whose daily cap is reached parks before its next model call |
 | Consolidation tick | With `ProactivityPolicy::consolidation` and a `Consolidator` per partition (`KernelBuilder::consolidator`), a `Maintenance` process (`kernel.consolidation`) on the `maintenance` queue once `admit_tick` holds: new material, `min_interval`, `debounce` idle, outside quiet hours, within `budget_share` of the daily proactive budget and `max_tokens_per_tick`; its proposals are `Consolidation` agenda items a person approves in every mode |
 | Agents | `Kernel::agents`: the audited table of the agents a person adds (spec 3.3 §5.7): `preview` then `apply` with the preview's digest, `propose` for a suggesting agent, `pause`, `resume`, `remove`; `AgentStore` on every backend; an `AgentFactory` builds each into a live target table every worker reads |
 | Drivers | `drivers::DriverSupervisor`: MCP servers run as supervised child processes under the manifests the user approved, in the OS sandbox, with brokered secrets; a changed tool declaration needs re-approval, and a call parked on its server's question survives a restart by re-issue |
@@ -207,7 +207,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `ProcessView` carries the age, spend today and over seven days, the burn rate and the
 projection to the end of the day, model and tool calls from the transcript, the loop guard's
-verdict, and a goal's progress (iteration of max, spend, duration, last check). Spend comes
+verdict, and a goal's progress (iteration of max, spend, duration, last check, and how it
+ended). Spend comes
 from the kernel's own per-process daily totals, fed by a `ProgressSource` or, for a hosted
 `Runner` without one, by the usage its turn's model responses report.
 
