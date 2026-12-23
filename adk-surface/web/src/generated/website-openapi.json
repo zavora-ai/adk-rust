@@ -1624,7 +1624,7 @@
         "type": "object"
       },
       "HeldPayment": {
-        "description": "A payment held for the owner (spec 3.5 §7.14).",
+        "description": "A payment that waits for the owner: held, or uncertain (spec 3.5 §7.14).",
         "properties": {
           "amount": {
             "description": "How much.",
@@ -3679,7 +3679,7 @@
             "type": "array"
           },
           "held": {
-            "description": "Payments held for the owner.",
+            "description": "Payments held for the owner, and those that may or may not have been made.",
             "items": {
               "$ref": "#/components/schemas/HeldPayment"
             },

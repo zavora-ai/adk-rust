@@ -49,7 +49,7 @@ sha2.workspace = true
 hmac = { version = "0.12", optional = true }
 thiserror.workspace = true
 tracing.workspace = true
-tokio = { workspace = true, features = ["sync"], optional = true }
+tokio = { workspace = true, features = ["rt", "sync"], optional = true }
 uuid = { workspace = true, optional = true }
 axum = { version = "0.8", features = ["macros"], optional = true }
 fred = { version = "10", optional = true, features = ["i-scripts"] }
