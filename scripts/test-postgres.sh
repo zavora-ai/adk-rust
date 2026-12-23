@@ -66,12 +66,13 @@ suite "adk-memory" -p adk-memory --features sqlite-memory,database-memory \
     --test memory_conformance_tests \
     --test memory_subject_data_tests \
     --test sqlx_migration_inputs_postgres \
+    --test unpolled_writes \
     --test upgrade_from_sqlx_0_8
 
 # The feature set matches the Redis step of CI's postgres job, so both reuse one build.
 suite "adk-harness" -p adk-harness --features memory,postgres,redis,website \
     --test integration \
-    -E 'test(/^(fact_conformance_tests|shared_store_postgres_tests|site_draft_store_postgres_tests|website_replicas_tests)::/)'
+    -E 'test(/^(fact_conformance_tests|shared_pool_tests|shared_store_postgres_tests|site_draft_store_postgres_tests|website_replicas_tests)::/)'
 
 suite "adk-graph" -p adk-graph --features postgres --test integration \
     -E 'test(/^checkpointer_conformance_postgres::/)'

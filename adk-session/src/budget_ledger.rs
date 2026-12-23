@@ -598,12 +598,17 @@ DROP INDEX IF EXISTS idx_adk_budget_holds_path;",
         }
 
         async fn hold(&self, claim: &str) -> Result<Option<BudgetHold>> {
-            read_hold(&self.pool, claim).await
+            let (pool, claim) = (self.pool.clone(), claim.to_string());
+            run_on_own_task(async move { read_hold(&pool, &claim).await }).await
         }
 
         async fn usage(&self, node: &BudgetPath, window: &BudgetWindow) -> Result<NodeUsage> {
-            let now = self.clock.now();
-            node_usage(&self.pool, node, window.start(now)?, now).await
+            let (store, node, window) = (self.clone(), node.clone(), window.clone());
+            run_on_own_task(async move {
+                let now = store.clock.now();
+                node_usage(&store.pool, &node, window.start(now)?, now).await
+            })
+            .await
         }
     }
 }
@@ -1007,12 +1012,17 @@ DROP INDEX IF EXISTS idx_adk_budget_holds_path;",
         }
 
         async fn hold(&self, claim: &str) -> Result<Option<BudgetHold>> {
-            read_hold(&self.pool, claim, false).await
+            let (pool, claim) = (self.pool.clone(), claim.to_string());
+            run_on_own_task(async move { read_hold(&pool, &claim, false).await }).await
         }
 
         async fn usage(&self, node: &BudgetPath, window: &BudgetWindow) -> Result<NodeUsage> {
-            let now = self.clock.now();
-            node_usage(&self.pool, node, window.start(now)?, now).await
+            let (store, node, window) = (self.clone(), node.clone(), window.clone());
+            run_on_own_task(async move {
+                let now = store.clock.now();
+                node_usage(&store.pool, &node, window.start(now)?, now).await
+            })
+            .await
         }
     }
 }

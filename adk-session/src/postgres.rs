@@ -625,60 +625,64 @@ impl SessionService for PostgresSessionService {
 
     #[instrument(skip_all, fields(app_name = %req.app_name, user_id = %req.user_id, session_id = %req.session_id))]
     async fn get(&self, req: GetRequest) -> Result<Box<dyn Session>> {
-        req.try_identity()?;
-        let row = sqlx::query(
-            "SELECT s.state, s.updated_at, a.state AS app_state, u.state AS user_state \
-             FROM sessions s \
-             LEFT JOIN app_states a ON a.app_name = s.app_name \
-             LEFT JOIN user_states u ON u.app_name = s.app_name AND u.user_id = s.user_id \
-             WHERE s.app_name = $1 AND s.user_id = $2 AND s.session_id = $3",
-        )
-        .bind(&req.app_name)
-        .bind(&req.user_id)
-        .bind(&req.session_id)
-        .fetch_optional(&self.pool)
+        let pool = self.pool.clone();
+        adk_core::run_on_own_task(async move {
+            req.try_identity()?;
+            let row = sqlx::query(
+                "SELECT s.state, s.updated_at, a.state AS app_state, u.state AS user_state \
+                 FROM sessions s \
+                 LEFT JOIN app_states a ON a.app_name = s.app_name \
+                 LEFT JOIN user_states u ON u.app_name = s.app_name AND u.user_id = s.user_id \
+                 WHERE s.app_name = $1 AND s.user_id = $2 AND s.session_id = $3",
+            )
+            .bind(&req.app_name)
+            .bind(&req.user_id)
+            .bind(&req.session_id)
+            .fetch_optional(&pool)
+            .await
+            .map_err(|e| adk_core::AdkError::session(format!("query failed: {e}")))?
+            .ok_or_else(|| crate::service::session_not_found(&req))?;
+
+            let state = state_utils::merge_current_tiers(
+                &decode_state(row.get("app_state")),
+                &decode_state(row.get("user_state")),
+                &decode_state(row.get("state")),
+            );
+            let updated_at: DateTime<Utc> = row.get("updated_at");
+
+            // The inner query keeps the most recent `num_recent_events` (NULL is no limit); the
+            // outer one restores chronological order.
+            let limit = req.num_recent_events.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
+            let events: Vec<Event> = sqlx::query(
+                "SELECT * FROM (\
+                     SELECT * FROM events \
+                     WHERE app_name = $1 AND user_id = $2 AND session_id = $3 \
+                       AND ($4::timestamptz IS NULL OR timestamp >= $4) \
+                     ORDER BY timestamp DESC, seq DESC LIMIT $5\
+                 ) recent ORDER BY timestamp, seq",
+            )
+            .bind(&req.app_name)
+            .bind(&req.user_id)
+            .bind(&req.session_id)
+            .bind(req.after)
+            .bind(limit)
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| adk_core::AdkError::session(format!("query failed: {e}")))?
+            .iter()
+            .filter_map(|row| decode_event_row(row, &req.session_id))
+            .collect();
+
+            Ok(Box::new(PostgresSession {
+                app_name: req.app_name,
+                user_id: req.user_id,
+                session_id: req.session_id,
+                state,
+                events,
+                updated_at,
+            }) as Box<dyn Session>)
+        })
         .await
-        .map_err(|e| adk_core::AdkError::session(format!("query failed: {e}")))?
-        .ok_or_else(|| crate::service::session_not_found(&req))?;
-
-        let state = state_utils::merge_current_tiers(
-            &decode_state(row.get("app_state")),
-            &decode_state(row.get("user_state")),
-            &decode_state(row.get("state")),
-        );
-        let updated_at: DateTime<Utc> = row.get("updated_at");
-
-        // The inner query keeps the most recent `num_recent_events` (NULL is no limit); the
-        // outer one restores chronological order.
-        let limit = req.num_recent_events.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
-        let events: Vec<Event> = sqlx::query(
-            "SELECT * FROM (\
-                 SELECT * FROM events \
-                 WHERE app_name = $1 AND user_id = $2 AND session_id = $3 \
-                   AND ($4::timestamptz IS NULL OR timestamp >= $4) \
-                 ORDER BY timestamp DESC, seq DESC LIMIT $5\
-             ) recent ORDER BY timestamp, seq",
-        )
-        .bind(&req.app_name)
-        .bind(&req.user_id)
-        .bind(&req.session_id)
-        .bind(req.after)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| adk_core::AdkError::session(format!("query failed: {e}")))?
-        .iter()
-        .filter_map(|row| decode_event_row(row, &req.session_id))
-        .collect();
-
-        Ok(Box::new(PostgresSession {
-            app_name: req.app_name,
-            user_id: req.user_id,
-            session_id: req.session_id,
-            state,
-            events,
-            updated_at,
-        }))
     }
 
     #[instrument(skip_all, fields(app_name = %req.app_name, user_id = %req.user_id))]

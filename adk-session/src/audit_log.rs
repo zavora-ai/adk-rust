@@ -193,45 +193,53 @@ macro_rules! sql_audit_log_store {
             }
 
             async fn size(&self, log_id: &str) -> Result<u64> {
-                let row = sqlx::query("SELECT size FROM adk_audit_logs WHERE log_id = $1")
-                    .bind(log_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(|e| store_error(format!("audit log read failed: {e}")))?;
-                match row {
-                    Some(row) => to_u64(row.try_get("size").map_err(|e| corrupt("size", e))?, "size"),
-                    None => Ok(0),
-                }
+                let (pool, log_id) = (self.pool.clone(), log_id.to_string());
+                adk_core::run_on_own_task(async move {
+                    let row = sqlx::query("SELECT size FROM adk_audit_logs WHERE log_id = $1")
+                        .bind(&log_id)
+                        .fetch_optional(&pool)
+                        .await
+                        .map_err(|e| store_error(format!("audit log read failed: {e}")))?;
+                    match row {
+                        Some(row) => to_u64(row.try_get("size").map_err(|e| corrupt("size", e))?, "size"),
+                        None => Ok(0),
+                    }
+                })
+                .await
             }
 
             async fn read(&self, log_id: &str, range: Range<u64>) -> Result<Vec<AuditLogEntry>> {
-                let size = self.size(log_id).await?;
-                if range.end > size {
-                    return Err(out_of_range_error(log_id, size, range.end));
-                }
-                if range.start >= range.end {
-                    return Ok(Vec::new());
-                }
-                let rows = sqlx::query(
-                    "SELECT seq, leaf_hash, record FROM adk_audit_entries \
-                     WHERE log_id = $1 AND seq >= $2 AND seq < $3 ORDER BY seq",
-                )
-                .bind(log_id)
-                .bind(to_i64(range.start, "seq")?)
-                .bind(to_i64(range.end, "seq")?)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| store_error(format!("audit log read failed: {e}")))?;
-                rows.iter()
-                    .map(|row| {
-                        let leaf: String = row.try_get("leaf_hash").map_err(|e| corrupt("leaf_hash", e))?;
-                        Ok(AuditLogEntry {
-                            seq: to_u64(row.try_get("seq").map_err(|e| corrupt("seq", e))?, "seq")?,
-                            leaf_hash: parse_hash(&leaf, "leaf_hash")?,
-                            record: row.try_get("record").map_err(|e| corrupt("record", e))?,
+                let (store, log_id) = (self.clone(), log_id.to_string());
+                adk_core::run_on_own_task(async move {
+                    let size = store.size(&log_id).await?;
+                    if range.end > size {
+                        return Err(out_of_range_error(&log_id, size, range.end));
+                    }
+                    if range.start >= range.end {
+                        return Ok(Vec::new());
+                    }
+                    let rows = sqlx::query(
+                        "SELECT seq, leaf_hash, record FROM adk_audit_entries \
+                         WHERE log_id = $1 AND seq >= $2 AND seq < $3 ORDER BY seq",
+                    )
+                    .bind(&log_id)
+                    .bind(to_i64(range.start, "seq")?)
+                    .bind(to_i64(range.end, "seq")?)
+                    .fetch_all(&store.pool)
+                    .await
+                    .map_err(|e| store_error(format!("audit log read failed: {e}")))?;
+                    rows.iter()
+                        .map(|row| {
+                            let leaf: String = row.try_get("leaf_hash").map_err(|e| corrupt("leaf_hash", e))?;
+                            Ok(AuditLogEntry {
+                                seq: to_u64(row.try_get("seq").map_err(|e| corrupt("seq", e))?, "seq")?,
+                                leaf_hash: parse_hash(&leaf, "leaf_hash")?,
+                                record: row.try_get("record").map_err(|e| corrupt("record", e))?,
+                            })
                         })
-                    })
-                    .collect()
+                        .collect()
+                })
+                .await
             }
 
             async fn hash_at(
@@ -240,35 +248,39 @@ macro_rules! sql_audit_log_store {
                 level: u8,
                 index: u64,
             ) -> Result<Option<AuditHash>> {
-                let Ok(index) = i64::try_from(index) else {
-                    return Ok(None);
-                };
-                let row = if level == 0 {
-                    sqlx::query(
-                        "SELECT leaf_hash AS hash FROM adk_audit_entries \
-                         WHERE log_id = $1 AND seq = $2",
-                    )
-                    .bind(log_id)
-                    .bind(index)
-                    .fetch_optional(&self.pool)
-                    .await
-                } else {
-                    sqlx::query(
-                        "SELECT hash FROM adk_audit_nodes \
-                         WHERE log_id = $1 AND level = $2 AND idx = $3",
-                    )
-                    .bind(log_id)
-                    .bind(i32::from(level))
-                    .bind(index)
-                    .fetch_optional(&self.pool)
-                    .await
-                }
-                .map_err(|e| store_error(format!("audit log read failed: {e}")))?;
-                row.map(|row| {
-                    let hash: String = row.try_get("hash").map_err(|e| corrupt("hash", e))?;
-                    parse_hash(&hash, "hash")
+                let (pool, log_id) = (self.pool.clone(), log_id.to_string());
+                adk_core::run_on_own_task(async move {
+                    let Ok(index) = i64::try_from(index) else {
+                        return Ok(None);
+                    };
+                    let row = if level == 0 {
+                        sqlx::query(
+                            "SELECT leaf_hash AS hash FROM adk_audit_entries \
+                             WHERE log_id = $1 AND seq = $2",
+                        )
+                        .bind(&log_id)
+                        .bind(index)
+                        .fetch_optional(&pool)
+                        .await
+                    } else {
+                        sqlx::query(
+                            "SELECT hash FROM adk_audit_nodes \
+                             WHERE log_id = $1 AND level = $2 AND idx = $3",
+                        )
+                        .bind(&log_id)
+                        .bind(i32::from(level))
+                        .bind(index)
+                        .fetch_optional(&pool)
+                        .await
+                    }
+                    .map_err(|e| store_error(format!("audit log read failed: {e}")))?;
+                    row.map(|row| {
+                        let hash: String = row.try_get("hash").map_err(|e| corrupt("hash", e))?;
+                        parse_hash(&hash, "hash")
+                    })
+                    .transpose()
                 })
-                .transpose()
+                .await
             }
 
             async fn put_checkpoint(&self, checkpoint: AuditCheckpoint) -> Result<()> {
@@ -326,15 +338,19 @@ macro_rules! sql_audit_log_store {
             }
 
             async fn latest_checkpoint(&self, log_id: &str) -> Result<Option<AuditCheckpoint>> {
-                let rows = sqlx::query(
-                    "SELECT log_id, size, root_hash, note, created_at_us FROM adk_audit_checkpoints \
-                     WHERE log_id = $1 ORDER BY size DESC LIMIT 1",
-                )
-                .bind(log_id)
-                .fetch_all(&self.pool)
+                let (pool, log_id) = (self.pool.clone(), log_id.to_string());
+                adk_core::run_on_own_task(async move {
+                    let rows = sqlx::query(
+                        "SELECT log_id, size, root_hash, note, created_at_us FROM adk_audit_checkpoints \
+                         WHERE log_id = $1 ORDER BY size DESC LIMIT 1",
+                    )
+                    .bind(&log_id)
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(|e| store_error(format!("audit checkpoint read failed: {e}")))?;
+                    Ok(decode_checkpoints(&rows)?.pop())
+                })
                 .await
-                .map_err(|e| store_error(format!("audit checkpoint read failed: {e}")))?;
-                Ok(decode_checkpoints(&rows)?.pop())
             }
 
             async fn checkpoints(&self, log_id: &str) -> Result<Vec<AuditCheckpoint>> {

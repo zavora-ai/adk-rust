@@ -4,14 +4,15 @@ use std::future::Future;
 
 use tracing::Instrument as _;
 
-/// Runs `work` on its own task and waits for its output, so a transaction `work` opens ends even
-/// while nobody polls the caller.
+/// Runs `work` on its own task and waits for its output, so a database operation in `work` ends
+/// even while nobody polls the caller.
 ///
 /// A stream that merges several futures, such as a `ParallelAgent`'s or a plan's, stops polling
 /// them all at each event it yields, and the runner saves that event before it asks for the next
 /// one. A transaction left open there keeps its locks: on SQLite the save waits for the write
 /// lock and fails with `database is locked` once the busy timeout passes. A single statement
-/// keeps no lock, because the driver finishes it.
+/// left there keeps its connection, or its place in line for one: with more agents than the pool
+/// has connections, the save fails with `pool timed out while waiting for an open connection`.
 ///
 /// `work` also finishes when the returned future is dropped, so a cancelled run leaves its write
 /// complete. It runs in the caller's tracing span and without the caller's task-local values.
@@ -58,6 +59,24 @@ mod tests {
                 assert_eq!(caller.await, 8);
             }
         }
+    }
+
+    #[test]
+    fn work_a_shutdown_stops_is_never_reported_as_done() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (started, begun) = std::sync::mpsc::channel();
+        let (done, reported) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            run_on_own_task(async move {
+                started.send(()).unwrap();
+                std::future::pending::<()>().await;
+            })
+            .await;
+            done.send(()).unwrap();
+        });
+        begun.recv().unwrap();
+        drop(runtime);
+        assert!(reported.recv().is_err());
     }
 
     #[tokio::test]

@@ -134,6 +134,7 @@ pub struct CreateRelationInput {
 // ─── Service ─────────────────────────────────────────────────────────────────
 
 /// Knowledge-graph memory backed by SQLite.
+#[derive(Clone)]
 pub struct GraphMemoryService {
     pool: SqlitePool,
     /// Max entities shown in the always-on profile card.
@@ -400,26 +401,36 @@ CREATE INDEX IF NOT EXISTS idx_kg_epi_expires_at ON kg_episodic(expires_at);",
 
     /// Mark an observation no longer current (stamps `valid_to`), preserving history.
     pub async fn invalidate_observation(&self, id: i64) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
-        sqlx::query("UPDATE kg_observations SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL")
+        let pool = self.pool.clone();
+        adk_core::run_on_own_task(async move {
+            let now = Utc::now().to_rfc3339();
+            sqlx::query(
+                "UPDATE kg_observations SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL",
+            )
             .bind(&now)
             .bind(id)
-            .execute(&self.pool)
+            .execute(&pool)
             .await
             .map_err(map_sql)?;
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     /// Mark a relation no longer current.
     pub async fn invalidate_relation(&self, id: i64) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
-        sqlx::query("UPDATE kg_relations SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL")
-            .bind(&now)
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(map_sql)?;
-        Ok(())
+        let pool = self.pool.clone();
+        adk_core::run_on_own_task(async move {
+            let now = Utc::now().to_rfc3339();
+            sqlx::query("UPDATE kg_relations SET valid_to = ?1 WHERE id = ?2 AND valid_to IS NULL")
+                .bind(&now)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .map_err(map_sql)?;
+            Ok(())
+        })
+        .await
     }
 
     // ── Delete ──────────────────────────────────────────────────────────────
@@ -505,34 +516,40 @@ CREATE INDEX IF NOT EXISTS idx_kg_epi_expires_at ON kg_episodic(expires_at);",
         query: &str,
         limit: usize,
     ) -> Result<Vec<GraphSearchResult>> {
-        let tokens = tokenize(query);
-        let mut results = Vec::new();
+        let (store, app_name, user_id, query) =
+            (self.clone(), app_name.to_string(), user_id.to_string(), query.to_string());
+        adk_core::run_on_own_task(async move {
+            let tokens = tokenize(&query);
+            let mut results = Vec::new();
 
-        for entity in self.load_entities(app_name, user_id, None).await? {
-            let name = entity.name.to_lowercase();
-            let ty = entity.entity_type.to_lowercase();
-            let mut score = 0.0;
-            for t in &tokens {
-                if name.contains(t) {
-                    score += 3.0;
-                }
-                if ty.contains(t) {
-                    score += 2.0;
-                }
-                for obs in &entity.observations {
-                    if obs.content.to_lowercase().contains(t) {
-                        score += 1.0;
+            for entity in store.load_entities(&app_name, &user_id, None).await? {
+                let name = entity.name.to_lowercase();
+                let ty = entity.entity_type.to_lowercase();
+                let mut score = 0.0;
+                for t in &tokens {
+                    if name.contains(t) {
+                        score += 3.0;
+                    }
+                    if ty.contains(t) {
+                        score += 2.0;
+                    }
+                    for obs in &entity.observations {
+                        if obs.content.to_lowercase().contains(t) {
+                            score += 1.0;
+                        }
                     }
                 }
+                if score > 0.0 {
+                    let relations = store.load_relations(&app_name, &user_id, &entity.name).await?;
+                    results.push(GraphSearchResult { entity, relations, score });
+                }
             }
-            if score > 0.0 {
-                let relations = self.load_relations(app_name, user_id, &entity.name).await?;
-                results.push(GraphSearchResult { entity, relations, score });
-            }
-        }
-        results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        results.truncate(limit);
-        Ok(results)
+            results
+                .sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+            results.truncate(limit);
+            Ok(results)
+        })
+        .await
     }
 
     /// Fetch specific entities by name with their current relations.
@@ -542,12 +559,16 @@ CREATE INDEX IF NOT EXISTS idx_kg_epi_expires_at ON kg_episodic(expires_at);",
         user_id: &str,
         names: Vec<String>,
     ) -> Result<Vec<GraphSearchResult>> {
-        let mut out = Vec::new();
-        for entity in self.load_entities(app_name, user_id, Some(&names)).await? {
-            let relations = self.load_relations(app_name, user_id, &entity.name).await?;
-            out.push(GraphSearchResult { entity, relations, score: 1.0 });
-        }
-        Ok(out)
+        let (store, app_name, user_id) = (self.clone(), app_name.to_string(), user_id.to_string());
+        adk_core::run_on_own_task(async move {
+            let mut out = Vec::new();
+            for entity in store.load_entities(&app_name, &user_id, Some(&names)).await? {
+                let relations = store.load_relations(&app_name, &user_id, &entity.name).await?;
+                out.push(GraphSearchResult { entity, relations, score: 1.0 });
+            }
+            Ok(out)
+        })
+        .await
     }
 
     /// Dump all current entities and relations for a user.
@@ -556,50 +577,58 @@ CREATE INDEX IF NOT EXISTS idx_kg_epi_expires_at ON kg_episodic(expires_at);",
         app_name: &str,
         user_id: &str,
     ) -> Result<(Vec<Entity>, Vec<Relation>)> {
-        let entities = self.load_entities(app_name, user_id, None).await?;
-        let relations = self.load_all_relations(app_name, user_id).await?;
-        Ok((entities, relations))
+        let (store, app_name, user_id) = (self.clone(), app_name.to_string(), user_id.to_string());
+        adk_core::run_on_own_task(async move {
+            let entities = store.load_entities(&app_name, &user_id, None).await?;
+            let relations = store.load_all_relations(&app_name, &user_id).await?;
+            Ok((entities, relations))
+        })
+        .await
     }
 
     /// Build the always-on profile card: the most-recently-updated entities with
     /// their latest current observations, compacted for prompt injection.
     pub async fn profile_card(&self, app_name: &str, user_id: &str) -> Result<String> {
-        let names: Vec<String> = sqlx::query(
-            "SELECT name FROM kg_entities WHERE app_name=?1 AND user_id=?2 \
-             ORDER BY updated_at DESC LIMIT ?3",
-        )
-        .bind(app_name)
-        .bind(user_id)
-        .bind(self.profile_entities as i64)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sql)?
-        .into_iter()
-        .map(|r| r.get::<String, _>("name"))
-        .collect();
+        let (store, app_name, user_id) = (self.clone(), app_name.to_string(), user_id.to_string());
+        adk_core::run_on_own_task(async move {
+            let names: Vec<String> = sqlx::query(
+                "SELECT name FROM kg_entities WHERE app_name=?1 AND user_id=?2 \
+                 ORDER BY updated_at DESC LIMIT ?3",
+            )
+            .bind(&app_name)
+            .bind(&user_id)
+            .bind(store.profile_entities as i64)
+            .fetch_all(&store.pool)
+            .await
+            .map_err(map_sql)?
+            .into_iter()
+            .map(|r| r.get::<String, _>("name"))
+            .collect();
 
-        if names.is_empty() {
-            return Ok(String::new());
-        }
-
-        let entities = self.load_entities(app_name, user_id, Some(&names)).await?;
-        let mut out = String::from("[Known about the user]\n");
-        for e in &entities {
-            out.push_str(&format!("• {} ({})", e.name, e.entity_type));
-            if !e.observations.is_empty() {
-                let recent: Vec<&str> = e
-                    .observations
-                    .iter()
-                    .rev()
-                    .take(self.profile_observations)
-                    .map(|o| o.content.as_str())
-                    .collect();
-                out.push_str(": ");
-                out.push_str(&recent.into_iter().rev().collect::<Vec<_>>().join("; "));
+            if names.is_empty() {
+                return Ok(String::new());
             }
-            out.push('\n');
-        }
-        Ok(out)
+
+            let entities = store.load_entities(&app_name, &user_id, Some(&names)).await?;
+            let mut out = String::from("[Known about the user]\n");
+            for e in &entities {
+                out.push_str(&format!("• {} ({})", e.name, e.entity_type));
+                if !e.observations.is_empty() {
+                    let recent: Vec<&str> = e
+                        .observations
+                        .iter()
+                        .rev()
+                        .take(store.profile_observations)
+                        .map(|o| o.content.as_str())
+                        .collect();
+                    out.push_str(": ");
+                    out.push_str(&recent.into_iter().rev().collect::<Vec<_>>().join("; "));
+                }
+                out.push('\n');
+            }
+            Ok(out)
+        })
+        .await
     }
 
     // ── Internal helpers ───────────────────────────────────────────────────────
@@ -711,40 +740,45 @@ CREATE INDEX IF NOT EXISTS idx_kg_epi_expires_at ON kg_episodic(expires_at);",
         query: &str,
         limit: usize,
     ) -> Result<Vec<MemoryEntry>> {
-        let tokens = tokenize(query);
-        // Bounded recent window; ranking happens in Rust to keep the SQL simple
-        // and injection-safe regardless of token count.
-        const WINDOW: i64 = 200;
-        let rows = sqlx::query(
-            "SELECT memory_id, author, text, artifacts, timestamp, expires_at FROM kg_episodic \
-             WHERE app_name=?1 AND user_id=?2 AND (expires_at IS NULL OR expires_at > ?4) \
-             ORDER BY id DESC LIMIT ?3",
-        )
-        .bind(app_name)
-        .bind(user_id)
-        .bind(WINDOW)
-        // Mirrors `expiry::is_expired`: a turn is live while `expires_at > now`.
-        .bind(Utc::now().timestamp_millis())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sql)?;
+        let (pool, app_name, user_id, query) =
+            (self.pool.clone(), app_name.to_string(), user_id.to_string(), query.to_string());
+        adk_core::run_on_own_task(async move {
+            let tokens = tokenize(&query);
+            // Bounded recent window; ranking happens in Rust to keep the SQL simple
+            // and injection-safe regardless of token count.
+            const WINDOW: i64 = 200;
+            let rows = sqlx::query(
+                "SELECT memory_id, author, text, artifacts, timestamp, expires_at FROM kg_episodic \
+                 WHERE app_name=?1 AND user_id=?2 AND (expires_at IS NULL OR expires_at > ?4) \
+                 ORDER BY id DESC LIMIT ?3",
+            )
+            .bind(&app_name)
+            .bind(&user_id)
+            .bind(WINDOW)
+            // Mirrors `expiry::is_expired`: a turn is live while `expires_at > now`.
+            .bind(Utc::now().timestamp_millis())
+            .fetch_all(&pool)
+            .await
+            .map_err(map_sql)?;
 
-        // (token_overlap, entry); rows arrive newest-first, and the sort below is
-        // stable, so equal-overlap turns stay in recency order.
-        let mut scored: Vec<(usize, MemoryEntry)> = rows
-            .into_iter()
-            .filter_map(|r| {
-                let text: String = r.get("text");
-                let lc = text.to_lowercase();
-                let overlap = tokens.iter().filter(|t| lc.contains(t.as_str())).count();
-                if overlap == 0 {
-                    return None;
-                }
-                Some((overlap, episodic_entry(&r, text)))
-            })
-            .collect();
-        scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-        Ok(scored.into_iter().take(limit).map(|(_, m)| m).collect())
+            // (token_overlap, entry); rows arrive newest-first, and the sort below is
+            // stable, so equal-overlap turns stay in recency order.
+            let mut scored: Vec<(usize, MemoryEntry)> = rows
+                .into_iter()
+                .filter_map(|r| {
+                    let text: String = r.get("text");
+                    let lc = text.to_lowercase();
+                    let overlap = tokens.iter().filter(|t| lc.contains(t.as_str())).count();
+                    if overlap == 0 {
+                        return None;
+                    }
+                    Some((overlap, episodic_entry(&r, text)))
+                })
+                .collect();
+            scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+            Ok(scored.into_iter().take(limit).map(|(_, m)| m).collect())
+        })
+        .await
     }
 }
 
@@ -1049,16 +1083,21 @@ impl MemoryService for GraphMemoryService {
     /// [`invalidate_observation`](Self::invalidate_observation) or
     /// [`delete_entities`](Self::delete_entities).
     async fn delete_memory(&self, app_name: &str, user_id: &str, memory_id: &str) -> Result<u64> {
-        let result = sqlx::query(
-            "DELETE FROM kg_episodic WHERE app_name=?1 AND user_id=?2 AND memory_id=?3",
-        )
-        .bind(app_name)
-        .bind(user_id)
-        .bind(memory_id)
-        .execute(&self.pool)
+        let (pool, app_name, user_id, memory_id) =
+            (self.pool.clone(), app_name.to_string(), user_id.to_string(), memory_id.to_string());
+        adk_core::run_on_own_task(async move {
+            let result = sqlx::query(
+                "DELETE FROM kg_episodic WHERE app_name=?1 AND user_id=?2 AND memory_id=?3",
+            )
+            .bind(&app_name)
+            .bind(&user_id)
+            .bind(&memory_id)
+            .execute(&pool)
+            .await
+            .map_err(map_sql)?;
+            Ok(result.rows_affected())
+        })
         .await
-        .map_err(map_sql)?;
-        Ok(result.rows_affected())
     }
 
     async fn purge_expired(&self) -> Result<u64> {

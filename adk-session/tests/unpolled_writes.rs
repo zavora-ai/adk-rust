@@ -1,5 +1,5 @@
-//! No write a run makes keeps a database lock while its caller is not polled, and a write whose
-//! caller is dropped still ends.
+//! No store operation of a run keeps a database lock or a pool connection while its caller is not
+//! polled, and a write whose caller is dropped still ends.
 //!
 //! An agent's stream stops polling its work at each event it yields, and the runner saves that
 //! event before it asks for the next. A transaction left open there kept SQLite's write lock, so
@@ -9,7 +9,9 @@
 //! Each case pauses one operation at each of its suspension points while a second pool writes,
 //! as a second process would: the session's next event on SQLite, which has one write lock, and
 //! the same operation on the same rows on PostgreSQL, whose cases need a server at
-//! `DATABASE_URL`.
+//! `DATABASE_URL`. The `one_connection` cases use one pool of a single connection for both: a
+//! statement paused with the connection, or first in line for it, kept every other member of the
+//! run and the runner out of the pool until `pool timed out while waiting for an open connection`.
 
 #![cfg(any(feature = "sqlite", feature = "postgres"))]
 
@@ -22,16 +24,19 @@ use std::time::Duration;
 use adk_core::audit_log::{AuditAppend, AuditCheckpoint, AuditHash, AuditLogEntry, AuditLogStore};
 use adk_core::conformance::paused_caller::{dropped_at_each_pause, holds_nobody_up};
 use adk_core::identity::{AdkIdentity, AppName, SessionId, UserId};
+use adk_core::principal::SubjectRef;
 use adk_core::{
-    ActionLedger, ActionOutcome, ActionRecord, ApprovalScope, ApprovalStore, BudgetHoldState,
-    BudgetLedger, BudgetPath, Charge, DurableRunStore, NewRun, OnConflict, SpendKey, SpendLedger,
-    SpendLimits, SpendPeriod, ToolApproval, ToolConfirmationRequest, ToolEffect, TurnJournal,
-    TurnKey, TurnRecord,
+    ActionLedger, ActionOutcome, ActionRecord, ApprovalPolicy, ApprovalRequest,
+    ApprovalRequestQuery, ApprovalScope, ApprovalStore, ApproverSelector, BudgetHoldState,
+    BudgetLedger, BudgetPath, BudgetWindow, Charge, DurableRunStore, NewRun, OnConflict, SpendKey,
+    SpendLedger, SpendLimits, SpendPeriod, ToolApproval, ToolConfirmationRequest, ToolEffect,
+    TurnJournal, TurnKey, TurnRecord,
 };
 use adk_session::{AppendEventRequest, CreateRequest, Event, GetRequest, SessionService};
 use serde_json::json;
 
 /// One handle over each store of one database.
+#[derive(Clone)]
 struct Stores {
     sessions: Arc<dyn SessionService>,
     spend: Arc<dyn SpendLedger>,
@@ -149,16 +154,23 @@ async fn session(database: Database) {
             async move { sessions.append_event(&id, event()).await.unwrap() }
         })
         .await;
+    let request = || GetRequest {
+        app_name: app.clone(),
+        user_id: "user".into(),
+        session_id: database.session.session_id.to_string(),
+        num_recent_events: Some(1),
+        after: None,
+    };
+    database
+        .check("get", |stores| {
+            let (sessions, request) = (stores.sessions.clone(), request());
+            async move { sessions.get(request).await.map(|_| ()).unwrap() }
+        })
+        .await;
 
     // An event whose save was cancelled is in the session once.
     let saved = async |id: &str| {
-        let request = GetRequest {
-            app_name: app.clone(),
-            user_id: "user".into(),
-            session_id: database.session.session_id.to_string(),
-            num_recent_events: None,
-            after: None,
-        };
+        let request = GetRequest { num_recent_events: None, ..request() };
         let session = database.two.sessions.get(request).await.unwrap();
         session.events().all().iter().filter(|event| event.id == id).count()
     };
@@ -187,12 +199,15 @@ async fn spend(database: Database) {
         })
         .await;
     database
-        .check("spend reserve and commit", |stores| {
+        .check("spend reserve, settle and read", |stores| {
             let (spend, key) = (stores.spend.clone(), key.clone());
             async move {
                 let hold = spend.reserve(&key, 1).await.unwrap();
                 spend.commit(hold, 1).await.unwrap();
                 spend.commit_unreserved(&key, 1).await.unwrap();
+                let hold = spend.reserve(&key, 1).await.unwrap();
+                spend.release(hold).await.unwrap();
+                spend.spent(&key, SpendPeriod::Day).await.unwrap();
             }
         })
         .await;
@@ -227,6 +242,28 @@ async fn spend(database: Database) {
     let hold = finished.lock().unwrap().take().unwrap();
     database.one.spend.commit(hold, 1).await.unwrap();
     assert_eq!(database.two.spend.spent(limited, SpendPeriod::Lifetime).await.unwrap(), 1);
+
+    // A cancelled settlement is recorded, because the call was paid for.
+    let paid = SpendKey::org(unique("paid"));
+    let mut holds = Vec::new();
+    for _ in 0..40 {
+        holds.push(database.one.spend.reserve(&paid, 0).await.unwrap());
+    }
+    let holds = Mutex::new(holds);
+    dropped_at_each_pause(
+        || {
+            let hold = holds.lock().unwrap().pop().unwrap();
+            async { database.one.spend.commit(hold, 1).await.unwrap() }
+        },
+        async |pauses| {
+            eventually("the cancelled settlement", async || {
+                let spent = database.two.spend.spent(&paid, SpendPeriod::Lifetime).await.unwrap();
+                spent == pauses as u64
+            })
+            .await;
+        },
+    )
+    .await;
 }
 
 async fn budgets(database: Database) {
@@ -241,6 +278,15 @@ async fn budgets(database: Database) {
         .check("budget charge", |stores| {
             let (budgets, hold) = (stores.budgets.clone(), hold.clone());
             async move { budgets.charge(hold, Charge::Uncertain).await.unwrap() }
+        })
+        .await;
+    database
+        .check("budget reads", |stores| {
+            let (budgets, node, claim) = (stores.budgets.clone(), node.clone(), hold.claim.clone());
+            async move {
+                budgets.hold(&claim).await.unwrap();
+                budgets.usage(&node, &BudgetWindow::Lifetime).await.unwrap();
+            }
         })
         .await;
 
@@ -295,9 +341,35 @@ async fn actions(database: Database) {
                 actions.begin(&record).await.unwrap();
                 let outcome = ActionOutcome::Failed { error: "failed".into() };
                 actions.complete(&record.key, outcome).await.unwrap();
+                actions.get(&record.key).await.unwrap();
             }
         })
         .await;
+
+    // The outcome of a call is recorded when the run is cancelled as the call ends.
+    let (one, two) = (&database.one.actions, &database.two.actions);
+    let mut keys = Vec::new();
+    for _ in 0..40 {
+        let effect = ToolEffect::Idempotent;
+        let record = ActionRecord::new(unique("key"), "write_file", &json!({}), effect);
+        one.begin(&record).await.unwrap();
+        keys.push(record.key);
+    }
+    let next = AtomicUsize::new(0);
+    dropped_at_each_pause(
+        || {
+            let key = &keys[next.fetch_add(1, Ordering::Relaxed)];
+            let outcome = ActionOutcome::Failed { error: "failed".into() };
+            async move { one.complete(key, outcome).await.unwrap() }
+        },
+        async |pauses| {
+            eventually("the cancelled outcome", async || {
+                two.get(&keys[pauses - 1]).await.unwrap().unwrap().outcome.is_some()
+            })
+            .await;
+        },
+    )
+    .await;
 }
 
 async fn turns(database: Database) {
@@ -309,6 +381,12 @@ async fn turns(database: Database) {
                 turns.claim(&turn).await.unwrap();
                 let record = TurnRecord::answered(json!("yes"), Vec::new());
                 turns.complete(&turn, record).await.unwrap();
+                let turn = TurnKey::new("scope", unique("turn"), "digest");
+                turns.claim(&turn).await.unwrap();
+                turns.mark_uncertain(&turn).await.unwrap();
+                let turn = TurnKey::new("scope", unique("turn"), "digest");
+                turns.claim(&turn).await.unwrap();
+                turns.release(&turn).await.unwrap();
             }
         })
         .await;
@@ -335,12 +413,30 @@ async fn approvals(database: Database) {
     };
     database.check("approval decide", approve).await;
     database
-        .check("approval take_decision", |stores| {
+        .check("approval reads and take_decision", |stores| {
             let (approve, approvals) = (approve(stores), stores.approvals.clone());
             let (scope, fingerprint) = (scope.clone(), request.fingerprint());
             async move {
                 approve.await;
+                approvals.pending(&scope).await.unwrap();
+                approvals.has_decision(&scope, &fingerprint).await.unwrap();
                 approvals.take_decision(&scope, &fingerprint).await.unwrap();
+            }
+        })
+        .await;
+    database
+        .check("approval requests", |stores| {
+            let approvals = stores.approvals.clone();
+            let policy = ApprovalPolicy::new([ApproverSelector::group("approvers")]);
+            let request = ApprovalRequest::new(unique("id"), scope.clone(), &request, policy);
+            async move {
+                let mut request = approvals.create_request(&request).await.unwrap();
+                let version = request.version;
+                request.version += 1;
+                assert!(approvals.replace_request(&request, version).await.unwrap());
+                approvals.get_request(&request.id).await.unwrap();
+                approvals.list_requests(&ApprovalRequestQuery::default()).await.unwrap();
+                approvals.delegations_to(&SubjectRef::human("alice")).await.unwrap();
             }
         })
         .await;
@@ -404,6 +500,16 @@ async fn audit(database: Database) {
             async move { audit.put_checkpoint(checkpoint).await.unwrap() }
         })
         .await;
+    database
+        .check("audit reads", |stores| {
+            let (audit, log) = (stores.audit.clone(), log.clone());
+            async move {
+                audit.read(&log, 0..1).await.unwrap();
+                audit.hash_at(&log, 0, 0).await.unwrap();
+                audit.latest_checkpoint(&log).await.unwrap();
+            }
+        })
+        .await;
 
     let (one, two) = (&database.one.audit, &database.two.audit);
     let size = AtomicU64::new(two.size(&log).await.unwrap());
@@ -445,7 +551,7 @@ macro_rules! every_store {
     };
 }
 
-/// Builds [`Stores`] over one pool, migrated.
+/// Builds [`Stores`] over one migrated pool.
 macro_rules! stores {
     ($pool:expr, $limited:expr; $spend:ident, $($field:ident: $store:ident),+ $(,)?) => {{
         let (pool, limited) = ($pool, $limited);
@@ -464,10 +570,16 @@ macro_rules! stores {
 mod sqlite {
     use super::*;
 
-    async fn stores_in(dir: &tempfile::TempDir, limited: SpendKey) -> Stores {
-        let url = format!("sqlite://{}?mode=rwc", dir.path().join("stores.db").display());
-        let sessions = adk_session::SqliteSessionService::new(&url).await.unwrap();
-        stores! { sessions.pool().clone(), limited;
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+
+    async fn stores_in(dir: &tempfile::TempDir, connections: u32, limited: SpendKey) -> Stores {
+        let options = SqliteConnectOptions::new()
+            .filename(dir.path().join("stores.db"))
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(30));
+        let pool = SqlitePoolOptions::new().max_connections(connections);
+        stores! { pool.connect_with(options).await.unwrap(), limited;
             SqliteSpendLedger,
             sessions: SqliteSessionService,
             budgets: SqliteBudgetLedger,
@@ -482,24 +594,37 @@ mod sqlite {
     async fn open() -> Database {
         let dir = tempfile::tempdir().unwrap();
         let limited = SpendKey::org(unique("limited"));
-        let one = stores_in(&dir, limited.clone()).await;
-        let two = stores_in(&dir, limited).await;
+        let one = stores_in(&dir, 10, limited.clone()).await;
+        let two = stores_in(&dir, 10, limited).await;
         Database::new(one, two, Some(dir)).await
     }
 
     every_store!(open);
+
+    mod one_connection {
+        use super::*;
+
+        async fn open() -> Database {
+            let dir = tempfile::tempdir().unwrap();
+            let stores = stores_in(&dir, 1, SpendKey::org(unique("limited"))).await;
+            Database::new(stores.clone(), stores, Some(dir)).await
+        }
+
+        every_store!(open);
+    }
 }
 
 #[cfg(feature = "postgres")]
 mod postgres {
     use super::*;
 
-    async fn connect(limited: SpendKey) -> Stores {
+    use sqlx::postgres::PgPoolOptions;
+
+    async fn connect(connections: u32, limited: SpendKey) -> Stores {
         let url = std::env::var("DATABASE_URL")
             .unwrap_or_else(|_| "postgres://postgres@localhost:5432/postgres".to_string());
-        let pool =
-            sqlx::postgres::PgPoolOptions::new().max_connections(4).connect(&url).await.unwrap();
-        stores! { pool, limited;
+        let pool = PgPoolOptions::new().max_connections(connections);
+        stores! { pool.connect(&url).await.unwrap(), limited;
             PostgresSpendLedger,
             sessions: PostgresSessionService,
             budgets: PostgresBudgetLedger,
@@ -513,8 +638,8 @@ mod postgres {
 
     async fn open() -> Database {
         let limited = SpendKey::org(unique("limited"));
-        let one = connect(limited.clone()).await;
-        let two = connect(limited).await;
+        let one = connect(4, limited.clone()).await;
+        let two = connect(4, limited).await;
         Database::new(one, two, None).await
     }
 
@@ -522,4 +647,18 @@ mod postgres {
         #[ignore = "requires a PostgreSQL server at DATABASE_URL"]
         open
     );
+
+    mod one_connection {
+        use super::*;
+
+        async fn open() -> Database {
+            let stores = connect(1, SpendKey::org(unique("limited"))).await;
+            Database::new(stores.clone(), stores, None).await
+        }
+
+        every_store!(
+            #[ignore = "requires a PostgreSQL server at DATABASE_URL"]
+            open
+        );
+    }
 }

@@ -141,22 +141,12 @@ stores the run leaves unset.
 | Firestore | A transaction reads the organization document and its live holds; a conflicting reservation is retried | Create-only write (`exists = false`) | Transactional read and delete |
 
 A run writes to these stores from inside its agents. A stream that merges agents, such as a
-`ParallelAgent`'s, stops polling them while the runner saves an event, so the SQLite stores and
-the PostgreSQL stores of `adk-session` finish a transaction of several statements on a task of
-its own. Do the same with `tokio::spawn` in a store or a tool you write: a transaction left open
-there keeps SQLite's write lock, and the runner's save fails with `database is locked`.
-
-> **Important:** Give a shared pool more connections than agents that run side by side, counted
-> over every run that uses the pool. An agent that is not polled can keep a connection, or its
-> place in line for one, and a save that finds none left fails after 30 seconds with `pool timed
-> out while waiting for an open connection`. With 10 connections, the default of `sqlx`, this
-> starts at 12 parallel agents.
-
-| Pool | Connections | Agents side by side |
-|------|-------------|---------------------|
-| `harness.db` of `adk-rust up` and `adk-rust harness` | 10 | Up to 9 |
-| `KernelStores::open` on SQLite | 8 | Up to 7 |
-| Your own, with `from_pool` | `max_connections(n)` | Up to `n - 1` |
+`ParallelAgent`'s, stops polling them while the runner saves an event, so the SQLite and
+PostgreSQL stores finish each operation of a run on a task of its own. Do the same with `tokio::spawn` in
+a store or a tool you write. A transaction left open there keeps SQLite's write lock, and the
+runner's save fails with `database is locked`. A statement left there keeps a pool connection, or
+its place in line for one, and the save fails with `pool timed out while waiting for an open
+connection`.
 
 Backend-specific limits:
 
