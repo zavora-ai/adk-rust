@@ -97,6 +97,9 @@ Every TTS provider implements `TtsProvider` with `synthesize` and `synthesize_st
 | `GeminiTts` | `gemini-3.8-flash-tts` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
 | `CartesiaTts` | `sonic-3.5` | `CARTESIA_API_KEY` |
 
+`ElevenLabsTts` needs a voice id from your ElevenLabs account in `TtsRequest::voice`;
+`load_voices()` lists them in `voice_catalog()`.
+
 ```rust
 use adk_audio::{OpenAiTts, TtsProvider, TtsRequest};
 
