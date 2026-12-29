@@ -460,11 +460,23 @@ impl OpenAICompatible {
             _ => ChatDialect::OpenAi,
         };
 
+        let mut default_headers = http::HeaderMap::new();
+        if reqwest::Url::parse(&base_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("api.perplexity.ai")))
+            .unwrap_or(false)
+        {
+            default_headers.insert(
+                http::header::HeaderName::from_static("x-pplx-integration"),
+                http::HeaderValue::from_static("adk-rust"),
+            );
+        }
+
         let timeouts = crate::HttpTimeouts::default();
         Ok(Self {
             completion_url: None,
             http: compatible_http_client(timeouts, &config.provider_name)?,
-            default_headers: http::HeaderMap::new(),
+            default_headers,
             request_adapter: None,
             api_key: config.api_key,
             base_url,
