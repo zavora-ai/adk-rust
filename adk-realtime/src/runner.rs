@@ -2228,10 +2228,6 @@ mod runner_tests {
         assert!(err.message.contains("'lookup'"), "{}", err.message);
     }
 
-    fn ok_tool() -> FnToolHandler<impl Fn(&ToolCall) -> Result<serde_json::Value> + Send + Sync> {
-        FnToolHandler::new(|_call: &ToolCall| Ok(serde_json::json!({ "ok": true })))
-    }
-
     fn function_call(call_id: &str, name: &str) -> ServerEvent {
         ServerEvent::FunctionCallDone {
             event_id: "evt".into(),
@@ -2676,12 +2672,10 @@ mod runner_tests {
         let counts = Arc::new(Counts::default());
         let runner = RealtimeRunner::builder()
             .model(Arc::new(MockModel) as BoxedModel)
-            .tool(tool_def("get_weather"), ok_tool())
-            .tool(tool_def("get_time"), ok_tool())
+            .tool_fn(tool_def("get_weather"), |_call| Ok(serde_json::json!("rain")))
+            .tool_fn(tool_def("get_time"), |_call| Ok(serde_json::json!("noon")))
             .build()
             .unwrap();
-        *runner.session.write().await =
-            Some(Arc::new(RecordingSession { counts: counts.clone() }) as Arc<dyn RealtimeSession>);
 
         // One model response dispatching two tool calls, then ending. Driven through
         // `run`, because dispatch is the run loop's job now — `handle_event` returns the
@@ -2694,11 +2688,21 @@ mod runner_tests {
                 response_done(),
             ],
         ));
-        *runner.session.write().await = Some(scripted as Arc<dyn RealtimeSession>);
+        *runner.session.write().await = Some(scripted.clone() as Arc<dyn RealtimeSession>);
         runner.run().await.unwrap();
 
-        assert_eq!(counts.tool_output.load(Ordering::SeqCst), 2, "both outputs sent");
-        assert_eq!(counts.create_response.load(Ordering::SeqCst), 1, "exactly one response");
+        // The tools finish in either order, so the outputs are compared sorted.
+        let mut sent = scripted.sent.lock().clone();
+        assert_eq!(sent.pop(), Some(Sent::CreateResponse), "the follow-up comes last");
+        sent.sort_by_key(|sent| format!("{sent:?}"));
+        assert_eq!(
+            sent,
+            [
+                Sent::Output("c1".into(), serde_json::json!("rain")),
+                Sent::Output("c2".into(), serde_json::json!("noon")),
+            ],
+            "each call is answered once with its own result, before the one follow-up"
+        );
         assert_eq!(
             counts.tool_response.load(Ordering::SeqCst),
             0,
@@ -2731,15 +2735,27 @@ mod runner_tests {
     // which the run loop awaited before reading the next event, so tool calls ran strictly
     // one at a time *and* stalled audio and every other event for the duration.
 
+    /// What a [`ScriptedSession`] was asked to send, in order.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Sent {
+        Output(String, serde_json::Value),
+        CreateResponse,
+    }
+
     /// A session that replays a scripted event sequence, then reports disconnect.
     struct ScriptedSession {
         counts: Arc<Counts>,
+        sent: parking_lot::Mutex<Vec<Sent>>,
         events: parking_lot::Mutex<std::collections::VecDeque<ServerEvent>>,
     }
 
     impl ScriptedSession {
         fn new(counts: Arc<Counts>, events: Vec<ServerEvent>) -> Self {
-            Self { counts, events: parking_lot::Mutex::new(events.into()) }
+            Self {
+                counts,
+                sent: parking_lot::Mutex::default(),
+                events: parking_lot::Mutex::new(events.into()),
+            }
         }
     }
 
@@ -2764,8 +2780,9 @@ mod runner_tests {
             self.counts.tool_response.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
-        async fn send_tool_output(&self, _response: ToolResponse) -> Result<()> {
+        async fn send_tool_output(&self, response: ToolResponse) -> Result<()> {
             self.counts.tool_output.fetch_add(1, Ordering::SeqCst);
+            self.sent.lock().push(Sent::Output(response.call_id, response.output));
             Ok(())
         }
         async fn commit_audio(&self) -> Result<()> {
@@ -2776,6 +2793,7 @@ mod runner_tests {
         }
         async fn create_response(&self) -> Result<()> {
             self.counts.create_response.fetch_add(1, Ordering::SeqCst);
+            self.sent.lock().push(Sent::CreateResponse);
             Ok(())
         }
         async fn interrupt(&self) -> Result<()> {
