@@ -748,6 +748,7 @@ fn normalize_responses_bytes(
     if let Some(stream_state) = stream_state {
         stream_state.normalize_event(&mut value);
     }
+    default_open_responses_reasoning_summaries(&mut value);
     add_open_responses_defaults(&mut value, &message_status);
 
     let Ok(encoded) = serde_json::to_vec(&value) else {
@@ -935,6 +936,32 @@ impl OpenResponsesStreamState {
 
 fn missing_or_blank_arguments(value: Option<&serde_json::Value>) -> bool {
     value.is_none_or(|value| value.as_str().is_some_and(|arguments| arguments.trim().is_empty()))
+}
+
+// Only output items carry SDK reasoning summaries. Nested data in opaque items replays verbatim.
+fn default_open_responses_reasoning_summaries(value: &mut serde_json::Value) {
+    use serde_json::Value;
+
+    fn default_summary(item: &mut Value) {
+        if let Value::Object(fields) = item
+            && fields.get("type").and_then(Value::as_str) == Some("reasoning")
+        {
+            fields.entry("summary").or_insert_with(|| Value::Array(Vec::new()));
+        }
+    }
+
+    for path in ["/output", "/response/output"] {
+        if let Some(Value::Array(items)) = value.pointer_mut(path) {
+            items.iter_mut().for_each(default_summary);
+        }
+    }
+    if matches!(
+        value.get("type").and_then(Value::as_str),
+        Some("response.output_item.added" | "response.output_item.done")
+    ) && let Some(item) = value.get_mut("item")
+    {
+        default_summary(item);
+    }
 }
 
 fn add_open_responses_defaults(value: &mut serde_json::Value, message_status: &str) {
@@ -1723,6 +1750,57 @@ mod tests {
         );
         assert_eq!(value["response"]["output"][0]["id"], "msg_open_responses");
         assert_eq!(value["response"]["output"][0]["status"], "completed");
+    }
+
+    #[test]
+    fn open_responses_mode_defaults_missing_reasoning_summary_and_keeps_citations() {
+        let body = json!({"id":"resp_1", "status":"completed", "output":[
+            {"type":"reasoning", "id":"rs_1"},
+            {"type":"message", "id":"msg_1", "role":"assistant", "status":"completed",
+             "content":[{"type":"output_text", "text":"Result", "annotations":[
+                 {"type":"url_citation", "url":"https://example.org", "title":"Example",
+                  "start_index":0, "end_index":6}
+             ]}]}
+        ]});
+        let bytes = serde_json::to_vec(&body).unwrap();
+        assert_eq!(normalize_responses_bytes(&bytes, false, false, None), bytes);
+        assert!(wire::response(body.clone(), &body, parse::Layer::ResponseBody).is_err());
+
+        let normalized = normalize_responses_bytes(&bytes, false, true, None);
+        let value: serde_json::Value = serde_json::from_slice(&normalized).unwrap();
+        assert_eq!(value["output"][0]["summary"], json!([]));
+        let response = wire::response(value.clone(), &value, parse::Layer::ResponseBody).unwrap();
+        let answer = responses_convert::from_projection(&response);
+        let sources = answer.citation_metadata.unwrap().citation_sources;
+        assert_eq!(sources[0].uri.as_deref(), Some("https://example.org"));
+    }
+
+    #[test]
+    fn open_responses_mode_defaults_missing_reasoning_summary_in_sse() {
+        let item = json!({"type":"reasoning", "id":"rs_1"});
+        for event in [
+            json!({"type":"response.output_item.added", "sequence_number":1, "output_index":0, "item":item}),
+            json!({"type":"response.output_item.done", "sequence_number":2, "output_index":0, "item":item}),
+            json!({"type":"response.completed", "sequence_number":3,
+                   "response":{"id":"resp_1", "status":"completed", "output":[item]}}),
+        ] {
+            let frame = format!("data: {event}\n\n");
+            let normalized = normalize_responses_bytes(frame.as_bytes(), false, true, None);
+            let payload = normalized.strip_prefix(b"data: ").unwrap();
+            wire::event(serde_json::from_slice(payload).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn open_responses_mode_preserves_supplied_summaries_and_nested_data() {
+        let body = json!({"output":[
+            {"type":"reasoning", "id":"rs_1", "summary":[{"type":"summary_text", "text":"Existing"}]},
+            {"type":"reasoning", "id":"rs_2", "summary":null},
+            {"type":"custom_result", "data":{"type":"reasoning"}}
+        ]});
+        let normalized =
+            normalize_responses_bytes(&serde_json::to_vec(&body).unwrap(), false, true, None);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&normalized).unwrap(), body);
     }
 
     #[test]
